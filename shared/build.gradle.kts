@@ -1,4 +1,5 @@
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
+import org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeSimulatorTest
 
 plugins {
     alias(libs.plugins.kotlin.multiplatform)
@@ -28,6 +29,13 @@ kotlin {
         }
     }
 
+    listOf(iosArm64(), iosSimulatorArm64()).forEach { target ->
+        target.binaries.framework {
+            baseName = "Shared"
+            isStatic = true
+        }
+    }
+
     sourceSets {
         commonMain.dependencies {
             api(libs.compose.runtime)
@@ -41,5 +49,11 @@ kotlin {
         jvmTest.dependencies {
             implementation(libs.compose.ui.test)
         }
+    }
+}
+
+providers.gradleProperty("renkan.iosSimulator").orNull?.let { simulator ->
+    tasks.withType<KotlinNativeSimulatorTest>().configureEach {
+        device = simulator
     }
 }

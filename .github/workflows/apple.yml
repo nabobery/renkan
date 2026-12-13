@@ -1,0 +1,97 @@
+name: Apple
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/apple.yml
+      - gradle/**
+      - gradle.properties
+      - gradlew
+      - '*.gradle.kts'
+      - iosApp/**
+      - shared/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/apple.yml
+      - gradle/**
+      - gradle.properties
+      - gradlew
+      - '*.gradle.kts'
+      - iosApp/**
+      - shared/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  ios:
+    name: iOS simulator build and test
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: basic
+          validate-wrappers: true
+
+      - name: Create an iPhone simulator
+        id: simulator
+        run: |
+          xcodebuild -version
+          read -r runtime device_type < <(xcrun simctl list --json runtimes available | /usr/bin/python3 -c '
+          import json, sys
+          runtimes = [r for r in json.load(sys.stdin)["runtimes"] if r["platform"] == "iOS"]
+          runtime = max(runtimes, key=lambda r: tuple(int(part) for part in r["version"].split(".")))
+          iphone = next(d for d in runtime["supportedDeviceTypes"] if d["productFamily"] == "iPhone")
+          print(runtime["identifier"], iphone["identifier"])
+          ')
+          echo "Creating $device_type on $runtime"
+          udid=$(xcrun simctl create renkan-ci "$device_type" "$runtime")
+          echo "udid=$udid" >> "$GITHUB_OUTPUT"
+
+      - name: Run the shared tests on Kotlin/Native
+        run: ./gradlew --console=plain :shared:iosSimulatorArm64Test -Prenkan.iosSimulator=${{ steps.simulator.outputs.udid }}
+
+      - name: Build the iOS app
+        run: >-
+          xcodebuild -project iosApp/iosApp.xcodeproj -scheme iosApp -configuration Debug
+          -destination 'generic/platform=iOS Simulator' -derivedDataPath iosApp/build
+          CODE_SIGNING_ALLOWED=NO build
+
+      - name: Launch the app on the simulator
+        env:
+          UDID: ${{ steps.simulator.outputs.udid }}
+        run: |
+          xcrun simctl bootstatus "$UDID" -b
+          xcrun simctl install "$UDID" iosApp/build/Build/Products/Debug-iphonesimulator/Renkan.app
+          launch=$(xcrun simctl launch "$UDID" app.renkan)
+          echo "$launch"
+          pid=${launch##* }
+          [[ "$pid" =~ ^[1-9][0-9]*$ ]] || exit 1
+          sleep 15
+          if ! xcrun simctl spawn "$UDID" launchctl list | awk -v pid="$pid" '
+            $1 == pid && index($3, "UIKitApplication:app.renkan[") == 1 { found = 1 }
+            END { exit !found }
+          '; then
+            echo "::error::Renkan stopped running after launch"
+            exit 1
+          fi
+          echo "Renkan is still running 15 seconds after launch"

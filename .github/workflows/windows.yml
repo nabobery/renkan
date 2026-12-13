@@ -1,0 +1,151 @@
+name: Windows
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/windows.yml
+      - desktopApp/**
+      - gradle/**
+      - gradle.properties
+      - gradlew.bat
+      - '*.gradle.kts'
+      - shared/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/windows.yml
+      - desktopApp/**
+      - gradle/**
+      - gradle.properties
+      - gradlew.bat
+      - '*.gradle.kts'
+      - shared/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  desktop:
+    name: Windows package and launch
+    runs-on: windows-2025
+    timeout-minutes: 30
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up JDK 21
+        uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@8da46b539cd8fe6ab27ca75128919a18d757604c # v6.4.1
+        with:
+          cache-provider: basic
+          validate-wrappers: true
+
+      - name: Test and package
+        run: ./gradlew.bat --console=plain :shared:jvmTest :desktopApp:packageMsi
+
+      - name: Install the package
+        run: |
+          $msi = Get-ChildItem desktopApp/build/compose/binaries/main/msi -Filter *.msi | Select-Object -First 1
+          if (-not $msi) { throw 'No MSI was produced' }
+          $install = Start-Process msiexec.exe -ArgumentList '/i', "`"$($msi.FullName)`"", '/qn', '/l*v', "`"$env:RUNNER_TEMP\renkan-install.log`"" -Wait -PassThru
+          if ($install.ExitCode -ne 0) {
+            Get-Content "$env:RUNNER_TEMP\renkan-install.log" -Tail 50
+            throw "msiexec exited with $($install.ExitCode)"
+          }
+
+      - name: Launch the installed app
+        shell: powershell
+        run: |
+          $exe = Join-Path $env:ProgramFiles 'Renkan\Renkan.exe'
+          if (-not (Test-Path $exe)) {
+            $exe = Get-ChildItem $env:ProgramFiles, $env:LOCALAPPDATA -Recurse -Filter Renkan.exe -ErrorAction SilentlyContinue |
+              Select-Object -First 1 -ExpandProperty FullName
+          }
+          if (-not $exe) { throw 'Renkan.exe was not installed' }
+          Write-Host "Launching $exe"
+
+          Add-Type -ReferencedAssemblies System.Drawing -TypeDefinition @'
+          using System;
+          using System.Drawing;
+          using System.Runtime.InteropServices;
+
+          public static class WindowPixels {
+              [StructLayout(LayoutKind.Sequential)]
+              struct Rect { public int Left, Top, Right, Bottom; }
+
+              [DllImport("user32.dll")]
+              static extern bool GetWindowRect(IntPtr window, out Rect rect);
+
+              static bool Near(Color c, int r, int g, int b) {
+                  return Math.Abs(c.R - r) <= 12 && Math.Abs(c.G - g) <= 12 && Math.Abs(c.B - b) <= 12;
+              }
+
+              // Returns the brand background, vermilion bookmark and total pixel counts of the window.
+              public static int[] Count(IntPtr window) {
+                  Rect rect;
+                  GetWindowRect(window, out rect);
+                  int width = rect.Right - rect.Left, height = rect.Bottom - rect.Top;
+                  using (var bitmap = new Bitmap(width, height))
+                  using (var graphics = Graphics.FromImage(bitmap)) {
+                      graphics.CopyFromScreen(rect.Left, rect.Top, 0, 0, bitmap.Size);
+                      int background = 0, vermilion = 0;
+                      for (int y = 0; y < height; y++) {
+                          for (int x = 0; x < width; x++) {
+                              Color c = bitmap.GetPixel(x, y);
+                              if (Near(c, 0xFF, 0xF8, 0xE9) || Near(c, 0x17, 0x19, 0x20)) background++;
+                              else if (Near(c, 0xFF, 0x50, 0x33)) vermilion++;
+                          }
+                      }
+                      return new[] { background, vermilion, width * height };
+                  }
+              }
+          }
+          '@
+
+          function Get-RenkanWindow {
+            Get-Process Renkan -ErrorAction SilentlyContinue | Where-Object { $_.MainWindowTitle -eq 'Renkan' } | Select-Object -First 1
+          }
+
+          Start-Process -FilePath $exe
+          try {
+            $deadline = (Get-Date).AddSeconds(90)
+            do {
+              Start-Sleep -Seconds 2
+              $window = Get-RenkanWindow
+              if (-not $window -and -not (Get-Process Renkan -ErrorAction SilentlyContinue)) { throw 'Renkan exited before showing a window' }
+            } until ($window -or (Get-Date) -gt $deadline)
+            if (-not $window) { throw 'No window titled Renkan appeared within 90 seconds' }
+
+            Start-Sleep -Seconds 10
+            $window = Get-RenkanWindow
+            if (-not $window) { throw 'The Renkan window closed after it appeared' }
+            if (-not $window.Responding) { throw 'The Renkan window stopped responding' }
+            Write-Host 'The Renkan window is open and responding'
+
+            try {
+              $counts = [WindowPixels]::Count($window.MainWindowHandle)
+            } catch {
+              Write-Host "::warning::Could not capture the window to check its content: $($_.Exception.Message)"
+              return
+            }
+            Write-Host "Brand background pixels: $($counts[0]) of $($counts[2]); vermilion pixels: $($counts[1])"
+            if ($counts[0] -lt $counts[2] / 3) { throw 'The window does not show the Renkan background' }
+            if ($counts[1] -lt 50) { throw 'The window does not show the Renkan logo' }
+          } finally {
+            Get-Process Renkan -ErrorAction SilentlyContinue | Stop-Process -Force
+          }
