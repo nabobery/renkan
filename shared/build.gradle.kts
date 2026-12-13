@@ -47,6 +47,21 @@ kotlin {
         jvmTest.get().dependsOn(jvmAndIosTest)
         iosTest.get().dependsOn(jvmAndIosTest)
 
+        // Local chapter indexing reads files through Java APIs on Android and the desktop JVM.
+        val jvmAndAndroidMain = create("jvmAndAndroidMain") {
+            dependsOn(commonMain.get())
+            dependencies {
+                implementation(libs.commons.compress)
+            }
+        }
+        jvmMain.get().dependsOn(jvmAndAndroidMain)
+        androidMain.get().dependsOn(jvmAndAndroidMain)
+        val jvmAndAndroidTest = create("jvmAndAndroidTest") {
+            dependsOn(commonTest.get())
+        }
+        jvmTest.get().dependsOn(jvmAndAndroidTest)
+        getByName("androidHostTest").dependsOn(jvmAndAndroidTest)
+
         commonMain.dependencies {
             api(libs.compose.runtime)
             implementation(libs.compose.foundation)

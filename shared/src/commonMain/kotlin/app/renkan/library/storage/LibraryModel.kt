@@ -1,6 +1,7 @@
 package app.renkan.library.storage
 
 import kotlin.jvm.JvmInline
+import kotlin.time.Instant
 
 @JvmInline
 value class SeriesId(val value: String)
@@ -39,8 +40,8 @@ data class SourceReference(val sourceId: String, val seriesKey: String) {
  * [containerReference] and each [LocalChapterImport.fileReference] are device-local access
  * references, such as a document URI or a bookmark. The store uses them only to find what it
  * imported before. Titles, edition names, chapter numbers, page names and file contents never
- * identify anything. A known chapter keeps its identity and metadata. When its page list changes,
- * it gains a new manifest revision.
+ * identify anything. A known chapter keeps its identity and metadata. When its pages, their
+ * positions, contents or failures, or its publication date change, it gains a new manifest revision.
  *
  * An import copies [chapters] and their page lists and checks the copies again before it uses them,
  * so changes to those lists after construction cannot bypass these checks.
@@ -67,19 +68,110 @@ data class LocalEditionImport(
 
 /** Copies of the request and its lists, checked again as when they were constructed. */
 internal fun LocalEditionImport.snapshot(): LocalEditionImport =
-    copy(chapters = chapters.map { it.copy(pageNames = it.pageNames.toList()) })
+    copy(chapters = chapters.map { it.copy(pages = it.pages.toList()) })
 
-/** A chapter file or folder with its page entries in manifest order. Names are kept verbatim. */
+/**
+ * A chapter file or folder with its page entries in reading order.
+ *
+ * [publicationDate] comes from the chapter's own metadata and is null when that has no complete
+ * date. [fileModifiedAt] is the modification time of the file or folder on this device, kept
+ * separately as a fallback for display. Neither identifies anything.
+ */
 data class LocalChapterImport(
     val fileReference: String,
     val number: String?,
     val translation: String?,
-    val pageNames: List<String>,
+    val pages: List<LocalPageImport>,
+    val publicationDate: PublicationDate? = null,
+    val fileModifiedAt: Instant? = null,
 ) {
     init {
         require(fileReference.isNotBlank()) { "A file reference cannot be blank." }
-        require(pageNames.isNotEmpty()) { "A chapter needs at least one page." }
-        require(pageNames.none { it.isEmpty() }) { "A page entry name cannot be empty." }
+        require(pages.isNotEmpty()) { "A chapter needs at least one page." }
+        require(pages.distinctBy { it.sourceOrdinal }.size == pages.size) {
+            "Each source ordinal can appear only once in a chapter."
+        }
+    }
+}
+
+/**
+ * A page entry of a chapter, with its name kept verbatim.
+ *
+ * [sourceOrdinal] is the entry's zero-based position in the archive's central directory or in the
+ * folder's listing sorted by name, independent of reading order. [contentSha256] is the SHA-256 of
+ * the entry's expanded bytes in lowercase hexadecimal, or null when they could not be read
+ * completely. A page with a [failure] keeps its place so it can be retried.
+ */
+data class LocalPageImport(
+    val entryName: String,
+    val sourceOrdinal: Int,
+    val contentSha256: String? = null,
+    val failure: PageFailure? = null,
+) {
+    init {
+        require(entryName.isNotEmpty()) { "A page entry name cannot be empty." }
+        require(sourceOrdinal >= 0) { "A source ordinal cannot be negative." }
+        require(contentSha256 == null || contentSha256.isSha256Hex()) { "A content digest must be 64 lowercase hex digits." }
+    }
+}
+
+private fun String.isSha256Hex(): Boolean = length == 64 && all { it in '0'..'9' || it in 'a'..'f' }
+
+/** Why a page of a readable chapter cannot be shown. [code] is the stored form. */
+enum class PageFailure(internal val code: String) {
+    /** The expanded bytes do not match the checksum recorded in the archive. */
+    ChecksumMismatch("checksum_mismatch"),
+
+    /** The bytes could not be read completely, or their length differs from the recorded size. */
+    UnreadableData("unreadable_data"),
+
+    /** The content is not a PNG or JPEG image. */
+    UnsupportedFormat("unsupported_format"),
+
+    /** The image structure is incomplete or damaged. */
+    DamagedImage("damaged_image"),
+
+    /** The image dimensions exceed the configured limits. */
+    ImageTooLarge("image_too_large"),
+    ;
+
+    internal companion object {
+        fun fromCode(code: String): PageFailure =
+            entries.firstOrNull { it.code == code } ?: throw IllegalStateException("Unknown page failure $code")
+    }
+}
+
+/** A complete calendar date between the years 1 and 9999, stored as `YYYY-MM-DD`. */
+data class PublicationDate(val year: Int, val month: Int, val day: Int) {
+    init {
+        require(isValid(year, month, day)) { "$year-$month-$day is not a calendar date." }
+    }
+
+    override fun toString(): String =
+        "${year.toString().padStart(4, '0')}-${month.toString().padStart(2, '0')}-${day.toString().padStart(2, '0')}"
+
+    companion object {
+        fun ofOrNull(year: Int, month: Int, day: Int): PublicationDate? =
+            if (isValid(year, month, day)) PublicationDate(year, month, day) else null
+
+        /** Reads the form [toString] writes. */
+        fun parse(text: String): PublicationDate {
+            val digits = listOf(0..3, 5..6, 8..9)
+            require(text.length == 10 && text[4] == '-' && text[7] == '-' && digits.all { range -> range.all { text[it] in '0'..'9' } }) {
+                "$text is not a YYYY-MM-DD date."
+            }
+            val (year, month, day) = digits.map { text.substring(it).toInt() }
+            return PublicationDate(year, month, day)
+        }
+
+        private fun isValid(year: Int, month: Int, day: Int): Boolean =
+            year in 1..9999 && month in 1..12 && day in 1..daysIn(year, month)
+
+        private fun daysIn(year: Int, month: Int): Int = when (month) {
+            2 -> if (year % 4 == 0 && (year % 100 != 0 || year % 400 == 0)) 29 else 28
+            4, 6, 9, 11 -> 30
+            else -> 31
+        }
     }
 }
 
@@ -108,22 +200,39 @@ data class ChapterRecord(
     val translation: String?,
 )
 
+/** One observed state of a chapter's content. [publicationDate] is null when the content had none. */
 data class ManifestRevision(
     val id: ManifestRevisionId,
     val chapterId: ChapterId,
     val revision: Int,
     val pages: List<PageReference>,
+    val publicationDate: PublicationDate?,
 )
 
-/** A page entry of one manifest revision. [ordinal] is its zero-based position in that manifest. */
-data class PageReference(val id: PageId, val ordinal: Int, val entryName: String)
+/**
+ * A page entry of one manifest revision. [ordinal] is its zero-based position in reading order.
+ * [sourceOrdinal], [contentSha256] and [failure] are as in [LocalPageImport]. Pages recorded
+ * before the library kept them have no source ordinal or digest.
+ */
+data class PageReference(
+    val id: PageId,
+    val ordinal: Int,
+    val entryName: String,
+    val sourceOrdinal: Int?,
+    val contentSha256: String?,
+    val failure: PageFailure?,
+)
 
-/** Device-local access to an edition's container or a chapter's file. Exactly one target is set. */
+/**
+ * Device-local access to an edition's container or a chapter's file. Exactly one target is set.
+ * [fileModifiedAt] is the chapter file's last known modification time, when an import reported one.
+ */
 data class LocalFileBinding(
     val id: FileBindingId,
     val accessReference: String,
     val editionId: EditionId?,
     val chapterId: ChapterId?,
+    val fileModifiedAt: Instant?,
 )
 
 /** The file is not a library this build can open. It was left unchanged. */

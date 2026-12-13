@@ -28,7 +28,7 @@ The Gradle wrapper pins Gradle 9.6.1 and checks the distribution's SHA-256 check
 | Package the desktop app as an app bundle on macOS or an app folder on Windows | `./gradlew :desktopApp:createDistributable` | `desktopApp/build/compose/binaries/main/app/` |
 | Package the desktop app as a Windows installer, on Windows | `./gradlew :desktopApp:packageMsi` | `desktopApp/build/compose/binaries/main/msi/` |
 
-Tests that open the bundled SQLite library live in `shared/src/jvmAndIosTest` and run on the JVM and the iOS simulator. The Android host test JVM cannot load the library's Android native code, so they are not part of `testAndroidHostTest`.
+Tests that open the bundled SQLite library live in `shared/src/jvmAndIosTest` and run on the JVM and the iOS simulator. The Android host test JVM cannot load the library's Android native code, so they are not part of `testAndroidHostTest`. Tests for indexing chapter archives and folders live in `shared/src/jvmAndAndroidTest` and run on the JVM and the Android host.
 
 Run each task once with network access to cache its dependencies. Then repeat the same tasks with `--offline`.
 

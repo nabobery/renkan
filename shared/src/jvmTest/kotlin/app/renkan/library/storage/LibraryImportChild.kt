@@ -19,7 +19,7 @@ object LibraryImportChild {
         seriesTitle = "Large uncommitted import",
         editionName = null,
         containerReference = null,
-        chapters = listOf(LocalChapterImport("large/chapter.cbz", null, null, (1..50_000).map { "page-$it.png" })),
+        chapters = listOf(LocalChapterImport("large/chapter.cbz", null, null, (1..50_000).map { "page-$it.png" }.asPages())),
     )
 
     @JvmStatic
@@ -46,7 +46,7 @@ object LibraryImportChild {
     private fun standardWithAnExtraPage(): LocalEditionImport {
         val standard = SyntheticSeed.standard
         val first = standard.chapters[0]
-        return standard.copy(chapters = listOf(first.copy(pageNames = first.pageNames + "4.png")) + standard.chapters.drop(1))
+        return standard.copy(chapters = listOf(first.copy(pages = (first.pageNames + "4.png").asPages())) + standard.chapters.drop(1))
     }
 
     private fun report(reader: LibraryReader) {

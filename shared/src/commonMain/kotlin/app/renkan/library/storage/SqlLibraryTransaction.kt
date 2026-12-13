@@ -5,6 +5,7 @@ import androidx.sqlite.SQLiteStatement
 import app.renkan.library.storage.ChapterImportOutcome.Created
 import app.renkan.library.storage.ChapterImportOutcome.Revised
 import app.renkan.library.storage.ChapterImportOutcome.Unchanged
+import kotlin.time.Instant
 import kotlin.uuid.Uuid
 
 internal open class SqlLibraryReader(private val connection: SQLiteConnection) : LibraryReader {
@@ -38,24 +39,37 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
         }
 
     override fun manifestRevisions(chapterId: ChapterId): List<ManifestRevision> =
-        list("SELECT id, revision FROM manifest_revision WHERE chapter_id = ? ORDER BY revision", chapterId.value) {
-            ManifestRevisionId(it.getText(0)) to it.getLong(1).toInt()
-        }.map { (id, revision) -> ManifestRevision(id, chapterId, revision, pages(id)) }
+        list(
+            "SELECT id, revision, publication_date FROM manifest_revision WHERE chapter_id = ? ORDER BY revision",
+            chapterId.value,
+        ) {
+            Triple(ManifestRevisionId(it.getText(0)), it.getLong(1).toInt(), it.textOrNull(2)?.let(PublicationDate::parse))
+        }.map { (id, revision, date) -> ManifestRevision(id, chapterId, revision, pages(id), date) }
 
     override fun localFileBindings(): List<LocalFileBinding> =
-        list("SELECT id, access_reference, edition_id, chapter_id FROM local_file_binding ORDER BY rowid") {
-            it.toLocalFileBinding()
-        }
+        list("SELECT $BINDING_COLUMNS FROM local_file_binding ORDER BY rowid") { it.toLocalFileBinding() }
 
     override fun localFileBinding(accessReference: String): LocalFileBinding? =
-        list(
-            "SELECT id, access_reference, edition_id, chapter_id FROM local_file_binding WHERE access_reference = ?",
-            accessReference,
-        ) { it.toLocalFileBinding() }.singleOrNull()
+        list("SELECT $BINDING_COLUMNS FROM local_file_binding WHERE access_reference = ?", accessReference) {
+            it.toLocalFileBinding()
+        }.singleOrNull()
 
     private fun pages(revisionId: ManifestRevisionId): List<PageReference> =
-        list("SELECT id, ordinal, entry_name FROM page WHERE manifest_revision_id = ? ORDER BY ordinal", revisionId.value) {
-            PageReference(PageId(it.getText(0)), it.getLong(1).toInt(), it.getText(2))
+        list(
+            """
+            SELECT id, ordinal, entry_name, source_ordinal, content_sha256, failure
+            FROM page WHERE manifest_revision_id = ? ORDER BY ordinal
+            """,
+            revisionId.value,
+        ) {
+            PageReference(
+                id = PageId(it.getText(0)),
+                ordinal = it.getLong(1).toInt(),
+                entryName = it.getText(2),
+                sourceOrdinal = if (it.isNull(3)) null else it.getLong(3).toInt(),
+                contentSha256 = it.textOrNull(4),
+                failure = it.textOrNull(5)?.let(PageFailure::fromCode),
+            )
         }
 
     protected fun <T> list(sql: String, vararg arguments: Any?, row: (SQLiteStatement) -> T): List<T> {
@@ -66,6 +80,7 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
                     null -> statement.bindNull(index + 1)
                     is String -> statement.bindText(index + 1, argument)
                     is Int -> statement.bindLong(index + 1, argument.toLong())
+                    is Long -> statement.bindLong(index + 1, argument)
                     else -> error("Unsupported argument type ${argument::class}")
                 }
             }
@@ -84,7 +99,12 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
         accessReference = getText(1),
         editionId = textOrNull(2)?.let(::EditionId),
         chapterId = textOrNull(3)?.let(::ChapterId),
+        fileModifiedAt = if (isNull(4)) null else Instant.fromEpochMilliseconds(getLong(4)),
     )
+
+    private companion object {
+        const val BINDING_COLUMNS = "id, access_reference, edition_id, chapter_id, file_modified_at"
+    }
 }
 
 internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader(connection), LibraryWriter {
@@ -152,15 +172,32 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
                 "INSERT INTO chapter (id, edition_id, number, translation) VALUES (?, ?, ?, ?)",
                 chapterId.value, editionId.value, chapter.number, chapter.translation,
             )
-            bind(chapter.fileReference, chapterId = chapterId)
-            return ChapterImportResult(chapterId, insertManifest(chapterId, 1, chapter.pageNames), Created)
+            bind(chapter.fileReference, chapterId = chapterId, fileModifiedAt = chapter.fileModifiedAt)
+            return ChapterImportResult(chapterId, insertManifest(chapterId, 1, chapter), Created)
+        }
+        chapter.fileModifiedAt?.let {
+            execute(
+                "UPDATE local_file_binding SET file_modified_at = ? WHERE access_reference = ?",
+                it.toEpochMilliseconds(), chapter.fileReference,
+            )
         }
         val current = manifestRevisions(knownChapter).last()
-        if (current.pages.map { it.entryName } == chapter.pageNames) {
+        if (current.hasContentOf(chapter)) {
             return ChapterImportResult(knownChapter, current.id, Unchanged)
         }
-        return ChapterImportResult(knownChapter, insertManifest(knownChapter, current.revision + 1, chapter.pageNames), Revised)
+        return ChapterImportResult(knownChapter, insertManifest(knownChapter, current.revision + 1, chapter), Revised)
     }
+
+    /** Equal pages in reading order, at the same source positions with equal digests and failures, and an equal date. */
+    private fun ManifestRevision.hasContentOf(chapter: LocalChapterImport): Boolean =
+        publicationDate == chapter.publicationDate &&
+            pages.size == chapter.pages.size &&
+            pages.zip(chapter.pages).all { (stored, found) ->
+                stored.entryName == found.entryName &&
+                    stored.sourceOrdinal == found.sourceOrdinal &&
+                    stored.contentSha256 == found.contentSha256 &&
+                    stored.failure == found.failure
+            }
 
     private fun insertSeries(title: String, source: SourceReference?): SeriesId {
         val seriesId = SeriesId(newId())
@@ -171,25 +208,33 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
         return seriesId
     }
 
-    private fun insertManifest(chapterId: ChapterId, revision: Int, pageNames: List<String>): ManifestRevisionId {
+    private fun insertManifest(chapterId: ChapterId, revision: Int, chapter: LocalChapterImport): ManifestRevisionId {
         val revisionId = ManifestRevisionId(newId())
         execute(
-            "INSERT INTO manifest_revision (id, chapter_id, revision) VALUES (?, ?, ?)",
-            revisionId.value, chapterId.value, revision,
+            "INSERT INTO manifest_revision (id, chapter_id, revision, publication_date) VALUES (?, ?, ?, ?)",
+            revisionId.value, chapterId.value, revision, chapter.publicationDate?.toString(),
         )
-        pageNames.forEachIndexed { ordinal, name ->
+        chapter.pages.forEachIndexed { ordinal, page ->
             execute(
-                "INSERT INTO page (id, manifest_revision_id, ordinal, entry_name) VALUES (?, ?, ?, ?)",
-                newId(), revisionId.value, ordinal, name,
+                """
+                INSERT INTO page (id, manifest_revision_id, ordinal, entry_name, source_ordinal, content_sha256, failure)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                newId(), revisionId.value, ordinal, page.entryName, page.sourceOrdinal, page.contentSha256, page.failure?.code,
             )
         }
         return revisionId
     }
 
-    private fun bind(accessReference: String, editionId: EditionId? = null, chapterId: ChapterId? = null) {
+    private fun bind(
+        accessReference: String,
+        editionId: EditionId? = null,
+        chapterId: ChapterId? = null,
+        fileModifiedAt: Instant? = null,
+    ) {
         execute(
-            "INSERT INTO local_file_binding (id, access_reference, edition_id, chapter_id) VALUES (?, ?, ?, ?)",
-            newId(), accessReference, editionId?.value, chapterId?.value,
+            "INSERT INTO local_file_binding (id, access_reference, edition_id, chapter_id, file_modified_at) VALUES (?, ?, ?, ?, ?)",
+            newId(), accessReference, editionId?.value, chapterId?.value, fileModifiedAt?.toEpochMilliseconds(),
         )
     }
 
