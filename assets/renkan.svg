@@ -1,0 +1,8 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 160 160" width="160" height="160" role="img" aria-labelledby="title desc">
+  <title id="title">Renkan</title>
+  <desc id="desc">Two linked pages of an open book with a vermilion bookmark.</desc>
+  <rect width="160" height="160" rx="37" fill="#171920"/>
+  <path fill="#FFF8E9" d="M23 40Q23 36 27 36C47 36 60 40 80 50C100 40 113 36 133 36Q137 36 137 40V111Q137 115 133 115C114 115 99 119 80 130C61 119 46 115 27 115Q23 115 23 111Z"/>
+  <path fill="#FF5033" d="M101 41Q110 38 120 36.7V58L110.5 52 101 59Z"/>
+  <path fill="none" stroke="#171920" stroke-width="10" stroke-linecap="round" d="M71 76C64 71 59 69 53 69A15 15 0 0 0 53 99C69 99 91 69 107 69A15 15 0 0 1 107 99C101 99 96 97 89 92"/>
+</svg>
