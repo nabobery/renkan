@@ -1,0 +1,139 @@
+package app.renkan.library.storage
+
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteDriver
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import androidx.sqlite.execSQL
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.IO
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+
+interface LibraryReader {
+    /** All series in the order they were added. */
+    fun series(): List<SeriesRecord>
+    fun editions(seriesId: SeriesId): List<EditionRecord>
+    fun chapters(editionId: EditionId): List<ChapterRecord>
+
+    /** Every manifest revision of the chapter, oldest first. The last one is current. */
+    fun manifestRevisions(chapterId: ChapterId): List<ManifestRevision>
+    fun localFileBindings(): List<LocalFileBinding>
+    fun localFileBinding(accessReference: String): LocalFileBinding?
+}
+
+interface LibraryWriter : LibraryReader {
+    /**
+     * Adds an edition or updates one imported before. Existing chapters are found only through
+     * their file bindings, and an existing series also through its [SourceReference].
+     *
+     * @throws LibraryImportConflictException when the references point at different editions or
+     *   series. The enclosing write rolls back and throws it, even when the block catches it.
+     */
+    fun importEdition(edition: LocalEditionImport): EditionImportResult
+}
+
+/**
+ * The library on this device, stored in one SQLite file.
+ *
+ * One connection performs all work, one transaction at a time. Transaction blocks are not
+ * suspending, so file access, decoding and other slow work belong before or after them. A block's
+ * reader or writer stops working when the block returns. Cancelling a caller before its transaction
+ * begins skips it. A transaction that has begun runs to commit or rollback.
+ */
+class LibraryDatabase private constructor(private val connection: SQLiteConnection) {
+
+    private val confinement = Dispatchers.IO.limitedParallelism(1)
+    private var closed = false
+
+    suspend fun <T> read(block: (LibraryReader) -> T): T =
+        transaction("BEGIN DEFERRED", ::SqlLibraryReader, block)
+
+    /**
+     * Commits when [block] returns and rolls back when it throws. A failed import prevents
+     * further imports and commit, even if [block] catches the exception.
+     */
+    suspend fun <T> write(block: (LibraryWriter) -> T): T =
+        transaction("BEGIN IMMEDIATE", ::SqlLibraryWriter, block)
+
+    /** Waits for earlier transactions, then closes the file. Later calls fail. */
+    suspend fun close() {
+        withContext(confinement + NonCancellable) {
+            if (!closed) {
+                closed = true
+                connection.close()
+            }
+        }
+    }
+
+    private suspend fun <V : SqlLibraryReader, T> transaction(
+        begin: String,
+        view: (SQLiteConnection) -> V,
+        block: (V) -> T,
+    ): T = withContext(confinement) {
+        check(!closed) { "The library database is closed." }
+        connection.inTransaction(begin) {
+            val transactionView = view(connection)
+            try {
+                block(transactionView).also { transactionView.checkCommittable() }
+            } finally {
+                transactionView.end()
+            }
+        }
+    }
+
+    companion object {
+        /**
+         * Opens the library at [path], creating it when the file is new or empty. When the caller is
+         * cancelled before this returns, the file is closed again.
+         *
+         * @throws UnsupportedLibraryDatabaseException when the file belongs to another application,
+         *   has a newer schema or has broken references. The file is left unchanged.
+         */
+        suspend fun open(path: String): LibraryDatabase = open(path, BundledSQLiteDriver())
+
+        internal suspend fun open(path: String, driver: SQLiteDriver): LibraryDatabase {
+            var opened: LibraryDatabase? = null
+            try {
+                return withContext(Dispatchers.IO) {
+                    val connection = driver.open(path)
+                    try {
+                        LibrarySchema.prepare(connection)
+                    } catch (failure: Throwable) {
+                        connection.close()
+                        throw failure
+                    }
+                    LibraryDatabase(connection).also { opened = it }
+                }
+            } catch (failure: Throwable) {
+                // The caller was cancelled after the file opened, so nobody else can close it.
+                opened?.let { database ->
+                    try {
+                        withContext(NonCancellable) { database.close() }
+                    } catch (closeFailure: Throwable) {
+                        failure.addSuppressed(closeFailure)
+                    }
+                }
+                throw failure
+            }
+        }
+    }
+}
+
+/** Commits when [block] returns. Rolls back when [block] or the commit fails, unless SQLite already did. */
+internal inline fun <T> SQLiteConnection.inTransaction(begin: String, block: () -> T): T {
+    execSQL(begin)
+    try {
+        val result = block()
+        execSQL("COMMIT")
+        return result
+    } catch (failure: Throwable) {
+        if (inTransaction()) {
+            try {
+                execSQL("ROLLBACK")
+            } catch (rollbackFailure: Throwable) {
+                failure.addSuppressed(rollbackFailure)
+            }
+        }
+        throw failure
+    }
+}
