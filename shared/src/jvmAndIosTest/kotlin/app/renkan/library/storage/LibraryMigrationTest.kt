@@ -77,9 +77,20 @@ class LibraryMigrationTest {
 
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
 
-        withRawConnection(path) { connection -> assertEquals(2, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(3, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
+    }
+
+    @Test
+    fun upgradedBindingsHaveNoAccessDetailsUntilTheirFilesAreChosenAgain() = libraryTest { path ->
+        createVersion1(path)
+
+        val bindings = withLibrary(path) { db -> db.read { it.localFileBindings() } }
+
+        assertEquals(listOf(null, null), bindings.map { it.grantReference })
+        assertEquals(listOf(null, null), bindings.map { it.displayName })
+        assertEquals(listOf(null, null), bindings.map { it.kind })
     }
 
     @Test

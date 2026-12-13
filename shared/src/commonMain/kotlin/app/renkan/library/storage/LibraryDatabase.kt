@@ -19,6 +19,9 @@ interface LibraryReader {
     fun manifestRevisions(chapterId: ChapterId): List<ManifestRevision>
     fun localFileBindings(): List<LocalFileBinding>
     fun localFileBinding(accessReference: String): LocalFileBinding?
+
+    /** The binding of a chapter's file, or null when the chapter has none. */
+    fun chapterBinding(chapterId: ChapterId): LocalFileBinding?
 }
 
 interface LibraryWriter : LibraryReader {
@@ -30,6 +33,26 @@ interface LibraryWriter : LibraryReader {
      *   series. The enclosing write rolls back and throws it, even when the block catches it.
      */
     fun importEdition(edition: LocalEditionImport): EditionImportResult
+
+    /**
+     * Like [importEdition] after checking what the caller compared: for each chapter's file
+     * reference, [expectedRevisions] holds the current revision of the chapter it was bound to, or
+     * null when it was not bound. It must name every chapter of [edition].
+     *
+     * @throws LibraryStaleStateException when a file is now bound differently or its chapter has
+     *   another current revision.
+     */
+    fun importEdition(edition: LocalEditionImport, expectedRevisions: Map<String, ManifestRevisionId?>): EditionImportResult
+
+    /**
+     * Applies [relink] and returns the chapter's current revision afterwards.
+     *
+     * @throws LibraryStaleStateException when the chapter is no longer bound to
+     *   [ChapterRelink.expectedReference] or has a revision other than [ChapterRelink.expectedRevision].
+     * @throws LibraryImportConflictException when another binding already uses the new reference, or
+     *   the pages differ and [ChapterRelink.allowNewRevision] is not set.
+     */
+    fun relinkChapter(relink: ChapterRelink): ChapterImportResult
 }
 
 /**

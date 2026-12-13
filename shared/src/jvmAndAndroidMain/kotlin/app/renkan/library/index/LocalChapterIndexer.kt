@@ -5,6 +5,7 @@ import app.renkan.library.index.ContainerProblem.NoPages
 import app.renkan.library.storage.PageFailure
 import app.renkan.library.storage.PageFailure.ChecksumMismatch
 import app.renkan.library.storage.PageFailure.UnreadableData
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.channels.SeekableByteChannel
@@ -13,12 +14,7 @@ import java.nio.file.Path
 import java.nio.file.StandardOpenOption.READ
 import java.security.MessageDigest
 import java.util.zip.CRC32
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.awaitCancellation
-import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.job
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.time.Instant
 
@@ -36,7 +32,7 @@ import kotlin.time.Instant
  * underlying [IOException] when the device fails to read it. Damaged pages in a usable chapter are
  * reported per page instead.
  */
-class LocalChapterIndexer(private val limits: ChapterIndexLimits = ChapterIndexLimits()) {
+class LocalChapterIndexer(val limits: ChapterIndexLimits = ChapterIndexLimits()) {
 
     /** Indexes a ZIP or CBZ archive. [openArchive] returns a new channel on each call. */
     suspend fun indexArchive(fileModifiedAt: Instant?, openArchive: () -> SeekableByteChannel): ChapterIndex =
@@ -45,9 +41,21 @@ class LocalChapterIndexer(private val limits: ChapterIndexLimits = ChapterIndexL
     suspend fun indexArchive(file: Path): ChapterIndex =
         indexArchive(withContext(Dispatchers.IO) { modifiedAt(file) }) { FileChannel.open(file, READ) }
 
-    /** Indexes the PNG and JPEG files directly inside [folder]. */
+    /**
+     * Indexes the PNG and JPEG files directly inside [folder], which must be its own real path, so
+     * that no part of it is a link. Where the platform opens files relative to an open folder, pages
+     * are read from the folder found there when indexing starts. Elsewhere each page is opened only
+     * while [folder] still leads to that folder, and otherwise the chapter fails with an [IOException].
+     */
     suspend fun indexFolder(folder: Path): ChapterIndex = onIo { reads ->
-        ChapterScan(limits, reads::checkpoint).index(FolderChapterSource.list(folder, limits, reads), modifiedAt(folder))
+        FolderChapterSource.list(folder, limits, reads).use { source ->
+            ChapterScan(limits, reads::checkpoint).index(source, modifiedAt(folder))
+        }
+    }
+
+    /** Indexes the PNG and JPEG files directly inside a folder that a document provider lists. */
+    suspend fun indexFolder(folder: ChapterFolder, fileModifiedAt: Instant?): ChapterIndex = onIo { reads ->
+        ChapterScan(limits, reads::checkpoint).index(DocumentFolderSource.list(folder, limits, reads), fileModifiedAt)
     }
 
     /**
@@ -68,13 +76,13 @@ class LocalChapterIndexer(private val limits: ChapterIndexLimits = ChapterIndexL
         ChapterScan(limits, checkpoint).readPage(entry, source, expectedSha256)
     }
 
-    /** Reads the page file [entryName] of [folder] like [readArchivePage]. */
+    /** Reads the page file [entryName] of [folder] like [readArchivePage]. [folder] is reached as in [indexFolder]. */
     suspend fun readFolderPage(folder: Path, entryName: String, expectedSha256: String?): ByteArray {
         require(EntryNames.isFileName(entryName)) { "$entryName is not a file name." }
         return onIo { reads ->
             val source = FolderChapterSource.page(folder, entryName, reads)
                 ?: throw ChapterChangedException("The folder no longer has the page $entryName.")
-            ChapterScan(limits, reads::checkpoint).readPage(source.entries.single(), source, expectedSha256)
+            source.use { ChapterScan(limits, reads::checkpoint).readPage(source.entries.single(), source, expectedSha256) }
         }
     }
 
@@ -85,31 +93,7 @@ class LocalChapterIndexer(private val limits: ChapterIndexLimits = ChapterIndexL
             }
         }
 
-    /**
-     * Runs [block] on [Dispatchers.IO] beside a child that waits for cancellation and then closes
-     * the channels [block] reads. The child resumes on its own view of [Dispatchers.IO], which is
-     * not limited by the threads that blocked reads occupy, so it runs even when every IO thread is
-     * blocked. A failure that ends [block] after cancellation, such as a read of a channel closed
-     * that way, is reported as the cancellation.
-     */
-    private suspend fun <T> onIo(block: (CancellableReads) -> T): T = withContext(Dispatchers.IO) {
-        val reads = CancellableReads(coroutineContext.job)
-        val closer = launch(Dispatchers.IO.limitedParallelism(1), start = CoroutineStart.UNDISPATCHED) {
-            try {
-                awaitCancellation()
-            } finally {
-                reads.cancel()
-            }
-        }
-        try {
-            block(reads)
-        } catch (failure: Throwable) {
-            ensureActive()
-            throw (failure as? IOException)?.sourceFailure() ?: failure
-        } finally {
-            closer.cancel()
-        }
-    }
+    private suspend fun <T> onIo(block: (CancellableReads) -> T): T = withCancellableReads(block)
 
     private fun modifiedAt(path: Path): Instant = Instant.fromEpochMilliseconds(Files.getLastModifiedTime(path).toMillis())
 }
@@ -117,7 +101,13 @@ class LocalChapterIndexer(private val limits: ChapterIndexLimits = ChapterIndexL
 /** Reads entries of one chapter in a single streaming pass each, within one [ReadBudget]. */
 internal class ChapterScan(private val limits: ChapterIndexLimits, private val checkpoint: () -> Unit) {
 
-    private class Content(val byteCount: Long, val sha256: String?, val checksumMatches: Boolean, val image: PageImageResult?) {
+    private class Content(
+        val byteCount: Long,
+        val sha256: String?,
+        val checksumMatches: Boolean,
+        val image: PageImageResult?,
+        val bytes: ByteArray?,
+    ) {
         val failure: PageFailure?
             get() = when {
                 sha256 == null -> UnreadableData
@@ -129,23 +119,23 @@ internal class ChapterScan(private val limits: ChapterIndexLimits, private val c
 
     /**
      * Admits every page and the metadata by recorded size before reading any of them, then reads
-     * each page once. Pages that fail keep their place. Ties in natural order keep source order.
+     * each page once. An entry without a recorded size is admitted as it is read. Pages that fail
+     * keep their place. Ties in natural order keep source order.
      */
     fun index(source: ChapterSource, fileModifiedAt: Instant?): ChapterIndex {
         val pageEntries = source.entries.filter { it.role == EntryRole.Page }
         if (pageEntries.isEmpty()) throw ChapterContainerException(NoPages)
         val budget = ReadBudget(limits)
-        pageEntries.forEach { budget.admit(it.name, it.declaredBytes) }
+        pageEntries.forEach { entry -> entry.declaredBytes?.let { budget.admit(entry.name, it) } }
         val metadata = source.entries.filter { it.role == EntryRole.Metadata }.singleOrNull()
-            ?.takeIf { it.declaredBytes <= limits.maxMetadataBytes }
-            ?.also { budget.admit(it.name, it.declaredBytes) }
+            ?.takeIf { (it.declaredBytes ?: 0) <= limits.maxMetadataBytes }
+            ?.also { entry -> entry.declaredBytes?.let { budget.admit(entry.name, it) } }
         val publicationDate = metadata?.let { entry ->
-            val document = ByteArray(entry.declaredBytes.toInt())
-            val content = read(source, entry, budget, document, checkImage = false)
-            if (content.failure == null) ComicInfoXml.publicationDate(document) else null
+            val content = read(source, entry, budget, keepBytes = true, checkImage = false, unknownSizeLimit = null)
+            content.bytes?.takeIf { content.failure == null }?.let(ComicInfoXml::publicationDate)
         }
         val pages = pageEntries.map { entry ->
-            val content = read(source, entry, budget, sink = null, checkImage = true)
+            val content = read(source, entry, budget, keepBytes = false, checkImage = true, unknownSizeLimit = limits.maxEntryBytes.toLong())
             val image = (content.image as? PageImageResult.Valid)?.takeIf { content.failure == null }
             IndexedPage(entry.name, entry.ordinal, content.byteCount, content.sha256, image?.format, image?.width, image?.height, content.failure)
         }
@@ -153,50 +143,68 @@ internal class ChapterScan(private val limits: ChapterIndexLimits, private val c
     }
 
     fun readPage(entry: SourceEntry, source: ChapterSource, expectedSha256: String?): ByteArray {
-        val budget = ReadBudget(limits).apply { admit(entry.name, entry.declaredBytes) }
-        val bytes = ByteArray(entry.declaredBytes.toInt())
-        val content = read(source, entry, budget, bytes, checkImage = true)
+        val budget = ReadBudget(limits).apply { entry.declaredBytes?.let { admit(entry.name, it) } }
+        val content = read(source, entry, budget, keepBytes = true, checkImage = true, unknownSizeLimit = limits.maxEntryBytes.toLong())
         if (expectedSha256 != null && content.sha256 != null && content.sha256 != expectedSha256) {
             throw ChapterChangedException("The bytes of ${entry.name} changed since it was indexed.")
         }
         content.failure?.let { throw PageReadException(it) }
-        return bytes
+        return content.bytes ?: ByteArray(0)
     }
 
     /**
-     * Streams one entry through its checksum, digest and image check, copying it into [sink] when
-     * given. Reads at most one byte beyond the recorded size, so an entry that expands further
-     * fails without being expanded.
+     * Streams one entry through its checksum, digest and image check, keeping its bytes when
+     * [keepBytes] is set. Reads at most one byte beyond the recorded size, so an entry that
+     * expands further fails without being expanded. An entry without a recorded size is read to
+     * its end. When it has more than [unknownSizeLimit] bytes, reading stops one byte past that
+     * limit, and the chapter fails with [ContainerProblem.EntryTooLarge]. Without such a limit, as
+     * for metadata, which is ignored when too large, it stops past [ChapterIndexLimits.maxMetadataBytes]
+     * and the entry is reported unreadable.
      */
-    private fun read(source: ChapterSource, entry: SourceEntry, budget: ReadBudget, sink: ByteArray?, checkImage: Boolean): Content {
+    private fun read(
+        source: ChapterSource,
+        entry: SourceEntry,
+        budget: ReadBudget,
+        keepBytes: Boolean,
+        checkImage: Boolean,
+        unknownSizeLimit: Long?,
+    ): Content {
+        val declared = entry.declaredBytes
+        val maxBytes = declared ?: unknownSizeLimit ?: limits.maxMetadataBytes.toLong()
         val crc = CRC32()
         val digest = MessageDigest.getInstance("SHA-256")
         val image = if (checkImage) PageImageCheck(limits) else null
+        val exact = if (keepBytes && declared != null) ByteArray(declared.toInt()) else null
+        val growing = if (keepBytes && declared == null) ByteArrayOutputStream() else null
         val buffer = ByteArray(BUFFER_SIZE)
         var count = 0L
         try {
             source.open(entry).use { input ->
-                while (count <= entry.declaredBytes) {
+                while (count <= maxBytes) {
                     checkpoint()
-                    val read = input.read(buffer, 0, minOf(buffer.size.toLong(), entry.declaredBytes + 1 - count).toInt())
+                    val read = input.read(buffer, 0, minOf(buffer.size.toLong(), maxBytes + 1 - count).toInt())
                     if (read < 0) break
                     budget.consume(read)
-                    if (count + read <= entry.declaredBytes) {
+                    if (count + read <= maxBytes) {
                         crc.update(buffer, 0, read)
                         digest.update(buffer, 0, read)
                         image?.update(buffer, 0, read)
-                        sink?.let { buffer.copyInto(it, count.toInt(), 0, read) }
+                        exact?.let { buffer.copyInto(it, count.toInt(), 0, read) }
+                        growing?.write(buffer, 0, read)
                     }
                     count += read
                 }
             }
         } catch (failure: IOException) {
             failure.sourceFailure()?.let { throw it }
-            return Content(count, null, false, null)
+            return Content(count, null, false, null, null)
         }
-        if (count != entry.declaredBytes) return Content(count, null, false, null)
+        if (declared == null && count > maxBytes && unknownSizeLimit != null) {
+            throw ChapterContainerException(ContainerProblem.EntryTooLarge, entry.name)
+        }
+        if (if (declared != null) count != declared else count > maxBytes) return Content(count, null, false, null, null)
         val sha256 = digest.digest().joinToString("") { (it.toInt() and 0xFF).toString(16).padStart(2, '0') }
-        return Content(count, sha256, entry.crc == null || entry.crc == crc.value, image?.result())
+        return Content(count, sha256, entry.crc == null || entry.crc == crc.value, image?.result(), exact ?: growing?.toByteArray())
     }
 
     private companion object {

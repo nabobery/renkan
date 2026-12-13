@@ -54,6 +54,11 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
             it.toLocalFileBinding()
         }.singleOrNull()
 
+    override fun chapterBinding(chapterId: ChapterId): LocalFileBinding? =
+        list("SELECT $BINDING_COLUMNS FROM local_file_binding WHERE chapter_id = ?", chapterId.value) {
+            it.toLocalFileBinding()
+        }.singleOrNull()
+
     private fun pages(revisionId: ManifestRevisionId): List<PageReference> =
         list(
             """
@@ -100,10 +105,14 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
         editionId = textOrNull(2)?.let(::EditionId),
         chapterId = textOrNull(3)?.let(::ChapterId),
         fileModifiedAt = if (isNull(4)) null else Instant.fromEpochMilliseconds(getLong(4)),
+        grantReference = textOrNull(5),
+        displayName = textOrNull(6),
+        kind = textOrNull(7)?.let(ChapterKind::fromCode),
     )
 
     private companion object {
-        const val BINDING_COLUMNS = "id, access_reference, edition_id, chapter_id, file_modified_at"
+        const val BINDING_COLUMNS =
+            "id, access_reference, edition_id, chapter_id, file_modified_at, grant_reference, display_name, kind"
     }
 }
 
@@ -116,10 +125,57 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
         super.checkCommittable()
     }
 
-    override fun importEdition(edition: LocalEditionImport): EditionImportResult {
+    override fun importEdition(edition: LocalEditionImport): EditionImportResult = poisonOnFailure {
+        importSnapshot(edition.snapshot())
+    }
+
+    override fun importEdition(edition: LocalEditionImport, expectedRevisions: Map<String, ManifestRevisionId?>): EditionImportResult =
+        poisonOnFailure {
+            val snapshot = edition.snapshot()
+            for (chapter in snapshot.chapters) {
+                require(chapter.fileReference in expectedRevisions) { "No expected revision for ${chapter.fileReference}." }
+                val current = localFileBinding(chapter.fileReference)?.chapterId?.let(::currentRevisionId)
+                if (current != expectedRevisions[chapter.fileReference]) {
+                    stale("${chapter.fileReference} changed in the library since it was compared.")
+                }
+            }
+            importSnapshot(snapshot)
+        }
+
+    override fun relinkChapter(relink: ChapterRelink): ChapterImportResult = poisonOnFailure {
+        val chapter = relink.chapter.copy(pages = relink.chapter.pages.toList())
+        val binding = chapterBinding(relink.chapterId)
+        if (binding == null || binding.accessReference != relink.expectedReference) {
+            stale("The chapter is no longer bound to ${relink.expectedReference}.")
+        }
+        val current = manifestRevisions(relink.chapterId).last()
+        if (current.id != relink.expectedRevision) stale("The chapter has a revision the caller did not compare.")
+        if (chapter.fileReference != binding.accessReference && localFileBinding(chapter.fileReference) != null) {
+            conflict("${chapter.fileReference} is already bound.")
+        }
+        val unchanged = current.hasContentOf(chapter)
+        if (!unchanged && !relink.allowNewRevision) conflict("The pages differ from the chapter's current revision.")
+        execute(
+            """
+            UPDATE local_file_binding
+            SET access_reference = ?, file_modified_at = ?, grant_reference = ?, display_name = ?, kind = ?
+            WHERE id = ?
+            """,
+            chapter.fileReference, chapter.fileModifiedAt?.toEpochMilliseconds(), chapter.grantReference,
+            chapter.displayName, chapter.kind?.code, binding.id.value,
+        )
+        if (unchanged) {
+            ChapterImportResult(relink.chapterId, current.id, Unchanged)
+        } else {
+            ChapterImportResult(relink.chapterId, insertManifest(relink.chapterId, current.revision + 1, chapter), Revised)
+        }
+    }
+
+    /** Runs [block] and keeps the transaction from committing when it fails. */
+    private inline fun <T> poisonOnFailure(block: () -> T): T {
         checkCommittable()
         return try {
-            importSnapshot(edition.snapshot())
+            block()
         } catch (failure: Throwable) {
             importFailure = failure
             throw failure
@@ -172,32 +228,31 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
                 "INSERT INTO chapter (id, edition_id, number, translation) VALUES (?, ?, ?, ?)",
                 chapterId.value, editionId.value, chapter.number, chapter.translation,
             )
-            bind(chapter.fileReference, chapterId = chapterId, fileModifiedAt = chapter.fileModifiedAt)
+            bind(
+                chapter.fileReference,
+                chapterId = chapterId,
+                fileModifiedAt = chapter.fileModifiedAt,
+                grant = chapter.grantReference,
+                displayName = chapter.displayName,
+                kind = chapter.kind,
+            )
             return ChapterImportResult(chapterId, insertManifest(chapterId, 1, chapter), Created)
         }
-        chapter.fileModifiedAt?.let {
-            execute(
-                "UPDATE local_file_binding SET file_modified_at = ? WHERE access_reference = ?",
-                it.toEpochMilliseconds(), chapter.fileReference,
-            )
-        }
+        execute(
+            """
+            UPDATE local_file_binding
+            SET file_modified_at = coalesce(?, file_modified_at), grant_reference = ?, display_name = ?, kind = ?
+            WHERE access_reference = ?
+            """,
+            chapter.fileModifiedAt?.toEpochMilliseconds(), chapter.grantReference, chapter.displayName, chapter.kind?.code,
+            chapter.fileReference,
+        )
         val current = manifestRevisions(knownChapter).last()
         if (current.hasContentOf(chapter)) {
             return ChapterImportResult(knownChapter, current.id, Unchanged)
         }
         return ChapterImportResult(knownChapter, insertManifest(knownChapter, current.revision + 1, chapter), Revised)
     }
-
-    /** Equal pages in reading order, at the same source positions with equal digests and failures, and an equal date. */
-    private fun ManifestRevision.hasContentOf(chapter: LocalChapterImport): Boolean =
-        publicationDate == chapter.publicationDate &&
-            pages.size == chapter.pages.size &&
-            pages.zip(chapter.pages).all { (stored, found) ->
-                stored.entryName == found.entryName &&
-                    stored.sourceOrdinal == found.sourceOrdinal &&
-                    stored.contentSha256 == found.contentSha256 &&
-                    stored.failure == found.failure
-            }
 
     private fun insertSeries(title: String, source: SourceReference?): SeriesId {
         val seriesId = SeriesId(newId())
@@ -231,12 +286,25 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
         editionId: EditionId? = null,
         chapterId: ChapterId? = null,
         fileModifiedAt: Instant? = null,
+        grant: String? = null,
+        displayName: String? = null,
+        kind: ChapterKind? = null,
     ) {
         execute(
-            "INSERT INTO local_file_binding (id, access_reference, edition_id, chapter_id, file_modified_at) VALUES (?, ?, ?, ?, ?)",
+            """
+            INSERT INTO local_file_binding
+                (id, access_reference, edition_id, chapter_id, file_modified_at, grant_reference, display_name, kind)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            """,
             newId(), accessReference, editionId?.value, chapterId?.value, fileModifiedAt?.toEpochMilliseconds(),
+            grant, displayName, kind?.code,
         )
     }
+
+    private fun currentRevisionId(chapterId: ChapterId): ManifestRevisionId =
+        list("SELECT id FROM manifest_revision WHERE chapter_id = ? ORDER BY revision DESC LIMIT 1", chapterId.value) {
+            ManifestRevisionId(it.getText(0))
+        }.single()
 
     private fun editionOf(chapterId: ChapterId): EditionId =
         list("SELECT edition_id FROM chapter WHERE id = ?", chapterId.value) { EditionId(it.getText(0)) }.single()
@@ -252,6 +320,10 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
 
     private fun conflict(message: String): Nothing {
         throw LibraryImportConflictException(message)
+    }
+
+    private fun stale(message: String): Nothing {
+        throw LibraryStaleStateException(message)
     }
 
     private fun newId(): String = Uuid.random().toString()

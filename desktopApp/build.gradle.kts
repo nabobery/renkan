@@ -16,6 +16,7 @@ kotlin {
 dependencies {
     implementation(project(":shared"))
     implementation(libs.compose.ui)
+    implementation(libs.kotlinx.coroutines.core)
 }
 
 compose.desktop {

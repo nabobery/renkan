@@ -76,6 +76,10 @@ internal fun LocalEditionImport.snapshot(): LocalEditionImport =
  * [publicationDate] comes from the chapter's own metadata and is null when that has no complete
  * date. [fileModifiedAt] is the modification time of the file or folder on this device, kept
  * separately as a fallback for display. Neither identifies anything.
+ *
+ * [grantReference], [displayName] and [kind] describe how this device reaches the file now: the
+ * persisted permission that opens it, if the platform needs one, the name to show and whether it is
+ * an archive or a folder. An import replaces the ones stored for a known file.
  */
 data class LocalChapterImport(
     val fileReference: String,
@@ -84,9 +88,14 @@ data class LocalChapterImport(
     val pages: List<LocalPageImport>,
     val publicationDate: PublicationDate? = null,
     val fileModifiedAt: Instant? = null,
+    val grantReference: String? = null,
+    val displayName: String? = null,
+    val kind: ChapterKind? = null,
 ) {
     init {
         require(fileReference.isNotBlank()) { "A file reference cannot be blank." }
+        require(grantReference == null || grantReference.isNotBlank()) { "A grant reference cannot be blank." }
+        require(displayName == null || displayName.isNotBlank()) { "A display name cannot be blank." }
         require(pages.isNotEmpty()) { "A chapter needs at least one page." }
         require(pages.distinctBy { it.sourceOrdinal }.size == pages.size) {
             "Each source ordinal can appear only once in a chapter."
@@ -114,6 +123,31 @@ data class LocalPageImport(
         require(contentSha256 == null || contentSha256.isSha256Hex()) { "A content digest must be 64 lowercase hex digits." }
     }
 }
+
+enum class ChapterKind(internal val code: String) {
+    Archive("archive"),
+    Folder("folder"),
+    ;
+
+    internal companion object {
+        fun fromCode(code: String): ChapterKind =
+            entries.firstOrNull { it.code == code } ?: throw IllegalStateException("Unknown chapter kind $code")
+    }
+}
+
+/**
+ * Points the binding of [chapterId] at [chapter]'s file, keeping the chapter's identity and the
+ * binding's own ID. The caller compared [chapter] with revision [expectedRevision] of the file at
+ * [expectedReference]. When the pages differ, the chapter gains a revision only if
+ * [allowNewRevision] is set.
+ */
+data class ChapterRelink(
+    val chapterId: ChapterId,
+    val expectedReference: String,
+    val expectedRevision: ManifestRevisionId,
+    val chapter: LocalChapterImport,
+    val allowNewRevision: Boolean,
+)
 
 private fun String.isSha256Hex(): Boolean = length == 64 && all { it in '0'..'9' || it in 'a'..'f' }
 
@@ -210,6 +244,20 @@ data class ManifestRevision(
 )
 
 /**
+ * Equal pages in reading order, at the same source positions with equal digests and failures, and an
+ * equal date. Pages that could not be read compare equal when both sides lack a digest.
+ */
+internal fun ManifestRevision.hasContentOf(chapter: LocalChapterImport): Boolean =
+    publicationDate == chapter.publicationDate &&
+        pages.size == chapter.pages.size &&
+        pages.zip(chapter.pages).all { (stored, found) ->
+            stored.entryName == found.entryName &&
+                stored.sourceOrdinal == found.sourceOrdinal &&
+                stored.contentSha256 == found.contentSha256 &&
+                stored.failure == found.failure
+        }
+
+/**
  * A page entry of one manifest revision. [ordinal] is its zero-based position in reading order.
  * [sourceOrdinal], [contentSha256] and [failure] are as in [LocalPageImport]. Pages recorded
  * before the library kept them have no source ordinal or digest.
@@ -226,6 +274,9 @@ data class PageReference(
 /**
  * Device-local access to an edition's container or a chapter's file. Exactly one target is set.
  * [fileModifiedAt] is the chapter file's last known modification time, when an import reported one.
+ * [grantReference], [displayName] and [kind] are as in [LocalChapterImport]. They are null for a
+ * container, which is only matched by its reference, and for bindings stored before the library
+ * kept them.
  */
 data class LocalFileBinding(
     val id: FileBindingId,
@@ -233,6 +284,9 @@ data class LocalFileBinding(
     val editionId: EditionId?,
     val chapterId: ChapterId?,
     val fileModifiedAt: Instant?,
+    val grantReference: String? = null,
+    val displayName: String? = null,
+    val kind: ChapterKind? = null,
 )
 
 /** The file is not a library this build can open. It was left unchanged. */
@@ -243,3 +297,9 @@ class UnsupportedLibraryDatabaseException(message: String) : Exception(message)
  * the transaction's block catches this exception.
  */
 class LibraryImportConflictException(message: String) : Exception(message)
+
+/**
+ * The library no longer matches what the caller read before deciding on a write. The write rolls
+ * back, even when its block catches this exception.
+ */
+class LibraryStaleStateException(message: String) : Exception(message)
