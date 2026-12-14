@@ -36,12 +36,25 @@ kotlin {
         }
     }
 
+    applyDefaultHierarchyTemplate()
+
     sourceSets {
+        // Tests that open the bundled SQLite library. The Android host test JVM cannot load its
+        // Android native library, so these run on the desktop JVM and the iOS simulator.
+        val jvmAndIosTest = create("jvmAndIosTest") {
+            dependsOn(commonTest.get())
+        }
+        jvmTest.get().dependsOn(jvmAndIosTest)
+        iosTest.get().dependsOn(jvmAndIosTest)
+
         commonMain.dependencies {
             api(libs.compose.runtime)
             implementation(libs.compose.foundation)
             implementation(libs.compose.material3)
             implementation(libs.compose.ui)
+            implementation(libs.androidx.sqlite)
+            implementation(libs.androidx.sqlite.bundled)
+            implementation(libs.kotlinx.coroutines.core)
         }
         commonTest.dependencies {
             implementation(libs.kotlin.test)
