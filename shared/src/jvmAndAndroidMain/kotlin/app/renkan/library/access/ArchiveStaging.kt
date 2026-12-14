@@ -2,12 +2,17 @@ package app.renkan.library.access
 
 import app.renkan.library.index.ChapterContainerException
 import app.renkan.library.index.ContainerProblem.TotalTooLarge
+import java.io.Closeable
 import java.io.InputStream
+import java.nio.channels.FileChannel
+import java.nio.channels.SeekableByteChannel
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -42,6 +47,45 @@ class ArchiveStaging(private val directory: Path, private val maxBytes: Long) {
         } finally {
             withContext(NonCancellable + Dispatchers.IO) { Files.deleteIfExists(copy) }
         }
+    }
+
+    /**
+     * Copies the stream [open] returns like [withStagedCopy] and returns a channel reading the
+     * copy, which closing the channel deletes. When copying fails or the caller is cancelled before
+     * the channel is returned, including just after it was opened, the channel is closed and the
+     * copy deleted.
+     */
+    suspend fun stagedChannel(open: () -> InputStream): SeekableByteChannel {
+        val copy = directory.resolve("${UUID.randomUUID()}$SUFFIX")
+        // Kept outside the context switch, whose result cancellation would otherwise discard.
+        var channel: FileChannel? = null
+        try {
+            withContext(Dispatchers.IO) {
+                copyInto(copy, open)
+                channel = FileChannel.open(copy, READ)
+            }
+            return StagedChannel(channel!!, copy)
+        } catch (failure: Throwable) {
+            withContext(NonCancellable + Dispatchers.IO) {
+                try {
+                    channel?.close()
+                } finally {
+                    Files.deleteIfExists(copy)
+                }
+            }
+            throw failure
+        }
+    }
+
+    /**
+     * Creates an empty private file with a generated name for [StagedFile.write]. Closing the
+     * result deletes it. [clear] removes files a process left when it ended early.
+     */
+    fun newFile(): StagedFile {
+        Files.createDirectories(directory)
+        val file = directory.resolve("${UUID.randomUUID()}$SUFFIX")
+        Files.newOutputStream(file, CREATE_NEW, WRITE).close()
+        return StagedFile(file)
     }
 
     private suspend fun copyInto(copy: Path, open: () -> InputStream) = withContext(Dispatchers.IO) {
@@ -80,5 +124,28 @@ class ArchiveStaging(private val directory: Path, private val maxBytes: Long) {
     private companion object {
         const val SUFFIX = ".part"
         const val BUFFER_SIZE = 64 * 1024
+    }
+}
+
+/** A private file that closing deletes, once however often it is closed. */
+class StagedFile internal constructor(val path: Path) : Closeable {
+    private val closed = AtomicBoolean()
+
+    override fun close() {
+        if (closed.compareAndSet(false, true)) Files.deleteIfExists(path)
+    }
+}
+
+/** Reads a staged copy and deletes it on close, after closing the file so the deletion works on every platform. */
+private class StagedChannel(private val channel: FileChannel, private val copy: Path) : SeekableByteChannel by channel {
+    private val closed = AtomicBoolean()
+
+    override fun close() {
+        if (!closed.compareAndSet(false, true)) return
+        try {
+            channel.close()
+        } finally {
+            Files.deleteIfExists(copy)
+        }
     }
 }

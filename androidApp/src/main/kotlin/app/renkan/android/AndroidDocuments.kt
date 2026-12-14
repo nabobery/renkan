@@ -19,6 +19,7 @@ import app.renkan.library.access.LocalDocuments
 import app.renkan.library.index.BlockingCalls
 import app.renkan.library.index.ChapterFolder
 import app.renkan.library.index.ChapterIndex
+import app.renkan.library.index.ChapterPages
 import app.renkan.library.index.FolderFile
 import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.index.withBlockingCalls
@@ -85,6 +86,35 @@ class AndroidDocuments(private val resolver: ContentResolver, private val stagin
             }
         } finally {
             opened?.close()
+        }
+    }
+
+    /**
+     * Folder pages are opened by the document IDs of one listing. An archive is opened when the
+     * first page is read and kept open for the pages that follow: in place when its descriptor can
+     * seek, and otherwise copied with [staging] and read from the copy, which is deleted when the
+     * archive is closed. Closing the pages closes the archive. So does a page read that is
+     * interrupted, and the next read then opens it again, copying it again when it cannot be read in
+     * place.
+     */
+    override suspend fun openPages(reference: String, grant: String?, isFolder: Boolean, indexer: LocalChapterIndexer): ChapterPages {
+        val document = locate(reference, grant, isFolder) ?: throw FileNotFoundException("$reference can no longer be opened.")
+        if (isFolder) return indexer.folderPages(DocumentFolder(document))
+        val uri = openUri(reference, grant)
+        return indexer.archivePages {
+            // Kept outside the call, so a descriptor opened just as the caller is cancelled is still closed.
+            var opened: ParcelFileDescriptor? = null
+            try {
+                withBlockingCalls { calls -> opened = openDescriptor(uri, calls) }
+                val descriptor = opened!!
+                if (descriptor.statSize >= 0) {
+                    ParcelFileDescriptor.AutoCloseInputStream(descriptor).channel.also { opened = null }
+                } else {
+                    staging.stagedChannel { ParcelFileDescriptor.AutoCloseInputStream(descriptor).also { opened = null } }
+                }
+            } finally {
+                opened?.close()
+            }
         }
     }
 

@@ -33,6 +33,14 @@ internal class PageImageCheck(private val limits: ChapterIndexLimits) {
         Done,
     }
 
+    /**
+     * Bytes a decoder may need for the whole image, whatever region it decodes: 0 for images it can
+     * decode row by row, and an upper estimate for an interlaced PNG or a progressive JPEG, whose
+     * later passes refine rows decoded before. Set once the header was read.
+     */
+    var wholeImageBytes = 0L
+        private set
+
     private var state = State.Sniff
     private var failure: PageFailure? = null
     private var valid: PageImageResult.Valid? = null
@@ -177,6 +185,9 @@ internal class PageImageCheck(private val limits: ChapterIndexLimits) {
             return fail(DamagedImage)
         }
         dimensions(width, height)
+        if (failure == null && header[12].toInt() == 1) {
+            wholeImageBytes = width * height * (if (bitDepth == 16) 8 else 4)
+        }
     }
 
     private fun jpegMarker(byte: Int) {
@@ -220,6 +231,10 @@ internal class PageImageCheck(private val limits: ChapterIndexLimits) {
             val width = segmentStart.uint16(3)
             if (width == 0 || height == 0) return fail(DamagedImage)
             dimensions(width.toLong(), height.toLong())
+            if (failure == null && marker in PROGRESSIVE_FRAMES) {
+                // Two bytes for each coefficient of every 8 × 8 block of every component.
+                wholeImageBytes = (width + 7L) / 8 * ((height + 7L) / 8) * 64 * 2 * frameComponents
+            }
         } else if (marker == SOS) {
             // The count, a selector and tables for each of at most four components, then three bytes.
             val components = if (dataLength >= 1) segmentStart[0].toInt() and 0xFF else 0
@@ -257,6 +272,7 @@ internal class PageImageCheck(private val limits: ChapterIndexLimits) {
     private companion object {
         val PNG_SIGNATURE = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10)
         const val SOS = 0xDA
+        val PROGRESSIVE_FRAMES = setOf(0xC2, 0xC6, 0xCA, 0xCE)
         const val MAX_SCAN_COMPONENTS = 4
     }
 }

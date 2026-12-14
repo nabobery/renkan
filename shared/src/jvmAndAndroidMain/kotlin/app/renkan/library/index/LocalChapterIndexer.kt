@@ -86,6 +86,20 @@ class LocalChapterIndexer(val limits: ChapterIndexLimits = ChapterIndexLimits())
         }
     }
 
+    /**
+     * The pages of an archive, read again one at a time while a reader shows them. The archive is
+     * opened with [openArchive], on an IO thread, on the first read and stays open until the result
+     * is closed, or until a read is cancelled while it reads the archive, when the next read opens
+     * it again.
+     */
+    fun archivePages(openArchive: suspend () -> SeekableByteChannel): ChapterPages = ArchivePages(limits, openArchive)
+
+    /** The page files of [folder], reached as in [indexFolder], read again one at a time. */
+    fun folderPages(folder: Path): ChapterPages = FolderPages(limits, folder)
+
+    /** The page files of a folder a document provider lists, which is listed once on the first read. */
+    fun folderPages(folder: ChapterFolder): ChapterPages = DocumentFolderPages(limits, folder)
+
     private suspend fun <T> withArchive(openArchive: () -> SeekableByteChannel, block: (ChapterSource, () -> Unit) -> T): T =
         onIo { reads ->
             reads.guard(openArchive()).use { channel ->
@@ -131,11 +145,11 @@ internal class ChapterScan(private val limits: ChapterIndexLimits, private val c
             ?.takeIf { (it.declaredBytes ?: 0) <= limits.maxMetadataBytes }
             ?.also { entry -> entry.declaredBytes?.let { budget.admit(entry.name, it) } }
         val publicationDate = metadata?.let { entry ->
-            val content = read(source, entry, budget, keepBytes = true, checkImage = false, unknownSizeLimit = null)
+            val content = read(source, entry, budget, keepBytes = true, image = null, unknownSizeLimit = null)
             content.bytes?.takeIf { content.failure == null }?.let(ComicInfoXml::publicationDate)
         }
         val pages = pageEntries.map { entry ->
-            val content = read(source, entry, budget, keepBytes = false, checkImage = true, unknownSizeLimit = limits.maxEntryBytes.toLong())
+            val content = read(source, entry, budget, keepBytes = false, image = PageImageCheck(limits), unknownSizeLimit = limits.maxEntryBytes.toLong())
             val image = (content.image as? PageImageResult.Valid)?.takeIf { content.failure == null }
             IndexedPage(entry.name, entry.ordinal, content.byteCount, content.sha256, image?.format, image?.width, image?.height, content.failure)
         }
@@ -143,13 +157,29 @@ internal class ChapterScan(private val limits: ChapterIndexLimits, private val c
     }
 
     fun readPage(entry: SourceEntry, source: ChapterSource, expectedSha256: String?): ByteArray {
+        val sink = ByteArraySink()
+        readPage(entry, source, expectedSha256, sink)
+        return sink.bytes()
+    }
+
+    /**
+     * Streams the page [entry] into [sink] through the checks indexing made, and returns what the
+     * image check found. [sink] receives no byte past the entry's recorded size, or past
+     * [ChapterIndexLimits.maxEntryBytes] when it has none.
+     *
+     * @throws ChapterChangedException when the bytes no longer match [expectedSha256].
+     * @throws PageReadException when the page fails a check.
+     */
+    fun readPage(entry: SourceEntry, source: ChapterSource, expectedSha256: String?, sink: PageSink): CheckedImage {
         val budget = ReadBudget(limits).apply { entry.declaredBytes?.let { admit(entry.name, it) } }
-        val content = read(source, entry, budget, keepBytes = true, checkImage = true, unknownSizeLimit = limits.maxEntryBytes.toLong())
+        val check = PageImageCheck(limits)
+        val content = read(source, entry, budget, keepBytes = false, image = check, unknownSizeLimit = limits.maxEntryBytes.toLong(), sink = sink)
         if (expectedSha256 != null && content.sha256 != null && content.sha256 != expectedSha256) {
             throw ChapterChangedException("The bytes of ${entry.name} changed since it was indexed.")
         }
         content.failure?.let { throw PageReadException(it) }
-        return content.bytes ?: ByteArray(0)
+        val image = content.image as PageImageResult.Valid
+        return CheckedImage(image.format, image.width, image.height, content.byteCount, check.wholeImageBytes)
     }
 
     /**
@@ -159,25 +189,26 @@ internal class ChapterScan(private val limits: ChapterIndexLimits, private val c
      * its end. When it has more than [unknownSizeLimit] bytes, reading stops one byte past that
      * limit, and the chapter fails with [ContainerProblem.EntryTooLarge]. Without such a limit, as
      * for metadata, which is ignored when too large, it stops past [ChapterIndexLimits.maxMetadataBytes]
-     * and the entry is reported unreadable.
+     * and the entry is reported unreadable. [sink], when given, receives the bytes kept.
      */
     private fun read(
         source: ChapterSource,
         entry: SourceEntry,
         budget: ReadBudget,
         keepBytes: Boolean,
-        checkImage: Boolean,
+        image: PageImageCheck?,
         unknownSizeLimit: Long?,
+        sink: PageSink? = null,
     ): Content {
         val declared = entry.declaredBytes
         val maxBytes = declared ?: unknownSizeLimit ?: limits.maxMetadataBytes.toLong()
         val crc = CRC32()
         val digest = MessageDigest.getInstance("SHA-256")
-        val image = if (checkImage) PageImageCheck(limits) else null
         val exact = if (keepBytes && declared != null) ByteArray(declared.toInt()) else null
         val growing = if (keepBytes && declared == null) ByteArrayOutputStream() else null
         val buffer = ByteArray(BUFFER_SIZE)
         var count = 0L
+        sink?.begin(declared)
         try {
             source.open(entry).use { input ->
                 while (count <= maxBytes) {
@@ -191,6 +222,7 @@ internal class ChapterScan(private val limits: ChapterIndexLimits, private val c
                         image?.update(buffer, 0, read)
                         exact?.let { buffer.copyInto(it, count.toInt(), 0, read) }
                         growing?.write(buffer, 0, read)
+                        sink?.write(buffer, 0, read)
                     }
                     count += read
                 }

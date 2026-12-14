@@ -3,15 +3,19 @@ package app.renkan.android
 import android.app.Application
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
+import app.renkan.reader.AndroidPageImaging
+import app.renkan.reader.PageReading
+import app.renkan.reader.ReaderLimits
+import app.renkan.reader.ReaderResources
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 
 /**
- * Holds the library for the whole process, so imports continue across activity recreation. The
- * library and staged copies live in the app's no-backup directory, because file grants only work on
- * this device.
+ * Holds the library for the whole process, so imports and an open chapter continue across activity
+ * recreation. The library, staged copies and pages kept for reading live in the app's no-backup
+ * directory, because file grants only work on this device.
  */
 class RenkanApplication : Application() {
 
@@ -31,6 +35,10 @@ class RenkanApplication : Application() {
             picker = picker,
             grants = AndroidGrants(contentResolver),
             scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            reading = PageReading(
+                ReaderResources(ReaderLimits.Android, ArchiveStaging(File(data, "pages").toPath(), MAX_STAGED_BYTES)),
+                AndroidPageImaging(),
+            ),
         )
     }
 

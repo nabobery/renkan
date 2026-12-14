@@ -28,7 +28,7 @@ The Gradle wrapper pins Gradle 9.6.1 and checks the distribution's SHA-256 check
 | Package the desktop app as an app bundle on macOS or an app folder on Windows | `./gradlew :desktopApp:createDistributable` | `desktopApp/build/compose/binaries/main/app/` |
 | Package the desktop app as a Windows installer, on Windows | `./gradlew :desktopApp:packageMsi` | `desktopApp/build/compose/binaries/main/msi/` |
 
-Tests that open the bundled SQLite library live in `shared/src/jvmAndIosTest` and run on the JVM and the iOS simulator. The Android host test JVM cannot load the library's Android native code, so they are not part of `testAndroidHostTest`. Tests for indexing chapter archives and folders, for staging copies of files that cannot be read in place, and for matching system picker results to picks live in `shared/src/jvmAndAndroidTest` and run on the JVM and the Android host. Tests of the desktop file access, and tests that add, rescan and relink real files through it and an on-disk library, live in `shared/src/jvmTest`. Some of them create symbolic links and, except on Windows, a named pipe.
+Tests that open the bundled SQLite library live in `shared/src/jvmAndIosTest` and run on the JVM and the iOS simulator. The Android host test JVM cannot load the library's Android native code, so they are not part of `testAndroidHostTest`. Tests for indexing chapter archives and folders, for staging copies of files that cannot be read in place, and for matching system picker results to picks live in `shared/src/jvmAndAndroidTest` and run on the JVM and the Android host. Reading tests that need no decoder, such as page access, private page copies and the shared memory budgets, also live there. Tests of the desktop file access, tests that add, rescan, relink and read real files through it and an on-disk library, the reading session and screen tests, and the desktop decoder tests live in `shared/src/jvmTest`. Some of them create symbolic links and, except on Windows, a named pipe. One starts a child JVM with a 40 MB heap to check that a 1200 × 30000 page is decoded in bands. Android's region decoder cannot run on the host JVM, so these tests do not cover Android page decoding.
 
 Run each task once with network access to cache its dependencies. Then repeat the same tasks with `--offline`.
 
@@ -43,6 +43,27 @@ Android and desktop support **Add CBZ file** and **Add folder**. The iPhone and 
 
 Renkan asks before updating changed pages. Choosing **Keep current** cancels the entire import, including any new chapters in the selection. If a provider is still listing a folder, wait for it to finish and try again. Renkan refuses a folder when it or a subfolder it checks exceeds 10,000 entries. Desktop listings count links and special files toward that limit and skip them during import.
 
+### Reading
+
+Choose a chapter in the library to read it. Pages appear in one column, scaled to the window's width. Drag, use the mouse wheel, or press Page Up, Page Down, Space or the arrow keys to move through it. The back arrow, Escape or the Android Back gesture returns to the library.
+
+- Renkan saves where you stopped once scrolling comes to rest, along with the furthest point you reached. Opening, resizing or restoring a chapter never changes the saved place.
+- A chapter opens where you stopped, without showing the first page first.
+- After **Rescan** or **Relink** updates a chapter, its saved place moves to the page with the same image. If no page has the same image, the chapter opens at its first page. A page's name or position alone never carries the place.
+- If the library updates a chapter while it is open, Renkan stops saving its place and says so. Go back and open it again.
+- Each page is read from the chapter again and checked against the library before it is shown. A page that changed, could not be read when it was added, or was added before Renkan checked page contents shows a message in its place. **Rescan** updates such chapters.
+- Renkan decodes only bands of a page near the view, never a whole tall page at once. Pages that do not fit in memory are kept in a private temporary file while the chapter is open and deleted when it closes or at the next start.
+
+Reading uses fixed limits for the whole app, whichever chapter is open:
+
+| Limit | Android | Desktop |
+| --- | --- | --- |
+| Pages open for decoding at once | 2 | 3 |
+| Page files kept in memory | 48 MB in total, at most 32 MB per page | 96 MB in total, at most 64 MB per page |
+| Decoded pixels, including work in progress | 64 MB | 128 MB |
+
+On a very large window, pages may be decoded at half the window's width or less, so that the visible part fits the decoded-pixel limit. A page whose decoding needs more memory than that limit, such as a very large interlaced PNG or progressive JPEG, shows a message instead. Renkan does not yet apply EXIF orientation to JPEG pages.
+
 ### Recovering access
 
 **Rescan** checks the contents of each chapter, even if the provider reports no file size. If Renkan cannot open a chapter, it keeps the library entry and offers **Relink**. Choose the new file or folder. Renkan asks for confirmation if the pages differ or it cannot verify a match. Chapters with unreadable page contents show **Not fully checked**.
@@ -51,16 +72,18 @@ Renkan usually skips unreadable chapters. If skipping a chapter would split a se
 
 On desktop, Renkan can detect a missing chapter by its saved path directly inside the selected folder. A missing chapter in the same series does not block adding the others. Android document IDs do not reliably identify the parent of a missing file, so Android checks only entries the provider lists.
 
-If the library database cannot be opened, the add buttons stay disabled. This can happen when a newer version of Renkan wrote the database.
+If the library database cannot be opened, the add buttons stay disabled. This can happen when a newer version of Renkan wrote the database. Opening the library upgrades its database in place, keeping every chapter. A database upgraded this way cannot be opened by an earlier version of Renkan.
 
 ### Storage and permissions
 
 | Platform | Library location | File access |
 | --- | --- | --- |
-| Android | `library.db` in the app's no-backup directory | The system picker grants read access to selected documents and folders. Renkan releases a grant when no chapter needs it. Archives that cannot be read in place use a temporary copy in `staging`. |
+| Android | `library.db` in the app's no-backup directory | The system picker grants read access to selected documents and folders. Renkan releases a grant when no chapter needs it. Archives that cannot be read in place use a temporary copy in `staging`. Reading such a chapter copies it when the first page is read and reuses the copy for the pages that follow. If reading a page is interrupted, the copy is deleted and the next page read copies the archive again. Pages kept in files while reading go to `pages`. |
 | macOS | `~/Library/Application Support/Renkan/library.db` | The unsandboxed app reads selected paths directly. It checks the folder identity before and after opening each page. |
 | Windows | `%LOCALAPPDATA%\Renkan\library.db` | The Swing chooser selects folders. If Java provides no file identity, the app cannot distinguish a replacement directory at the same path. |
 | Linux | `$XDG_DATA_HOME/renkan/library.db` or `~/.local/share/renkan/library.db` | Where supported, the app opens pages relative to the directory handle it used for listing. |
+
+On desktop, pages kept in files while reading go to `pages` next to `library.db`. Desktop pages are decoded with the Java runtime's image readers, so the packaged runtime must include the `java.desktop` module, which the default Compose packaging already does.
 
 Desktop imports check that each page is still a regular file immediately before opening it. These checks reduce the risk of a file or directory changing between inspection and use. A replacement can still occur in that interval. If a saved path now goes through a symbolic link, use **Relink** to choose the intended location.
 

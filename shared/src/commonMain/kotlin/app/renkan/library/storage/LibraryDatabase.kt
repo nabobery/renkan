@@ -22,6 +22,9 @@ interface LibraryReader {
 
     /** The binding of a chapter's file, or null when the chapter has none. */
     fun chapterBinding(chapterId: ChapterId): LocalFileBinding?
+
+    /** What the library remembers of reading [chapterId], with generation 0 and nothing else for an unread chapter. */
+    fun readingProgress(chapterId: ChapterId): ReadingProgress
 }
 
 interface LibraryWriter : LibraryReader {
@@ -53,6 +56,18 @@ interface LibraryWriter : LibraryReader {
      *   the pages differ and [ChapterRelink.allowNewRevision] is not set.
      */
     fun relinkChapter(relink: ChapterRelink): ChapterImportResult
+
+    /**
+     * Stores [update] as the chapter's reading position and moves its furthest point to the
+     * position when that lies farther in reading order. A furthest point in an earlier revision
+     * is first carried to the same page of the current one as [ManifestRevision.carry] does, and
+     * dropped when it has no match there. Returns the progress afterwards.
+     *
+     * @throws LibraryStaleStateException when the chapter's current revision is not
+     *   [ReadingPositionUpdate.revisionId], its generation is not [ReadingPositionUpdate.generation],
+     *   or the position names a page outside that revision. Nothing is stored then.
+     */
+    fun saveReadingPosition(update: ReadingPositionUpdate): ReadingProgress
 }
 
 /**

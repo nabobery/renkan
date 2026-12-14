@@ -5,6 +5,7 @@ import app.renkan.library.index.ContainerProblem.TotalTooLarge
 import app.renkan.library.storage.LocalChapterImport
 import app.renkan.library.storage.LocalPageImport
 import app.renkan.library.storage.PageFailure
+import app.renkan.library.storage.PageSize
 import app.renkan.library.storage.PublicationDate
 import kotlin.time.Instant
 
@@ -43,7 +44,7 @@ data class ChapterIndex(
             fileReference = fileReference,
             number = number,
             translation = translation,
-            pages = pages.map { LocalPageImport(it.entryName, it.sourceOrdinal, it.contentSha256, it.failure) },
+            pages = pages.map { LocalPageImport(it.entryName, it.sourceOrdinal, it.contentSha256, it.failure, it.size()) },
             publicationDate = publicationDate,
             fileModifiedAt = fileModifiedAt,
         )
@@ -64,6 +65,12 @@ data class IndexedPage(
     val height: Int?,
     val failure: PageFailure?,
 )
+
+/** The size of a page that was read completely and passed its checks. */
+private fun IndexedPage.size(): PageSize? {
+    if (failure != null || contentSha256 == null || width == null || height == null || byteCount <= 0) return null
+    return PageSize(width, height, byteCount)
+}
 
 /** Why a chapter file or folder cannot be indexed or opened. None of its pages may enter the library. */
 enum class ContainerProblem {

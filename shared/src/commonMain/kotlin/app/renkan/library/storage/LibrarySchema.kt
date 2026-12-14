@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 3
+    const val VERSION = 4
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -102,6 +102,33 @@ internal object LibrarySchema {
             "ALTER TABLE local_file_binding ADD COLUMN display_name TEXT CHECK (display_name <> '')",
             "ALTER TABLE local_file_binding ADD COLUMN kind TEXT CHECK (kind IN ('archive', 'folder'))",
             "CREATE INDEX local_file_binding_grant ON local_file_binding (grant_reference)",
+        ),
+        // Image sizes of pages, and where reading each chapter stopped. Progress refers to pages of
+        // one manifest revision. The generation stays when a later reset clears the rest.
+        listOf(
+            "ALTER TABLE page ADD COLUMN width INTEGER CHECK (width > 0)",
+            "ALTER TABLE page ADD COLUMN height INTEGER CHECK (height > 0)",
+            "ALTER TABLE page ADD COLUMN byte_count INTEGER CHECK (byte_count > 0)",
+            """
+            CREATE TABLE reading_progress (
+                chapter_id TEXT NOT NULL PRIMARY KEY REFERENCES chapter (id),
+                generation INTEGER NOT NULL CHECK (generation >= 0),
+                manifest_revision_id TEXT REFERENCES manifest_revision (id),
+                page_id TEXT REFERENCES page (id),
+                page_offset REAL CHECK (page_offset >= 0 AND page_offset < 1),
+                mode TEXT CHECK (mode <> ''),
+                direction TEXT CHECK (direction <> ''),
+                furthest_page_id TEXT REFERENCES page (id),
+                furthest_offset REAL CHECK (furthest_offset >= 0 AND furthest_offset < 1),
+                CHECK ((page_id IS NULL) = (page_offset IS NULL) AND (page_id IS NULL) = (mode IS NULL)
+                    AND (page_id IS NULL) = (direction IS NULL)),
+                CHECK ((furthest_page_id IS NULL) = (furthest_offset IS NULL)),
+                CHECK (manifest_revision_id IS NOT NULL OR (page_id IS NULL AND furthest_page_id IS NULL))
+            ) STRICT
+            """,
+            "CREATE INDEX reading_progress_page ON reading_progress (page_id)",
+            "CREATE INDEX reading_progress_furthest_page ON reading_progress (furthest_page_id)",
+            "CREATE INDEX reading_progress_revision ON reading_progress (manifest_revision_id)",
         ),
     )
 

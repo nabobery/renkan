@@ -1,6 +1,12 @@
 package app.renkan.desktop
 
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
@@ -8,16 +14,23 @@ import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import app.renkan.library.LibraryController
+import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
+import app.renkan.reader.DesktopPageImaging
+import app.renkan.reader.PageReading
+import app.renkan.reader.ReaderLimits
+import app.renkan.reader.ReaderResources
 import app.renkan.ui.RenkanApp
 import app.renkan.ui.RenkanLogo
+import java.awt.Desktop
 import java.awt.Dimension
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 fun main() {
     val data = Files.createDirectories(dataDirectory())
@@ -28,10 +41,34 @@ fun main() {
         picker = picker,
         grants = NoGrants,
         scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+        reading = PageReading(
+            ReaderResources(ReaderLimits.Desktop, ArchiveStaging(data.resolve("pages"), MAX_PAGE_COPY_BYTES)),
+            DesktopPageImaging(),
+        ),
     )
     application {
+        val interfaceScope = rememberCoroutineScope()
+        var quitting by remember { mutableStateOf(false) }
+        // Quitting closes the library first, so the last settled place is saved, without blocking the window.
+        val quit = {
+            if (!quitting) {
+                quitting = true
+                interfaceScope.launch {
+                    library.closeInBackground().join()
+                    exitApplication()
+                }
+            }
+        }
+        DisposableEffect(Unit) {
+            val desktop = if (Desktop.isDesktopSupported()) Desktop.getDesktop().takeIf { it.isSupported(Desktop.Action.APP_QUIT_HANDLER) } else null
+            desktop?.setQuitHandler { _, response ->
+                response.cancelQuit()
+                quit()
+            }
+            onDispose { desktop?.setQuitHandler(null) }
+        }
         Window(
-            onCloseRequest = ::exitApplication,
+            onCloseRequest = quit,
             state = rememberWindowState(size = DpSize(960.dp, 720.dp)),
             title = "Renkan",
             icon = rememberVectorPainter(RenkanLogo),
@@ -44,6 +81,9 @@ fun main() {
         }
     }
 }
+
+/** The most a page kept in a private file for reading may hold, which the page checks bound further. */
+private const val MAX_PAGE_COPY_BYTES = 2L * 1024 * 1024 * 1024
 
 /** Where this user's library lives: the platform's per-user application data directory. */
 private fun dataDirectory(): Path {

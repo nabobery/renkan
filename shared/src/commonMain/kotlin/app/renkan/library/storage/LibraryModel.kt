@@ -109,18 +109,32 @@ data class LocalChapterImport(
  * [sourceOrdinal] is the entry's zero-based position in the archive's central directory or in the
  * folder's listing sorted by name, independent of reading order. [contentSha256] is the SHA-256 of
  * the entry's expanded bytes in lowercase hexadecimal, or null when they could not be read
- * completely. A page with a [failure] keeps its place so it can be retried.
+ * completely. A page with a [failure] keeps its place so it can be retried. [size] describes the
+ * image when it was read completely and passed its checks.
  */
 data class LocalPageImport(
     val entryName: String,
     val sourceOrdinal: Int,
     val contentSha256: String? = null,
     val failure: PageFailure? = null,
+    val size: PageSize? = null,
 ) {
     init {
         require(entryName.isNotEmpty()) { "A page entry name cannot be empty." }
         require(sourceOrdinal >= 0) { "A source ordinal cannot be negative." }
         require(contentSha256 == null || contentSha256.isSha256Hex()) { "A content digest must be 64 lowercase hex digits." }
+        require(size == null || (contentSha256 != null && failure == null)) { "Only a page that was read and checked has a size." }
+    }
+}
+
+/**
+ * The pixel dimensions of a page image as its file stores them, before any orientation is applied,
+ * and the number of bytes the file has. Pages indexed before the library kept them have none.
+ */
+data class PageSize(val width: Int, val height: Int, val byteCount: Long) {
+    init {
+        require(width > 0 && height > 0) { "A page needs a positive width and height." }
+        require(byteCount > 0) { "A page image has at least one byte." }
     }
 }
 
@@ -259,8 +273,8 @@ internal fun ManifestRevision.hasContentOf(chapter: LocalChapterImport): Boolean
 
 /**
  * A page entry of one manifest revision. [ordinal] is its zero-based position in reading order.
- * [sourceOrdinal], [contentSha256] and [failure] are as in [LocalPageImport]. Pages recorded
- * before the library kept them have no source ordinal or digest.
+ * [sourceOrdinal], [contentSha256], [failure] and [size] are as in [LocalPageImport]. Pages
+ * recorded before the library kept them have no source ordinal, digest or size.
  */
 data class PageReference(
     val id: PageId,
@@ -269,6 +283,7 @@ data class PageReference(
     val sourceOrdinal: Int?,
     val contentSha256: String?,
     val failure: PageFailure?,
+    val size: PageSize? = null,
 )
 
 /**
