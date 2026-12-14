@@ -5,6 +5,7 @@ import androidx.sqlite.execSQL
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 class LibrarySchemaTest {
 
@@ -97,6 +98,39 @@ class LibrarySchemaTest {
             assertEquals(0, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("PRAGMA application_id"))
         }
+    }
+
+    @Test
+    fun schemaRejectsInvalidIndexedMetadata() = libraryTest { path ->
+        withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
+        val digest = "0".repeat(64)
+        val validRows = listOf(
+            "INSERT INTO manifest_revision (id, chapter_id, revision, publication_date) SELECT 'r1', min(chapter_id), 90, '2003-02-05' FROM manifest_revision",
+            "INSERT INTO page (id, manifest_revision_id, ordinal, entry_name, source_ordinal, content_sha256, failure) VALUES ('p1', 'r1', 0, 'a.png', 0, '$digest', NULL)",
+            "INSERT INTO page (id, manifest_revision_id, ordinal, entry_name, source_ordinal, content_sha256, failure) VALUES ('p2', 'r1', 1, 'b.png', 1, NULL, 'unreadable_data')",
+        )
+        val invalidRows = mapOf(
+            "publication date that is not a date" to
+                "INSERT INTO manifest_revision (id, chapter_id, revision, publication_date) SELECT 'r2', chapter_id, 91, 'x' FROM manifest_revision WHERE id = 'r1'",
+            "digest one character short" to
+                "INSERT INTO page (id, manifest_revision_id, ordinal, entry_name, content_sha256) VALUES ('p3', 'r1', 10, 'c.png', '${digest.drop(1)}')",
+            "empty failure" to
+                "INSERT INTO page (id, manifest_revision_id, ordinal, entry_name, failure) VALUES ('p4', 'r1', 11, 'd.png', '')",
+            "negative source ordinal" to
+                "INSERT INTO page (id, manifest_revision_id, ordinal, entry_name, source_ordinal) VALUES ('p5', 'r1', 12, 'e.png', -1)",
+            "duplicate source ordinal" to
+                "INSERT INTO page (id, manifest_revision_id, ordinal, entry_name, source_ordinal) VALUES ('p6', 'r1', 13, 'f.png', 0)",
+        )
+
+        withRawConnection(path) { connection ->
+            connection.execSQL("PRAGMA foreign_keys = ON")
+            validRows.forEach(connection::execSQL)
+            for ((case, sql) in invalidRows) {
+                val failure = assertFailsWith<SQLiteException>(case) { connection.execSQL(sql) }
+                assertTrue("constraint failed" in failure.message.orEmpty(), "$case: ${failure.message}")
+            }
+        }
+        assertEquals(emptyList(), integrityProblems(path))
     }
 
     @Test
