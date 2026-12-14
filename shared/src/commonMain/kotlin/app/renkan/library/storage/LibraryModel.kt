@@ -317,4 +317,7 @@ class LibraryImportConflictException(message: String) : Exception(message)
  * The library no longer matches what the caller read before deciding on a write. The write rolls
  * back, even when its block catches this exception.
  */
-class LibraryStaleStateException(message: String) : Exception(message)
+open class LibraryStaleStateException(message: String) : Exception(message)
+
+/** The chapter's reading state was started over since the caller read its generation. */
+class ReadingStateResetException(message: String) : LibraryStaleStateException(message)

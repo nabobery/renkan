@@ -1,15 +1,78 @@
 package app.renkan.library.index
 
 /**
- * Builds image files whose structure is valid without encoding real pixels. The checks under test
- * never decode pixel data, so compressed image data can be arbitrary bytes.
+ * Builds image files whose structure is valid. A PNG holds black pixels in a complete zlib stream,
+ * so reading it for display accepts it. JPEG scans hold arbitrary bytes, since no check under test
+ * decodes them.
  */
 object TestImages {
 
     private val pngSignature = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10)
 
-    fun png(width: Long, height: Long, label: String = "page"): ByteArray =
-        pngSignature + ihdr(width, height) + chunk("IDAT", label.encodeToByteArray()) + chunk("IEND", ByteArray(0))
+    /** Uncompressed image data beyond this size is not generated, as for images refused by their size. */
+    private const val MAX_IMAGE_DATA = 1L shl 28
+
+    /**
+     * An 8-bit RGBA PNG of [width] × [height] black pixels. [label] is kept in a text chunk, so
+     * different labels give different files. An image whose data would exceed [MAX_IMAGE_DATA]
+     * holds placeholder bytes instead, which only checks of its header accept.
+     */
+    fun png(width: Long, height: Long, label: String = "page"): ByteArray {
+        val rawBytes = height * (1 + width * 4)
+        val data = if (rawBytes <= MAX_IMAGE_DATA) zlibOfZeros(rawBytes) else label.encodeToByteArray()
+        return pngSignature + ihdr(width, height) + chunk("tEXt", "Label".encodeToByteArray() + byteArrayOf(0) + label.encodeToByteArray()) +
+            chunk("IDAT", data) + chunk("IEND", ByteArray(0))
+    }
+
+    /**
+     * A zlib stream of [count] zero bytes: one fixed-Huffman block of a literal zero, then copies
+     * of the byte before at the longest length, then literals for the rest.
+     */
+    private fun zlibOfZeros(count: Long): ByteArray {
+        val bits = BitWriter()
+        bits.write(1, 1)
+        bits.write(1, 2)
+        var left = count
+        if (left > 0) {
+            bits.huffman(0b00110000, 8)
+            left--
+        }
+        while (left >= 258) {
+            bits.huffman(0b11000101, 8)
+            bits.huffman(0, 5)
+            left -= 258
+        }
+        repeat(left.toInt()) { bits.huffman(0b00110000, 8) }
+        bits.huffman(0, 7)
+        val adler = ((count % 65521) shl 16) or 1
+        return byteArrayOf(0x78, 0x01) + bits.bytes() + uint32(adler)
+    }
+
+    /** Writes values least significant bit first and Huffman codes most significant bit first, as deflate does. */
+    private class BitWriter {
+        private val output = ArrayList<Byte>()
+        private var current = 0
+        private var used = 0
+
+        fun write(value: Int, count: Int) {
+            for (bit in 0 until count) push(value shr bit and 1)
+        }
+
+        fun huffman(code: Int, length: Int) {
+            for (bit in length - 1 downTo 0) push(code shr bit and 1)
+        }
+
+        private fun push(bit: Int) {
+            current = current or (bit shl used)
+            if (++used == 8) {
+                output.add(current.toByte())
+                current = 0
+                used = 0
+            }
+        }
+
+        fun bytes(): ByteArray = (if (used > 0) output + current.toByte() else output).toByteArray()
+    }
 
     fun ihdr(width: Long, height: Long): ByteArray =
         chunk("IHDR", uint32(width) + uint32(height) + byteArrayOf(8, 6, 0, 0, 0))

@@ -2,9 +2,16 @@ package app.renkan.ui
 
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.hasProgressBarRangeInfo
 import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performMouseInput
@@ -12,6 +19,9 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.v2.runComposeUiTest
+import app.renkan.library.LibraryActivity
+import app.renkan.reader.ReaderAction
+import app.renkan.reader.ReaderProblem
 import app.renkan.reader.ReaderView
 import app.renkan.reader.VisiblePage
 import kotlin.test.Test
@@ -112,5 +122,62 @@ class ReaderScreenTest {
             onNodeWithText("Renkan can't open this chapter's file.").assertIsDisplayed()
         }
         assertEquals(0, reader.scrolls.size)
+    }
+
+    private fun libraryActions(calls: MutableList<String>, activity: LibraryActivity? = null) = ReaderLibraryActions(
+        activity = activity,
+        enabled = activity == null,
+        onRescan = { calls += "rescan" },
+        onRelink = { calls += "relink" },
+        onCancel = { calls += "cancel" },
+    )
+
+    @Test
+    fun problemWithPagesOutsideTheViewOffersWhatCanBeDoneFromTheKeyboardToo() {
+        val problem = ReaderProblem("Page 9: Renkan couldn't read this page.", setOf(ReaderAction.Retry, ReaderAction.Relink, ReaderAction.Rescan))
+        val reader = FakeReader("Ch. 7", showing.copy(notice = null, problem = problem, frame = 5))
+        val calls = mutableListOf<String>()
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}, library = libraryActions(calls)) } }
+
+            onNodeWithText("Page 9: Renkan couldn't read this page.").assertIsDisplayed()
+            onNodeWithText("Retry").performClick()
+            onNodeWithText("Rescan").performClick()
+            onNodeWithText("Relink").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        }
+        assertEquals(1, reader.retries)
+        assertEquals(listOf("rescan", "relink"), calls)
+        assertTrue(5L in reader.frames, "The drawn frame was not reported: ${reader.frames}")
+    }
+
+    @Test
+    fun libraryActionInProgressCanBeCancelledAndHoldsBackOtherLibraryActions() {
+        val problem = ReaderProblem("Renkan can't open this chapter's file.", setOf(ReaderAction.Retry, ReaderAction.Relink, ReaderAction.Rescan))
+        val reader = FakeReader("Ch. 7", showing.copy(notice = null, problem = problem))
+        val calls = mutableListOf<String>()
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = true) { ReaderScreen(reader, onBack = {}, library = libraryActions(calls, LibraryActivity.Checking)) } }
+
+            onNodeWithText("Checking files…").assertIsDisplayed()
+            onNodeWithText("Rescan").assertIsNotEnabled()
+            onNodeWithText("Relink").assertIsNotEnabled()
+            onNodeWithText("Cancel").performClick()
+        }
+        assertEquals(listOf("cancel"), calls)
+    }
+
+    @Test
+    fun chapterThatCannotBeOpenedOffersARetryAndARelink() {
+        val reader = FakeReader("Ch. 7", ReaderView.Failed("Renkan can't open this chapter's file.", setOf(ReaderAction.Retry, ReaderAction.Relink)))
+        val calls = mutableListOf<String>()
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}, library = libraryActions(calls)) } }
+
+            onNodeWithText("Retry").performClick()
+            onNodeWithText("Relink").performClick()
+            onAllNodesWithText("Rescan").assertCountEquals(0)
+        }
+        assertEquals(1, reader.retries)
+        assertEquals(listOf("relink"), calls)
     }
 }

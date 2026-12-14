@@ -17,10 +17,10 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(4, connection.long("PRAGMA user_version"))
+            assertEquals(5, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
-                listOf("chapter", "edition", "local_file_binding", "manifest_revision", "page", "reading_progress", "series"),
+                listOf("chapter", "chapter_completion", "edition", "local_file_binding", "manifest_revision", "page", "reading_progress", "series"),
                 connection.texts("SELECT name FROM pragma_table_list WHERE schema = 'main' AND strict = 1 ORDER BY name"),
             )
         }
@@ -85,16 +85,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 5")
+        rawExecute(path, "PRAGMA user_version = 6")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 5. This build supports version 4.", failure.message)
+        assertEquals("The library uses schema version 6. This build supports version 5.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(5, connection.long("PRAGMA user_version"))
+            assertEquals(6, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 4")
+        rawExecute(path, "PRAGMA user_version = 5")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 

@@ -43,7 +43,8 @@ data class ReadingPosition(val anchor: PageAnchor, val mode: ReadingMode, val di
  * chapter never read. Updates carry the generation they started from, so one from before a reset
  * is refused. [position] is the last settled reading position and [furthest] the farthest point
  * reached in reading order. Both refer to pages of [revisionId], and are null until the person
- * moves through the chapter.
+ * moves through the chapter. [completed] says whether the chapter was read to its end in this
+ * generation. Reading it again, even from the start, keeps it completed until a reset.
  */
 data class ReadingProgress(
     val chapterId: ChapterId,
@@ -51,6 +52,7 @@ data class ReadingProgress(
     val revisionId: ManifestRevisionId?,
     val position: ReadingPosition?,
     val furthest: PageAnchor?,
+    val completed: Boolean = false,
 )
 
 /**
@@ -58,6 +60,8 @@ data class ReadingProgress(
  * started from [generation], and the [furthest] point that session settled at. Both must name
  * pages of that revision. The library keeps the furthest of [furthest], [position] and the
  * furthest point it held, so a session that reads back and forth between saves loses neither.
+ * [completed] records that the session read the chapter to its end. An update without it never
+ * takes a completion away.
  */
 data class ReadingPositionUpdate(
     val chapterId: ChapterId,
@@ -65,6 +69,7 @@ data class ReadingPositionUpdate(
     val revisionId: ManifestRevisionId,
     val position: ReadingPosition,
     val furthest: PageAnchor = position.anchor,
+    val completed: Boolean = false,
 )
 
 /**

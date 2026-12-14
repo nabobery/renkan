@@ -4,6 +4,7 @@ import app.renkan.library.NaturalPageOrder
 import app.renkan.library.index.ContainerProblem.NoPages
 import app.renkan.library.storage.PageFailure
 import app.renkan.library.storage.PageFailure.ChecksumMismatch
+import app.renkan.library.storage.PageFailure.DamagedImage
 import app.renkan.library.storage.PageFailure.UnreadableData
 import java.io.ByteArrayOutputStream
 import java.io.IOException
@@ -164,7 +165,9 @@ internal class ChapterScan(private val limits: ChapterIndexLimits, private val c
 
     /**
      * Streams the page [entry] into [sink] through the checks indexing made, and returns what the
-     * image check found. [sink] receives no byte past the entry's recorded size, or past
+     * image check found. A PNG must also pass [PngStreamCheck] in the same pass, which indexing does
+     * not apply, and which stops once the image check rejects the page, so that check's failure is
+     * reported. [sink] receives no byte past the entry's recorded size, or past
      * [ChapterIndexLimits.maxEntryBytes] when it has none.
      *
      * @throws ChapterChangedException when the bytes no longer match [expectedSha256].
@@ -173,13 +176,16 @@ internal class ChapterScan(private val limits: ChapterIndexLimits, private val c
     fun readPage(entry: SourceEntry, source: ChapterSource, expectedSha256: String?, sink: PageSink): CheckedImage {
         val budget = ReadBudget(limits).apply { entry.declaredBytes?.let { admit(entry.name, it) } }
         val check = PageImageCheck(limits)
-        val content = read(source, entry, budget, keepBytes = false, image = check, unknownSizeLimit = limits.maxEntryBytes.toLong(), sink = sink)
-        if (expectedSha256 != null && content.sha256 != null && content.sha256 != expectedSha256) {
-            throw ChapterChangedException("The bytes of ${entry.name} changed since it was indexed.")
+        PngStreamCheck(limits, checkpoint).use { stream ->
+            val content = read(source, entry, budget, keepBytes = false, image = check, unknownSizeLimit = limits.maxEntryBytes.toLong(), sink = sink, stream = stream)
+            if (expectedSha256 != null && content.sha256 != null && content.sha256 != expectedSha256) {
+                throw ChapterChangedException("The bytes of ${entry.name} changed since it was indexed.")
+            }
+            content.failure?.let { throw PageReadException(it) }
+            val image = content.image as PageImageResult.Valid
+            if (image.format == ImageFormat.Png && stream.problem() != null) throw PageReadException(DamagedImage)
+            return CheckedImage(image.format, image.width, image.height, content.byteCount, check.wholeImageBytes)
         }
-        content.failure?.let { throw PageReadException(it) }
-        val image = content.image as PageImageResult.Valid
-        return CheckedImage(image.format, image.width, image.height, content.byteCount, check.wholeImageBytes)
     }
 
     /**
@@ -199,6 +205,7 @@ internal class ChapterScan(private val limits: ChapterIndexLimits, private val c
         image: PageImageCheck?,
         unknownSizeLimit: Long?,
         sink: PageSink? = null,
+        stream: PngStreamCheck? = null,
     ): Content {
         val declared = entry.declaredBytes
         val maxBytes = declared ?: unknownSizeLimit ?: limits.maxMetadataBytes.toLong()
@@ -220,6 +227,7 @@ internal class ChapterScan(private val limits: ChapterIndexLimits, private val c
                         crc.update(buffer, 0, read)
                         digest.update(buffer, 0, read)
                         image?.update(buffer, 0, read)
+                        if (image?.failed != true) stream?.update(buffer, 0, read)
                         exact?.let { buffer.copyInto(it, count.toInt(), 0, read) }
                         growing?.write(buffer, 0, read)
                         sink?.write(buffer, 0, read)

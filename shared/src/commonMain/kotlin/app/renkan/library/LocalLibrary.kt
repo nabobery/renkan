@@ -61,13 +61,17 @@ data class LibraryEdition(
     val chapters: List<LibraryChapter>,
 )
 
-/** [failedPages] counts pages of the current revision that cannot be shown. */
+/**
+ * [failedPages] counts pages of the current revision that cannot be shown. [read] says the chapter
+ * was read to its end since its reading progress last started over.
+ */
 data class LibraryChapter(
     val id: ChapterId,
     val title: String,
     val pageCount: Int,
     val failedPages: Int,
     val availability: ChapterAvailability,
+    val read: Boolean = false,
 )
 
 enum class ChapterAvailability {

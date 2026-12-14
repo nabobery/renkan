@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 4
+    const val VERSION = 5
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -129,6 +129,20 @@ internal object LibrarySchema {
             "CREATE INDEX reading_progress_page ON reading_progress (page_id)",
             "CREATE INDEX reading_progress_furthest_page ON reading_progress (furthest_page_id)",
             "CREATE INDEX reading_progress_revision ON reading_progress (manifest_revision_id)",
+        ),
+        // Chapters read to their end: at most one row per chapter and reading generation, naming the
+        // revision that was read. Starting a chapter over begins a generation without one and keeps
+        // the rows of earlier generations.
+        listOf(
+            """
+            CREATE TABLE chapter_completion (
+                chapter_id TEXT NOT NULL REFERENCES chapter (id),
+                generation INTEGER NOT NULL CHECK (generation >= 0),
+                manifest_revision_id TEXT NOT NULL REFERENCES manifest_revision (id),
+                PRIMARY KEY (chapter_id, generation)
+            ) STRICT
+            """,
+            "CREATE INDEX chapter_completion_revision ON chapter_completion (manifest_revision_id)",
         ),
     )
 

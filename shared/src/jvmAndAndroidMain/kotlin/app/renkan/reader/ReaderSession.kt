@@ -13,6 +13,7 @@ import app.renkan.library.storage.ReadingDirection
 import app.renkan.library.storage.ReadingMode
 import app.renkan.library.storage.ReadingPosition
 import app.renkan.library.storage.ReadingPositionUpdate
+import app.renkan.library.storage.ReadingStateResetException
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -32,12 +33,14 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /**
- * What opening a chapter found: its current [revision], the [start] to restore in it, and its
- * [pages]. Saves carry [generation] and the revision, so the library refuses them once either is
- * out of date.
+ * What opening a chapter found: its current [revision], the [start] to restore in it, its [pages],
+ * and whether it was [completed] in this [generation]. Saves carry the generation and the revision,
+ * so the library refuses them once either is out of date.
  */
 internal class LoadedChapter(
     val chapterId: ChapterId,
@@ -45,6 +48,7 @@ internal class LoadedChapter(
     val revision: ManifestRevision,
     val start: PageAnchor?,
     val pages: ChapterPages,
+    val completed: Boolean = false,
 )
 
 /** The library cannot reach a chapter's file or folder. */
@@ -68,9 +72,23 @@ internal class ChapterUnavailableException(message: String) : IOException(messag
  * show. A page that cannot fit that way says it is too large instead. Whenever the bands the view
  * needs change while a band waits, including when a band decoded ahead comes into view, the wait
  * is checked again in the same way.
+ *
+ * Every page read and band decoded is evidence for [ChapterCompletion], counted only for the
+ * attempt it started in. The chapter's end is drawn by a frame that shows every band the view needs
+ * from every visible page, without a failure, down to the last band of the last page. Once a frame
+ * the person brought to the end draws it, pages without evidence are read and decoded one at a
+ * time, and only while the person stays at the end: each holds one decoder slot and waits for pixel
+ * room only beside the bands the view needs. A page that cannot fit there fails with a Retry, and
+ * the others are still checked. Checks never overlap, even while a cancelled one finishes a decode.
+ * A chapter loaded as completed is not checked again. The completion is saved with the place, and
+ * every later save keeps it. A failed page stays failed until [retry], which looks the chapter up
+ * again, and reads failed pages and the rows that failed again. Once saving stops because the
+ * library holds other pages or progress started over, only opening the chapter again helps, so no
+ * action is offered.
  */
 class ReaderSession internal constructor(
     override val title: String,
+    override val chapterId: ChapterId,
     private val resources: ReaderResources,
     private val imaging: PageImaging,
     scope: CoroutineScope,
@@ -83,6 +101,10 @@ class ReaderSession internal constructor(
 
     private val job = SupervisorJob(scope.coroutineContext[Job])
     private val work = CoroutineScope(scope.coroutineContext + job)
+
+    /** Reading, checking and decoding pages, which a retry stops and waits for before replacing the pages. */
+    private val pageJob = SupervisorJob(job)
+    private val pageWork = CoroutineScope(scope.coroutineContext + pageJob)
 
     // Everything below is guarded by lock.
     private val lock = Any()
@@ -99,6 +121,45 @@ class ReaderSession internal constructor(
     private var saving = true
     private var closed = false
     private val pages = HashMap<Int, PageWork>()
+    private var completion: ChapterCompletion? = null
+
+    /** Why pages failed in their current attempt, for pages the library recorded as readable. */
+    private val failures = HashMap<Int, PageProblem>()
+
+    /** Why a retry could not look the chapter up, until one succeeds. */
+    private var unreachable: PageProblem? = null
+
+    /** The person's own input brought the view to the end of the chapter, and it stayed there. */
+    private var arrived = false
+
+    /** Pages without evidence were checked since the person arrived at the end. */
+    private var checked = false
+    private var checks: Job? = null
+
+    /** Held by checks until their last decode and cleanup finish, even once they were cancelled. */
+    private val checking = Mutex()
+    private var reloading: Job? = null
+
+    /** Numbers each look-up of the chapter. Only the latest may show what it found. */
+    private var lookups = 1
+
+    /** The latest look-up has not shown what it found yet, so [retry] waits for it instead of starting another. */
+    private var lookingUp = true
+
+    /** Saving stopped because the library holds other pages or progress started over. */
+    private var stale = false
+
+    /** Whether the frame numbered [frame] draws the end of the chapter, as [ReaderSession] describes. */
+    private var endShown = false
+
+    /** A retry is replacing the chapter's pages, so no page work starts until it is done. */
+    private var replacingPages = false
+
+    /** A save that recorded the chapter as completed succeeded. */
+    private var savedCompleted = false
+
+    /** Identifies what [state] shows, as [ReaderView.Showing.frame]. */
+    private var frame = 0L
 
     /** Visible bands waiting for room. While any wait, bands decoded ahead of the view are not kept. */
     private var visibleWaiting = 0
@@ -108,13 +169,16 @@ class ReaderSession internal constructor(
     private val closeFinished = CompletableDeferred<Unit>()
 
     private val saves = Channel<ReadingPositionUpdate>(Channel.CONFLATED)
-    private val loading = work.launch { open() }
+    private var loading: Job = work.launch { open(1) }
     private val saver = work.launch {
         for (update in saves) {
             try {
                 save(update)
+                if (update.completed) synchronized(lock) { savedCompleted = true }
             } catch (failure: CancellationException) {
                 throw failure
+            } catch (_: ReadingStateResetException) {
+                stopSaving(RESET)
             } catch (_: LibraryStaleStateException) {
                 stopSaving(CHANGED)
             } catch (_: Exception) {
@@ -140,10 +204,17 @@ class ReaderSession internal constructor(
             val layout = layout() ?: return 0f
             val to = (scroll + delta).coerceIn(0.0, layout.maxScroll)
             val by = to - scroll
-            if (by == 0.0) return 0f
-            scroll = to
-            anchor = layout.anchorAt(to)
-            this.moved = true
+            val atEnd = to >= layout.maxScroll - EDGE
+            val arriving = delta > 0 && atEnd && !arrived
+            if (arriving) arrived = true
+            if (!atEnd) leaveTheEnd()
+            if (by == 0.0) {
+                if (!arriving) return 0f
+            } else {
+                scroll = to
+                anchor = layout.anchorAt(to)
+                this.moved = true
+            }
             by
         }
         refresh()
@@ -154,24 +225,97 @@ class ReaderSession internal constructor(
         val update = synchronized(lock) {
             val chapter = chapter
             if (!moved || !saving || closed || chapter == null) return
-            moved = false
-            val reached = furthest?.takeIf { it.isAfter(anchor) } ?: anchor
-            furthest = reached
-            val position = ReadingPosition(
-                PageAnchor(chapter.revision.pages[anchor.page].id, anchor.offset),
-                ReadingMode.Continuous,
-                ReadingDirection.TopToBottom,
-            )
-            ReadingPositionUpdate(
-                chapter.chapterId,
-                chapter.generation,
-                chapter.revision.id,
-                position,
-                PageAnchor(chapter.revision.pages[reached.page].id, reached.offset),
-            )
+            placeToSave(chapter)
         }
         saves.trySend(update)
     }
+
+    override fun drawn(frame: Long) {
+        val update = synchronized(lock) {
+            if (closed || !saving || frame != this.frame) return
+            val chapter = chapter ?: return
+            val completion = completion ?: return
+            // A chapter read before keeps its completion, so its pages need no checks.
+            if (completion.completed) return
+            val layout = layout ?: return
+            val facts = FrameFacts(terminalDrawn = endShown, atFinalEdge = scroll >= layout.maxScroll - EDGE, arrivedByUser = arrived)
+            if (!completion.onFrame(facts)) {
+                if (facts.terminalDrawn && facts.atFinalEdge && facts.arrivedByUser) checkPagesWithoutEvidence(chapter, completion)
+                return
+            }
+            placeToSave(chapter)
+        }
+        saves.trySend(update)
+    }
+
+    override fun retry() {
+        synchronized(lock) {
+            if (closed || lookingUp) return
+            if (chapter == null) {
+                state.value = ReaderView.Opening
+                loading = lookUp { open(it) }
+            } else {
+                reloading = lookUp { reload(it) }
+            }
+        }
+    }
+
+    /**
+     * Looks the chapter up again because the library now binds it to another file or folder. Unlike
+     * [retry], a look-up already running is cancelled without waiting for it, and whatever it still
+     * returns is released unseen, since it may hold the earlier file.
+     */
+    internal fun reopen() {
+        synchronized(lock) {
+            if (closed) return
+            if (chapter == null) {
+                loading.cancel()
+                state.value = ReaderView.Opening
+                loading = lookUp { open(it) }
+            } else {
+                reloading?.cancel()
+                reloading = lookUp { reload(it) }
+            }
+        }
+    }
+
+    /** Starts the next look-up, which supersedes every earlier one. Called under lock. */
+    private fun lookUp(block: suspend (Int) -> Unit): Job {
+        val number = ++lookups
+        lookingUp = true
+        return work.launch { block(number) }
+    }
+
+    /** The place to save now, with the furthest place reached and the completion. Called under lock. */
+    private fun placeToSave(chapter: LoadedChapter): ReadingPositionUpdate {
+        moved = false
+        val reached = furthest?.takeIf { it.isAfter(anchor) } ?: anchor
+        furthest = reached
+        val position = ReadingPosition(
+            PageAnchor(chapter.revision.pages[anchor.page].id, anchor.offset),
+            ReadingMode.Continuous,
+            ReadingDirection.TopToBottom,
+        )
+        return ReadingPositionUpdate(
+            chapter.chapterId,
+            chapter.generation,
+            chapter.revision.id,
+            position,
+            PageAnchor(chapter.revision.pages[reached.page].id, reached.offset),
+            completed = completion?.completed == true,
+        )
+    }
+
+    /** The view is no longer at the end, so the person must reach it again, and checks for it stop. Called under lock. */
+    private fun leaveTheEnd() {
+        arrived = false
+        checked = false
+        checks?.cancel()
+        checks = null
+    }
+
+    /** Whether the library recorded this chapter as read to its end, by this session or before it. */
+    internal val savedAsRead: Boolean get() = synchronized(lock) { savedCompleted }
 
     /** The chapter and the revision of it on show, once it is open. */
     internal val shownRevision: Pair<ChapterId, ManifestRevisionId>?
@@ -192,24 +336,24 @@ class ReaderSession internal constructor(
                 false
             } else {
                 closed = true
-                pages.clear()
-                (state.value as? ReaderView.Showing)?.let { shown -> state.value = shown.copy(pages = shown.pages.map { it.copy(tiles = emptyList()) }) }
+                takeEveryPageOffTheView()
                 true
             }
         }
         if (!first) return closeFinished.await()
         try {
             withContext(NonCancellable) {
-                loading.cancelAndJoin()
-                // Pages that left the view are no longer listed, but their work may still be running.
-                val pageWork = job.children.filter { it !== saver }.toList()
-                pageWork.forEach { it.cancel() }
+                synchronized(lock) { loading }.cancelAndJoin()
+                // Pages that left the view are no longer listed, but their work may still be running,
+                // and so may look-ups that a later one superseded.
+                val running = job.children.filter { it !== saver }.toList()
+                running.forEach { it.cancel() }
                 try {
                     synchronized(lock) { chapter }?.pages?.close()
                 } catch (_: IOException) {
                     // Nothing is read from the pages any more, and closing released what it could.
                 } finally {
-                    pageWork.joinAll()
+                    running.joinAll()
                     saves.close()
                     saver.join()
                     job.cancel()
@@ -220,26 +364,37 @@ class ReaderSession internal constructor(
         }
     }
 
-    private suspend fun open() {
+    /** Opens the chapter as look-up [number]. */
+    private suspend fun open(number: Int) {
         val loaded = try {
             load()
         } catch (failure: CancellationException) {
             throw failure
         } catch (failure: Exception) {
-            state.value = ReaderView.Failed(describeOpening(failure))
+            val problem = describeOpening(failure)
+            synchronized(lock) {
+                if (!closed && number == lookups) {
+                    lookingUp = false
+                    state.value = ReaderView.Failed(problem.message, problem.actions)
+                }
+            }
             return
         }
         synchronized(lock) {
-            if (closed) {
+            if (closed || number != lookups) {
                 loaded.pages.close()
                 return
             }
+            lookingUp = false
             if (loaded.revision.pages.isEmpty()) {
                 loaded.pages.close()
-                state.value = ReaderView.Failed("This chapter has no pages.")
+                state.value = ReaderView.Failed("This chapter has no pages.", setOf(ReaderAction.Rescan))
                 return
             }
             chapter = loaded
+            completion = ChapterCompletion(loaded.revision.pages.size, loaded.completed).also { completion ->
+                loaded.revision.pages.forEachIndexed { index, page -> if (page.cannotBeShown() != null) completion.onFailed(index, completion.attempt(index)) }
+            }
             aspects = loaded.revision.pages.map { page -> page.size?.let { it.height.toDouble() / it.width } }.toTypedArray()
             anchor = loaded.start
                 ?.let { start -> loaded.revision.pages.indexOfFirst { it.id == start.pageId }.takeIf { it >= 0 }?.let { LayoutAnchor(it, start.offset) } }
@@ -248,10 +403,108 @@ class ReaderSession internal constructor(
         refresh()
     }
 
+    /**
+     * Looks the chapter up again as look-up [number] and, when it holds the same revision in the
+     * same generation, reads it from what the library found: failed pages start a new attempt, and
+     * every page is read again. Otherwise saving stops, since the person must open the chapter again.
+     * A look-up that is no longer the latest changes nothing, and the latest one that does not
+     * replace the pages lets the current ones be read again.
+     */
+    private suspend fun reload(number: Int) {
+        var loaded: LoadedChapter? = null
+        var installed = false
+        try {
+            loaded = try {
+                load()
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                synchronized(lock) {
+                    if (number == lookups) {
+                        lookingUp = false
+                        if (!stale) unreachable = describeOpening(failure)
+                    }
+                }
+                return
+            }
+            // The work on the pages being replaced, including that of pages that already left the view.
+            // Work a later look-up starts is not among it.
+            var replacedWork = emptyList<Job>()
+            val stopped = synchronized(lock) {
+                val chapter = chapter!!
+                when {
+                    closed || number != lookups -> return
+                    loaded.generation != chapter.generation -> RESET.also { lookingUp = false }
+                    loaded.revision.id != chapter.revision.id -> CHANGED.also { lookingUp = false }
+                    else -> {
+                        replacingPages = true
+                        takeEveryPageOffTheView()
+                        replacedWork = pageJob.children.toList()
+                        null
+                    }
+                }
+            }
+            if (stopped != null) {
+                stopSaving(stopped)
+                return
+            }
+            replacedWork.forEach { it.cancel() }
+            replacedWork.joinAll()
+            val replaced = synchronized(lock) {
+                if (closed || number != lookups) return
+                val replaced = chapter!!.pages
+                chapter = loaded
+                failures.keys.forEach { completion!!.onRetry(it) }
+                failures.clear()
+                unreachable = null
+                checked = false
+                replacingPages = false
+                lookingUp = false
+                installed = true
+                replaced
+            }
+            try {
+                replaced.close()
+            } catch (_: IOException) {
+                // Nothing reads the earlier pages any more, and closing released what it could.
+            }
+        } finally {
+            if (!installed) {
+                withContext(NonCancellable) {
+                    synchronized(lock) {
+                        if (number == lookups) {
+                            replacingPages = false
+                            lookingUp = false
+                        }
+                    }
+                    try {
+                        loaded?.pages?.close()
+                    } catch (_: IOException) {
+                        // Nothing read these pages.
+                    }
+                }
+            }
+            refresh()
+        }
+    }
+
+    /** Stops the work of every page and shows none of its bands, which that work then releases. Called under lock. */
+    private fun takeEveryPageOffTheView() {
+        pages.values.forEach { it.job.cancel() }
+        pages.clear()
+        checks?.cancel()
+        checks = null
+        endShown = false
+        (state.value as? ReaderView.Showing)?.let { shown -> state.value = shown.copy(pages = shown.pages.map { it.copy(tiles = emptyList()) }, frame = ++frame) }
+    }
+
+    /** Stops saving with [message], [CHANGED] or [RESET], after which only opening the chapter again helps. */
     private fun stopSaving(message: String) {
         synchronized(lock) {
             saving = false
             notice = message
+            stale = true
+            unreachable = null
         }
         refresh()
     }
@@ -282,6 +535,7 @@ class ReaderSession internal constructor(
         return ContinuousLayout(viewWidth, viewHeight, aspects.toList()).also {
             layout = it
             scroll = it.scrollFor(anchor)
+            if (scroll < it.maxScroll - EDGE) leaveTheEnd()
         }
     }
 
@@ -291,30 +545,229 @@ class ReaderSession internal constructor(
             if (closed) return
             val chapter = chapter ?: return
             val layout = layout() ?: return
-            val top = scroll
-            val bottom = scroll + viewHeight
+            val atEnd = scroll >= layout.maxScroll - EDGE
+            // At the end, the view shows the end of the chapter, even when it stops short of it by less than EDGE.
+            val top = if (atEnd) layout.maxScroll else scroll
+            val bottom = top + viewHeight
             val visible = layout.pagesBetween(top, bottom)
             val around = layout.pagesBetween(top - viewHeight / 2.0, bottom + viewHeight)
             pages.keys.filter { it !in around }.forEach { pages.remove(it)!!.job.cancel() }
             for (index in around) {
                 val reference = chapter.revision.pages[index]
-                if (reference.cannotBeShown() != null) continue
-                val page = pages.getOrPut(index) { PageWork(index, reference, chapter.pages) }
+                if (replacingPages || reference.cannotBeShown() != null || index in failures) continue
+                val page = pages.getOrPut(index) { PageWork(index, reference, chapter.pages, completion!!.attempt(index)) }
                 page.want(layout, top, bottom)
             }
             visibleBands.publish(pages.flatMapTo(HashSet()) { (index, page) -> page.visibleKeys().map { VisibleBand(index, it) } })
-            state.value = ReaderView.Showing(visible.map { index -> visiblePage(index, layout, chapter) }, notice)
+            val last = chapter.revision.pages.lastIndex
+            endShown = atEnd && visible.lastOrNull() == last && visible.all { index ->
+                chapter.revision.pages[index].cannotBeShown() == null && index !in failures && pages[index]?.showsWhatIsVisible(lastOfChapter = index == last) == true
+            }
+            state.value = ReaderView.Showing(visible.map { index -> visiblePage(index, layout, chapter, top) }, notice, problem(chapter), ++frame)
         }
     }
 
-    private fun visiblePage(index: Int, layout: ContinuousLayout, chapter: LoadedChapter): VisiblePage {
+    /** What keeps pages of the chapter from being shown, wherever they are, and what can be done about it. Called under lock. */
+    private fun problem(chapter: LoadedChapter): ReaderProblem? {
+        if (stale) return null
+        unreachable?.let { return ReaderProblem(it.message, it.actions) }
+        val failed = chapter.revision.pages.indices.mapNotNull { index ->
+            (chapter.revision.pages[index].cannotBeShown() ?: failures[index])?.let { index to it }
+        }
+        val (first, problem) = failed.firstOrNull() ?: return null
+        val message = if (failed.size == 1) "Page ${first + 1}: ${problem.message}" else "${failed.size} pages can't be shown. Page ${first + 1}: ${problem.message}"
+        return ReaderProblem(message, failed.flatMapTo(LinkedHashSet()) { it.second.actions })
+    }
+
+    /**
+     * Reads and decodes, one page at a time, the pages that lack evidence, each in the attempt it
+     * is in when its check starts, and then shows the view again so a new frame can complete the
+     * chapter. Stops at the first page that fails, except one that does not fit beside the view.
+     * Called under lock.
+     */
+    private fun checkPagesWithoutEvidence(chapter: LoadedChapter, completion: ChapterCompletion) {
+        if (checks != null || checked || completion.failedPages.isNotEmpty() || completion.unconfirmedPages.isEmpty()) return
+        checked = true
+        checks = pageWork.launch {
+            try {
+                checking.withLock {
+                    for (index in synchronized(lock) { completion.unconfirmedPages }) {
+                        val attempt = synchronized(lock) { completion.attempt(index).takeUnless { completion.isConfirmed(index) } } ?: continue
+                        if (!checkPage(chapter, index, attempt)) break
+                    }
+                }
+            } finally {
+                val self = currentCoroutineContext()[Job]
+                synchronized(lock) { if (checks === self) checks = null }
+            }
+            refresh()
+        }
+    }
+
+    /**
+     * Reads page [index] and decodes the rows that failed in it before, or its first band, in
+     * [attempt]. Returns false when the page failed, unless it failed only because it does not fit
+     * beside the bands the view needs, which fewer pixels on show may change.
+     */
+    private suspend fun checkPage(chapter: LoadedChapter, index: Int, attempt: Int): Boolean {
+        val reference = chapter.revision.pages[index]
+        var verified: VerifiedPage? = null
+        try {
+            val page = resources.readPage(chapter.pages, reference).also { verified = it }
+            checkRecordedSize(reference, page)
+            val (bands, wanted) = synchronized(lock) {
+                if (!completion!!.onVerified(index, attempt)) return true
+                val bands = bandsFor(page.image.width, page.image.height)
+                val outstanding = completion!!.outstandingRows(index)
+                bands to if (outstanding.isEmpty()) listOf(0) else outstanding.flatMap { bands.between(it.top.toDouble(), it.bottom.toDouble()) }.distinct()
+            }
+            withDecoder(page, reference) { decoder ->
+                for (band in wanted) {
+                    val rows = SourceRows(bands.top(band), bands.bottom(band))
+                    val working = bands.pixels(band) * decoder.extraBytesPerPixel + page.image.wholeImageBytes
+                    val total = bands.bytes(band) + working
+                    val reservation = reserveBesideTheView(total) { fitsBesideTheView(total) } ?: throw CancellationException("The session closed.")
+                    // Kept outside the decoding call, whose result cancellation would otherwise discard.
+                    var decoded: DecodedTile? = null
+                    try {
+                        withContext(resources.decoding + NonCancellable) { decoded = decoder.decodeRows(rows, bands.sample) }
+                    } finally {
+                        decoded?.dispose?.invoke()
+                        reservation.release()
+                    }
+                    synchronized(lock) { completion!!.onDecoded(index, attempt, rows) }
+                }
+            }
+            return true
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: Exception) {
+            synchronized(lock) {
+                if (completion!!.onFailed(index, attempt, (failure as? PageDecodeException)?.rows)) failures[index] = describePage(failure)
+            }
+            refresh()
+            return failure is BudgetExceededException
+        } finally {
+            withContext(NonCancellable) { verified?.bytes?.close() }
+        }
+    }
+
+    /**
+     * Takes hidden bands off every page, then says whether [total] bytes may wait for room beside
+     * the bands the view needs, which they may until the session closes.
+     *
+     * @throws BudgetExceededException when they do not fit beside those bands.
+     */
+    private fun fitsBesideTheView(total: Long): Boolean {
+        val (hidden, needed) = synchronized(lock) {
+            pages.values.flatMap { it.detachHidden() } to visibleBandBytes() + total
+        }
+        if (hidden.isNotEmpty()) showThenDispose(hidden)
+        if (synchronized(lock) { closed }) return false
+        val capacity = resources.tileBytes.capacity
+        if (needed > capacity) throw BudgetExceededException(needed, capacity)
+        return true
+    }
+
+    /**
+     * Reserves [total] pixel bytes, waiting for room only while [fits] says they fit beside the
+     * bands the view needs. While it waits, every change to the bands the view needs asks [fits]
+     * again, and a no ends the wait with null.
+     */
+    private suspend fun reserveBesideTheView(total: Long, fits: () -> Boolean): ResourceBudget.Reservation? {
+        var seen = visibleBands.value
+        // Kept outside the waiting, whose result cancellation would otherwise discard.
+        var granted: ResourceBudget.Reservation? = null
+        var unwanted = false
+        synchronized(lock) { visibleWaiting++ }
+        try {
+            if (!fits()) return null
+            resources.tileBytes.tryReserve(total)?.let { return it }
+            coroutineScope {
+                val waiting = launch { granted = resources.tileBytes.reserve(total) }
+                val watching = launch {
+                    while (true) {
+                        seen = visibleBands.first { it !== seen }
+                        if (!fits()) {
+                            unwanted = true
+                            waiting.cancel()
+                            break
+                        }
+                    }
+                }
+                waiting.join()
+                watching.cancel()
+            }
+        } catch (failure: Throwable) {
+            granted?.release()
+            throw failure
+        } finally {
+            synchronized(lock) { visibleWaiting-- }
+        }
+        if (unwanted) {
+            granted?.release()
+            return null
+        }
+        return granted
+    }
+
+    /**
+     * Opens [page] for decoding with a decoder slot held, runs [block] with it, and closes it.
+     *
+     * @throws ChapterChangedException when the image decodes to another size than it records.
+     */
+    private suspend fun withDecoder(page: VerifiedPage, reference: PageReference, block: suspend (PageDecoder) -> Unit) {
+        val slot = resources.decoders.reserve(1)
+        // Kept outside the decoding call, whose result cancellation would otherwise discard.
+        var opened: PageDecoder? = null
+        try {
+            withContext(resources.decoding + NonCancellable) {
+                opened = try {
+                    imaging.open(page.bytes, page.image)
+                } catch (failure: Exception) {
+                    throw PageDecodeException(null, failure)
+                }
+            }
+            val decoder = opened!!
+            if (decoder.width != page.image.width || decoder.height != page.image.height) {
+                throw ChapterChangedException("${reference.entryName} decodes to another size than it records.")
+            }
+            block(decoder)
+        } finally {
+            withContext(NonCancellable) {
+                try {
+                    opened?.let { decoder -> withContext(resources.decoding) { decoder.close() } }
+                } finally {
+                    slot.release()
+                }
+            }
+        }
+    }
+
+    /** Decodes [rows] at [sample], reporting any failure as one of those rows. */
+    private fun PageDecoder.decodeRows(rows: SourceRows, sample: Int): DecodedTile =
+        try {
+            decode(rows.top, rows.bottom, sample)
+        } catch (failure: Exception) {
+            throw PageDecodeException(rows, failure)
+        }
+
+    private fun checkRecordedSize(reference: PageReference, page: VerifiedPage) {
+        val recorded = reference.size ?: return
+        if (recorded.width != page.image.width || recorded.height != page.image.height) {
+            throw ChapterChangedException("${reference.entryName} has another size than when it was added.")
+        }
+    }
+
+    /** Page [index] as shown in a view whose top is at [viewTop] in [layout]. */
+    private fun visiblePage(index: Int, layout: ContinuousLayout, chapter: LoadedChapter, viewTop: Double): VisiblePage {
         val page = pages[index]
         return VisiblePage(
             number = index + 1,
-            top = (layout.top(index) - scroll).toFloat(),
+            top = (layout.top(index) - viewTop).toFloat(),
             height = layout.height(index).toFloat(),
             tiles = page?.shownTiles(layout).orEmpty(),
-            failure = chapter.revision.pages[index].cannotBeShown() ?: page?.failure,
+            failure = (chapter.revision.pages[index].cannotBeShown() ?: failures[index])?.message ?: page?.failure,
         )
     }
 
@@ -369,13 +822,13 @@ class ReaderSession internal constructor(
     }
 
     /** The work for one page around the view, from reading its bytes to the bands on show, until [job] ends. */
-    private inner class PageWork(private val index: Int, private val reference: PageReference, private val source: ChapterPages) {
+    private inner class PageWork(private val index: Int, private val reference: PageReference, private val source: ChapterPages, private val attempt: Int) {
         private val wanted = MutableStateFlow(Demand<List<Wanted>>(emptyList()))
         private var bands: Bands? = null
         private val shown = HashMap<BandKey, ShownBand>()
         var failure: String? = null
             private set
-        val job: Job = work.launch { run() }
+        val job: Job = pageWork.launch { run() }
 
         /** Sets the bands that the view from [top] to [bottom] needs, visible ones first. Called under lock. */
         fun want(layout: ContinuousLayout, top: Double, bottom: Double) {
@@ -419,6 +872,16 @@ class ReaderSession internal constructor(
             return wanted.value.needs.filter { it.visible && it.key.sample == image.sample }.map { it.key }
         }
 
+        /**
+         * Whether every band this page needs for what is visible now is on show, and for the
+         * [lastOfChapter] page, its last band among them. Called under lock.
+         */
+        fun showsWhatIsVisible(lastOfChapter: Boolean): Boolean {
+            val image = bands?.takeIf { failure == null } ?: return false
+            val keys = visibleKeys()
+            return keys.all { it in shown } && (!lastOfChapter || keys.any { image.bottom(it.band) == image.height })
+        }
+
         /** Bytes of the bands this page needs for what is visible now, none once it failed. Called under lock. */
         fun visibleBytes(): Long {
             val image = bands ?: return 0
@@ -436,12 +899,10 @@ class ReaderSession internal constructor(
             try {
                 val page = resources.readPage(source, reference).also { verified = it }
                 val image = page.image
-                val recorded = reference.size
-                if (recorded != null && (recorded.width != image.width || recorded.height != image.height)) {
-                    throw ChapterChangedException("${reference.entryName} has another size than when it was added.")
-                }
+                checkRecordedSize(reference, page)
                 synchronized(lock) {
-                    if (recorded == null) {
+                    completion!!.onVerified(index, attempt)
+                    if (reference.size == null) {
                         aspects[index] = image.height.toDouble() / image.width
                         layout = null
                     }
@@ -453,7 +914,9 @@ class ReaderSession internal constructor(
                 throw failure
             } catch (failure: Exception) {
                 val detached = synchronized(lock) {
-                    this.failure = describePage(failure)
+                    val problem = describePage(failure)
+                    this.failure = problem.message
+                    if (completion!!.onFailed(index, attempt, (failure as? PageDecodeException)?.rows)) failures[index] = problem
                     shown.values.toList().also { shown.clear() }
                 }
                 showThenDispose(detached)
@@ -476,26 +939,10 @@ class ReaderSession internal constructor(
             }
             if (unwanted.isNotEmpty()) showThenDispose(unwanted)
             if (missing.isEmpty()) return
-            val slot = resources.decoders.reserve(1)
-            // Kept outside the decoding call, whose result cancellation would otherwise discard.
-            var opened: PageDecoder? = null
-            try {
-                withContext(resources.decoding + NonCancellable) { opened = imaging.open(page.bytes, page.image) }
-                val decoder = opened!!
-                if (decoder.width != page.image.width || decoder.height != page.image.height) {
-                    throw ChapterChangedException("${reference.entryName} decodes to another size than it records.")
-                }
+            withDecoder(page, reference) { decoder ->
                 for (band in missing) {
                     currentCoroutineContext().ensureActive()
                     decodeBand(decoder, page, band)
-                }
-            } finally {
-                withContext(NonCancellable) {
-                    try {
-                        opened?.let { decoder -> withContext(resources.decoding) { decoder.close() } }
-                    } finally {
-                        slot.release()
-                    }
                 }
             }
         }
@@ -522,10 +969,11 @@ class ReaderSession internal constructor(
             }
             // Kept outside the decoding call, whose result cancellation would otherwise discard.
             var decoded: DecodedTile? = null
+            val rows = SourceRows(bands.top(band.key.band), bands.bottom(band.key.band))
             try {
                 // A decode cannot be interrupted, so cancellation waits for it to finish.
                 withContext(resources.decoding + NonCancellable) {
-                    decoded = decoder.decode(bands.top(band.key.band), bands.bottom(band.key.band), bands.sample)
+                    decoded = decoder.decodeRows(rows, bands.sample)
                 }
             } finally {
                 val result = decoded
@@ -534,6 +982,7 @@ class ReaderSession internal constructor(
                 } else {
                     val shownBand = ShownBand(band.key, bands, result, reservation.keep(bytes))
                     val stored = synchronized(lock) {
+                        completion!!.onDecoded(index, attempt, rows)
                         val current = wanted.value.needs.firstOrNull { it.key == band.key }
                         val roomToKeep = current?.visible == true || (visibleWaiting == 0 && !resources.tileBytes.isContended)
                         val keep = !closed && this.bands?.sample == bands.sample && current != null && roomToKeep
@@ -554,42 +1003,8 @@ class ReaderSession internal constructor(
          * [BudgetExceededException], and one no longer wanted on show returns null without waiting
          * further, since the page then decodes what it wants instead.
          */
-        private suspend fun admitVisible(key: BandKey, total: Long, working: Long): ResourceBudget.Reservation? {
-            var seen = visibleBands.value
-            // Kept outside the waiting, whose result cancellation would otherwise discard.
-            var granted: ResourceBudget.Reservation? = null
-            var unwanted = false
-            synchronized(lock) { visibleWaiting++ }
-            try {
-                if (!wantedWithRoomBesideTheView(key, working)) return null
-                resources.tileBytes.tryReserve(total)?.let { return it }
-                coroutineScope {
-                    val waiting = launch { granted = resources.tileBytes.reserve(total) }
-                    val watching = launch {
-                        while (true) {
-                            seen = visibleBands.first { it !== seen }
-                            if (!wantedWithRoomBesideTheView(key, working)) {
-                                unwanted = true
-                                waiting.cancel()
-                                break
-                            }
-                        }
-                    }
-                    waiting.join()
-                    watching.cancel()
-                }
-            } catch (failure: Throwable) {
-                granted?.release()
-                throw failure
-            } finally {
-                synchronized(lock) { visibleWaiting-- }
-            }
-            if (unwanted) {
-                granted?.release()
-                return null
-            }
-            return granted
-        }
+        private suspend fun admitVisible(key: BandKey, total: Long, working: Long): ResourceBudget.Reservation? =
+            reserveBesideTheView(total) { wantedWithRoomBesideTheView(key, working) }
 
         /**
          * Takes hidden bands off every page and shows the result before releasing them, then says
@@ -620,28 +1035,44 @@ class ReaderSession internal constructor(
         }
     }
 
-    private fun PageReference.cannotBeShown(): String? = when {
-        failure != null -> "This page couldn't be read when it was added."
-        contentSha256 == null -> "This page was added before Renkan could check it. Rescan your library to show it."
+    private fun PageReference.cannotBeShown(): PageProblem? = when {
+        failure != null -> PageProblem("This page couldn't be read when it was added.", RESCAN)
+        contentSha256 == null -> PageProblem("This page was added before Renkan could check it. Rescan your library to show it.", RESCAN)
         else -> null
     }
 
-    private fun describeOpening(failure: Exception): String = when (failure) {
-        is ChapterUnavailableException, is IOException -> "Renkan can't open this chapter's file. Rescan your library or relink the chapter."
-        else -> "This chapter can't be opened."
+    private fun describeOpening(failure: Exception): PageProblem = when (failure) {
+        is ChapterUnavailableException, is IOException ->
+            PageProblem("Renkan can't open this chapter's file. Rescan your library or relink the chapter.", REACH)
+        else -> PageProblem("This chapter can't be opened.", RETRY)
     }
 
-    private fun describePage(failure: Exception): String = when (failure) {
-        is ChapterChangedException -> "This page changed since it was added. Rescan your library to update it."
-        is PageReadException -> "This page can't be read."
-        is BudgetExceededException -> "This page is too large to show on this device."
-        is PageStorageException -> "There isn't enough storage to show this page."
-        is IOException -> "Renkan couldn't read this page."
-        else -> "This page can't be shown."
+    private fun describePage(failure: Exception): PageProblem = when (failure) {
+        is ChapterChangedException -> PageProblem("This page is missing or changed since it was added. Retry once it's back, or rescan your library to update it.", RETRY + RESCAN)
+        is PageReadException -> PageProblem("This page can't be read.", RETRY + RESCAN)
+        is PageDecodeException -> PageProblem("This page can't be decoded.", RETRY + RESCAN)
+        is BudgetExceededException -> PageProblem("This page is too large to show on this device.", RETRY)
+        is PageStorageException -> PageProblem("There isn't enough storage to show this page.", RETRY)
+        is IOException -> PageProblem("Renkan couldn't read this page.", REACH)
+        else -> PageProblem("This page can't be shown.", RETRY)
     }
+
+    /** Why a page or the chapter cannot be shown, and what can be done about it. */
+    private class PageProblem(val message: String, val actions: Set<ReaderAction>)
+
+    /** Decoding the page failed, in [rows] when it failed for a band and not while opening the image. */
+    private class PageDecodeException(val rows: SourceRows?, cause: Exception) : Exception(cause.message, cause)
 
     private companion object {
         const val CHANGED = "This chapter changed in your library, so your place isn't saved. Go back and open it again."
+        const val RESET = "Your reading progress for this chapter was reset, so your place isn't saved. Go back and open it again."
         const val NOT_SAVED = "Your place couldn't be saved."
+
+        /** How far from the end, in view pixels, still counts as the end. */
+        const val EDGE = 0.5
+
+        val RETRY = setOf(ReaderAction.Retry)
+        val RESCAN = setOf(ReaderAction.Rescan)
+        val REACH = setOf(ReaderAction.Retry, ReaderAction.Relink, ReaderAction.Rescan)
     }
 }

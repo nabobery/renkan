@@ -81,7 +81,10 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
                 position = position,
                 furthest = it.textOrNull(6)?.let { pageId -> PageAnchor(PageId(pageId), it.getDouble(7)) },
             )
-        }.singleOrNull() ?: ReadingProgress(chapterId, 0, null, null, null)
+        }.singleOrNull()?.let { it.copy(completed = isCompleted(chapterId, it.generation)) } ?: ReadingProgress(chapterId, 0, null, null, null)
+
+    private fun isCompleted(chapterId: ChapterId, generation: Long): Boolean =
+        list("SELECT 1 FROM chapter_completion WHERE chapter_id = ? AND generation = ?", chapterId.value, generation) { true }.isNotEmpty()
 
     private fun pages(revisionId: ManifestRevisionId): List<PageReference> =
         list(
@@ -204,7 +207,7 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
 
     override fun saveReadingPosition(update: ReadingPositionUpdate): ReadingProgress = poisonOnFailure {
         val stored = readingProgress(update.chapterId)
-        if (stored.generation != update.generation) stale("The chapter's reading state was started over.")
+        if (stored.generation != update.generation) throw ReadingStateResetException("The chapter's reading state was started over.")
         val revisions = manifestRevisions(update.chapterId)
         val current = revisions.lastOrNull() ?: stale("The chapter has no pages.")
         if (current.id != update.revisionId) stale("The chapter has a revision the reader did not open.")
@@ -226,7 +229,30 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
             update.chapterId.value, update.generation, current.id.value, anchor.pageId.value, anchor.offset,
             update.position.mode.code, update.position.direction.code, furthest.pageId.value, furthest.offset,
         )
-        ReadingProgress(update.chapterId, update.generation, current.id, update.position, furthest)
+        if (update.completed) {
+            execute(
+                "INSERT INTO chapter_completion (chapter_id, generation, manifest_revision_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+                update.chapterId.value, update.generation, current.id.value,
+            )
+        }
+        ReadingProgress(update.chapterId, update.generation, current.id, update.position, furthest, stored.completed || update.completed)
+    }
+
+    override fun resetReading(chapterId: ChapterId, expectedGeneration: Long): ReadingProgress = poisonOnFailure {
+        val stored = readingProgress(chapterId)
+        if (stored.generation != expectedGeneration) throw ReadingStateResetException("The chapter's reading state was started over.")
+        if (manifestRevisions(chapterId).isEmpty()) stale("The library has no chapter $chapterId.")
+        val generation = expectedGeneration + 1
+        execute(
+            """
+            INSERT INTO reading_progress (chapter_id, generation) VALUES (?, ?)
+            ON CONFLICT (chapter_id) DO UPDATE SET
+                generation = excluded.generation, manifest_revision_id = NULL, page_id = NULL, page_offset = NULL,
+                mode = NULL, direction = NULL, furthest_page_id = NULL, furthest_offset = NULL
+            """,
+            chapterId.value, generation,
+        )
+        ReadingProgress(chapterId, generation, null, null, null)
     }
 
     /** Where [anchor], a point in a page of this revision, lies in reading order. */

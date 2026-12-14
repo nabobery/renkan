@@ -261,4 +261,123 @@ class ReadingProgressTest {
             assertEquals(pages.map { it.size }, db.revision(chapter.chapterId).pages.map { it.size })
         }
     }
+
+    private fun completion(chapterId: ChapterId, revision: ManifestRevision, page: Int, offset: Double, generation: Long = 0) =
+        update(chapterId, revision, page, offset, generation).copy(completed = true)
+
+    private fun completionRows(path: String): List<String> = withRawConnection(path) { connection ->
+        connection.texts("SELECT chapter_id || ' ' || generation || ' ' || manifest_revision_id FROM chapter_completion ORDER BY generation")
+    }
+
+    @Test
+    fun completionIsStoredWithThePositionAndSurvivesReopening() = libraryTest { path ->
+        val (chapterId, revision) = withLibrary(path) { db ->
+            val chapter = db.importChapter()
+            val revision = db.revision(chapter.chapterId)
+            val saved = db.write { it.saveReadingPosition(completion(chapter.chapterId, revision, page = 2, offset = 0.5)) }
+            assertEquals(true, saved.completed)
+            chapter.chapterId to revision
+        }
+
+        withLibrary(path) { db ->
+            val progress = db.read { it.readingProgress(chapterId) }
+            assertEquals(ReadingProgress(chapterId, 0, revision.id, position(revision.pages[2], 0.5), PageAnchor(revision.pages[2].id, 0.5), completed = true), progress)
+        }
+        assertEquals(listOf("${chapterId.value} 0 ${revision.id.value}"), completionRows(path))
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun readingAgainFromTheStartKeepsTheCompletionAndTheFurthestPoint() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val chapter = db.importChapter()
+            val revision = db.revision(chapter.chapterId)
+            db.write { it.saveReadingPosition(completion(chapter.chapterId, revision, page = 2, offset = 0.5)) }
+
+            val reread = db.write { it.saveReadingPosition(update(chapter.chapterId, revision, page = 0, offset = 0.0)) }
+
+            assertEquals(position(revision.pages[0], 0.0), reread.position)
+            assertEquals(PageAnchor(revision.pages[2].id, 0.5), reread.furthest)
+            assertEquals(true, reread.completed)
+            assertEquals(true, db.read { it.readingProgress(chapter.chapterId) }.completed)
+        }
+    }
+
+    @Test
+    fun completingAgainInTheSameGenerationIsRecordedOnce() = libraryTest { path ->
+        val chapterId = withLibrary(path) { db ->
+            val chapter = db.importChapter()
+            val revision = db.revision(chapter.chapterId)
+            db.write { it.saveReadingPosition(completion(chapter.chapterId, revision, page = 2, offset = 0.5)) }
+            db.write { it.saveReadingPosition(completion(chapter.chapterId, revision, page = 2, offset = 0.9)) }
+            chapter.chapterId
+        }
+
+        assertEquals(1, completionRows(path).size)
+        assertEquals(1, withRawConnection(path) { it.long("SELECT count(*) FROM chapter_completion WHERE chapter_id = '${chapterId.value}'") })
+    }
+
+    @Test
+    fun completionFromAnOlderRevisionOrGenerationIsRefusedAndNothingChanges() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val chapter = db.importChapter()
+            val old = db.revision(chapter.chapterId)
+            db.write { it.saveReadingPosition(update(chapter.chapterId, old, page = 0, offset = 0.5)) }
+            val before = db.read { it.readingProgress(chapter.chapterId) }
+
+            assertFailsWith<ReadingStateResetException> {
+                db.write { it.saveReadingPosition(completion(chapter.chapterId, old, page = 2, offset = 0.5, generation = 1)) }
+            }
+            val changed = pages.mapIndexed { i, p -> p.copy(contentSha256 = digest('d' + i)) }
+            db.write {
+                it.relinkChapter(ChapterRelink(chapter.chapterId, "local/Series/Ch. 1.cbz", old.id, chapter(changed), allowNewRevision = true))
+            }
+            val stale = assertFailsWith<LibraryStaleStateException> {
+                db.write { it.saveReadingPosition(completion(chapter.chapterId, old, page = 2, offset = 0.5)) }
+            }
+
+            assertEquals(false, stale is ReadingStateResetException, "A changed file is not a reset.")
+            assertEquals(before, db.read { it.readingProgress(chapter.chapterId) })
+        }
+        assertEquals(emptyList(), completionRows(path))
+    }
+
+    @Test
+    fun resetStartsANewGenerationWithoutPositionOrCompletionAndKeepsEarlierCompletions() = libraryTest { path ->
+        val (chapterId, revision) = withLibrary(path) { db ->
+            val chapter = db.importChapter()
+            val revision = db.revision(chapter.chapterId)
+            db.write { it.saveReadingPosition(completion(chapter.chapterId, revision, page = 2, offset = 0.5)) }
+
+            val reset = db.write { it.resetReading(chapter.chapterId, expectedGeneration = 0) }
+
+            assertEquals(ReadingProgress(chapter.chapterId, 1, null, null, null, completed = false), reset)
+            chapter.chapterId to revision
+        }
+
+        withLibrary(path) { db ->
+            assertEquals(ReadingProgress(chapterId, 1, null, null, null), db.read { it.readingProgress(chapterId) })
+            assertFailsWith<ReadingStateResetException> {
+                db.write { it.saveReadingPosition(completion(chapterId, revision, page = 1, offset = 0.5, generation = 0)) }
+            }
+            assertFailsWith<ReadingStateResetException> { db.write { it.resetReading(chapterId, expectedGeneration = 0) } }
+            assertEquals(ReadingProgress(chapterId, 1, null, null, null), db.read { it.readingProgress(chapterId) })
+
+            val again = db.write { it.saveReadingPosition(completion(chapterId, revision, page = 1, offset = 0.5, generation = 1)) }
+            assertEquals(true, again.completed)
+            assertEquals(PageAnchor(revision.pages[1].id, 0.5), again.furthest)
+        }
+        assertEquals(listOf("${chapterId.value} 0 ${revision.id.value}", "${chapterId.value} 1 ${revision.id.value}"), completionRows(path))
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun unreadChapterCanBeResetBeforeAnyPositionWasSaved() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val chapter = db.importChapter()
+
+            assertEquals(ReadingProgress(chapter.chapterId, 1, null, null, null), db.write { it.resetReading(chapter.chapterId, expectedGeneration = 0) })
+            assertEquals(1, db.read { it.readingProgress(chapter.chapterId) }.generation)
+        }
+    }
 }
