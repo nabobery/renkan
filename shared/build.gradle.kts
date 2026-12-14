@@ -80,6 +80,17 @@ kotlin {
     }
 }
 
+// A local copy of a published catalog index and its independently extracted source IDs, replayed
+// by PinnedCatalogTest on the JVM and the Android host. The files are inputs, so changing them reruns the tests.
+listOf("renkan.catalogIndex", "renkan.catalogSourceIds").forEach { property ->
+    providers.gradleProperty(property).orNull?.let { path ->
+        tasks.withType<Test>().configureEach {
+            systemProperty(property, path)
+            inputs.file(path).withPropertyName(property).withPathSensitivity(PathSensitivity.NONE)
+        }
+    }
+}
+
 providers.gradleProperty("renkan.iosSimulator").orNull?.let { simulator ->
     tasks.withType<KotlinNativeSimulatorTest>().configureEach {
         device = simulator
