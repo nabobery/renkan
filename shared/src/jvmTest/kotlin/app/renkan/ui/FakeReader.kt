@@ -1,15 +1,23 @@
 package app.renkan.ui
 
+import app.renkan.library.storage.ChapterId
 import app.renkan.reader.ChapterReader
 import app.renkan.reader.ReaderView
 import kotlinx.coroutines.flow.MutableStateFlow
 
 /** A reader that records what the screen tells it. */
-class FakeReader(override val title: String, view: ReaderView = ReaderView.Opening) : ChapterReader {
+class FakeReader(
+    override val title: String,
+    view: ReaderView = ReaderView.Opening,
+    override val chapterId: ChapterId = ChapterId("c1"),
+) : ChapterReader {
     override val view = MutableStateFlow(view)
     val viewports = mutableListOf<Pair<Int, Int>>()
     val scrolls = mutableListOf<Float>()
+    val frames = mutableListOf<Long>()
     var settles = 0
+        private set
+    var retries = 0
         private set
 
     override fun setViewport(width: Int, height: Int) {
@@ -23,5 +31,13 @@ class FakeReader(override val title: String, view: ReaderView = ReaderView.Openi
 
     override fun settle() {
         settles++
+    }
+
+    override fun drawn(frame: Long) {
+        frames += frame
+    }
+
+    override fun retry() {
+        retries++
     }
 }

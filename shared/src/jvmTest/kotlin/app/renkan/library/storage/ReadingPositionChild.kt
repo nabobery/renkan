@@ -3,14 +3,18 @@ package app.renkan.library.storage
 import kotlinx.coroutines.runBlocking
 
 /**
- * Saves a reading position in a separate JVM for [ReadingProcessDeathTest], into a library that
- * holds one chapter. The process prints the progress it sees and then [READY_TO_BE_KILLED], and
+ * Saves a reading position, completes the chapter or starts it over in a separate JVM for
+ * [ReadingProcessDeathTest], in a library that holds one chapter. The process prints the progress it sees and then [READY_TO_BE_KILLED], and
  * waits until the test kills it. Arguments: the scenario and the library path.
  */
 object ReadingPositionChild {
 
     const val BEFORE_COMMIT = "position-before-commit"
     const val AFTER_COMMIT = "position-after-commit"
+    const val COMPLETION_BEFORE_COMMIT = "completion-before-commit"
+    const val COMPLETION_AFTER_COMMIT = "completion-after-commit"
+    const val RESET_BEFORE_COMMIT = "reset-before-commit"
+    const val RESET_AFTER_COMMIT = "reset-after-commit"
 
     /** The position the child saves: a quarter into the last page. */
     const val OFFSET = 0.25
@@ -27,6 +31,8 @@ object ReadingPositionChild {
             revisionId = revision.id,
             position = ReadingPosition(PageAnchor(revision.pages.last().id, OFFSET), ReadingMode.Continuous, ReadingDirection.TopToBottom),
         )
+        val generation = db.read { it.readingProgress(chapterId) }.generation
+        val completion = update.copy(generation = generation, completed = true)
         when (scenario) {
             BEFORE_COMMIT -> db.write { writer ->
                 report(writer.saveReadingPosition(update))
@@ -34,6 +40,24 @@ object ReadingPositionChild {
             }
             AFTER_COMMIT -> {
                 db.write { it.saveReadingPosition(update) }
+                report(db.read { it.readingProgress(chapterId) })
+                awaitKill()
+            }
+            COMPLETION_BEFORE_COMMIT -> db.write { writer ->
+                report(writer.saveReadingPosition(completion))
+                awaitKill()
+            }
+            COMPLETION_AFTER_COMMIT -> {
+                db.write { it.saveReadingPosition(completion) }
+                report(db.read { it.readingProgress(chapterId) })
+                awaitKill()
+            }
+            RESET_BEFORE_COMMIT -> db.write { writer ->
+                report(writer.resetReading(chapterId, generation))
+                awaitKill()
+            }
+            RESET_AFTER_COMMIT -> {
+                db.write { it.resetReading(chapterId, generation) }
                 report(db.read { it.readingProgress(chapterId) })
                 awaitKill()
             }

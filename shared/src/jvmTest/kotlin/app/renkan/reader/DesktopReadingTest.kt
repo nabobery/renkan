@@ -68,6 +68,7 @@ class DesktopReadingTest {
     private suspend fun open(pages: List<PageReference>, chapterPages: app.renkan.library.index.ChapterPages, start: PageAnchor?, resources: ReaderResources) =
         ReaderSession(
             title = "Strip",
+            chapterId = ChapterId("c1"),
             resources = resources,
             imaging = DesktopPageImaging(),
             scope = scope,

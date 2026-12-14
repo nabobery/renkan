@@ -17,10 +17,10 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(4, connection.long("PRAGMA user_version"))
+            assertEquals(5, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
-                listOf("chapter", "edition", "local_file_binding", "manifest_revision", "page", "reading_progress", "series"),
+                listOf("chapter", "chapter_completion", "edition", "local_file_binding", "manifest_revision", "page", "reading_progress", "series"),
                 connection.texts("SELECT name FROM pragma_table_list WHERE schema = 'main' AND strict = 1 ORDER BY name"),
             )
         }
@@ -54,6 +54,9 @@ class LibrarySchemaTest {
                 "INSERT INTO reading_progress (chapter_id, generation) VALUES ('no-chapter', 0)",
             "negative generation" to
                 "INSERT INTO reading_progress (chapter_id, generation) SELECT min(id), -1 FROM chapter",
+            "second completion in one generation" to
+                "WITH r AS (SELECT chapter_id, id FROM manifest_revision LIMIT 1) " +
+                "INSERT INTO chapter_completion (chapter_id, generation, manifest_revision_id) SELECT chapter_id, 0, id FROM r UNION ALL SELECT chapter_id, 0, id FROM r",
             "offset past the end of its page" to
                 "INSERT INTO reading_progress (chapter_id, generation, manifest_revision_id, page_id, page_offset, mode, direction) " +
                 "SELECT r.chapter_id, 0, r.id, p.id, 1.0, 'continuous', 'top_to_bottom' FROM page p JOIN manifest_revision r ON r.id = p.manifest_revision_id LIMIT 1",
@@ -85,16 +88,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 5")
+        rawExecute(path, "PRAGMA user_version = 6")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 5. This build supports version 4.", failure.message)
+        assertEquals("The library uses schema version 6. This build supports version 5.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(5, connection.long("PRAGMA user_version"))
+            assertEquals(6, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 4")
+        rawExecute(path, "PRAGMA user_version = 5")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 

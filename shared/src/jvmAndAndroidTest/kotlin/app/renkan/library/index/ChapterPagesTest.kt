@@ -117,6 +117,44 @@ class ChapterPagesTest {
     }
 
     @Test
+    fun pageWhoseImageDataIsDamagedIsIndexedButFailsWhenReadForShowing() = runBlocking {
+        val raw = EncodedPngs.rows(64, 90, 24)
+        val line = EncodedPngs.scanline(64, 24)
+        val damaged = mapOf(
+            "bad filter in the last row" to EncodedPngs.png(64, 90, EncodedPngs.zlib(raw.copyOf().also { it[89 * line] = 5 })),
+            "rows missing" to EncodedPngs.png(64, 90, EncodedPngs.zlib(raw.copyOf(raw.size - line * 10))),
+            "one row too many" to EncodedPngs.png(64, 90, EncodedPngs.zlib(raw + ByteArray(line))),
+            "second zlib stream" to EncodedPngs.png(64, 90, EncodedPngs.zlib(raw) + EncodedPngs.zlib(byteArrayOf(1))),
+        )
+        for ((problem, bytes) in damaged) {
+            val chapter = listOf("1.png" to EncodedPngs.rgb(64, 90), "2.png" to bytes)
+            val archive = TestZip.archive(chapter.map { (name, data) -> TestZip.Entry(name, data, TestZip.DEFLATED) })
+            val index = LocalChapterIndexer().indexArchive(null) { TrackedArchive(archive).open() }
+            val reader = LocalChapterIndexer().archivePages { TrackedArchive(archive).open() }
+
+            assertEquals(listOf(null, null), index.pages.map { it.failure }, problem)
+            reader.read(reference(index, 0), Collect())
+            val failure = assertFailsWith<PageReadException>(problem) { reader.read(reference(index, 1), Collect()) }
+            assertEquals(PageFailure.DamagedImage, failure.failure, problem)
+            reader.close()
+        }
+    }
+
+    @Test
+    fun pageBeyondTheReadingLimitsReportsThatBeforeItsImageDataAndChangedBytesStillCount() = runBlocking {
+        val chapter = listOf("1.png" to EncodedPngs.rgb(64, 90), "2.png" to EncodedPngs.rgb(64, 90))
+        val archive = TestZip.archive(chapter.map { (name, data) -> TestZip.Entry(name, data, TestZip.DEFLATED) })
+        val index = LocalChapterIndexer().indexArchive(null) { TrackedArchive(archive).open() }
+        val small = LocalChapterIndexer(ChapterIndexLimits(maxImageSide = 32)).archivePages { TrackedArchive(archive).open() }
+
+        val tooLarge = assertFailsWith<PageReadException> { small.read(reference(index, 0), Collect()) }
+        assertEquals(PageFailure.ImageTooLarge, tooLarge.failure)
+        val changed = reference(index, 1).copy(contentSha256 = "0".repeat(64))
+        assertFailsWith<ChapterChangedException> { small.read(changed, Collect()) }
+        small.close()
+    }
+
+    @Test
     fun archiveThatCannotSeekIsStagedOnceForAllReadsAndDeletedOnClose() = runBlocking {
         val bytes = archive()
         val index = LocalChapterIndexer().indexArchive(null, TrackedArchive(bytes)::open)

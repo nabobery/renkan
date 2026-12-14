@@ -11,7 +11,19 @@ fun RenkanApp(library: LocalLibrary? = null, darkTheme: Boolean = isSystemInDark
     RenkanTheme(darkTheme = darkTheme) {
         val reader = library?.reader?.collectAsState()?.value
         if (library != null && reader != null) {
-            ReaderScreen(reader, onBack = library::closeChapter)
+            val state = library.state.collectAsState().value
+            ReaderScreen(
+                reader,
+                onBack = library::closeChapter,
+                library = ReaderLibraryActions(
+                    activity = state.activity,
+                    enabled = state.activity == null && state.writable,
+                    onRescan = library::rescan,
+                    onRelink = { library.relink(reader.chapterId) },
+                    onCancel = library::cancel,
+                ),
+            )
+            state.question?.let { QuestionDialog(it) }
         } else {
             LibraryScreen(library)
         }

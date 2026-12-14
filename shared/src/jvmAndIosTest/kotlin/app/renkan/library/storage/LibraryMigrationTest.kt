@@ -119,10 +119,69 @@ class LibraryMigrationTest {
             assertEquals(ReadingProgress(ChapterId("c1"), 0, null, null, null), db.read { it.readingProgress(ChapterId("c1")) })
         }
         withRawConnection(path) { connection ->
-            assertEquals(4, connection.long("PRAGMA user_version"))
+            assertEquals(5, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM reading_progress"))
         }
         assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    /** What version 4 of the app added to version 3. Kept verbatim so upgrades can be tested. */
+    private val version4 = version3.dropLast(1) + listOf(
+        "ALTER TABLE page ADD COLUMN width INTEGER CHECK (width > 0)",
+        "ALTER TABLE page ADD COLUMN height INTEGER CHECK (height > 0)",
+        "ALTER TABLE page ADD COLUMN byte_count INTEGER CHECK (byte_count > 0)",
+        """CREATE TABLE reading_progress (
+                chapter_id TEXT NOT NULL PRIMARY KEY REFERENCES chapter (id),
+                generation INTEGER NOT NULL CHECK (generation >= 0),
+                manifest_revision_id TEXT REFERENCES manifest_revision (id),
+                page_id TEXT REFERENCES page (id),
+                page_offset REAL CHECK (page_offset >= 0 AND page_offset < 1),
+                mode TEXT CHECK (mode <> ''),
+                direction TEXT CHECK (direction <> ''),
+                furthest_page_id TEXT REFERENCES page (id),
+                furthest_offset REAL CHECK (furthest_offset >= 0 AND furthest_offset < 1),
+                CHECK ((page_id IS NULL) = (page_offset IS NULL) AND (page_id IS NULL) = (mode IS NULL)
+                    AND (page_id IS NULL) = (direction IS NULL)),
+                CHECK ((furthest_page_id IS NULL) = (furthest_offset IS NULL)),
+                CHECK (manifest_revision_id IS NOT NULL OR (page_id IS NULL AND furthest_page_id IS NULL))
+            ) STRICT""",
+        "CREATE INDEX reading_progress_page ON reading_progress (page_id)",
+        "CREATE INDEX reading_progress_furthest_page ON reading_progress (furthest_page_id)",
+        "CREATE INDEX reading_progress_revision ON reading_progress (manifest_revision_id)",
+        "PRAGMA user_version = 4",
+    )
+
+    private val version4Rows = version3Rows.map {
+        it.replace("INSERT INTO page VALUES", "INSERT INTO page (id, manifest_revision_id, ordinal, entry_name, source_ordinal, content_sha256, failure) VALUES")
+    } + listOf(
+        "UPDATE page SET width = 1200, height = 30000, byte_count = 5000 WHERE id = 'p1'",
+        "INSERT INTO reading_progress VALUES ('c1', 2, 'r1', 'p1', 0.5, 'continuous', 'top_to_bottom', 'p1', 0.75)",
+    )
+
+    @Test
+    fun version4LibraryIsUpgradedKeepingItsReadingProgressWithoutACompletion() = libraryTest { path ->
+        rawExecute(path, *(version4 + version4Rows).toTypedArray())
+        val chapterId = ChapterId("c1")
+        val expected = ReadingProgress(
+            chapterId,
+            generation = 2,
+            revisionId = ManifestRevisionId("r1"),
+            position = ReadingPosition(PageAnchor(PageId("p1"), 0.5), ReadingMode.Continuous, ReadingDirection.TopToBottom),
+            furthest = PageAnchor(PageId("p1"), 0.75),
+            completed = false,
+        )
+
+        withLibrary(path) { db -> assertEquals(expected, db.read { it.readingProgress(chapterId) }) }
+        withRawConnection(path) { connection ->
+            assertEquals(5, connection.long("PRAGMA user_version"))
+            assertEquals(0, connection.long("SELECT count(*) FROM chapter_completion"))
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+
+        withLibrary(path) { db ->
+            val update = ReadingPositionUpdate(chapterId, 2, ManifestRevisionId("r1"), expected.position!!, completed = true)
+            assertEquals(expected.copy(completed = true), db.write { it.saveReadingPosition(update) })
+        }
     }
 
     @Test
@@ -131,7 +190,7 @@ class LibraryMigrationTest {
 
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
 
-        withRawConnection(path) { connection -> assertEquals(4, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(5, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
     }

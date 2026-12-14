@@ -48,4 +48,70 @@ class ReadingProcessDeathTest {
         assertEquals(committed.generation, restored.generation)
         assertEquals(emptyList(), integrityProblems(path))
     }
+
+    /** Imports one chapter, saves a position and completes it. Returns that progress. */
+    private suspend fun prepareCompleted(path: String): ReadingProgress {
+        val positioned = prepare(path)
+        return withLibrary(path) { db ->
+            val revision = db.read { it.manifestRevisions(positioned.chapterId).last() }
+            db.write { it.saveReadingPosition(ReadingPositionUpdate(positioned.chapterId, 0, revision.id, positioned.position!!, completed = true)) }
+        }
+    }
+
+    private fun completions(path: String): Long = withRawConnection(path) { it.long("SELECT count(*) FROM chapter_completion") }
+
+    @Test
+    fun processKilledBeforeTheCompletionCommitsLeavesPositionFurthestAndCompletionAllOld() = libraryTest { path ->
+        val committed = prepare(path)
+
+        val seen = killChildWhenReady(ReadingPositionChild::class.java, ReadingPositionChild.COMPLETION_BEFORE_COMMIT, path)
+
+        assertEquals(1, seen.count { it.contains("completed=true") })
+        assertEquals(committed, progress(path))
+        assertEquals(false, committed.completed)
+        assertEquals(0, completions(path))
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun processKilledAfterTheCompletionCommitsLeavesPositionFurthestAndCompletionAllNew() = libraryTest { path ->
+        val committed = prepare(path)
+
+        val seen = killChildWhenReady(ReadingPositionChild::class.java, ReadingPositionChild.COMPLETION_AFTER_COMMIT, path)
+
+        val restored = progress(path)
+        assertEquals(listOf(restored.toString()), seen)
+        val lastPage = withLibrary(path) { db -> db.read { it.manifestRevisions(restored.chapterId).last() }.pages.last() }
+        assertEquals(PageAnchor(lastPage.id, ReadingPositionChild.OFFSET), restored.position?.anchor)
+        assertEquals(restored.position?.anchor, restored.furthest)
+        assertEquals(true, restored.completed)
+        assertEquals(committed.generation, restored.generation)
+        assertEquals(1, completions(path))
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun processKilledBeforeTheResetCommitsKeepsTheCompletedGeneration() = libraryTest { path ->
+        val committed = prepareCompleted(path)
+
+        val seen = killChildWhenReady(ReadingPositionChild::class.java, ReadingPositionChild.RESET_BEFORE_COMMIT, path)
+
+        assertEquals(1, seen.count { it.contains("generation=1") })
+        assertEquals(committed, progress(path))
+        assertEquals(true, committed.completed)
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun processKilledAfterTheResetCommitsHasTheNewGenerationAndKeepsTheOldCompletion() = libraryTest { path ->
+        val committed = prepareCompleted(path)
+
+        val seen = killChildWhenReady(ReadingPositionChild::class.java, ReadingPositionChild.RESET_AFTER_COMMIT, path)
+
+        val restored = progress(path)
+        assertEquals(listOf(restored.toString()), seen)
+        assertEquals(ReadingProgress(committed.chapterId, committed.generation + 1, null, null, null, completed = false), restored)
+        assertEquals(1, completions(path))
+        assertEquals(emptyList(), integrityProblems(path))
+    }
 }

@@ -52,6 +52,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -79,7 +80,9 @@ import kotlinx.coroutines.withContext
  * With [reading], one chapter at a time can be open for reading while actions run. Opening waits
  * for the previous chapter to close, so its last place is saved first. Saving a place writes
  * directly to the library, which never holds a transaction while files are read, so it does not
- * wait for an action to finish.
+ * wait for an action to finish. Once a chapter closes, whether the library records it as read is
+ * shown, without waiting for an action either. When an action relinks the open chapter, the reader
+ * looks it up again at once, even while an earlier look-up still waits for the previous file.
  */
 class LibraryController internal constructor(
     databasePath: String,
@@ -109,6 +112,15 @@ class LibraryController internal constructor(
     private val availability = HashMap<ChapterId, ChapterAvailability>()
     @Volatile
     private var running: Job? = null
+
+    /**
+     * Held from reading the library's chapters until showing them, so what is shown never goes
+     * back to an earlier read. Never held while waiting for an action.
+     */
+    private val listing = Mutex()
+
+    /** The chapter the running action relinked, whose open reader reads it again once the library shows it. Guarded by [serial]. */
+    private var relinked: ChapterId? = null
 
     private val openSession = MutableStateFlow<ReaderSession?>(null)
     override val reader: StateFlow<ChapterReader?> = openSession.asStateFlow()
@@ -253,8 +265,13 @@ class LibraryController internal constructor(
             )
             if (!accepted) return@start null
         }
-        db.write { it.relinkChapter(ChapterRelink(chapterId, chapter.binding.accessReference, chapter.current.id, found, allowNewRevision = !samePages)) }
-        availability[chapterId] = found.checkedAvailability()
+        currentCoroutineContext().ensureActive()
+        // Once written, the open reader must learn of the new binding, even if the action is cancelled meanwhile.
+        withContext(NonCancellable) {
+            db.write { it.relinkChapter(ChapterRelink(chapterId, chapter.binding.accessReference, chapter.current.id, found, allowNewRevision = !samePages)) }
+            availability[chapterId] = found.checkedAvailability()
+            relinked = chapterId
+        }
         afterCommit()
         "Relinked “${chapter.title()}”."
     }
@@ -272,6 +289,7 @@ class LibraryController internal constructor(
             val previous = closing
             attached = ReaderSession(
                 title = chapter.title,
+                chapterId = chapterId,
                 resources = reading.resources,
                 imaging = reading.imaging,
                 scope = scope,
@@ -295,6 +313,7 @@ class LibraryController internal constructor(
                 withContext(NonCancellable) {
                     previous?.join()
                     session.close()
+                    showWhetherRead(session.chapterId)
                 }
             }
         }
@@ -324,7 +343,7 @@ class LibraryController internal constructor(
         binding ?: throw ChapterUnavailableException("The chapter has no file.")
         val start = progress.position?.anchor?.let { current.carry(it, revisions) }
         val pages = documents.openPages(binding.accessReference, binding.grantReference, binding.kind == ChapterKind.Folder, indexer)
-        return LoadedChapter(chapterId, progress.generation, current, start, pages)
+        return LoadedChapter(chapterId, progress.generation, current, start, pages, progress.completed)
     }
 
     /**
@@ -494,16 +513,42 @@ class LibraryController internal constructor(
         } catch (_: Exception) {
             // Without a reliable view of the bindings, keeping every grant is the safe choice.
         }
-        try {
-            val editions = db.read { reader -> reader.editionsWithChapters() }
-            mutableState.update { it.copy(loaded = true, editions = editions.withAvailability()) }
-        } catch (_: Exception) {
-            mutableState.update { it.copy(loaded = true) }
+        listing.withLock {
+            try {
+                val editions = db.read { reader -> reader.editionsWithChapters() }
+                mutableState.update { it.copy(loaded = true, editions = editions.withAvailability()) }
+            } catch (_: Exception) {
+                mutableState.update { it.copy(loaded = true) }
+            }
         }
+        val relinked = relinked.also { relinked = null }
         synchronized(sessions) { attached }?.let { session ->
-            val (chapterId, shown) = session.shownRevision ?: return@let
+            val shown = session.shownRevision
+            if (shown == null) {
+                if (session.chapterId == relinked) session.reopen()
+                return@let
+            }
+            val (chapterId, revision) = shown
             val current = runCatching { db.read { reader -> reader.manifestRevisions(chapterId).lastOrNull()?.id } }.getOrNull()
-            if (current != shown) session.markChanged()
+            when {
+                current != revision -> session.markChanged()
+                chapterId == relinked -> session.reopen()
+            }
+        }
+    }
+
+    /** Shows whether the library now records [chapterId] as read, as the reading that just closed left it. */
+    private suspend fun showWhetherRead(chapterId: ChapterId) {
+        listing.withLock {
+            val read = try {
+                database.await().read { reader -> reader.readingProgress(chapterId).completed }
+            } catch (_: Exception) {
+                // The library could not be read, so what it shows stays as it was.
+                return
+            }
+            mutableState.update { state ->
+                state.copy(editions = state.editions.map { edition -> edition.copy(chapters = edition.chapters.map { if (it.id == chapterId) it.copy(read = read) else it }) })
+            }
         }
     }
 
@@ -627,6 +672,7 @@ class LibraryController internal constructor(
                             pageCount = pages.size,
                             failedPages = pages.count { it.failure != null },
                             availability = Unchecked,
+                            read = readingProgress(chapter.id).completed,
                         )
                     },
                 )

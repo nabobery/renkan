@@ -61,13 +61,25 @@ interface LibraryWriter : LibraryReader {
      * Stores [update] as the chapter's reading position and moves its furthest point to the
      * position when that lies farther in reading order. A furthest point in an earlier revision
      * is first carried to the same page of the current one as [ManifestRevision.carry] does, and
-     * dropped when it has no match there. Returns the progress afterwards.
+     * dropped when it has no match there. A [ReadingPositionUpdate.completed] update also records
+     * the chapter as completed in its generation, once however often it is sent. Returns the
+     * progress afterwards.
      *
+     * @throws ReadingStateResetException when the chapter's generation is not
+     *   [ReadingPositionUpdate.generation].
      * @throws LibraryStaleStateException when the chapter's current revision is not
-     *   [ReadingPositionUpdate.revisionId], its generation is not [ReadingPositionUpdate.generation],
-     *   or the position names a page outside that revision. Nothing is stored then.
+     *   [ReadingPositionUpdate.revisionId], or the position names a page outside that revision.
+     *   Nothing is stored then.
      */
     fun saveReadingPosition(update: ReadingPositionUpdate): ReadingProgress
+
+    /**
+     * Starts reading [chapterId] over: a new generation without a position, furthest point or
+     * completion. Completions of earlier generations are kept. Returns the progress afterwards.
+     *
+     * @throws ReadingStateResetException when the chapter's generation is not [expectedGeneration].
+     */
+    fun resetReading(chapterId: ChapterId, expectedGeneration: Long): ReadingProgress
 }
 
 /**

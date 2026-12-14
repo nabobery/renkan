@@ -54,6 +54,7 @@ import app.renkan.library.ChapterAvailability
 import app.renkan.library.LibraryActivity
 import app.renkan.library.LibraryChapter
 import app.renkan.library.LibraryEdition
+import app.renkan.library.LibraryQuestion
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.ChapterId
@@ -85,15 +86,19 @@ fun LibraryScreen(library: LocalLibrary?, modifier: Modifier = Modifier) {
             else -> Chapters(state, library, contentModifier)
         }
     }
-    state.question?.let { question ->
-        AlertDialog(
-            onDismissRequest = { question.answer(false) },
-            title = { Text(question.title) },
-            text = { Text(question.message) },
-            confirmButton = { TextButton(onClick = { question.answer(true) }) { Text(question.confirmLabel) } },
-            dismissButton = { TextButton(onClick = { question.answer(false) }) { Text(question.dismissLabel) } },
-        )
-    }
+    state.question?.let { QuestionDialog(it) }
+}
+
+/** Asks the decision the running action waits for. */
+@Composable
+internal fun QuestionDialog(question: LibraryQuestion) {
+    AlertDialog(
+        onDismissRequest = { question.answer(false) },
+        title = { Text(question.title) },
+        text = { Text(question.message) },
+        confirmButton = { TextButton(onClick = { question.answer(true) }) { Text(question.confirmLabel) } },
+        dismissButton = { TextButton(onClick = { question.answer(false) }) { Text(question.dismissLabel) } },
+    )
 }
 
 @Composable
@@ -270,10 +275,11 @@ private fun LibraryChapter.detail(): String = when (availability) {
         append(if (pageCount == 1) "1 page" else "$pageCount pages")
         if (failedPages > 0) append(" · $failedPages can't be shown")
         if (availability == ChapterAvailability.Unverified) append(" · Not fully checked")
+        if (read) append(" · Read")
     }
 }
 
-private fun LibraryActivity.label(): String = when (this) {
+internal fun LibraryActivity.label(): String = when (this) {
     LibraryActivity.Adding -> "Adding…"
     LibraryActivity.Checking -> "Checking files…"
     LibraryActivity.Relinking -> "Relinking…"

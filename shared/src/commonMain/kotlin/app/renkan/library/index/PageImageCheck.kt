@@ -82,6 +82,9 @@ internal class PageImageCheck(private val limits: ChapterIndexLimits) {
         }
     }
 
+    /** Whether the bytes so far already fail the check. */
+    val failed: Boolean get() = failure != null
+
     fun result(): PageImageResult {
         failure?.let { return PageImageResult.Failed(it) }
         valid?.let { return it }

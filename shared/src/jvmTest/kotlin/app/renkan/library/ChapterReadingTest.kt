@@ -7,13 +7,20 @@ import app.renkan.library.access.LocalDocuments
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
 import app.renkan.library.index.ChapterIndex
+import app.renkan.library.index.ChapterPages
+import app.renkan.library.index.CheckedImage
 import app.renkan.library.index.LocalChapterIndexer
+import app.renkan.library.index.PageSink
 import app.renkan.library.index.TestZip
+import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.PageReference
 import app.renkan.library.storage.ReadingProgress
 import app.renkan.reader.ChapterReader
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
+import app.renkan.reader.ReaderAction
+import app.renkan.reader.ReaderSession
 import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ReaderResources
 import app.renkan.reader.ReaderView
@@ -22,9 +29,11 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
@@ -33,6 +42,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -46,16 +56,25 @@ class ChapterReadingTest {
 
     private class Picker : ChapterPicker {
         val archives = ArrayDeque<Path>()
+        val folders = ArrayDeque<Path>()
 
         override suspend fun pickArchive(): LocalDocument? = archives.removeFirstOrNull()?.let(PathDocuments::describe)
 
-        override suspend fun pickFolder(): LocalDocument? = null
+        override suspend fun pickFolder(): LocalDocument? = folders.removeFirstOrNull()?.let(PathDocuments::describe)
     }
 
-    /** Reads through [PathDocuments], holding each index at [gate] while one is set. */
+    /**
+     * Reads through [PathDocuments], holding each index at [gate] while one is set, and the next
+     * opening of pages at [openGate], without letting cancellation end that wait. Counts page reads
+     * that fail in [failedReads].
+     */
     private class GatedDocuments(private val delegate: LocalDocuments = PathDocuments()) : LocalDocuments by delegate {
         @Volatile var gate: CompletableDeferred<Unit>? = null
         val entered = CompletableDeferred<Unit>()
+
+        @Volatile var openGate: CompletableDeferred<Unit>? = null
+        val openEntered = CompletableDeferred<Unit>()
+        val failedReads = AtomicInteger()
 
         override suspend fun index(document: LocalDocument, indexer: LocalChapterIndexer): ChapterIndex {
             gate?.let { gate ->
@@ -63,6 +82,23 @@ class ChapterReadingTest {
                 gate.await()
             }
             return delegate.index(document, indexer)
+        }
+
+        override suspend fun openPages(reference: String, grant: String?, isFolder: Boolean, indexer: LocalChapterIndexer): ChapterPages {
+            openGate?.let { gate ->
+                openGate = null
+                openEntered.complete(Unit)
+                withContext(NonCancellable) { gate.await() }
+            }
+            val pages = delegate.openPages(reference, grant, isFolder, indexer)
+            return object : ChapterPages by pages {
+                override suspend fun read(page: PageReference, sink: PageSink): CheckedImage = try {
+                    pages.read(page, sink)
+                } catch (failure: Exception) {
+                    if (failure !is kotlinx.coroutines.CancellationException) failedReads.incrementAndGet()
+                    throw failure
+                }
+            }
         }
     }
 
@@ -110,13 +146,18 @@ class ChapterReadingTest {
             return assertNotNull(library.reader.value).also { it.setViewport(400, 600) }
         }
 
-        suspend fun close() {
+        /** Goes back to the library, which closes the chapter in the background. Opening the next one waits for that. */
+        fun close() {
             library.closeChapter()
             assertNull(library.reader.value)
         }
 
-        /** The reading progress of the only chapter, read through a separate connection. */
+        /**
+         * The reading progress of the only chapter, read through a separate connection once the
+         * library closed, so nothing it still writes or reads overlaps.
+         */
         suspend fun progress(): ReadingProgress {
+            library.close()
             val db = LibraryDatabase.open(databasePath)
             try {
                 return db.read { reader ->
@@ -333,5 +374,258 @@ class ChapterReadingTest {
 
         assertTrue((failed as ReaderView.Failed).message.isNotBlank())
         assertEquals(0, resources.tileBytes.inUse)
+    }
+
+    /** Reports every frame the reader shows as drawn, as the screen does, until [done]. */
+    private suspend fun ChapterReader.drawFramesUntil(done: suspend () -> Boolean) = withTimeout(30_000) {
+        while (!done()) {
+            (view.value as? ReaderView.Showing)?.let { drawn(it.frame) }
+            delay(20)
+        }
+    }
+
+    /** Starts reading [chapterId] over through a separate connection, while the library does nothing else. */
+    private suspend fun Fixture.startOver(chapterId: ChapterId) {
+        val db = LibraryDatabase.open(databasePath)
+        try {
+            db.write { writer -> writer.resetReading(chapterId, writer.readingProgress(chapterId).generation) }
+        } finally {
+            db.close()
+        }
+    }
+
+    private fun LibraryState.onlyChapter(): LibraryChapter = editions.single().chapters.single()
+
+    private suspend fun Fixture.question(): LibraryQuestion = withTimeout(10_000) { library.state.mapNotNull { it.question }.first() }
+
+    @Test
+    fun chapterReadToItsEndIsSavedAsReadAndTheLibrarySaysSo() = fixture {
+        add(archive("Chapter.cbz", 1, 2, 3))
+        val reader = open()
+        reader.drawn()
+
+        reader.scrollBy(10_000f)
+        reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
+        close()
+        assertTrue(progress().completed)
+
+        val read = withTimeout(10_000) { library.state.first { state -> state.editions.single().chapters.single().read } }
+        assertTrue(read.editions.single().chapters.single().read)
+        assertEquals(0, resources.tileBytes.inUse)
+    }
+
+    @Test
+    fun chapterWhoseFileMovedOpensOnceRelinkedFromTheReader() = fixture {
+        val file = archive("Chapter.cbz", 1, 2)
+        add(file)
+        val moved = Files.move(file, files.resolve("Moved.cbz"))
+
+        val reader = open()
+        val failed = withTimeout(10_000) { reader.view.first { it is ReaderView.Failed } } as ReaderView.Failed
+        assertTrue(ReaderAction.Relink in failed.actions, "${failed.actions}")
+        picker.archives.addLast(moved)
+        library.relink(reader.chapterId)
+        reader.drawn()
+        idle()
+        reader.scrollBy(10_000f)
+        reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
+        close()
+        library.close()
+        assertTrue(progress().completed)
+    }
+
+    @Test
+    fun relinkingAnOpenChapterToOtherPagesAsksFirstAndOnlyThenStopsSavingItsPlace() = fixture {
+        add(archive("Chapter.cbz", 1, 2, 3))
+        val reader = open()
+        reader.drawn()
+        val other = archive("Other.cbz", 1, 5, 3)
+
+        picker.archives.addLast(other)
+        library.relink(reader.chapterId)
+        question().answer(false)
+        idle()
+        assertNull((reader.view.value as ReaderView.Showing).notice)
+
+        picker.archives.addLast(other)
+        library.relink(reader.chapterId)
+        question().answer(true)
+        idle()
+        val notice = withTimeout(10_000) { reader.view.first { (it as? ReaderView.Showing)?.notice != null } } as ReaderView.Showing
+        reader.scrollBy(900f)
+        reader.settle()
+        close()
+
+        assertTrue("changed" in notice.notice!!, notice.notice)
+        assertNull(progress().position)
+    }
+
+    @Test
+    fun progressStartedOverWhileTheChapterIsOpenStopsSavingWithItsOwnNoticeAndCompletesNothing() = fixture {
+        add(archive("Chapter.cbz", 1, 2))
+        val reader = open()
+        reader.drawn()
+        val chapterId = reader.chapterId
+        val db = LibraryDatabase.open(databasePath)
+        val generation = try {
+            db.write { writer -> writer.resetReading(chapterId, writer.readingProgress(chapterId).generation).generation }
+        } finally {
+            db.close()
+        }
+
+        reader.scrollBy(10_000f)
+        reader.settle()
+        val notice = withTimeout(10_000) { reader.view.first { (it as? ReaderView.Showing)?.notice != null } } as ReaderView.Showing
+        repeat(20) {
+            (reader.view.value as? ReaderView.Showing)?.let { reader.drawn(it.frame) }
+            delay(20)
+        }
+        close()
+        library.close()
+
+        assertTrue("reset" in notice.notice!!, notice.notice)
+        val progress = progress()
+        assertEquals(generation, progress.generation)
+        assertNull(progress.position)
+        assertTrue(!progress.completed)
+    }
+
+    @Test
+    fun goingBackWhileARelinkWaitsForAnAnswerLeavesTheAnswerToTheLibrary() = fixture {
+        add(archive("Chapter.cbz", 1, 2, 3))
+        val reader = open()
+        reader.drawn()
+        picker.archives.addLast(archive("Other.cbz", 4, 5, 6))
+        library.relink(reader.chapterId)
+        val question = question()
+
+        close()
+        question.answer(true)
+        val state = idle()
+
+        assertEquals("Relinked “Chapter”.", state.notice)
+        assertNull(library.reader.value)
+        assertNull(progress().position)
+        assertEquals(0, resources.tileBytes.inUse)
+        assertEquals(0, resources.decoders.inUse)
+    }
+
+    @Test
+    fun chapterWhoseProgressStartedOverIsNoLongerShownAsReadOnceTheLibraryIsReadAgain() = fixture {
+        add(archive("Chapter.cbz", 1, 2))
+        val reader = open()
+        reader.drawn()
+        reader.scrollBy(10_000f)
+        reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
+        close()
+        withTimeout(10_000) { library.state.first { it.onlyChapter().read } }
+
+        startOver(reader.chapterId)
+        val rescanned = rescanAccepting()
+
+        assertTrue(!rescanned.onlyChapter().read, "The chapter is still shown as read.")
+        assertTrue(!progress().completed)
+    }
+
+    @Test
+    fun chapterWhoseProgressStartedOverBeforeItClosedIsNotShownAsRead() = fixture {
+        add(archive("Chapter.cbz", 1, 2))
+        val reader = open()
+        reader.drawn()
+        reader.scrollBy(10_000f)
+        reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
+        startOver(reader.chapterId)
+
+        close()
+        // Opening again waits until the chapter that was open finished closing.
+        open().firstShown()
+        val shown = library.state.value.onlyChapter()
+        close()
+
+        assertTrue(!shown.read, "The chapter is shown as read although its progress started over.")
+    }
+
+    @Test
+    fun chapterReadWhileAnImportWaitsIsShownAsReadWithoutWaitingForTheImport() = fixture {
+        add(archive("Chapter.cbz", 1, 2))
+        val reader = open()
+        reader.drawn()
+        val gate = CompletableDeferred<Unit>().also { documents.gate = it }
+        picker.archives.addLast(archive("Other.cbz", 4))
+        library.addFile()
+        documents.entered.await()
+
+        reader.scrollBy(10_000f)
+        reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
+        close()
+        val read = withTimeout(10_000) { library.state.first { state -> state.editions.flatMap { it.chapters }.single { it.title == "Chapter" }.read } }
+
+        assertEquals(LibraryActivity.Adding, read.activity)
+        gate.complete(Unit)
+        assertEquals(2, idle().editions.size)
+        assertTrue(progress().completed)
+    }
+
+    @Test
+    fun relinkWhileARetryWaitsForTheEarlierFileOpensTheChapterFromTheNewOneAtOnce() = fixture {
+        val file = archive("Chapter.cbz", 1, 2)
+        add(file)
+        val moved = Files.move(file, files.resolve("Moved.cbz"))
+        val reader = open()
+        withTimeout(10_000) { reader.view.first { it is ReaderView.Failed } }
+        val gate = CompletableDeferred<Unit>().also { documents.openGate = it }
+        reader.retry()
+        withTimeout(10_000) { documents.openEntered.await() }
+
+        picker.archives.addLast(moved)
+        library.relink(reader.chapterId)
+        try {
+            reader.drawn()
+        } finally {
+            gate.complete(Unit)
+        }
+        idle()
+        reader.scrollBy(10_000f)
+        reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
+        val shown = reader.view.value as ReaderView.Showing
+        close()
+
+        assertNull(shown.problem)
+        assertTrue(progress().completed)
+        assertEquals(0, resources.decoders.inUse)
+    }
+
+    @Test
+    fun missingFolderPageIsReadAgainOnRetryOnlyOnceItsBytesAreTheSameAgain() = fixture {
+        val folder = Files.createDirectories(files.resolve("Chapter"))
+        for (label in 1..2) Files.write(folder.resolve("$label.png"), RealImages.stripedPng(800, 1200, band = 1200, first = label))
+        picker.folders.addLast(folder)
+        idle()
+        library.addFolder()
+        idle()
+        val page = folder.resolve("2.png")
+        val original = Files.readAllBytes(page)
+        Files.delete(page)
+
+        val reader = open()
+        withTimeout(10_000) { while (documents.failedReads.get() < 1) delay(10) }
+        reader.scrollBy(10_000f)
+        val missing = withTimeout(10_000) { reader.view.first { (it as? ReaderView.Showing)?.problem != null } } as ReaderView.Showing
+        assertTrue(ReaderAction.Retry in missing.problem!!.actions, "${missing.problem}")
+
+        Files.write(page, RealImages.stripedPng(800, 1200, band = 1200, first = 9))
+        reader.retry()
+        withTimeout(10_000) { while (documents.failedReads.get() < 2) delay(10) }
+        repeat(25) {
+            (reader.view.value as? ReaderView.Showing)?.let { reader.drawn(it.frame) }
+            delay(20)
+        }
+        assertTrue(!(reader as ReaderSession).savedAsRead, "A page with other bytes completed the chapter.")
+
+        Files.write(page, original)
+        reader.retry()
+        reader.drawFramesUntil { reader.savedAsRead }
+        close()
+        assertTrue(progress().completed)
     }
 }

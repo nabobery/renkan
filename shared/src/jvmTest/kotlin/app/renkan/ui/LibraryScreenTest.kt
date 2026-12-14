@@ -22,6 +22,9 @@ import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
 import app.renkan.reader.ChapterReader
+import app.renkan.reader.ReaderAction
+import app.renkan.reader.ReaderProblem
+import app.renkan.reader.ReaderView
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -57,7 +60,7 @@ class LibraryScreenTest {
 
         override fun openChapter(chapterId: ChapterId) {
             calls += "open ${chapterId.value}"
-            reader.value = FakeReader(state.value.editions.flatMap { it.chapters }.single { it.id == chapterId }.title)
+            reader.value = FakeReader(state.value.editions.flatMap { it.chapters }.single { it.id == chapterId }.title, chapterId = chapterId)
         }
 
         override fun closeChapter() {
@@ -159,6 +162,48 @@ class LibraryScreenTest {
             onNodeWithText("Use new pages").performClick()
         }
         assertEquals(listOf(true), answers)
+    }
+
+    @Test
+    fun chapterOpenFromTheLibraryOffersItsRelinkAndRescanAndAsksTheLibrarysQuestionAboveIt() {
+        val answers = mutableListOf<Boolean>()
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard)))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Ch. 43").performClick()
+            val reader = library.reader.value as FakeReader
+            reader.view.value = ReaderView.Showing(
+                pages = emptyList(),
+                notice = null,
+                problem = ReaderProblem("Page 2: Renkan couldn't read this page.", setOf(ReaderAction.Retry, ReaderAction.Relink, ReaderAction.Rescan)),
+            )
+            waitForIdle()
+
+            onNodeWithText("Rescan").performClick()
+            onNodeWithText("Relink").performClick()
+            library.state.value = library.state.value.copy(
+                activity = LibraryActivity.Relinking,
+                question = LibraryQuestion("Use these pages?", "They don't match.", "Use new pages", "Keep current") { answers += it },
+            )
+            waitForIdle()
+
+            onNodeWithText("Relinking…").assertIsDisplayed()
+            onNodeWithText("Use these pages?").assertIsDisplayed()
+            onNodeWithText("Use new pages").performClick()
+        }
+        assertEquals(listOf("open c3", "rescan", "relink c3"), library.calls)
+        assertEquals(listOf(true), answers)
+    }
+
+    @Test
+    fun chapterReadToItsEndSaysSo() {
+        val edition = standard.copy(chapters = listOf(standard.chapters.first().copy(read = true)))
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(edition)))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+
+            onNodeWithText("3 pages · Read").assertIsDisplayed()
+        }
     }
 
     @Test
