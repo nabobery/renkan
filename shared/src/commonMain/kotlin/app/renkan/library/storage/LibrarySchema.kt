@@ -5,13 +5,17 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 1
+    const val VERSION = 2
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
 
-    /** Text columns are STRICT so SQLite never converts IDs such as `007` into numbers. */
-    private val tables = listOf(
+    /**
+     * The tables of version 1. A new file gets these and then every migration, so new and upgraded
+     * libraries share one schema. Text columns are STRICT so SQLite never converts IDs such as `007`
+     * into numbers.
+     */
+    private val version1 = listOf(
         """
         CREATE TABLE series (
             id TEXT NOT NULL PRIMARY KEY,
@@ -70,7 +74,33 @@ internal object LibrarySchema {
         "CREATE INDEX local_file_binding_chapter ON local_file_binding (chapter_id)",
     )
 
-    /** Enforces foreign keys, then creates the schema in an empty file or checks an existing one. */
+    /**
+     * Statements that upgrade version `n + 1` to `n + 2` at index `n`. Columns added to existing tables
+     * are nullable, because earlier versions did not record them.
+     */
+    private val migrations = listOf(
+        // Original entry positions, content digests and failures of pages, publication dates of
+        // revisions, and modification times of chapter files.
+        listOf(
+            """
+            ALTER TABLE manifest_revision ADD COLUMN publication_date TEXT
+                CHECK (publication_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]')
+            """,
+            "ALTER TABLE page ADD COLUMN source_ordinal INTEGER CHECK (source_ordinal >= 0)",
+            """
+            ALTER TABLE page ADD COLUMN content_sha256 TEXT
+                CHECK (length(content_sha256) = 64 AND content_sha256 NOT GLOB '*[^0-9a-f]*')
+            """,
+            "ALTER TABLE page ADD COLUMN failure TEXT CHECK (failure <> '')",
+            "CREATE UNIQUE INDEX page_source_ordinal ON page (manifest_revision_id, source_ordinal)",
+            "ALTER TABLE local_file_binding ADD COLUMN file_modified_at INTEGER",
+        ),
+    )
+
+    /**
+     * Enforces foreign keys, then creates the schema in an empty file or checks an existing one and
+     * upgrades it. Creation and upgrades commit together with the checks or not at all.
+     */
     fun prepare(connection: SQLiteConnection) {
         connection.execSQL("PRAGMA foreign_keys = ON")
         if (connection.pragma("foreign_keys") != 1L) {
@@ -87,8 +117,9 @@ internal object LibrarySchema {
                     throw UnsupportedLibraryDatabaseException(
                         "The library uses schema version $version. This build supports version $VERSION.",
                     )
-                version < VERSION ->
+                version < 1 ->
                     throw UnsupportedLibraryDatabaseException("The library has unknown schema version $version.")
+                version < VERSION -> migrate(connection, from = version.toInt())
             }
             val brokenReferences = connection.prepare("SELECT count(*) FROM pragma_foreign_key_check").use {
                 it.step()
@@ -102,8 +133,14 @@ internal object LibrarySchema {
     }
 
     private fun create(connection: SQLiteConnection) {
-        tables.forEach { connection.execSQL(it.trimIndent()) }
+        version1.forEach { connection.execSQL(it.trimIndent()) }
         connection.execSQL("PRAGMA application_id = $APPLICATION_ID")
+        migrate(connection, from = 1)
+    }
+
+    private fun migrate(connection: SQLiteConnection, from: Int) {
+        check(migrations.size == VERSION - 1) { "Each schema version needs one migration." }
+        migrations.drop(from - 1).flatten().forEach { connection.execSQL(it.trimIndent()) }
         connection.execSQL("PRAGMA user_version = $VERSION")
     }
 

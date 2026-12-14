@@ -35,13 +35,15 @@ object SyntheticSeed {
             add("  edition name=${edition.editionName}")
             for (chapter in edition.chapters) {
                 add("    chapter number=${chapter.number} translation=${chapter.translation}")
-                add("      revision 1")
-                chapter.pageNames.forEachIndexed { ordinal, name -> add("        page $ordinal $name") }
+                add("      revision 1 date=null")
+                chapter.pageNames.forEachIndexed { ordinal, name ->
+                    add("        page $ordinal $name source=$ordinal sha256=null failure=null")
+                }
             }
         }
         for (edition in editions) {
-            add("binding ${edition.containerReference} edition")
-            edition.chapters.forEach { add("binding ${it.fileReference} chapter") }
+            add("binding ${edition.containerReference} edition modified=null")
+            edition.chapters.forEach { add("binding ${it.fileReference} chapter modified=null") }
         }
     }
 
@@ -58,7 +60,7 @@ object SyntheticSeed {
                     fileReference = "$container/${chapter.file}",
                     number = chapter.number,
                     translation = chapter.translation,
-                    pageNames = (1..chapter.pages).map { "$it.png" },
+                    pages = (1..chapter.pages).map { "$it.png" }.asPages(),
                 )
             },
         )
@@ -71,6 +73,6 @@ fun singleChapterEdition(title: String, referencePrefix: String, source: SourceR
         seriesTitle = title,
         editionName = null,
         containerReference = referencePrefix,
-        chapters = listOf(LocalChapterImport("$referencePrefix/chapter.cbz", "1", null, listOf("1.png"))),
+        chapters = listOf(LocalChapterImport("$referencePrefix/chapter.cbz", "1", null, pagesNamed("1.png"))),
         source = source,
     )

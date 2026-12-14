@@ -48,8 +48,13 @@ fun LibraryReader.describe(withIds: Boolean): List<String> {
                 for (chapter in reader.chapters(edition.id)) {
                     add("    chapter${id(chapter.id.value)} number=${chapter.number} translation=${chapter.translation}")
                     for (revision in reader.manifestRevisions(chapter.id)) {
-                        add("      revision${id(revision.id.value)} ${revision.revision}")
-                        revision.pages.forEach { add("        page${id(it.id.value)} ${it.ordinal} ${it.entryName}") }
+                        add("      revision${id(revision.id.value)} ${revision.revision} date=${revision.publicationDate}")
+                        revision.pages.forEach {
+                            add(
+                                "        page${id(it.id.value)} ${it.ordinal} ${it.entryName} " +
+                                    "source=${it.sourceOrdinal} sha256=${it.contentSha256} failure=${it.failure}",
+                            )
+                        }
                     }
                 }
             }
@@ -60,7 +65,7 @@ fun LibraryReader.describe(withIds: Boolean): List<String> {
             } else {
                 if (binding.editionId != null) " edition" else " chapter"
             }
-            add("binding${id(binding.id.value)} ${binding.accessReference}$target")
+            add("binding${id(binding.id.value)} ${binding.accessReference}$target modified=${binding.fileModifiedAt}")
         }
     }
 }

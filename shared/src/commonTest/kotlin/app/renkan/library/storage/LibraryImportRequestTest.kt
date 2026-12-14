@@ -6,13 +6,19 @@ import kotlin.test.assertFailsWith
 
 class LibraryImportRequestTest {
 
-    private val chapter = LocalChapterImport("folder/chapter.cbz", "1", null, listOf("1.png"))
+    private val chapter = LocalChapterImport("folder/chapter.cbz", "1", null, pagesNamed("1.png"))
 
     @Test
     fun blankOrMissingValuesAreRejected() {
-        assertFailsWith<IllegalArgumentException> { LocalChapterImport(" ", "1", null, listOf("1.png")) }
+        assertFailsWith<IllegalArgumentException> { LocalChapterImport(" ", "1", null, pagesNamed("1.png")) }
         assertFailsWith<IllegalArgumentException> { LocalChapterImport("a.cbz", "1", null, emptyList()) }
-        assertFailsWith<IllegalArgumentException> { LocalChapterImport("a.cbz", "1", null, listOf("1.png", "")) }
+        assertFailsWith<IllegalArgumentException> { LocalPageImport("", 0) }
+        assertFailsWith<IllegalArgumentException> { LocalPageImport("1.png", -1) }
+        assertFailsWith<IllegalArgumentException> { LocalPageImport("1.png", 0, "A".repeat(64)) }
+        assertFailsWith<IllegalArgumentException> { LocalPageImport("1.png", 0, "a".repeat(63)) }
+        assertFailsWith<IllegalArgumentException> {
+            LocalChapterImport("a.cbz", "1", null, listOf(LocalPageImport("1.png", 3), LocalPageImport("2.png", 3)))
+        }
         assertFailsWith<IllegalArgumentException> { LocalEditionImport("", null, null, listOf(chapter)) }
         assertFailsWith<IllegalArgumentException> { LocalEditionImport("Title", null, "", listOf(chapter)) }
         assertFailsWith<IllegalArgumentException> { LocalEditionImport("Title", null, null, emptyList()) }
@@ -33,7 +39,7 @@ class LibraryImportRequestTest {
             seriesTitle = " Title ",
             editionName = "",
             containerReference = "folder",
-            chapters = listOf(chapter.copy(pageNames = names), chapter.copy(fileReference = "Folder/chapter.cbz")),
+            chapters = listOf(chapter.copy(pages = names.asPages()), chapter.copy(fileReference = "Folder/chapter.cbz")),
             source = SourceReference("007", " 7"),
         )
         assertEquals(names, edition.chapters[0].pageNames)

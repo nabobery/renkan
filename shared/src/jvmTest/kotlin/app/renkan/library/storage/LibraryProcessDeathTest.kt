@@ -31,7 +31,7 @@ class LibraryProcessDeathTest {
         assertTrue(uncommitted.containsAll(committed))
         assertTrue(uncommitted.any { it.contains(SyntheticSeed.collector.seriesTitle) })
         assertTrue(uncommitted.any { it.contains(LibraryImportChild.LARGE_EDITION.seriesTitle) })
-        assertEquals(1, uncommitted.count { it.matches(Regex(" *revision \\S+ 2")) })
+        assertEquals(1, uncommitted.count { it.matches(Regex(" *revision \\S+ 2 date=null")) })
         assertTrue(Path(path).fileSize() > committedSize, "Uncommitted pages should have reached the library file")
         assertContentEquals(hotJournalMagic, journal(path).readBytes().copyOf(hotJournalMagic.size))
 

@@ -76,7 +76,7 @@ class LibraryImportTest {
     fun knownChapterFoundThroughItsFileJoinsItsEditionWithoutTheContainer() = libraryTest { path ->
         withLibrary(path) { db ->
             val first = db.write { it.importEdition(standard) }
-            val laterChapter = LocalChapterImport("${standard.containerReference}/Ch. 44.cbz", "44", null, listOf("1.png"))
+            val laterChapter = LocalChapterImport("${standard.containerReference}/Ch. 44.cbz", "44", null, pagesNamed("1.png"))
             val again = standard.copy(containerReference = null, chapters = listOf(standard.chapters[0], laterChapter))
 
             val second = db.write { it.importEdition(again) }
@@ -90,7 +90,7 @@ class LibraryImportTest {
     @Test
     fun changedPageListAddsARevisionAndKeepsEarlierPageReferences() = libraryTest { path ->
         val chapter = standard.chapters[0]
-        val longer = standard.copy(chapters = listOf(chapter.copy(pageNames = chapter.pageNames + "4.png")))
+        val longer = standard.copy(chapters = listOf(chapter.copy(pages = (chapter.pageNames + "4.png").asPages())))
         withLibrary(path) { db ->
             val first = db.write { it.importEdition(standard) }.chapters[0]
             val before = db.read { it.manifestRevisions(first.chapterId) }
@@ -115,9 +115,9 @@ class LibraryImportTest {
         val composed = "page-13-café.png"
         val decomposed = "page-13-café.png"
         val names = listOf(composed, decomposed, "dup.png", "dup.png", " spaced  name .png", "日本/01.png")
-        val chapter = LocalChapterImport("unicode/chapter.cbz", null, null, names)
+        val chapter = LocalChapterImport("unicode/chapter.cbz", null, null, names.asPages())
         val edition = LocalEditionImport("Unicode", null, null, listOf(chapter))
-        val swapped = edition.copy(chapters = listOf(chapter.copy(pageNames = listOf(decomposed, composed) + names.drop(2))))
+        val swapped = edition.copy(chapters = listOf(chapter.copy(pages = (listOf(decomposed, composed) + names.drop(2)).asPages())))
         assertNotEquals(composed, decomposed)
 
         withLibrary(path) { db ->
@@ -145,7 +145,7 @@ class LibraryImportTest {
             seriesTitle = "Numbers",
             editionName = null,
             containerReference = null,
-            chapters = numbers.mapIndexed { i, number -> LocalChapterImport("numbers/$i.cbz", number, null, listOf("1.png")) },
+            chapters = numbers.mapIndexed { i, number -> LocalChapterImport("numbers/$i.cbz", number, null, pagesNamed("1.png")) },
         )
         withLibrary(path) { db ->
             db.write { writer ->
@@ -184,7 +184,7 @@ class LibraryImportTest {
                 LocalEditionImport("Mixed", null, null, listOf(standard.chapters[0], collector.chapters[0])),
                 LocalEditionImport("Mixed", null, collector.containerReference, listOf(standard.chapters[0])),
                 LocalEditionImport("Container as file", null, null, listOf(standard.chapters[0].copy(fileReference = standard.containerReference!!))),
-                LocalEditionImport("File as container", null, standard.chapters[0].fileReference, listOf(LocalChapterImport("fresh.cbz", null, null, listOf("1.png")))),
+                LocalEditionImport("File as container", null, standard.chapters[0].fileReference, listOf(LocalChapterImport("fresh.cbz", null, null, pagesNamed("1.png")))),
                 standard.copy(source = SourceReference("1", "standard")),
             )
 
@@ -269,7 +269,7 @@ class LibraryImportTest {
 
     @Test
     fun pagesClearedAfterTheRequestWasBuiltAreRejected() = libraryTest { path ->
-        val pages = mutableListOf("1.png")
+        val pages = mutableListOf(LocalPageImport("1.png", 0))
         val edition = LocalEditionImport("Changed", null, null, listOf(LocalChapterImport("changed/1.cbz", "1", null, pages)))
         pages.clear()
         assertImportRejectedWithoutChanges(path, edition)
@@ -277,7 +277,7 @@ class LibraryImportTest {
 
     @Test
     fun chaptersClearedAfterTheRequestWasBuiltAreRejected() = libraryTest { path ->
-        val chapters = mutableListOf(LocalChapterImport("changed/1.cbz", "1", null, listOf("1.png")))
+        val chapters = mutableListOf(LocalChapterImport("changed/1.cbz", "1", null, pagesNamed("1.png")))
         val edition = LocalEditionImport("Changed", null, "changed", chapters)
         chapters.clear()
         assertImportRejectedWithoutChanges(path, edition)
@@ -285,7 +285,7 @@ class LibraryImportTest {
 
     @Test
     fun referenceRepeatedAfterTheRequestWasBuiltIsRejected() = libraryTest { path ->
-        val chapters = mutableListOf(LocalChapterImport("changed/1.cbz", "1", null, listOf("1.png")))
+        val chapters = mutableListOf(LocalChapterImport("changed/1.cbz", "1", null, pagesNamed("1.png")))
         val edition = LocalEditionImport("Changed", null, "changed", chapters)
         chapters += chapters[0].copy(number = "2")
         assertImportRejectedWithoutChanges(path, edition)
