@@ -1,0 +1,16 @@
+# Build outputs
+.gradle/
+.kotlin/
+build/
+
+# Local machine and IDE files
+local.properties
+.idea/
+*.iml
+.DS_Store
+
+# Private working notes
+/docs/design/
+/docs/plans/
+/docs/reviews/
+/docs/spikes/
