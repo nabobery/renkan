@@ -1172,21 +1172,23 @@ class ReaderSessionTest {
         val resources = resources(decoders = 2)
         val saves = Saves()
         val session = session(chapter, chapterPages = pagesObject, imaging = imaging, resources = resources, saves = saves)
-        session.setViewport(400, 600)
-        session.rendered(600)
+        // Each page is 600 pixels tall. Keep the prefetch window inside the first and last
+        // pages so a neighbour's decoder cannot overlap the skipped-page checks.
+        val viewHeight = 250
+        session.setViewport(400, viewHeight)
+        session.rendered(viewHeight)
 
         session.scrollBy(100_000f)
-        session.rendered(600)
+        session.rendered(viewHeight)
         withTimeout(3_000) { while (pagesObject.reading.get() > 0 || imaging.open.get() > 0) delay(5) }
-        val readBeforeTheEnd = pagesObject.reads.toSet()
+        assertEquals(listOf(chapter.first().entryName, chapter.last().entryName), pagesObject.reads.toList())
         pagesObject.mostReading.set(0)
         imaging.mostOpen.set(0)
 
         assertTrue(session.drawFramesUntil(20_000) { saves.completions > 0 }, "Checking the skipped pages did not complete the chapter.")
         session.close()
 
-        val skipped = chapter.map { it.entryName } - readBeforeTheEnd
-        assertTrue(skipped.size >= 20, "Only ${skipped.size} pages were skipped: $readBeforeTheEnd")
+        val skipped = chapter.subList(1, chapter.lastIndex).map { it.entryName }
         assertTrue(pagesObject.reads.containsAll(skipped))
         assertTrue(imaging.decodes.map { it.page }.containsAll(skipped), "A skipped page was not decoded.")
         assertEquals(1, pagesObject.mostReading.get(), "Skipped pages were read at the same time.")
