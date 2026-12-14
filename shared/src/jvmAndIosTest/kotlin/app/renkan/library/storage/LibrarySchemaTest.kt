@@ -68,6 +68,10 @@ class LibrarySchemaTest {
                 "SELECT chapter_id, 0, id, 0.5, 'continuous', 'top_to_bottom' FROM manifest_revision LIMIT 1",
             "negative page size" to
                 "UPDATE page SET width = -1, height = 10, byte_count = 10 WHERE ordinal = 0",
+            "orientation below the EXIF range" to
+                "UPDATE page SET orientation = 0 WHERE ordinal = 0",
+            "orientation above the EXIF range" to
+                "UPDATE page SET orientation = 9 WHERE ordinal = 0",
             "edition of a missing series" to
                 "INSERT INTO edition (id, series_id) VALUES ('e1', 'no-series')",
             "duplicate source reference" to

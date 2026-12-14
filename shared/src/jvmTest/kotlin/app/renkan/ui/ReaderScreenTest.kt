@@ -169,6 +169,20 @@ class ReaderScreenTest {
     }
 
     @Test
+    fun escapeReturnsToTheLibrary() {
+        val reader = FakeReader("Ch. 7", showing)
+        var back = 0
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = { back++ }) } }
+            waitForIdle()
+
+            onRoot().performKeyInput { pressKey(Key.Escape) }
+            waitForIdle()
+        }
+        assertEquals(1, back)
+    }
+
+    @Test
     fun failureAndLoadingOfAPageOpenFarIntoItStayInTheView() {
         val failing = VisiblePage(number = 3, top = -20_000f, height = 30_000f, tiles = emptyList(), failure = "This page changed since it was added.")
         val reader = FakeReader("Ch. 7", ReaderView.Showing(listOf(failing), notice = null))
