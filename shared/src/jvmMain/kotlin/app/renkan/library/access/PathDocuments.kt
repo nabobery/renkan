@@ -1,6 +1,7 @@
 package app.renkan.library.access
 
 import app.renkan.library.index.ChapterIndex
+import app.renkan.library.index.ChapterPages
 import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.index.VerifiedDirectory
 import app.renkan.library.index.attributesWithoutLinks
@@ -61,6 +62,17 @@ class PathDocuments : LocalDocuments {
             indexer.indexFolder(path)
         } else {
             indexer.indexArchive(modifiedAt(attributes)) { openFile(path, attributes) }
+        }
+    }
+
+    override suspend fun openPages(reference: String, grant: String?, isFolder: Boolean, indexer: LocalChapterIndexer): ChapterPages {
+        val path = Path.of(reference)
+        val attributes = withContext(Dispatchers.IO) { current(path) }?.takeIf { it.isDirectory == isFolder }
+            ?: throw NoSuchFileException(reference)
+        return if (isFolder) {
+            indexer.folderPages(path)
+        } else {
+            indexer.archivePages { openFile(path, attributes) }
         }
     }
 

@@ -17,10 +17,10 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(3, connection.long("PRAGMA user_version"))
+            assertEquals(4, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
-                listOf("chapter", "edition", "local_file_binding", "manifest_revision", "page", "series"),
+                listOf("chapter", "edition", "local_file_binding", "manifest_revision", "page", "reading_progress", "series"),
                 connection.texts("SELECT name FROM pragma_table_list WHERE schema = 'main' AND strict = 1 ORDER BY name"),
             )
         }
@@ -50,6 +50,18 @@ class LibrarySchemaTest {
                 "INSERT INTO page (id, manifest_revision_id, ordinal, entry_name) VALUES ('p2', 'no-revision', 0, 'x.png')",
             "empty entry name" to
                 "INSERT INTO page (id, manifest_revision_id, ordinal, entry_name) SELECT 'p3', id, 99, '' FROM manifest_revision LIMIT 1",
+            "progress of a missing chapter" to
+                "INSERT INTO reading_progress (chapter_id, generation) VALUES ('no-chapter', 0)",
+            "negative generation" to
+                "INSERT INTO reading_progress (chapter_id, generation) SELECT min(id), -1 FROM chapter",
+            "offset past the end of its page" to
+                "INSERT INTO reading_progress (chapter_id, generation, manifest_revision_id, page_id, page_offset, mode, direction) " +
+                "SELECT r.chapter_id, 0, r.id, p.id, 1.0, 'continuous', 'top_to_bottom' FROM page p JOIN manifest_revision r ON r.id = p.manifest_revision_id LIMIT 1",
+            "position without a page" to
+                "INSERT INTO reading_progress (chapter_id, generation, manifest_revision_id, page_offset, mode, direction) " +
+                "SELECT chapter_id, 0, id, 0.5, 'continuous', 'top_to_bottom' FROM manifest_revision LIMIT 1",
+            "negative page size" to
+                "UPDATE page SET width = -1, height = 10, byte_count = 10 WHERE ordinal = 0",
             "edition of a missing series" to
                 "INSERT INTO edition (id, series_id) VALUES ('e1', 'no-series')",
             "duplicate source reference" to
@@ -73,16 +85,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 4")
+        rawExecute(path, "PRAGMA user_version = 5")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 4. This build supports version 3.", failure.message)
+        assertEquals("The library uses schema version 5. This build supports version 4.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(4, connection.long("PRAGMA user_version"))
+            assertEquals(5, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 3")
+        rawExecute(path, "PRAGMA user_version = 4")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 

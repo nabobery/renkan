@@ -1,6 +1,7 @@
 package app.renkan.library.access
 
 import app.renkan.library.index.ChapterIndex
+import app.renkan.library.index.ChapterPages
 import app.renkan.library.index.LocalChapterIndexer
 import java.io.IOException
 import kotlin.time.Instant
@@ -55,6 +56,16 @@ interface LocalDocuments {
      * show which folder holds a document always answer null.
      */
     fun nameInFolder(folder: LocalDocument, reference: String): String? = null
+
+    /**
+     * The pages of the chapter archive or folder at [reference], reached through [grant], for
+     * reading them again while the chapter is shown. Opening checks that the document is still
+     * there with the same type and reads no page.
+     *
+     * @throws IOException when the document is gone or can no longer be opened.
+     */
+    suspend fun openPages(reference: String, grant: String?, isFolder: Boolean, indexer: LocalChapterIndexer): ChapterPages =
+        throw IOException("This platform cannot read pages yet.")
 
     /** Deletes private copies an earlier process staged and could not delete. */
     fun discardStagedCopies() = Unit

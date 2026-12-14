@@ -1,0 +1,90 @@
+package app.renkan.library.storage
+
+/** How pages are laid out while reading. [code] is the stored form. */
+enum class ReadingMode(internal val code: String) {
+    /** Pages follow one another in a single scrolling column. */
+    Continuous("continuous"),
+    ;
+
+    internal companion object {
+        fun fromCode(code: String): ReadingMode =
+            entries.firstOrNull { it.code == code } ?: throw IllegalStateException("Unknown reading mode $code")
+    }
+}
+
+/** Which way reading advances. [code] is the stored form. */
+enum class ReadingDirection(internal val code: String) {
+    TopToBottom("top_to_bottom"),
+    ;
+
+    internal companion object {
+        fun fromCode(code: String): ReadingDirection =
+            entries.firstOrNull { it.code == code } ?: throw IllegalStateException("Unknown reading direction $code")
+    }
+}
+
+/**
+ * A point in one page of a manifest revision. [offset] is the part of the page, as displayed,
+ * that lies above the point, from 0 at its top edge up to but excluding 1 at its bottom edge.
+ */
+data class PageAnchor(val pageId: PageId, val offset: Double) {
+    init {
+        require(offset >= 0.0 && offset < 1.0) { "An offset in a page is at least 0 and less than 1." }
+    }
+}
+
+/** Where the person was reading: the [anchor] at the top of the view, and how the pages were laid out. */
+data class ReadingPosition(val anchor: PageAnchor, val mode: ReadingMode, val direction: ReadingDirection)
+
+/**
+ * What the library remembers of reading a chapter.
+ *
+ * [generation] counts how often the chapter's reading state was started over, and is 0 for a
+ * chapter never read. Updates carry the generation they started from, so one from before a reset
+ * is refused. [position] is the last settled reading position and [furthest] the farthest point
+ * reached in reading order. Both refer to pages of [revisionId], and are null until the person
+ * moves through the chapter.
+ */
+data class ReadingProgress(
+    val chapterId: ChapterId,
+    val generation: Long,
+    val revisionId: ManifestRevisionId?,
+    val position: ReadingPosition?,
+    val furthest: PageAnchor?,
+)
+
+/**
+ * A settled reading [position] in revision [revisionId] of [chapterId], made by a session that
+ * started from [generation], and the [furthest] point that session settled at. Both must name
+ * pages of that revision. The library keeps the furthest of [furthest], [position] and the
+ * furthest point it held, so a session that reads back and forth between saves loses neither.
+ */
+data class ReadingPositionUpdate(
+    val chapterId: ChapterId,
+    val generation: Long,
+    val revisionId: ManifestRevisionId,
+    val position: ReadingPosition,
+    val furthest: PageAnchor = position.anchor,
+)
+
+/**
+ * The page of this revision that holds the same image as [page] of another revision: the only
+ * page with its digest, or, when several have it, the only one of those that also has its name.
+ * A page without a digest, or with a digest this revision lacks or repeats ambiguously, has no
+ * match, so neither a name nor a position alone carries reading progress to changed pages.
+ */
+fun ManifestRevision.pageMatching(page: PageReference): PageReference? {
+    val digest = page.contentSha256 ?: return null
+    val sameContent = pages.filter { it.contentSha256 == digest }
+    return sameContent.singleOrNull() ?: sameContent.singleOrNull { it.entryName == page.entryName }
+}
+
+/**
+ * [anchor], which refers to a page of [revisions], moved to the matching page of this revision as
+ * [pageMatching] finds it, or null when there is none.
+ */
+fun ManifestRevision.carry(anchor: PageAnchor, revisions: List<ManifestRevision>): PageAnchor? {
+    if (pages.any { it.id == anchor.pageId }) return anchor
+    val page = revisions.firstNotNullOfOrNull { revision -> revision.pages.firstOrNull { it.id == anchor.pageId } } ?: return null
+    return pageMatching(page)?.let { PageAnchor(it.id, anchor.offset) }
+}

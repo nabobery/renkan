@@ -513,6 +513,10 @@ internal class DocumentFolderSource private constructor(
 
     override fun close() = Unit
 
+    /** The page files by name. Listing refuses two pages of one name, so each name finds one file. */
+    fun pageFiles(): Map<String, FolderFile> =
+        entries.filter { it.role == EntryRole.Page }.associate { it.name to files[it.ordinal] }
+
     companion object {
         fun list(folder: ChapterFolder, limits: ChapterIndexLimits, reads: CancellableReads): DocumentFolderSource {
             reads.checkpoint()

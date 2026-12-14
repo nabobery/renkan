@@ -21,6 +21,7 @@ import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
+import app.renkan.reader.ChapterReader
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -50,6 +51,18 @@ class LibraryScreenTest {
 
         override fun cancel() {
             calls += "cancel"
+        }
+
+        override val reader = MutableStateFlow<ChapterReader?>(null)
+
+        override fun openChapter(chapterId: ChapterId) {
+            calls += "open ${chapterId.value}"
+            reader.value = FakeReader(state.value.editions.flatMap { it.chapters }.single { it.id == chapterId }.title)
+        }
+
+        override fun closeChapter() {
+            calls += "close"
+            reader.value = null
         }
     }
 
@@ -182,5 +195,22 @@ class LibraryScreenTest {
             onAllNodesWithText("Your library is empty").assertCountEquals(0)
             onAllNodes(hasClickAction()).assertCountEquals(0)
         }
+    }
+
+    @Test
+    fun choosingAChapterOpensItAndBackReturnsToTheLibrary() {
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), activity = LibraryActivity.Checking))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+
+            onNodeWithText("Ch. 42").performClick()
+            onNodeWithText("Ch. 42").assertIsDisplayed()
+            onAllNodesWithText("Rescan").assertCountEquals(0)
+            onNodeWithContentDescription("Back to library").performClick()
+            onNodeWithText("Rescan").assertIsDisplayed()
+            onNodeWithText("Ch. 43").performClick()
+            onNodeWithContentDescription("Back to library").assertIsDisplayed()
+        }
+        assertEquals(listOf("open c2", "close", "open c3"), library.calls)
     }
 }

@@ -34,7 +34,13 @@ import app.renkan.library.storage.LocalEditionImport
 import app.renkan.library.storage.LocalFileBinding
 import app.renkan.library.storage.ManifestRevision
 import app.renkan.library.storage.UnsupportedLibraryDatabaseException
+import app.renkan.library.storage.carry
 import app.renkan.library.storage.hasContentOf
+import app.renkan.reader.ChapterReader
+import app.renkan.reader.ChapterUnavailableException
+import app.renkan.reader.LoadedChapter
+import app.renkan.reader.PageReading
+import app.renkan.reader.ReaderSession
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -69,6 +75,11 @@ import kotlinx.coroutines.withContext
  * Grants are reconciled from committed bindings after every action and at start, whether the action
  * finished, failed or was cancelled before or after its commit, so a grant nothing uses is released
  * and one a committed binding uses is kept.
+ *
+ * With [reading], one chapter at a time can be open for reading while actions run. Opening waits
+ * for the previous chapter to close, so its last place is saved first. Saving a place writes
+ * directly to the library, which never holds a transaction while files are read, so it does not
+ * wait for an action to finish.
  */
 class LibraryController internal constructor(
     databasePath: String,
@@ -78,6 +89,7 @@ class LibraryController internal constructor(
     private val scope: CoroutineScope,
     private val indexer: LocalChapterIndexer,
     private val afterCommit: suspend () -> Unit,
+    private val reading: PageReading? = null,
 ) : LocalLibrary {
 
     constructor(
@@ -86,7 +98,8 @@ class LibraryController internal constructor(
         picker: ChapterPicker,
         grants: GrantStore,
         scope: CoroutineScope,
-    ) : this(databasePath, documents, picker, grants, scope, LocalChapterIndexer(), {})
+        reading: PageReading? = null,
+    ) : this(databasePath, documents, picker, grants, scope, LocalChapterIndexer(), {}, reading)
 
     private val mutableState = MutableStateFlow(LibraryState())
     override val state: StateFlow<LibraryState> = mutableState.asStateFlow()
@@ -96,6 +109,27 @@ class LibraryController internal constructor(
     private val availability = HashMap<ChapterId, ChapterAvailability>()
     @Volatile
     private var running: Job? = null
+
+    private val openSession = MutableStateFlow<ReaderSession?>(null)
+    override val reader: StateFlow<ChapterReader?> = openSession.asStateFlow()
+
+    // Opening, closing and quitting decide under this lock, and never wait or publish while holding it.
+    private val sessions = Any()
+
+    /** The chapter open for reading, which [reader] shows once [publishSession] runs. Guarded by [sessions]. */
+    private var attached: ReaderSession? = null
+
+    /**
+     * Closing of the last chapter that was open, which opening the next one and quitting wait for.
+     * Started before the chapter leaves [reader], so quitting never misses it. Guarded by [sessions].
+     */
+    private var closing: Job? = null
+
+    /** Closing of the library, after which no chapter opens. Guarded by [sessions]. */
+    private var shutdown: Job? = null
+
+    /** Publications of [attached] take turns, so an earlier one never replaces a later one. */
+    private val publishing = Any()
 
     init {
         running = scope.launch {
@@ -229,13 +263,96 @@ class LibraryController internal constructor(
         running?.cancel()
     }
 
-    /** Stops the running action and closes the library. */
-    suspend fun close() {
-        running?.cancelAndJoin()
-        serial.withLock {
-            if (database.isCompleted && !database.isCancelled) runCatching { database.await().close() }
-            database.cancel()
+    /** Opens [chapterId] as [LocalLibrary.openChapter] says, and also does nothing once the library is closing. */
+    override fun openChapter(chapterId: ChapterId) {
+        val reading = reading ?: return
+        val chapter = state.value.editions.flatMap { it.chapters }.firstOrNull { it.id == chapterId } ?: return
+        synchronized(sessions) {
+            if (shutdown != null || attached != null) return
+            val previous = closing
+            attached = ReaderSession(
+                title = chapter.title,
+                resources = reading.resources,
+                imaging = reading.imaging,
+                scope = scope,
+                load = {
+                    previous?.join()
+                    loadChapter(chapterId)
+                },
+                save = { update -> database.await().write { it.saveReadingPosition(update) } },
+            )
         }
+        publishSession()
+    }
+
+    @OptIn(DelicateCoroutinesApi::class)
+    override fun closeChapter() {
+        synchronized(sessions) {
+            val session = attached ?: return
+            attached = null
+            val previous = closing
+            closing = scope.launch(start = CoroutineStart.ATOMIC) {
+                withContext(NonCancellable) {
+                    previous?.join()
+                    session.close()
+                }
+            }
+        }
+        publishSession()
+    }
+
+    /**
+     * Shows the chapter open now in [reader]. An observer of [reader] that runs on the publishing
+     * thread holds up later publications, but never opening, closing or quitting.
+     */
+    private fun publishSession() {
+        synchronized(publishing) {
+            openSession.value = synchronized(sessions) { attached }
+        }
+    }
+
+    /**
+     * The current revision of [chapterId], where reading starts in it, and its pages. A saved place
+     * in an earlier revision carries over only to the page with the same image.
+     */
+    private suspend fun loadChapter(chapterId: ChapterId): LoadedChapter {
+        val db = database.await()
+        val (binding, progress, revisions) = db.read { reader ->
+            Triple(reader.chapterBinding(chapterId), reader.readingProgress(chapterId), reader.manifestRevisions(chapterId))
+        }
+        val current = revisions.lastOrNull() ?: throw ChapterUnavailableException("The library has no chapter $chapterId.")
+        binding ?: throw ChapterUnavailableException("The chapter has no file.")
+        val start = progress.position?.anchor?.let { current.carry(it, revisions) }
+        val pages = documents.openPages(binding.accessReference, binding.grantReference, binding.kind == ChapterKind.Folder, indexer)
+        return LoadedChapter(chapterId, progress.generation, current, start, pages)
+    }
+
+    /**
+     * Stops the running action, closes the open chapter after saving its last settled place, and
+     * closes the library, as [closeInBackground] does. Cancelling the caller stops only its wait.
+     */
+    suspend fun close() = closeInBackground().join()
+
+    /**
+     * Starts closing the library on its own scope, the first time it is called, and returns that
+     * closing. From then on no chapter opens. Closing waits for every chapter to close, including
+     * one whose closing started just before, so its last settled place is saved before the library
+     * closes. Later calls return the same job, so an application can quit once it completes
+     * without waiting on its interface thread or closing twice.
+     */
+    @OptIn(DelicateCoroutinesApi::class)
+    fun closeInBackground(): Job = synchronized(sessions) {
+        shutdown ?: scope.launch(start = CoroutineStart.ATOMIC) {
+            withContext(NonCancellable) {
+                closeChapter()
+                synchronized(sessions) { closing }?.join()
+                running?.cancelAndJoin()
+                serial.withLock {
+                    if (database.isCompleted && !database.isCancelled) runCatching { database.await().close() }
+                    database.cancel()
+                }
+            }
+        }.also { shutdown = it }
     }
 
     /**
@@ -382,6 +499,11 @@ class LibraryController internal constructor(
             mutableState.update { it.copy(loaded = true, editions = editions.withAvailability()) }
         } catch (_: Exception) {
             mutableState.update { it.copy(loaded = true) }
+        }
+        synchronized(sessions) { attached }?.let { session ->
+            val (chapterId, shown) = session.shownRevision ?: return@let
+            val current = runCatching { db.read { reader -> reader.manifestRevisions(chapterId).lastOrNull()?.id } }.getOrNull()
+            if (current != shown) session.markChanged()
         }
     }
 

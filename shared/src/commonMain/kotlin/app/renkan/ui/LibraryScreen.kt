@@ -1,6 +1,7 @@
 package app.renkan.ui
 
 import androidx.compose.foundation.Image
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -40,6 +41,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
@@ -186,7 +188,13 @@ private fun Chapters(state: LibraryState, library: LocalLibrary, modifier: Modif
             }
         }
         items(state.editions, key = { it.id.value }) { edition ->
-            Edition(edition, enabled = idle, onRelink = library::relink, modifier = Modifier.widthIn(max = ContentWidth).fillMaxWidth())
+            Edition(
+                edition,
+                enabled = idle,
+                onOpen = library::openChapter,
+                onRelink = library::relink,
+                modifier = Modifier.widthIn(max = ContentWidth).fillMaxWidth(),
+            )
         }
     }
 }
@@ -195,6 +203,7 @@ private fun Chapters(state: LibraryState, library: LocalLibrary, modifier: Modif
 private fun Edition(
     edition: LibraryEdition,
     enabled: Boolean,
+    onOpen: (ChapterId) -> Unit,
     onRelink: (ChapterId) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -212,22 +221,29 @@ private fun Edition(
             }
             edition.chapters.forEachIndexed { index, chapter ->
                 if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                Chapter(chapter, enabled, onRelink)
+                Chapter(chapter, enabled, onOpen, onRelink)
             }
         }
     }
 }
 
+/** A chapter that opens for reading when chosen, with a way to relink it when its file cannot be used. */
 @Composable
-private fun Chapter(chapter: LibraryChapter, enabled: Boolean, onRelink: (ChapterId) -> Unit) {
+private fun Chapter(chapter: LibraryChapter, enabled: Boolean, onOpen: (ChapterId) -> Unit, onRelink: (ChapterId) -> Unit) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 56.dp)
-            .padding(horizontal = 16.dp, vertical = 8.dp),
+            .padding(horizontal = 8.dp, vertical = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}) {
+        Column(
+            Modifier
+                .weight(1f)
+                .clip(MaterialTheme.shapes.small)
+                .clickable(onClickLabel = "Read") { onOpen(chapter.id) }
+                .padding(horizontal = 8.dp, vertical = 4.dp),
+        ) {
             Text(chapter.title, style = MaterialTheme.typography.bodyLarge)
             val needsAttention = chapter.availability == ChapterAvailability.Unavailable || chapter.availability == ChapterAvailability.Changed
             Text(

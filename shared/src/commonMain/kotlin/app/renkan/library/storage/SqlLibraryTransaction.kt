@@ -59,10 +59,34 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
             it.toLocalFileBinding()
         }.singleOrNull()
 
+    override fun readingProgress(chapterId: ChapterId): ReadingProgress =
+        list(
+            """
+            SELECT generation, manifest_revision_id, page_id, page_offset, mode, direction, furthest_page_id, furthest_offset
+            FROM reading_progress WHERE chapter_id = ?
+            """,
+            chapterId.value,
+        ) {
+            val position = it.textOrNull(2)?.let { pageId ->
+                ReadingPosition(
+                    PageAnchor(PageId(pageId), it.getDouble(3)),
+                    ReadingMode.fromCode(it.getText(4)),
+                    ReadingDirection.fromCode(it.getText(5)),
+                )
+            }
+            ReadingProgress(
+                chapterId = chapterId,
+                generation = it.getLong(0),
+                revisionId = it.textOrNull(1)?.let(::ManifestRevisionId),
+                position = position,
+                furthest = it.textOrNull(6)?.let { pageId -> PageAnchor(PageId(pageId), it.getDouble(7)) },
+            )
+        }.singleOrNull() ?: ReadingProgress(chapterId, 0, null, null, null)
+
     private fun pages(revisionId: ManifestRevisionId): List<PageReference> =
         list(
             """
-            SELECT id, ordinal, entry_name, source_ordinal, content_sha256, failure
+            SELECT id, ordinal, entry_name, source_ordinal, content_sha256, failure, width, height, byte_count
             FROM page WHERE manifest_revision_id = ? ORDER BY ordinal
             """,
             revisionId.value,
@@ -74,6 +98,11 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
                 sourceOrdinal = if (it.isNull(3)) null else it.getLong(3).toInt(),
                 contentSha256 = it.textOrNull(4),
                 failure = it.textOrNull(5)?.let(PageFailure::fromCode),
+                size = if (it.isNull(6) || it.isNull(7) || it.isNull(8)) {
+                    null
+                } else {
+                    PageSize(it.getLong(6).toInt(), it.getLong(7).toInt(), it.getLong(8))
+                },
             )
         }
 
@@ -86,6 +115,7 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
                     is String -> statement.bindText(index + 1, argument)
                     is Int -> statement.bindLong(index + 1, argument.toLong())
                     is Long -> statement.bindLong(index + 1, argument)
+                    is Double -> statement.bindDouble(index + 1, argument)
                     else -> error("Unsupported argument type ${argument::class}")
                 }
             }
@@ -97,7 +127,7 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
         list(sql, *arguments) {}
     }
 
-    private fun SQLiteStatement.textOrNull(column: Int): String? = if (isNull(column)) null else getText(column)
+    protected fun SQLiteStatement.textOrNull(column: Int): String? = if (isNull(column)) null else getText(column)
 
     private fun SQLiteStatement.toLocalFileBinding() = LocalFileBinding(
         id = FileBindingId(getText(0)),
@@ -165,11 +195,43 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
             chapter.displayName, chapter.kind?.code, binding.id.value,
         )
         if (unchanged) {
+            addMissingSizes(current, chapter)
             ChapterImportResult(relink.chapterId, current.id, Unchanged)
         } else {
             ChapterImportResult(relink.chapterId, insertManifest(relink.chapterId, current.revision + 1, chapter), Revised)
         }
     }
+
+    override fun saveReadingPosition(update: ReadingPositionUpdate): ReadingProgress = poisonOnFailure {
+        val stored = readingProgress(update.chapterId)
+        if (stored.generation != update.generation) stale("The chapter's reading state was started over.")
+        val revisions = manifestRevisions(update.chapterId)
+        val current = revisions.lastOrNull() ?: stale("The chapter has no pages.")
+        if (current.id != update.revisionId) stale("The chapter has a revision the reader did not open.")
+        val anchor = update.position.anchor
+        if (current.pages.none { it.id == anchor.pageId }) stale("The position is not in the chapter's current revision.")
+        if (current.pages.none { it.id == update.furthest.pageId }) stale("The furthest point is not in the chapter's current revision.")
+        val earlier = stored.furthest?.let { current.carry(it, revisions) }
+        val furthest = listOfNotNull(earlier, update.furthest, anchor).maxBy { current.order(it) }
+        execute(
+            """
+            INSERT INTO reading_progress
+                (chapter_id, generation, manifest_revision_id, page_id, page_offset, mode, direction, furthest_page_id, furthest_offset)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (chapter_id) DO UPDATE SET
+                manifest_revision_id = excluded.manifest_revision_id, page_id = excluded.page_id,
+                page_offset = excluded.page_offset, mode = excluded.mode, direction = excluded.direction,
+                furthest_page_id = excluded.furthest_page_id, furthest_offset = excluded.furthest_offset
+            """,
+            update.chapterId.value, update.generation, current.id.value, anchor.pageId.value, anchor.offset,
+            update.position.mode.code, update.position.direction.code, furthest.pageId.value, furthest.offset,
+        )
+        ReadingProgress(update.chapterId, update.generation, current.id, update.position, furthest)
+    }
+
+    /** Where [anchor], a point in a page of this revision, lies in reading order. */
+    private fun ManifestRevision.order(anchor: PageAnchor): Double =
+        pages.first { it.id == anchor.pageId }.ordinal + anchor.offset
 
     /** Runs [block] and keeps the transaction from committing when it fails. */
     private inline fun <T> poisonOnFailure(block: () -> T): T {
@@ -249,9 +311,26 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
         )
         val current = manifestRevisions(knownChapter).last()
         if (current.hasContentOf(chapter)) {
+            addMissingSizes(current, chapter)
             return ChapterImportResult(knownChapter, current.id, Unchanged)
         }
         return ChapterImportResult(knownChapter, insertManifest(knownChapter, current.revision + 1, chapter), Revised)
+    }
+
+    /**
+     * Records the sizes [chapter] found for pages of [revision] that have none, as for pages
+     * indexed before the library kept sizes. Only pages whose digest matches are updated.
+     */
+    private fun addMissingSizes(revision: ManifestRevision, chapter: LocalChapterImport) {
+        revision.pages.zip(chapter.pages) { stored, found ->
+            val size = found.size
+            if (stored.size == null && size != null && stored.contentSha256 != null && stored.contentSha256 == found.contentSha256) {
+                execute(
+                    "UPDATE page SET width = ?, height = ?, byte_count = ? WHERE id = ? AND width IS NULL",
+                    size.width, size.height, size.byteCount, stored.id.value,
+                )
+            }
+        }
     }
 
     private fun insertSeries(title: String, source: SourceReference?): SeriesId {
@@ -272,10 +351,12 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
         chapter.pages.forEachIndexed { ordinal, page ->
             execute(
                 """
-                INSERT INTO page (id, manifest_revision_id, ordinal, entry_name, source_ordinal, content_sha256, failure)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
+                INSERT INTO page
+                    (id, manifest_revision_id, ordinal, entry_name, source_ordinal, content_sha256, failure, width, height, byte_count)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 newId(), revisionId.value, ordinal, page.entryName, page.sourceOrdinal, page.contentSha256, page.failure?.code,
+                page.size?.width, page.size?.height, page.size?.byteCount,
             )
         }
         return revisionId

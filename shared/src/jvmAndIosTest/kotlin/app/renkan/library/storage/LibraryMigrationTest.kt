@@ -71,13 +71,67 @@ class LibraryMigrationTest {
 
     private fun createVersion1(path: String) = rawExecute(path, *(version1 + version1Rows).toTypedArray())
 
+    /** What versions 2 and 3 of the app added to version 1. Kept verbatim so upgrades can be tested. */
+    private val version3 = version1.dropLast(1) + listOf(
+        """ALTER TABLE manifest_revision ADD COLUMN publication_date TEXT
+            CHECK (publication_date GLOB '[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]')""",
+        "ALTER TABLE page ADD COLUMN source_ordinal INTEGER CHECK (source_ordinal >= 0)",
+        """ALTER TABLE page ADD COLUMN content_sha256 TEXT
+            CHECK (length(content_sha256) = 64 AND content_sha256 NOT GLOB '*[^0-9a-f]*')""",
+        "ALTER TABLE page ADD COLUMN failure TEXT CHECK (failure <> '')",
+        "CREATE UNIQUE INDEX page_source_ordinal ON page (manifest_revision_id, source_ordinal)",
+        "ALTER TABLE local_file_binding ADD COLUMN file_modified_at INTEGER",
+        "ALTER TABLE local_file_binding ADD COLUMN grant_reference TEXT CHECK (grant_reference <> '')",
+        "ALTER TABLE local_file_binding ADD COLUMN display_name TEXT CHECK (display_name <> '')",
+        "ALTER TABLE local_file_binding ADD COLUMN kind TEXT CHECK (kind IN ('archive', 'folder'))",
+        "CREATE INDEX local_file_binding_grant ON local_file_binding (grant_reference)",
+        "PRAGMA user_version = 3",
+    )
+
+    private val version3Rows = listOf(
+        "INSERT INTO series VALUES ('s1', 'Strip', NULL, NULL)",
+        "INSERT INTO edition VALUES ('e1', 's1', NULL)",
+        "INSERT INTO chapter VALUES ('c1', 'e1', '3', NULL)",
+        "INSERT INTO manifest_revision VALUES ('r1', 'c1', 1, '2020-01-01')",
+        "INSERT INTO page VALUES ('p1', 'r1', 0, 'strip-1.png', 0, '${"a".repeat(64)}', NULL)",
+        "INSERT INTO page VALUES ('p2', 'r1', 1, 'strip-2.png', 1, NULL, 'damaged_image')",
+        "INSERT INTO local_file_binding VALUES ('b1', 'local/Strip.cbz', NULL, 'c1', 1600000000000, 'grant:1', 'Strip.cbz', 'archive')",
+    )
+
+    @Test
+    fun version3LibraryIsUpgradedWithoutSizesOrReadingProgress() = libraryTest { path ->
+        rawExecute(path, *(version3 + version3Rows).toTypedArray())
+
+        withLibrary(path) { db ->
+            assertEquals(
+                listOf(
+                    "series s1 title=Strip source=null",
+                    "  edition e1 name=null",
+                    "    chapter c1 number=3 translation=null",
+                    "      revision r1 1 date=2020-01-01",
+                    "        page p1 0 strip-1.png source=0 sha256=${"a".repeat(64)} failure=null",
+                    "        page p2 1 strip-2.png source=1 sha256=null failure=DamagedImage",
+                    "binding b1 local/Strip.cbz edition=null chapter=c1 modified=2020-09-13T12:26:40Z",
+                ),
+                db.contents(),
+            )
+            assertEquals(listOf(null, null), db.read { it.manifestRevisions(ChapterId("c1")) }.single().pages.map { it.size })
+            assertEquals(ReadingProgress(ChapterId("c1"), 0, null, null, null), db.read { it.readingProgress(ChapterId("c1")) })
+        }
+        withRawConnection(path) { connection ->
+            assertEquals(4, connection.long("PRAGMA user_version"))
+            assertEquals(0, connection.long("SELECT count(*) FROM reading_progress"))
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
     @Test
     fun version1LibraryIsUpgradedKeepingEveryRowAndIdentity() = libraryTest { path ->
         createVersion1(path)
 
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
 
-        withRawConnection(path) { connection -> assertEquals(3, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(4, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
     }

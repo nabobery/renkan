@@ -2,6 +2,7 @@ package app.renkan.library
 
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
+import app.renkan.reader.ChapterReader
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -25,6 +26,18 @@ interface LocalLibrary {
 
     /** Stops the running action. What it already committed stays. */
     fun cancel()
+
+    /** The chapter open for reading, or null while the library is shown. */
+    val reader: StateFlow<ChapterReader?>
+
+    /**
+     * Opens [chapterId] for reading at its saved place, alongside any running action. Does nothing
+     * while a chapter is open or when this platform cannot show pages.
+     */
+    fun openChapter(chapterId: ChapterId)
+
+    /** Closes the open chapter, keeping its last settled place, and shows the library again. */
+    fun closeChapter()
 }
 
 /**

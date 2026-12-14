@@ -12,7 +12,7 @@ object LibraryImportChild {
 
     const val BEFORE_COMMIT = "before-commit"
     const val AFTER_COMMIT = "after-commit"
-    const val READY = "ready-to-be-killed"
+    const val READY = READY_TO_BE_KILLED
 
     /** Large enough to overflow SQLite's default page cache, so uncommitted pages reach the file. */
     val LARGE_EDITION = LocalEditionImport(
@@ -53,10 +53,5 @@ object LibraryImportChild {
         reader.describe(withIds = true).forEach(::println)
         println(READY)
         System.out.flush()
-    }
-
-    private fun awaitKill(): Nothing {
-        System.`in`.read()
-        error("Standard input closed before the test killed this process.")
     }
 }
