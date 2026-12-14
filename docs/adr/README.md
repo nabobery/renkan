@@ -1,0 +1,14 @@
+# Architecture decision records
+
+Architecture decision records capture durable technical choices and their consequences rather than temporary delivery notes.
+
+| ADR | Decision |
+| --- | --- |
+| [0001](./0001-kmp-shared-core-and-thin-launchers.md) | One shared Kotlin Multiplatform library with thin platform launchers |
+| [0002](./0002-sqlite-identity-and-forward-only-schema.md) | Bundled SQLite storage, app-owned identities, and forward-only migrations |
+| [0003](./0003-bounded-local-archive-and-folder-indexing.md) | Preflighted local archive and folder indexing with damaged-page isolation |
+| [0004](./0004-device-local-file-access-and-relink.md) | Device-local file access, explicit relink, and non-destructive removal |
+| [0005](./0005-bounded-band-decoding-and-resource-budgets.md) | Band decoding, app-wide resource budgets, and uniform EXIF orientation |
+| [0006](./0006-reading-progress-generations-and-completion.md) | Separate resume and furthest progress, unread generations, and verified completion |
+
+An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.

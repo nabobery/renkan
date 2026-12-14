@@ -1,0 +1,64 @@
+# Renkan: notes for coding agents and contributors
+
+Renkan is an offline-first manga reader built with Kotlin Multiplatform and Compose Multiplatform for Android, macOS, Windows, Linux, and iOS. Read this file before changing code. See [the build guide](docs/building.md) for environment setup and [architecture decisions](docs/adr/README.md) for durable design choices.
+
+## Layout
+
+| Path | What it is | Rule |
+| --- | --- | --- |
+| `shared/src/commonMain` | Domain models, SQLite storage, natural page ordering, image checks, layout and completion rules, Compose UI screens | Keep pure Kotlin and Compose Multiplatform. Put zero `java.*`, `android.*`, or Apple types here. |
+| `shared/src/jvmAndAndroidMain` | Local file access, ZIP and folder indexing, `LibraryController`, `ReaderSession`, shared resource budgets | Shared JVM and Android I/O only. Keep Android `Context` and AWT or Swing out. |
+| `shared/src/androidMain` | `AndroidPageImaging` (`BitmapRegionDecoder` + EXIF orientation) | Android-specific adapters only. |
+| `shared/src/jvmMain` | `PathDocuments`, `DesktopPageImaging` (ImageIO + Skia) | Desktop JVM adapters only. |
+| `shared/src/iosMain` | `RenkanViewController` (`ComposeUIViewController`) | Thin Apple UI bridge only. |
+| `shared/src/commonTest` | Pure unit tests (ordering, XML, image headers, layout, completion, filters) | Runs on JVM, Android host, and iOS simulator. |
+| `shared/src/jvmAndIosTest` | Bundled SQLite storage, migration, and concurrency tests | Runs on JVM and iOS simulator. Android host JVM cannot load bundled Android native SQLite. |
+| `shared/src/jvmAndAndroidTest` | Archive indexing, staging, picker routing, page bytes, and budget tests | Runs on JVM and Android host. |
+| `shared/src/jvmTest` | Desktop I/O, process-death, `LibraryController`, `ReaderSession`, and Compose UI tests | Runs on desktop JVM. |
+| `androidApp` | Android launcher, SAF picker and grants, `AndroidManifest.xml` | Thin launcher and OS grants only. Keep `allowBackup="false"`. |
+| `desktopApp` | Desktop launcher, AWT and Swing pickers, DMG and MSI packaging | Thin launcher and window wiring only. |
+| `iosApp` | Xcode project and SwiftUI wrapper linking the static `Shared` framework | Thin Apple shell only. |
+
+## Commands
+
+Use a vendor JDK 21 (such as Eclipse Temurin) because Compose desktop packaging rejects Homebrew JDKs. Pin `ANDROID_HOME` (or `sdk.dir` in untracked `local.properties`) for Android tasks, and pass `--offline` once dependencies are cached. Check `gradle/libs.versions.toml` and `gradle/wrapper/gradle-wrapper.properties` for exact tool versions.
+
+```sh
+./gradlew :shared:jvmTest
+./gradlew :shared:testAndroidHostTest
+./gradlew :shared:iosSimulatorArm64Test -Prenkan.iosSimulator=<UDID>
+./gradlew :androidApp:assembleDebug :androidApp:lintDebug
+./gradlew :desktopApp:jar :desktopApp:createDistributable
+```
+
+Run a focused test class during iteration:
+
+```sh
+./gradlew --offline :shared:jvmTest --tests 'app.renkan.reader.ReaderSessionTest'
+```
+
+## Rules
+
+1. **Write the failing test first.** For storage, indexing, layout, completion, and session state changes, reproduce the defect in a test, watch it fail for the right reason, then implement the smallest fix.
+2. **Wait on explicit signals in tests.** Synchronize on `StateFlow` states, barriers, or returned jobs instead of `delay(...)`. Reserve bounded `delay(...)` waits for negative assertions proving an unwanted write or callback did not occur. When a test captures scripted outcomes before a barrier, capture the outcome before publishing the barrier.
+3. **Keep SQLite migrations forward-only.** Never edit a released schema step in `LibrarySchema.kt`. Bump `LibrarySchema.VERSION`, append the migration so fresh creation (`v1` plus `migrate(from = 1)`) and upgraded databases stay identical, add a frozen upgrade fixture in `LibraryMigrationTest`, and add negative constraint rows in `LibrarySchemaTest`. Keep `PRAGMA foreign_keys = ON` and keep archive or network I/O outside database transactions.
+4. **Enforce bounds before allocating.** Reserve decoder slots, input bytes, and decoded pixel budgets in `ResourceBudget` before opening or decoding. Validate archive headers, entry names, and inflated byte counts while streaming. Close streams, decoders, and file leases in `finally` paths on failure and cancellation.
+5. **Preserve reader progress and completion invariants.** Store resume position separately from furthest progress. Leave progress untouched on open, restore, and resize. Require a user-driven final edge, a drawn terminal screen, and current-attempt validation plus decode evidence for every page before automatic completion. Reject late events from superseded revisions or older unread generations, and never save unsettled movement on close.
+6. **Keep file access device-local and non-destructive.** Store platform grants and paths in `local_file_binding` rather than shared identity records. Removing an edition hides it and keeps its files and grants intact. Reconcile held Android grants against committed bindings after every import, relink, or failure.
+7. **Keep private notes and attribution out of Git.** Never commit ignored local working notes (see `.gitignore`), local paths, test libraries, or credentials. Keep AI attribution and orchestration notes out of commit messages, PR descriptions, and public docs.
+
+## Repo skills
+
+Load these repo-local skills under `.agents/skills/` when your task hits their area:
+
+- Changing modules, dependencies, source sets, or `expect`/`actual` boundaries: [renkan-kmp-architecture](.agents/skills/renkan-kmp-architecture/SKILL.md)
+- Editing Compose Multiplatform screens, navigation state, lazy lists, or UI tests: [renkan-compose-multiplatform](.agents/skills/renkan-compose-multiplatform/SKILL.md)
+- Changing SQLite tables, constraints, migrations, or `SqlLibraryTransaction.kt`: [renkan-sqlite-migrations](.agents/skills/renkan-sqlite-migrations/SKILL.md)
+- Changing `ReaderSession`, `ChapterCompletion`, layout, decoding, or archive indexing: [renkan-reader-invariants](.agents/skills/renkan-reader-invariants/SKILL.md)
+- Diagnosing slow Kotlin/Native iOS simulator or framework builds (manual): [kotlin-native-ios-build](.agents/skills/kotlin-native-ios-build/SKILL.md)
+
+## Verification and reviews
+
+Run focused tests for every changed behavior before review, then run the applicable target tasks (`:shared:jvmTest`, `:shared:testAndroidHostTest`, `:androidApp:assembleDebug`, `:androidApp:lintDebug`, `:desktopApp:jar`, and `:shared:iosSimulatorArm64Test` when `commonMain`, `iosMain`, or `jvmAndIosTest` changed). Distinguish local checks, hosted CI, and unverified targets (such as Windows MSI launch or on-device Android region decoding) in every summary.
+
+Review substantial changes adversarially against the exact diff, affected callers, and test assertions. Verify every candidate finding against current source before editing, separate real defects from intentional choices recorded in [docs/adr/](docs/adr/README.md), and re-verify after consequential fixes.
