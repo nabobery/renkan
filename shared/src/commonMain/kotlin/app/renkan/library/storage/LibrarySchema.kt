@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 2
+    const val VERSION = 3
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -94,6 +94,14 @@ internal object LibrarySchema {
             "ALTER TABLE page ADD COLUMN failure TEXT CHECK (failure <> '')",
             "CREATE UNIQUE INDEX page_source_ordinal ON page (manifest_revision_id, source_ordinal)",
             "ALTER TABLE local_file_binding ADD COLUMN file_modified_at INTEGER",
+        ),
+        // How this device reaches each bound file: the persisted permission that opens it, the
+        // name to show, and whether a chapter is an archive or a folder.
+        listOf(
+            "ALTER TABLE local_file_binding ADD COLUMN grant_reference TEXT CHECK (grant_reference <> '')",
+            "ALTER TABLE local_file_binding ADD COLUMN display_name TEXT CHECK (display_name <> '')",
+            "ALTER TABLE local_file_binding ADD COLUMN kind TEXT CHECK (kind IN ('archive', 'folder'))",
+            "CREATE INDEX local_file_binding_grant ON local_file_binding (grant_reference)",
         ),
     )
 

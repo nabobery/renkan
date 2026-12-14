@@ -10,6 +10,13 @@ class MainActivity : ComponentActivity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
         super.onCreate(savedInstanceState)
-        setContent { RenkanApp() }
+        val application = application as RenkanApplication
+        application.picker.attach(this)
+        setContent { RenkanApp(application.library) }
+    }
+
+    override fun onTopResumedActivityChanged(isTopResumedActivity: Boolean) {
+        super.onTopResumedActivityChanged(isTopResumedActivity)
+        if (isTopResumedActivity) (application as RenkanApplication).picker.focus(this)
     }
 }

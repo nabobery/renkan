@@ -53,7 +53,7 @@ class IndexImportRoundTripTest {
             editionName = null,
             containerReference = chapters.folder.parent.toString(),
             chapters = listOf(
-                indexer.indexFolder(chapters.folder).toImport(chapters.folder.toString(), "1", null),
+                indexer.indexFolder(chapters.folder.toRealPath()).toImport(chapters.folder.toString(), "1", null),
                 indexer.indexArchive(chapters.stored).toImport(chapters.stored.toString(), "2", null),
                 indexer.indexArchive(chapters.deflated).toImport(chapters.deflated.toString(), "2", "deflated"),
             ),

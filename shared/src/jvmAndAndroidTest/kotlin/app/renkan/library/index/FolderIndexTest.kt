@@ -10,17 +10,27 @@ import app.renkan.library.index.TestImages.png
 import app.renkan.library.storage.PageFailure.DamagedImage
 import app.renkan.library.storage.PageFailure.UnsupportedFormat
 import app.renkan.library.storage.PublicationDate
+import java.io.FileOutputStream
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.InvalidPathException
 import java.nio.file.Path
 import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.attribute.BasicFileAttributes
 import java.nio.file.attribute.FileTime
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
+import kotlin.concurrent.thread
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.fail
 import kotlin.time.Instant
 
 class FolderIndexTest {
@@ -28,7 +38,7 @@ class FolderIndexTest {
     private val august2021 = Instant.fromEpochMilliseconds(1_629_115_200_000)
 
     private fun withFolder(block: (Path) -> Unit) {
-        val folder = Files.createTempDirectory("renkan-chapter")
+        val folder = Files.createTempDirectory("renkan-chapter").toRealPath()
         try {
             block(folder)
         } finally {
@@ -157,5 +167,133 @@ class FolderIndexTest {
         assertEquals(EntryTooLarge, problem(folder, ChapterIndexLimits(maxEntryBytes = page.size - 1)))
         assertEquals(TotalTooLarge, problem(folder, ChapterIndexLimits(maxTotalBytes = 3L * page.size - 1)))
         assertEquals(3, index(folder, ChapterIndexLimits(maxEntries = 5, maxEntryBytes = page.size, maxTotalBytes = 3L * page.size)).pages.size)
+    }
+
+    private val chosenPage = png(4, 4, "chosen")
+
+    /** A chapter folder with one page, and beside it a lookalike folder whose page has the same name and other bytes. */
+    private fun withChapterAndLookalike(block: (chapter: Path, lookalike: Path) -> Unit) {
+        val root = Files.createTempDirectory("renkan-replaced").toRealPath()
+        try {
+            val chapter = Files.createDirectory(root.resolve("Chapter")).also { it.write("page-1.png", chosenPage) }
+            val lookalike = Files.createDirectory(root.resolve("Lookalike")).also { it.write("page-1.png", png(4, 4, "lookalike")) }
+            block(chapter, lookalike)
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    /** Moves [chapter] aside and puts a link to [lookalike], or the lookalike itself, at its path. False when links are unavailable. */
+    private fun replace(chapter: Path, lookalike: Path, withLink: Boolean): Boolean {
+        Files.move(chapter, chapter.resolveSibling("Moved"))
+        if (!withLink) {
+            Files.move(lookalike, chapter)
+            return true
+        }
+        return try {
+            Files.createSymbolicLink(chapter, lookalike)
+            true
+        } catch (_: IOException) {
+            false // This file system or account cannot create links.
+        } catch (_: UnsupportedOperationException) {
+            false
+        }
+    }
+
+    @Test
+    fun pagesOfAFolderReplacedAfterListingAreNeverReadFromTheReplacement() {
+        for (withLink in listOf(true, false)) {
+            withChapterAndLookalike { chapter, lookalike ->
+                // Without file identities, as on Windows, another folder at the same path cannot be told apart.
+                val hasIdentity = Files.readAttributes(chapter, BasicFileAttributes::class.java).fileKey() != null
+                if (!withLink && !hasIdentity) return@withChapterAndLookalike
+                FolderChapterSource.list(chapter, ChapterIndexLimits(), CancellableReads(Job())).use { source ->
+                    if (!replace(chapter, lookalike, withLink)) return@withChapterAndLookalike
+                    val read = runCatching { source.open(source.entries.single()).use { it.readBytes() } }
+
+                    read.onSuccess { assertContentEquals(chosenPage, it, "replaced with a link: $withLink") }
+                    read.onFailure { assertIs<SourceReadException>(it, "replaced with a link: $withLink") }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun pageOfAFolderNowReachedThroughALinkIsNotReadAgain() = withChapterAndLookalike { chapter, lookalike ->
+        if (!replace(chapter, lookalike, withLink = true)) return@withChapterAndLookalike
+
+        assertFailsWith<IOException> { runBlocking { LocalChapterIndexer().readFolderPage(chapter, "page-1.png", null) } }
+    }
+
+    @Test
+    fun folderReachedThroughALinkIsNotIndexed() = withChapterAndLookalike { chapter, _ ->
+        val link = try {
+            Files.createSymbolicLink(chapter.resolveSibling("Link"), chapter)
+        } catch (_: IOException) {
+            return@withChapterAndLookalike
+        } catch (_: UnsupportedOperationException) {
+            return@withChapterAndLookalike
+        }
+
+        assertFailsWith<IOException> { index(link) }
+        assertEquals(1, index(chapter).pages.size)
+    }
+
+    private val isWindows = System.getProperty("os.name")?.startsWith("Windows", ignoreCase = true) == true
+
+    /** Replaces the file at [path] with a named pipe, which blocks a reader that opens it until something writes to it. */
+    private fun replaceWithPipe(path: Path) {
+        Files.delete(path)
+        check(ProcessBuilder("mkfifo", path.toString()).inheritIO().start().waitFor() == 0) { "mkfifo failed" }
+    }
+
+    /**
+     * Runs [open] on another thread and returns how it ended. When it is still blocked after a few
+     * seconds, a writer opens [pipe] so that it returns, and the test fails.
+     */
+    private fun endsWithoutBlocking(pipe: Path, open: () -> Unit): Result<Unit> {
+        val ended = CompletableFuture<Result<Unit>>()
+        thread(isDaemon = true) { ended.complete(runCatching(open)) }
+        return try {
+            ended.get(5, TimeUnit.SECONDS)
+        } catch (_: TimeoutException) {
+            thread(isDaemon = true) { runCatching { FileOutputStream(pipe.toFile()).close() } }
+            fail("Opening the named pipe at $pipe was still blocked after 5 seconds.")
+        }
+    }
+
+    @Test
+    fun pageReplacedByANamedPipeAfterListingIsRefusedWithoutBlockingAndOtherPagesStillOpen() {
+        if (isWindows) return
+        withFolder { folder ->
+            val kept = folder.write("page-1.png", png(4, 4, "kept"))
+            folder.write("page-2.png", png(4, 4, "replaced"))
+            FolderChapterSource.list(folder, ChapterIndexLimits(), CancellableReads(Job())).use { source ->
+                val (first, second) = source.entries
+                replaceWithPipe(folder.resolve(second.name))
+
+                val opened = endsWithoutBlocking(folder.resolve(second.name)) { source.open(second).close() }
+
+                assertIs<SourceReadException>(opened.exceptionOrNull())
+                assertContentEquals(Files.readAllBytes(kept), source.open(first).use { it.readBytes() })
+            }
+        }
+    }
+
+    @Test
+    fun pageReplacedByANamedPipeBeforeItIsReadAgainIsRefusedWithoutBlocking() {
+        if (isWindows) return
+        withFolder { folder ->
+            val page = folder.write("page-1.png", png(4, 4, "page"))
+            val source = assertNotNull(FolderChapterSource.page(folder, "page-1.png", CancellableReads(Job())))
+            source.use {
+                assertContentEquals(Files.readAllBytes(page), source.open(source.entries.single()).use { it.readBytes() })
+                replaceWithPipe(page)
+
+                val opened = endsWithoutBlocking(page) { source.open(source.entries.single()).close() }
+
+                assertIs<SourceReadException>(opened.exceptionOrNull())
+            }
+        }
     }
 }

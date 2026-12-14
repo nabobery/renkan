@@ -17,7 +17,7 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(2, connection.long("PRAGMA user_version"))
+            assertEquals(3, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf("chapter", "edition", "local_file_binding", "manifest_revision", "page", "series"),
@@ -73,16 +73,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 3")
+        rawExecute(path, "PRAGMA user_version = 4")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 3. This build supports version 2.", failure.message)
+        assertEquals("The library uses schema version 4. This build supports version 3.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(3, connection.long("PRAGMA user_version"))
+            assertEquals(4, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 2")
+        rawExecute(path, "PRAGMA user_version = 3")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 
@@ -143,6 +143,22 @@ class LibrarySchemaTest {
             assertEquals(emptyList(), connection.texts("SELECT name FROM sqlite_schema"))
             assertEquals(0, connection.long("PRAGMA user_version"))
         }
+    }
+
+    @Test
+    fun schemaRejectsInvalidBindingAccess() = libraryTest { path ->
+        withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
+        fun binding(id: String, grantReference: String, kind: String) =
+            "INSERT INTO local_file_binding (id, access_reference, edition_id, grant_reference, kind) " +
+                "VALUES ('$id', '$id-reference', (SELECT id FROM edition), '$grantReference', '$kind')"
+
+        withRawConnection(path) { connection ->
+            connection.execSQL("PRAGMA foreign_keys = ON")
+            assertFailsWith<SQLiteException>("unknown kind") { connection.execSQL(binding("b1", "grant", "link")) }
+            assertFailsWith<SQLiteException>("empty grant reference") { connection.execSQL(binding("b2", "", "folder")) }
+            connection.execSQL(binding("b3", "grant", "folder"))
+        }
+        assertEquals(emptyList(), integrityProblems(path))
     }
 
     @Test

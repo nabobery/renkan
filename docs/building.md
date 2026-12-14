@@ -6,7 +6,7 @@ Renkan is a Kotlin Multiplatform project with four modules:
 | --- | --- |
 | `shared` | Shared Kotlin code and the Compose Multiplatform interface |
 | `androidApp` | The Android launcher |
-| `desktopApp` | The desktop launcher for macOS and Windows |
+| `desktopApp` | The desktop launcher for macOS, Windows and Linux |
 | `iosApp` | The Xcode project for the iPhone and iPad launcher |
 
 ## Requirements
@@ -28,9 +28,41 @@ The Gradle wrapper pins Gradle 9.6.1 and checks the distribution's SHA-256 check
 | Package the desktop app as an app bundle on macOS or an app folder on Windows | `./gradlew :desktopApp:createDistributable` | `desktopApp/build/compose/binaries/main/app/` |
 | Package the desktop app as a Windows installer, on Windows | `./gradlew :desktopApp:packageMsi` | `desktopApp/build/compose/binaries/main/msi/` |
 
-Tests that open the bundled SQLite library live in `shared/src/jvmAndIosTest` and run on the JVM and the iOS simulator. The Android host test JVM cannot load the library's Android native code, so they are not part of `testAndroidHostTest`. Tests for indexing chapter archives and folders live in `shared/src/jvmAndAndroidTest` and run on the JVM and the Android host.
+Tests that open the bundled SQLite library live in `shared/src/jvmAndIosTest` and run on the JVM and the iOS simulator. The Android host test JVM cannot load the library's Android native code, so they are not part of `testAndroidHostTest`. Tests for indexing chapter archives and folders, for staging copies of files that cannot be read in place, and for matching system picker results to picks live in `shared/src/jvmAndAndroidTest` and run on the JVM and the Android host. Tests of the desktop file access, and tests that add, rescan and relink real files through it and an on-disk library, live in `shared/src/jvmTest`. Some of them create symbolic links and, except on Windows, a named pipe.
 
 Run each task once with network access to cache its dependencies. Then repeat the same tasks with `--offline`.
+
+## Local files
+
+Android and desktop support **Add CBZ file** and **Add folder**. The iPhone and iPad app still shows an empty library.
+
+- In a folder of chapters, each CBZ, ZIP or image subfolder becomes a chapter. Renkan skips loose images such as a cover.
+- A folder containing only images becomes one chapter.
+- Adding a file again keeps its chapter ID. A copy at another location gets its own ID. Use **Relink** for a file you moved.
+- If you add a file and later add its folder, the other chapters join the same series. Renkan refuses the import if the files already belong to different series.
+
+Renkan asks before updating changed pages. Choosing **Keep current** cancels the entire import, including any new chapters in the selection. If a provider is still listing a folder, wait for it to finish and try again. Renkan refuses a folder when it or a subfolder it checks exceeds 10,000 entries. Desktop listings count links and special files toward that limit and skip them during import.
+
+### Recovering access
+
+**Rescan** checks the contents of each chapter, even if the provider reports no file size. If Renkan cannot open a chapter, it keeps the library entry and offers **Relink**. Choose the new file or folder. Renkan asks for confirmation if the pages differ or it cannot verify a match. Chapters with unreadable page contents show **Not fully checked**.
+
+Renkan usually skips unreadable chapters. If skipping a chapter would split a series, the entire import stops. Repair the named chapter or use **Rescan** and **Relink**, then add the folder again.
+
+On desktop, Renkan can detect a missing chapter by its saved path directly inside the selected folder. A missing chapter in the same series does not block adding the others. Android document IDs do not reliably identify the parent of a missing file, so Android checks only entries the provider lists.
+
+If the library database cannot be opened, the add buttons stay disabled. This can happen when a newer version of Renkan wrote the database.
+
+### Storage and permissions
+
+| Platform | Library location | File access |
+| --- | --- | --- |
+| Android | `library.db` in the app's no-backup directory | The system picker grants read access to selected documents and folders. Renkan releases a grant when no chapter needs it. Archives that cannot be read in place use a temporary copy in `staging`. |
+| macOS | `~/Library/Application Support/Renkan/library.db` | The unsandboxed app reads selected paths directly. It checks the folder identity before and after opening each page. |
+| Windows | `%LOCALAPPDATA%\Renkan\library.db` | The Swing chooser selects folders. If Java provides no file identity, the app cannot distinguish a replacement directory at the same path. |
+| Linux | `$XDG_DATA_HOME/renkan/library.db` or `~/.local/share/renkan/library.db` | Where supported, the app opens pages relative to the directory handle it used for listing. |
+
+Desktop imports check that each page is still a regular file immediately before opening it. These checks reduce the risk of a file or directory changing between inspection and use. A replacement can still occur in that interval. If a saved path now goes through a symbolic link, use **Relink** to choose the intended location.
 
 ## iOS
 

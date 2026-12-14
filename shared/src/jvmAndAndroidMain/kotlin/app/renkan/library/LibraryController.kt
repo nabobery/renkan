@@ -1,0 +1,549 @@
+package app.renkan.library
+
+import app.renkan.library.ChapterAvailability.Changed
+import app.renkan.library.ChapterAvailability.Ready
+import app.renkan.library.ChapterAvailability.Unavailable
+import app.renkan.library.ChapterAvailability.Unchecked
+import app.renkan.library.ChapterAvailability.Unverified
+import app.renkan.library.LibraryActivity.Adding
+import app.renkan.library.LibraryActivity.Checking
+import app.renkan.library.LibraryActivity.Relinking
+import app.renkan.library.access.AccessNotKeptException
+import app.renkan.library.access.ChapterPicker
+import app.renkan.library.access.FolderChildren
+import app.renkan.library.access.FolderTooLargeException
+import app.renkan.library.access.GrantStore
+import app.renkan.library.access.ListingIncompleteException
+import app.renkan.library.access.LocalDocument
+import app.renkan.library.access.LocalDocuments
+import app.renkan.library.index.ChapterContainerException
+import app.renkan.library.index.EntryNames
+import app.renkan.library.index.EntryRole
+import app.renkan.library.index.LocalChapterIndexer
+import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.ChapterImportOutcome
+import app.renkan.library.storage.ChapterKind
+import app.renkan.library.storage.ChapterRelink
+import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.LibraryImportConflictException
+import app.renkan.library.storage.LibraryReader
+import app.renkan.library.storage.LibraryStaleStateException
+import app.renkan.library.storage.LocalChapterImport
+import app.renkan.library.storage.LocalEditionImport
+import app.renkan.library.storage.LocalFileBinding
+import app.renkan.library.storage.ManifestRevision
+import app.renkan.library.storage.UnsupportedLibraryDatabaseException
+import app.renkan.library.storage.hasContentOf
+import java.io.IOException
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+/**
+ * Adds, rescans and relinks local chapters, one action at a time.
+ *
+ * Each action picks or locates documents and indexes them before any transaction, compares them
+ * with what the library holds, asks the person when pages differ, and then writes in one
+ * transaction that checks the library still holds what was compared. Identity never follows a
+ * title, a file name or matching pages alone: a chapter moves to another file only through an
+ * explicit relink, and a relink without the same digest for every page is confirmed first. Pages
+ * that could not be read have no digest, so they never show that a chapter is unchanged.
+ *
+ * Grants are reconciled from committed bindings after every action and at start, whether the action
+ * finished, failed or was cancelled before or after its commit, so a grant nothing uses is released
+ * and one a committed binding uses is kept.
+ */
+class LibraryController internal constructor(
+    databasePath: String,
+    private val documents: LocalDocuments,
+    private val picker: ChapterPicker,
+    private val grants: GrantStore,
+    private val scope: CoroutineScope,
+    private val indexer: LocalChapterIndexer,
+    private val afterCommit: suspend () -> Unit,
+) : LocalLibrary {
+
+    constructor(
+        databasePath: String,
+        documents: LocalDocuments,
+        picker: ChapterPicker,
+        grants: GrantStore,
+        scope: CoroutineScope,
+    ) : this(databasePath, documents, picker, grants, scope, LocalChapterIndexer(), {})
+
+    private val mutableState = MutableStateFlow(LibraryState())
+    override val state: StateFlow<LibraryState> = mutableState.asStateFlow()
+
+    private val database = scope.async(Dispatchers.IO) { LibraryDatabase.open(databasePath) }
+    private val serial = Mutex()
+    private val availability = HashMap<ChapterId, ChapterAvailability>()
+    @Volatile
+    private var running: Job? = null
+
+    init {
+        running = scope.launch {
+            serial.withLock {
+                try {
+                    io { documents.discardStagedCopies() }
+                } catch (_: IOException) {
+                    // A copy that cannot be deleted now is tried again at the next start.
+                }
+                val notice = try {
+                    database.await()
+                    null
+                } catch (failure: Exception) {
+                    if (failure is CancellationException) throw failure
+                    describe(failure)
+                }
+                withContext(NonCancellable) { settle() }
+                mutableState.update { it.copy(loaded = true, writable = notice == null, notice = notice) }
+            }
+        }
+    }
+
+    override fun addFile() = start(Adding) {
+        val file = picker.pickArchive() ?: return@start null
+        val chapter = indexChapter(file)
+        commit(LocalEditionImport(file.name.withoutArchiveExtension(), null, null, listOf(chapter)))
+    }
+
+    /**
+     * Adds the chapters in a folder as one edition, skipping files that cannot be read and the links
+     * and special files the listing leaves out. A folder or one of its subfolders with more entries
+     * than the limit is refused before any chapter is read.
+     */
+    override fun addFolder() = start(Adding) {
+        val folder = picker.pickFolder() ?: return@start null
+        val limit = indexer.limits.maxEntries
+        val listing = documents.children(folder, limit)
+        val children = listing.documents.filterNot { it.name.startsWith(".") }
+        val chapterDocuments = children
+            .filter { it.isArchive() || (it.isFolder && documents.children(it, limit).documents.any { child -> child.isPage() }) }
+            .sortedWith(compareBy(NaturalPageOrder) { it.name })
+        if (chapterDocuments.isEmpty()) {
+            if (children.none { it.isPage() }) return@start "No chapters found in “${folder.name}”."
+            val chapter = indexChapter(folder)
+            return@start commit(LocalEditionImport(folder.name, null, null, listOf(chapter)), leftOut = listing.leftOut(imported = emptySet()), folder = folder)
+        }
+        val unreadable = mutableListOf<UnreadableChapterException>()
+        val chapters = chapterDocuments.mapNotNull { document ->
+            try {
+                indexChapter(document)
+            } catch (failure: UnreadableChapterException) {
+                unreadable += failure
+                null
+            }
+        }
+        if (chapters.isEmpty()) return@start "No chapters in “${folder.name}” could be read."
+        val imported = chapters.mapTo(HashSet()) { it.fileReference }
+        commit(LocalEditionImport(folder.name, null, folder.reference, chapters), unreadable, listing.leftOut(imported), folder)
+    }
+
+    override fun rescan() = start(Checking) {
+        val db = database.await()
+        val bound = db.read { reader -> reader.boundChapters() }
+        val changed = mutableListOf<Pair<BoundChapter, LocalChapterImport>>()
+        for (chapter in bound) {
+            val kind = chapter.binding.kind ?: ChapterKind.Archive
+            val found = try {
+                documents.locate(chapter.binding.accessReference, chapter.binding.grantReference, kind == ChapterKind.Folder)
+                    ?.takeIf { it.reference == chapter.binding.accessReference }
+                    ?.let { indexChapter(it) }
+            } catch (_: UnreadableChapterException) {
+                null
+            }
+            availability[chapter.id] = when {
+                found == null -> Unavailable
+                !chapter.current.hasContentOf(found) -> Changed.also { changed += chapter to found }
+                chapter.current.isProvenBy(found) -> Ready
+                else -> Unverified
+            }
+            publishAvailability()
+        }
+        if (changed.isNotEmpty() && askToUpdate(changed.size)) {
+            db.write { writer ->
+                changed.forEach { (chapter, found) ->
+                    writer.relinkChapter(ChapterRelink(chapter.id, chapter.binding.accessReference, chapter.current.id, found, allowNewRevision = true))
+                }
+            }
+            changed.forEach { (chapter, found) -> availability[chapter.id] = found.checkedAvailability() }
+            afterCommit()
+            return@start "Updated ${chapters(changed.size)}."
+        }
+        val unavailable = bound.count { availability[it.id] == Unavailable }
+        val unverified = bound.count { availability[it.id] == Unverified }
+        when {
+            unavailable > 0 -> "${chapters(unavailable)} can't be opened. Use Relink to find ${if (unavailable == 1) "it" else "them"}."
+            changed.isNotEmpty() -> "${chapters(changed.size)} ${if (changed.size == 1) "has" else "have"} changed pages."
+            unverified > 0 ->
+                "${chapters(unverified)} ${if (unverified == 1) "has" else "have"} pages that can't be read, " +
+                    "so ${if (unverified == 1) "it" else "they"} couldn't be fully checked."
+            else -> "All chapters are ready."
+        }
+    }
+
+    override fun relink(chapterId: ChapterId) = start(Relinking) {
+        val db = database.await()
+        val chapter = db.read { reader -> reader.boundChapter(chapterId) } ?: return@start "This chapter has no file to relink."
+        val kind = chapter.binding.kind ?: ChapterKind.Archive
+        val document = (if (kind == ChapterKind.Folder) picker.pickFolder() else picker.pickArchive()) ?: return@start null
+        val found = indexChapter(document)
+        if (document.reference != chapter.binding.accessReference && db.read { it.localFileBinding(document.reference) } != null) {
+            return@start "“${document.name}” is already in your library."
+        }
+        val samePages = chapter.current.isProvenBy(found)
+        if (!samePages) {
+            val title = chapter.title()
+            val accepted = ask(
+                title = "Use these pages?",
+                message = "The pages in “${document.name}” don't match “$title”. Use them as a new version of this chapter?",
+                confirmLabel = "Use new pages",
+                dismissLabel = "Cancel",
+            )
+            if (!accepted) return@start null
+        }
+        db.write { it.relinkChapter(ChapterRelink(chapterId, chapter.binding.accessReference, chapter.current.id, found, allowNewRevision = !samePages)) }
+        availability[chapterId] = found.checkedAvailability()
+        afterCommit()
+        "Relinked “${chapter.title()}”."
+    }
+
+    override fun cancel() {
+        running?.cancel()
+    }
+
+    /** Stops the running action and closes the library. */
+    suspend fun close() {
+        running?.cancelAndJoin()
+        serial.withLock {
+            if (database.isCompleted && !database.isCancelled) runCatching { database.await().close() }
+            database.cancel()
+        }
+    }
+
+    /**
+     * Runs [action] after earlier actions once the library is open, then reconciles grants and
+     * reloads the library. [action] returns the notice to show, or null for none. Starting while an
+     * action runs, or when the library could not be opened, does nothing.
+     *
+     * The action ends with its cleanup however it stops, even when it is cancelled before it starts
+     * or while it waits for an earlier action.
+     */
+    @OptIn(DelicateCoroutinesApi::class)
+    private fun start(activity: LibraryActivity, action: suspend () -> String?) {
+        while (true) {
+            val current = mutableState.value
+            if (current.activity != null || !current.writable) return
+            if (mutableState.compareAndSet(current, current.copy(activity = activity, notice = null))) break
+        }
+        running = scope.launch(start = CoroutineStart.ATOMIC) {
+            var notice: String? = null
+            try {
+                serial.withLock {
+                    notice = try {
+                        database.await()
+                        ensureActive()
+                        action()
+                    } catch (failure: Exception) {
+                        if (failure is CancellationException) throw failure
+                        describe(failure)
+                    }
+                }
+            } finally {
+                withContext(NonCancellable) {
+                    serial.withLock { settle() }
+                    mutableState.update { it.copy(activity = null, question = null, notice = notice) }
+                }
+            }
+        }
+    }
+
+    /**
+     * Imports [edition] as a whole. When chapters already in the library have other pages, the
+     * person decides whether to update them, and declining leaves the library as it was. An
+     * edition whose files are already in different editions is refused before anything is asked,
+     * and so is one that would leave a chapter of the library among [leftOut], the references and
+     * names of the folder's entries that are not imported, in another edition. The same holds for a
+     * chapter of the library whose reference places it directly inside the chosen [folder] although
+     * the folder no longer lists it. [unreadable] chapters of the folder were skipped.
+     */
+    private suspend fun commit(
+        edition: LocalEditionImport,
+        unreadable: List<UnreadableChapterException> = emptyList(),
+        leftOut: Map<String, String> = emptyMap(),
+        folder: LocalDocument? = null,
+    ): String {
+        val db = database.await()
+        val check = db.read { reader ->
+            val current = edition.chapters.associate { chapter ->
+                chapter.fileReference to reader.localFileBinding(chapter.fileReference)?.chapterId?.let { reader.manifestRevisions(it).last() }
+            }
+            val missing = folder?.let { reader.missingFrom(it, edition, leftOut) }.orEmpty()
+            ImportCheck(current, reader.splitsEditions(edition), reader.separatedFromItsEdition(edition, leftOut + missing), missing)
+        }
+        val current = check.current
+        if (check.arrangedElsewhere) return describe(LibraryImportConflictException("The files belong to different editions."))
+        check.separated?.let { separated ->
+            val missing = check.missing[separated]
+            if (folder != null && missing != null) {
+                return "“$missing” from your library is no longer in “${folder.name}”. Put it back, or use Rescan and Relink to find it, then add the folder again."
+            }
+            val failure = unreadable.firstOrNull { it.reference == separated }
+            return describe(failure ?: UnreadableChapterException(leftOut.getValue(separated), separated, cause = null))
+        }
+        val changed = edition.chapters.count { chapter -> current[chapter.fileReference]?.hasContentOf(chapter) == false }
+        if (changed > 0 && !askToUpdate(changed)) return "Kept your library as it was."
+        val result = db.write { writer ->
+            writer.importEdition(edition, edition.chapters.associate { it.fileReference to current[it.fileReference]?.id })
+        }
+        result.chapters.zip(edition.chapters) { outcome, chapter -> availability[outcome.chapterId] = chapter.checkedAvailability() }
+        afterCommit()
+        val created = result.chapters.count { it.outcome == ChapterImportOutcome.Created }
+        val revised = result.chapters.count { it.outcome == ChapterImportOutcome.Revised }
+        val outcome = listOfNotNull(
+            "Added ${chapters(created)}.".takeIf { created > 0 },
+            "Updated ${chapters(revised)}.".takeIf { revised > 0 },
+            "${if (unreadable.size == 1) "1 file" else "${unreadable.size} files"} couldn't be read.".takeIf { unreadable.isNotEmpty() },
+        )
+        return if (created + revised == 0 && unreadable.isEmpty()) "Already in your library." else outcome.joinToString(" ")
+    }
+
+    private suspend fun askToUpdate(count: Int): Boolean = ask(
+        title = "Update changed chapters?",
+        message = if (count == 1) {
+            "1 chapter already in your library now has different pages. Updating keeps its place in your library."
+        } else {
+            "$count chapters already in your library now have different pages. Updating keeps their places in your library."
+        },
+        confirmLabel = "Update",
+        dismissLabel = "Keep current",
+    )
+
+    private suspend fun ask(title: String, message: String, confirmLabel: String, dismissLabel: String): Boolean {
+        val answer = CompletableDeferred<Boolean>()
+        val question = LibraryQuestion(title, message, confirmLabel, dismissLabel) { answer.complete(it) }
+        mutableState.update { it.copy(question = question) }
+        try {
+            return answer.await()
+        } finally {
+            mutableState.update { if (it.question === question) it.copy(question = null) else it }
+        }
+    }
+
+    private suspend fun indexChapter(document: LocalDocument): LocalChapterImport {
+        val index = try {
+            documents.index(document, indexer)
+        } catch (failure: ListingIncompleteException) {
+            throw failure
+        } catch (failure: ChapterContainerException) {
+            throw UnreadableChapterException(document, isChapter = false, failure)
+        } catch (failure: IOException) {
+            throw UnreadableChapterException(document, isChapter = true, failure)
+        }
+        return index.toImport(document.reference, chapterNumber(document.name), translation = null)
+            .copy(grantReference = document.grant, displayName = document.name, kind = if (document.isFolder) ChapterKind.Folder else ChapterKind.Archive)
+    }
+
+    /** Releases held grants that no committed binding uses, then shows the library as committed. */
+    private suspend fun settle() {
+        val db = try {
+            database.await()
+        } catch (_: Exception) {
+            return
+        }
+        try {
+            val held = grants.held()
+            if (held.isNotEmpty()) {
+                val used = db.read { reader -> reader.localFileBindings().mapNotNullTo(HashSet()) { it.grantReference } }
+                (held - used).forEach { grant -> runCatching { grants.release(grant) } }
+            }
+        } catch (_: Exception) {
+            // Without a reliable view of the bindings, keeping every grant is the safe choice.
+        }
+        try {
+            val editions = db.read { reader -> reader.editionsWithChapters() }
+            mutableState.update { it.copy(loaded = true, editions = editions.withAvailability()) }
+        } catch (_: Exception) {
+            mutableState.update { it.copy(loaded = true) }
+        }
+    }
+
+    private fun publishAvailability() {
+        mutableState.update { it.copy(editions = it.editions.withAvailability()) }
+    }
+
+    private fun List<LibraryEdition>.withAvailability() = map { edition ->
+        edition.copy(chapters = edition.chapters.map { it.copy(availability = availability[it.id] ?: Unchecked) })
+    }
+
+    private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) { block() }
+
+    private fun describe(failure: Exception): String = when (failure) {
+        is UnreadableChapterException ->
+            if (failure.isChapter) "Renkan couldn't read “${failure.name}”." else "“${failure.name}” isn't a chapter Renkan can open."
+        is AccessNotKeptException -> "Renkan can't keep access to “${failure.name}”. Choose it from another location."
+        is ListingIncompleteException -> "“${failure.name}” isn't fully available yet. Try again in a moment."
+        is FolderTooLargeException -> "“${failure.name}” has too many files to add."
+        is LibraryImportConflictException -> "Those files are already in your library in a different arrangement."
+        is LibraryStaleStateException -> "The library changed while this was running. Try again."
+        is UnsupportedLibraryDatabaseException -> "Renkan can't open the library on this device."
+        is IOException -> "Renkan couldn't read the files."
+        else -> "Something went wrong. Try again."
+    }
+
+    /** The document [name] at [reference] could not be read as a chapter. [isChapter] is false when it is not a chapter Renkan can open. */
+    private class UnreadableChapterException(val name: String, val reference: String, val isChapter: Boolean = true, cause: Exception?) :
+        Exception(name, cause) {
+        constructor(document: LocalDocument, isChapter: Boolean, cause: Exception) : this(document.name, document.reference, isChapter, cause)
+    }
+
+    /**
+     * What [commit] read before deciding: the [current] revision of each chapter's bound file, whether
+     * the files are [arrangedElsewhere], the reference whose chapter would be [separated] from its
+     * edition, and the references and names of the chapters [missing] from the chosen folder.
+     */
+    private class ImportCheck(
+        val current: Map<String, ManifestRevision?>,
+        val arrangedElsewhere: Boolean,
+        val separated: String?,
+        val missing: Map<String, String>,
+    )
+
+    private class BoundChapter(val id: ChapterId, val binding: LocalFileBinding, val current: ManifestRevision) {
+        fun title() = chapterTitle(binding, number = null)
+    }
+
+    /**
+     * Whether [edition]'s container and chapter files are bound to more than one edition, or a
+     * container reference is bound to a chapter or a chapter reference to an edition.
+     */
+    private fun LibraryReader.splitsEditions(edition: LocalEditionImport): Boolean {
+        val container = edition.containerReference?.let(::localFileBinding)
+        val chapterBindings = edition.chapters.mapNotNull { localFileBinding(it.fileReference) }
+        if ((container != null && container.editionId == null) || chapterBindings.any { it.chapterId == null }) return true
+        if (chapterBindings.isEmpty()) return false
+        return boundEditions(edition).size > 1
+    }
+
+    /**
+     * The first reference of [leftOut] that is a chapter of the library in another edition than the
+     * one [edition] is imported into, which is a new edition when none of its files is bound yet.
+     * Leaving such a chapter out would separate it from the rest of its folder.
+     */
+    private fun LibraryReader.separatedFromItsEdition(edition: LocalEditionImport, leftOut: Map<String, String>): String? {
+        val bound = leftOut.keys.mapNotNull { reference -> localFileBinding(reference)?.chapterId?.let { reference to it } }
+        if (bound.isEmpty()) return null
+        val editionOfChapter = editionOfChapter()
+        val target = boundEditions(edition, editionOfChapter)
+        return bound.firstOrNull { (_, chapterId) -> target != setOfNotNull(editionOfChapter[chapterId]) }?.first
+    }
+
+    /**
+     * The references and names of the chapters of the library that their references place directly
+     * inside [folder], which is imported as [edition], although they are neither imported nor among
+     * [leftOut]. The platform tells this from the references alone, so no file is read here.
+     */
+    private fun LibraryReader.missingFrom(folder: LocalDocument, edition: LocalEditionImport, leftOut: Map<String, String>): Map<String, String> {
+        val listed = leftOut.keys + edition.chapters.map { it.fileReference }
+        return localFileBindings()
+            .filter { it.chapterId != null && it.accessReference !in listed }
+            .mapNotNull { binding -> documents.nameInFolder(folder, binding.accessReference)?.let { binding.accessReference to it } }
+            .toMap()
+    }
+
+    /** The editions that [edition]'s container and chapter files are bound to. */
+    private fun LibraryReader.boundEditions(
+        edition: LocalEditionImport,
+        editionOfChapter: Map<ChapterId, EditionId> = editionOfChapter(),
+    ): Set<EditionId> {
+        val editions = edition.chapters.mapNotNullTo(HashSet()) { chapter ->
+            localFileBinding(chapter.fileReference)?.chapterId?.let(editionOfChapter::get)
+        }
+        edition.containerReference?.let(::localFileBinding)?.editionId?.let(editions::add)
+        return editions
+    }
+
+    private fun LibraryReader.editionOfChapter(): Map<ChapterId, EditionId> = buildMap {
+        series().flatMap { editions(it.id) }.forEach { record -> chapters(record.id).forEach { put(it.id, record.id) } }
+    }
+
+    private fun LibraryReader.boundChapter(chapterId: ChapterId): BoundChapter? =
+        chapterBinding(chapterId)?.let { BoundChapter(chapterId, it, manifestRevisions(chapterId).last()) }
+
+    private fun LibraryReader.boundChapters(): List<BoundChapter> =
+        series().flatMap { editions(it.id) }.flatMap { chapters(it.id) }.mapNotNull { boundChapter(it.id) }
+
+    private fun LibraryReader.editionsWithChapters(): List<LibraryEdition> =
+        series().flatMap { series ->
+            editions(series.id).map { edition ->
+                LibraryEdition(
+                    id = edition.id,
+                    seriesTitle = series.title,
+                    editionName = edition.name,
+                    chapters = chapters(edition.id).map { chapter ->
+                        val pages = manifestRevisions(chapter.id).last().pages
+                        LibraryChapter(
+                            id = chapter.id,
+                            title = chapterTitle(chapterBinding(chapter.id), chapter.number),
+                            pageCount = pages.size,
+                            failedPages = pages.count { it.failure != null },
+                            availability = Unchecked,
+                        )
+                    },
+                )
+            }
+        }
+
+    private companion object {
+        val chapterNumber = Regex("""(?i)\bch(?:apter)?\.?\s*(\d+(?:\.\d+)?)""")
+
+        fun chapterNumber(name: String): String? = chapterNumber.find(name)?.groupValues?.get(1)
+
+        fun chapterTitle(binding: LocalFileBinding?, number: String?): String =
+            binding?.displayName?.withoutArchiveExtension() ?: number?.let { "Chapter $it" } ?: "Chapter"
+
+        fun chapters(count: Int) = if (count == 1) "1 chapter" else "$count chapters"
+
+        /**
+         * The references and names of the entries of this listing that are not [imported], links and
+         * special files included, so a chapter of the library at one of them is not separated unseen.
+         */
+        fun FolderChildren.leftOut(imported: Set<String>): Map<String, String> =
+            documents.filterNot { it.reference in imported }.associate { it.reference to it.name } +
+                skipped.associate { it.reference to it.name }
+
+        fun String.withoutArchiveExtension(): String =
+            if (endsWith(".cbz", ignoreCase = true) || endsWith(".zip", ignoreCase = true)) dropLast(4) else this
+
+        fun LocalDocument.isArchive() = !isFolder && (name.endsWith(".cbz", ignoreCase = true) || name.endsWith(".zip", ignoreCase = true))
+
+        fun LocalDocument.isPage() = !isFolder && EntryNames.role(name) == EntryRole.Page
+
+        /** The same pages as [chapter], each with a digest, so the content is known to be unchanged. */
+        fun ManifestRevision.isProvenBy(chapter: LocalChapterImport): Boolean =
+            hasContentOf(chapter) && pages.all { it.contentSha256 != null }
+
+        /**
+         * How a chapter stands once these pages are its current ones: ready when every page has a
+         * digest, so the next check can tell whether the content changed, and otherwise not fully checked.
+         */
+        fun LocalChapterImport.checkedAvailability(): ChapterAvailability = if (pages.all { it.contentSha256 != null }) Ready else Unverified
+    }
+}
