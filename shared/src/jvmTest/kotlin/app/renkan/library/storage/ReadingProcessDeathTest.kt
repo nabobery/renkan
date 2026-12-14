@@ -26,11 +26,14 @@ class ReadingProcessDeathTest {
     @Test
     fun processKilledBeforeThePositionCommitsKeepsThePreviousPosition() = libraryTest { path ->
         val committed = prepare(path)
+        val history = history(path)
 
         val seen = killChildWhenReady(ReadingPositionChild::class.java, ReadingPositionChild.BEFORE_COMMIT, path)
 
         assertEquals(1, seen.count { it.contains("offset=${ReadingPositionChild.OFFSET}") && it.contains("position=ReadingPosition") })
         assertEquals(committed, progress(path))
+        assertEquals(1, history.size)
+        assertEquals(history, history(path))
         assertEquals(emptyList(), integrityProblems(path))
     }
 
@@ -46,6 +49,7 @@ class ReadingProcessDeathTest {
         assertEquals(PageAnchor(lastPage.id, ReadingPositionChild.OFFSET), restored.position?.anchor)
         assertEquals(restored.position?.anchor, restored.furthest)
         assertEquals(committed.generation, restored.generation)
+        assertEquals(listOf("${restored.chapterId.value}|${ReadingPositionChild.READ_AT.toEpochMilliseconds()}"), history(path))
         assertEquals(emptyList(), integrityProblems(path))
     }
 
@@ -58,11 +62,15 @@ class ReadingProcessDeathTest {
         }
     }
 
+    /** The chapter's history rows, as `chapter|read_at`. */
+    private fun history(path: String): List<String> = withRawConnection(path) { it.rows("SELECT chapter_id, read_at FROM reading_history") }
+
     private fun completions(path: String): Long = withRawConnection(path) { it.long("SELECT count(*) FROM chapter_completion") }
 
     @Test
     fun processKilledBeforeTheCompletionCommitsLeavesPositionFurthestAndCompletionAllOld() = libraryTest { path ->
         val committed = prepare(path)
+        val history = history(path)
 
         val seen = killChildWhenReady(ReadingPositionChild::class.java, ReadingPositionChild.COMPLETION_BEFORE_COMMIT, path)
 
@@ -70,6 +78,7 @@ class ReadingProcessDeathTest {
         assertEquals(committed, progress(path))
         assertEquals(false, committed.completed)
         assertEquals(0, completions(path))
+        assertEquals(history, history(path))
         assertEquals(emptyList(), integrityProblems(path))
     }
 
@@ -87,17 +96,20 @@ class ReadingProcessDeathTest {
         assertEquals(true, restored.completed)
         assertEquals(committed.generation, restored.generation)
         assertEquals(1, completions(path))
+        assertEquals(listOf("${restored.chapterId.value}|${ReadingPositionChild.READ_AT.toEpochMilliseconds()}"), history(path))
         assertEquals(emptyList(), integrityProblems(path))
     }
 
     @Test
     fun processKilledBeforeTheResetCommitsKeepsTheCompletedGeneration() = libraryTest { path ->
         val committed = prepareCompleted(path)
+        val history = history(path)
 
         val seen = killChildWhenReady(ReadingPositionChild::class.java, ReadingPositionChild.RESET_BEFORE_COMMIT, path)
 
         assertEquals(1, seen.count { it.contains("generation=1") })
         assertEquals(committed, progress(path))
+        assertEquals(history, history(path))
         assertEquals(true, committed.completed)
         assertEquals(emptyList(), integrityProblems(path))
     }
@@ -105,6 +117,7 @@ class ReadingProcessDeathTest {
     @Test
     fun processKilledAfterTheResetCommitsHasTheNewGenerationAndKeepsTheOldCompletion() = libraryTest { path ->
         val committed = prepareCompleted(path)
+        val history = history(path)
 
         val seen = killChildWhenReady(ReadingPositionChild::class.java, ReadingPositionChild.RESET_AFTER_COMMIT, path)
 
@@ -112,6 +125,8 @@ class ReadingProcessDeathTest {
         assertEquals(listOf(restored.toString()), seen)
         assertEquals(ReadingProgress(committed.chapterId, committed.generation + 1, null, null, null, completed = false), restored)
         assertEquals(1, completions(path))
+        assertEquals(1, history.size)
+        assertEquals(history, history(path), "Starting over keeps the history.")
         assertEquals(emptyList(), integrityProblems(path))
     }
 }

@@ -58,6 +58,7 @@ import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Clock
 
 /** A reading session lays pages out from the saved place, decodes what is visible within limits, and saves only settled movement. */
 class ReaderSessionTest {
@@ -297,11 +298,14 @@ class ReaderSessionTest {
         repeat(3) { assertEquals(250f, session.scrollBy(250f)) }
         delay(100)
         assertEquals(0, saves.attempts.get())
+        val settledFrom = Clock.System.now()
         session.settle()
+        val settledBy = Clock.System.now()
         session.close()
 
         val update = saves.updates.single()
-        assertEquals(ReadingPositionUpdate(chapterId, 7, revisionId, update.position), update)
+        assertEquals(ReadingPositionUpdate(chapterId, 7, revisionId, update.position, readAt = update.readAt), update)
+        assertTrue(update.readAt in settledFrom..settledBy, "The reading time is when scrolling settled.")
         assertEquals(PageAnchor(PageId("p1"), 0.25), update.position.anchor)
         assertEquals(ReadingMode.Continuous, update.position.mode)
         assertEquals(ReadingDirection.TopToBottom, update.position.direction)

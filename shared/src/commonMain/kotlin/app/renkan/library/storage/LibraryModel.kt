@@ -21,6 +21,9 @@ value class PageId(val value: String)
 @JvmInline
 value class FileBindingId(val value: String)
 
+@JvmInline
+value class CategoryId(val value: String)
+
 /**
  * Identifies a series at its source exactly as the source reports it.
  *
@@ -223,10 +226,12 @@ data class PublicationDate(val year: Int, val month: Int, val day: Int) {
     }
 }
 
+/** [restored] says the import brought back an edition that was removed from the library. */
 data class EditionImportResult(
     val seriesId: SeriesId,
     val editionId: EditionId,
     val chapters: List<ChapterImportResult>,
+    val restored: Boolean = false,
 )
 
 data class ChapterImportResult(
@@ -239,7 +244,27 @@ enum class ChapterImportOutcome { Created, Unchanged, Revised }
 
 data class SeriesRecord(val id: SeriesId, val title: String, val source: SourceReference?)
 
-data class EditionRecord(val id: EditionId, val seriesId: SeriesId, val name: String?)
+/**
+ * [favorite] marks an edition the person chose to keep at hand. [removedAt] is when the person
+ * removed it from the library, and null while it is in the library. A removed edition keeps its
+ * chapters, bindings, grants and reading state so it can be restored.
+ */
+data class EditionRecord(
+    val id: EditionId,
+    val seriesId: SeriesId,
+    val name: String?,
+    val favorite: Boolean = false,
+    val removedAt: Instant? = null,
+)
+
+/**
+ * A named group of editions. The library leaves editions of a [hidden] category out of all editions,
+ * favorites and the default recent history, and lists them when any category they belong to is chosen.
+ */
+data class CategoryRecord(val id: CategoryId, val name: String, val hidden: Boolean)
+
+/** The last time the person read [chapterId] in a reading session. */
+data class ReadingHistoryEntry(val chapterId: ChapterId, val readAt: Instant)
 
 data class ChapterRecord(
     val id: ChapterId,
@@ -318,6 +343,9 @@ class LibraryImportConflictException(message: String) : Exception(message)
  * back, even when its block catches this exception.
  */
 open class LibraryStaleStateException(message: String) : Exception(message)
+
+/** Another category already has [name], ignoring the case of ASCII letters. The write rolls back. */
+class CategoryNameTakenException(val name: String) : Exception("A category named $name already exists.")
 
 /** The chapter's reading state was started over since the caller read its generation. */
 class ReadingStateResetException(message: String) : LibraryStaleStateException(message)

@@ -22,6 +22,8 @@ import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ChapterKind
 import app.renkan.library.storage.contents
 import app.renkan.library.storage.integrityProblems
+import app.renkan.library.storage.rows
+import app.renkan.library.storage.withRawConnection
 import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
 import java.nio.file.Files
@@ -191,6 +193,24 @@ class LibraryControllerTest {
             while (true) {
                 val (context, block) = held.poll() ?: break
                 Dispatchers.Default.dispatch(context, block)
+            }
+        }
+
+        /**
+         * Runs held coroutines one at a time on the calling thread until [controller] shows a state
+         * that satisfies [predicate], and returns it. Nothing held runs after that state is shown.
+         */
+        fun runUntil(controller: LibraryController, predicate: (LibraryState) -> Boolean): LibraryState {
+            val deadline = System.nanoTime() + 10_000_000_000
+            while (true) {
+                val state = controller.state.value
+                if (predicate(state)) return state
+                val (_, block) = held.poll() ?: run {
+                    check(System.nanoTime() < deadline) { "Never showed the expected state: $state" }
+                    Thread.sleep(1)
+                    return@run null
+                } ?: continue
+                block.run()
             }
         }
     }
@@ -1318,6 +1338,444 @@ class LibraryControllerTest {
         assertEquals("“notes.cbz” isn't a chapter Renkan can open.", state.notice)
         assertEquals(emptySet(), grants.held)
         assertNotEquals(emptyList(), grants.released)
+    }
+
+    /** The synthetic seed as two real folders of CBZ files, each page labelled with its chapter and edition. */
+    private fun Library.seedFolders(): Pair<Path, Path> {
+        val standard = listOf("Ch. 41" to 3, "Ch. 42 - Translation A" to 3, "Ch. 42 - Translation B" to 3, "Ch. 42.5 - Extra" to 2, "Ch. 43" to 3)
+        val collector = listOf("Ch. 41" to 3, "Ch. 42" to 3, "Ch. 43" to 3)
+        for ((edition, chapters) in listOf("Standard" to standard, "Collector" to collector)) {
+            for ((name, pages) in chapters) archive("$edition/$name.cbz", *Array(pages) { "$edition $name ${it + 1}" })
+        }
+        return files.resolve("Standard") to files.resolve("Collector")
+    }
+
+    private suspend fun LibraryController.awaitState(predicate: (LibraryState) -> Boolean): LibraryState =
+        withTimeout(10_000) { state.first(predicate) }
+
+    private fun LibraryState.edition(title: String): LibraryEdition = editions.single { it.seriesTitle == title }
+
+    private fun LibraryState.chapter(edition: String, title: String): LibraryChapter = edition(edition).chapters.single { it.title == title }
+
+    private fun Library.completionGenerations(chapterId: ChapterId): List<Long> = withRawConnection(databasePath) { connection ->
+        connection.rows("SELECT generation FROM chapter_completion WHERE chapter_id = '${chapterId.value}' ORDER BY generation")
+    }.map { it.toLong() }
+
+    @Test
+    fun seedFoldersStayTwoEditionsAndMarksOnEachTranslationOf42SurviveARestart() = library {
+        val (standardFolder, collectorFolder) = seedFolders()
+        picker.choose(standardFolder, collectorFolder)
+        val controller = open()
+        controller.run { addFolder() }
+        val added = controller.run { addFolder() }
+
+        assertEquals(listOf("Standard", "Collector"), added.editions.map { it.seriesTitle })
+        val a = added.chapter("Standard", "Ch. 42 - Translation A")
+        val b = added.chapter("Standard", "Ch. 42 - Translation B")
+        val extra = added.chapter("Standard", "Ch. 42.5 - Extra")
+        val standard41 = added.chapter("Standard", "Ch. 41")
+        assertNotEquals(a.id, b.id)
+        assertNotEquals(standard41.id, added.chapter("Collector", "Ch. 41").id)
+
+        controller.markRead(a)
+        controller.markRead(b)
+        controller.setBookmark(extra.id, bookmarked = true)
+        controller.awaitState { it.chapter("Standard", "Ch. 42 - Translation B").read && it.chapter("Standard", "Ch. 42.5 - Extra").bookmarked }
+        controller.markUnread(b)
+        controller.markRead(standard41)
+        controller.awaitState { it.chapter("Standard", "Ch. 41").read && !it.chapter("Standard", "Ch. 42 - Translation B").read }
+        controller.markUnread(standard41)
+        val marked = controller.awaitState { !it.chapter("Standard", "Ch. 41").read }
+        assertEquals("Marked “Ch. 41” unread.", marked.notice)
+        controller.close()
+
+        val reopened = open()
+        val state = reopened.idle()
+        reopened.close()
+
+        assertEquals(listOf("Standard", "Collector"), state.editions.map { it.seriesTitle })
+        assertEquals(true, state.chapter("Standard", "Ch. 42 - Translation A").read)
+        assertEquals(0, state.chapter("Standard", "Ch. 42 - Translation A").generation)
+        assertEquals(false, state.chapter("Standard", "Ch. 42 - Translation B").read)
+        assertEquals(1, state.chapter("Standard", "Ch. 42 - Translation B").generation)
+        assertEquals(true, state.chapter("Standard", "Ch. 42.5 - Extra").bookmarked)
+        assertEquals(false, state.chapter("Standard", "Ch. 41").read)
+        assertEquals(false, state.chapter("Collector", "Ch. 41").read)
+        assertEquals(emptyList(), state.history, "Marks are not reading.")
+        assertEquals(listOf(0L), completionGenerations(b.id))
+        assertEquals(emptyList(), integrityProblems(databasePath))
+    }
+
+    @Test
+    fun markFromAnOutdatedListingIsRefusedWithANotice() = library {
+        picker.choose(archive("Original/Ch. 1.cbz", "a"))
+        val controller = open()
+        val chapter = controller.run { addFile() }.chapters.single()
+        withLibrary(databasePath) { db -> db.write { it.resetReading(chapter.id, expectedGeneration = 0) } }
+
+        controller.markRead(chapter)
+        val refused = controller.awaitState { it.notice != null && it.notice != "Added 1 chapter." }
+        controller.close()
+
+        assertEquals("“Ch. 1” changed since the library showed it, so it wasn't marked. Try again.", refused.notice)
+        val progress = withLibrary(databasePath) { db -> db.read { it.readingProgress(chapter.id) } }
+        assertEquals(false, progress.completed)
+        assertEquals(1, progress.generation)
+    }
+
+    @Test
+    fun removedEditionStaysOutOfListsAndRescansAcrossARestartKeepsItsFilesAndAccessAndComesBack() = library {
+        val (standardFolder, collectorFolder) = seedFolders()
+        picker.choose(standardFolder, collectorFolder)
+        val controller = open()
+        controller.run { addFolder() }
+        val added = controller.run { addFolder() }
+        val before = contentsWhileOpen(controller)
+        val bytes = Files.walk(files).use { paths -> paths.filter(Files::isRegularFile).toList() }.associateWith { Files.readAllBytes(it).toList() }
+        val standard = added.edition("Standard")
+
+        controller.removeEdition(standard.id)
+        val removed = controller.awaitState { state -> state.removed.isNotEmpty() }
+
+        assertEquals(listOf("Collector"), removed.editions.map { it.seriesTitle })
+        assertEquals(listOf(standard.id), removed.removed.map { it.id })
+        assertEquals(standard.id, removed.undoableRemoval)
+        assertEquals(
+            "Removed “Standard” from your library. Its files stay on this device, and Renkan keeps access to them and their reading data so you can restore it.",
+            removed.notice,
+        )
+        val moved = Files.move(standardFolder.resolve("Ch. 43.cbz"), files.resolve("Ch. 43.cbz"))
+        assertEquals("All chapters are ready.", controller.run { rescan() }.notice)
+        Files.move(moved, standardFolder.resolve("Ch. 43.cbz"))
+        controller.close()
+        assertEquals(setOf("grant-1", "grant-2"), grants.held)
+
+        val reopened = open()
+        val restarted = reopened.idle()
+        assertEquals(listOf("Collector"), restarted.editions.map { it.seriesTitle })
+        assertEquals(listOf(standard.id), restarted.removed.map { it.id })
+        assertEquals(setOf("grant-1", "grant-2"), grants.held)
+        reopened.restoreEdition(standard.id)
+        val restored = reopened.awaitState { it.removed.isEmpty() }
+        assertEquals(listOf("Standard", "Collector"), restored.editions.map { it.seriesTitle })
+        assertEquals(added.editions.map { e -> e.chapters.map { it.id } }, restored.editions.map { e -> e.chapters.map { it.id } })
+        assertEquals("Restored “Standard” to your library.", restored.notice)
+        assertEquals(before, contentsWhileOpen(reopened))
+
+        reopened.removeEdition(standard.id)
+        reopened.awaitState { it.removed.isNotEmpty() }
+        picker.choose(standardFolder)
+        val readded = reopened.run { addFolder() }
+        reopened.close()
+
+        assertEquals("Restored “Standard” to your library.", readded.notice)
+        assertEquals(emptyList(), readded.removed)
+        assertEquals(added.editions.map { e -> e.chapters.map { it.id } }, readded.editions.map { e -> e.chapters.map { it.id } })
+        assertEquals(before, contents())
+        assertEquals(bytes, Files.walk(files).use { paths -> paths.filter(Files::isRegularFile).toList() }.associateWith { Files.readAllBytes(it).toList() })
+        assertEquals(setOf("grant-2", "grant-3"), grants.held)
+        assertEquals(emptyList(), integrityProblems(databasePath))
+    }
+
+    @Test
+    fun undoRestoresTheEditionJustRemoved() = library {
+        val folder = series()
+        picker.choose(folder)
+        val controller = open()
+        val edition = controller.run { addFolder() }.editions.single()
+
+        controller.removeEdition(edition.id)
+        val removed = controller.awaitState { it.undoableRemoval == edition.id }
+        controller.restoreEdition(removed.undoableRemoval!!)
+        val undone = controller.awaitState { it.removed.isEmpty() }
+        controller.close()
+
+        assertEquals(listOf(edition.id), undone.editions.map { it.id })
+        assertNull(undone.undoableRemoval)
+    }
+
+    @Test
+    fun folderSpanningARemovedEditionAndAnotherIsRefusedAndKeepsTheRemovedEditionAndItsGrant() = library {
+        val folder = series()
+        picker.choose(folder.resolve("Ch. 1.cbz"), folder.resolve("Ch. 2.cbz"), folder)
+        val controller = open()
+        val first = controller.run { addFile() }.editions.single()
+        controller.run { addFile() }
+        controller.removeEdition(first.id)
+        controller.awaitState { it.removed.isNotEmpty() }
+        val before = contentsWhileOpen(controller)
+
+        val state = controller.run { addFolder() }
+        controller.close()
+
+        assertEquals("Those files are already in your library in a different arrangement.", state.notice)
+        assertEquals(listOf(first.id), state.removed.map { it.id })
+        assertEquals(before, contents())
+        assertEquals(setOf("grant-1", "grant-2"), grants.held)
+    }
+
+    @Test
+    fun favoritesAndCategoriesIncludingHiddenOnesArePublishedAndSurviveARestart() = library {
+        val (standardFolder, collectorFolder) = seedFolders()
+        picker.choose(standardFolder, collectorFolder)
+        val controller = open()
+        controller.run { addFolder() }
+        val added = controller.run { addFolder() }
+        val standard = added.edition("Standard").id
+        val collector = added.edition("Collector").id
+
+        controller.createCategory("Fixture Reading")
+        controller.createCategory("  Fixture Hidden ")
+        val created = controller.awaitState { it.categories.size == 2 }
+        val (reading, hidden) = created.categories.map { it.id }
+        controller.setCategoryHidden(hidden, hidden = true)
+        controller.setCategoryMember(standard, reading, member = true)
+        controller.setCategoryMember(collector, hidden, member = true)
+        controller.setFavorite(standard, favorite = true)
+        controller.createCategory("fixture reading")
+        val taken = controller.awaitState { it.notice?.startsWith("A category") == true }
+        assertEquals("A category named “fixture reading” already exists.", taken.notice)
+        controller.createCategory("   ")
+        assertEquals("Enter a name for the category.", controller.awaitState { it.notice?.startsWith("Enter") == true }.notice)
+        controller.close()
+
+        val reopened = open()
+        val state = reopened.idle()
+        reopened.close()
+
+        assertEquals(listOf(LibraryCategory(reading, "Fixture Reading", false), LibraryCategory(hidden, "Fixture Hidden", true)), state.categories)
+        assertEquals(setOf(reading), state.edition("Standard").categories)
+        assertEquals(setOf(hidden), state.edition("Collector").categories)
+        assertEquals(listOf(true, false), state.editions.map { it.favorite })
+        assertEquals(listOf("Standard"), state.editionsFor(LibraryFilter.All).map { it.seriesTitle })
+        assertEquals(listOf("Collector"), state.editionsFor(LibraryFilter.Category(hidden)).map { it.seriesTitle })
+    }
+
+    @Test
+    fun changesMadeWhileAnImportWaitsArePublishedAtOnceAndKeptOnceItFinishes() = library {
+        val folder = series()
+        picker.choose(folder)
+        val documents = GatedDocuments()
+        documents.gate.complete(Unit)
+        val first = open(documents)
+        val edition = first.run { addFolder() }.editions.single()
+        first.close()
+
+        val gated = GatedDocuments()
+        val controller = open(gated)
+        controller.idle()
+        picker.choose(archive("Other/Ch. 9.cbz", "9"))
+        controller.addFile()
+        gated.entered.await()
+        controller.setFavorite(edition.id, favorite = true)
+        controller.setBookmark(edition.chapters.first().id, bookmarked = true)
+        val during = controller.awaitState { state -> state.editions.single().favorite && state.editions.single().chapters.first().bookmarked }
+        controller.removeEdition(edition.id)
+        val refused = controller.awaitState { it.notice != null }
+
+        gated.gate.complete(Unit)
+        val after = controller.idle()
+        controller.close()
+
+        assertEquals(Adding, during.activity)
+        assertEquals("“Series” wasn't removed because another action was running. Try again.", refused.notice)
+        assertEquals(2, after.editions.size)
+        assertTrue(after.editions.first { it.id == edition.id }.favorite)
+        assertTrue(after.editions.first { it.id == edition.id }.chapters.first().bookmarked)
+        assertEquals(emptyList(), after.removed)
+    }
+
+    @Test
+    fun changesAskedForJustBeforeClosingAreSavedInOrder() = library {
+        val folder = series()
+        picker.choose(folder)
+        val controller = open()
+        val edition = controller.run { addFolder() }.editions.single()
+
+        controller.setFavorite(edition.id, favorite = true)
+        controller.setFavorite(edition.id, favorite = false)
+        controller.setFavorite(edition.id, favorite = true)
+        controller.createCategory("Later")
+        controller.close()
+
+        val reopened = open()
+        val state = reopened.idle()
+        reopened.close()
+        assertTrue(state.editions.single().favorite)
+        assertEquals(listOf("Later"), state.categories.map { it.name })
+    }
+
+    @Test
+    fun markFromAListingShownBeforeARescanReplacedThePagesIsRefusedAndSaysWhy() = library {
+        val parked = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        var commits = 0
+        val controller = open(afterCommit = {
+            if (++commits == 2) {
+                parked.complete(Unit)
+                release.await()
+            }
+        })
+        picker.choose(archive("Ch1.cbz", "old"))
+        val shown = controller.run { addFile() }.chapters.single()
+        try {
+            archive("Ch1.cbz", "new", "other")
+            controller.rescan()
+            controller.question().answer(true)
+            parked.await()
+            assertEquals(1, controller.state.value.chapters.single().pageCount)
+
+            controller.markRead(shown)
+            controller.setBookmark(shown.id, bookmarked = true)
+            val changed = controller.awaitState { it.chapters.single().bookmarked }
+            assertEquals(2, changed.chapters.single().pageCount)
+            assertFalse(changed.chapters.single().read, "A mark made on the shown pages completed the new ones.")
+        } finally {
+            release.complete(Unit)
+        }
+        val after = controller.idle()
+        controller.close()
+
+        assertFalse(after.chapters.single().read)
+        assertEquals(emptyList(), completionGenerations(shown.id))
+        assertEquals("Updated 1 chapter. “Ch1” changed since the library showed it, so it wasn't marked. Try again.", after.notice)
+    }
+
+    @Test
+    fun refusalDuringAnActionIsShownWhileItRunsAndKeptWithItsResult() = library {
+        val folder = series()
+        picker.choose(folder)
+        val documents = GatedDocuments()
+        documents.gate.complete(Unit)
+        val first = open(documents)
+        val edition = first.run { addFolder() }.editions.single()
+        first.close()
+
+        val gated = GatedDocuments()
+        val controller = open(gated)
+        controller.idle()
+        picker.choose(archive("Other/Ch. 9.cbz", "9"))
+        controller.addFile()
+        gated.entered.await()
+        controller.removeEdition(edition.id)
+        val refused = controller.awaitState { it.notice != null }
+
+        gated.gate.complete(Unit)
+        val after = controller.idle()
+        controller.close()
+
+        assertEquals(Adding, refused.activity)
+        assertFalse(refused.savingEditionChange)
+        assertTrue(after.canStartAction)
+        assertEquals("Added 1 chapter. ${refused.notice}", after.notice)
+        assertEquals("“Series” wasn't removed because another action was running. Try again.", refused.notice)
+        assertNull(after.undoableRemoval)
+        assertEquals(2, after.editions.size)
+        assertEquals(emptyList(), after.removed)
+    }
+
+    @Test
+    fun removalAskedForWhileIdleIsSavedWithItsUndoAndAnActionAskedForRightAfterIsIgnored() = library {
+        val dispatcher = PausableDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            picker.choose(series())
+            val controller = open(scope = scope)
+            val edition = controller.run { addFolder() }.editions.single()
+            picker.choose(archive("Other/Ch. 9.cbz", "9"))
+
+            dispatcher.paused = true
+            controller.removeEdition(edition.id)
+            controller.addFile()
+            dispatcher.resume()
+            val after = controller.awaitState { it.activity == null && (it.removed.isNotEmpty() || it.notice == "Added 1 chapter.") }
+            controller.close()
+
+            assertEquals(listOf(edition.id), after.removed.map { it.id })
+            assertEquals(edition.id, after.undoableRemoval)
+            assertTrue(after.notice!!.startsWith("Removed “Series” from your library."), after.notice)
+            assertEquals(listOf("folder"), picker.asked)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun actionsStayUnavailableFromAcceptingRemovalsAndRestoresUntilTheLastOneIsShownEvenWhenOneFails() = library {
+        val dispatcher = PausableDispatcher()
+        val scope = CoroutineScope(SupervisorJob() + dispatcher)
+        try {
+            picker.choose(series(), archive("Other/Ch. 9.cbz", "9"))
+            val controller = open(scope = scope)
+            controller.run { addFolder() }
+            val (series, other) = controller.run { addFile() }.editions
+            val asked = picker.asked.toList()
+
+            dispatcher.paused = true
+            controller.setFavorite(other.id, favorite = true)
+            val afterQuickEdit = controller.state.value
+            controller.removeEdition(series.id)
+            val accepted = controller.state.value
+            controller.removeEdition(other.id)
+            // Still listed, so accepted, and refused as stale once the first removal is saved.
+            controller.removeEdition(series.id)
+            controller.addFile()
+            val firstShown = dispatcher.runUntil(controller) { it.removed.size == 1 }
+            controller.addFolder()
+            val bothShown = dispatcher.runUntil(controller) { it.removed.size == 2 }
+            controller.addFile()
+            val lastShown = dispatcher.runUntil(controller) { !it.savingEditionChange }
+            dispatcher.resume()
+            controller.restoreEdition(other.id)
+            val restored = controller.awaitState { it.removed.size == 1 && !it.savingEditionChange }
+            picker.choose(archive("Third/Ch. 1.cbz", "x"))
+            val added = controller.run { addFile() }
+            controller.close()
+            controller.removeEdition(added.editions.first().id)
+            val closed = controller.state.value
+
+            assertTrue(afterQuickEdit.canStartAction)
+            assertTrue(accepted.savingEditionChange)
+            assertFalse(accepted.canStartAction)
+            assertFalse(firstShown.canStartAction)
+            assertFalse(bothShown.canStartAction)
+            assertTrue(lastShown.canStartAction)
+            assertEquals("The library changed while this was running. Try again.", lastShown.notice)
+            assertEquals(listOf(other.id), restored.editions.map { it.id })
+            assertFalse(restored.savingEditionChange)
+            assertEquals(asked + "archive", picker.asked)
+            assertEquals("Added 1 chapter.", added.notice)
+            assertFalse(closed.savingEditionChange)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun recentReadingOutsideHiddenCategoriesIsNotCrowdedOutByHiddenChapters() = library {
+        repeat(50) { archive("Later/$it.cbz", "i$it") }
+        picker.choose(archive("First.cbz", "first"), files.resolve("Later"))
+        val controller = open()
+        val earlier = controller.run { addFile() }.chapters.single()
+        val later = controller.run { addFolder() }.edition("Later")
+        controller.createCategory("Hidden")
+        controller.createCategory("Also hidden")
+        val categories = controller.awaitState { it.categories.size == 2 }.categories
+        for (category in categories) {
+            controller.setCategoryHidden(category.id, hidden = true)
+            controller.setCategoryMember(later.id, category.id, member = true)
+        }
+        controller.awaitState { state -> state.edition("Later").categories.size == 2 }
+        controller.close()
+        rawExecute(databasePath, "INSERT INTO reading_history (chapter_id, read_at) SELECT id, rowid FROM chapter")
+
+        val reopened = open()
+        val state = reopened.idle()
+        reopened.close()
+
+        assertEquals(50, state.historyFor(includeHidden = true).size)
+        assertEquals(50, state.historyFor(includeHidden = true).map { it.chapterId }.toSet().size)
+        assertEquals(listOf(earlier.id), state.historyFor(includeHidden = false).map { it.chapterId })
     }
 
     private suspend fun Library.contentsWhileOpen(controller: LibraryController): List<String> {

@@ -17,7 +17,7 @@ fun RenkanApp(library: LocalLibrary? = null, darkTheme: Boolean = isSystemInDark
                 onBack = library::closeChapter,
                 library = ReaderLibraryActions(
                     activity = state.activity,
-                    enabled = state.activity == null && state.writable,
+                    enabled = state.canStartAction,
                     onRescan = library::rescan,
                     onRelink = { library.relink(reader.chapterId) },
                     onCancel = library::cancel,

@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 5
+    const val VERSION = 6
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -143,6 +143,36 @@ internal object LibrarySchema {
             ) STRICT
             """,
             "CREATE INDEX chapter_completion_revision ON chapter_completion (manifest_revision_id)",
+        ),
+        // How the person organizes the library: favorite editions, named categories of editions,
+        // bookmarked chapters, the last time each chapter was read, and editions removed from the
+        // library, which keep every other row so they can be restored.
+        listOf(
+            "ALTER TABLE edition ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0 CHECK (favorite IN (0, 1))",
+            "ALTER TABLE edition ADD COLUMN removed_at INTEGER",
+            """
+            CREATE TABLE category (
+                id TEXT NOT NULL PRIMARY KEY,
+                name TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK (name <> '' AND name = trim(name)),
+                hidden INTEGER NOT NULL DEFAULT 0 CHECK (hidden IN (0, 1))
+            ) STRICT
+            """,
+            """
+            CREATE TABLE edition_category (
+                edition_id TEXT NOT NULL REFERENCES edition (id),
+                category_id TEXT NOT NULL REFERENCES category (id),
+                PRIMARY KEY (edition_id, category_id)
+            ) STRICT
+            """,
+            "CREATE INDEX edition_category_category ON edition_category (category_id)",
+            "CREATE TABLE chapter_bookmark (chapter_id TEXT NOT NULL PRIMARY KEY REFERENCES chapter (id)) STRICT",
+            """
+            CREATE TABLE reading_history (
+                chapter_id TEXT NOT NULL PRIMARY KEY REFERENCES chapter (id),
+                read_at INTEGER NOT NULL
+            ) STRICT
+            """,
+            "CREATE INDEX reading_history_read_at ON reading_history (read_at)",
         ),
     )
 

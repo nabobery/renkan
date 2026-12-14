@@ -17,10 +17,13 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(5, connection.long("PRAGMA user_version"))
+            assertEquals(6, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
-                listOf("chapter", "chapter_completion", "edition", "local_file_binding", "manifest_revision", "page", "reading_progress", "series"),
+                listOf(
+                    "category", "chapter", "chapter_bookmark", "chapter_completion", "edition", "edition_category", "local_file_binding",
+                    "manifest_revision", "page", "reading_history", "reading_progress", "series",
+                ),
                 connection.texts("SELECT name FROM pragma_table_list WHERE schema = 'main' AND strict = 1 ORDER BY name"),
             )
         }
@@ -73,6 +76,20 @@ class LibrarySchemaTest {
                 "INSERT INTO series (id, title, source_id) VALUES ('s3', 'Half', '7')",
             "empty title" to
                 "INSERT INTO series (id, title) VALUES ('s4', '')",
+            "favorite that is neither 0 nor 1" to
+                "UPDATE edition SET favorite = 2",
+            "category with an empty name" to
+                "INSERT INTO category (id, name) VALUES ('k1', '')",
+            "category name with surrounding spaces" to
+                "INSERT INTO category (id, name) VALUES ('k2', ' Padded ')",
+            "category names differing only in case" to
+                "INSERT INTO category (id, name) VALUES ('k3', 'Reading'), ('k4', 'READING')",
+            "membership of a missing category" to
+                "INSERT INTO edition_category (edition_id, category_id) SELECT id, 'no-category' FROM edition LIMIT 1",
+            "bookmark of a missing chapter" to
+                "INSERT INTO chapter_bookmark (chapter_id) VALUES ('no-chapter')",
+            "history of a missing chapter" to
+                "INSERT INTO reading_history (chapter_id, read_at) VALUES ('no-chapter', 0)",
         )
 
         withRawConnection(path) { connection ->
@@ -88,16 +105,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 6")
+        rawExecute(path, "PRAGMA user_version = 7")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 6. This build supports version 5.", failure.message)
+        assertEquals("The library uses schema version 7. This build supports version 6.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(6, connection.long("PRAGMA user_version"))
+            assertEquals(7, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 5")
+        rawExecute(path, "PRAGMA user_version = 6")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 

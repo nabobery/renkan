@@ -20,6 +20,8 @@ import app.renkan.library.index.ChapterContainerException
 import app.renkan.library.index.EntryNames
 import app.renkan.library.index.EntryRole
 import app.renkan.library.index.LocalChapterIndexer
+import app.renkan.library.storage.CategoryId
+import app.renkan.library.storage.CategoryNameTakenException
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ChapterImportOutcome
 import app.renkan.library.storage.ChapterKind
@@ -33,6 +35,9 @@ import app.renkan.library.storage.LocalChapterImport
 import app.renkan.library.storage.LocalEditionImport
 import app.renkan.library.storage.LocalFileBinding
 import app.renkan.library.storage.ManifestRevision
+import app.renkan.library.storage.ReadingHistoryEntry
+import app.renkan.library.storage.EditionRecord
+import app.renkan.library.storage.SeriesRecord
 import app.renkan.library.storage.UnsupportedLibraryDatabaseException
 import app.renkan.library.storage.carry
 import app.renkan.library.storage.hasContentOf
@@ -42,6 +47,7 @@ import app.renkan.reader.LoadedChapter
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderSession
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -52,6 +58,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -62,6 +69,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlin.time.Clock
 
 /**
  * Adds, rescans and relinks local chapters, one action at a time.
@@ -83,6 +91,18 @@ import kotlinx.coroutines.withContext
  * wait for an action to finish. Once a chapter closes, whether the library records it as read is
  * shown, without waiting for an action either. When an action relinks the open chapter, the reader
  * looks it up again at once, even while an earlier look-up still waits for the previous file.
+ *
+ * Changes to how the library is organized run one at a time in the order they were asked for, on
+ * their own queue, so they neither wait for nor are ignored during an action. Each commits in one
+ * transaction and is then shown. What a change made while an action runs says is shown at once and
+ * again after the action's own outcome once it ends. Removing and restoring an edition are refused
+ * while an action runs, and from when one of them is accepted until the last one accepted is shown,
+ * [LibraryState.canStartAction] is false and an action asked for is ignored, so an import or rescan
+ * never works on an edition that leaves or returns meanwhile. A removed edition keeps its bindings,
+ * so its grants are kept, and rescans and the listing leave it out. Whatever is shown is read after
+ * the commits it reflects, under one lock, so a later listing never gives way to an earlier one.
+ * When the open chapter's progress starts over, it stops saving and says so, apart from a chapter
+ * whose pages changed.
  */
 class LibraryController internal constructor(
     databasePath: String,
@@ -109,7 +129,18 @@ class LibraryController internal constructor(
 
     private val database = scope.async(Dispatchers.IO) { LibraryDatabase.open(databasePath) }
     private val serial = Mutex()
-    private val availability = HashMap<ChapterId, ChapterAvailability>()
+
+    /** What the last check found for each chapter. Actions write it while edits and closing chapters publish it. */
+    private val availability = ConcurrentHashMap<ChapterId, ChapterAvailability>()
+
+    /** Held while an action starts or a removal or restore is accepted, so neither misses the other. */
+    private val admission = Any()
+
+    /**
+     * Removals and restores accepted and not yet shown, during which no action starts and
+     * [LibraryState.savingEditionChange] is true. Guarded by [admission].
+     */
+    private var admitted = 0
     @Volatile
     private var running: Job? = null
 
@@ -143,6 +174,10 @@ class LibraryController internal constructor(
     /** Publications of [attached] take turns, so an earlier one never replaces a later one. */
     private val publishing = Any()
 
+    /** Changes to how the library is organized, which [editor] applies in the order they were asked for. */
+    private val edits = Channel<Edit>(Channel.UNLIMITED)
+    private val editor: Job
+
     init {
         running = scope.launch {
             serial.withLock {
@@ -159,8 +194,11 @@ class LibraryController internal constructor(
                     describe(failure)
                 }
                 withContext(NonCancellable) { settle() }
-                mutableState.update { it.copy(loaded = true, writable = notice == null, notice = notice) }
+                mutableState.update { it.copy(loaded = true, writable = notice == null, notice = notice ?: it.notice) }
             }
+        }
+        editor = scope.launch {
+            for (edit in edits) apply(edit)
         }
     }
 
@@ -280,6 +318,170 @@ class LibraryController internal constructor(
         running?.cancel()
     }
 
+    override fun setFavorite(editionId: EditionId, favorite: Boolean) = edit { db ->
+        db.write { it.setFavorite(editionId, favorite) }
+        null
+    }
+
+    override fun setBookmark(chapterId: ChapterId, bookmarked: Boolean) = edit { db ->
+        db.write { it.setBookmark(chapterId, bookmarked) }
+        null
+    }
+
+    /** Marks [chapter] read as [LocalLibrary.markRead] says, and does nothing once its edition left the library. */
+    override fun markRead(chapter: LibraryChapter) {
+        if (!inLibrary(chapter.id)) return
+        edit { db -> mark(chapter) { db.write { it.markRead(chapter.id, chapter.revision, chapter.generation) } } }
+    }
+
+    /** Starts [chapter] over as [LocalLibrary.markUnread] says, and does nothing once its edition left the library. */
+    override fun markUnread(chapter: LibraryChapter) {
+        if (!inLibrary(chapter.id)) return
+        edit { db ->
+            mark(chapter) {
+                db.write { it.resetReading(chapter.id, chapter.generation, chapter.revision) }
+                "Marked “${chapter.title}” unread."
+            }
+        }
+    }
+
+    override fun removeEdition(editionId: EditionId) {
+        val title = state.value.editions.firstOrNull { it.id == editionId }?.label() ?: return
+        editAlone(refusal = "“$title” wasn't removed because another action was running. Try again.") { db ->
+            db.write { it.removeEdition(editionId, Clock.System.now()) }
+            Outcome(
+                "Removed “$title” from your library. Its files stay on this device, and Renkan keeps access to them " +
+                    "and their reading data so you can restore it.",
+                undo = editionId,
+            )
+        }
+    }
+
+    override fun restoreEdition(editionId: EditionId) {
+        val title = state.value.removed.firstOrNull { it.id == editionId }?.label() ?: return
+        editAlone(refusal = "“$title” wasn't restored because another action was running. Try again.") { db ->
+            db.write { it.restoreEdition(editionId) }
+            Outcome("Restored “$title” to your library.")
+        }
+    }
+
+    override fun createCategory(name: String) {
+        if (name.isBlank()) return show(NAME_NEEDED)
+        edit { db ->
+            db.write { it.createCategory(name) }
+            null
+        }
+    }
+
+    override fun renameCategory(categoryId: CategoryId, name: String) {
+        if (name.isBlank()) return show(NAME_NEEDED)
+        edit { db ->
+            db.write { it.renameCategory(categoryId, name) }
+            null
+        }
+    }
+
+    override fun setCategoryHidden(categoryId: CategoryId, hidden: Boolean) = edit { db ->
+        db.write { it.setCategoryHidden(categoryId, hidden) }
+        null
+    }
+
+    override fun deleteCategory(categoryId: CategoryId) = edit { db ->
+        db.write { it.deleteCategory(categoryId) }
+        null
+    }
+
+    override fun setCategoryMember(editionId: EditionId, categoryId: CategoryId, member: Boolean) = edit { db ->
+        db.write { it.setCategoryMembership(editionId, categoryId, member) }
+        null
+    }
+
+    private fun inLibrary(chapterId: ChapterId): Boolean = state.value.editions.any { edition -> edition.chapters.any { it.id == chapterId } }
+
+    /**
+     * Runs [write], which marks [chapter], and refuses with a notice when its pages were replaced or
+     * its progress started over since it was shown.
+     */
+    private suspend fun mark(chapter: LibraryChapter, write: suspend () -> Any?): Outcome? = try {
+        (write() as? String)?.let(::Outcome)
+    } catch (_: LibraryStaleStateException) {
+        Outcome("“${chapter.title}” changed since the library showed it, so it wasn't marked. Try again.")
+    }
+
+    /**
+     * Queues [apply], which returns what to show once it committed, or null to leave the notice as
+     * it is.
+     */
+    private fun edit(apply: suspend (LibraryDatabase) -> Outcome?) {
+        // Only a library that is closing refuses edits, and it shows nothing more.
+        edits.trySend(Edit(alone = false, apply))
+    }
+
+    /**
+     * Queues [apply] as [edit] does, to run while no action does, and keeps actions from starting
+     * until its outcome is shown. While an action runs, shows [refusal] instead.
+     */
+    private fun editAlone(refusal: String, apply: suspend (LibraryDatabase) -> Outcome?) {
+        val accepted = synchronized(admission) {
+            (mutableState.value.activity == null).also { idle ->
+                if (idle && admitted++ == 0) mutableState.update { it.copy(savingEditionChange = true) }
+            }
+        }
+        if (!accepted) return show(refusal)
+        if (edits.trySend(Edit(alone = true, apply)).isFailure) finishAlone()
+    }
+
+    /** Ends a removal or restore that [editAlone] accepted, once it is shown or could not be queued. */
+    private fun finishAlone() {
+        synchronized(admission) {
+            if (--admitted == 0) mutableState.update { it.copy(savingEditionChange = false) }
+        }
+    }
+
+    private suspend fun apply(edit: Edit) {
+        val duringAction = mutableState.value.activity != null
+        try {
+            val outcome = try {
+                val db = database.await()
+                // An edit alone waits only for the start of the library or the settling of the last action.
+                if (edit.alone) serial.withLock { edit.apply(db) } else edit.apply(db)
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (failure: Exception) {
+                Outcome(describe(failure))
+            }
+            withContext(NonCancellable) {
+                publishListing(outcome, duringAction)
+                checkOpenSession(relinked = null)
+            }
+        } finally {
+            if (edit.alone) finishAlone()
+        }
+    }
+
+    private fun show(notice: String) {
+        mutableState.update { it.showing(Outcome(notice), afterAction = it.activity != null) }
+    }
+
+    /** A queued change to how the library is organized, which runs [alone] when no action may run with it. */
+    private class Edit(val alone: Boolean, val apply: suspend (LibraryDatabase) -> Outcome?)
+
+    /** What a change leaves shown: its [notice], and the edition it removed, which [undo] restores. */
+    private class Outcome(val notice: String, val undo: EditionId? = null)
+
+    /**
+     * Shows [outcome] in place of the notice, with its Undo or none, or after the notice when it came
+     * [afterAction], so neither is lost. An Undo shown stays with the text that offers it.
+     */
+    private fun LibraryState.showing(outcome: Outcome, afterAction: Boolean): LibraryState {
+        val earlier = notice?.takeIf { afterAction }
+        return when {
+            earlier == null -> copy(notice = outcome.notice, undoableRemoval = outcome.undo)
+            earlier.endsWith(outcome.notice) -> this
+            else -> copy(notice = "$earlier ${outcome.notice}", undoableRemoval = outcome.undo ?: undoableRemoval)
+        }
+    }
+
     /** Opens [chapterId] as [LocalLibrary.openChapter] says, and also does nothing once the library is closing. */
     override fun openChapter(chapterId: ChapterId) {
         val reading = reading ?: return
@@ -313,7 +515,8 @@ class LibraryController internal constructor(
                 withContext(NonCancellable) {
                     previous?.join()
                     session.close()
-                    showWhetherRead(session.chapterId)
+                    // Whether it is read and when it was last read, as the reading that just closed left them.
+                    publishListing()
                 }
             }
         }
@@ -356,8 +559,9 @@ class LibraryController internal constructor(
      * Starts closing the library on its own scope, the first time it is called, and returns that
      * closing. From then on no chapter opens. Closing waits for every chapter to close, including
      * one whose closing started just before, so its last settled place is saved before the library
-     * closes. Later calls return the same job, so an application can quit once it completes
-     * without waiting on its interface thread or closing twice.
+     * closes, and for every change to the library's organization asked for before it started. Later
+     * calls return the same job, so an application can quit once it completes without waiting on
+     * its interface thread or closing twice.
      */
     @OptIn(DelicateCoroutinesApi::class)
     fun closeInBackground(): Job = synchronized(sessions) {
@@ -366,6 +570,8 @@ class LibraryController internal constructor(
                 closeChapter()
                 synchronized(sessions) { closing }?.join()
                 running?.cancelAndJoin()
+                edits.close()
+                editor.join()
                 serial.withLock {
                     if (database.isCompleted && !database.isCancelled) runCatching { database.await().close() }
                     database.cancel()
@@ -384,10 +590,12 @@ class LibraryController internal constructor(
      */
     @OptIn(DelicateCoroutinesApi::class)
     private fun start(activity: LibraryActivity, action: suspend () -> String?) {
-        while (true) {
-            val current = mutableState.value
-            if (current.activity != null || !current.writable) return
-            if (mutableState.compareAndSet(current, current.copy(activity = activity, notice = null))) break
+        synchronized(admission) {
+            while (true) {
+                val current = mutableState.value
+                if (!current.canStartAction) return
+                if (mutableState.compareAndSet(current, current.copy(activity = activity, notice = null, undoableRemoval = null))) break
+            }
         }
         running = scope.launch(start = CoroutineStart.ATOMIC) {
             var notice: String? = null
@@ -405,7 +613,8 @@ class LibraryController internal constructor(
             } finally {
                 withContext(NonCancellable) {
                     serial.withLock { settle() }
-                    mutableState.update { it.copy(activity = null, question = null, notice = notice) }
+                    // What changes made meanwhile said follows the action's own outcome, with the removal its Undo restores.
+                    mutableState.update { it.copy(activity = null, question = null, notice = listOfNotNull(notice, it.notice).joinToString(" ").ifEmpty { null }) }
                 }
             }
         }
@@ -453,12 +662,14 @@ class LibraryController internal constructor(
         afterCommit()
         val created = result.chapters.count { it.outcome == ChapterImportOutcome.Created }
         val revised = result.chapters.count { it.outcome == ChapterImportOutcome.Revised }
+        val restored = if (result.restored) db.read { reader -> reader.series().first { it.id == result.seriesId }.title } else null
         val outcome = listOfNotNull(
+            "Restored “$restored” to your library.".takeIf { restored != null },
             "Added ${chapters(created)}.".takeIf { created > 0 },
             "Updated ${chapters(revised)}.".takeIf { revised > 0 },
             "${if (unreadable.size == 1) "1 file" else "${unreadable.size} files"} couldn't be read.".takeIf { unreadable.isNotEmpty() },
         )
-        return if (created + revised == 0 && unreadable.isEmpty()) "Already in your library." else outcome.joinToString(" ")
+        return if (outcome.isEmpty()) "Already in your library." else outcome.joinToString(" ")
     }
 
     private suspend fun askToUpdate(count: Int): Boolean = ask(
@@ -513,42 +724,67 @@ class LibraryController internal constructor(
         } catch (_: Exception) {
             // Without a reliable view of the bindings, keeping every grant is the safe choice.
         }
-        listing.withLock {
-            try {
-                val editions = db.read { reader -> reader.editionsWithChapters() }
-                mutableState.update { it.copy(loaded = true, editions = editions.withAvailability()) }
-            } catch (_: Exception) {
-                mutableState.update { it.copy(loaded = true) }
-            }
+        publishListing()
+        checkOpenSession(relinked = relinked.also { relinked = null })
+    }
+
+    /**
+     * Reads the library and shows it, together with the [outcome] of a change, which follows the
+     * notice of an action when the change was made [duringAction] or one runs now. Reading and
+     * showing hold [listing] together, so what is shown never goes back to an earlier read. When the
+     * library cannot be read, what it shows stays.
+     */
+    private suspend fun publishListing(outcome: Outcome? = null, duringAction: Boolean = false) {
+        val db = try {
+            database.await()
+        } catch (_: Exception) {
+            outcome?.let { shown -> mutableState.update { it.showing(shown, duringAction || it.activity != null) } }
+            return
         }
-        val relinked = relinked.also { relinked = null }
-        synchronized(sessions) { attached }?.let { session ->
-            val shown = session.shownRevision
-            if (shown == null) {
-                if (session.chapterId == relinked) session.reopen()
-                return@let
+        listing.withLock {
+            val listed = try {
+                db.read { reader -> reader.listing() }
+            } catch (_: Exception) {
+                null
             }
-            val (chapterId, revision) = shown
-            val current = runCatching { db.read { reader -> reader.manifestRevisions(chapterId).lastOrNull()?.id } }.getOrNull()
-            when {
-                current != revision -> session.markChanged()
-                chapterId == relinked -> session.reopen()
+            mutableState.update { current ->
+                val updated = listed?.let {
+                    current.copy(
+                        editions = it.editions.withAvailability(),
+                        removed = it.removed,
+                        categories = it.categories,
+                        history = it.history,
+                    )
+                } ?: current
+                val shown = outcome?.let { updated.showing(it, duringAction || updated.activity != null) } ?: updated
+                shown.copy(loaded = true)
             }
         }
     }
 
-    /** Shows whether the library now records [chapterId] as read, as the reading that just closed left it. */
-    private suspend fun showWhetherRead(chapterId: ChapterId) {
-        listing.withLock {
-            val read = try {
-                database.await().read { reader -> reader.readingProgress(chapterId).completed }
-            } catch (_: Exception) {
-                // The library could not be read, so what it shows stays as it was.
-                return
-            }
-            mutableState.update { state ->
-                state.copy(editions = state.editions.map { edition -> edition.copy(chapters = edition.chapters.map { if (it.id == chapterId) it.copy(read = read) else it }) })
-            }
+    /**
+     * Tells the open chapter when its reading progress started over or the library holds other
+     * pages for it, and reads it again when the last action [relinked] it to the same pages.
+     */
+    private suspend fun checkOpenSession(relinked: ChapterId?) {
+        val db = try {
+            database.await()
+        } catch (_: Exception) {
+            return
+        }
+        val session = synchronized(sessions) { attached } ?: return
+        val generation = runCatching { db.read { reader -> reader.readingProgress(session.chapterId).generation } }.getOrNull()
+        if (generation != null && session.markReset(generation)) return
+        val shown = session.shownRevision
+        if (shown == null) {
+            if (session.chapterId == relinked) session.reopen()
+            return
+        }
+        val (chapterId, revision) = shown
+        val current = runCatching { db.read { reader -> reader.manifestRevisions(chapterId).lastOrNull()?.id } }.getOrNull()
+        when {
+            current != revision -> session.markChanged()
+            chapterId == relinked -> session.reopen()
         }
     }
 
@@ -556,8 +792,14 @@ class LibraryController internal constructor(
         mutableState.update { it.copy(editions = it.editions.withAvailability()) }
     }
 
-    private fun List<LibraryEdition>.withAvailability() = map { edition ->
-        edition.copy(chapters = edition.chapters.map { it.copy(availability = availability[it.id] ?: Unchecked) })
+    /**
+     * These editions with what the last check found, from one copy of [availability]. Called within
+     * each update of the state, which is computed again when another update won, so a status
+     * recorded before its publication is never replaced by an older one.
+     */
+    private fun List<LibraryEdition>.withAvailability(): List<LibraryEdition> {
+        val found = HashMap(availability)
+        return map { edition -> edition.copy(chapters = edition.chapters.map { it.copy(availability = found[it.id] ?: Unchecked) }) }
     }
 
     private suspend fun <T> io(block: () -> T): T = withContext(Dispatchers.IO) { block() }
@@ -570,6 +812,7 @@ class LibraryController internal constructor(
         is FolderTooLargeException -> "“${failure.name}” has too many files to add."
         is LibraryImportConflictException -> "Those files are already in your library in a different arrangement."
         is LibraryStaleStateException -> "The library changed while this was running. Try again."
+        is CategoryNameTakenException -> "A category named “${failure.name}” already exists."
         is UnsupportedLibraryDatabaseException -> "Renkan can't open the library on this device."
         is IOException -> "Renkan couldn't read the files."
         else -> "Something went wrong. Try again."
@@ -654,32 +897,73 @@ class LibraryController internal constructor(
     private fun LibraryReader.boundChapter(chapterId: ChapterId): BoundChapter? =
         chapterBinding(chapterId)?.let { BoundChapter(chapterId, it, manifestRevisions(chapterId).last()) }
 
+    /** The bound chapters of editions in the library. Removed editions are not checked. */
     private fun LibraryReader.boundChapters(): List<BoundChapter> =
-        series().flatMap { editions(it.id) }.flatMap { chapters(it.id) }.mapNotNull { boundChapter(it.id) }
+        series().flatMap { editions(it.id) }.filter { it.removedAt == null }.flatMap { chapters(it.id) }.mapNotNull { boundChapter(it.id) }
 
-    private fun LibraryReader.editionsWithChapters(): List<LibraryEdition> =
-        series().flatMap { series ->
-            editions(series.id).map { edition ->
-                LibraryEdition(
-                    id = edition.id,
-                    seriesTitle = series.title,
-                    editionName = edition.name,
-                    chapters = chapters(edition.id).map { chapter ->
-                        val pages = manifestRevisions(chapter.id).last().pages
-                        LibraryChapter(
-                            id = chapter.id,
-                            title = chapterTitle(chapterBinding(chapter.id), chapter.number),
-                            pageCount = pages.size,
-                            failedPages = pages.count { it.failure != null },
-                            availability = Unchecked,
-                            read = readingProgress(chapter.id).completed,
-                        )
-                    },
-                )
-            }
-        }
+    /** The library as [LibraryState] shows it, before chapters are checked. */
+    private class Listing(
+        val editions: List<LibraryEdition>,
+        val removed: List<LibraryEdition>,
+        val categories: List<LibraryCategory>,
+        val history: List<LibraryHistoryEntry>,
+    )
+
+    private fun LibraryReader.listing(): Listing {
+        val all = series().flatMap { series -> editions(series.id).map { libraryEdition(series, it) } }
+        val editionOfChapter = all.flatMap { edition -> edition.chapters.map { it to edition } }.associateBy { it.first.id }
+        return Listing(
+            editions = all.filter { it.removedAt == null },
+            removed = all.filter { it.removedAt != null }.sortedByDescending { it.removedAt },
+            categories = categories().map { LibraryCategory(it.id, it.name, it.hidden) },
+            history = recentHistory().mapNotNull { entry ->
+                val (chapter, edition) = editionOfChapter[entry.chapterId] ?: return@mapNotNull null
+                LibraryHistoryEntry(chapter.id, edition.id, chapter.title, edition.seriesTitle, edition.editionName, entry.readAt)
+            },
+        )
+    }
+
+    /**
+     * The chapters read most recently, then those outside hidden categories that this leaves out, so
+     * [LibraryState.historyFor] has as many as it shows either way, in the order they were read.
+     */
+    private fun LibraryReader.recentHistory(): List<ReadingHistoryEntry> {
+        val all = readingHistory(LibraryState.HISTORY_LENGTH, includeHidden = true)
+        val listed = all.mapTo(HashSet()) { it.chapterId }
+        return all + readingHistory(LibraryState.HISTORY_LENGTH, includeHidden = false).filterNot { it.chapterId in listed }
+    }
+
+    private fun LibraryReader.libraryEdition(series: SeriesRecord, edition: EditionRecord) = LibraryEdition(
+        id = edition.id,
+        seriesTitle = series.title,
+        editionName = edition.name,
+        chapters = chapters(edition.id).map { chapter ->
+            val current = manifestRevisions(chapter.id).last()
+            val pages = current.pages
+            val progress = readingProgress(chapter.id)
+            LibraryChapter(
+                id = chapter.id,
+                title = chapterTitle(chapterBinding(chapter.id), chapter.number),
+                pageCount = pages.size,
+                failedPages = pages.count { it.failure != null },
+                availability = Unchecked,
+                read = progress.completed,
+                bookmarked = isBookmarked(chapter.id),
+                started = progress.position != null,
+                generation = progress.generation,
+                revision = current.id,
+            )
+        },
+        favorite = edition.favorite,
+        categories = categoriesOf(edition.id).toSet(),
+        removedAt = edition.removedAt,
+    )
 
     private companion object {
+        const val NAME_NEEDED = "Enter a name for the category."
+
+        fun LibraryEdition.label(): String = editionName?.let { "$seriesTitle ($it)" } ?: seriesTitle
+
         val chapterNumber = Regex("""(?i)\bch(?:apter)?\.?\s*(\d+(?:\.\d+)?)""")
 
         fun chapterNumber(name: String): String? = chapterNumber.find(name)?.groupValues?.get(1)
