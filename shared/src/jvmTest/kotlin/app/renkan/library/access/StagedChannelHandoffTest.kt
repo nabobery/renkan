@@ -2,10 +2,10 @@ package app.renkan.library.access
 
 import com.sun.management.UnixOperatingSystemMXBean
 import java.io.ByteArrayInputStream
-import java.io.InputStream
 import java.lang.management.ManagementFactory
 import java.nio.file.Files
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.coroutines.CoroutineContext
@@ -55,33 +55,27 @@ class StagedChannelHandoffTest {
             // Loads everything staging uses, so that only the channel under test can change the count of descriptors.
             staging.stagedChannel { ByteArrayInputStream(ByteArray(100)) }.close()
             val before = openDescriptors()
-            val pipe = object : InputStream() {
-                private var served = false
-
-                override fun read(): Int = throw UnsupportedOperationException()
-
-                override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-                    if (!served) {
-                        served = true
-                        return 100
-                    }
-                    // What follows the end of the copy, opening the channel included, returns through the caller's dispatcher.
+            val callerSuspended = CountDownLatch(1)
+            var failure: Throwable? = null
+            val job = launch(caller) {
+                staging.stagedChannel {
+                    check(callerSuspended.await(10, SECONDS))
                     caller.holdNext()
-                    return -1
+                    ByteArrayInputStream(ByteArray(100))
                 }
             }
-
-            var failure: Throwable? = null
-            val job = launch(caller) { staging.stagedChannel { pipe } }
+            // On this single-thread executor the next task runs only after the caller suspends.
+            // Otherwise a fast copy can return inline without dispatching the handoff.
+            executor.execute { callerSuspended.countDown() }
             job.invokeOnCompletion { failure = it }
             val handBack = caller.held.get(10, SECONDS)
             job.cancel()
             executor.execute(handBack)
             withTimeout(10_000) { job.join() }
 
+            assertEquals(before, openDescriptors(), "The staged channel was left open.")
             assertIs<CancellationException>(failure)
             assertEquals(emptyList(), directory.listDirectoryEntries())
-            assertEquals(before, openDescriptors(), "The staged channel was left open.")
         } finally {
             executor.shutdown()
             directory.toFile().deleteRecursively()
