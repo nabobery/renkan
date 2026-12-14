@@ -6,12 +6,14 @@ import app.renkan.library.index.ChapterIndex
 import app.renkan.library.index.CheckedImage
 import app.renkan.library.index.ImageFormat
 import app.renkan.library.index.LocalChapterIndexer
+import app.renkan.library.index.TestImages.exif
 import app.renkan.library.index.TestZip
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ManifestRevision
 import app.renkan.library.storage.ManifestRevisionId
 import app.renkan.library.storage.PageAnchor
 import app.renkan.library.storage.PageId
+import app.renkan.library.storage.PageOrientation
 import app.renkan.library.storage.PageReference
 import app.renkan.reader.RealImages.bandColor
 import app.renkan.reader.RealImages.close
@@ -60,9 +62,9 @@ class DesktopReadingTest {
 
     private fun resources() = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(directory.resolve("pages"), Long.MAX_VALUE))
 
-    private fun references(index: ChapterIndex): List<PageReference> =
+    private fun references(index: ChapterIndex, withOrientations: Boolean = true): List<PageReference> =
         index.toImport("chapter", null, null).pages.mapIndexed { ordinal, page ->
-            PageReference(PageId("p$ordinal"), ordinal, page.entryName, page.sourceOrdinal, page.contentSha256, page.failure, page.size)
+            PageReference(PageId("p$ordinal"), ordinal, page.entryName, page.sourceOrdinal, page.contentSha256, page.failure, page.size, page.orientation.takeIf { withOrientations })
         }
 
     private suspend fun open(pages: List<PageReference>, chapterPages: app.renkan.library.index.ChapterPages, start: PageAnchor?, resources: ReaderResources) =
@@ -162,6 +164,43 @@ class DesktopReadingTest {
         assertTrue(close(0x3366cc, shown.colorAtViewRow(300f), tolerance = 12), "Expected the JPEG's colour.")
         assertTrue(close(bandColor(0), shown.colorAtViewRow(650f)), "Expected the strip's first band.")
         session.close()
+    }
+
+    /** A baseline JPEG [width] × [height] whose left half is [left] and right half [right], recording EXIF [orientation]. */
+    private fun halvesJpeg(width: Int, height: Int, left: Int, right: Int, orientation: Int): ByteArray {
+        val image = BufferedImage(width, height, BufferedImage.TYPE_INT_RGB)
+        val graphics = image.createGraphics()
+        graphics.color = java.awt.Color(left)
+        graphics.fillRect(0, 0, width / 2, height)
+        graphics.color = java.awt.Color(right)
+        graphics.fillRect(width / 2, 0, width - width / 2, height)
+        graphics.dispose()
+        val plain = ByteArrayOutputStream().also { check(ImageIO.write(image, "jpeg", it)) }.toByteArray()
+        val afterJfif = 2 + 2 + ((plain[4].toInt() and 0xff) shl 8 or (plain[5].toInt() and 0xff))
+        return plain.copyOfRange(0, afterJfif) + exif(orientation) + plain.copyOfRange(afterJfif, plain.size)
+    }
+
+    @Test
+    fun jpegTurnedAQuarterByItsExifIsLaidOutAndDrawnUprightWhetherOrNotTheLibraryRecordedItsOrientation() = runBlocking {
+        val folder = Files.createDirectories(directory.resolve("Turned"))
+        Files.write(folder.resolve("1.jpg"), halvesJpeg(1200, 800, left = 0xcc2222, right = 0x2222cc, orientation = 6))
+        val index = LocalChapterIndexer().indexFolder(folder)
+
+        for (recorded in listOf(true, false)) {
+            val pages = references(index, withOrientations = recorded)
+            assertEquals(if (recorded) PageOrientation.Rotate90 else null, pages.single().orientation)
+            val chapterPages = PathDocuments().openPages(folder.toString(), null, isFolder = true, LocalChapterIndexer())
+            val session = open(pages, chapterPages, null, resources())
+            session.setViewport(400, 1000)
+
+            val shown = withTimeout(30_000) { session.view.first { it is ReaderView.Showing && it.pages.single().height == 600f } }
+            assertEquals(600f, (shown as ReaderView.Showing).pages.single().height, "recorded = $recorded")
+            val drawn = session.covered(1000f)
+            assertTrue(close(0xcc2222, drawn.colorAtViewRow(100f), tolerance = 12), "Expected the stored left half on top, recorded = $recorded.")
+            assertTrue(close(0x2222cc, drawn.colorAtViewRow(500f), tolerance = 12), "Expected the stored right half below, recorded = $recorded.")
+            drawn.pages.single().tiles.forEach { assertEquals(400, it.image.width, "recorded = $recorded") }
+            session.close()
+        }
     }
 
     @Test

@@ -1,7 +1,11 @@
 package app.renkan.library.index
 
 import app.renkan.library.access.ArchiveStaging
+import app.renkan.library.index.TestImages.exif
+import app.renkan.library.index.TestImages.jpegWith
 import app.renkan.library.index.TestImages.png
+import app.renkan.library.storage.PageOrientation
+import app.renkan.library.storage.PageSize
 import app.renkan.library.storage.PageFailure
 import app.renkan.library.storage.PageId
 import app.renkan.library.storage.PageReference
@@ -77,6 +81,22 @@ class ChapterPagesTest {
         assertEquals(2, tracked.channels.size, "One channel for indexing and one for both reads")
         reader.close()
         tracked.assertClosed()
+    }
+
+    @Test
+    fun jpegOrientationIsIndexedImportedAndCheckedAgainWhenThePageIsRead() = runBlocking {
+        val turned = jpegWith(30, 40, exif(6, littleEndian = true))
+        val bytes = TestZip.archive(listOf(TestZip.Entry("1.jpg", turned, TestZip.DEFLATED), TestZip.Entry("2.png", png(4, 4), TestZip.DEFLATED)))
+        val index = LocalChapterIndexer().indexArchive(null, TrackedArchive(bytes)::open)
+        val reader = LocalChapterIndexer().archivePages { TrackedArchive(bytes).open() }
+
+        assertEquals(listOf(PageOrientation.Rotate90, PageOrientation.Normal), index.pages.map { it.orientation })
+        val imported = index.toImport("chapter", null, null).pages
+        assertEquals(listOf(PageOrientation.Rotate90, PageOrientation.Normal), imported.map { it.orientation })
+        assertEquals(PageSize(30, 40, turned.size.toLong()), imported[0].size)
+        val image = reader.read(reference(index, 0), Collect())
+        assertEquals(CheckedImage(ImageFormat.Jpeg, 30, 40, turned.size.toLong(), 0, PageOrientation.Rotate90), image)
+        reader.close()
     }
 
     @Test

@@ -5,6 +5,7 @@ import app.renkan.library.index.ContainerProblem.TotalTooLarge
 import app.renkan.library.storage.LocalChapterImport
 import app.renkan.library.storage.LocalPageImport
 import app.renkan.library.storage.PageFailure
+import app.renkan.library.storage.PageOrientation
 import app.renkan.library.storage.PageSize
 import app.renkan.library.storage.PublicationDate
 import kotlin.time.Instant
@@ -44,7 +45,7 @@ data class ChapterIndex(
             fileReference = fileReference,
             number = number,
             translation = translation,
-            pages = pages.map { LocalPageImport(it.entryName, it.sourceOrdinal, it.contentSha256, it.failure, it.size()) },
+            pages = pages.map { page -> page.size().let { size -> LocalPageImport(page.entryName, page.sourceOrdinal, page.contentSha256, page.failure, size, page.orientation?.takeIf { size != null }) } },
             publicationDate = publicationDate,
             fileModifiedAt = fileModifiedAt,
         )
@@ -52,8 +53,9 @@ data class ChapterIndex(
 
 /**
  * A page entry exactly as named in its chapter. [sourceOrdinal] and [contentSha256] are as in
- * [LocalPageImport]. [byteCount] counts the expanded bytes read. [format], [width] and [height]
- * are set when the image structure is intact and within limits, and [failure] otherwise.
+ * [LocalPageImport]. [byteCount] counts the expanded bytes read. [format], [width], [height] and
+ * [orientation] are set when the image structure is intact and within limits, and [failure]
+ * otherwise.
  */
 data class IndexedPage(
     val entryName: String,
@@ -64,6 +66,7 @@ data class IndexedPage(
     val width: Int?,
     val height: Int?,
     val failure: PageFailure?,
+    val orientation: PageOrientation? = null,
 )
 
 /** The size of a page that was read completely and passed its checks. */

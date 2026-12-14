@@ -2,12 +2,14 @@ package app.renkan.reader
 
 import app.renkan.library.index.ChapterChangedException
 import app.renkan.library.index.ChapterPages
+import app.renkan.library.index.CheckedImage
 import app.renkan.library.index.PageReadException
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.LibraryStaleStateException
 import app.renkan.library.storage.ManifestRevision
 import app.renkan.library.storage.ManifestRevisionId
 import app.renkan.library.storage.PageAnchor
+import app.renkan.library.storage.PageOrientation
 import app.renkan.library.storage.PageReference
 import app.renkan.library.storage.ReadingDirection
 import app.renkan.library.storage.ReadingMode
@@ -15,6 +17,7 @@ import app.renkan.library.storage.ReadingPosition
 import app.renkan.library.storage.ReadingPositionUpdate
 import app.renkan.library.storage.ReadingStateResetException
 import java.io.IOException
+import kotlin.math.floor
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -30,6 +33,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
@@ -40,7 +44,8 @@ import kotlinx.coroutines.withContext
 /**
  * What opening a chapter found: its current [revision], the [start] to restore in it, its [pages],
  * and whether it was [completed] in this [generation]. Saves carry the generation and the revision,
- * so the library refuses them once either is out of date.
+ * so the library refuses them once either is out of date. [mode] and [direction] are the layout to
+ * show it in, and [atEnd] opens it at its end instead of at [start].
  */
 internal class LoadedChapter(
     val chapterId: ChapterId,
@@ -49,21 +54,36 @@ internal class LoadedChapter(
     val start: PageAnchor?,
     val pages: ChapterPages,
     val completed: Boolean = false,
+    val mode: ReadingMode = ReadingMode.Continuous,
+    val direction: ReadingDirection = ReadingDirection.TopToBottom,
+    val atEnd: Boolean = false,
 )
 
 /** The library cannot reach a chapter's file or folder. */
 internal class ChapterUnavailableException(message: String) : IOException(message)
 
 /**
- * One chapter shown as a single column, as [ChapterReader] describes.
+ * One chapter shown as a single column or a screen of pages at a time, as [ChapterReader]
+ * describes. A [carriedLayout] from the chapter read before it is the layout until the chapter
+ * opens, and the one it then opens in.
  *
- * The point at the top of the view, as a page and a part of its height, is the place. Laying the
- * pages out again for another view size, or once a page's size is known, keeps that place, so
- * nothing moves under the person. Only [scrollBy] changes it, and [settle] then saves it once.
+ * In a column, the point at the top of the view, as a page and a part of its height, is the place.
+ * A page-at-a-time layout shows the screen holding the place's page. Laying the pages out again for
+ * another view size or layout, or once a page's size is known, keeps that place, so nothing moves
+ * under the person. Only [scrollBy] and [turn] change it, and [settle], a turn or [setLayout] then
+ * saves it once. A chapter opened at its end stays there until the person moves or chooses another
+ * layout, even when pages turn out to have another size. Choosing another layout keeps the page
+ * the end showed as the place. A page's size and orientation, once read, lay it out the same way
+ * whether it was read to be shown or to check the chapter.
  *
  * Pages near the view are read once into private bytes and decoded on background threads in
  * full-width bands, never as a whole image, at the largest power-of-two reduction that keeps them
- * at least as wide as the view. Every page open for decoding, every byte kept and every band holds
+ * at least as wide as the view. A page at a time, the pages on show are read and decoded first:
+ * pages of the screens on either side wait until the screen on show is drawn or its pages failed,
+ * so they never hold a decoder or a turn to read the chapter that it needs. When the screen on show
+ * changes while its pages still need reading, reads of pages no longer on show that have not
+ * finished stop, and those pages wait for their turn again. Every page open for decoding, every
+ * byte kept and every band holds
  * a reservation of the process-wide [ReaderResources], and each is released once: when the page
  * leaves the area around the view, when a band is no longer needed, or when the session closes.
  *
@@ -79,7 +99,10 @@ internal class ChapterUnavailableException(message: String) : IOException(messag
  * the person brought to the end draws it, pages without evidence are read and decoded one at a
  * time, and only while the person stays at the end: each holds one decoder slot and waits for pixel
  * room only beside the bands the view needs. A page that cannot fit there fails with a Retry, and
- * the others are still checked. Checks never overlap, even while a cancelled one finishes a decode.
+ * the others are still checked. A page newly on show that still needs reading, as after choosing
+ * another layout at the end, stops the checks so they never keep the chapter's reads from it, and
+ * the next frame that draws the end checks the pages still without evidence. Checks never overlap,
+ * even while a cancelled one finishes a decode.
  * A chapter loaded as completed is not checked again. The completion is saved with the place, and
  * every later save keeps it. A failed page stays failed until [retry], which looks the chapter up
  * again, and reads failed pages and the rows that failed again. Once saving stops because the
@@ -94,6 +117,7 @@ class ReaderSession internal constructor(
     scope: CoroutineScope,
     private val load: suspend () -> LoadedChapter,
     private val save: suspend (ReadingPositionUpdate) -> Unit,
+    carriedLayout: Pair<ReadingMode, ReadingDirection>? = null,
 ) : ChapterReader {
 
     private val state = MutableStateFlow<ReaderView>(ReaderView.Opening)
@@ -112,7 +136,19 @@ class ReaderSession internal constructor(
     private var aspects: Array<Double?> = emptyArray()
     private var viewWidth = 0
     private var viewHeight = 0
+    private var mode = carriedLayout?.first ?: ReadingMode.Continuous
+    private var direction = if (mode == ReadingMode.Continuous) ReadingDirection.TopToBottom else carriedLayout!!.second
+
+    /** [mode] and [direction] are the person's: carried from another chapter, chosen, or loaded with the chapter. */
+    private var layoutKnown = carriedLayout != null
     private var layout: ContinuousLayout? = null
+    private var paged: PagedLayout? = null
+
+    /** The screen of [paged] on show. */
+    private var screen = 0
+
+    /** The chapter opened at its end, and the person has not moved since. */
+    private var heldAtEnd = false
     private var scroll = 0.0
     private var anchor = LayoutAnchor(0, 0.0)
     private var moved = false
@@ -175,6 +211,9 @@ class ReaderSession internal constructor(
 
     /** The bands every page needs for what is visible now, set by [refresh], which visible bands waiting for room watch. */
     private val visibleBands = MutableStateFlow(Demand<Set<VisibleBand>>(emptySet()))
+
+    /** Pages around the view may be read and decoded now: always in a column, and a page at a time once the screen on show is drawn. Set by [refresh]. */
+    private val aroundMayStart = MutableStateFlow(true)
     private val closeFinished = CompletableDeferred<Unit>()
 
     private val saves = Channel<ReadingPositionUpdate>(Channel.CONFLATED)
@@ -218,13 +257,14 @@ class ReaderSession internal constructor(
             if (width == viewWidth && height == viewHeight) return
             viewWidth = width
             viewHeight = height
-            layout = null
+            relayout()
         }
         refresh()
     }
 
     override fun scrollBy(delta: Float): Float {
         val moved = synchronized(lock) {
+            if (mode != ReadingMode.Continuous) return 0f
             val layout = layout() ?: return 0f
             val to = (scroll + delta).coerceIn(0.0, layout.maxScroll)
             val by = to - scroll
@@ -238,6 +278,7 @@ class ReaderSession internal constructor(
                 scroll = to
                 anchor = layout.anchorAt(to)
                 this.moved = true
+                heldAtEnd = false
             }
             by
         }
@@ -254,6 +295,56 @@ class ReaderSession internal constructor(
         saves.trySend(update)
     }
 
+    override fun setLayout(mode: ReadingMode, direction: ReadingDirection) {
+        val shownDirection = if (mode == ReadingMode.Continuous) ReadingDirection.TopToBottom else direction
+        val update = synchronized(lock) {
+            if (closed || (mode == this.mode && shownDirection == this.direction)) return
+            // The end on show becomes the place, so the new layout shows the page the person saw there.
+            if (heldAtEnd && (if (this.mode == ReadingMode.Continuous) layout() else pagedLayout()) != null) heldAtEnd = false
+            this.mode = mode
+            this.direction = shownDirection
+            layoutKnown = true
+            relayout()
+            val chapter = chapter?.takeIf { saving && !heldAtEnd }
+            if (chapter == null) {
+                null
+            } else {
+                moved = true
+                placeToSave(chapter)
+            }
+        }
+        refresh()
+        update?.let { saves.trySend(it) }
+    }
+
+    override fun turn(forward: Boolean): PageTurn {
+        val (turn, update) = synchronized(lock) {
+            if (closed || mode == ReadingMode.Continuous) return PageTurn.None
+            val chapter = chapter ?: return PageTurn.None
+            val paged = pagedLayout() ?: return PageTurn.None
+            val next = if (forward) screen + 1 else screen - 1
+            when {
+                next in 0..paged.lastScreen -> {
+                    screen = next
+                    anchor = LayoutAnchor(paged.screens[next].first, 0.0)
+                    heldAtEnd = false
+                    if (next == paged.lastScreen && forward) arrived = true else leaveTheEnd()
+                    moved = true
+                    PageTurn.Moved to (if (saving) placeToSave(chapter) else null)
+                }
+                !forward -> PageTurn.PastStart to null
+                arrived -> PageTurn.PastEnd to null
+                else -> {
+                    arrived = true
+                    PageTurn.Arrived to null
+                }
+            }
+        }
+        if (turn == PageTurn.Moved || turn == PageTurn.Arrived) refresh()
+        update?.let { saves.trySend(it) }
+        return turn
+    }
+
     override fun drawn(frame: Long) {
         val update = synchronized(lock) {
             if (closed || !saving || frame != this.frame) return
@@ -261,8 +352,7 @@ class ReaderSession internal constructor(
             val completion = completion ?: return
             // A chapter read before keeps its completion, so its pages need no checks.
             if (completion.completed) return
-            val layout = layout ?: return
-            val facts = FrameFacts(terminalDrawn = endShown, atFinalEdge = scroll >= layout.maxScroll - EDGE, arrivedByUser = arrived)
+            val facts = FrameFacts(terminalDrawn = endShown, atFinalEdge = atEnd() ?: return, arrivedByUser = arrived)
             if (!completion.onFrame(facts)) {
                 if (facts.terminalDrawn && facts.atFinalEdge && facts.arrivedByUser) checkPagesWithoutEvidence(chapter, completion)
                 return
@@ -315,11 +405,7 @@ class ReaderSession internal constructor(
         moved = false
         val reached = furthest?.takeIf { it.isAfter(anchor) } ?: anchor
         furthest = reached
-        val position = ReadingPosition(
-            PageAnchor(chapter.revision.pages[anchor.page].id, anchor.offset),
-            ReadingMode.Continuous,
-            ReadingDirection.TopToBottom,
-        )
+        val position = ReadingPosition(PageAnchor(chapter.revision.pages[anchor.page].id, anchor.offset), mode, direction)
         return ReadingPositionUpdate(
             chapter.chapterId,
             chapter.generation,
@@ -340,6 +426,12 @@ class ReaderSession internal constructor(
         checks?.cancel()
         checks = null
     }
+
+    /**
+     * The layout the chapter is shown in, which the next chapter opened from it keeps, or null while
+     * neither the person, the library nor the session's maker said which.
+     */
+    internal val readingLayout: Pair<ReadingMode, ReadingDirection>? get() = synchronized(lock) { if (layoutKnown) mode to direction else null }
 
     /** Whether this session recorded the chapter as read to its end. */
     internal val savedAsRead: Boolean get() = synchronized(lock) { savedCompleted }
@@ -445,7 +537,11 @@ class ReaderSession internal constructor(
             completion = ChapterCompletion(loaded.revision.pages.size, loaded.completed).also { completion ->
                 loaded.revision.pages.forEachIndexed { index, page -> if (page.cannotBeShown() != null) completion.onFailed(index, completion.attempt(index)) }
             }
-            aspects = loaded.revision.pages.map { page -> page.size?.let { it.height.toDouble() / it.width } }.toTypedArray()
+            aspects = loaded.revision.pages.map { page -> page.shownAspect() }.toTypedArray()
+            mode = loaded.mode
+            direction = if (loaded.mode == ReadingMode.Continuous) ReadingDirection.TopToBottom else loaded.direction
+            layoutKnown = true
+            heldAtEnd = loaded.atEnd
             anchor = loaded.start
                 ?.let { start -> loaded.revision.pages.indexOfFirst { it.id == start.pageId }.takeIf { it >= 0 }?.let { LayoutAnchor(it, start.offset) } }
                 ?: LayoutAnchor(0, 0.0)
@@ -579,15 +675,135 @@ class ReaderSession internal constructor(
         if (value.needs != needs) value = Demand(needs)
     }
 
-    /** The layout for the current view and page sizes, with the place restored in it. Called under lock. */
+    /**
+     * Lays the pages out again for the current view, page sizes and layout once next needed. What
+     * was on show no longer counts as the chapter's end until [refresh] shows the new layout. Called
+     * under lock.
+     */
+    private fun relayout() {
+        layout = null
+        paged = null
+        endShown = false
+    }
+
+    /**
+     * Takes the size and orientation [image] has once page [index] was read and checked in
+     * [attempt], and lays the pages out again when its shape changed. Returns null when that
+     * attempt is no longer current or the session closed, and otherwise whether the shape changed.
+     * Called under lock.
+     */
+    private fun takeVerifiedShape(index: Int, attempt: Int, image: CheckedImage): Boolean? {
+        if (closed || !completion!!.onVerified(index, attempt)) return null
+        val aspect = image.shownHeight.toDouble() / image.shownWidth
+        if (aspects[index] == aspect) return false
+        aspects[index] = aspect
+        relayout()
+        return true
+    }
+
+    /** The column for the current view and page sizes, with the place restored in it. Called under lock. */
     private fun layout(): ContinuousLayout? {
         layout?.let { return it }
         if (chapter == null || viewWidth == 0) return null
         return ContinuousLayout(viewWidth, viewHeight, aspects.toList()).also {
             layout = it
-            scroll = it.scrollFor(anchor)
+            scroll = if (heldAtEnd) it.maxScroll else it.scrollFor(anchor)
+            if (heldAtEnd) anchor = it.anchorAt(scroll)
             if (scroll < it.maxScroll - EDGE) leaveTheEnd()
         }
+    }
+
+    /** The screens for the current view, page sizes and layout, showing the one with the place's page. Called under lock. */
+    private fun pagedLayout(): PagedLayout? {
+        paged?.let { return it }
+        if (chapter == null || viewWidth == 0) return null
+        return PagedLayout(viewWidth, viewHeight, aspects.toList(), twoPages = mode == ReadingMode.TwoPages, direction = direction).also {
+            paged = it
+            screen = if (heldAtEnd) it.lastScreen else it.screenOf(anchor.page)
+            if (heldAtEnd) anchor = LayoutAnchor(it.screens[screen].first, 0.0)
+            if (screen != it.lastScreen) leaveTheEnd()
+        }
+    }
+
+    /** Whether the view is at the end of the chapter, or null before it has a layout. Called under lock. */
+    private fun atEnd(): Boolean? = when (mode) {
+        ReadingMode.Continuous -> layout?.let { scroll >= it.maxScroll - EDGE }
+        else -> paged?.let { screen == it.lastScreen }
+    }
+
+    /**
+     * Where a page is drawn: from ([left], [top]) of the view, [width] wide, or across the view when
+     * null, and [height] tall. Its rows in view, and near enough to decode ahead, run from
+     * [visibleFrom] to [visibleTo] and from [nearFrom] to [nearTo], in view pixels from its top.
+     */
+    private class Placement(
+        val left: Double,
+        val top: Double,
+        val width: Double?,
+        val height: Double,
+        val visibleFrom: Double,
+        val visibleTo: Double,
+        val nearFrom: Double,
+        val nearTo: Double,
+        val shape: PageShape,
+    ) {
+        /** Whether any of the page is in view. */
+        val visible: Boolean get() = minOf(visibleTo, height) > maxOf(visibleFrom, 0.0)
+    }
+
+    /**
+     * What a page's bands are cut for: a view of the page [width] × [height] pixels, sharing the
+     * pixel budget for what is visible with the other pages of its screen, [share] in all.
+     */
+    private data class PageShape(val width: Int, val height: Int, val share: Int)
+
+    /**
+     * The pages to show, in reading order, and those to keep decoded around them, visible ones
+     * included, with where each is drawn, and whether the view is at the end of the chapter.
+     */
+    private class Arrangement(val visible: List<Int>, val near: Map<Int, Placement>, val atEnd: Boolean)
+
+    /**
+     * The pages of the column around the view, each placed on whole view rows. The edge two pages
+     * share is rounded once, from the layout's own position for it, so they meet without a gap or
+     * a row drawn twice, and every page keeps at least a row. Called under lock.
+     */
+    private fun columnArrangement(): Arrangement? {
+        val layout = layout() ?: return null
+        val atEnd = scroll >= layout.maxScroll - EDGE
+        // At the end, the view shows the end of the chapter, even when it stops short of it by less than EDGE.
+        val top = if (atEnd) layout.maxScroll else scroll
+        val shape = PageShape(viewWidth, viewHeight, 1)
+        val near = LinkedHashMap<Int, Placement>()
+        var pageTop: Double? = null
+        for (index in layout.pagesBetween(top - viewHeight / 2.0, top + viewHeight * 2.0)) {
+            val from = pageTop ?: wholeRow(layout.top(index) - top)
+            val to = maxOf(wholeRow(layout.bottom(index) - top), from + 1)
+            near[index] = Placement(0.0, from, null, to - from, -from, viewHeight - from, -viewHeight / 2.0 - from, viewHeight * 2.0 - from, shape)
+            pageTop = to
+        }
+        return Arrangement(layout.pagesBetween(top, top + viewHeight).toList(), near, atEnd)
+    }
+
+    /** The whole view row an edge [position] pixels below the view's top is drawn at, rounded as [snapEdge] rounds. */
+    private fun wholeRow(position: Double): Double = floor(position + 0.5)
+
+    /** The pages of the screen on show and of the screens on either side. Called under lock. */
+    private fun screenArrangement(): Arrangement? {
+        val paged = pagedLayout() ?: return null
+        val near = LinkedHashMap<Int, Placement>()
+        // The screen on show first, then the one the person reads next.
+        for (nearby in listOf(screen, screen + 1, screen - 1).filter { it in 0..paged.lastScreen }) {
+            val placements = paged.placements(nearby)
+            for (placed in placements) {
+                val height = placed.height.toDouble()
+                near[placed.page] = Placement(
+                    placed.left.toDouble(), placed.top.toDouble(), placed.width.toDouble(), height,
+                    0.0, if (nearby == screen) height else 0.0, 0.0, height, PageShape(placed.width, placed.height, placements.size),
+                )
+            }
+        }
+        return Arrangement(paged.screens[screen].toList(), near, screen == paged.lastScreen)
     }
 
     /** Starts and stops work for the pages around the view, tells each which bands it needs, and shows the result. */
@@ -595,26 +811,46 @@ class ReaderSession internal constructor(
         synchronized(lock) {
             if (closed) return
             val chapter = chapter ?: return
-            val layout = layout() ?: return
-            val atEnd = scroll >= layout.maxScroll - EDGE
-            // At the end, the view shows the end of the chapter, even when it stops short of it by less than EDGE.
-            val top = if (atEnd) layout.maxScroll else scroll
-            val bottom = top + viewHeight
-            val visible = layout.pagesBetween(top, bottom)
-            val around = layout.pagesBetween(top - viewHeight / 2.0, bottom + viewHeight)
-            pages.keys.filter { it !in around }.forEach { pages.remove(it)!!.job.cancel() }
-            for (index in around) {
+            val arrangement = (if (mode == ReadingMode.Continuous) columnArrangement() else screenArrangement()) ?: return
+            pages.keys.filter { it !in arrangement.near }.forEach { pages.remove(it)!!.job.cancel() }
+            val onShowNeedReading = arrangement.visible.any { index ->
+                chapter.revision.pages[index].cannotBeShown() == null && index !in failures && pages[index]?.read != true
+            }
+            // A check would keep the chapter's reads, or a decoder, from pages on show, so it stops, and the next frame that draws the end checks again.
+            if (onShowNeedReading && checks != null) {
+                checks?.cancel()
+                checks = null
+                checked = false
+            }
+            // Until the pages on show have their placements, pages around them wait.
+            if (mode != ReadingMode.Continuous) {
+                aroundMayStart.value = false
+                // An unfinished read of a page no longer on show would keep the chapter's reads from those pages, so it starts over in its turn.
+                if (onShowNeedReading) {
+                    arrangement.near.keys.filter { it !in arrangement.visible && pages[it]?.reading == true }.forEach { pages.remove(it)!!.job.cancel() }
+                }
+            }
+            for ((index, placement) in arrangement.near) {
                 val reference = chapter.revision.pages[index]
                 if (replacingPages || reference.cannotBeShown() != null || index in failures) continue
-                val page = pages.getOrPut(index) { PageWork(index, reference, chapter.pages, completion!!.attempt(index)) }
-                page.want(layout, top, bottom)
+                val page = pages.getOrPut(index) { PageWork(index, reference, chapter.pages, completion!!.attempt(index), placement.shape) }
+                page.want(placement)
             }
             visibleBands.publish(pages.flatMapTo(HashSet()) { (index, page) -> page.visibleKeys().map { VisibleBand(index, it) } })
+            val visible = arrangement.visible
+            val shown = visible.map { index -> visiblePage(index, arrangement.near.getValue(index), chapter) }
             val last = chapter.revision.pages.lastIndex
-            endShown = atEnd && visible.lastOrNull() == last && visible.all { index ->
-                chapter.revision.pages[index].cannotBeShown() == null && index !in failures && pages[index]?.showsWhatIsVisible(lastOfChapter = index == last) == true
+            // A page of the column before the last whose edge rounds to no row of the view draws nothing in it, though its bands and checks still count.
+            endShown = arrangement.atEnd && visible.lastOrNull() == last && shown.last().drawsItsLastBandInside(viewWidth, viewHeight) &&
+                shown.all {
+                    it.isDrawnInside(viewWidth, viewHeight) || (mode == ReadingMode.Continuous && it !== shown.last() && it.drawsNoRowsInside(viewHeight))
+                } && visible.all { index ->
+                    chapter.revision.pages[index].cannotBeShown() == null && index !in failures && pages[index]?.showsWhatIsVisible(lastOfChapter = index == last) == true
+                }
+            aroundMayStart.value = mode == ReadingMode.Continuous || visible.all { index ->
+                chapter.revision.pages[index].cannotBeShown() != null || index in failures || pages[index]?.let { it.failure != null || it.showsWhatIsVisible(lastOfChapter = false) } == true
             }
-            state.value = ReaderView.Showing(visible.map { index -> visiblePage(index, layout, chapter, top) }, notice, problem(chapter), ++frame)
+            state.value = ReaderView.Showing(shown, notice, problem(chapter), ++frame, mode, direction)
         }
     }
 
@@ -666,12 +902,13 @@ class ReaderSession internal constructor(
         try {
             val page = resources.readPage(chapter.pages, reference).also { verified = it }
             checkRecordedSize(reference, page)
-            val (bands, wanted) = synchronized(lock) {
-                if (!completion!!.onVerified(index, attempt)) return true
-                val bands = bandsFor(page.image.width, page.image.height)
+            val (bands, wanted, reshaped) = synchronized(lock) {
+                val reshaped = takeVerifiedShape(index, attempt, page.image) ?: return true
+                val bands = bandsFor(page.image.shownWidth, page.image.shownHeight, PageShape(viewWidth, viewHeight, 1))
                 val outstanding = completion!!.outstandingRows(index)
-                bands to if (outstanding.isEmpty()) listOf(0) else outstanding.flatMap { bands.between(it.top.toDouble(), it.bottom.toDouble()) }.distinct()
+                Triple(bands, if (outstanding.isEmpty()) listOf(0) else outstanding.flatMap { bands.between(it.top.toDouble(), it.bottom.toDouble()) }.distinct(), reshaped)
             }
+            if (reshaped) refresh()
             withDecoder(page, reference) { decoder ->
                 for (band in wanted) {
                     val rows = SourceRows(bands.top(band), bands.bottom(band))
@@ -780,7 +1017,7 @@ class ReaderSession internal constructor(
                 }
             }
             val decoder = opened!!
-            if (decoder.width != page.image.width || decoder.height != page.image.height) {
+            if (decoder.width != page.image.shownWidth || decoder.height != page.image.shownHeight) {
                 throw ChapterChangedException("${reference.entryName} decodes to another size than it records.")
             }
             block(decoder)
@@ -803,6 +1040,15 @@ class ReaderSession internal constructor(
             throw PageDecodeException(rows, failure)
         }
 
+    /**
+     * The height-to-width ratio this page is shown at, as far as the library knows before reading
+     * it. A page whose orientation is not recorded yet is laid out upright until it is read.
+     */
+    private fun PageReference.shownAspect(): Double? = size?.let { size ->
+        val orientation = orientation ?: PageOrientation.Normal
+        orientation.displayedHeight(size.width, size.height).toDouble() / orientation.displayedWidth(size.width, size.height)
+    }
+
     private fun checkRecordedSize(reference: PageReference, page: VerifiedPage) {
         val recorded = reference.size ?: return
         if (recorded.width != page.image.width || recorded.height != page.image.height) {
@@ -810,15 +1056,18 @@ class ReaderSession internal constructor(
         }
     }
 
-    /** Page [index] as shown in a view whose top is at [viewTop] in [layout]. */
-    private fun visiblePage(index: Int, layout: ContinuousLayout, chapter: LoadedChapter, viewTop: Double): VisiblePage {
+    /** Page [index] as shown at [placement]. */
+    private fun visiblePage(index: Int, placement: Placement, chapter: LoadedChapter): VisiblePage {
         val page = pages[index]
         return VisiblePage(
             number = index + 1,
-            top = (layout.top(index) - viewTop).toFloat(),
-            height = layout.height(index).toFloat(),
-            tiles = page?.shownTiles(layout).orEmpty(),
+            top = placement.top.toFloat(),
+            bottom = (placement.top + placement.height).toFloat(),
+            height = placement.height.toFloat(),
+            tiles = page?.shownTiles(placement.height).orEmpty(),
             failure = (chapter.revision.pages[index].cannotBeShown() ?: failures[index])?.message ?: page?.failure,
+            left = placement.left.toFloat(),
+            width = placement.width?.toFloat(),
         )
     }
 
@@ -838,7 +1087,8 @@ class ReaderSession internal constructor(
             sample
         }
         val decodedWidth = (width + sample - 1) / sample
-        val rows: Int = (maxOf(1L, targetBytes / (decodedWidth * 4L)) * sample).coerceAtMost(height.toLong()).toInt()
+        private val rowsBySize = maxOf(1L, targetBytes / (decodedWidth * 4L)) * sample
+        val rows: Int = minOf(height.toLong(), rowsBySize, width * MAX_BAND_ASPECT_RATIO).toInt()
         val count = (height + rows - 1) / rows
 
         fun top(band: Int) = band * rows
@@ -857,9 +1107,9 @@ class ReaderSession internal constructor(
         }
     }
 
-    /** Bands for a page of [width] × [height] in the current view, with half the pixel budget for what is visible. Called under lock. */
-    private fun bandsFor(width: Int, height: Int) =
-        Bands(width, height, viewWidth, viewHeight, resources.limits.tileBytesTarget, resources.tileBytes.capacity / 2)
+    /** Bands for a page of [width] × [height] shown as [shape], with its share of half the pixel budget for what is visible. Called under lock. */
+    private fun bandsFor(width: Int, height: Int, shape: PageShape) =
+        Bands(width, height, shape.width, shape.height, resources.limits.tileBytesTarget, resources.tileBytes.capacity / 2 / shape.share)
 
     private data class BandKey(val sample: Int, val band: Int)
 
@@ -873,48 +1123,68 @@ class ReaderSession internal constructor(
     }
 
     /** The work for one page around the view, from reading its bytes to the bands on show, until [job] ends. */
-    private inner class PageWork(private val index: Int, private val reference: PageReference, private val source: ChapterPages, private val attempt: Int) {
+    private inner class PageWork(
+        private val index: Int,
+        private val reference: PageReference,
+        private val source: ChapterPages,
+        private val attempt: Int,
+        private var shape: PageShape,
+    ) {
         private val wanted = MutableStateFlow(Demand<List<Wanted>>(emptyList()))
+
+        /** Some of the page is in view. */
+        private val onShow = MutableStateFlow(false)
         private var bands: Bands? = null
         private val shown = HashMap<BandKey, ShownBand>()
         var failure: String? = null
             private set
+
+        /** Reading the page started and has not finished. Called under lock. */
+        var reading = false
+            private set
+
+        /** Reading the page finished, or the page failed. Called under lock. */
+        val read: Boolean get() = bands != null || failure != null
         val job: Job = pageWork.launch { run() }
 
-        /** Sets the bands that the view from [top] to [bottom] needs, visible ones first. Called under lock. */
-        fun want(layout: ContinuousLayout, top: Double, bottom: Double) {
+        /** Sets the bands that the page needs at [placement], visible ones first. Called under lock. */
+        fun want(placement: Placement) {
+            shape = placement.shape
+            onShow.value = placement.visible
             var image = bands ?: return
-            val resized = bandsFor(image.width, image.height)
+            val resized = bandsFor(image.width, image.height, shape)
             // Bands decoded for the same sample stay valid, including those still being decoded.
             if (resized.sample != image.sample) {
                 image = resized
                 bands = image
             }
-            val pageTop = layout.top(index)
-            val scale = image.height / layout.height(index)
+            val scale = image.height / placement.height
             fun range(from: Double, to: Double): IntRange {
-                val start = (from - pageTop).coerceAtLeast(0.0) * scale
-                val end = (to - pageTop).coerceAtMost(layout.height(index)) * scale
+                val start = from.coerceAtLeast(0.0) * scale
+                val end = to.coerceAtMost(placement.height) * scale
                 return if (end <= start) IntRange.EMPTY else image.between(start, end)
             }
-            val visible = range(top, bottom)
-            val around = range(top - viewHeight / 2.0, bottom + viewHeight)
+            val visible = range(placement.visibleFrom, placement.visibleTo)
+            val around = range(placement.nearFrom, placement.nearTo)
             wanted.publish(
                 visible.map { Wanted(BandKey(image.sample, it), visible = true) } +
                     around.filter { it !in visible }.map { Wanted(BandKey(image.sample, it), visible = false) },
             )
         }
 
-        /** The bands on show at the current reduction, placed in view pixels. Called under lock. */
-        fun shownTiles(layout: ContinuousLayout): List<PageTile> {
-            val scale = layout.height(index) / (bands?.height ?: return emptyList())
+        /**
+         * The bands on show at the current reduction, placed in view pixels on a page [pageHeight]
+         * tall. A row shared by two bands is placed once, so both bands end at the very same edge,
+         * and the page's last row ends at its height. Called under lock.
+         */
+        fun shownTiles(pageHeight: Double): List<PageTile> {
+            val image = bands ?: return emptyList()
+            val scale = pageHeight / image.height
+            fun edge(row: Int): Float = (if (row == image.height) pageHeight else row * scale).toFloat()
             return shown.values
-                .filter { it.key.sample == bands?.sample }
+                .filter { it.key.sample == image.sample }
                 .sortedBy { it.key.band }
-                .map { band ->
-                    val top = band.bands.top(band.key.band)
-                    PageTile(band.decoded.image, (top * scale).toFloat(), ((band.bands.bottom(band.key.band) - top) * scale).toFloat())
-                }
+                .map { band -> PageTile(band.decoded.image, edge(band.bands.top(band.key.band)), edge(band.bands.bottom(band.key.band))) }
         }
 
         /** The bands this page needs for what is visible now, none once it failed. Called under lock. */
@@ -945,20 +1215,39 @@ class ReaderSession internal constructor(
             return shown.keys.filter { it !in visible }.map { shown.remove(it)!! }
         }
 
+        /** Waits while the page is out of view and pages around the view may not start yet. */
+        private suspend fun awaitTurn() {
+            combine(onShow, aroundMayStart) { shown, mayStart -> shown || mayStart }.first { it }
+        }
+
+        /** Waits for [awaitTurn], and starts [reading] only if it is still this page's turn once the lock is held. */
+        private suspend fun awaitTurnToRead() {
+            while (true) {
+                awaitTurn()
+                synchronized(lock) {
+                    if (onShow.value || aroundMayStart.value) {
+                        reading = true
+                        return
+                    }
+                }
+            }
+        }
+
         private suspend fun run() {
             var verified: VerifiedPage? = null
             try {
+                awaitTurnToRead()
                 val page = resources.readPage(source, reference).also { verified = it }
                 val image = page.image
                 checkRecordedSize(reference, page)
-                synchronized(lock) {
-                    completion!!.onVerified(index, attempt)
-                    if (reference.size == null) {
-                        aspects[index] = image.height.toDouble() / image.width
-                        layout = null
+                val current = synchronized(lock) {
+                    reading = false
+                    // A read the session stopped no longer counts, since the page's next work reads it again.
+                    (this@ReaderSession.pages[index] === this && takeVerifiedShape(index, attempt, image) != null).also { current ->
+                        if (current) bands = bandsFor(image.shownWidth, image.shownHeight, shape)
                     }
-                    bands = bandsFor(image.width, image.height)
                 }
+                if (!current) return
                 refresh()
                 wanted.collectLatest { decode(page, it.needs) }
             } catch (failure: CancellationException) {
@@ -966,6 +1255,7 @@ class ReaderSession internal constructor(
             } catch (failure: Exception) {
                 val detached = synchronized(lock) {
                     val problem = describePage(failure)
+                    reading = false
                     this.failure = problem.message
                     if (completion!!.onFailed(index, attempt, (failure as? PageDecodeException)?.rows)) failures[index] = problem
                     shown.values.toList().also { shown.clear() }
@@ -990,6 +1280,7 @@ class ReaderSession internal constructor(
             }
             if (unwanted.isNotEmpty()) showThenDispose(unwanted)
             if (missing.isEmpty()) return
+            if (missing.none { it.visible }) awaitTurn()
             withDecoder(page, reference) { decoder ->
                 for (band in missing) {
                     currentCoroutineContext().ensureActive()
@@ -1118,6 +1409,10 @@ class ReaderSession internal constructor(
         const val CHANGED = "This chapter changed in your library, so your place isn't saved. Go back and open it again."
         const val RESET = "Your reading progress for this chapter was reset, so your place isn't saved. Go back and open it again."
         const val NOT_SAVED = "Your place couldn't be saved."
+
+        // A very narrow image can fit the byte budget yet lose rows when scaled on the canvas.
+        // Limit each band's height in page widths so its cut points stay fixed across resizes.
+        const val MAX_BAND_ASPECT_RATIO = 512L
 
         /** How far from the end, in view pixels, still counts as the end. */
         const val EDGE = 0.5

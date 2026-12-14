@@ -4,11 +4,13 @@ import app.renkan.library.storage.PageFailure
 import app.renkan.library.storage.PageFailure.DamagedImage
 import app.renkan.library.storage.PageFailure.ImageTooLarge
 import app.renkan.library.storage.PageFailure.UnsupportedFormat
+import app.renkan.library.storage.PageOrientation
 
 enum class ImageFormat { Png, Jpeg }
 
 sealed interface PageImageResult {
-    data class Valid(val format: ImageFormat, val width: Int, val height: Int) : PageImageResult
+    /** [width] and [height] are as the file stores them, before [orientation] turns the image for display. */
+    data class Valid(val format: ImageFormat, val width: Int, val height: Int, val orientation: PageOrientation = PageOrientation.Normal) : PageImageResult
     data class Failed(val failure: PageFailure) : PageImageResult
 }
 
@@ -23,6 +25,12 @@ sealed interface PageImageResult {
  * stuffed `FF 00` counts as data, while restart markers and fill bytes do not. A second frame, as
  * in hierarchical JPEG, is an unsupported format. Bytes after the end are ignored. Dimensions beyond
  * [ChapterIndexLimits.maxImageSide] or [ChapterIndexLimits.maxImagePixels] fail the image.
+ *
+ * A JPEG's orientation comes from the first APP1 segment before its first scan that holds EXIF
+ * data: the orientation entry of its first image file directory, a single SHORT from 1 to 8, when
+ * that directory lies wholly inside the segment. Only
+ * that segment is kept, which its 16-bit length bounds. Any other or malformed value leaves the
+ * image upright and valid. PNG images are always upright.
  */
 internal class PageImageCheck(private val limits: ChapterIndexLimits) {
 
@@ -71,6 +79,11 @@ internal class PageImageCheck(private val limits: ChapterIndexLimits) {
     /** The first bytes of a segment: precision, height, width and component count of a frame, or the component count of a scan. */
     private val segmentStart = ByteArray(6)
     private var frameComponents = 0
+
+    /** The EXIF segment being read, after its identifier, until it ends. */
+    private var exif: ByteArray? = null
+    private var exifRead = false
+    private var orientation = PageOrientation.Normal
     private var sawFrame = false
     private var sawScan = false
     private var scanHasData = false
@@ -217,13 +230,26 @@ internal class PageImageCheck(private val limits: ChapterIndexLimits) {
     }
 
     private fun jpegSegment(byte: Int) {
-        if (segmentIndex < segmentStart.size) segmentStart[segmentIndex] = byte.toByte()
+        if (segmentIndex < segmentStart.size) {
+            segmentStart[segmentIndex] = byte.toByte()
+        } else {
+            exif?.let { it[segmentIndex - segmentStart.size] = byte.toByte() }
+        }
         segmentIndex++
+        if (segmentIndex == segmentStart.size && startsExif()) exif = ByteArray(segmentLength - 2 - segmentStart.size)
         if (--segmentRemaining == 0) endJpegSegment()
     }
 
+    private fun startsExif(): Boolean =
+        marker == APP1 && !exifRead && !sawScan && (0 until EXIF_IDENTIFIER.size).all { segmentStart[it] == EXIF_IDENTIFIER[it] }
+
     private fun endJpegSegment() {
         state = if (marker == SOS) State.JpegEntropy else State.JpegMarkerPrefix
+        exif?.let { tiff ->
+            orientation = exifOrientation(tiff)
+            exif = null
+            exifRead = true
+        }
         val dataLength = segmentLength - 2
         if (marker.isFrameMarker()) {
             // Six bytes, then an identifier, sampling factors and table for each component.
@@ -255,8 +281,42 @@ internal class PageImageCheck(private val limits: ChapterIndexLimits) {
         this.height = height.toInt()
     }
 
+    /** The orientation in EXIF data that starts with a TIFF header, or [PageOrientation.Normal] when it has none or is malformed. */
+    private fun exifOrientation(tiff: ByteArray): PageOrientation {
+        if (tiff.size < TIFF_HEADER_BYTES) return PageOrientation.Normal
+        val littleEndian = when {
+            tiff[0] == 'I'.code.toByte() && tiff[1] == 'I'.code.toByte() -> true
+            tiff[0] == 'M'.code.toByte() && tiff[1] == 'M'.code.toByte() -> false
+            else -> return PageOrientation.Normal
+        }
+        fun u16(at: Int): Int {
+            val first = tiff[at].toInt() and 0xFF
+            val second = tiff[at + 1].toInt() and 0xFF
+            return if (littleEndian) first or (second shl 8) else (first shl 8) or second
+        }
+        fun u32(at: Int): Long {
+            val first = u16(at).toLong()
+            val second = u16(at + 2).toLong()
+            return if (littleEndian) first or (second shl 16) else (first shl 16) or second
+        }
+        if (u16(2) != TIFF_MAGIC) return PageOrientation.Normal
+        val directory = u32(4)
+        if (directory < TIFF_HEADER_BYTES || directory > tiff.size - 2L) return PageOrientation.Normal
+        val start = directory.toInt()
+        val entries = u16(start)
+        if (start + 2 + IFD_ENTRY_BYTES * entries > tiff.size) return PageOrientation.Normal
+        for (index in 0 until entries) {
+            val entry = start + 2 + IFD_ENTRY_BYTES * index
+            if (u16(entry) == ORIENTATION_TAG) {
+                val single = u16(entry + 2) == TIFF_SHORT && u32(entry + 4) == 1L
+                return if (single) PageOrientation.ofExif(u16(entry + 8)) else PageOrientation.Normal
+            }
+        }
+        return PageOrientation.Normal
+    }
+
     private fun complete() {
-        valid = PageImageResult.Valid(format!!, width, height)
+        valid = PageImageResult.Valid(format!!, width, height, orientation)
         state = State.Done
     }
 
@@ -277,6 +337,13 @@ internal class PageImageCheck(private val limits: ChapterIndexLimits) {
         const val SOS = 0xDA
         val PROGRESSIVE_FRAMES = setOf(0xC2, 0xC6, 0xCA, 0xCE)
         const val MAX_SCAN_COMPONENTS = 4
+        const val APP1 = 0xE1
+        val EXIF_IDENTIFIER = byteArrayOf('E'.code.toByte(), 'x'.code.toByte(), 'i'.code.toByte(), 'f'.code.toByte(), 0, 0)
+        const val TIFF_HEADER_BYTES = 8
+        const val TIFF_MAGIC = 42
+        const val TIFF_SHORT = 3
+        const val IFD_ENTRY_BYTES = 12
+        const val ORIENTATION_TAG = 0x0112
     }
 }
 

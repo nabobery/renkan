@@ -3,6 +3,8 @@ package app.renkan.library.index
 import app.renkan.library.index.ImageFormat.Jpeg
 import app.renkan.library.index.ImageFormat.Png
 import app.renkan.library.index.TestImages.bytes
+import app.renkan.library.index.TestImages.exif
+import app.renkan.library.index.TestImages.jpegWith
 import app.renkan.library.index.TestImages.chunk
 import app.renkan.library.index.TestImages.ihdr
 import app.renkan.library.index.TestImages.jpeg
@@ -14,6 +16,7 @@ import app.renkan.library.storage.PageFailure
 import app.renkan.library.storage.PageFailure.DamagedImage
 import app.renkan.library.storage.PageFailure.ImageTooLarge
 import app.renkan.library.storage.PageFailure.UnsupportedFormat
+import app.renkan.library.storage.PageOrientation
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -220,5 +223,75 @@ class PageImageCheckTest {
         val image = png(4, 4)
         check.update(image, 0, image.size)
         assertEquals(PageImageResult.Failed(UnsupportedFormat), check.result())
+    }
+
+    @Test
+    fun jpegReportsItsExifOrientationInEitherByteOrderAndAnyPieceSize() {
+        for (value in 1..8) {
+            for (littleEndian in listOf(false, true)) {
+                val file = jpegWith(30, 40, exif(value, littleEndian))
+                for (pieceSize in listOf(1, 7, file.size)) {
+                    assertEquals(
+                        PageImageResult.Valid(Jpeg, 30, 40, PageOrientation.entries[value - 1]),
+                        check(file, pieceSize = pieceSize),
+                        "value $value, little endian $littleEndian, pieces of $pieceSize",
+                    )
+                }
+            }
+        }
+    }
+
+    @Test
+    fun exifAfterAnEarlierXmpSegmentAndBeforeTheJfifSegmentIsRead() {
+        val xmp = segment(0xE1, "http://ns.adobe.com/xap/1.0/".encodeToByteArray() + bytes(0) + ByteArray(300) { 'x'.code.toByte() })
+        assertEquals(PageOrientation.Rotate90, (check(jpegWith(30, 40, xmp, exif(6))) as PageImageResult.Valid).orientation)
+        val exifFirst = bytes(0xFF, 0xD8) + exif(8, littleEndian = true) + jpeg(30, 40).copyOfRange(2, jpeg(30, 40).size)
+        assertEquals(PageOrientation.Rotate270, (check(exifFirst) as PageImageResult.Valid).orientation)
+    }
+
+    @Test
+    fun onlyTheFirstExifSegmentCounts() {
+        assertEquals(PageOrientation.MirrorVertical, (check(jpegWith(30, 40, exif(4), exif(6))) as PageImageResult.Valid).orientation)
+    }
+
+    @Test
+    fun exifAtTheFarEndOfALargestSegmentIsRead() {
+        val padding = 65_533 - 6 - 8 - 2 - 24 - 4
+        val largest = exif(3, padding = padding, ifdOffset = 8 + padding)
+        assertEquals(65_537, largest.size)
+        assertEquals(PageOrientation.Rotate180, (check(jpegWith(30, 40, largest), pieceSize = 4096) as PageImageResult.Valid).orientation)
+    }
+
+    @Test
+    fun malformedOrOutOfRangeExifLeavesTheImageValidAndUpright() {
+        val cases = listOf(
+            "value 0" to exif(0),
+            "value 9" to exif(9),
+            "value stored as a long" to exif(6, type = 4),
+            "IFD past the segment" to exif(6, ifdOffset = 4000),
+            "IFD inside the header" to exif(6, ifdOffset = 4),
+            "IFD offset with the sign bit set" to exif(6, ifdOffset = Int.MIN_VALUE + 8),
+            "more entries than the segment holds" to exif(6, entries = 900),
+            "no orientation entry" to exif(6, entries = 1),
+            "unknown byte order" to segment(0xE1, "Exif".encodeToByteArray() + bytes(0, 0) + "XX".encodeToByteArray() + bytes(0, 42, 0, 0, 0, 8)),
+            "wrong TIFF magic" to segment(0xE1, "Exif".encodeToByteArray() + bytes(0, 0) + "MM".encodeToByteArray() + bytes(0, 43, 0, 0, 0, 8)),
+            "header cut short" to segment(0xE1, "Exif".encodeToByteArray() + bytes(0, 0) + "MM".encodeToByteArray()),
+            "only the identifier" to segment(0xE1, "Exif".encodeToByteArray() + bytes(0, 0)),
+        )
+        for ((case, segment) in cases) {
+            assertEquals(PageImageResult.Valid(Jpeg, 30, 40, PageOrientation.Normal), check(jpegWith(30, 40, segment), pieceSize = 3), case)
+        }
+    }
+
+    @Test
+    fun exifAfterTheFirstScanIsIgnored() {
+        val plain = jpeg(30, 40)
+        val beforeEnd = plain.copyOfRange(0, plain.size - 2) + exif(6) + bytes(0xFF, 0xD9)
+        assertEquals(PageImageResult.Valid(Jpeg, 30, 40, PageOrientation.Normal), check(beforeEnd))
+    }
+
+    @Test
+    fun pngIsAlwaysUpright() {
+        assertEquals(PageOrientation.Normal, (check(png(4, 4)) as PageImageResult.Valid).orientation)
     }
 }

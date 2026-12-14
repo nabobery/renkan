@@ -14,16 +14,31 @@ import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.MouseButton
 import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipeDown
+import androidx.compose.ui.test.swipeLeft
+import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.test.swipeUp
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.onParent
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.geometry.Offset
+import app.renkan.library.storage.ReadingDirection
+import app.renkan.library.storage.ReadingMode
+import app.renkan.reader.PageTurn
 import androidx.compose.ui.test.v2.runComposeUiTest
 import app.renkan.library.LibraryActivity
 import app.renkan.reader.ReaderAction
 import app.renkan.reader.ReaderProblem
 import app.renkan.reader.ReaderView
 import app.renkan.reader.VisiblePage
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.unit.LayoutDirection
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -81,6 +96,63 @@ class ReaderScreenTest {
     }
 
     @Test
+    fun draggingWithTheMouseMovesThroughTheChapterBothWaysAndSettlesOnRelease() {
+        val reader = FakeReader("Ch. 7", showing)
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+            val page = onNodeWithContentDescription("Page 3")
+            val settledBefore = reader.settles
+
+            page.performMouseInput {
+                moveTo(center)
+                press()
+                repeat(8) { moveBy(Offset(0f, -10f), 40) }
+                release()
+            }
+            waitForIdle()
+            val forward = reader.scrolls.toList()
+            val settledAfterForward = reader.settles
+            page.performMouseInput {
+                moveTo(center)
+                press()
+                repeat(5) { moveBy(Offset(0f, 12f), 40) }
+                release()
+            }
+            waitForIdle()
+
+            assertTrue(forward.isNotEmpty() && forward.all { it > 0 }, "Dragging up moves forward: $forward")
+            assertEquals(80f, forward.sum(), "Dragging up 80 pixels moves 80 pixels: $forward")
+            assertEquals(settledBefore + 1, settledAfterForward, "Releasing the button settles once.")
+            val back = reader.scrolls.drop(forward.size)
+            assertTrue(back.isNotEmpty() && back.all { it < 0 }, "Dragging down moves back: $back")
+            assertEquals(-60f, back.sum(), "Dragging down 60 pixels moves back 60 pixels: $back")
+            assertEquals(settledAfterForward + 1, reader.settles)
+        }
+    }
+
+    @Test
+    fun clickingOrDraggingWithAnotherMouseButtonLeavesTheChapterWhereItIs() {
+        val reader = FakeReader("Ch. 7", showing)
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+            val page = onNodeWithContentDescription("Page 3")
+            val settledBefore = reader.settles
+
+            page.performMouseInput { click(center) }
+            page.performMouseInput {
+                moveTo(center)
+                press(MouseButton.Secondary)
+                repeat(8) { moveBy(Offset(0f, -10f), 40) }
+                release(MouseButton.Secondary)
+            }
+            waitForIdle()
+
+            assertEquals(emptyList(), reader.scrolls)
+            assertEquals(settledBefore, reader.settles)
+        }
+    }
+
+    @Test
     fun pagesFailuresAndNoticesAreShownWithAWayBack() {
         val reader = FakeReader("Ch. 7", showing)
         var back = 0
@@ -92,6 +164,20 @@ class ReaderScreenTest {
             onNodeWithText("This page can't be read.").assertIsDisplayed()
             onNodeWithText("Your place couldn't be saved.").assertIsDisplayed()
             onNodeWithContentDescription("Back to library").performClick()
+        }
+        assertEquals(1, back)
+    }
+
+    @Test
+    fun escapeReturnsToTheLibrary() {
+        val reader = FakeReader("Ch. 7", showing)
+        var back = 0
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = { back++ }) } }
+            waitForIdle()
+
+            onRoot().performKeyInput { pressKey(Key.Escape) }
+            waitForIdle()
         }
         assertEquals(1, back)
     }
@@ -179,5 +265,221 @@ class ReaderScreenTest {
         }
         assertEquals(1, reader.retries)
         assertEquals(listOf("relink"), calls)
+    }
+
+    private fun paged(direction: ReadingDirection, mode: ReadingMode = ReadingMode.SinglePage) = ReaderView.Showing(
+        pages = listOf(VisiblePage(number = 4, top = 0f, height = 600f, tiles = emptyList(), failure = null, left = 100f, width = 400f)),
+        notice = null,
+        mode = mode,
+        direction = direction,
+    )
+
+    private fun chapterActions(calls: MutableList<String>, previous: Boolean = true, next: Boolean = true) = ReaderLibraryActions(
+        activity = null,
+        enabled = true,
+        onRescan = { calls += "rescan" },
+        onRelink = { calls += "relink" },
+        onCancel = { calls += "cancel" },
+        onPreviousChapter = if (previous) ({ calls += "previous" }) else null,
+        onNextChapter = if (next) ({ calls += "next" }) else null,
+    )
+
+    @Test
+    fun arrowKeysTurnPagesTheWayTheyAreReadAndPageKeysTurnForward() {
+        val expected = mapOf(
+            ReadingDirection.RightToLeft to listOf(true, false, true, false, true, true, false),
+            ReadingDirection.LeftToRight to listOf(false, true, true, false, true, true, false),
+            ReadingDirection.TopToBottom to listOf(true, false, true, true, false),
+        )
+        for ((direction, turns) in expected) {
+            val reader = FakeReader("Ch. 7", paged(direction))
+            runComposeUiTest {
+                setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+                waitForIdle()
+                val keys = if (direction == ReadingDirection.TopToBottom) {
+                    listOf(Key.DirectionDown, Key.DirectionUp, Key.PageDown, Key.Spacebar, Key.PageUp)
+                } else {
+                    listOf(Key.DirectionLeft, Key.DirectionRight, Key.DirectionDown, Key.DirectionUp, Key.PageDown, Key.Spacebar, Key.PageUp)
+                }
+                for (key in keys) onRoot().performKeyInput { pressKey(key) }
+                waitForIdle()
+            }
+            assertEquals(turns, reader.turns, "$direction")
+            assertEquals(emptyList(), reader.scrolls, "$direction pages do not scroll.")
+        }
+    }
+
+    @Test
+    fun tappingTheOuterThirdsAndSwipingTurnPagesTheWayTheyAreRead() {
+        for (direction in listOf(ReadingDirection.RightToLeft, ReadingDirection.LeftToRight, ReadingDirection.TopToBottom)) {
+            val reader = FakeReader("Ch. 7", paged(direction))
+            runComposeUiTest {
+                setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+                val pages = onNodeWithContentDescription("Page 4").onParent()
+                pages.performTouchInput { click(if (direction == ReadingDirection.TopToBottom) Offset(centerX, height * 0.9f) else Offset(width * 0.1f, centerY)) }
+                pages.performTouchInput { click(center) }
+                pages.performTouchInput { click(if (direction == ReadingDirection.TopToBottom) Offset(centerX, height * 0.1f) else Offset(width * 0.9f, centerY)) }
+                waitForIdle()
+                val tapped = reader.turns.toList()
+                when (direction) {
+                    ReadingDirection.RightToLeft -> pages.performTouchInput { swipeRight() }
+                    ReadingDirection.LeftToRight -> pages.performTouchInput { swipeLeft() }
+                    ReadingDirection.TopToBottom -> pages.performTouchInput { swipeUp() }
+                }
+                waitForIdle()
+                assertEquals(
+                    when (direction) {
+                        ReadingDirection.RightToLeft -> listOf(true, false)
+                        ReadingDirection.LeftToRight -> listOf(false, true)
+                        ReadingDirection.TopToBottom -> listOf(true, false)
+                    },
+                    tapped,
+                    "$direction taps",
+                )
+                assertEquals(listOf(true), reader.turns.drop(tapped.size), "$direction swipe")
+            }
+            assertEquals(emptyList(), reader.scrolls)
+        }
+    }
+
+    @Test
+    fun wheelTurnsOnceEachNotchAfterAPause() {
+        val reader = FakeReader("Ch. 7", paged(ReadingDirection.RightToLeft))
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+            val pages = onNodeWithContentDescription("Page 4").onParent()
+
+            pages.performMouseInput { moveTo(center); scroll(0.4f) }
+            waitForIdle()
+            assertEquals(emptyList(), reader.turns, "Part of a notch does not turn.")
+            pages.performMouseInput { scroll(0.7f); scroll(1f); scroll(1f) }
+            waitForIdle()
+            assertEquals(listOf(true), reader.turns, "A burst of wheel movement turns once.")
+            pages.performMouseInput { advanceEventTime(1_000); scroll(-1f) }
+            waitForIdle()
+            assertEquals(listOf(true, false), reader.turns)
+        }
+        assertEquals(emptyList(), reader.scrolls)
+    }
+
+    @Test
+    fun turningPastEitherEndOpensTheNeighbouringChapter() {
+        val reader = FakeReader("Ch. 7", paged(ReadingDirection.LeftToRight)).apply {
+            turnResults += listOf(PageTurn.PastEnd, PageTurn.PastStart, PageTurn.Arrived)
+        }
+        val calls = mutableListOf<String>()
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}, library = chapterActions(calls)) } }
+            waitForIdle()
+            onRoot().performKeyInput { pressKey(Key.DirectionRight) }
+            onRoot().performKeyInput { pressKey(Key.DirectionLeft) }
+            onRoot().performKeyInput { pressKey(Key.DirectionRight) }
+            waitForIdle()
+        }
+        assertEquals(listOf("next", "previous"), calls)
+    }
+
+    @Test
+    fun chapterButtonsOpenTheNeighbouringChaptersAndKeysStillTurnAfterwards() {
+        val reader = FakeReader("Ch. 7", paged(ReadingDirection.RightToLeft))
+        val calls = mutableListOf<String>()
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}, library = chapterActions(calls, previous = false)) } }
+
+            onNodeWithContentDescription("Previous chapter").assertIsNotEnabled()
+            onNodeWithContentDescription("Next chapter").performClick()
+            waitForIdle()
+            onRoot().performKeyInput { pressKey(Key.DirectionLeft) }
+            waitForIdle()
+        }
+        assertEquals(listOf("next"), calls)
+        assertEquals(listOf(true), reader.turns, "The pages lost the keyboard after the button.")
+    }
+
+    @Test
+    fun readingModeMenuChoosesTheLayoutAndDirectionAndGivesTheKeyboardBackToThePages() {
+        val reader = FakeReader("Ch. 7", showing)
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+
+            onNodeWithContentDescription("Reading mode").performClick()
+            onNodeWithText("Continuous").assertIsSelected()
+            onNodeWithText("Top to bottom").assertIsSelected()
+            onNodeWithText("Right to left").assertIsNotEnabled()
+            onNodeWithText("Two pages").performClick()
+            waitForIdle()
+            reader.view.value = paged(ReadingDirection.RightToLeft, ReadingMode.TwoPages)
+            waitForIdle()
+
+            onNodeWithContentDescription("Reading mode").performClick()
+            onNodeWithText("Two pages").assertIsSelected()
+            onNodeWithText("Right to left").assertIsSelected()
+            onNodeWithText("Left to right").performClick()
+            waitForIdle()
+            onRoot().performKeyInput { pressKey(Key.DirectionLeft) }
+            waitForIdle()
+
+            onNodeWithContentDescription("Reading mode").performClick()
+            onNodeWithText("Continuous").performClick()
+            waitForIdle()
+        }
+        assertEquals(
+            listOf(
+                ReadingMode.TwoPages to ReadingDirection.RightToLeft,
+                ReadingMode.TwoPages to ReadingDirection.LeftToRight,
+                ReadingMode.Continuous to ReadingDirection.TopToBottom,
+            ),
+            reader.layouts,
+        )
+        assertEquals(listOf(true), reader.turns, "The pages lost the keyboard after the menu.")
+    }
+
+    @Test
+    fun retryGivesTheKeyboardBackToThePages() {
+        val problem = ReaderProblem("Page 9: Renkan couldn't read this page.", setOf(ReaderAction.Retry))
+        val reader = FakeReader("Ch. 7", paged(ReadingDirection.RightToLeft).copy(problem = problem))
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+            onNodeWithText("Retry").performClick()
+            waitForIdle()
+            onRoot().performKeyInput { pressKey(Key.PageDown) }
+            waitForIdle()
+        }
+        assertEquals(1, reader.retries)
+        assertEquals(listOf(true), reader.turns)
+    }
+
+    @Test
+    fun labelsOfASpreadSitOverTheirOwnPagesInAnInterfaceReadRightToLeft() {
+        for (direction in listOf(ReadingDirection.RightToLeft, ReadingDirection.LeftToRight)) {
+            val spread = ReaderView.Showing(
+                pages = listOf(
+                    VisiblePage(number = 5, top = 0f, height = 300f, tiles = emptyList(), failure = "Page five can't be read.", left = 300f, width = 300f),
+                    VisiblePage(number = 6, top = 0f, height = 300f, tiles = emptyList(), failure = "Page six can't be read.", left = 0f, width = 300f),
+                ),
+                notice = null,
+                mode = ReadingMode.TwoPages,
+                direction = direction,
+            )
+            val reader = FakeReader("Ch. 7", spread)
+            runComposeUiTest {
+                setContent {
+                    CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
+                        RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) }
+                    }
+                }
+                waitForIdle()
+                fun leftAndRight(node: androidx.compose.ui.test.SemanticsNodeInteraction) = node.getBoundsInRoot().let { bounds ->
+                    with(density) { bounds.left.toPx() to bounds.right.toPx() }
+                }
+                val (fiveLeft, fiveRight) = leftAndRight(onNodeWithContentDescription("Page 5"))
+                val (sixLeft, sixRight) = leftAndRight(onNodeWithContentDescription("Page 6"))
+                val (textLeft, textRight) = leftAndRight(onNodeWithText("Page five can't be read."))
+
+                assertTrue(kotlin.math.abs(fiveLeft - 300f) <= 1 && kotlin.math.abs(fiveRight - 600f) <= 1, "$direction: page 5 is labelled at $fiveLeft to $fiveRight")
+                assertTrue(kotlin.math.abs(sixLeft) <= 1 && kotlin.math.abs(sixRight - 300f) <= 1, "$direction: page 6 is labelled at $sixLeft to $sixRight")
+                assertTrue(textLeft >= 299f && textRight <= 601f, "$direction: page 5's message is at $textLeft to $textRight")
+            }
+        }
     }
 }

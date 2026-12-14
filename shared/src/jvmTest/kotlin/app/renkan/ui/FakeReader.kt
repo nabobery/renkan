@@ -1,7 +1,10 @@
 package app.renkan.ui
 
 import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.ReadingDirection
+import app.renkan.library.storage.ReadingMode
 import app.renkan.reader.ChapterReader
+import app.renkan.reader.PageTurn
 import app.renkan.reader.ReaderView
 import kotlinx.coroutines.flow.MutableStateFlow
 
@@ -19,6 +22,11 @@ class FakeReader(
         private set
     var retries = 0
         private set
+    val layouts = mutableListOf<Pair<ReadingMode, ReadingDirection>>()
+    val turns = mutableListOf<Boolean>()
+
+    /** What each turn answers, in turn; [PageTurn.Moved] once they run out. */
+    val turnResults = ArrayDeque<PageTurn>()
 
     override fun setViewport(width: Int, height: Int) {
         viewports += width to height
@@ -31,6 +39,15 @@ class FakeReader(
 
     override fun settle() {
         settles++
+    }
+
+    override fun setLayout(mode: ReadingMode, direction: ReadingDirection) {
+        layouts += mode to direction
+    }
+
+    override fun turn(forward: Boolean): PageTurn {
+        turns += forward
+        return turnResults.removeFirstOrNull() ?: PageTurn.Moved
     }
 
     override fun drawn(frame: Long) {

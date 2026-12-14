@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 6
+    const val VERSION = 7
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -173,6 +173,12 @@ internal object LibrarySchema {
             ) STRICT
             """,
             "CREATE INDEX reading_history_read_at ON reading_history (read_at)",
+        ),
+        // How each page image is turned for display, kept apart from its stored size. Pages recorded
+        // before this version have none until their files are read again. This version also stores
+        // paged reading modes and directions, which earlier versions cannot read.
+        listOf(
+            "ALTER TABLE page ADD COLUMN orientation INTEGER CHECK (orientation BETWEEN 1 AND 8)",
         ),
     )
 

@@ -17,7 +17,7 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(6, connection.long("PRAGMA user_version"))
+            assertEquals(7, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf(
@@ -68,6 +68,10 @@ class LibrarySchemaTest {
                 "SELECT chapter_id, 0, id, 0.5, 'continuous', 'top_to_bottom' FROM manifest_revision LIMIT 1",
             "negative page size" to
                 "UPDATE page SET width = -1, height = 10, byte_count = 10 WHERE ordinal = 0",
+            "orientation below the EXIF range" to
+                "UPDATE page SET orientation = 0 WHERE ordinal = 0",
+            "orientation above the EXIF range" to
+                "UPDATE page SET orientation = 9 WHERE ordinal = 0",
             "edition of a missing series" to
                 "INSERT INTO edition (id, series_id) VALUES ('e1', 'no-series')",
             "duplicate source reference" to
@@ -105,16 +109,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 7")
+        rawExecute(path, "PRAGMA user_version = 8")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 7. This build supports version 6.", failure.message)
+        assertEquals("The library uses schema version 8. This build supports version 7.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(7, connection.long("PRAGMA user_version"))
+            assertEquals(8, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 6")
+        rawExecute(path, "PRAGMA user_version = 7")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 

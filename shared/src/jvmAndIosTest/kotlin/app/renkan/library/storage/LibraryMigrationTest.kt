@@ -120,7 +120,7 @@ class LibraryMigrationTest {
             assertEquals(ReadingProgress(ChapterId("c1"), 0, null, null, null), db.read { it.readingProgress(ChapterId("c1")) })
         }
         withRawConnection(path) { connection ->
-            assertEquals(6, connection.long("PRAGMA user_version"))
+            assertEquals(7, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM reading_progress"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -174,7 +174,7 @@ class LibraryMigrationTest {
 
         withLibrary(path) { db -> assertEquals(expected, db.read { it.readingProgress(chapterId) }) }
         withRawConnection(path) { connection ->
-            assertEquals(6, connection.long("PRAGMA user_version"))
+            assertEquals(7, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM chapter_completion"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -231,7 +231,7 @@ class LibraryMigrationTest {
             "SELECT id, series_id, name FROM edition ORDER BY id",
             "SELECT * FROM chapter ORDER BY id",
             "SELECT * FROM manifest_revision ORDER BY id",
-            "SELECT * FROM page ORDER BY id",
+            "SELECT id, manifest_revision_id, ordinal, entry_name, source_ordinal, content_sha256, failure, width, height, byte_count FROM page ORDER BY id",
             "SELECT * FROM local_file_binding ORDER BY id",
             "SELECT * FROM reading_progress ORDER BY chapter_id",
             "SELECT * FROM chapter_completion ORDER BY chapter_id, generation",
@@ -260,7 +260,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version5Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(6, connection.long("PRAGMA user_version"))
+            assertEquals(7, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM reading_history"))
             assertEquals(0, connection.long("SELECT count(*) FROM chapter_bookmark"))
             assertEquals(0, connection.long("SELECT count(*) FROM edition_category"))
@@ -275,13 +275,139 @@ class LibraryMigrationTest {
         }
     }
 
+    /** What version 6 of the app added to version 5. Kept verbatim so upgrades can be tested. */
+    private val version6 = version5.dropLast(1) + listOf(
+        "ALTER TABLE edition ADD COLUMN favorite INTEGER NOT NULL DEFAULT 0 CHECK (favorite IN (0, 1))",
+        "ALTER TABLE edition ADD COLUMN removed_at INTEGER",
+        """CREATE TABLE category (
+                id TEXT NOT NULL PRIMARY KEY,
+                name TEXT NOT NULL COLLATE NOCASE UNIQUE CHECK (name <> '' AND name = trim(name)),
+                hidden INTEGER NOT NULL DEFAULT 0 CHECK (hidden IN (0, 1))
+            ) STRICT""",
+        """CREATE TABLE edition_category (
+                edition_id TEXT NOT NULL REFERENCES edition (id),
+                category_id TEXT NOT NULL REFERENCES category (id),
+                PRIMARY KEY (edition_id, category_id)
+            ) STRICT""",
+        "CREATE INDEX edition_category_category ON edition_category (category_id)",
+        "CREATE TABLE chapter_bookmark (chapter_id TEXT NOT NULL PRIMARY KEY REFERENCES chapter (id)) STRICT",
+        """CREATE TABLE reading_history (
+                chapter_id TEXT NOT NULL PRIMARY KEY REFERENCES chapter (id),
+                read_at INTEGER NOT NULL
+            ) STRICT""",
+        "CREATE INDEX reading_history_read_at ON reading_history (read_at)",
+        "PRAGMA user_version = 6",
+    )
+
+    private val version6Rows = version5Rows.map { it.replace("INSERT INTO edition VALUES", "INSERT INTO edition (id, series_id, name) VALUES") } + listOf(
+        "UPDATE edition SET favorite = 1 WHERE id = 'e1'",
+        "INSERT INTO category VALUES ('k1', 'Weekly', 1)",
+        "INSERT INTO edition_category VALUES ('e1', 'k1')",
+        "INSERT INTO chapter_bookmark VALUES ('c42b')",
+        "INSERT INTO reading_history VALUES ('c42a', 1700000000000)",
+    )
+
+    /** Every column version 6 had, row by row, in a stable order. */
+    private fun version6Columns(path: String): List<String> = withRawConnection(path) { connection ->
+        listOf(
+            "SELECT * FROM series ORDER BY id",
+            "SELECT * FROM edition ORDER BY id",
+            "SELECT * FROM chapter ORDER BY id",
+            "SELECT * FROM manifest_revision ORDER BY id",
+            "SELECT id, manifest_revision_id, ordinal, entry_name, source_ordinal, content_sha256, failure, width, height, byte_count FROM page ORDER BY id",
+            "SELECT * FROM local_file_binding ORDER BY id",
+            "SELECT * FROM reading_progress ORDER BY chapter_id",
+            "SELECT * FROM chapter_completion ORDER BY chapter_id, generation",
+            "SELECT * FROM category ORDER BY id",
+            "SELECT * FROM edition_category ORDER BY edition_id",
+            "SELECT * FROM chapter_bookmark ORDER BY chapter_id",
+            "SELECT * FROM reading_history ORDER BY chapter_id",
+        ).flatMap { sql -> listOf(sql) + connection.rows(sql) }
+    }
+
+    @Test
+    fun version6LibraryIsUpgradedKeepingEveryRowWithoutInventingOrientations() = libraryTest { path ->
+        rawExecute(path, *(version6 + version6Rows).toTypedArray())
+        val before = version6Columns(path)
+
+        withLibrary(path) { db ->
+            db.read { reader ->
+                val pages = listOf("c41", "c42a", "c42b").flatMap { reader.manifestRevisions(ChapterId(it)).single().pages }
+                assertEquals(List(5) { null }, pages.map { it.orientation })
+                assertEquals(PageAnchor(PageId("p42b2"), 0.25), reader.readingProgress(ChapterId("c42b")).position?.anchor)
+                assertEquals(listOf(ReadingHistoryEntry(ChapterId("c42a"), Instant.fromEpochMilliseconds(1_700_000_000_000))), reader.readingHistory(limit = 10))
+            }
+        }
+
+        assertEquals(before, version6Columns(path))
+        withRawConnection(path) { connection ->
+            assertEquals(7, connection.long("PRAGMA user_version"))
+            assertEquals(0, connection.long("SELECT count(*) FROM page WHERE orientation IS NOT NULL"))
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun importingUnchangedPagesAfterTheUpgradeRecordsTheirOrientationWithoutANewRevision() = libraryTest { path ->
+        rawExecute(path, *(version6 + version6Rows).toTypedArray())
+        fun chapter41(orientation: PageOrientation?) = LocalEditionImport(
+            "Standard series",
+            "Standard",
+            "local/Standard",
+            listOf(
+                LocalChapterImport(
+                    fileReference = "local/Standard/Ch. 41.cbz",
+                    number = "41",
+                    translation = null,
+                    pages = listOf(LocalPageImport("1.png", 0, "1".repeat(64), size = PageSize(800, 1200, 100), orientation = orientation)),
+                    grantReference = "grant:1",
+                    displayName = "Ch. 41.cbz",
+                    kind = ChapterKind.Archive,
+                ),
+            ),
+        )
+
+        withLibrary(path) { db ->
+            val first = db.write { it.importEdition(chapter41(PageOrientation.Rotate90)) }.chapters.single()
+            val second = db.write { it.importEdition(chapter41(PageOrientation.Normal)) }.chapters.single()
+
+            assertEquals(ChapterImportResult(ChapterId("c41"), ManifestRevisionId("r41"), ChapterImportOutcome.Unchanged), first)
+            assertEquals(first, second)
+            val page = db.read { it.manifestRevisions(ChapterId("c41")) }.single().pages.single()
+            assertEquals(PageId("p41"), page.id)
+            assertEquals(PageOrientation.Rotate90, page.orientation)
+            assertEquals(PageSize(800, 1200, 100), page.size)
+        }
+        withRawConnection(path) { connection ->
+            assertEquals(1, connection.long("SELECT count(*) FROM page WHERE orientation IS NOT NULL"))
+            assertEquals(5, connection.long("SELECT count(*) FROM page"))
+        }
+    }
+
+    @Test
+    fun pagedPositionsAreKeptWithTheirModeAndDirection() = libraryTest { path ->
+        rawExecute(path, *(version6 + version6Rows).toTypedArray())
+        val modes = listOf(
+            ReadingMode.SinglePage to ReadingDirection.RightToLeft,
+            ReadingMode.TwoPages to ReadingDirection.LeftToRight,
+            ReadingMode.TwoPages to ReadingDirection.TopToBottom,
+        )
+
+        for ((mode, direction) in modes) {
+            val position = ReadingPosition(PageAnchor(PageId("p42a2"), 0.0), mode, direction)
+            withLibrary(path) { db -> db.write { it.saveReadingPosition(ReadingPositionUpdate(ChapterId("c42a"), 0, ManifestRevisionId("r42a"), position)) } }
+
+            assertEquals(position, withLibrary(path) { db -> db.read { it.readingProgress(ChapterId("c42a")).position } })
+        }
+    }
+
     @Test
     fun version1LibraryIsUpgradedKeepingEveryRowAndIdentity() = libraryTest { path ->
         createVersion1(path)
 
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
 
-        withRawConnection(path) { connection -> assertEquals(6, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(7, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
     }

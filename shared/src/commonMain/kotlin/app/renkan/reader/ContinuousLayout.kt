@@ -12,8 +12,9 @@ data class LayoutAnchor(val page: Int, val offset: Double) {
 }
 
 /**
- * Pages stacked in one column as wide as the view, each scaled to that width. Positions are pixels
- * from the top of the first page. A page whose size is unknown takes [UNKNOWN_ASPECT] until it is.
+ * Pages stacked in one column as wide as the view, each scaled to that width and at least one pixel
+ * high, so a page too wide to fill a row still takes one. Positions are pixels from the top of the
+ * first page. A page whose size is unknown takes [UNKNOWN_ASPECT] until it is.
  *
  * [aspects] are each page's height divided by its width.
  */
@@ -25,7 +26,7 @@ class ContinuousLayout(val viewportWidth: Int, val viewportHeight: Int, aspects:
     }
 
     val pageCount = aspects.size
-    private val heights = DoubleArray(pageCount) { viewportWidth * (aspects[it]?.takeIf { aspect -> aspect > 0 } ?: UNKNOWN_ASPECT) }
+    private val heights = DoubleArray(pageCount) { maxOf(1.0, viewportWidth * (aspects[it]?.takeIf { aspect -> aspect > 0 } ?: UNKNOWN_ASPECT)) }
     private val tops = DoubleArray(pageCount).also { tops ->
         for (index in 1 until pageCount) tops[index] = tops[index - 1] + heights[index - 1]
     }
@@ -38,6 +39,9 @@ class ContinuousLayout(val viewportWidth: Int, val viewportHeight: Int, aspects:
     fun top(page: Int): Double = tops[page]
 
     fun height(page: Int): Double = heights[page]
+
+    /** Where [page] ends: the very same number as the next page's [top]. */
+    fun bottom(page: Int): Double = if (page == pageCount - 1) contentHeight else tops[page + 1]
 
     /** Where the view's top edge goes to show [anchor] at the top, held within the scrollable range. */
     fun scrollFor(anchor: LayoutAnchor): Double {

@@ -23,6 +23,7 @@ import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.CategoryNameTakenException
 import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.ChapterRecord
 import app.renkan.library.storage.ChapterImportOutcome
 import app.renkan.library.storage.ChapterKind
 import app.renkan.library.storage.ChapterRelink
@@ -35,12 +36,15 @@ import app.renkan.library.storage.LocalChapterImport
 import app.renkan.library.storage.LocalEditionImport
 import app.renkan.library.storage.LocalFileBinding
 import app.renkan.library.storage.ManifestRevision
+import app.renkan.library.storage.ReadingDirection
+import app.renkan.library.storage.ReadingMode
 import app.renkan.library.storage.ReadingHistoryEntry
 import app.renkan.library.storage.EditionRecord
 import app.renkan.library.storage.SeriesRecord
 import app.renkan.library.storage.UnsupportedLibraryDatabaseException
 import app.renkan.library.storage.carry
 import app.renkan.library.storage.hasContentOf
+import app.renkan.library.storage.lacksDetailsOf
 import app.renkan.reader.ChapterReader
 import app.renkan.reader.ChapterUnavailableException
 import app.renkan.reader.LoadedChapter
@@ -244,6 +248,8 @@ class LibraryController internal constructor(
         val db = database.await()
         val bound = db.read { reader -> reader.boundChapters() }
         val changed = mutableListOf<Pair<BoundChapter, LocalChapterImport>>()
+        // Unchanged chapters with pages added before the library recorded their sizes or orientations.
+        val incomplete = mutableListOf<Pair<BoundChapter, LocalChapterImport>>()
         for (chapter in bound) {
             val kind = chapter.binding.kind ?: ChapterKind.Archive
             val found = try {
@@ -259,7 +265,13 @@ class LibraryController internal constructor(
                 chapter.current.isProvenBy(found) -> Ready
                 else -> Unverified
             }
+            if (found != null && chapter.current.hasContentOf(found) && chapter.current.lacksDetailsOf(found)) incomplete += chapter to found
             publishAvailability()
+        }
+        if (incomplete.isNotEmpty()) {
+            db.write { writer ->
+                incomplete.forEach { (chapter, found) -> writer.addMissingPageDetails(chapter.id, chapter.binding.accessReference, chapter.current.id, found) }
+            }
         }
         if (changed.isNotEmpty() && askToUpdate(changed.size)) {
             db.write { writer ->
@@ -488,39 +500,72 @@ class LibraryController internal constructor(
         val chapter = state.value.editions.flatMap { it.chapters }.firstOrNull { it.id == chapterId } ?: return
         synchronized(sessions) {
             if (shutdown != null || attached != null) return
-            val previous = closing
-            attached = ReaderSession(
-                title = chapter.title,
-                chapterId = chapterId,
-                resources = reading.resources,
-                imaging = reading.imaging,
-                scope = scope,
-                load = {
-                    previous?.join()
-                    loadChapter(chapterId)
-                },
-                save = { update -> database.await().write { it.saveReadingPosition(update) } },
-            )
+            attach(chapter, reading)
         }
         publishSession()
     }
 
-    @OptIn(DelicateCoroutinesApi::class)
+    /**
+     * Opens the neighbour of [from] as [LocalLibrary.openAdjacentChapter] says. The chapter being
+     * left closes as going back to the library closes it, saving its last settled place, and the
+     * neighbour reads nothing until that closing finished.
+     */
+    override fun openAdjacentChapter(from: ChapterId, forward: Boolean) {
+        val reading = reading ?: return
+        val chapter = state.value.adjacentChapter(from, forward) ?: return
+        synchronized(sessions) {
+            val leaving = attached ?: return
+            if (shutdown != null || leaving.chapterId != from) return
+            val carried = CarriedLayout(leaving.readingLayout, atEnd = !forward)
+            attached = null
+            startClosing(leaving)
+            attach(chapter, reading, carried)
+        }
+        publishSession()
+    }
+
+    /**
+     * Makes a session for [chapter] the open one, in the [carried] layout from the moment it exists,
+     * and loads the chapter once the chapter closing before it finished. Called under [sessions].
+     */
+    private fun attach(chapter: LibraryChapter, reading: PageReading, carried: CarriedLayout? = null) {
+        val previous = closing
+        attached = ReaderSession(
+            title = chapter.title,
+            chapterId = chapter.id,
+            resources = reading.resources,
+            imaging = reading.imaging,
+            scope = scope,
+            load = {
+                previous?.join()
+                loadChapter(chapter.id, carried)
+            },
+            save = { update -> database.await().write { it.saveReadingPosition(update) } },
+            carriedLayout = carried?.layout,
+        )
+    }
+
     override fun closeChapter() {
         synchronized(sessions) {
             val session = attached ?: return
             attached = null
-            val previous = closing
-            closing = scope.launch(start = CoroutineStart.ATOMIC) {
-                withContext(NonCancellable) {
-                    previous?.join()
-                    session.close()
-                    // Whether it is read and when it was last read, as the reading that just closed left them.
-                    publishListing()
-                }
-            }
+            startClosing(session)
         }
         publishSession()
+    }
+
+    /** Closes [session] after the chapter closing before it, as the latest [closing]. Called under [sessions]. */
+    @OptIn(DelicateCoroutinesApi::class)
+    private fun startClosing(session: ReaderSession) {
+        val previous = closing
+        closing = scope.launch(start = CoroutineStart.ATOMIC) {
+            withContext(NonCancellable) {
+                previous?.join()
+                session.close()
+                // Whether it is read and when it was last read, as the reading that just closed left them.
+                publishListing()
+            }
+        }
     }
 
     /**
@@ -534,19 +579,32 @@ class LibraryController internal constructor(
     }
 
     /**
-     * The current revision of [chapterId], where reading starts in it, and its pages. A saved place
-     * in an earlier revision carries over only to the page with the same image.
+     * The layout a chapter opened from another one keeps, or null when the other one had none yet and
+     * the chapter opens in its own saved layout, and whether it opens at its end instead of its start.
      */
-    private suspend fun loadChapter(chapterId: ChapterId): LoadedChapter {
+    private class CarriedLayout(val layout: Pair<ReadingMode, ReadingDirection>?, val atEnd: Boolean)
+
+    /**
+     * The current revision of [chapterId], where reading starts in it, its layout, and its pages. A
+     * saved place in an earlier revision carries over only to the page with the same image. A
+     * chapter opened from another one starts at its start or end in the [carried] layout instead.
+     */
+    private suspend fun loadChapter(chapterId: ChapterId, carried: CarriedLayout? = null): LoadedChapter {
         val db = database.await()
         val (binding, progress, revisions) = db.read { reader ->
             Triple(reader.chapterBinding(chapterId), reader.readingProgress(chapterId), reader.manifestRevisions(chapterId))
         }
         val current = revisions.lastOrNull() ?: throw ChapterUnavailableException("The library has no chapter $chapterId.")
         binding ?: throw ChapterUnavailableException("The chapter has no file.")
-        val start = progress.position?.anchor?.let { current.carry(it, revisions) }
+        val saved = progress.position
+        val start = if (carried == null) saved?.anchor?.let { current.carry(it, revisions) } else null
         val pages = documents.openPages(binding.accessReference, binding.grantReference, binding.kind == ChapterKind.Folder, indexer)
-        return LoadedChapter(chapterId, progress.generation, current, start, pages, progress.completed)
+        return LoadedChapter(
+            chapterId, progress.generation, current, start, pages, progress.completed,
+            mode = carried?.layout?.first ?: saved?.mode ?: ReadingMode.Continuous,
+            direction = carried?.layout?.second ?: saved?.direction ?: ReadingDirection.TopToBottom,
+            atEnd = carried?.atEnd == true,
+        )
     }
 
     /**
@@ -937,17 +995,25 @@ class LibraryController internal constructor(
         return all + readingHistory(LibraryState.HISTORY_LENGTH, includeHidden = false).filterNot { it.chapterId in listed }
     }
 
+    /**
+     * The edition as the library shows it. Its chapters are in the one order the library lists and
+     * reads them in: by title, counting numbers by value so 1, 1.5, 2 and 10 follow each other,
+     * then by translation, then in the order they were added. Chapters are never merged, so each
+     * translation of a chapter keeps its own entry.
+     */
     private fun LibraryReader.libraryEdition(series: SeriesRecord, edition: EditionRecord) = LibraryEdition(
         id = edition.id,
         seriesTitle = series.title,
         editionName = edition.name,
-        chapters = chapters(edition.id).map { chapter ->
+        chapters = chapters(edition.id).map { chapter -> chapter to chapterTitle(chapterBinding(chapter.id), chapter.number) }.sortedWith(
+            compareBy<Pair<ChapterRecord, String>, String>(NaturalPageOrder) { it.second }.thenBy(nullsFirst(NaturalPageOrder)) { it.first.translation },
+        ).map { (chapter, title) ->
             val current = manifestRevisions(chapter.id).last()
             val pages = current.pages
             val progress = readingProgress(chapter.id)
             LibraryChapter(
                 id = chapter.id,
-                title = chapterTitle(chapterBinding(chapter.id), chapter.number),
+                title = title,
                 pageCount = pages.size,
                 failedPages = pages.count { it.failure != null },
                 availability = Unchecked,

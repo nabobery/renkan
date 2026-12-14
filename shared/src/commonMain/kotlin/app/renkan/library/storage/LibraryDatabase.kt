@@ -74,6 +74,16 @@ interface LibraryWriter : LibraryReader {
     fun relinkChapter(relink: ChapterRelink): ChapterImportResult
 
     /**
+     * Records the sizes and orientations [chapter] found for pages of [chapterId]'s current revision
+     * that have none, as for pages added before the library kept them, keeping every identity,
+     * revision and reading state. The caller compared [chapter] with revision [expectedRevision] of
+     * the file at [expectedReference]. Only pages with the same digest are updated, and a recorded
+     * size or orientation is never replaced. Returns false, changing nothing, when the chapter is no
+     * longer bound to that file, has another current revision, or other pages.
+     */
+    fun addMissingPageDetails(chapterId: ChapterId, expectedReference: String, expectedRevision: ManifestRevisionId, chapter: LocalChapterImport): Boolean
+
+    /**
      * Stores [update] as the chapter's reading position and moves its furthest point to the
      * position when that lies farther in reading order. A furthest point in an earlier revision
      * is first carried to the same page of the current one as [ManifestRevision.carry] does, and

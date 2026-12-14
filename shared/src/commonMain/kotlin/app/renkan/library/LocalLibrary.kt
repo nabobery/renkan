@@ -50,6 +50,15 @@ interface LocalLibrary {
     /** Closes the open chapter, keeping its last settled place, and shows the library again. */
     fun closeChapter()
 
+    /**
+     * Opens the chapter after [from] in its edition's order when [forward], or the one before it,
+     * in place of [from], keeping the layout it is read in. The next chapter opens at its start and
+     * the previous one at its end. Neither saves a place or counts as read until the person moves.
+     * Does nothing unless [from] is the open chapter and has such a neighbour, so a request made
+     * for a chapter that was already left changes nothing.
+     */
+    fun openAdjacentChapter(from: ChapterId, forward: Boolean)
+
     fun setFavorite(editionId: EditionId, favorite: Boolean)
 
     fun setBookmark(chapterId: ChapterId, bookmarked: Boolean)
@@ -125,13 +134,23 @@ data class LibraryState(
     /** Whether adding, [LocalLibrary.rescan] or [LocalLibrary.relink] can start now. Asked for otherwise, they are ignored. */
     val canStartAction: Boolean get() = writable && activity == null && !savingEditionChange
 
+    /** The chapter after [chapterId] in its edition when [forward], or the one before it, or null when there is none. */
+    fun adjacentChapter(chapterId: ChapterId, forward: Boolean): LibraryChapter? {
+        val chapters = editions.firstOrNull { edition -> edition.chapters.any { it.id == chapterId } }?.chapters ?: return null
+        val index = chapters.indexOfFirst { it.id == chapterId }
+        return chapters.getOrNull(if (forward) index + 1 else index - 1)
+    }
+
     companion object {
         /** How many recently read chapters are shown. */
         const val HISTORY_LENGTH = 50
     }
 }
 
-/** [categories] are those the edition belongs to. [removedAt] is set for an edition in [LibraryState.removed]. */
+/**
+ * [categories] are those the edition belongs to. [removedAt] is set for an edition in
+ * [LibraryState.removed]. [chapters] are in the order they are read in.
+ */
 data class LibraryEdition(
     val id: EditionId,
     val seriesTitle: String,

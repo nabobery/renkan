@@ -3,6 +3,11 @@ package app.renkan.ui
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.detectDragGestures
+import androidx.compose.foundation.gestures.drag
+import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.Orientation
 import androidx.compose.foundation.gestures.rememberScrollableState
 import androidx.compose.foundation.gestures.scrollable
@@ -10,19 +15,23 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -36,17 +45,23 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.StrokeJoin
+import androidx.compose.ui.graphics.drawscope.DrawScope
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.input.key.Key
@@ -54,11 +69,17 @@ import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
 import androidx.compose.ui.input.key.type
+import androidx.compose.ui.input.pointer.PointerEventType
+import androidx.compose.ui.input.pointer.PointerType
+import androidx.compose.ui.input.pointer.isPrimaryPressed
+import androidx.compose.ui.input.pointer.positionChange
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
@@ -66,18 +87,24 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import app.renkan.library.LibraryActivity
+import app.renkan.library.storage.ReadingDirection
+import app.renkan.library.storage.ReadingMode
 import app.renkan.reader.ChapterReader
+import app.renkan.reader.PageTurn
 import app.renkan.reader.ReaderAction
 import app.renkan.reader.ReaderProblem
 import app.renkan.reader.ReaderView
 import app.renkan.reader.VisiblePage
-import kotlin.math.ceil
-import kotlin.math.floor
+import app.renkan.reader.drawnColumns
+import app.renkan.reader.drawnRows
+import kotlin.math.abs
 import kotlin.math.roundToInt
 
 /**
  * What the library offers while a chapter is open: the [activity] it runs, which [onCancel] stops,
  * and the [onRescan] and [onRelink] that a problem with the chapter can call for while [enabled].
+ * [onPreviousChapter] and [onNextChapter] open the chapters before and after it, and are null when
+ * there is none. [questionOpen] is true while the library asks something in a dialog.
  */
 class ReaderLibraryActions(
     val activity: LibraryActivity?,
@@ -85,18 +112,34 @@ class ReaderLibraryActions(
     val onRescan: () -> Unit,
     val onRelink: () -> Unit,
     val onCancel: () -> Unit,
+    val onPreviousChapter: (() -> Unit)? = null,
+    val onNextChapter: (() -> Unit)? = null,
+    val questionOpen: Boolean = false,
 )
 
 /**
- * A chapter as one column of pages. Dragging, the mouse wheel and the Page Up, Page Down, Space and
- * arrow keys move through it, and the back button or Escape returns to the library. Problems with
- * the chapter, wherever its pages are, offer what can be done about them, with [library] for the
- * actions the library takes.
+ * A chapter as one column of pages, or a page or two at a time, as chosen from the Reading mode
+ * menu, with buttons for the previous and next chapter. In a column, dragging, the mouse wheel and
+ * the Page Up, Page Down, Space and arrow keys move through it. A page at a time turns with a tap
+ * on the outer thirds, a swipe, a notch of the mouse wheel, Page Up, Page Down, Space, and the arrow
+ * keys the way the pages are read; turning past either end opens the neighbouring chapter. The
+ * back button or Escape returns to the library. Problems with the chapter, wherever its pages are,
+ * offer what can be done about them, with [library] for the actions the library takes. The pages
+ * keep the keyboard after every button, menu and dialog.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier = Modifier, library: ReaderLibraryActions? = null) {
     val view by reader.view.collectAsState()
+    val focus = remember { FocusRequester() }
+    val shown = view as? ReaderView.Showing
+    val turn: (Boolean) -> Unit = { forward ->
+        when (reader.turn(forward)) {
+            PageTurn.PastEnd -> library?.onNextChapter?.invoke()
+            PageTurn.PastStart -> library?.onPreviousChapter?.invoke()
+            else -> Unit
+        }
+    }
     Scaffold(
         modifier = modifier,
         topBar = {
@@ -104,6 +147,17 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
                 title = { Text(reader.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
                 navigationIcon = {
                     IconButton(onClick = onBack) { Icon(BackArrow, contentDescription = "Back to library") }
+                },
+                actions = {
+                    if (library != null) {
+                        IconButton(onClick = { library.onPreviousChapter?.invoke(); focus.requestFocus() }, enabled = library.onPreviousChapter != null) {
+                            Icon(PreviousChapter, contentDescription = "Previous chapter")
+                        }
+                        IconButton(onClick = { library.onNextChapter?.invoke(); focus.requestFocus() }, enabled = library.onNextChapter != null) {
+                            Icon(NextChapter, contentDescription = "Next chapter")
+                        }
+                    }
+                    if (shown != null) LayoutMenu(shown.mode, shown.direction, onChoose = reader::setLayout, onClosed = { focus.requestFocus() })
                 },
             )
         },
@@ -115,21 +169,24 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding),
         ) {
-            Pages(reader, view as? ReaderView.Showing, onBack)
+            Pages(reader, shown, focus, library?.questionOpen == true, turn, onBack)
+            val retry: () -> Unit = {
+                reader.retry()
+                focus.requestFocus()
+            }
             when (val current = view) {
                 ReaderView.Opening -> CircularProgressIndicator(Modifier.align(Alignment.Center))
                 is ReaderView.Failed -> Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
                     Message(current.message)
-                    Actions(current.actions, reader, library)
+                    Actions(current.actions, retry, library)
                 }
                 is ReaderView.Showing -> Unit
             }
-            val shown = view as? ReaderView.Showing
             Column(
                 modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp).widthIn(max = 560.dp),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
-                shown?.problem?.let { Problem(it, reader, library) }
+                shown?.problem?.let { Problem(it, retry, library) }
                 shown?.notice?.let { Bar { Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }
                 library?.activity?.let { activity ->
                     Bar {
@@ -148,21 +205,21 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
 
 /** Pages of the chapter that cannot be shown, wherever they are, and what can be done about them. */
 @Composable
-private fun Problem(problem: ReaderProblem, reader: ChapterReader, library: ReaderLibraryActions?) {
+private fun Problem(problem: ReaderProblem, retry: () -> Unit, library: ReaderLibraryActions?) {
     Bar {
         Column {
             Text(problem.message, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-            Actions(problem.actions, reader, library, inverse = true)
+            Actions(problem.actions, retry, library, inverse = true)
         }
     }
 }
 
-/** Buttons for [actions]: Retry asks [reader], and Rescan and Relink ask [library] when there is one. */
+/** Buttons for [actions]: Retry calls [retry], and Rescan and Relink ask [library] when there is one. */
 @Composable
-private fun Actions(actions: Set<ReaderAction>, reader: ChapterReader, library: ReaderLibraryActions?, inverse: Boolean = false) {
+private fun Actions(actions: Set<ReaderAction>, retry: () -> Unit, library: ReaderLibraryActions?, inverse: Boolean = false) {
     val color = if (inverse) MaterialTheme.colorScheme.inversePrimary else MaterialTheme.colorScheme.primary
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        if (ReaderAction.Retry in actions) TextButton(onClick = reader::retry) { Text("Retry", color = color) }
+        if (ReaderAction.Retry in actions) TextButton(onClick = retry) { Text("Retry", color = color) }
         if (library != null && ReaderAction.Rescan in actions) {
             TextButton(onClick = library.onRescan, enabled = library.enabled) { Text("Rescan", color = if (library.enabled) color else color.copy(alpha = 0.5f)) }
         }
@@ -184,17 +241,72 @@ private fun Bar(content: @Composable () -> Unit) {
     }
 }
 
-/** The area pages are drawn in. It reports its size to [reader] and passes the person's scrolling to it. */
+/** The Reading mode button, and the menu it opens for choosing how pages are laid out and which way they are read. */
 @Composable
-private fun Pages(reader: ChapterReader, shown: ReaderView.Showing?, onBack: () -> Unit) {
+private fun LayoutMenu(mode: ReadingMode, direction: ReadingDirection, onChoose: (ReadingMode, ReadingDirection) -> Unit, onClosed: () -> Unit) {
+    var expanded by remember { mutableStateOf(false) }
+    val close = {
+        expanded = false
+        onClosed()
+    }
+    Box {
+        IconButton(onClick = { expanded = true }) { Icon(ReadingModeIcon, contentDescription = "Reading mode") }
+        DropdownMenu(expanded = expanded, onDismissRequest = close) {
+            val pagedDirection = if (mode == ReadingMode.Continuous) ReadingDirection.RightToLeft else direction
+            for ((choice, label) in listOf(ReadingMode.Continuous to "Continuous", ReadingMode.SinglePage to "Single page", ReadingMode.TwoPages to "Two pages")) {
+                Choice(label, selected = choice == mode, enabled = true) {
+                    close()
+                    onChoose(choice, if (choice == ReadingMode.Continuous) ReadingDirection.TopToBottom else pagedDirection)
+                }
+            }
+            HorizontalDivider()
+            for ((choice, label) in listOf(ReadingDirection.RightToLeft to "Right to left", ReadingDirection.LeftToRight to "Left to right", ReadingDirection.TopToBottom to "Top to bottom")) {
+                Choice(label, selected = choice == direction, enabled = mode != ReadingMode.Continuous) {
+                    close()
+                    onChoose(mode, choice)
+                }
+            }
+        }
+    }
+}
+
+/** One choice of the Reading mode menu, marked when [selected]. */
+@Composable
+private fun Choice(label: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
+    DropdownMenuItem(
+        text = { Text(label) },
+        onClick = onClick,
+        enabled = enabled,
+        leadingIcon = { if (selected) Icon(Check, contentDescription = null) else Spacer(Modifier.size(24.dp)) },
+        modifier = Modifier.semantics { this.selected = selected },
+    )
+}
+
+/**
+ * The area pages are drawn in. It reports its size to [reader], and passes the person's scrolling
+ * to it in a column, or their page turns to [turn] a page at a time. It takes the keyboard through
+ * [focus] when it appears and whenever a question the library asked closes.
+ */
+@Composable
+private fun Pages(
+    reader: ChapterReader,
+    shown: ReaderView.Showing?,
+    focus: FocusRequester,
+    questionOpen: Boolean,
+    turn: (forward: Boolean) -> Unit,
+    onBack: () -> Unit,
+) {
     // Reversed, so a positive delta moves towards the end of the chapter, as in a vertical scroll.
     val scrolling = rememberScrollableState { delta -> reader.scrollBy(delta) }
-    val focus = remember { FocusRequester() }
     LaunchedEffect(scrolling) {
         snapshotFlow { scrolling.isScrollInProgress }.collect { inProgress -> if (!inProgress) reader.settle() }
     }
-    LaunchedEffect(focus) { focus.requestFocus() }
+    LaunchedEffect(focus, questionOpen) { if (!questionOpen) focus.requestFocus() }
     val viewHeight = remember { mutableIntStateOf(0) }
+    val paged = shown != null && shown.mode != ReadingMode.Continuous
+    val direction = shown?.direction ?: ReadingDirection.TopToBottom
+    val swipeDistance = with(LocalDensity.current) { SWIPE_DISTANCE.toPx() }
+    val latestTurn by rememberUpdatedState(turn)
     Box(
         Modifier
             .fillMaxSize()
@@ -204,20 +316,30 @@ private fun Pages(reader: ChapterReader, shown: ReaderView.Showing?, onBack: () 
                 viewHeight.intValue = it.height
                 reader.setViewport(it.width, it.height)
             }
-            .scrollable(scrolling, Orientation.Vertical, reverseDirection = true)
+            .then(
+                if (paged) {
+                    Modifier.pageTurns(direction, swipeDistance) { latestTurn(it) }
+                } else {
+                    Modifier.scrollable(scrolling, Orientation.Vertical, reverseDirection = true).mouseDrags(reader)
+                },
+            )
             .focusRequester(focus)
             .onKeyEvent { event ->
                 if (event.type != KeyEventType.KeyDown) return@onKeyEvent false
+                if (event.key == Key.Escape) {
+                    onBack()
+                    return@onKeyEvent true
+                }
+                if (paged) {
+                    turn(direction.turnsForward(event.key) ?: return@onKeyEvent false)
+                    return@onKeyEvent true
+                }
                 val height = viewHeight.intValue
                 val step = when (event.key) {
                     Key.PageDown, Key.Spacebar -> height * 0.9f
                     Key.PageUp -> -height * 0.9f
                     Key.DirectionDown -> height * 0.1f
                     Key.DirectionUp -> -height * 0.1f
-                    Key.Escape -> {
-                        onBack()
-                        return@onKeyEvent true
-                    }
                     else -> return@onKeyEvent false
                 }
                 reader.scrollBy(step)
@@ -228,27 +350,153 @@ private fun Pages(reader: ChapterReader, shown: ReaderView.Showing?, onBack: () 
     ) {
         val pages = shown?.pages.orEmpty()
         Canvas(Modifier.fillMaxSize()) {
-            val width = size.width.roundToInt()
-            for (page in pages) {
-                for (tile in page.tiles) {
-                    val top = floor(page.top + tile.top)
-                    val bottom = ceil(page.top + tile.top + tile.height)
-                    drawImage(
-                        image = tile.image,
-                        dstOffset = IntOffset(0, top.toInt()),
-                        dstSize = IntSize(width, (bottom - top).toInt()),
-                        filterQuality = FilterQuality.Medium,
-                    )
-                }
-            }
+            drawPages(pages)
             shown?.let { reader.drawn(it.frame) }
         }
         val density = LocalDensity.current
         for (page in pages) {
             val top = maxOf(page.top, 0f)
-            val bottom = minOf(page.top + page.height, viewHeight.intValue.toFloat())
+            val bottom = minOf(page.bottom, viewHeight.intValue.toFloat())
             if (bottom <= top) continue
-            PageLabel(page, Modifier.offset { IntOffset(0, top.roundToInt()) }.height(with(density) { (bottom - top).toDp() }))
+            // Placed from the view's physical top left, as the pages are drawn, whichever way the interface reads.
+            val placed = Modifier
+                .align(AbsoluteAlignment.TopLeft)
+                .absoluteOffset { IntOffset(page.left.roundToInt(), top.roundToInt()) }
+                .height(with(density) { (bottom - top).toDp() })
+            PageLabel(page, page.width?.let { width -> placed.width(with(density) { width.toDp() }) } ?: placed.fillMaxWidth())
+        }
+    }
+}
+
+/**
+ * Moves the column of [reader] with the mouse while its primary button drags it, which scrolling
+ * leaves to touch, and settles once the button is released.
+ */
+private fun Modifier.mouseDrags(reader: ChapterReader): Modifier = pointerInput(reader) {
+    awaitEachGesture {
+        val down = awaitFirstDown()
+        if (down.type != PointerType.Mouse || !currentEvent.buttons.isPrimaryPressed) return@awaitEachGesture
+        var moved = false
+        try {
+            drag(down.id) { change ->
+                val delta = change.positionChange().y
+                change.consume()
+                if (delta != 0f) {
+                    // Dragging the pages up brings later pages into view.
+                    reader.scrollBy(-delta)
+                    moved = true
+                }
+            }
+        } finally {
+            if (moved) reader.settle()
+        }
+    }
+}
+
+/** Whether [key] turns forward, or back, through pages read in this direction, or null when it does not turn them. */
+private fun ReadingDirection.turnsForward(key: Key): Boolean? = when (key) {
+    Key.PageDown, Key.Spacebar, Key.DirectionDown -> true
+    Key.PageUp, Key.DirectionUp -> false
+    Key.DirectionLeft -> when (this) {
+        ReadingDirection.RightToLeft -> true
+        ReadingDirection.LeftToRight -> false
+        ReadingDirection.TopToBottom -> null
+    }
+    Key.DirectionRight -> when (this) {
+        ReadingDirection.RightToLeft -> false
+        ReadingDirection.LeftToRight -> true
+        ReadingDirection.TopToBottom -> null
+    }
+    else -> null
+}
+
+/**
+ * Turns pages read in [direction] with [turn]: a tap on the third of the view that the next page
+ * comes from turns forward and one on the opposite third turns back, a swipe of at least
+ * [swipeDistance] pixels brings the next or previous page in, and the mouse wheel turns once a
+ * whole notch has gathered, then rests for [WHEEL_REST_MILLIS] so one flick turns one page.
+ */
+private fun Modifier.pageTurns(direction: ReadingDirection, swipeDistance: Float, turn: (forward: Boolean) -> Unit): Modifier = this
+    .pointerInput(direction) {
+        detectTapGestures { position ->
+            val (along, length) = if (direction == ReadingDirection.TopToBottom) position.y to size.height else position.x to size.width
+            val third = when {
+                along < length / 3f -> -1
+                along > length * 2f / 3f -> 1
+                else -> return@detectTapGestures
+            }
+            // The next page comes from the left when reading right to left, and from the right or below otherwise.
+            turn(if (direction == ReadingDirection.RightToLeft) third < 0 else third > 0)
+        }
+    }
+    .pointerInput(direction) {
+        var dragged = Offset.Zero
+        detectDragGestures(
+            onDragStart = { dragged = Offset.Zero },
+            onDrag = { change, amount ->
+                change.consume()
+                dragged += amount
+            },
+            onDragEnd = {
+                val along = when (direction) {
+                    ReadingDirection.RightToLeft -> dragged.x
+                    ReadingDirection.LeftToRight -> -dragged.x
+                    ReadingDirection.TopToBottom -> -dragged.y
+                }
+                if (abs(along) >= swipeDistance) turn(along > 0)
+            },
+        )
+    }
+    .pointerInput(direction) {
+        awaitPointerEventScope {
+            var gathered = 0f
+            var restUntil = Long.MIN_VALUE
+            while (true) {
+                val event = awaitPointerEvent()
+                if (event.type != PointerEventType.Scroll) continue
+                val change = event.changes.first()
+                val delta = change.scrollDelta
+                change.consume()
+                if (change.uptimeMillis < restUntil) {
+                    gathered = 0f
+                    continue
+                }
+                gathered += when (direction) {
+                    ReadingDirection.TopToBottom -> delta.y
+                    ReadingDirection.LeftToRight -> delta.y + delta.x
+                    ReadingDirection.RightToLeft -> delta.y - delta.x
+                }
+                if (abs(gathered) >= 1f) {
+                    turn(gathered > 0)
+                    gathered = 0f
+                    restUntil = change.uptimeMillis + WHEEL_REST_MILLIS
+                }
+            }
+        }
+    }
+
+/** How far a swipe must go to turn a page. */
+private val SWIPE_DISTANCE = 48.dp
+
+/** How long the mouse wheel rests after it turned a page. */
+private const val WHEEL_REST_MILLIS = 300L
+
+/** Draws the decoded bands of [pages] on the whole view rows and columns [drawnRows] and [drawnColumns] give. */
+internal fun DrawScope.drawPages(pages: List<VisiblePage>) {
+    for (page in pages) {
+        val columns = page.drawnColumns(size.width.toInt())
+        if (columns.isEmpty()) continue
+        val left = columns.first
+        val right = columns.last + 1
+        for (tile in page.tiles) {
+            val rows = page.drawnRows(tile)
+            if (rows.isEmpty() || rows.last < 0 || rows.first >= size.height) continue
+            drawImage(
+                image = tile.image,
+                dstOffset = IntOffset(left, rows.first),
+                dstSize = IntSize(right - left, rows.last + 1 - rows.first),
+                filterQuality = FilterQuality.Medium,
+            )
         }
     }
 }
@@ -276,6 +524,27 @@ private fun Message(text: String, modifier: Modifier = Modifier) {
         modifier = modifier.widthIn(max = 420.dp).padding(24.dp),
     )
 }
+
+/** A line icon drawn from [pathData] on a 24 × 24 grid. */
+private fun lineIcon(name: String, pathData: String): ImageVector =
+    ImageVector.Builder(name = name, defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f)
+        .addPath(
+            pathData = addPathNodes(pathData),
+            stroke = SolidColor(androidx.compose.ui.graphics.Color.Black),
+            strokeLineWidth = 2f,
+            strokeLineCap = StrokeCap.Round,
+            strokeLineJoin = StrokeJoin.Round,
+        )
+        .build()
+
+private val PreviousChapter: ImageVector by lazy { lineIcon("PreviousChapter", "M6 5V19M18 5L10 12L18 19") }
+
+private val NextChapter: ImageVector by lazy { lineIcon("NextChapter", "M18 5V19M6 5L14 12L6 19") }
+
+/** An open book. */
+private val ReadingModeIcon: ImageVector by lazy { lineIcon("ReadingMode", "M12 6.5C10 5 7 4.5 3 5V18.5C7 18 10 18.5 12 20C14 18.5 17 18 21 18.5V5C17 4.5 14 5 12 6.5ZM12 6.5V20") }
+
+private val Check: ImageVector by lazy { lineIcon("Check", "M5 12.5L10 17.5L19 7") }
 
 private val BackArrow: ImageVector by lazy {
     ImageVector.Builder(name = "BackArrow", defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f)

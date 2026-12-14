@@ -33,7 +33,7 @@ object ReadingPositionChild {
             chapterId,
             generation = 0,
             revisionId = revision.id,
-            position = ReadingPosition(PageAnchor(revision.pages.last().id, OFFSET), ReadingMode.Continuous, ReadingDirection.TopToBottom),
+            position = ReadingPosition(PageAnchor(revision.pages.last().id, OFFSET), ReadingMode.TwoPages, ReadingDirection.RightToLeft),
             readAt = READ_AT,
         )
         val generation = db.read { it.readingProgress(chapterId) }.generation

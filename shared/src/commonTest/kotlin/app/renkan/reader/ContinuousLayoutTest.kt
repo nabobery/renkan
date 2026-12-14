@@ -62,4 +62,22 @@ class ContinuousLayoutTest {
 
         assertEquals(900.0, unknown.height(0))
     }
+
+    @Test
+    fun pageThinnerThanARowTakesOneSoItsNeighboursStillMeetIt() {
+        // A 30,000 × 10 page between two 1,024 × 1,536 pages would be 0.3 pixels high in a 900 pixel wide view.
+        val thin = ContinuousLayout(900, 900, listOf(1.5, 10.0 / 30_000, 1.5, 1e-9))
+
+        assertEquals(listOf(1_350.0, 1.0, 1_350.0, 1.0), (0..3).map(thin::height))
+        assertEquals(listOf(0.0, 1_350.0, 1_351.0, 2_701.0), (0..3).map(thin::top))
+        assertEquals(2_702.0, thin.contentHeight)
+        assertEquals(1_802.0, thin.maxScroll)
+        assertEquals(1..1, thin.pagesBetween(1_350.0, 1_351.0))
+        assertEquals(0..2, thin.pagesBetween(1_000.0, 1_900.0))
+        for (scroll in listOf(1_349.75, 1_350.0, 1_350.25, 1_350.5, 1_350.75, 1_351.0, 1_801.5)) {
+            assertEquals(scroll, thin.scrollFor(thin.anchorAt(scroll)), "At $scroll")
+        }
+        assertEquals(LayoutAnchor(1, 0.5), thin.anchorAt(1_350.5))
+        assertEquals(LayoutAnchor(3, 0.0), thin.anchorAt(thin.contentHeight - 1))
+    }
 }
