@@ -6,6 +6,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.time.Instant
 
 class LibraryMigrationTest {
 
@@ -119,7 +120,7 @@ class LibraryMigrationTest {
             assertEquals(ReadingProgress(ChapterId("c1"), 0, null, null, null), db.read { it.readingProgress(ChapterId("c1")) })
         }
         withRawConnection(path) { connection ->
-            assertEquals(5, connection.long("PRAGMA user_version"))
+            assertEquals(6, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM reading_progress"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -173,7 +174,7 @@ class LibraryMigrationTest {
 
         withLibrary(path) { db -> assertEquals(expected, db.read { it.readingProgress(chapterId) }) }
         withRawConnection(path) { connection ->
-            assertEquals(5, connection.long("PRAGMA user_version"))
+            assertEquals(6, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM chapter_completion"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -184,13 +185,103 @@ class LibraryMigrationTest {
         }
     }
 
+    /** What version 5 of the app added to version 4. Kept verbatim so upgrades can be tested. */
+    private val version5 = version4.dropLast(1) + listOf(
+        """CREATE TABLE chapter_completion (
+                chapter_id TEXT NOT NULL REFERENCES chapter (id),
+                generation INTEGER NOT NULL CHECK (generation >= 0),
+                manifest_revision_id TEXT NOT NULL REFERENCES manifest_revision (id),
+                PRIMARY KEY (chapter_id, generation)
+            ) STRICT""",
+        "CREATE INDEX chapter_completion_revision ON chapter_completion (manifest_revision_id)",
+        "PRAGMA user_version = 5",
+    )
+
+    /**
+     * Two translations of 42 read to their end, B with its place on its second page, and 41 read
+     * before and started over since, with grants for every chapter file.
+     */
+    private val version5Rows = listOf(
+        "INSERT INTO series VALUES ('s1', 'Standard series', NULL, NULL)",
+        "INSERT INTO edition VALUES ('e1', 's1', 'Standard')",
+        "INSERT INTO chapter VALUES ('c41', 'e1', '41', NULL), ('c42a', 'e1', '42', 'A'), ('c42b', 'e1', '42', 'B')",
+        "INSERT INTO manifest_revision VALUES ('r41', 'c41', 1, NULL), ('r42a', 'c42a', 1, NULL), ('r42b', 'c42b', 1, '2020-01-01')",
+        """INSERT INTO page (id, manifest_revision_id, ordinal, entry_name, source_ordinal, content_sha256, failure, width, height, byte_count) VALUES
+            ('p41', 'r41', 0, '1.png', 0, '${"1".repeat(64)}', NULL, 800, 1200, 100),
+            ('p42a1', 'r42a', 0, '1.png', 0, '${"2".repeat(64)}', NULL, 800, 1200, 100),
+            ('p42a2', 'r42a', 1, '2.png', 1, '${"3".repeat(64)}', NULL, 800, 1200, 100),
+            ('p42b1', 'r42b', 0, '1.png', 0, '${"4".repeat(64)}', NULL, 800, 1200, 100),
+            ('p42b2', 'r42b', 1, '2.png', 1, NULL, 'damaged_image', NULL, NULL, NULL)""",
+        """INSERT INTO local_file_binding VALUES
+            ('b0', 'local/Standard', 'e1', NULL, NULL, NULL, NULL, NULL),
+            ('b41', 'local/Standard/Ch. 41.cbz', NULL, 'c41', 1600000000000, 'grant:1', 'Ch. 41.cbz', 'archive'),
+            ('b42a', 'local/Standard/Ch. 42 A', NULL, 'c42a', NULL, 'grant:1', 'Ch. 42 A', 'folder'),
+            ('b42b', 'local/Standard/Ch. 42 B.cbz', NULL, 'c42b', 1600000000001, 'grant:2', 'Ch. 42 B.cbz', 'archive')""",
+        """INSERT INTO reading_progress VALUES
+            ('c42a', 0, 'r42a', 'p42a2', 0.5, 'continuous', 'top_to_bottom', 'p42a2', 0.75),
+            ('c42b', 0, 'r42b', 'p42b2', 0.25, 'continuous', 'top_to_bottom', 'p42b2', 0.25),
+            ('c41', 1, NULL, NULL, NULL, NULL, NULL, NULL, NULL)""",
+        "INSERT INTO chapter_completion VALUES ('c42a', 0, 'r42a'), ('c42b', 0, 'r42b'), ('c41', 0, 'r41')",
+    )
+
+    /** Every column version 5 had, row by row, in a stable order. */
+    private fun version5Columns(path: String): List<String> = withRawConnection(path) { connection ->
+        listOf(
+            "SELECT * FROM series ORDER BY id",
+            "SELECT id, series_id, name FROM edition ORDER BY id",
+            "SELECT * FROM chapter ORDER BY id",
+            "SELECT * FROM manifest_revision ORDER BY id",
+            "SELECT * FROM page ORDER BY id",
+            "SELECT * FROM local_file_binding ORDER BY id",
+            "SELECT * FROM reading_progress ORDER BY chapter_id",
+            "SELECT * FROM chapter_completion ORDER BY chapter_id, generation",
+        ).flatMap { sql -> listOf(sql) + connection.rows(sql) }
+    }
+
+    @Test
+    fun version5LibraryIsUpgradedKeepingProgressCompletionsAndGrantsWithoutInventingHistory() = libraryTest { path ->
+        rawExecute(path, *(version5 + version5Rows).toTypedArray())
+        val before = version5Columns(path)
+
+        withLibrary(path) { db ->
+            db.read { reader ->
+                assertEquals(true, reader.readingProgress(ChapterId("c42a")).completed)
+                val b = reader.readingProgress(ChapterId("c42b"))
+                assertEquals(true, b.completed)
+                assertEquals(PageAnchor(PageId("p42b2"), 0.25), b.position?.anchor)
+                assertEquals(ReadingProgress(ChapterId("c41"), 1, null, null, null, completed = false), reader.readingProgress(ChapterId("c41")))
+                assertEquals(emptyList(), reader.readingHistory(limit = 10))
+                assertEquals(emptyList(), reader.categories())
+                assertEquals(listOf(false), reader.editions(SeriesId("s1")).map { it.favorite })
+                assertEquals(listOf(null), reader.editions(SeriesId("s1")).map { it.removedAt })
+                assertEquals(false, reader.isBookmarked(ChapterId("c42b")))
+            }
+        }
+
+        assertEquals(before, version5Columns(path))
+        withRawConnection(path) { connection ->
+            assertEquals(6, connection.long("PRAGMA user_version"))
+            assertEquals(0, connection.long("SELECT count(*) FROM reading_history"))
+            assertEquals(0, connection.long("SELECT count(*) FROM chapter_bookmark"))
+            assertEquals(0, connection.long("SELECT count(*) FROM edition_category"))
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+
+        val readAt = Instant.fromEpochMilliseconds(1_700_000_000_000)
+        withLibrary(path) { db ->
+            val position = ReadingPosition(PageAnchor(PageId("p42a1"), 0.5), ReadingMode.Continuous, ReadingDirection.TopToBottom)
+            db.write { it.saveReadingPosition(ReadingPositionUpdate(ChapterId("c42a"), 0, ManifestRevisionId("r42a"), position, readAt = readAt)) }
+            assertEquals(listOf(ReadingHistoryEntry(ChapterId("c42a"), readAt)), db.read { it.readingHistory(limit = 10) })
+        }
+    }
+
     @Test
     fun version1LibraryIsUpgradedKeepingEveryRowAndIdentity() = libraryTest { path ->
         createVersion1(path)
 
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
 
-        withRawConnection(path) { connection -> assertEquals(5, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(6, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
     }

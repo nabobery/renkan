@@ -149,6 +149,9 @@ class ReaderSession internal constructor(
     /** Saving stopped because the library holds other pages or progress started over. */
     private var stale = false
 
+    /** The latest generation the library reported for this chapter, which a session opened in an earlier one is behind. */
+    private var libraryGeneration = -1L
+
     /** Whether the frame numbered [frame] draws the end of the chapter, as [ReaderSession] describes. */
     private var endShown = false
 
@@ -352,6 +355,21 @@ class ReaderSession internal constructor(
     fun markChanged() = stopSaving(CHANGED)
 
     /**
+     * The library's reading progress for this chapter is now in [generation]. When the session
+     * opened an earlier one, or opens one later, it stops saving with its own notice, apart from
+     * [markChanged]. Returns whether it stopped.
+     */
+    internal fun markReset(generation: Long): Boolean {
+        val reset = synchronized(lock) {
+            if (generation > libraryGeneration) libraryGeneration = generation
+            val opened = chapter ?: return false
+            opened.generation < libraryGeneration
+        }
+        if (reset) stopSaving(RESET)
+        return reset
+    }
+
+    /**
      * Stops reading pages, takes the bands off the view, waits for decoding in progress, including
      * that of pages that already left the view, saves the last settled place, sending it once more
      * when saving it failed, even while closing, and releases everything the session holds. Waits
@@ -419,6 +437,11 @@ class ReaderSession internal constructor(
                 return
             }
             chapter = loaded
+            if (loaded.generation < libraryGeneration) {
+                saving = false
+                notice = RESET
+                stale = true
+            }
             completion = ChapterCompletion(loaded.revision.pages.size, loaded.completed).also { completion ->
                 loaded.revision.pages.forEachIndexed { index, page -> if (page.cannotBeShown() != null) completion.onFailed(index, completion.attempt(index)) }
             }

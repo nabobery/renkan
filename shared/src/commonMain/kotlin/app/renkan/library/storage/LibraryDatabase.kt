@@ -8,6 +8,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
+import kotlin.time.Instant
 
 interface LibraryReader {
     /** All series in the order they were added. */
@@ -25,6 +26,21 @@ interface LibraryReader {
 
     /** What the library remembers of reading [chapterId], with generation 0 and nothing else for an unread chapter. */
     fun readingProgress(chapterId: ChapterId): ReadingProgress
+
+    /** Every category in the order it was created. */
+    fun categories(): List<CategoryRecord>
+
+    /** The categories [editionId] belongs to, in the order they were created. */
+    fun categoriesOf(editionId: EditionId): List<CategoryId>
+
+    fun isBookmarked(chapterId: ChapterId): Boolean
+
+    /**
+     * Up to [limit] chapters of editions in the library, removed ones left out, with the last time
+     * each was read, the most recent first. Unless [includeHidden], chapters of editions in a hidden
+     * category are left out before the limit applies.
+     */
+    fun readingHistory(limit: Int, includeHidden: Boolean = true): List<ReadingHistoryEntry>
 }
 
 interface LibraryWriter : LibraryReader {
@@ -78,8 +94,57 @@ interface LibraryWriter : LibraryReader {
      * completion. Completions of earlier generations are kept. Returns the progress afterwards.
      *
      * @throws ReadingStateResetException when the chapter's generation is not [expectedGeneration].
+     * @throws LibraryStaleStateException when [expectedRevision] is given and is not the chapter's
+     *   current revision. Nothing is stored then.
      */
-    fun resetReading(chapterId: ChapterId, expectedGeneration: Long): ReadingProgress
+    fun resetReading(chapterId: ChapterId, expectedGeneration: Long, expectedRevision: ManifestRevisionId? = null): ReadingProgress
+
+    /**
+     * Records [chapterId] as read in [expectedGeneration] and [expectedRevision], as the person
+     * said, keeping its position and furthest point and adding nothing to its history. Returns the
+     * progress afterwards.
+     *
+     * @throws ReadingStateResetException when the chapter's generation is not [expectedGeneration].
+     * @throws LibraryStaleStateException when the chapter's current revision is not
+     *   [expectedRevision]. Nothing is stored then.
+     */
+    fun markRead(chapterId: ChapterId, expectedRevision: ManifestRevisionId, expectedGeneration: Long): ReadingProgress
+
+    /** @throws LibraryStaleStateException when the library has no edition [editionId]. */
+    fun setFavorite(editionId: EditionId, favorite: Boolean)
+
+    /** @throws LibraryStaleStateException when the library has no chapter [chapterId]. */
+    fun setBookmark(chapterId: ChapterId, bookmarked: Boolean)
+
+    /**
+     * Takes [editionId] out of the library at [removedAt]. Its chapters, files, bindings, grants,
+     * reading state and history stay, so [restoreEdition] or importing its files again brings it
+     * back with the same identities.
+     *
+     * @throws LibraryStaleStateException when the edition does not exist or is already removed.
+     */
+    fun removeEdition(editionId: EditionId, removedAt: Instant)
+
+    /** @throws LibraryStaleStateException when [editionId] does not exist or is not removed. */
+    fun restoreEdition(editionId: EditionId)
+
+    /**
+     * Adds a category named [name] with surrounding spaces trimmed.
+     *
+     * @throws CategoryNameTakenException when another category has that name, ignoring the case of ASCII letters.
+     */
+    fun createCategory(name: String): CategoryId
+
+    /** @throws CategoryNameTakenException when another category has that name, ignoring the case of ASCII letters. */
+    fun renameCategory(categoryId: CategoryId, name: String)
+
+    fun setCategoryHidden(categoryId: CategoryId, hidden: Boolean)
+
+    /** Deletes the category and its memberships. Its editions stay in the library. */
+    fun deleteCategory(categoryId: CategoryId)
+
+    /** @throws LibraryStaleStateException when the edition or the category does not exist. */
+    fun setCategoryMembership(editionId: EditionId, categoryId: CategoryId, member: Boolean)
 }
 
 /**

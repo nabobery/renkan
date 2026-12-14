@@ -1,5 +1,6 @@
 package app.renkan.library.storage
 
+import kotlin.time.Instant
 import kotlinx.coroutines.runBlocking
 
 /**
@@ -19,6 +20,9 @@ object ReadingPositionChild {
     /** The position the child saves: a quarter into the last page. */
     const val OFFSET = 0.25
 
+    /** When the child's saves say the chapter was read, later than any time the test itself records. */
+    val READ_AT: Instant = Instant.fromEpochMilliseconds(4_000_000_000_000)
+
     @JvmStatic
     fun main(args: Array<String>): Unit = runBlocking {
         val (scenario, path) = args
@@ -30,6 +34,7 @@ object ReadingPositionChild {
             generation = 0,
             revisionId = revision.id,
             position = ReadingPosition(PageAnchor(revision.pages.last().id, OFFSET), ReadingMode.Continuous, ReadingDirection.TopToBottom),
+            readAt = READ_AT,
         )
         val generation = db.read { it.readingProgress(chapterId) }.generation
         val completion = update.copy(generation = generation, completed = true)

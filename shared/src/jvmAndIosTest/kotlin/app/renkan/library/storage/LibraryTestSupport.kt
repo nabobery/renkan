@@ -98,6 +98,15 @@ fun SQLiteConnection.texts(sql: String): List<String> = prepare(sql).use { state
     buildList { while (statement.step()) add(statement.getText(0)) }
 }
 
+/** Every row [sql] returns, each as its columns' text joined by `|`, with `NULL` for a null. */
+fun SQLiteConnection.rows(sql: String): List<String> = prepare(sql).use { statement ->
+    buildList {
+        while (statement.step()) {
+            add((0 until statement.getColumnCount()).joinToString("|") { if (statement.isNull(it)) "NULL" else statement.getText(it) })
+        }
+    }
+}
+
 fun SQLiteConnection.long(sql: String): Long = prepare(sql).use { statement ->
     check(statement.step()) { "No result for $sql" }
     statement.getLong(0)

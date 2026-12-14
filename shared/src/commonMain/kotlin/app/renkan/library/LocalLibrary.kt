@@ -1,13 +1,24 @@
 package app.renkan.library
 
+import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.ManifestRevisionId
 import app.renkan.reader.ChapterReader
 import kotlinx.coroutines.flow.StateFlow
+import kotlin.time.Instant
 
 /**
  * The library on this device as the interface shows it, with the actions of a platform that can
- * choose local files. One action runs at a time. An action started while another runs is ignored.
+ * choose local files. One action runs at a time. An action started while another runs, or while a
+ * removal or restore is being saved, is ignored, so [LibraryState.canStartAction] says when one can
+ * start.
+ *
+ * Changes that organize the library, such as favorites, categories, bookmarks and read marks, run
+ * one after another in the order they were asked for, alongside any running action, and the
+ * library shows each once it is saved. A change that cannot be saved says why in
+ * [LibraryState.notice]. What a change says while an action runs is shown with the action's own
+ * notice once it ends.
  */
 interface LocalLibrary {
     val state: StateFlow<LibraryState>
@@ -38,12 +49,65 @@ interface LocalLibrary {
 
     /** Closes the open chapter, keeping its last settled place, and shows the library again. */
     fun closeChapter()
+
+    fun setFavorite(editionId: EditionId, favorite: Boolean)
+
+    fun setBookmark(chapterId: ChapterId, bookmarked: Boolean)
+
+    /**
+     * Records [chapter], as the library showed it, as read, keeping its place, without adding it to
+     * the reading history. Refused with a notice when the chapter's pages were replaced or its
+     * progress started over since then, and the library is left as it is.
+     */
+    fun markRead(chapter: LibraryChapter)
+
+    /**
+     * Starts reading [chapter], as the library showed it, over: its place, furthest point and read
+     * mark are cleared, and its bookmark, history and earlier reads are kept. Refused with a notice
+     * when the chapter's pages were replaced or its progress started over since then. A chapter open
+     * for reading stops saving its place and says why.
+     */
+    fun markUnread(chapter: LibraryChapter)
+
+    /**
+     * Takes the edition out of the library without touching its files. Its access to them, its
+     * chapters' identities and its reading data are kept, so [restoreEdition], or adding its files
+     * again, brings it back. Refused while an action runs.
+     */
+    fun removeEdition(editionId: EditionId)
+
+    /** Brings back an edition from [LibraryState.removed]. Refused while an action runs. */
+    fun restoreEdition(editionId: EditionId)
+
+    fun createCategory(name: String)
+
+    fun renameCategory(categoryId: CategoryId, name: String)
+
+    /**
+     * An edition in a hidden category is left out of [LibraryFilter.All], [LibraryFilter.Favorites]
+     * and the default recent history, and listed when any category it belongs to is chosen. See
+     * [editionsFor] and [historyFor].
+     */
+    fun setCategoryHidden(categoryId: CategoryId, hidden: Boolean)
+
+    /** Deletes the category. Its editions stay in the library. */
+    fun deleteCategory(categoryId: CategoryId)
+
+    fun setCategoryMember(editionId: EditionId, categoryId: CategoryId, member: Boolean)
 }
 
 /**
  * [loaded] is false until the library was first read. [writable] is false when the library could
  * not be opened, and then no action can start. [activity] is the running action, and [question] a
- * decision it waits for. [notice] describes how the last action ended.
+ * decision it waits for. [notice] describes how the last action or change ended, followed by what
+ * changes made while an action ran said, and [undoableRemoval] is the edition a removal it
+ * describes took out, which [LocalLibrary.restoreEdition] brings back. [savingEditionChange] is
+ * true from when a removal or restore is accepted until the last one accepted is shown.
+ *
+ * [editions] are the editions in the library, including those of hidden categories, and [removed]
+ * those taken out of it, the most recently removed first. [history] lists chapters of [editions]
+ * by when they were last read, the most recent first: at least the [HISTORY_LENGTH] most recent,
+ * and the [HISTORY_LENGTH] most recent outside hidden categories. [historyFor] chooses those shown.
  */
 data class LibraryState(
     val loaded: Boolean = false,
@@ -52,18 +116,37 @@ data class LibraryState(
     val activity: LibraryActivity? = null,
     val question: LibraryQuestion? = null,
     val notice: String? = null,
-)
+    val removed: List<LibraryEdition> = emptyList(),
+    val categories: List<LibraryCategory> = emptyList(),
+    val history: List<LibraryHistoryEntry> = emptyList(),
+    val undoableRemoval: EditionId? = null,
+    val savingEditionChange: Boolean = false,
+) {
+    /** Whether adding, [LocalLibrary.rescan] or [LocalLibrary.relink] can start now. Asked for otherwise, they are ignored. */
+    val canStartAction: Boolean get() = writable && activity == null && !savingEditionChange
 
+    companion object {
+        /** How many recently read chapters are shown. */
+        const val HISTORY_LENGTH = 50
+    }
+}
+
+/** [categories] are those the edition belongs to. [removedAt] is set for an edition in [LibraryState.removed]. */
 data class LibraryEdition(
     val id: EditionId,
     val seriesTitle: String,
     val editionName: String?,
     val chapters: List<LibraryChapter>,
+    val favorite: Boolean = false,
+    val categories: Set<CategoryId> = emptySet(),
+    val removedAt: Instant? = null,
 )
 
 /**
  * [failedPages] counts pages of the current revision that cannot be shown. [read] says the chapter
- * was read to its end since its reading progress last started over.
+ * was read to its end since its reading progress last started over, and [started] that it has a
+ * saved place. [revision] is the chapter's current set of pages, and [generation] counts how often
+ * its progress started over, so a mark made from this listing is refused once either is out of date.
  */
 data class LibraryChapter(
     val id: ChapterId,
@@ -72,6 +155,22 @@ data class LibraryChapter(
     val failedPages: Int,
     val availability: ChapterAvailability,
     val read: Boolean = false,
+    val bookmarked: Boolean = false,
+    val started: Boolean = false,
+    val generation: Long = 0,
+    val revision: ManifestRevisionId,
+)
+
+data class LibraryCategory(val id: CategoryId, val name: String, val hidden: Boolean)
+
+/** The last time [chapterId] of [editionId] was read, with the titles to show for it. */
+data class LibraryHistoryEntry(
+    val chapterId: ChapterId,
+    val editionId: EditionId,
+    val chapterTitle: String,
+    val seriesTitle: String,
+    val editionName: String?,
+    val readAt: Instant,
 )
 
 enum class ChapterAvailability {

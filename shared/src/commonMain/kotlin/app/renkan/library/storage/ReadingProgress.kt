@@ -1,5 +1,8 @@
 package app.renkan.library.storage
 
+import kotlin.time.Clock
+import kotlin.time.Instant
+
 /** How pages are laid out while reading. [code] is the stored form. */
 enum class ReadingMode(internal val code: String) {
     /** Pages follow one another in a single scrolling column. */
@@ -61,7 +64,8 @@ data class ReadingProgress(
  * pages of that revision. The library keeps the furthest of [furthest], [position] and the
  * furthest point it held, so a session that reads back and forth between saves loses neither.
  * [completed] records that the session read the chapter to its end. An update without it never
- * takes a completion away.
+ * takes a completion away. [readAt] is when the person was reading, which the chapter's history
+ * keeps unless it already holds a later time.
  */
 data class ReadingPositionUpdate(
     val chapterId: ChapterId,
@@ -70,6 +74,7 @@ data class ReadingPositionUpdate(
     val position: ReadingPosition,
     val furthest: PageAnchor = position.anchor,
     val completed: Boolean = false,
+    val readAt: Instant = Clock.System.now(),
 )
 
 /**

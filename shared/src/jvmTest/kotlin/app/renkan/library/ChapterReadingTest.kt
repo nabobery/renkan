@@ -16,6 +16,9 @@ import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.PageReference
 import app.renkan.library.storage.ReadingProgress
+import app.renkan.library.storage.long
+import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.withRawConnection
 import app.renkan.reader.ChapterReader
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
@@ -461,6 +464,27 @@ class ChapterReadingTest {
     }
 
     @Test
+    fun openChapterKeepsSavingItsPlaceWhenItsPagesCannotBeCheckedAfterAnAction() = fixture {
+        add(archive("Chapter.cbz", 1, 2, 3))
+        val reader = open()
+        reader.drawn()
+
+        rawExecute(databasePath, "ALTER TABLE manifest_revision RENAME TO manifest_revision_away")
+        try {
+            rescanAccepting()
+        } finally {
+            rawExecute(databasePath, "ALTER TABLE manifest_revision_away RENAME TO manifest_revision")
+        }
+        val unchecked = reader.view.value as ReaderView.Showing
+        reader.scrollBy(900f)
+        reader.settle()
+        close()
+
+        assertNull(unchecked.notice)
+        assertEquals(0.5, assertNotNull(progress().position).anchor.offset)
+    }
+
+    @Test
     fun progressStartedOverWhileTheChapterIsOpenStopsSavingWithItsOwnNoticeAndCompletesNothing() = fixture {
         add(archive("Chapter.cbz", 1, 2))
         val reader = open()
@@ -564,6 +588,123 @@ class ChapterReadingTest {
         gate.complete(Unit)
         assertEquals(2, idle().editions.size)
         assertTrue(progress().completed)
+    }
+
+    private fun Fixture.historyRows(): Long = withRawConnection(databasePath) { it.long("SELECT count(*) FROM reading_history") }
+
+    @Test
+    fun openingAndResizingAddNoHistoryAndReadingAddsOneEntryThatOpensTheChapter() = fixture {
+        add(archive("Chapter.cbz", 1, 2, 3))
+        val reader = open()
+        reader.drawn()
+        reader.setViewport(500, 700)
+        reader.drawn()
+        close()
+        val again = open()
+        again.firstShown()
+        assertEquals(emptyList(), library.state.value.history)
+
+        again.drawn()
+        again.scrollBy(900f)
+        again.settle()
+        close()
+        val listed = withTimeout(10_000) { library.state.first { it.history.isNotEmpty() } }
+        val entry = listed.history.single()
+        library.openChapter(entry.chapterId)
+        val reopened = assertNotNull(library.reader.value)
+        reopened.setViewport(400, 600)
+        reopened.firstShown()
+        close()
+
+        assertEquals(reader.chapterId, entry.chapterId)
+        assertEquals("Chapter", entry.chapterTitle)
+        assertEquals(reader.chapterId, reopened.chapterId)
+        assertNotNull(progress().position)
+        assertEquals(1, historyRows())
+    }
+
+    @Test
+    fun markingUnreadWhileTheChapterIsStillOpeningStopsItsSavingWithTheResetNotice() = fixture {
+        add(archive("Chapter.cbz", 1, 2))
+        val gate = CompletableDeferred<Unit>().also { documents.openGate = it }
+        val reader = open()
+        documents.openEntered.await()
+
+        library.markUnread(library.state.value.onlyChapter())
+        withTimeout(10_000) { library.state.first { it.onlyChapter().generation == 1L } }
+        gate.complete(Unit)
+        reader.drawn()
+        reader.scrollBy(10_000f)
+        reader.settle()
+        repeat(20) {
+            (reader.view.value as? ReaderView.Showing)?.let { reader.drawn(it.frame) }
+            delay(20)
+        }
+        val notice = (reader.view.value as ReaderView.Showing).notice
+        close()
+
+        assertTrue(notice?.contains("reset") == true, notice)
+        val progress = progress()
+        assertEquals(1, progress.generation)
+        assertNull(progress.position)
+        assertTrue(!progress.completed)
+        assertEquals(0, historyRows())
+    }
+
+    @Test
+    fun markingTheOpenChapterUnreadStopsSavingItsPlaceWithTheResetNotice() = fixture {
+        add(archive("Chapter.cbz", 1, 2, 3))
+        val reader = open()
+        reader.drawn()
+
+        library.markUnread(library.state.value.onlyChapter())
+        val notice = withTimeout(10_000) { reader.view.first { (it as? ReaderView.Showing)?.notice != null } } as ReaderView.Showing
+        reader.scrollBy(900f)
+        reader.settle()
+        close()
+
+        assertTrue("reset" in notice.notice!!, notice.notice)
+        val progress = progress()
+        assertEquals(1, progress.generation)
+        assertNull(progress.position)
+    }
+
+    @Test
+    fun markingUnreadRightAfterGoingBackLeavesTheChapterStartedOver() = fixture {
+        add(archive("Chapter.cbz", 1, 2, 3))
+        val reader = open()
+        reader.drawn()
+        reader.scrollBy(10_000f)
+        reader.drawFramesUntil { (reader as ReaderSession).savedAsRead }
+        reader.scrollBy(-300f)
+        reader.settle()
+
+        close()
+        library.markUnread(library.state.value.onlyChapter())
+        withTimeout(10_000) { library.state.first { it.notice == "Marked “Chapter” unread." } }
+
+        assertEquals(ReadingProgress(reader.chapterId, 1, null, null, null, completed = false), progress())
+    }
+
+    @Test
+    fun markingReadKeepsTheSavedPlaceAndAddsNoHistory() = fixture {
+        add(archive("Chapter.cbz", 1, 2, 3))
+        val reader = open()
+        reader.drawn()
+        reader.scrollBy(900f)
+        reader.settle()
+        close()
+        val read = withTimeout(10_000) { library.state.first { it.history.isNotEmpty() } }
+
+        library.markRead(library.state.value.onlyChapter())
+        val marked = withTimeout(10_000) { library.state.first { it.onlyChapter().read } }
+
+        assertEquals(read.history, marked.history)
+        assertTrue(marked.onlyChapter().started)
+        val progress = progress()
+        assertTrue(progress.completed)
+        assertNotNull(progress.position)
+        assertEquals(1, historyRows())
     }
 
     @Test

@@ -13,6 +13,7 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
@@ -20,56 +21,146 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.text.KeyboardActions
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.Icon
+import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.renkan.library.ChapterAvailability
 import app.renkan.library.LibraryActivity
+import app.renkan.library.LibraryCategory
 import app.renkan.library.LibraryChapter
 import app.renkan.library.LibraryEdition
+import app.renkan.library.LibraryFilter
+import app.renkan.library.LibraryHistoryEntry
 import app.renkan.library.LibraryQuestion
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
+import app.renkan.library.editionsFor
+import app.renkan.library.historyFor
+import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.EditionId
+import kotlinx.coroutines.delay
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.hours
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Instant
 
 private val ExpandedWidth = 600.dp
+private val TwoPaneWidth = 840.dp
 private val ContentWidth = 720.dp
+private val HistoryWidth = 340.dp
 
-/** The library. Without [library], as on a platform that cannot choose files yet, it shows the empty state alone. */
+/** Below this height, a notice takes a single line. */
+private val ShortHeight = 480.dp
+
+/** A dialog of the library screen, one at a time. */
+private sealed interface LibraryDialog {
+    data object ManageCategories : LibraryDialog
+
+    data class EditionCategories(val editionId: EditionId) : LibraryDialog
+
+    data class RenameCategory(val categoryId: CategoryId) : LibraryDialog
+
+    data class DeleteCategory(val categoryId: CategoryId) : LibraryDialog
+
+    data object Removed : LibraryDialog
+}
+
+/**
+ * The library. Without [library], as on a platform that cannot choose files yet, it shows the empty
+ * state alone, with no actions.
+ *
+ * A wide window shows the editions beside the chapters read most recently. A narrow one shows them
+ * on two tabs. Chips choose which editions are listed: all of them, favorites, or one category.
+ * An edition in a hidden category is left out of All, Favorites and the chapters read most recently.
+ * Choosing any category it belongs to lists it. Show hidden categories adds the chips of hidden
+ * categories and includes their editions among the chapters read most recently.
+ */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LibraryScreen(library: LocalLibrary?, modifier: Modifier = Modifier) {
     val state = library?.state?.collectAsState()?.value ?: LibraryState(loaded = true)
+    var dialog by remember { mutableStateOf<LibraryDialog?>(null) }
+    var filter by rememberSaveable(stateSaver = LibraryFilterSaver) { mutableStateOf<LibraryFilter>(LibraryFilter.All) }
+    var showHidden by rememberSaveable { mutableStateOf(false) }
     Scaffold(
         modifier = modifier,
-        topBar = { TopAppBar(title = { Text("Library") }) },
+        topBar = {
+            TopAppBar(
+                title = { Text("Library") },
+                actions = {
+                    if (library != null && state.loaded && state.writable) {
+                        if (state.editions.isNotEmpty() || state.categories.isNotEmpty()) {
+                            TextButton(onClick = { dialog = LibraryDialog.ManageCategories }) { Text("Categories") }
+                        }
+                        if (state.removed.isNotEmpty()) {
+                            TextButton(onClick = { dialog = LibraryDialog.Removed }) { Text("Removed (${state.removed.size})") }
+                        }
+                    }
+                },
+            )
+        },
         contentWindowInsets = WindowInsets.safeDrawing,
     ) { innerPadding ->
         val contentModifier = Modifier
@@ -79,14 +170,66 @@ fun LibraryScreen(library: LocalLibrary?, modifier: Modifier = Modifier) {
         when {
             !state.loaded -> Box(contentModifier)
             library == null -> EmptyLibrary(contentModifier) {}
-            state.editions.isEmpty() -> EmptyLibrary(contentModifier) {
-                AddButtons(library, enabled = state.activity == null && state.writable, centered = true)
-                Status(state, library, Modifier.padding(top = 16.dp))
+            state.editions.isEmpty() -> BoxWithConstraints(contentModifier) {
+                val lines = noticeLines(maxHeight)
+                val statusHeight = maxHeight / 3
+                Column(Modifier.fillMaxSize()) {
+                    Status(
+                        state,
+                        library,
+                        lines,
+                        Modifier
+                            .align(Alignment.CenterHorizontally)
+                            .widthIn(max = ContentWidth)
+                            .fillMaxWidth()
+                            .heightIn(max = statusHeight)
+                            .verticalScroll(rememberScrollState())
+                            .padding(horizontal = 16.dp, vertical = 4.dp),
+                    )
+                    EmptyLibrary(Modifier.weight(1f)) {
+                        AddButtons(library, enabled = state.canStartAction, centered = true)
+                    }
+                }
             }
-            else -> Chapters(state, library, contentModifier)
+            else -> LibraryContent(
+                state = state,
+                library = library,
+                filter = state.shownFilter(filter, showHidden),
+                onFilter = { filter = it },
+                showHidden = showHidden,
+                onShowHidden = { showHidden = it },
+                onDialog = { dialog = it },
+                modifier = contentModifier,
+            )
         }
     }
+    if (library != null) dialog?.let { LibraryDialogs(it, state, library) { next -> dialog = next } }
     state.question?.let { QuestionDialog(it) }
+}
+
+/** Keeps a [LibraryFilter] as a string, which every platform can save. */
+private val LibraryFilterSaver = Saver<LibraryFilter, String>(
+    save = { filter ->
+        when (filter) {
+            LibraryFilter.All -> "all"
+            LibraryFilter.Favorites -> "favorites"
+            is LibraryFilter.Category -> "category:${filter.id.value}"
+        }
+    },
+    restore = { saved ->
+        when {
+            saved == "favorites" -> LibraryFilter.Favorites
+            saved.startsWith("category:") -> LibraryFilter.Category(CategoryId(saved.removePrefix("category:")))
+            else -> LibraryFilter.All
+        }
+    },
+)
+
+/** [filter], or all editions once its category is gone or hidden again. */
+private fun LibraryState.shownFilter(filter: LibraryFilter, showHidden: Boolean): LibraryFilter {
+    if (filter !is LibraryFilter.Category) return filter
+    val category = categories.firstOrNull { it.id == filter.id }
+    return if (category != null && (!category.hidden || showHidden)) filter else LibraryFilter.All
 }
 
 /** Asks the decision the running action waits for. */
@@ -155,31 +298,153 @@ private fun AddButtons(library: LocalLibrary, enabled: Boolean, centered: Boolea
     }
 }
 
-/** The running action with a way to stop it, or how the last one ended. */
+/** How many lines of a notice to show in a window [height] tall, so the library keeps most of it. */
+private fun noticeLines(height: Dp): Int = if (height < ShortHeight) 1 else 3
+
+/**
+ * The running action with a way to stop it, and how the last action or change ended, with Undo
+ * after a removal, which waits for the action. A notice longer than [noticeLines] lines ends with
+ * an ellipsis and offers Show all, which shows it in full. Assistive technology reads it in full.
+ * Callers bound its height and let it scroll, so the library keeps most of a short window.
+ */
 @Composable
-private fun Status(state: LibraryState, library: LocalLibrary, modifier: Modifier = Modifier) {
+private fun Status(state: LibraryState, library: LocalLibrary, noticeLines: Int, modifier: Modifier = Modifier) {
     val activity = state.activity
-    if (activity != null) {
-        Row(modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
-            CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-            Spacer(Modifier.size(12.dp))
-            Text(activity.label(), style = MaterialTheme.typography.bodyMedium)
-            Spacer(Modifier.size(4.dp))
-            TextButton(onClick = library::cancel) { Text("Cancel") }
+    val notice = state.notice
+    if (activity == null && notice == null) return
+    Column(modifier) {
+        if (activity != null) {
+            Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
+                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+                Spacer(Modifier.size(12.dp))
+                Text(activity.label(), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.weight(1f, fill = false))
+                Spacer(Modifier.size(4.dp))
+                TextButton(onClick = library::cancel) { Text("Cancel") }
+            }
         }
-    } else if (state.notice != null) {
-        Text(
-            text = state.notice,
-            style = MaterialTheme.typography.bodyMedium,
-            color = MaterialTheme.colorScheme.onSurfaceVariant,
-            modifier = modifier.semantics { liveRegion = LiveRegionMode.Polite },
-        )
+        if (notice != null) {
+            var cut by remember(notice) { mutableStateOf(false) }
+            var showingAll by remember(notice) { mutableStateOf(false) }
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(
+                    text = notice,
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = noticeLines,
+                    overflow = TextOverflow.Ellipsis,
+                    onTextLayout = { cut = it.hasVisualOverflow },
+                    modifier = Modifier
+                        .weight(1f, fill = false)
+                        .semantics { liveRegion = LiveRegionMode.Polite },
+                )
+                if (cut) {
+                    Spacer(Modifier.size(4.dp))
+                    TextButton(onClick = { showingAll = true }) { Text("Show all") }
+                }
+                state.undoableRemoval?.let { removed ->
+                    Spacer(Modifier.size(4.dp))
+                    TextButton(onClick = { library.restoreEdition(removed) }, enabled = activity == null && state.writable) { Text("Undo") }
+                }
+            }
+            if (showingAll) {
+                AlertDialog(
+                    onDismissRequest = { showingAll = false },
+                    text = { Text(notice, Modifier.verticalScroll(rememberScrollState())) },
+                    confirmButton = { TextButton(onClick = { showingAll = false }) { Text("Close") } },
+                )
+            }
+        }
+    }
+}
+
+/**
+ * The editions, and the chapters read most recently beside them or on their own tab, below the
+ * running action or the last notice, which stay in view however far the list is scrolled.
+ */
+@Composable
+private fun LibraryContent(
+    state: LibraryState,
+    library: LocalLibrary,
+    filter: LibraryFilter,
+    onFilter: (LibraryFilter) -> Unit,
+    showHidden: Boolean,
+    onShowHidden: (Boolean) -> Unit,
+    onDialog: (LibraryDialog) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    val history = state.historyFor(includeHidden = showHidden)
+    BoxWithConstraints(modifier) {
+        val lines = noticeLines(maxHeight)
+        val statusHeight = maxHeight / 3
+        Column(Modifier.fillMaxSize()) {
+            Status(
+                state,
+                library,
+                lines,
+                Modifier
+                    .align(Alignment.CenterHorizontally)
+                    .widthIn(max = ContentWidth)
+                    .fillMaxWidth()
+                    .heightIn(max = statusHeight)
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 16.dp, vertical = 4.dp),
+            )
+            Panes(state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, Modifier.weight(1f))
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun Panes(
+    state: LibraryState,
+    library: LocalLibrary,
+    history: List<LibraryHistoryEntry>,
+    filter: LibraryFilter,
+    onFilter: (LibraryFilter) -> Unit,
+    showHidden: Boolean,
+    onShowHidden: (Boolean) -> Unit,
+    onDialog: (LibraryDialog) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    BoxWithConstraints(modifier.fillMaxWidth()) {
+        if (maxWidth >= TwoPaneWidth) {
+            Row(Modifier.fillMaxSize()) {
+                Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, Modifier.weight(1f).fillMaxHeight())
+                VerticalDivider()
+                History(history, heading = true, onOpen = library::openChapter, modifier = Modifier.width(HistoryWidth).fillMaxHeight())
+            }
+        } else {
+            var tab by rememberSaveable { mutableIntStateOf(0) }
+            Column(Modifier.fillMaxSize()) {
+                // One line each, so large text leaves the list room in a short window. The full label is still read out.
+                PrimaryTabRow(selectedTabIndex = tab) {
+                    Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Library", maxLines = 1, overflow = TextOverflow.Ellipsis) })
+                    Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Recently read", maxLines = 1, overflow = TextOverflow.Ellipsis) })
+                }
+                if (tab == 0) {
+                    Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, Modifier.weight(1f))
+                } else {
+                    History(history, heading = false, onOpen = library::openChapter, modifier = Modifier.weight(1f))
+                }
+            }
+        }
     }
 }
 
 @Composable
-private fun Chapters(state: LibraryState, library: LocalLibrary, modifier: Modifier = Modifier) {
+private fun Editions(
+    state: LibraryState,
+    library: LocalLibrary,
+    filter: LibraryFilter,
+    onFilter: (LibraryFilter) -> Unit,
+    showHidden: Boolean,
+    onShowHidden: (Boolean) -> Unit,
+    onDialog: (LibraryDialog) -> Unit,
+    modifier: Modifier = Modifier,
+) {
     val idle = state.activity == null && state.writable
+    val shown = state.editionsFor(filter)
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
@@ -187,66 +452,158 @@ private fun Chapters(state: LibraryState, library: LocalLibrary, modifier: Modif
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         item {
-            Column(Modifier.widthIn(max = ContentWidth).fillMaxWidth()) {
-                AddButtons(library, enabled = idle, centered = false, rescan = true)
-                Status(state, library, Modifier.padding(top = 8.dp))
+            Box(Modifier.widthIn(max = ContentWidth).fillMaxWidth()) {
+                AddButtons(library, enabled = state.canStartAction, centered = false, rescan = true)
             }
         }
-        items(state.editions, key = { it.id.value }) { edition ->
+        item {
+            Filters(state, filter, onFilter, showHidden, onShowHidden, Modifier.widthIn(max = ContentWidth).fillMaxWidth())
+        }
+        if (shown.isEmpty()) {
+            item {
+                Text(
+                    text = state.emptyMessage(filter),
+                    style = MaterialTheme.typography.bodyLarge,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.widthIn(max = ContentWidth).fillMaxWidth(),
+                )
+            }
+        }
+        items(shown, key = { it.id.value }) { edition ->
             Edition(
                 edition,
-                enabled = idle,
-                onOpen = library::openChapter,
-                onRelink = library::relink,
+                categories = state.categories,
+                writable = state.writable,
+                idle = idle,
+                canRelink = state.canStartAction,
+                library = library,
+                onDialog = onDialog,
                 modifier = Modifier.widthIn(max = ContentWidth).fillMaxWidth(),
             )
         }
     }
 }
 
+private fun LibraryState.emptyMessage(filter: LibraryFilter): String = when (filter) {
+    LibraryFilter.All -> "Every edition is in a hidden category. Choose Show hidden categories to find them."
+    LibraryFilter.Favorites -> "No favorites here yet. Add one from an edition's menu."
+    is LibraryFilter.Category -> "No editions in “${categories.firstOrNull { it.id == filter.id }?.name}” yet. Add one from an edition's menu."
+}
+
+/** Chips that choose which editions are listed. Hidden categories appear only after Show hidden categories. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun Filters(
+    state: LibraryState,
+    filter: LibraryFilter,
+    onFilter: (LibraryFilter) -> Unit,
+    showHidden: Boolean,
+    onShowHidden: (Boolean) -> Unit,
+    modifier: Modifier = Modifier,
+) {
+    FlowRow(modifier, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        FilterChip(selected = filter == LibraryFilter.All, onClick = { onFilter(LibraryFilter.All) }, label = { Text("All") })
+        FilterChip(selected = filter == LibraryFilter.Favorites, onClick = { onFilter(LibraryFilter.Favorites) }, label = { Text("Favorites") })
+        state.categories.filterNot { it.hidden }.forEach { CategoryChip(it, filter, onFilter) }
+        if (state.categories.any { it.hidden }) {
+            FilterChip(selected = showHidden, onClick = { onShowHidden(!showHidden) }, label = { Text("Show hidden categories") })
+            if (showHidden) state.categories.filter { it.hidden }.forEach { CategoryChip(it, filter, onFilter) }
+        }
+    }
+}
+
+@Composable
+private fun CategoryChip(category: LibraryCategory, filter: LibraryFilter, onFilter: (LibraryFilter) -> Unit) {
+    val chosen = LibraryFilter.Category(category.id)
+    FilterChip(selected = filter == chosen, onClick = { onFilter(chosen) }, label = { Text(category.name) })
+}
+
 @Composable
 private fun Edition(
     edition: LibraryEdition,
-    enabled: Boolean,
-    onOpen: (ChapterId) -> Unit,
-    onRelink: (ChapterId) -> Unit,
+    categories: List<LibraryCategory>,
+    writable: Boolean,
+    idle: Boolean,
+    canRelink: Boolean,
+    library: LocalLibrary,
+    onDialog: (LibraryDialog) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     Surface(modifier, shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.padding(vertical = 8.dp)) {
-            Column(Modifier.padding(horizontal = 16.dp, vertical = 8.dp)) {
-                Text(
-                    text = edition.seriesTitle,
-                    style = MaterialTheme.typography.titleLarge,
-                    modifier = Modifier.semantics { heading() },
-                )
-                edition.editionName?.let {
-                    Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)) {
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        text = edition.seriesTitle,
+                        style = MaterialTheme.typography.titleLarge,
+                        modifier = Modifier.semantics { heading() },
+                    )
+                    edition.editionName?.let {
+                        Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    edition.tags(categories)?.let {
+                        Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                }
+                Menu("More actions for ${edition.label()}", edition) { edition, close ->
+                    DropdownMenuItem(
+                        text = { Text(if (edition.favorite) "Remove from favorites" else "Add to favorites") },
+                        enabled = writable,
+                        onClick = {
+                            close()
+                            library.setFavorite(edition.id, !edition.favorite)
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Categories…") },
+                        enabled = writable,
+                        onClick = {
+                            close()
+                            onDialog(LibraryDialog.EditionCategories(edition.id))
+                        },
+                    )
+                    DropdownMenuItem(
+                        text = { Text("Remove from library") },
+                        enabled = idle,
+                        onClick = {
+                            close()
+                            library.removeEdition(edition.id)
+                        },
+                    )
                 }
             }
             edition.chapters.forEachIndexed { index, chapter ->
                 if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                Chapter(chapter, enabled, onOpen, onRelink)
+                Chapter(chapter, edition.label(), writable, canRelink, library)
             }
         }
     }
 }
 
-/** A chapter that opens for reading when chosen, with a way to relink it when its file cannot be used. */
+/** Whether the edition is a favorite and which categories hold it, or null when neither. */
+private fun LibraryEdition.tags(categories: List<LibraryCategory>): String? {
+    val names = categories.filter { it.id in this.categories }.map { it.name }
+    return listOfNotNull("Favorite".takeIf { favorite }, names.takeIf { it.isNotEmpty() }?.joinToString(", ", prefix = "In ")).takeIf { it.isNotEmpty() }?.joinToString(" · ")
+}
+
+/**
+ * A chapter that opens for reading when chosen, with a way to relink it when its file cannot be
+ * used, and a menu to mark it and bookmark it.
+ */
 @Composable
-private fun Chapter(chapter: LibraryChapter, enabled: Boolean, onOpen: (ChapterId) -> Unit, onRelink: (ChapterId) -> Unit) {
+private fun Chapter(chapter: LibraryChapter, editionLabel: String, writable: Boolean, canRelink: Boolean, library: LocalLibrary) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
             .heightIn(min = 56.dp)
-            .padding(horizontal = 8.dp, vertical = 4.dp),
+            .padding(start = 8.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(
             Modifier
                 .weight(1f)
                 .clip(MaterialTheme.shapes.small)
-                .clickable(onClickLabel = "Read") { onOpen(chapter.id) }
+                .clickable(onClickLabel = "Read") { library.openChapter(chapter.id) }
                 .padding(horizontal = 8.dp, vertical = 4.dp),
         ) {
             Text(chapter.title, style = MaterialTheme.typography.bodyLarge)
@@ -260,13 +617,61 @@ private fun Chapter(chapter: LibraryChapter, enabled: Boolean, onOpen: (ChapterI
         if (chapter.availability == ChapterAvailability.Unavailable || chapter.availability == ChapterAvailability.Changed) {
             Spacer(Modifier.size(8.dp))
             OutlinedButton(
-                onClick = { onRelink(chapter.id) },
-                enabled = enabled,
+                onClick = { library.relink(chapter.id) },
+                enabled = canRelink,
                 modifier = Modifier.semantics { contentDescription = "Relink ${chapter.title}" },
             ) { Text("Relink") }
         }
+        Menu("More actions for ${chapter.title} in $editionLabel", chapter) { chapter, close ->
+            if (!chapter.read) {
+                DropdownMenuItem(
+                    text = { Text("Mark as read") },
+                    enabled = writable,
+                    onClick = {
+                        close()
+                        library.markRead(chapter)
+                    },
+                )
+            }
+            if (chapter.read || chapter.started) {
+                DropdownMenuItem(
+                    text = { Text("Mark as unread") },
+                    enabled = writable,
+                    onClick = {
+                        close()
+                        library.markUnread(chapter)
+                    },
+                )
+            }
+            DropdownMenuItem(
+                text = { Text(if (chapter.bookmarked) "Remove bookmark" else "Bookmark") },
+                enabled = writable,
+                onClick = {
+                    close()
+                    library.setBookmark(chapter.id, !chapter.bookmarked)
+                },
+            )
+        }
     }
 }
+
+/**
+ * A button labelled [description] that opens a menu of [items] for [subject]. The items receive
+ * [subject] as it was when the menu opened, so a refresh while it is open never changes what they
+ * act on, and a way to close the menu.
+ */
+@Composable
+private fun <T> Menu(description: String, subject: T, items: @Composable (opened: T, close: () -> Unit) -> Unit) {
+    var opened by remember { mutableStateOf<Opened<T>?>(null) }
+    Box {
+        IconButton(onClick = { opened = Opened(subject) }) { Icon(MoreActions, contentDescription = description) }
+        DropdownMenu(expanded = opened != null, onDismissRequest = { opened = null }) {
+            opened?.let { items(it.subject) { opened = null } }
+        }
+    }
+}
+
+private class Opened<T>(val subject: T)
 
 private fun LibraryChapter.detail(): String = when (availability) {
     ChapterAvailability.Unavailable -> "Can't open the file"
@@ -275,12 +680,333 @@ private fun LibraryChapter.detail(): String = when (availability) {
         append(if (pageCount == 1) "1 page" else "$pageCount pages")
         if (failedPages > 0) append(" · $failedPages can't be shown")
         if (availability == ChapterAvailability.Unverified) append(" · Not fully checked")
-        if (read) append(" · Read")
+        if (read) append(" · Read") else if (started) append(" · In progress")
+        if (bookmarked) append(" · Bookmarked")
     }
 }
+
+/**
+ * The chapters read most recently, each opening for reading when chosen, with how long ago by
+ * [clock], kept up to date every minute.
+ */
+@Composable
+internal fun History(
+    entries: List<LibraryHistoryEntry>,
+    heading: Boolean,
+    onOpen: (ChapterId) -> Unit,
+    modifier: Modifier = Modifier,
+    clock: Clock = Clock.System,
+) {
+    var now by remember { mutableStateOf(clock.now()) }
+    LaunchedEffect(entries, clock) {
+        while (true) {
+            now = clock.now()
+            delay(1.minutes)
+        }
+    }
+    LazyColumn(modifier, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+        if (heading) {
+            item {
+                Text(
+                    text = "Recently read",
+                    style = MaterialTheme.typography.titleMedium,
+                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp).semantics { heading() },
+                )
+            }
+        }
+        if (entries.isEmpty()) {
+            item {
+                Text(
+                    text = "Chapters you read appear here.",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(horizontal = 8.dp),
+                )
+            }
+        }
+        items(entries, key = { it.chapterId.value }) { entry ->
+            Column(
+                Modifier
+                    .fillMaxWidth()
+                    .clip(MaterialTheme.shapes.small)
+                    .clickable(onClickLabel = "Read") { onOpen(entry.chapterId) }
+                    .padding(horizontal = 8.dp, vertical = 8.dp),
+            ) {
+                Text(entry.chapterTitle, style = MaterialTheme.typography.bodyLarge)
+                Text(
+                    text = "${entry.editionLabel()} · ${readAgo(entry.readAt, now)}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        }
+    }
+}
+
+/** How long before [now] something was read, in words. */
+internal fun readAgo(readAt: Instant, now: Instant): String {
+    val elapsed = now - readAt
+    return when {
+        elapsed < 1.minutes -> "Just now"
+        elapsed < 1.hours -> elapsed.inWholeMinutes.let { if (it == 1L) "1 minute ago" else "$it minutes ago" }
+        elapsed < 1.days -> elapsed.inWholeHours.let { if (it == 1L) "1 hour ago" else "$it hours ago" }
+        elapsed < 2.days -> "Yesterday"
+        else -> "${elapsed.inWholeDays} days ago"
+    }
+}
+
+@Composable
+private fun LibraryDialogs(dialog: LibraryDialog, state: LibraryState, library: LocalLibrary, onDialog: (LibraryDialog?) -> Unit) {
+    val idle = state.activity == null && state.writable
+    when (dialog) {
+        LibraryDialog.ManageCategories -> ManageCategoriesDialog(state.categories, library, onDialog)
+        is LibraryDialog.EditionCategories -> {
+            val edition = state.editions.firstOrNull { it.id == dialog.editionId }
+            if (edition == null) SideEffect { onDialog(null) } else EditionCategoriesDialog(edition, state.categories, library) { onDialog(null) }
+        }
+        is LibraryDialog.RenameCategory -> {
+            val category = state.categories.firstOrNull { it.id == dialog.categoryId }
+            if (category == null) SideEffect { onDialog(LibraryDialog.ManageCategories) } else RenameCategoryDialog(category, state.categories, library) { onDialog(LibraryDialog.ManageCategories) }
+        }
+        is LibraryDialog.DeleteCategory -> {
+            val category = state.categories.firstOrNull { it.id == dialog.categoryId }
+            if (category == null) SideEffect { onDialog(LibraryDialog.ManageCategories) } else DeleteCategoryDialog(category, library) { onDialog(LibraryDialog.ManageCategories) }
+        }
+        LibraryDialog.Removed -> RemovedDialog(state.removed, enabled = idle, library) { onDialog(null) }
+    }
+}
+
+/** Creates categories, and renames, hides, shows and deletes them. */
+@Composable
+private fun ManageCategoriesDialog(categories: List<LibraryCategory>, library: LocalLibrary, onDialog: (LibraryDialog?) -> Unit) {
+    var name by remember { mutableStateOf("") }
+    val taken = categories.nameTaken(name)
+    val add = {
+        if (name.isNotBlank() && !taken) {
+            library.createCategory(name)
+            name = ""
+        }
+    }
+    AlertDialog(
+        onDismissRequest = { onDialog(null) },
+        title = { Text("Categories") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Group editions into categories. Editions in a hidden category are left out of All, Favorites and " +
+                        "Recently read. Choosing any category they belong to lists them, and Show hidden categories " +
+                        "includes them in Recently read.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                categories.forEach { category ->
+                    CategoryRow(category, library, onDialog)
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedTextField(
+                        value = name,
+                        onValueChange = { name = it },
+                        label = { Text("New category") },
+                        isError = taken,
+                        supportingText = if (taken) ({ Text(NAME_TAKEN) }) else null,
+                        singleLine = true,
+                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                        keyboardActions = KeyboardActions(onDone = { add() }),
+                        modifier = Modifier.weight(1f),
+                    )
+                    Spacer(Modifier.size(8.dp))
+                    TextButton(onClick = add, enabled = name.isNotBlank() && !taken) { Text("Add") }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = { onDialog(null) }) { Text("Done") } },
+    )
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun CategoryRow(category: LibraryCategory, library: LocalLibrary, onDialog: (LibraryDialog?) -> Unit) {
+    Column {
+        Text(category.name, style = MaterialTheme.typography.titleSmall)
+        FlowRow(verticalArrangement = Arrangement.Center) {
+            Row(
+                Modifier
+                    .heightIn(min = 48.dp)
+                    .toggleable(value = category.hidden, role = Role.Checkbox) { library.setCategoryHidden(category.id, it) }
+                    .semantics { contentDescription = "Hide ${category.name}" }
+                    .padding(end = 8.dp),
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Checkbox(checked = category.hidden, onCheckedChange = null)
+                Spacer(Modifier.size(4.dp))
+                Text("Hidden")
+            }
+            TextButton(
+                onClick = { onDialog(LibraryDialog.RenameCategory(category.id)) },
+                modifier = Modifier.semantics { contentDescription = "Rename ${category.name}" },
+            ) { Text("Rename") }
+            TextButton(
+                onClick = { onDialog(LibraryDialog.DeleteCategory(category.id)) },
+                modifier = Modifier.semantics { contentDescription = "Delete ${category.name}" },
+            ) { Text("Delete") }
+        }
+    }
+}
+
+@Composable
+private fun RenameCategoryDialog(category: LibraryCategory, categories: List<LibraryCategory>, library: LocalLibrary, onDone: () -> Unit) {
+    var name by remember(category.id) { mutableStateOf(category.name) }
+    val taken = categories.nameTaken(name, except = category.id)
+    val focus = remember { FocusRequester() }
+    val rename = {
+        if (name.isNotBlank() && !taken) {
+            library.renameCategory(category.id, name)
+            onDone()
+        }
+    }
+    AlertDialog(
+        onDismissRequest = onDone,
+        title = { Text("Rename category") },
+        text = {
+            OutlinedTextField(
+                value = name,
+                onValueChange = { name = it },
+                label = { Text("Name") },
+                isError = taken,
+                supportingText = if (taken) ({ Text(NAME_TAKEN) }) else null,
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                keyboardActions = KeyboardActions(onDone = { rename() }),
+                modifier = Modifier.focusRequester(focus),
+            )
+            LaunchedEffect(focus) { focus.requestFocus() }
+        },
+        confirmButton = { TextButton(onClick = rename, enabled = name.isNotBlank() && !taken) { Text("Rename") } },
+        dismissButton = { TextButton(onClick = onDone) { Text("Cancel") } },
+    )
+}
+
+@Composable
+private fun DeleteCategoryDialog(category: LibraryCategory, library: LocalLibrary, onDone: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDone,
+        title = { NamingTitle("Delete “${category.name}”?") },
+        text = { Text("Its editions stay in your library.") },
+        confirmButton = {
+            TextButton(onClick = {
+                library.deleteCategory(category.id)
+                onDone()
+            }) { Text("Delete") }
+        },
+        dismissButton = { TextButton(onClick = onDone) { Text("Cancel") } },
+    )
+}
+
+/** A dialog title that names an edition or category, cut short so a long name leaves room for the dialog. */
+@Composable
+private fun NamingTitle(text: String) {
+    Text(text, maxLines = 2, overflow = TextOverflow.Ellipsis)
+}
+
+/** The categories [edition] belongs to, each switched on or off at once. */
+@Composable
+private fun EditionCategoriesDialog(edition: LibraryEdition, categories: List<LibraryCategory>, library: LocalLibrary, onDone: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDone,
+        title = { NamingTitle("Categories for ${edition.label()}") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (categories.isEmpty()) {
+                    Text("No categories yet. Create one with Categories at the top of the library.", style = MaterialTheme.typography.bodyMedium)
+                }
+                categories.forEach { category ->
+                    val member = category.id in edition.categories
+                    Row(
+                        Modifier
+                            .fillMaxWidth()
+                            .heightIn(min = 48.dp)
+                            .toggleable(value = member, role = Role.Checkbox) { library.setCategoryMember(edition.id, category.id, it) },
+                        verticalAlignment = Alignment.CenterVertically,
+                    ) {
+                        Checkbox(checked = member, onCheckedChange = null)
+                        Spacer(Modifier.size(8.dp))
+                        Text(if (category.hidden) "${category.name} (hidden)" else category.name)
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDone) { Text("Done") } },
+    )
+}
+
+/** Editions taken out of the library, which keep their files, access and reading data until restored. */
+@Composable
+private fun RemovedDialog(removed: List<LibraryEdition>, enabled: Boolean, library: LocalLibrary, onDone: () -> Unit) {
+    AlertDialog(
+        onDismissRequest = onDone,
+        title = { Text("Removed from library") },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Files stay on this device. Renkan keeps access to them and their reading data, so you can restore these editions.",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                if (removed.isEmpty()) Text("Nothing is removed.", style = MaterialTheme.typography.bodyMedium)
+                removed.forEach { edition ->
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(edition.label(), style = MaterialTheme.typography.bodyLarge)
+                            Text(
+                                if (edition.chapters.size == 1) "1 chapter" else "${edition.chapters.size} chapters",
+                                style = MaterialTheme.typography.bodyMedium,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        TextButton(
+                            onClick = { library.restoreEdition(edition.id) },
+                            enabled = enabled,
+                            modifier = Modifier.semantics { contentDescription = "Restore ${edition.label()}" },
+                        ) { Text("Restore") }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = onDone) { Text("Close") } },
+    )
+}
+
+private const val NAME_TAKEN = "A category with this name already exists."
+
+/**
+ * Whether another category than [except] already has [name], ignoring surrounding spaces and the
+ * case of ASCII letters, as the library compares names.
+ */
+private fun List<LibraryCategory>.nameTaken(name: String, except: CategoryId? = null): Boolean {
+    val wanted = name.trim().asciiFolded()
+    return wanted.isNotEmpty() && any { it.id != except && it.name.asciiFolded() == wanted }
+}
+
+private fun String.asciiFolded(): String = map { if (it in 'A'..'Z') it + 32 else it }.joinToString("")
+
+private fun LibraryEdition.label(): String = editionName?.let { "$seriesTitle ($it)" } ?: seriesTitle
+
+private fun LibraryHistoryEntry.editionLabel(): String = editionName?.let { "$seriesTitle ($it)" } ?: seriesTitle
 
 internal fun LibraryActivity.label(): String = when (this) {
     LibraryActivity.Adding -> "Adding…"
     LibraryActivity.Checking -> "Checking files…"
     LibraryActivity.Relinking -> "Relinking…"
+}
+
+/** Three dots, for a button that opens more actions. */
+private val MoreActions: ImageVector by lazy {
+    ImageVector.Builder(name = "MoreActions", defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f)
+        .addPath(
+            pathData = addPathNodes(
+                "M12 4.25a1.75 1.75 0 1 0 0 3.5a1.75 1.75 0 1 0 0 -3.5Z" +
+                    "M12 10.25a1.75 1.75 0 1 0 0 3.5a1.75 1.75 0 1 0 0 -3.5Z" +
+                    "M12 16.25a1.75 1.75 0 1 0 0 3.5a1.75 1.75 0 1 0 0 -3.5Z",
+            ),
+            fill = SolidColor(Color.Black),
+        )
+        .build()
 }

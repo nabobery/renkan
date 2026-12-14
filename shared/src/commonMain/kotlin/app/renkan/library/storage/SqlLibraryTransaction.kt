@@ -29,8 +29,14 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
         }
 
     override fun editions(seriesId: SeriesId): List<EditionRecord> =
-        list("SELECT id, name FROM edition WHERE series_id = ? ORDER BY rowid", seriesId.value) {
-            EditionRecord(EditionId(it.getText(0)), seriesId, it.textOrNull(1))
+        list("SELECT id, name, favorite, removed_at FROM edition WHERE series_id = ? ORDER BY rowid", seriesId.value) {
+            EditionRecord(
+                id = EditionId(it.getText(0)),
+                seriesId = seriesId,
+                name = it.textOrNull(1),
+                favorite = it.getLong(2) == 1L,
+                removedAt = if (it.isNull(3)) null else Instant.fromEpochMilliseconds(it.getLong(3)),
+            )
         }
 
     override fun chapters(editionId: EditionId): List<ChapterRecord> =
@@ -81,7 +87,40 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
                 position = position,
                 furthest = it.textOrNull(6)?.let { pageId -> PageAnchor(PageId(pageId), it.getDouble(7)) },
             )
-        }.singleOrNull()?.let { it.copy(completed = isCompleted(chapterId, it.generation)) } ?: ReadingProgress(chapterId, 0, null, null, null)
+        }.singleOrNull()?.let { it.copy(completed = isCompleted(chapterId, it.generation)) }
+            ?: ReadingProgress(chapterId, 0, null, null, null, completed = isCompleted(chapterId, 0))
+
+    override fun categories(): List<CategoryRecord> =
+        list("SELECT id, name, hidden FROM category ORDER BY rowid") {
+            CategoryRecord(CategoryId(it.getText(0)), it.getText(1), it.getLong(2) == 1L)
+        }
+
+    override fun categoriesOf(editionId: EditionId): List<CategoryId> =
+        list(
+            """
+            SELECT c.id FROM edition_category m JOIN category c ON c.id = m.category_id
+            WHERE m.edition_id = ? ORDER BY c.rowid
+            """,
+            editionId.value,
+        ) { CategoryId(it.getText(0)) }
+
+    override fun isBookmarked(chapterId: ChapterId): Boolean =
+        list("SELECT 1 FROM chapter_bookmark WHERE chapter_id = ?", chapterId.value) { true }.isNotEmpty()
+
+    override fun readingHistory(limit: Int, includeHidden: Boolean): List<ReadingHistoryEntry> =
+        list(
+            """
+            SELECT h.chapter_id, h.read_at FROM reading_history h
+            JOIN chapter c ON c.id = h.chapter_id JOIN edition e ON e.id = c.edition_id
+            WHERE e.removed_at IS NULL AND (? OR NOT EXISTS (
+                SELECT 1 FROM edition_category m JOIN category k ON k.id = m.category_id
+                WHERE m.edition_id = e.id AND k.hidden = 1
+            ))
+            ORDER BY h.read_at DESC, h.rowid DESC LIMIT ?
+            """,
+            if (includeHidden) 1 else 0,
+            limit,
+        ) { ReadingHistoryEntry(ChapterId(it.getText(0)), Instant.fromEpochMilliseconds(it.getLong(1))) }
 
     private fun isCompleted(chapterId: ChapterId, generation: Long): Boolean =
         list("SELECT 1 FROM chapter_completion WHERE chapter_id = ? AND generation = ?", chapterId.value, generation) { true }.isNotEmpty()
@@ -235,13 +274,21 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
                 update.chapterId.value, update.generation, current.id.value,
             )
         }
+        execute(
+            """
+            INSERT INTO reading_history (chapter_id, read_at) VALUES (?, ?)
+            ON CONFLICT (chapter_id) DO UPDATE SET read_at = max(read_at, excluded.read_at)
+            """,
+            update.chapterId.value, update.readAt.toEpochMilliseconds(),
+        )
         ReadingProgress(update.chapterId, update.generation, current.id, update.position, furthest, stored.completed || update.completed)
     }
 
-    override fun resetReading(chapterId: ChapterId, expectedGeneration: Long): ReadingProgress = poisonOnFailure {
+    override fun resetReading(chapterId: ChapterId, expectedGeneration: Long, expectedRevision: ManifestRevisionId?): ReadingProgress = poisonOnFailure {
         val stored = readingProgress(chapterId)
         if (stored.generation != expectedGeneration) throw ReadingStateResetException("The chapter's reading state was started over.")
-        if (manifestRevisions(chapterId).isEmpty()) stale("The library has no chapter $chapterId.")
+        val current = manifestRevisions(chapterId).lastOrNull() ?: stale("The library has no chapter $chapterId.")
+        if (expectedRevision != null && current.id != expectedRevision) stale("The chapter has a revision the caller did not see.")
         val generation = expectedGeneration + 1
         execute(
             """
@@ -253,6 +300,94 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
             chapterId.value, generation,
         )
         ReadingProgress(chapterId, generation, null, null, null)
+    }
+
+    override fun markRead(chapterId: ChapterId, expectedRevision: ManifestRevisionId, expectedGeneration: Long): ReadingProgress = poisonOnFailure {
+        val stored = readingProgress(chapterId)
+        if (stored.generation != expectedGeneration) throw ReadingStateResetException("The chapter's reading state was started over.")
+        val current = manifestRevisions(chapterId).lastOrNull() ?: stale("The library has no chapter $chapterId.")
+        if (current.id != expectedRevision) stale("The chapter has a revision the caller did not see.")
+        execute(
+            "INSERT INTO chapter_completion (chapter_id, generation, manifest_revision_id) VALUES (?, ?, ?) ON CONFLICT DO NOTHING",
+            chapterId.value, expectedGeneration, current.id.value,
+        )
+        stored.copy(completed = true)
+    }
+
+    override fun setFavorite(editionId: EditionId, favorite: Boolean) = poisonOnFailure {
+        requireEdition(editionId)
+        execute("UPDATE edition SET favorite = ? WHERE id = ?", if (favorite) 1 else 0, editionId.value)
+    }
+
+    override fun setBookmark(chapterId: ChapterId, bookmarked: Boolean) = poisonOnFailure {
+        if (list("SELECT 1 FROM chapter WHERE id = ?", chapterId.value) { true }.isEmpty()) stale("The library has no chapter $chapterId.")
+        if (bookmarked) {
+            execute("INSERT INTO chapter_bookmark (chapter_id) VALUES (?) ON CONFLICT DO NOTHING", chapterId.value)
+        } else {
+            execute("DELETE FROM chapter_bookmark WHERE chapter_id = ?", chapterId.value)
+        }
+    }
+
+    override fun removeEdition(editionId: EditionId, removedAt: Instant) = poisonOnFailure {
+        if (requireEdition(editionId) != null) stale("The edition was already removed.")
+        execute("UPDATE edition SET removed_at = ? WHERE id = ?", removedAt.toEpochMilliseconds(), editionId.value)
+    }
+
+    override fun restoreEdition(editionId: EditionId) = poisonOnFailure {
+        if (requireEdition(editionId) == null) stale("The edition is in the library.")
+        execute("UPDATE edition SET removed_at = NULL WHERE id = ?", editionId.value)
+    }
+
+    override fun createCategory(name: String): CategoryId = poisonOnFailure {
+        val trimmed = categoryName(name, except = null)
+        val categoryId = CategoryId(newId())
+        execute("INSERT INTO category (id, name) VALUES (?, ?)", categoryId.value, trimmed)
+        categoryId
+    }
+
+    override fun renameCategory(categoryId: CategoryId, name: String) = poisonOnFailure {
+        requireCategory(categoryId)
+        execute("UPDATE category SET name = ? WHERE id = ?", categoryName(name, except = categoryId), categoryId.value)
+    }
+
+    override fun setCategoryHidden(categoryId: CategoryId, hidden: Boolean) = poisonOnFailure {
+        requireCategory(categoryId)
+        execute("UPDATE category SET hidden = ? WHERE id = ?", if (hidden) 1 else 0, categoryId.value)
+    }
+
+    override fun deleteCategory(categoryId: CategoryId) = poisonOnFailure {
+        requireCategory(categoryId)
+        execute("DELETE FROM edition_category WHERE category_id = ?", categoryId.value)
+        execute("DELETE FROM category WHERE id = ?", categoryId.value)
+    }
+
+    override fun setCategoryMembership(editionId: EditionId, categoryId: CategoryId, member: Boolean) = poisonOnFailure {
+        requireEdition(editionId)
+        requireCategory(categoryId)
+        if (member) {
+            execute("INSERT INTO edition_category (edition_id, category_id) VALUES (?, ?) ON CONFLICT DO NOTHING", editionId.value, categoryId.value)
+        } else {
+            execute("DELETE FROM edition_category WHERE edition_id = ? AND category_id = ?", editionId.value, categoryId.value)
+        }
+    }
+
+    /** Returns when [editionId] was removed, or null while it is in the library. */
+    private fun requireEdition(editionId: EditionId): Instant? =
+        list("SELECT removed_at FROM edition WHERE id = ?", editionId.value) {
+            if (it.isNull(0)) null else Instant.fromEpochMilliseconds(it.getLong(0))
+        }.ifEmpty { stale("The library has no edition $editionId.") }.single()
+
+    private fun requireCategory(categoryId: CategoryId) {
+        if (list("SELECT 1 FROM category WHERE id = ?", categoryId.value) { true }.isEmpty()) stale("The library has no category $categoryId.")
+    }
+
+    /** [name] trimmed, once no category other than [except] has it. */
+    private fun categoryName(name: String, except: CategoryId?): String {
+        val trimmed = name.trim()
+        require(trimmed.isNotEmpty()) { "A category name cannot be blank." }
+        val taken = list("SELECT id FROM category WHERE name = ?", trimmed) { CategoryId(it.getText(0)) }.any { it != except }
+        if (taken) throw CategoryNameTakenException(trimmed)
+        return trimmed
     }
 
     /** Where [anchor], a point in a page of this revision, lies in reading order. */
@@ -287,6 +422,7 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
 
         val sourceSeries = edition.source?.let(::seriesWithSource)
         val boundEdition = boundEditions.singleOrNull()
+        var restored = false
         val seriesId: SeriesId
         val editionId: EditionId
         if (boundEdition != null) {
@@ -295,6 +431,10 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
                 conflict("The references belong to a series with a different source reference.")
             }
             editionId = boundEdition
+            if (requireEdition(boundEdition) != null) {
+                execute("UPDATE edition SET removed_at = NULL WHERE id = ?", boundEdition.value)
+                restored = true
+            }
         } else {
             seriesId = sourceSeries ?: insertSeries(edition.seriesTitle, edition.source)
             editionId = EditionId(newId())
@@ -306,7 +446,7 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
         val chapters = edition.chapters.zip(chapterBindings) { chapter, binding ->
             importChapter(editionId, chapter, binding?.chapterId)
         }
-        return EditionImportResult(seriesId, editionId, chapters)
+        return EditionImportResult(seriesId, editionId, chapters, restored)
     }
 
     private fun importChapter(editionId: EditionId, chapter: LocalChapterImport, knownChapter: ChapterId?): ChapterImportResult {
