@@ -151,7 +151,8 @@ class LibraryControllerTest {
         }
     }
 
-    private suspend fun LibraryController.idle(): LibraryState = state.first { it.loaded && it.activity == null }
+    private suspend fun LibraryController.idle(): LibraryState =
+        state.first { it.loaded && it.activity == null && !it.savingEditionChange }
 
     private suspend fun LibraryController.run(action: LibraryController.() -> Unit): LibraryState {
         idle()
