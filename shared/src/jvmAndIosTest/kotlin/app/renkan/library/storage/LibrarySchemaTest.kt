@@ -54,6 +54,9 @@ class LibrarySchemaTest {
                 "INSERT INTO reading_progress (chapter_id, generation) VALUES ('no-chapter', 0)",
             "negative generation" to
                 "INSERT INTO reading_progress (chapter_id, generation) SELECT min(id), -1 FROM chapter",
+            "second completion in one generation" to
+                "WITH r AS (SELECT chapter_id, id FROM manifest_revision LIMIT 1) " +
+                "INSERT INTO chapter_completion (chapter_id, generation, manifest_revision_id) SELECT chapter_id, 0, id FROM r UNION ALL SELECT chapter_id, 0, id FROM r",
             "offset past the end of its page" to
                 "INSERT INTO reading_progress (chapter_id, generation, manifest_revision_id, page_id, page_offset, mode, direction) " +
                 "SELECT r.chapter_id, 0, r.id, p.id, 1.0, 'continuous', 'top_to_bottom' FROM page p JOIN manifest_revision r ON r.id = p.manifest_revision_id LIMIT 1",

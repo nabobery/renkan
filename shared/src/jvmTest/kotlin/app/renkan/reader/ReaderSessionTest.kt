@@ -43,6 +43,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.joinAll
@@ -192,11 +193,21 @@ class ReaderSessionTest {
         val updates: MutableList<ReadingPositionUpdate> = CopyOnWriteArrayList()
         val attempts = AtomicInteger()
 
+        /** When set, each save takes it and [failWith] before it counts in [attempts], then waits for it before it ends. */
+        @Volatile var hold: CompletableDeferred<Unit>? = null
+
         suspend fun save(update: ReadingPositionUpdate) {
+            val failure = failWith
+            val gate = hold
             attempts.incrementAndGet()
-            failWith?.let { throw it }
+            gate?.await()
+            failure?.let { throw it }
             updates += update
         }
+
+        suspend fun awaitAttempts(count: Int) = withTimeout(5_000) { while (attempts.get() < count) delay(5) }
+
+        suspend fun awaitUpdates(count: Int) = withTimeout(5_000) { while (updates.size < count) delay(5) }
     }
 
     private fun session(
@@ -1804,6 +1815,242 @@ class ReaderSessionTest {
             session.close()
 
             assertEquals(3, loads.get(), "opened: $opened")
+        }
+    }
+
+    private val notSaved = "couldn't be saved"
+
+    @Test
+    fun placeThatCouldNotBeSavedIsSavedOnTheNextSettleWithItsCompletion() = runBlocking {
+        val saves = Saves(failWith = IOException("The disk is full."))
+        val session = session(pages, saves = saves, load = { LoadedChapter(chapterId, 3, revision(pages), null, FakePages(), completed = true) })
+        session.setViewport(400, 600)
+        session.rendered(600)
+
+        session.scrollBy(150f)
+        session.settle()
+        val failed = session.showing { it.notice != null }
+        saves.failWith = null
+        session.settle()
+        val saved = session.showing { it.notice == null }
+        val savedAsRead = session.savedAsRead
+        session.close()
+
+        assertTrue(notSaved in failed.notice!!, failed.notice)
+        assertNull(saved.notice)
+        val update = saves.updates.single()
+        assertEquals(PageAnchor(PageId("p0"), 0.25), update.position.anchor)
+        assertTrue(update.completed, "The completion was not saved again.")
+        assertTrue(savedAsRead)
+    }
+
+    @Test
+    fun closingSavesTheSettledPlaceThatCouldNotBeSaved() = runBlocking {
+        val saves = Saves(failWith = IOException("The disk is full."))
+        val session = session(pages, saves = saves)
+        session.setViewport(400, 600)
+        session.rendered(600)
+
+        session.scrollBy(150f)
+        session.settle()
+        session.showing { it.notice != null }
+        saves.failWith = null
+        session.close()
+
+        assertEquals(PageAnchor(PageId("p0"), 0.25), saves.updates.single().position.anchor)
+    }
+
+    @Test
+    fun closingSavesTheLastSettledPlaceThatFailedButNotMovementAfterIt() = runBlocking {
+        val saves = Saves(failWith = IOException("The disk is full."))
+        val session = session(pages, saves = saves)
+        session.setViewport(400, 600)
+        session.rendered(600)
+
+        session.scrollBy(150f)
+        session.settle()
+        session.showing { it.notice != null }
+        saves.failWith = null
+        session.scrollBy(600f)
+        session.close()
+
+        assertEquals(listOf(PageAnchor(PageId("p0"), 0.25)), saves.updates.map { it.position.anchor })
+    }
+
+    @Test
+    fun closingDoesNotSaveAPlaceThatNeverSettled() = runBlocking {
+        val saves = Saves()
+        val session = session(pages, saves = saves)
+        session.setViewport(400, 600)
+        session.rendered(600)
+
+        session.scrollBy(150f)
+        session.close()
+
+        assertEquals(0, saves.attempts.get())
+    }
+
+    @Test
+    fun placeThatCouldNotBeSavedIsNotSentAgainOnceTheChapterChangedOrWasReset() = runBlocking {
+        for (reset in listOf(false, true)) {
+            val loads = AtomicInteger()
+            val saves = Saves(failWith = IOException("The disk is full."))
+            val session = session(pages, saves = saves, load = {
+                LoadedChapter(chapterId, if (loads.incrementAndGet() == 1) 3 else 4, revision(pages), null, FakePages())
+            })
+            session.setViewport(400, 600)
+            session.rendered(600)
+
+            session.scrollBy(150f)
+            session.settle()
+            session.showing { it.notice?.contains(notSaved) == true }
+            if (reset) session.retry() else session.markChanged()
+            val stopped = session.showing { it.notice?.contains("open it again") == true }
+            saves.failWith = null
+            session.settle()
+            delay(100)
+            val after = session.view.value as ReaderView.Showing
+            session.close()
+
+            assertEquals(1, saves.attempts.get(), "reset: $reset")
+            assertEquals(emptyList(), saves.updates, "reset: $reset")
+            assertEquals(stopped.notice, after.notice, "reset: $reset")
+            assertTrue((if (reset) "reset" else "changed") in after.notice!!, after.notice)
+        }
+    }
+
+    @Test
+    fun newerSettledPlaceReplacesOneThatCouldNotBeSaved() = runBlocking {
+        val saves = Saves(failWith = IOException("The disk is full."))
+        val session = session(pages, saves = saves)
+        session.setViewport(400, 600)
+        session.rendered(600)
+
+        session.scrollBy(150f)
+        session.settle()
+        session.showing { it.notice != null }
+        saves.failWith = null
+        session.scrollBy(150f)
+        session.settle()
+        val saved = session.showing { it.notice == null }
+        session.settle()
+        session.close()
+
+        assertNull(saved.notice)
+        assertEquals(listOf(PageAnchor(PageId("p0"), 0.5)), saves.updates.map { it.position.anchor })
+        assertEquals(2, saves.attempts.get())
+    }
+
+    @Test
+    fun saveThatFailsAfterANewerPlaceSettledLeavesTheNewerSaveToDecide() = runBlocking {
+        val saves = Saves(failWith = IOException("The disk is full."))
+        saves.hold = CompletableDeferred()
+        val session = session(pages, saves = saves)
+        session.setViewport(400, 600)
+        session.rendered(600)
+
+        session.scrollBy(150f)
+        session.settle()
+        saves.awaitAttempts(1)
+        saves.failWith = null
+        session.scrollBy(150f)
+        session.settle()
+        saves.hold!!.complete(Unit)
+        saves.awaitUpdates(1)
+        val saved = session.showing { it.notice == null }
+        session.settle()
+        delay(100)
+        session.close()
+
+        assertNull(saved.notice)
+        assertEquals(listOf(PageAnchor(PageId("p0"), 0.5)), saves.updates.map { it.position.anchor })
+        assertEquals(2, saves.attempts.get())
+    }
+
+    @Test
+    fun olderPlaceSavedWhileANewerOneFailsKeepsTheNoticeUntilTheNewerOneIsSaved() = runBlocking {
+        val saves = Saves(failWith = IOException("The disk is full."))
+        val session = session(pages, saves = saves)
+        session.setViewport(400, 600)
+        session.rendered(600)
+
+        session.scrollBy(150f)
+        session.settle()
+        session.showing { it.notice != null }
+        saves.failWith = null
+        saves.hold = CompletableDeferred()
+        session.settle()
+        saves.awaitAttempts(2)
+        saves.failWith = IOException("The disk is full again.")
+        session.scrollBy(150f)
+        session.settle()
+        saves.hold!!.complete(Unit)
+        saves.awaitAttempts(3)
+        withTimeout(5_000) { while (!session.placeNotSaved) delay(5) }
+        val newerFailed = session.view.value as ReaderView.Showing
+        saves.failWith = null
+        session.settle()
+        val saved = session.showing { it.notice == null }
+        session.close()
+
+        assertTrue(newerFailed.notice?.contains(notSaved) == true, newerFailed.notice)
+        assertNull(saved.notice)
+        assertEquals(listOf(PageAnchor(PageId("p0"), 0.25), PageAnchor(PageId("p0"), 0.5)), saves.updates.map { it.position.anchor })
+    }
+
+    /** Waits until [ReaderSession.close] stopped taking saves, so only saves already sent remain. */
+    private suspend fun ReaderSession.awaitSavesClosed() {
+        val saves = ReaderSession::class.java.getDeclaredField("saves").apply { isAccessible = true }.get(this) as SendChannel<*>
+        withTimeout(5_000) { while (!saves.isClosedForSend) delay(5) }
+    }
+
+    /** Settles a place whose save then waits on [Saves.hold], and closes the session while it does. */
+    private suspend fun CoroutineScope.closeWhileASaveFails(saves: Saves, beforeItFails: () -> Unit = {}): ReaderSession {
+        saves.hold = CompletableDeferred()
+        val session = session(pages, saves = saves)
+        session.setViewport(400, 600)
+        session.rendered(600)
+
+        session.scrollBy(150f)
+        session.settle()
+        saves.awaitAttempts(1)
+        beforeItFails()
+        val closing = launch { session.close() }
+        session.awaitSavesClosed()
+        saves.hold!!.complete(Unit)
+        withTimeout(5_000) { closing.join() }
+        return session
+    }
+
+    @Test
+    fun closingSendsAgainAPlaceWhoseSaveFailedWhileClosing() = runBlocking {
+        val saves = Saves(failWith = IOException("The disk is full."))
+        val session = closeWhileASaveFails(saves) { saves.failWith = null }
+
+        assertEquals(2, saves.attempts.get())
+        assertEquals(listOf(PageAnchor(PageId("p0"), 0.25)), saves.updates.map { it.position.anchor })
+        assertTrue(!session.placeNotSaved)
+    }
+
+    @Test
+    fun closingSendsAPlaceThatKeepsFailingAgainOnlyOnce() = runBlocking {
+        val saves = Saves(failWith = IOException("The disk is full."))
+        val session = closeWhileASaveFails(saves)
+
+        assertEquals(2, saves.attempts.get())
+        assertEquals(emptyList(), saves.updates)
+        assertTrue(session.placeNotSaved)
+    }
+
+    @Test
+    fun saveThatFindsTheChapterChangedOrResetWhileClosingIsNotSentAgain() = runBlocking {
+        for (failure in listOf(LibraryStaleStateException("revised"), ReadingStateResetException("reset"))) {
+            val saves = Saves(failWith = failure)
+            val session = closeWhileASaveFails(saves)
+
+            assertEquals(1, saves.attempts.get(), "$failure")
+            assertEquals(emptyList(), saves.updates, "$failure")
+            assertTrue(!session.placeNotSaved, "$failure")
         }
     }
 }

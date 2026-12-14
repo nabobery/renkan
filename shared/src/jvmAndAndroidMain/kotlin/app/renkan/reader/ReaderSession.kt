@@ -158,6 +158,12 @@ class ReaderSession internal constructor(
     /** A save that recorded the chapter as completed succeeded. */
     private var savedCompleted = false
 
+    /** The latest settled place to save. Only its outcome decides whether the place is saved. */
+    private var latestSave: ReadingPositionUpdate? = null
+
+    /** The [latestSave] when saving it failed, sent again on the next [settle], or once more on [close]. */
+    private var failedSave: ReadingPositionUpdate? = null
+
     /** Identifies what [state] shows, as [ReaderView.Showing.frame]. */
     private var frame = 0L
 
@@ -171,20 +177,35 @@ class ReaderSession internal constructor(
     private val saves = Channel<ReadingPositionUpdate>(Channel.CONFLATED)
     private var loading: Job = work.launch { open(1) }
     private val saver = work.launch {
-        for (update in saves) {
-            try {
-                save(update)
-                if (update.completed) synchronized(lock) { savedCompleted = true }
-            } catch (failure: CancellationException) {
-                throw failure
-            } catch (_: ReadingStateResetException) {
-                stopSaving(RESET)
-            } catch (_: LibraryStaleStateException) {
-                stopSaving(CHANGED)
-            } catch (_: Exception) {
-                synchronized(lock) { notice = NOT_SAVED }
-                refresh()
+        for (update in saves) saveSettled(update)
+        // Closing stopped taking places. One that failed, even while closing, is sent once more.
+        synchronized(lock) { failedSave?.takeIf { saving } }?.let { saveSettled(it) }
+    }
+
+    /** Saves a settled place and shows the outcome, which decides only while [update] is the [latestSave]. */
+    private suspend fun saveSettled(update: ReadingPositionUpdate) {
+        try {
+            save(update)
+            val cleared = synchronized(lock) {
+                if (update.completed) savedCompleted = true
+                if (update !== latestSave) return@synchronized false
+                failedSave = null
+                (notice == NOT_SAVED).also { if (it) notice = null }
             }
+            if (cleared) refresh()
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: ReadingStateResetException) {
+            stopSaving(RESET)
+        } catch (_: LibraryStaleStateException) {
+            stopSaving(CHANGED)
+        } catch (_: Exception) {
+            synchronized(lock) {
+                if (!saving) return@synchronized
+                notice = NOT_SAVED
+                if (update === latestSave) failedSave = update
+            }
+            refresh()
         }
     }
 
@@ -224,8 +245,8 @@ class ReaderSession internal constructor(
     override fun settle() {
         val update = synchronized(lock) {
             val chapter = chapter
-            if (!moved || !saving || closed || chapter == null) return
-            placeToSave(chapter)
+            if (!saving || closed || chapter == null) return
+            if (moved) placeToSave(chapter) else failedSave ?: return
         }
         saves.trySend(update)
     }
@@ -286,7 +307,7 @@ class ReaderSession internal constructor(
         return work.launch { block(number) }
     }
 
-    /** The place to save now, with the furthest place reached and the completion. Called under lock. */
+    /** The place to save now, with the furthest place reached and the completion, which supersedes any earlier one. Called under lock. */
     private fun placeToSave(chapter: LoadedChapter): ReadingPositionUpdate {
         moved = false
         val reached = furthest?.takeIf { it.isAfter(anchor) } ?: anchor
@@ -303,7 +324,10 @@ class ReaderSession internal constructor(
             position,
             PageAnchor(chapter.revision.pages[reached.page].id, reached.offset),
             completed = completion?.completed == true,
-        )
+        ).also {
+            latestSave = it
+            failedSave = null
+        }
     }
 
     /** The view is no longer at the end, so the person must reach it again, and checks for it stop. Called under lock. */
@@ -314,8 +338,11 @@ class ReaderSession internal constructor(
         checks = null
     }
 
-    /** Whether the library recorded this chapter as read to its end, by this session or before it. */
+    /** Whether this session recorded the chapter as read to its end. */
     internal val savedAsRead: Boolean get() = synchronized(lock) { savedCompleted }
+
+    /** Whether the latest settled place failed to save and waits to be sent again. */
+    internal val placeNotSaved: Boolean get() = synchronized(lock) { failedSave != null }
 
     /** The chapter and the revision of it on show, once it is open. */
     internal val shownRevision: Pair<ChapterId, ManifestRevisionId>?
@@ -326,9 +353,9 @@ class ReaderSession internal constructor(
 
     /**
      * Stops reading pages, takes the bands off the view, waits for decoding in progress, including
-     * that of pages that already left the view, saves the last settled place, and releases
-     * everything the session holds. Waits for a save in progress, never for later input. Every
-     * call returns only once closing finished.
+     * that of pages that already left the view, saves the last settled place, sending it once more
+     * when saving it failed, even while closing, and releases everything the session holds. Waits
+     * for a save in progress, never for later input. Every call returns only once closing finished.
      */
     suspend fun close() {
         val first = synchronized(lock) {
@@ -504,6 +531,7 @@ class ReaderSession internal constructor(
             saving = false
             notice = message
             stale = true
+            failedSave = null
             unreachable = null
         }
         refresh()
