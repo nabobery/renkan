@@ -36,4 +36,4 @@ jobs:
           validate-wrappers: true
 
       - name: Test and build
-        run: ./gradlew --console=plain :shared:allTests :androidApp:assembleDebug :desktopApp:jar
+        run: ./gradlew --console=plain :shared:jvmTest :shared:testAndroidHostTest :androidApp:assembleDebug :desktopApp:jar
