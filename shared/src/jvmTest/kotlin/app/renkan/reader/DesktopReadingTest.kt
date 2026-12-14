@@ -27,6 +27,7 @@ import java.io.ByteArrayOutputStream
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.TimeUnit
 import javax.imageio.ImageIO
 import kotlinx.coroutines.CoroutineScope
@@ -219,8 +220,13 @@ class DesktopReadingTest {
         val process = ProcessBuilder(java.toString(), "@$arguments", StripMemoryChild::class.java.name, mode, strip.toString())
             .redirectErrorStream(true)
             .start()
-        val output = process.inputStream.bufferedReader().readText()
-        check(process.waitFor(2, TimeUnit.MINUTES)) { "The child did not finish." }
-        return process.exitValue() to output
+        try {
+            val reader = process.inputStream.bufferedReader()
+            val output = CompletableFuture.supplyAsync { reader.readText() }.get(2, TimeUnit.MINUTES)
+            check(process.waitFor(2, TimeUnit.MINUTES)) { "The child did not finish." }
+            return process.exitValue() to output
+        } finally {
+            process.destroyForcibly().waitFor()
+        }
     }
 }

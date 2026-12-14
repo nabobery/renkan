@@ -45,8 +45,11 @@ class DesktopPageImaging : PageImaging {
             val decodedBytesPerPixel = decoded.numDataElements * DataBuffer.getDataTypeSize(decoded.dataType) / 8
             ImageIoDecoder(reader, input, reader.getWidth(0), reader.getHeight(0), decodedBytesPerPixel + CONVERTED_BYTES_PER_PIXEL)
         } catch (failure: Throwable) {
-            reader.dispose()
-            input.close()
+            try {
+                reader.dispose()
+            } finally {
+                input.close()
+            }
             throw failure
         }
     }
@@ -67,8 +70,11 @@ class DesktopPageImaging : PageImaging {
         }
 
         override fun close() {
-            reader.dispose()
-            input.close()
+            try {
+                reader.dispose()
+            } finally {
+                input.close()
+            }
         }
     }
 
