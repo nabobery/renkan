@@ -6,7 +6,7 @@ Renkan is a Kotlin Multiplatform project with four modules:
 | --- | --- |
 | `shared` | Shared Kotlin code and the Compose Multiplatform interface |
 | `androidApp` | The Android launcher |
-| `desktopApp` | The desktop launcher for macOS and Windows |
+| `desktopApp` | The desktop launcher for macOS, Windows and Linux |
 | `iosApp` | The Xcode project for the iPhone and iPad launcher |
 
 ## Requirements

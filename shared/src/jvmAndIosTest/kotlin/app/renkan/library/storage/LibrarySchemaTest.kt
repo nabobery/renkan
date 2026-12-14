@@ -146,6 +146,22 @@ class LibrarySchemaTest {
     }
 
     @Test
+    fun schemaRejectsInvalidBindingAccess() = libraryTest { path ->
+        withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
+        fun binding(id: String, grantReference: String, kind: String) =
+            "INSERT INTO local_file_binding (id, access_reference, edition_id, grant_reference, kind) " +
+                "VALUES ('$id', '$id-reference', (SELECT id FROM edition), '$grantReference', '$kind')"
+
+        withRawConnection(path) { connection ->
+            connection.execSQL("PRAGMA foreign_keys = ON")
+            assertFailsWith<SQLiteException>("unknown kind") { connection.execSQL(binding("b1", "grant", "link")) }
+            assertFailsWith<SQLiteException>("empty grant reference") { connection.execSQL(binding("b2", "", "folder")) }
+            connection.execSQL(binding("b3", "grant", "folder"))
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
     fun brokenReferencesAreRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
         rawExecute(path, "INSERT INTO chapter (id, edition_id) VALUES ('orphan', 'missing-edition')")

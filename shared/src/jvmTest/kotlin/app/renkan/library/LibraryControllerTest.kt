@@ -335,6 +335,20 @@ class LibraryControllerTest {
     }
 
     @Test
+    fun folderReturnedWhenAskedForAFileIsStoredAsAFolderAndStaysReadyAfterARescan() = library {
+        picker.choose(folder("Chapter 7", "a", "b"))
+        val controller = open()
+
+        controller.run { addFile() }
+        val scanned = controller.run { rescan() }
+        controller.close()
+
+        assertEquals(Ready, scanned.chapters.single().availability)
+        assertEquals("All chapters are ready.", scanned.notice)
+        assertEquals(ChapterKind.Folder, withLibrary(databasePath) { db -> db.read { it.localFileBindings() } }.single().kind)
+    }
+
+    @Test
     fun identicalCopyAtAnotherPathStaysASeparateChapter() = library {
         val original = archive("Original/Chapter 42.cbz", "a", "b", "c")
         val second = files.resolve("Second edition/Chapter 42.cbz")

@@ -120,7 +120,7 @@ class LibraryController internal constructor(
 
     override fun addFile() = start(Adding) {
         val file = picker.pickArchive() ?: return@start null
-        val chapter = indexChapter(file, ChapterKind.Archive)
+        val chapter = indexChapter(file)
         commit(LocalEditionImport(file.name.withoutArchiveExtension(), null, null, listOf(chapter)))
     }
 
@@ -139,13 +139,13 @@ class LibraryController internal constructor(
             .sortedWith(compareBy(NaturalPageOrder) { it.name })
         if (chapterDocuments.isEmpty()) {
             if (children.none { it.isPage() }) return@start "No chapters found in “${folder.name}”."
-            val chapter = indexChapter(folder, ChapterKind.Folder)
+            val chapter = indexChapter(folder)
             return@start commit(LocalEditionImport(folder.name, null, null, listOf(chapter)), leftOut = listing.leftOut(imported = emptySet()), folder = folder)
         }
         val unreadable = mutableListOf<UnreadableChapterException>()
         val chapters = chapterDocuments.mapNotNull { document ->
             try {
-                indexChapter(document, if (document.isFolder) ChapterKind.Folder else ChapterKind.Archive)
+                indexChapter(document)
             } catch (failure: UnreadableChapterException) {
                 unreadable += failure
                 null
@@ -165,7 +165,7 @@ class LibraryController internal constructor(
             val found = try {
                 documents.locate(chapter.binding.accessReference, chapter.binding.grantReference, kind == ChapterKind.Folder)
                     ?.takeIf { it.reference == chapter.binding.accessReference }
-                    ?.let { indexChapter(it, kind) }
+                    ?.let { indexChapter(it) }
             } catch (_: UnreadableChapterException) {
                 null
             }
@@ -204,7 +204,7 @@ class LibraryController internal constructor(
         val chapter = db.read { reader -> reader.boundChapter(chapterId) } ?: return@start "This chapter has no file to relink."
         val kind = chapter.binding.kind ?: ChapterKind.Archive
         val document = (if (kind == ChapterKind.Folder) picker.pickFolder() else picker.pickArchive()) ?: return@start null
-        val found = indexChapter(document, kind)
+        val found = indexChapter(document)
         if (document.reference != chapter.binding.accessReference && db.read { it.localFileBinding(document.reference) } != null) {
             return@start "“${document.name}” is already in your library."
         }
@@ -347,7 +347,7 @@ class LibraryController internal constructor(
         }
     }
 
-    private suspend fun indexChapter(document: LocalDocument, kind: ChapterKind): LocalChapterImport {
+    private suspend fun indexChapter(document: LocalDocument): LocalChapterImport {
         val index = try {
             documents.index(document, indexer)
         } catch (failure: ListingIncompleteException) {
@@ -358,7 +358,7 @@ class LibraryController internal constructor(
             throw UnreadableChapterException(document, isChapter = true, failure)
         }
         return index.toImport(document.reference, chapterNumber(document.name), translation = null)
-            .copy(grantReference = document.grant, displayName = document.name, kind = kind)
+            .copy(grantReference = document.grant, displayName = document.name, kind = if (document.isFolder) ChapterKind.Folder else ChapterKind.Archive)
     }
 
     /** Releases held grants that no committed binding uses, then shows the library as committed. */
