@@ -781,7 +781,11 @@ class LibraryController internal constructor(
             return
         }
         val (chapterId, revision) = shown
-        val current = runCatching { db.read { reader -> reader.manifestRevisions(chapterId).lastOrNull()?.id } }.getOrNull()
+        val current = try {
+            db.read { reader -> reader.manifestRevisions(chapterId).lastOrNull()?.id }
+        } catch (_: Exception) {
+            return
+        }
         when {
             current != revision -> session.markChanged()
             chapterId == relinked -> session.reopen()

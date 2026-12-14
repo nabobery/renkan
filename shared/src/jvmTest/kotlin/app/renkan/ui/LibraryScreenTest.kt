@@ -5,6 +5,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
@@ -319,6 +320,44 @@ class LibraryScreenTest {
             onAllNodes(isHeading() and hasText("Standard")).assertCountEquals(0)
             onNodeWithText("Collector · 3 minutes ago").assertIsDisplayed()
         }
+    }
+
+    @Test
+    fun chosenHiddenCategoryIsStillChosenAfterReadingAChapter() {
+        val library = FakeLibrary(
+            LibraryState(loaded = true, editions = listOf(standard, collector), categories = listOf(reading, hiddenCategory)),
+        )
+        runComposeUiTest {
+            setContent { Box(Modifier.size(1000.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
+
+            onNodeWithText("Show hidden categories").performClick()
+            onNodeWithText("Fixture Hidden").performClick()
+            onNodeWithText("Ch. 42").performClick()
+            onNodeWithContentDescription("Back to library").performClick()
+
+            onNodeWithText("Show hidden categories").assertIsSelected()
+            onNodeWithText("Fixture Hidden").assertIsSelected()
+            onNode(isHeading() and hasText("Collector")).assertIsDisplayed()
+            onAllNodes(isHeading() and hasText("Standard")).assertCountEquals(0)
+        }
+        assertEquals(listOf("open k2", "close"), library.calls)
+    }
+
+    @Test
+    fun compactLibraryStaysOnRecentlyReadAfterReadingAChapterFromIt() {
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), history = listOf(entry("c2", standard, "Ch. 42", minutesAgo = 0))))
+        runComposeUiTest {
+            setContent { Box(Modifier.size(400.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
+
+            onNodeWithText("Recently read").performClick()
+            onNode(hasText("Ch. 42") and hasText("Standard · Just now")).performClick()
+            onNodeWithContentDescription("Back to library").performClick()
+
+            onNodeWithText("Recently read").assertIsSelected()
+            onNode(hasText("Ch. 42") and hasText("Standard · Just now")).assertIsDisplayed()
+            onAllNodes(isHeading() and hasText("Standard")).assertCountEquals(0)
+        }
+        assertEquals(listOf("open c2", "close"), library.calls)
     }
 
     @Test

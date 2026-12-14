@@ -60,6 +60,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.Saver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -141,7 +142,7 @@ private sealed interface LibraryDialog {
 fun LibraryScreen(library: LocalLibrary?, modifier: Modifier = Modifier) {
     val state = library?.state?.collectAsState()?.value ?: LibraryState(loaded = true)
     var dialog by remember { mutableStateOf<LibraryDialog?>(null) }
-    var filter by remember { mutableStateOf<LibraryFilter>(LibraryFilter.All) }
+    var filter by rememberSaveable(stateSaver = LibraryFilterSaver) { mutableStateOf<LibraryFilter>(LibraryFilter.All) }
     var showHidden by rememberSaveable { mutableStateOf(false) }
     Scaffold(
         modifier = modifier,
@@ -205,6 +206,24 @@ fun LibraryScreen(library: LocalLibrary?, modifier: Modifier = Modifier) {
     if (library != null) dialog?.let { LibraryDialogs(it, state, library) { next -> dialog = next } }
     state.question?.let { QuestionDialog(it) }
 }
+
+/** Keeps a [LibraryFilter] as a string, which every platform can save. */
+private val LibraryFilterSaver = Saver<LibraryFilter, String>(
+    save = { filter ->
+        when (filter) {
+            LibraryFilter.All -> "all"
+            LibraryFilter.Favorites -> "favorites"
+            is LibraryFilter.Category -> "category:${filter.id.value}"
+        }
+    },
+    restore = { saved ->
+        when {
+            saved == "favorites" -> LibraryFilter.Favorites
+            saved.startsWith("category:") -> LibraryFilter.Category(CategoryId(saved.removePrefix("category:")))
+            else -> LibraryFilter.All
+        }
+    },
+)
 
 /** [filter], or all editions once its category is gone or hidden again. */
 private fun LibraryState.shownFilter(filter: LibraryFilter, showHidden: Boolean): LibraryFilter {

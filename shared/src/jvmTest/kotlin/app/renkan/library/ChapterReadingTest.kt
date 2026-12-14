@@ -17,6 +17,7 @@ import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.PageReference
 import app.renkan.library.storage.ReadingProgress
 import app.renkan.library.storage.long
+import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withRawConnection
 import app.renkan.reader.ChapterReader
 import app.renkan.reader.DesktopPageImaging
@@ -460,6 +461,27 @@ class ChapterReadingTest {
 
         assertTrue("changed" in notice.notice!!, notice.notice)
         assertNull(progress().position)
+    }
+
+    @Test
+    fun openChapterKeepsSavingItsPlaceWhenItsPagesCannotBeCheckedAfterAnAction() = fixture {
+        add(archive("Chapter.cbz", 1, 2, 3))
+        val reader = open()
+        reader.drawn()
+
+        rawExecute(databasePath, "ALTER TABLE manifest_revision RENAME TO manifest_revision_away")
+        try {
+            rescanAccepting()
+        } finally {
+            rawExecute(databasePath, "ALTER TABLE manifest_revision_away RENAME TO manifest_revision")
+        }
+        val unchecked = reader.view.value as ReaderView.Showing
+        reader.scrollBy(900f)
+        reader.settle()
+        close()
+
+        assertNull(unchecked.notice)
+        assertEquals(0.5, assertNotNull(progress().position).anchor.offset)
     }
 
     @Test
