@@ -94,6 +94,28 @@ object TestImages {
             segment(0xDA, byteArrayOf(1, 1, 0, 0, 63, 0)) + scan +
             bytes(0xFF, 0xD9)
 
+    /**
+     * An APP1 segment holding EXIF data: a TIFF header in [littleEndian] or big-endian byte order,
+     * then, at [ifdOffset], an IFD whose entries are a width tag and the orientation tag with
+     * [value] stored as [type]. [padding] bytes follow the header before the IFD.
+     */
+    fun exif(value: Int, littleEndian: Boolean = false, ifdOffset: Int = 8, type: Int = 3, padding: Int = 0, entries: Int = 2): ByteArray {
+        fun u16(v: Int) = if (littleEndian) bytes(v and 0xFF, v shr 8 and 0xFF) else bytes(v shr 8 and 0xFF, v and 0xFF)
+        fun u32(v: Int) = if (littleEndian) u16(v and 0xFFFF) + u16(v ushr 16) else u16(v ushr 16) + u16(v and 0xFFFF)
+        val header = (if (littleEndian) "II" else "MM").encodeToByteArray() + u16(42) + u32(ifdOffset)
+        val widthEntry = u16(0x0100) + u16(3) + u32(1) + u16(640) + u16(0)
+        val orientationEntry = u16(0x0112) + u16(type) + u32(1) + u16(value) + u16(0)
+        val ifd = u16(entries) + widthEntry + orientationEntry + u32(0)
+        return segment(0xE1, "Exif".encodeToByteArray() + bytes(0, 0) + header + ByteArray(padding) + ifd)
+    }
+
+    /** [jpeg] with [segments] after its JFIF segment. */
+    fun jpegWith(width: Int, height: Int, vararg segments: ByteArray): ByteArray {
+        val plain = jpeg(width, height)
+        val afterJfif = 2 + 4 + 14
+        return segments.fold(plain.copyOfRange(0, afterJfif)) { file, segment -> file + segment } + plain.copyOfRange(afterJfif, plain.size)
+    }
+
     fun sof(marker: Int, width: Int, height: Int): ByteArray =
         segment(marker, byteArrayOf(8) + uint16(height) + uint16(width) + byteArrayOf(1, 1, 0x11, 0))
 

@@ -7,6 +7,12 @@ import kotlin.time.Instant
 enum class ReadingMode(internal val code: String) {
     /** Pages follow one another in a single scrolling column. */
     Continuous("continuous"),
+
+    /** One page at a time, turned as a whole. */
+    SinglePage("single_page"),
+
+    /** Two pages side by side, turned together. The first page and wide pages are shown alone. */
+    TwoPages("two_pages"),
     ;
 
     internal companion object {
@@ -15,9 +21,11 @@ enum class ReadingMode(internal val code: String) {
     }
 }
 
-/** Which way reading advances. [code] is the stored form. */
+/** Which way reading advances. [code] is the stored form. A continuous column always reads top to bottom. */
 enum class ReadingDirection(internal val code: String) {
     TopToBottom("top_to_bottom"),
+    LeftToRight("left_to_right"),
+    RightToLeft("right_to_left"),
     ;
 
     internal companion object {

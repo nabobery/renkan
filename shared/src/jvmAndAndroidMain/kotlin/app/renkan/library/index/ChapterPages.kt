@@ -1,5 +1,6 @@
 package app.renkan.library.index
 
+import app.renkan.library.storage.PageOrientation
 import app.renkan.library.storage.PageReference
 import java.io.ByteArrayOutputStream
 import java.io.Closeable
@@ -32,10 +33,18 @@ interface PageSink {
 }
 
 /**
- * What the checks found in a page image that was read completely. [byteCount] counts its bytes,
+ * What the checks found in a page image that was read completely. [width] and [height] are as the
+ * file stores them, and [orientation] turns the image for display. [byteCount] counts its bytes,
  * and [wholeImageBytes] is as in [PageImageCheck.wholeImageBytes].
  */
-data class CheckedImage(val format: ImageFormat, val width: Int, val height: Int, val byteCount: Long, val wholeImageBytes: Long)
+data class CheckedImage(
+    val format: ImageFormat,
+    val width: Int,
+    val height: Int,
+    val byteCount: Long,
+    val wholeImageBytes: Long,
+    val orientation: PageOrientation = PageOrientation.Normal,
+)
 
 /**
  * The pages of one chapter, read again one at a time while a reader shows them. Closing releases

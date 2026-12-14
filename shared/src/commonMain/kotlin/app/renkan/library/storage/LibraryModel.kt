@@ -113,7 +113,9 @@ data class LocalChapterImport(
  * folder's listing sorted by name, independent of reading order. [contentSha256] is the SHA-256 of
  * the entry's expanded bytes in lowercase hexadecimal, or null when they could not be read
  * completely. A page with a [failure] keeps its place so it can be retried. [size] describes the
- * image when it was read completely and passed its checks.
+ * image when it was read completely and passed its checks, and [orientation] how it is turned for
+ * display. Only a page with a size has an orientation, and one without leaves a recorded
+ * orientation as it is.
  */
 data class LocalPageImport(
     val entryName: String,
@@ -121,12 +123,14 @@ data class LocalPageImport(
     val contentSha256: String? = null,
     val failure: PageFailure? = null,
     val size: PageSize? = null,
+    val orientation: PageOrientation? = null,
 ) {
     init {
         require(entryName.isNotEmpty()) { "A page entry name cannot be empty." }
         require(sourceOrdinal >= 0) { "A source ordinal cannot be negative." }
         require(contentSha256 == null || contentSha256.isSha256Hex()) { "A content digest must be 64 lowercase hex digits." }
         require(size == null || (contentSha256 != null && failure == null)) { "Only a page that was read and checked has a size." }
+        require(orientation == null || size != null) { "Only a page with a size has an orientation." }
     }
 }
 
@@ -138,6 +142,33 @@ data class PageSize(val width: Int, val height: Int, val byteCount: Long) {
     init {
         require(width > 0 && height > 0) { "A page needs a positive width and height." }
         require(byteCount > 0) { "A page image has at least one byte." }
+    }
+}
+
+/**
+ * How a page image is turned or mirrored for display, as the EXIF orientation values 1 to 8 describe
+ * it. [code] is that value and the stored form. When [transposes] is true, the displayed width is the
+ * stored height.
+ */
+enum class PageOrientation(internal val code: Int) {
+    Normal(1),
+    MirrorHorizontal(2),
+    Rotate180(3),
+    MirrorVertical(4),
+    Transpose(5),
+    Rotate90(6),
+    Transverse(7),
+    Rotate270(8),
+    ;
+
+    val transposes: Boolean get() = code >= Transpose.code
+
+    internal companion object {
+        fun fromCode(code: Int): PageOrientation =
+            entries.firstOrNull { it.code == code } ?: throw IllegalStateException("Unknown page orientation $code")
+
+        /** The orientation an EXIF value names, or [Normal] for any value outside 1 to 8. */
+        fun ofExif(value: Int): PageOrientation = entries.firstOrNull { it.code == value } ?: Normal
     }
 }
 
@@ -297,9 +328,21 @@ internal fun ManifestRevision.hasContentOf(chapter: LocalChapterImport): Boolean
         }
 
 /**
+ * Whether [chapter] found a size or an orientation for a page with the same digest that this
+ * revision records none for.
+ */
+internal fun ManifestRevision.lacksDetailsOf(chapter: LocalChapterImport): Boolean =
+    pages.size == chapter.pages.size &&
+        pages.zip(chapter.pages).any { (stored, found) ->
+            stored.contentSha256 != null && stored.contentSha256 == found.contentSha256 &&
+                ((stored.size == null && found.size != null) || (stored.orientation == null && found.orientation != null))
+        }
+
+/**
  * A page entry of one manifest revision. [ordinal] is its zero-based position in reading order.
- * [sourceOrdinal], [contentSha256], [failure] and [size] are as in [LocalPageImport]. Pages
- * recorded before the library kept them have no source ordinal, digest or size.
+ * [sourceOrdinal], [contentSha256], [failure], [size] and [orientation] are as in
+ * [LocalPageImport]. Pages recorded before the library kept them have no source ordinal, digest,
+ * size or orientation.
  */
 data class PageReference(
     val id: PageId,
@@ -309,6 +352,7 @@ data class PageReference(
     val contentSha256: String?,
     val failure: PageFailure?,
     val size: PageSize? = null,
+    val orientation: PageOrientation? = null,
 )
 
 /**

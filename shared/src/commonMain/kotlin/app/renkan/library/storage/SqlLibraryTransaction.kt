@@ -128,7 +128,7 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
     private fun pages(revisionId: ManifestRevisionId): List<PageReference> =
         list(
             """
-            SELECT id, ordinal, entry_name, source_ordinal, content_sha256, failure, width, height, byte_count
+            SELECT id, ordinal, entry_name, source_ordinal, content_sha256, failure, width, height, byte_count, orientation
             FROM page WHERE manifest_revision_id = ? ORDER BY ordinal
             """,
             revisionId.value,
@@ -145,6 +145,7 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
                 } else {
                     PageSize(it.getLong(6).toInt(), it.getLong(7).toInt(), it.getLong(8))
                 },
+                orientation = if (it.isNull(9)) null else PageOrientation.fromCode(it.getLong(9).toInt()),
             )
         }
 
@@ -237,11 +238,24 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
             chapter.displayName, chapter.kind?.code, binding.id.value,
         )
         if (unchanged) {
-            addMissingSizes(current, chapter)
+            addMissingDetails(current, chapter)
             ChapterImportResult(relink.chapterId, current.id, Unchanged)
         } else {
             ChapterImportResult(relink.chapterId, insertManifest(relink.chapterId, current.revision + 1, chapter), Revised)
         }
+    }
+
+    override fun addMissingPageDetails(
+        chapterId: ChapterId,
+        expectedReference: String,
+        expectedRevision: ManifestRevisionId,
+        chapter: LocalChapterImport,
+    ): Boolean = poisonOnFailure {
+        val current = manifestRevisions(chapterId).lastOrNull()
+        val matches = chapterBinding(chapterId)?.accessReference == expectedReference &&
+            current != null && current.id == expectedRevision && current.hasContentOf(chapter)
+        if (matches) addMissingDetails(current, chapter)
+        matches
     }
 
     override fun saveReadingPosition(update: ReadingPositionUpdate): ReadingProgress = poisonOnFailure {
@@ -477,24 +491,30 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
         )
         val current = manifestRevisions(knownChapter).last()
         if (current.hasContentOf(chapter)) {
-            addMissingSizes(current, chapter)
+            addMissingDetails(current, chapter)
             return ChapterImportResult(knownChapter, current.id, Unchanged)
         }
         return ChapterImportResult(knownChapter, insertManifest(knownChapter, current.revision + 1, chapter), Revised)
     }
 
     /**
-     * Records the sizes [chapter] found for pages of [revision] that have none, as for pages
-     * indexed before the library kept sizes. Only pages whose digest matches are updated.
+     * Records the sizes and orientations [chapter] found for pages of [revision] that have none, as
+     * for pages indexed before the library kept them. Only pages whose digest matches are updated,
+     * and a recorded size or orientation is never replaced.
      */
-    private fun addMissingSizes(revision: ManifestRevision, chapter: LocalChapterImport) {
+    private fun addMissingDetails(revision: ManifestRevision, chapter: LocalChapterImport) {
         revision.pages.zip(chapter.pages) { stored, found ->
+            if (stored.contentSha256 == null || stored.contentSha256 != found.contentSha256) return@zip
             val size = found.size
-            if (stored.size == null && size != null && stored.contentSha256 != null && stored.contentSha256 == found.contentSha256) {
+            if (stored.size == null && size != null) {
                 execute(
                     "UPDATE page SET width = ?, height = ?, byte_count = ? WHERE id = ? AND width IS NULL",
                     size.width, size.height, size.byteCount, stored.id.value,
                 )
+            }
+            val orientation = found.orientation
+            if (stored.orientation == null && orientation != null) {
+                execute("UPDATE page SET orientation = ? WHERE id = ? AND orientation IS NULL", orientation.code, stored.id.value)
             }
         }
     }
@@ -518,11 +538,11 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
             execute(
                 """
                 INSERT INTO page
-                    (id, manifest_revision_id, ordinal, entry_name, source_ordinal, content_sha256, failure, width, height, byte_count)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    (id, manifest_revision_id, ordinal, entry_name, source_ordinal, content_sha256, failure, width, height, byte_count, orientation)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 newId(), revisionId.value, ordinal, page.entryName, page.sourceOrdinal, page.contentSha256, page.failure?.code,
-                page.size?.width, page.size?.height, page.size?.byteCount,
+                page.size?.width, page.size?.height, page.size?.byteCount, page.orientation?.code,
             )
         }
         return revisionId

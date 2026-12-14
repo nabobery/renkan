@@ -11,13 +11,17 @@ import app.renkan.library.index.ChapterPages
 import app.renkan.library.index.CheckedImage
 import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.index.PageSink
+import app.renkan.library.index.TestImages
 import app.renkan.library.index.TestZip
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.PageReference
+import app.renkan.library.storage.ReadingDirection
+import app.renkan.library.storage.ReadingMode
 import app.renkan.library.storage.ReadingProgress
 import app.renkan.library.storage.long
 import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.rows
 import app.renkan.library.storage.withRawConnection
 import app.renkan.reader.ChapterReader
 import app.renkan.reader.DesktopPageImaging
@@ -28,8 +32,12 @@ import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ReaderResources
 import app.renkan.reader.ReaderView
 import app.renkan.reader.RealImages
+import java.nio.ByteBuffer
+import java.nio.channels.ClosedChannelException
+import java.nio.channels.SeekableByteChannel
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -47,6 +55,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -69,9 +78,13 @@ class ChapterReadingTest {
     /**
      * Reads through [PathDocuments], holding each index at [gate] while one is set, and the next
      * opening of pages at [openGate], without letting cancellation end that wait. Counts page reads
-     * that fail in [failedReads].
+     * that fail in [failedReads]. With [holdingArchives], archives are read through [channels] that
+     * can hold their reads.
      */
     private class GatedDocuments(private val delegate: LocalDocuments = PathDocuments()) : LocalDocuments by delegate {
+        @Volatile var holdingArchives = false
+        val channels: MutableList<HoldingChannel> = CopyOnWriteArrayList()
+
         @Volatile var gate: CompletableDeferred<Unit>? = null
         val entered = CompletableDeferred<Unit>()
 
@@ -93,7 +106,11 @@ class ChapterReadingTest {
                 openEntered.complete(Unit)
                 withContext(NonCancellable) { gate.await() }
             }
-            val pages = delegate.openPages(reference, grant, isFolder, indexer)
+            val pages = if (holdingArchives && !isFolder) {
+                indexer.archivePages { HoldingChannel(withContext(Dispatchers.IO) { Files.newByteChannel(Path.of(reference)) }).also { channels += it } }
+            } else {
+                delegate.openPages(reference, grant, isFolder, indexer)
+            }
             return object : ChapterPages by pages {
                 override suspend fun read(page: PageReference, sink: PageSink): CheckedImage = try {
                     pages.read(page, sink)
@@ -102,6 +119,25 @@ class ChapterReadingTest {
                     throw failure
                 }
             }
+        }
+    }
+
+    /** A file whose reads, once [holding], wait until it is closed, as a slow disk's do, and then fail. */
+    private class HoldingChannel(private val file: SeekableByteChannel) : SeekableByteChannel by file {
+        @Volatile var holding = false
+        val held = CompletableDeferred<Unit>()
+        private val closed = CountDownLatch(1)
+
+        override fun read(dst: ByteBuffer): Int {
+            if (!holding) return file.read(dst)
+            held.complete(Unit)
+            closed.await(30, TimeUnit.SECONDS)
+            throw ClosedChannelException()
+        }
+
+        override fun close() {
+            closed.countDown()
+            file.close()
         }
     }
 
@@ -415,6 +451,34 @@ class ChapterReadingTest {
         val read = withTimeout(10_000) { library.state.first { state -> state.editions.single().chapters.single().read } }
         assertTrue(read.editions.single().chapters.single().read)
         assertEquals(0, resources.tileBytes.inUse)
+    }
+
+    @Test
+    fun checkReadingTheArchiveYieldsItToThePageANewLayoutShowsAndTheChapterCompletesOnceThatPageIsDrawn() = fixture {
+        documents.holdingArchives = true
+        add(archive("Chapter.cbz", 1, 2, 3, 4, 5, 6, 7))
+        val reader = open()
+        reader.setViewport(1200, 900)
+        reader.drawn()
+        reader.scrollBy(100_000f)
+        withTimeout(30_000) {
+            reader.view.first { it is ReaderView.Showing && it.pages.map { page -> page.number } == listOf(7) && it.pages.single().tiles.isNotEmpty() }
+        }
+        documents.channels.forEach { it.holding = true }
+        reader.drawFramesUntil { documents.channels.any { it.held.isCompleted } }
+
+        reader.setLayout(ReadingMode.TwoPages, ReadingDirection.RightToLeft)
+        val spread = withTimeoutOrNull(5_000) {
+            reader.view.first { it is ReaderView.Showing && it.pages.map { page -> page.number } == listOf(6, 7) && it.pages.all { page -> page.tiles.isNotEmpty() } }
+        }
+        assertNotNull(spread, "Page 6 was not drawn while a check held the archive.")
+        assertTrue(!(reader as ReaderSession).savedAsRead)
+        reader.drawFramesUntil { reader.savedAsRead }
+        close()
+        assertTrue(progress().completed)
+        assertEquals(0, documents.failedReads.get(), "A read failed instead of stopping.")
+        assertEquals(0, resources.tileBytes.inUse)
+        assertEquals(0, resources.decoders.inUse)
     }
 
     @Test
@@ -768,5 +832,154 @@ class ChapterReadingTest {
         reader.drawFramesUntil { reader.savedAsRead }
         close()
         assertTrue(progress().completed)
+    }
+
+    /** Adds a folder of chapter archives named [names], each with [pages] pages, as one edition. */
+    private suspend fun Fixture.addSeries(vararg names: String, pages: Int = 3): LibraryEdition {
+        val folder = Files.createDirectories(files.resolve("Series"))
+        for (name in names) Files.write(folder.resolve(name), Files.readAllBytes(archive("$name.tmp", *IntArray(pages) { it + 1 })))
+        picker.folders.addLast(folder)
+        idle()
+        library.addFolder()
+        return idle().editions.single()
+    }
+
+    @Test
+    fun chaptersAreListedInTheNaturalOrderOfTheirTitles() = fixture {
+        val edition = addSeries("Ch. 1.5.cbz", "Ch. 1.cbz", "Ch. 10.cbz", "Ch. 2.cbz")
+
+        assertEquals(listOf("Ch. 1", "Ch. 1.5", "Ch. 2", "Ch. 10"), edition.chapters.map { it.title })
+    }
+
+    /** The reading progress of [chapterId], read through a separate connection once the library closed. */
+    private suspend fun Fixture.progressOf(chapterId: ChapterId): ReadingProgress {
+        library.close()
+        val db = LibraryDatabase.open(databasePath)
+        try {
+            return db.read { it.readingProgress(chapterId) }
+        } finally {
+            db.close()
+        }
+    }
+
+    @Test
+    fun nextAndPreviousChaptersOpenInTheLayoutBeingReadAtTheirStartAndEndWithoutSavingOrCompleting() = fixture {
+        val (one, two) = addSeries("Ch. 1.cbz", "Ch. 2.cbz").chapters
+        val listed = library.state.value
+        assertEquals(two.id, listed.adjacentChapter(one.id, forward = true)?.id)
+        assertEquals(one.id, listed.adjacentChapter(two.id, forward = false)?.id)
+        assertNull(listed.adjacentChapter(two.id, forward = true))
+        assertNull(listed.adjacentChapter(one.id, forward = false))
+
+        val first = open("Ch. 1")
+        first.drawn()
+        first.setLayout(ReadingMode.SinglePage, ReadingDirection.RightToLeft)
+        library.openAdjacentChapter(one.id, forward = true)
+        val second = assertNotNull(library.reader.value)
+        assertEquals(two.id, second.chapterId)
+        second.setViewport(400, 600)
+        val start = second.drawn()
+        assertEquals(listOf(1), start.pages.map { it.number })
+        assertEquals(ReadingMode.SinglePage to ReadingDirection.RightToLeft, start.mode to start.direction)
+
+        library.openAdjacentChapter(one.id, forward = true)
+        assertSame(second, library.reader.value, "A request for a chapter already left changed the open one.")
+        library.openAdjacentChapter(two.id, forward = true)
+        assertSame(second, library.reader.value, "The last chapter has no next one.")
+
+        library.openAdjacentChapter(two.id, forward = false)
+        val back = assertNotNull(library.reader.value)
+        assertEquals(one.id, back.chapterId)
+        back.setViewport(400, 600)
+        val end = back.drawn()
+        assertEquals(listOf(3), end.pages.map { it.number }, "The previous chapter opens at its end.")
+        assertEquals(ReadingMode.SinglePage, end.mode)
+        repeat(25) {
+            (back.view.value as? ReaderView.Showing)?.let { back.drawn(it.frame) }
+            delay(20)
+        }
+        assertTrue(!(back as ReaderSession).savedAsRead, "Opening at the end completed the chapter.")
+        close()
+
+        val left = progressOf(one.id)
+        assertEquals(ReadingMode.SinglePage to ReadingDirection.RightToLeft, assertNotNull(left.position).let { it.mode to it.direction })
+        assertEquals(0.0, left.position.anchor.offset)
+        assertTrue(!left.completed, "Leaving a chapter that was not read to its end marked it read.")
+        assertNull(progressOf(two.id).position, "Opening the next chapter saved a place in it.")
+
+        val reopened = Fixture(root).apply { idle() }
+        val again = reopened.open("Ch. 1").firstShown()
+        reopened.close()
+        reopened.library.close()
+        reopened.scope.cancel()
+        assertEquals(ReadingMode.SinglePage to ReadingDirection.RightToLeft, again.mode to again.direction)
+        assertEquals(listOf(1), again.pages.map { it.number })
+    }
+
+    @Test
+    fun chapterOpenedFromOneStillOpeningOrThatCannotBeOpenedPassesTheLayoutOn() = fixture {
+        val (one, two, three) = addSeries("Ch. 1.cbz", "Ch. 2.cbz", "Ch. 3.cbz").chapters
+        val first = open("Ch. 1")
+        first.drawn()
+        first.setLayout(ReadingMode.SinglePage, ReadingDirection.RightToLeft)
+
+        // The person moves on again while the next chapter's pages are still opening.
+        val opening = CompletableDeferred<Unit>().also { documents.openGate = it }
+        library.openAdjacentChapter(one.id, forward = true)
+        withTimeout(10_000) { documents.openEntered.await() }
+        library.openAdjacentChapter(two.id, forward = true)
+        opening.complete(Unit)
+        val third = assertNotNull(library.reader.value)
+        assertEquals(three.id, third.chapterId)
+        third.setViewport(400, 600)
+        assertEquals(ReadingMode.SinglePage to ReadingDirection.RightToLeft, third.drawn().let { it.mode to it.direction })
+
+        // A chapter between them that cannot be opened passes it on too.
+        Files.delete(files.resolve("Series").resolve("Ch. 2.cbz"))
+        library.openAdjacentChapter(three.id, forward = false)
+        val missing = assertNotNull(library.reader.value)
+        assertEquals(two.id, missing.chapterId)
+        withTimeout(30_000) { missing.view.first { it is ReaderView.Failed } }
+        library.openAdjacentChapter(two.id, forward = false)
+        val back = assertNotNull(library.reader.value)
+        assertEquals(one.id, back.chapterId)
+        back.setViewport(400, 600)
+        assertEquals(ReadingMode.SinglePage to ReadingDirection.RightToLeft, back.drawn().let { it.mode to it.direction })
+        close()
+    }
+
+    @Test
+    fun rescanRecordsMissingPageDetailsOfUnchangedChaptersWithoutChangingThemOrTheirProgress() = fixture {
+        val file = files.resolve("Turned.cbz")
+        val entries = listOf(
+            TestZip.Entry("1.png", RealImages.stripedPng(800, 1200, band = 1200, first = 1), TestZip.DEFLATED),
+            TestZip.Entry("2.jpg", TestImages.jpegWith(30, 20, TestImages.exif(6)), TestZip.DEFLATED),
+        )
+        Files.write(file, TestZip.archive(entries))
+        add(file)
+        val reader = open("Turned")
+        reader.drawn()
+        reader.scrollBy(300f)
+        reader.settle()
+        close()
+        library.close()
+
+        fun pages() = withRawConnection(databasePath) { it.rows("SELECT id, manifest_revision_id, ordinal, width, height, byte_count, orientation FROM page ORDER BY ordinal") }
+        fun progressRows() = withRawConnection(databasePath) { it.rows("SELECT * FROM reading_progress") }
+        val recorded = pages()
+        val progress = progressRows()
+        assertEquals(listOf("1", "6"), recorded.map { it.substringAfterLast('|') }, "The pages were not recorded with their orientations.")
+        assertEquals(1, progress.size)
+        // As in a library from before the reader recorded orientations, or sizes for the first page.
+        rawExecute(databasePath, "UPDATE page SET orientation = NULL", "UPDATE page SET width = NULL, height = NULL, byte_count = NULL WHERE ordinal = 0")
+
+        val reopened = Fixture(root).apply { idle() }
+        val rescanned = reopened.rescanAccepting()
+        reopened.library.close()
+        reopened.scope.cancel()
+        assertEquals("All chapters are ready.", rescanned.notice)
+        assertEquals(recorded, pages(), "Rescan did not record the missing details in place.")
+        assertEquals(progress, progressRows())
+        assertEquals(1L, withRawConnection(databasePath) { it.long("SELECT count(*) FROM manifest_revision") })
     }
 }

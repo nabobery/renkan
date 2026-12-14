@@ -152,7 +152,7 @@ internal class ChapterScan(private val limits: ChapterIndexLimits, private val c
         val pages = pageEntries.map { entry ->
             val content = read(source, entry, budget, keepBytes = false, image = PageImageCheck(limits), unknownSizeLimit = limits.maxEntryBytes.toLong())
             val image = (content.image as? PageImageResult.Valid)?.takeIf { content.failure == null }
-            IndexedPage(entry.name, entry.ordinal, content.byteCount, content.sha256, image?.format, image?.width, image?.height, content.failure)
+            IndexedPage(entry.name, entry.ordinal, content.byteCount, content.sha256, image?.format, image?.width, image?.height, content.failure, image?.orientation)
         }
         return ChapterIndex(pages.sortedWith(compareBy(NaturalPageOrder) { it.entryName }), publicationDate, fileModifiedAt)
     }
@@ -184,7 +184,7 @@ internal class ChapterScan(private val limits: ChapterIndexLimits, private val c
             content.failure?.let { throw PageReadException(it) }
             val image = content.image as PageImageResult.Valid
             if (image.format == ImageFormat.Png && stream.problem() != null) throw PageReadException(DamagedImage)
-            return CheckedImage(image.format, image.width, image.height, content.byteCount, check.wholeImageBytes)
+            return CheckedImage(image.format, image.width, image.height, content.byteCount, check.wholeImageBytes, image.orientation)
         }
     }
 

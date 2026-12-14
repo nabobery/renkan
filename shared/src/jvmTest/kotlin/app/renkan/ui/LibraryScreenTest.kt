@@ -10,7 +10,10 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.swipeUp
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performScrollTo
@@ -55,6 +58,7 @@ import app.renkan.reader.ReaderView
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlin.time.Duration.Companion.minutes
@@ -97,6 +101,12 @@ class LibraryScreenTest {
         override fun closeChapter() {
             calls += "close"
             reader.value = null
+        }
+
+        override fun openAdjacentChapter(from: ChapterId, forward: Boolean) {
+            calls += "${if (forward) "next" else "previous"} ${from.value}"
+            val chapter = state.value.adjacentChapter(from, forward) ?: return
+            reader.value = FakeReader(chapter.title, chapterId = chapter.id)
         }
 
         override fun setFavorite(editionId: EditionId, favorite: Boolean) {
@@ -537,6 +547,38 @@ class LibraryScreenTest {
             onNodeWithText("Relink").performClick()
         }
         assertEquals(listOf("open c3", "rescan", "relink c3"), library.calls)
+    }
+
+    @Test
+    fun chapterOpenedInPlaceOfAnotherGetsTheViewSizeAndTheKeyboard() {
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard)))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Ch. 41").performClick()
+            val first = library.reader.value as FakeReader
+            first.view.value = ReaderView.Showing(pages = emptyList(), notice = null)
+            waitForIdle()
+            onNodeWithContentDescription("Previous chapter").assertIsNotEnabled()
+
+            onNodeWithContentDescription("Next chapter").performClick()
+            waitForIdle()
+            val second = library.reader.value as FakeReader
+            second.view.value = ReaderView.Showing(pages = emptyList(), notice = null)
+            waitForIdle()
+            val left = first.scrolls.size to first.settles
+            onRoot().performTouchInput { swipeUp() }
+            waitForIdle()
+            val swiped = second.scrolls.size to second.settles
+            onRoot().performKeyInput { pressKey(Key.PageDown) }
+            waitForIdle()
+
+            assertEquals("Ch. 42", second.title)
+            assertTrue(second.viewports.isNotEmpty(), "The chapter opened in place of another never learned the view's size.")
+            assertEquals(left, first.scrolls.size to first.settles, "The chapter that was left still moved or settled.")
+            assertTrue(swiped.first > 0 && swiped.second > 0, "The swipe did not move and settle the chapter opened in place of another: $swiped")
+            assertTrue(second.scrolls.size > swiped.first, "The chapter opened in place of another did not get the keyboard.")
+        }
+        assertEquals(listOf("open c1", "next c1"), library.calls)
     }
 
     @Test

@@ -47,6 +47,7 @@ class ReadingProcessDeathTest {
         assertEquals(listOf(restored.toString()), seen)
         val lastPage = withLibrary(path) { db -> db.read { it.manifestRevisions(restored.chapterId).last() }.pages.last() }
         assertEquals(PageAnchor(lastPage.id, ReadingPositionChild.OFFSET), restored.position?.anchor)
+        assertEquals(ReadingMode.TwoPages to ReadingDirection.RightToLeft, restored.position?.let { it.mode to it.direction })
         assertEquals(restored.position?.anchor, restored.furthest)
         assertEquals(committed.generation, restored.generation)
         assertEquals(listOf("${restored.chapterId.value}|${ReadingPositionChild.READ_AT.toEpochMilliseconds()}"), history(path))

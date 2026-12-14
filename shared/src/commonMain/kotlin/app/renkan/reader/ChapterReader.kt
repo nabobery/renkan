@@ -2,18 +2,27 @@ package app.renkan.reader
 
 import androidx.compose.ui.graphics.ImageBitmap
 import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.ReadingDirection
+import app.renkan.library.storage.ReadingMode
+import kotlin.math.floor
 import kotlinx.coroutines.flow.StateFlow
 
 /**
- * One chapter open for reading in a single scrolling column. The interface reports the view's size,
- * the person's scrolling and each frame it draws, and draws what [view] holds.
+ * One chapter open for reading, as a single scrolling column or a page or two at a time. The
+ * interface reports the view's size, the person's scrolling, page turns and layout choices and each
+ * frame it draws, and draws what [view] holds.
  *
- * Only movement the person makes is remembered, and only once it comes to rest: opening the
- * chapter, restoring its place and resizing the view never change the saved position.
+ * The place is a page and a part of its height. Changing the layout, its direction or the view's
+ * size keeps that page in view, and turning a page shows the next screen from its first page.
+ *
+ * Only what the person does is remembered: movement once it comes to rest, a page turn, and a
+ * layout chosen, which is saved with the place. Opening the chapter, restoring its place, opening
+ * it at its end and resizing the view never change the saved position.
  *
  * The chapter counts as read once the person brings the view to its end, a drawn frame shows its
- * last rows there, and every page was read, checked and decoded without failing. Opening, restoring
- * or resizing at the end never counts, nor does decoding the end ahead of the view.
+ * last rows there, together with every other page on that screen, and every page was read, checked
+ * and decoded without failing. Opening, restoring or resizing at the end never counts, nor does
+ * decoding the end ahead of the view.
  */
 interface ChapterReader {
     val title: String
@@ -36,6 +45,18 @@ interface ChapterReader {
     /** The person's scrolling came to rest. */
     fun settle()
 
+    /**
+     * Shows the chapter in [mode], placing and turning pages in [direction]. A continuous column
+     * always runs from top to bottom. The choice is saved with the place.
+     */
+    fun setLayout(mode: ReadingMode, direction: ReadingDirection)
+
+    /**
+     * Turns to the next screen when [forward], or the previous one, in a page-at-a-time layout,
+     * and says what happened. In a continuous column nothing turns.
+     */
+    fun turn(forward: Boolean): PageTurn
+
     /** What [view] held as [ReaderView.Showing.frame] is now drawn on screen. */
     fun drawn(frame: Long)
 
@@ -46,6 +67,24 @@ interface ChapterReader {
      * chapter, or its reading progress started over, places are no longer saved.
      */
     fun retry()
+}
+
+/** What turning a page did. */
+enum class PageTurn {
+    /** Another screen is shown. */
+    Moved,
+
+    /** The last screen was already shown, and now counts as reached by the person. */
+    Arrived,
+
+    /** The last screen was shown and reached, so only the next chapter lies further. */
+    PastEnd,
+
+    /** The first screen was shown, so only the previous chapter lies before it. */
+    PastStart,
+
+    /** Nothing can turn now. */
+    None,
 }
 
 /** What the person can do about a problem the reader shows. */
@@ -76,18 +115,25 @@ sealed interface ReaderView {
      * such as a place that could not be saved. [problem] describes pages that cannot be shown,
      * including pages outside the view. [frame] identifies this state, and changes whenever a
      * drawing of it would show something else or say something new about the chapter's end.
+     * [mode] and [direction] are the layout pages are shown in, and [pages] are in reading order.
      */
     data class Showing(
         val pages: List<VisiblePage>,
         val notice: String?,
         val problem: ReaderProblem? = null,
         val frame: Long = 0,
+        val mode: ReadingMode = ReadingMode.Continuous,
+        val direction: ReadingDirection = ReadingDirection.TopToBottom,
     ) : ReaderView
 }
 
 /**
  * A page that overlaps the view. [top] is the position of its top edge relative to the view's top
- * edge, which is negative once it has scrolled past, and [height] its full height, in pixels.
+ * edge, which is negative once it has scrolled past, and [height] its full height, in pixels. A
+ * reader places both on whole pixels. [bottom] is the exclusive edge relative to the view,
+ * shared with the next page's top in a column. Adding [top] and [height] after conversion
+ * to Float can lose whole rows on a tall page. [left] is the position of its left edge,
+ * and [width] its width, or null when it spans the view.
  * [tiles] are the decoded parts available so far. [failure] says why the page cannot be shown.
  */
 data class VisiblePage(
@@ -96,10 +142,64 @@ data class VisiblePage(
     val height: Float,
     val tiles: List<PageTile>,
     val failure: String?,
+    val left: Float = 0f,
+    val width: Float? = null,
+    val bottom: Float = top + height,
 )
 
 /**
- * A decoded band of a page, drawn across the page's width from [top] to [top] + [height], in view
- * pixels from the page's top edge.
+ * A decoded band of a page, drawn across the page's width from [top] down to [bottom], in view
+ * pixels from the page's top edge. A band's [bottom] is the very same number as the next band's
+ * [top], and the last band's is the page's height, so the bands meet at one rounded edge.
  */
-class PageTile(val image: ImageBitmap, val top: Float, val height: Float)
+class PageTile(val image: ImageBitmap, val top: Float, val bottom: Float) {
+    val height: Float get() = bottom - top
+}
+
+/**
+ * The whole view pixel an edge at [position] is drawn at. Every edge goes through this one
+ * rounding, so two parts that share an edge meet without a gap or a row drawn twice.
+ */
+internal fun snapEdge(position: Float): Int = floor(position + 0.5f).toInt()
+
+/**
+ * The view rows [tile] of this page is drawn on, from the first up to but excluding the last.
+ *
+ * Every edge goes through [snapEdge], so bands meet without a gap or a row drawn twice. An edge
+ * between bands stays at least a row above the page's bottom edge, so the band holding the page's
+ * last rows always takes its last view row, however thin it is there. Another band thinner than a
+ * pixel may be empty.
+ */
+internal fun VisiblePage.drawnRows(tile: PageTile): IntRange = drawnEdge(tile.top) until drawnEdge(tile.bottom)
+
+/** The view row an edge [position] pixels below this page's top is drawn at, as [drawnRows] describes. */
+private fun VisiblePage.drawnEdge(position: Float): Int {
+    val pageTop = snapEdge(top)
+    val pageBottom = snapEdge(bottom)
+    if (position >= height) return pageBottom
+    return snapEdge(top + position).coerceAtMost(pageBottom - 1).coerceAtLeast(pageTop)
+}
+
+/** The view columns this page is drawn on in a view [viewWidth] wide, through the same rounding as its rows. */
+internal fun VisiblePage.drawnColumns(viewWidth: Int): IntRange = snapEdge(left) until snapEdge(left + (width ?: viewWidth.toFloat()))
+
+/**
+ * Whether the band holding this page's last rows is drawn at least a pixel in size, with its last
+ * row inside a view [viewWidth] × [viewHeight] and its columns over the view. Another band ending
+ * near the bottom never stands in for it.
+ */
+internal fun VisiblePage.drawsItsLastBandInside(viewWidth: Int, viewHeight: Int): Boolean {
+    val last = tiles.lastOrNull { it.bottom >= height } ?: return false
+    val rows = drawnRows(last)
+    val columns = drawnColumns(viewWidth)
+    return !rows.isEmpty() && rows.last in 0 until viewHeight && !columns.isEmpty() && columns.first < viewWidth && columns.last >= 0
+}
+
+/** Whether none of this page's rows is drawn inside a view [viewHeight] high, though its edges overlap the view by less than a row. */
+internal fun VisiblePage.drawsNoRowsInside(viewHeight: Int): Boolean = snapEdge(bottom) <= 0 || snapEdge(top) >= viewHeight
+
+/** Whether some of this page is drawn inside a view [viewWidth] × [viewHeight], and none of it beside the view. */
+internal fun VisiblePage.isDrawnInside(viewWidth: Int, viewHeight: Int): Boolean {
+    val columns = drawnColumns(viewWidth)
+    return !columns.isEmpty() && columns.first >= 0 && columns.last < viewWidth && snapEdge(top) < viewHeight && snapEdge(bottom) > 0
+}

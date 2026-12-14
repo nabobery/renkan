@@ -1,6 +1,14 @@
 package app.renkan.reader
 
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.asComposeCanvas
 import androidx.compose.ui.graphics.asComposeImageBitmap
+import androidx.compose.ui.graphics.drawscope.CanvasDrawScope
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.index.ChapterChangedException
 import app.renkan.library.index.ChapterPages
@@ -19,6 +27,7 @@ import app.renkan.library.storage.ManifestRevisionId
 import app.renkan.library.storage.PageAnchor
 import app.renkan.library.storage.PageFailure
 import app.renkan.library.storage.PageId
+import app.renkan.library.storage.PageOrientation
 import app.renkan.library.storage.PageReference
 import app.renkan.library.storage.PageSize
 import app.renkan.library.storage.ReadingDirection
@@ -34,8 +43,11 @@ import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
-import kotlin.math.floor
+import app.renkan.ui.drawPages
 import org.jetbrains.skia.Bitmap
+import org.jetbrains.skia.Canvas
+import org.jetbrains.skia.ColorAlphaType
+import org.jetbrains.skia.ImageInfo
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
@@ -43,12 +55,13 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.channels.SendChannel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.AfterTest
@@ -59,6 +72,8 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
+import kotlin.math.floor
+import kotlinx.coroutines.channels.SendChannel
 
 /** A reading session lays pages out from the saved place, decodes what is visible within limits, and saves only settled movement. */
 class ReaderSessionTest {
@@ -86,7 +101,8 @@ class ReaderSessionTest {
 
     /**
      * Pages whose bytes are their names, and whose images have the recorded sizes unless [actual]
-     * says otherwise. A page named in [held] is read once its gate completes.
+     * says otherwise, stored the way [orientations] say. A page named in [held] is read once its
+     * gate completes. With [turns], reads take turns as an archive's do.
      */
     private class FakePages(
         private val actual: Map<String, Pair<Int, Int>> = emptyMap(),
@@ -96,6 +112,8 @@ class ReaderSessionTest {
         private val held: Map<String, CompletableDeferred<Unit>> = emptyMap(),
         private val closeFailure: Exception? = null,
         private val missing: Set<String> = emptySet(),
+        private val orientations: Map<String, PageOrientation> = emptyMap(),
+        private val turns: Mutex? = null,
     ) : ChapterPages {
         val reads: MutableList<String> = CopyOnWriteArrayList()
         @Volatile var closed = false
@@ -103,7 +121,9 @@ class ReaderSessionTest {
         val reading = AtomicInteger()
         val mostReading = AtomicInteger()
 
-        override suspend fun read(page: PageReference, sink: PageSink): CheckedImage {
+        override suspend fun read(page: PageReference, sink: PageSink): CheckedImage = turns?.withLock { readNow(page, sink) } ?: readNow(page, sink)
+
+        private suspend fun readNow(page: PageReference, sink: PageSink): CheckedImage {
             reads += page.entryName
             mostReading.accumulateAndGet(reading.incrementAndGet(), ::maxOf)
             try {
@@ -114,7 +134,10 @@ class ReaderSessionTest {
                 sink.begin(bytes.size.toLong())
                 sink.write(bytes, 0, bytes.size)
                 val (width, height) = actual[page.entryName] ?: (page.size!!.width to page.size.height)
-                return CheckedImage(ImageFormat.Png, width, height, bytes.size.toLong(), wholeImageBytesOf[page.entryName] ?: wholeImageBytes)
+                return CheckedImage(
+                    ImageFormat.Png, width, height, bytes.size.toLong(), wholeImageBytesOf[page.entryName] ?: wholeImageBytes,
+                    orientations[page.entryName] ?: PageOrientation.Normal,
+                )
             } finally {
                 reading.decrementAndGet()
             }
@@ -161,8 +184,8 @@ class ReaderSessionTest {
             opened.incrementAndGet()
             mostOpen.accumulateAndGet(open.incrementAndGet(), ::maxOf)
             return object : PageDecoder {
-                override val width = image.width
-                override val height = image.height
+                override val width = image.shownWidth
+                override val height = image.shownHeight
                 override val extraBytesPerPixel = extraBytes
 
                 override fun decode(top: Int, bottom: Int, sample: Int): DecodedTile {
@@ -176,7 +199,7 @@ class ReaderSessionTest {
                     pageGates[name]?.await(10, TimeUnit.SECONDS)
                     produced.incrementAndGet()
                     var done = false
-                    val image = Bitmap().apply { allocN32Pixels((width + sample - 1) / sample, (bottom - top + sample - 1) / sample) }.asComposeImageBitmap()
+                    val image = Bitmap().apply { allocN32Pixels((decode.width + sample - 1) / sample, (bottom - top + sample - 1) / sample) }.asComposeImageBitmap()
                     return DecodedTile(image) {
                         if (done) disposedTwice.incrementAndGet() else disposed.incrementAndGet()
                         done = true
@@ -221,13 +244,16 @@ class ReaderSessionTest {
         generation: Long = 3,
         load: (suspend () -> LoadedChapter)? = null,
         scope: CoroutineScope = this.scope,
+        mode: ReadingMode = ReadingMode.Continuous,
+        direction: ReadingDirection = ReadingDirection.TopToBottom,
+        atEnd: Boolean = false,
     ) = ReaderSession(
         title = "Chapter",
         chapterId = chapterId,
         resources = resources,
         imaging = imaging,
         scope = scope,
-        load = load ?: { LoadedChapter(chapterId, generation, revision(pages), start, chapterPages) },
+        load = load ?: { LoadedChapter(chapterId, generation, revision(pages), start, chapterPages, mode = mode, direction = direction, atEnd = atEnd) },
         save = saves::save,
     )
 
@@ -283,7 +309,8 @@ class ReaderSessionTest {
         session.close()
 
         assertEquals(3, resized.pages.first().number)
-        assertEquals(-337.5f, resized.pages.first().top)
+        // A page in a column is placed on whole view rows, and an edge half way through a row is drawn on the row below it.
+        assertEquals(-337f, resized.pages.first().top)
         assertEquals(0, saves.attempts.get())
     }
 
@@ -1649,11 +1676,12 @@ class ReaderSessionTest {
                 assertEquals(steps, steps.map { session.scrollBy(it) })
                 assertTrue(session.drawFramesUntil { saves.completions > 0 }, "Stopping at $steps did not complete the chapter.")
 
-                // The screen draws each band from the pixel row its top falls in.
+                // The half-pixel last band takes the view's last row, and the band above it ends there.
                 val last = (session.view.value as ReaderView.Showing).pages.last()
                 val band = last.tiles.maxBy { it.top }
-                assertEquals(0.5f, band.height)
-                assertTrue(floor(last.top + band.top) < 768f, "After $steps the last band is drawn at ${last.top + band.top}, below the view.")
+                assertTrue(band.height < 1f, "The last band is ${band.height} pixels high.")
+                assertEquals(767..767, last.drawnRows(band), "After $steps the last band is not drawn on the view's last row.")
+                assertEquals(767, last.drawnRows(last.tiles.minBy { it.top }).last + 1, "After $steps the bands do not meet at one edge.")
             } finally {
                 session.close()
             }
@@ -1820,6 +1848,762 @@ class ReaderSessionTest {
 
             assertEquals(3, loads.get(), "opened: $opened")
         }
+    }
+
+
+    private val ReaderView.Showing.numbers: List<Int> get() = pages.map { it.number }
+
+    @Test
+    fun pageLayoutsShowTheScreenHoldingThePlaceAndKeepItsPageAndOffsetAcrossLayoutsAndSizes() = runBlocking {
+        val saves = Saves()
+        val session = session(pages, start = PageAnchor(PageId("p3"), 0.5), saves = saves)
+        session.setViewport(1200, 900)
+        session.rendered(900)
+        assertEquals(PageTurn.None, session.turn(forward = true), "A column does not turn.")
+
+        session.setLayout(ReadingMode.SinglePage, ReadingDirection.RightToLeft)
+        val single = session.showing { it.mode == ReadingMode.SinglePage }
+        assertEquals(listOf(4), single.numbers)
+        assertEquals(Triple(300f, 0f, 600f), single.pages.single().let { Triple(it.left, it.top, it.width) })
+        assertEquals(900f, single.pages.single().height)
+        saves.awaitUpdates(1)
+
+        session.setLayout(ReadingMode.TwoPages, ReadingDirection.RightToLeft)
+        val spread = session.showing { it.mode == ReadingMode.TwoPages }
+        assertEquals(listOf(4, 5), spread.numbers, "The pages are listed in reading order.")
+        assertEquals(listOf(600f, 0f), spread.pages.map { it.left }, "The earlier page is on the right.")
+        saves.awaitUpdates(2)
+
+        session.setLayout(ReadingMode.TwoPages, ReadingDirection.LeftToRight)
+        assertEquals(listOf(0f, 600f), session.showing { it.direction == ReadingDirection.LeftToRight }.pages.map { it.left })
+        session.setViewport(900, 1200)
+        assertEquals(listOf(4, 5), session.showing { shown -> shown.pages.all { it.width == 450f } }.numbers)
+        saves.awaitUpdates(3)
+
+        session.setLayout(ReadingMode.Continuous, ReadingDirection.RightToLeft)
+        val column = session.showing { it.mode == ReadingMode.Continuous }
+        assertEquals(ReadingDirection.TopToBottom, column.direction, "A column always runs from top to bottom.")
+        assertEquals(4, column.numbers.first())
+        assertEquals(-675f, column.pages.first().top, "The column shows the place's page from where it was.")
+        session.settle()
+        session.close()
+
+        assertEquals(
+            listOf(
+                ReadingMode.SinglePage to ReadingDirection.RightToLeft,
+                ReadingMode.TwoPages to ReadingDirection.RightToLeft,
+                ReadingMode.TwoPages to ReadingDirection.LeftToRight,
+                ReadingMode.Continuous to ReadingDirection.TopToBottom,
+            ),
+            saves.updates.map { it.position.mode to it.position.direction },
+        )
+        assertTrue(saves.updates.all { it.position.anchor == PageAnchor(PageId("p3"), 0.5) && !it.completed }, "${saves.updates}")
+    }
+
+    @Test
+    fun turningShowsTheNextScreenFromItsFirstPageSavesItAndStopsAtTheFirst() = runBlocking {
+        val saves = Saves()
+        val session = session(pages, start = PageAnchor(PageId("p0"), 0.25), saves = saves, mode = ReadingMode.TwoPages, direction = ReadingDirection.RightToLeft)
+        session.setViewport(1200, 900)
+        assertEquals(listOf(1), session.showing().numbers)
+        assertEquals(0f, session.scrollBy(300f), "A page-at-a-time layout does not scroll.")
+
+        assertEquals(PageTurn.Moved, session.turn(forward = true))
+        assertEquals(listOf(2, 3), session.showing { it.numbers == listOf(2, 3) }.numbers)
+        saves.awaitUpdates(1)
+        assertEquals(PageTurn.Moved, session.turn(forward = true))
+        saves.awaitUpdates(2)
+        assertEquals(PageTurn.Moved, session.turn(forward = false))
+        saves.awaitUpdates(3)
+        assertEquals(PageTurn.Moved, session.turn(forward = false))
+        assertEquals(listOf(1), session.showing { it.numbers == listOf(1) }.numbers)
+        assertEquals(PageTurn.PastStart, session.turn(forward = false))
+        saves.awaitUpdates(4)
+        session.close()
+
+        assertEquals(
+            listOf("p1", "p3", "p1", "p0"),
+            saves.updates.map { it.position.anchor.pageId.value },
+        )
+        assertTrue(saves.updates.all { it.position.anchor.offset == 0.0 }, "A turn shows the screen from its top.")
+        assertEquals(PageAnchor(PageId("p3"), 0.0), saves.updates.last().furthest)
+        assertTrue(saves.updates.all { it.position.mode == ReadingMode.TwoPages && it.position.direction == ReadingDirection.RightToLeft })
+    }
+
+    @Test
+    fun savedPageLayoutReopensInItsModeAndDirectionOnTheScreenOfThePlaceWithoutSaving() = runBlocking {
+        val saves = Saves()
+        val session = session(pages, start = PageAnchor(PageId("p2"), 0.5), saves = saves, mode = ReadingMode.TwoPages, direction = ReadingDirection.LeftToRight)
+        session.setViewport(1200, 900)
+
+        val shown = session.rendered(900)
+        assertEquals(ReadingMode.TwoPages to ReadingDirection.LeftToRight, shown.mode to shown.direction)
+        assertEquals(listOf(2, 3), shown.numbers)
+        assertEquals(listOf(0f, 600f), shown.pages.map { it.left })
+        session.setViewport(1000, 900)
+        session.rendered(900)
+        session.settle()
+        session.close()
+        assertEquals(0, saves.attempts.get())
+    }
+
+    @Test
+    fun pagesSideBySideAreDecodedForTheirOwnWidth() = runBlocking {
+        val big = (0 until 3).map { page(it, 1600, 2400) }
+        val imaging = FakeImaging()
+        val session = session(big, imaging = imaging, mode = ReadingMode.TwoPages, direction = ReadingDirection.RightToLeft)
+        session.setViewport(1200, 900)
+        session.rendered(900)
+        assertEquals(PageTurn.Moved, session.turn(forward = true))
+        session.showing { it.numbers == listOf(2, 3) && it.pages.all { page -> page.covers(900f) } }
+        session.close()
+
+        assertEquals(setOf(2), imaging.decodes.filter { it.page == "1.png" || it.page == "2.png" }.map { it.sample }.toSet(), "Each page is 600 pixels wide on screen.")
+    }
+
+    @Test
+    fun pagedChapterCompletesOnlyOnceThePersonReachesTheLastScreenAndEveryPageOnItIsDrawn() = runBlocking {
+        val chapter = (0 until 5).map { page(it) }
+        val saves = Saves()
+        val imaging = FakeImaging().apply { failing = { it.page == "3.png" } }
+        val resources = resources()
+        val session = session(chapter, saves = saves, imaging = imaging, resources = resources, mode = ReadingMode.TwoPages, direction = ReadingDirection.RightToLeft)
+        session.setViewport(1200, 900)
+        session.rendered(900)
+
+        assertEquals(PageTurn.Moved, session.turn(forward = true))
+        assertEquals(PageTurn.Moved, session.turn(forward = true))
+        val last = session.showing { it.numbers == listOf(4, 5) && it.problem != null }
+        assertEquals("This page can't be decoded.", last.pages.first().failure)
+        assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "The chapter completed while a page beside the last one failed.")
+
+        imaging.failing = { false }
+        session.retry()
+        assertTrue(session.drawFramesUntil { saves.completions > 0 }, "Retrying the failed partner at the end did not complete the chapter.")
+        assertEquals(PageTurn.PastEnd, session.turn(forward = true))
+        session.close()
+        assertEquals(PageAnchor(PageId("p3"), 0.0), saves.updates.first { it.completed }.position.anchor)
+        assertReleased(resources)
+    }
+
+    @Test
+    fun oneScreenPagedChapterCompletesOnlyWhenThePersonTurnsForwardAndTheNextTurnGoesPastIt() = runBlocking {
+        val saves = Saves()
+        val session = session(listOf(page(0)), saves = saves, mode = ReadingMode.SinglePage, direction = ReadingDirection.TopToBottom)
+        session.setViewport(1200, 900)
+        session.rendered(900)
+        assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "Opening the chapter completed it.")
+
+        assertEquals(PageTurn.PastStart, session.turn(forward = false))
+        assertTrue(!session.drawFramesUntil(300) { saves.completions > 0 }, "Turning back completed the chapter.")
+        assertEquals(PageTurn.Arrived, session.turn(forward = true))
+        assertTrue(session.drawFramesUntil { saves.completions > 0 }, "Turning forward at the end did not complete the chapter.")
+        assertEquals(PageTurn.PastEnd, session.turn(forward = true))
+        session.close()
+        assertEquals(1, saves.completions)
+    }
+
+    @Test
+    fun chapterOpenedAtItsEndShowsItsLastScreenWithoutSavingOrCompletingUntilThePersonMovesForward() = runBlocking {
+        for (mode in listOf(ReadingMode.Continuous, ReadingMode.TwoPages)) {
+            val saves = Saves()
+            val session = session(pages, start = PageAnchor(PageId("p1"), 0.5), saves = saves, mode = mode, direction = ReadingDirection.RightToLeft, atEnd = true)
+            session.setViewport(1200, 900)
+
+            val shown = session.rendered(900)
+            assertEquals(8, shown.numbers.last(), "$mode")
+            if (mode == ReadingMode.Continuous) assertEquals(900f, shown.pages.last().let { it.top + it.height }, "The column ends at the view's bottom.")
+            session.setViewport(1000, 900)
+            assertEquals(8, session.rendered(900).numbers.last(), "Resizing keeps the end in view in $mode.")
+            assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "Opening at the end completed the chapter in $mode.")
+            assertEquals(0, saves.attempts.get(), "Opening at the end saved a place in $mode.")
+
+            if (mode == ReadingMode.Continuous) assertEquals(0f, session.scrollBy(40f)) else assertEquals(PageTurn.Arrived, session.turn(forward = true))
+            assertTrue(session.drawFramesUntil(20_000) { saves.completions > 0 }, "Moving forward at the end did not complete the chapter in $mode.")
+            session.close()
+        }
+    }
+
+    @Test
+    fun lastBandOnHalfAPixelIsDrawnOnTheViewsLastRowBeforeTheChapterCompletes() = runBlocking {
+        // At 1024 × 904 the chapter is 2,048.5 pixels high, so its last band ends the view half a pixel below the previous one.
+        val chapter = listOf(page(0, 1024, 1536), page(1, 2048, 1025))
+        val saves = Saves()
+        val session = session(chapter, saves = saves, resources = resources(ReaderLimits.Android))
+        try {
+            session.setViewport(1024, 904)
+            session.rendered(904)
+            assertEquals(1144.5f, session.scrollBy(2_000f))
+            assertTrue(session.drawFramesUntil { saves.completions > 0 }, "Reaching the end did not complete the chapter.")
+
+            val last = (session.view.value as ReaderView.Showing).pages.last()
+            val band = last.tiles.single { it.bottom == last.height }
+            assertTrue(band.height < 1f, "The last band is ${band.height} pixels high.")
+            assertEquals(903..903, last.drawnRows(band), "The last band is not drawn on the view's last row.")
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun changingTheLayoutOfAChapterOpenedAtItsEndShowsAndSavesTheSamePage() = runBlocking {
+        val saves = Saves()
+        val session = session(List(3) { page(it) }, saves = saves, mode = ReadingMode.TwoPages, direction = ReadingDirection.LeftToRight, atEnd = true)
+        try {
+            session.setViewport(1200, 900)
+            assertEquals(listOf(2, 3), session.rendered(900).numbers)
+            session.setLayout(ReadingMode.SinglePage, ReadingDirection.LeftToRight)
+            val shown = session.showing { it.mode == ReadingMode.SinglePage }.numbers.single()
+            saves.awaitUpdates(1)
+
+            assertEquals(2, shown, "The single page is not the first page of the spread that was shown.")
+            assertEquals("p1", saves.updates.single().position.anchor.pageId.value)
+            assertEquals(listOf(2), session.rendered(900).numbers)
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun skippedPageCheckedAtTheEndTakesItsTurnedShapeAndTheNewLastSpreadMustBeDrawnBeforeTheChapterCompletes() = runBlocking {
+        // Page 2 is stored wide and turned upright when shown, which the library did not record yet, so it first stands alone.
+        val chapter = (0 until 7).map { if (it == 1) page(it, 1200, 800) else page(it) }
+        val chapterPages = FakePages(orientations = mapOf("1.png" to PageOrientation.Rotate90))
+        val gate = CountDownLatch(1)
+        val imaging = FakeImaging(pageGates = mapOf("5.png" to gate))
+        val saves = Saves()
+        val session = session(chapter, chapterPages = chapterPages, imaging = imaging, saves = saves, mode = ReadingMode.TwoPages, direction = ReadingDirection.RightToLeft, atEnd = true)
+        try {
+            session.setViewport(1200, 900)
+            assertEquals(listOf(7), session.rendered(900).numbers)
+            assertEquals(PageTurn.Arrived, session.turn(forward = true))
+
+            val numbers = { (session.view.value as? ReaderView.Showing)?.numbers }
+            assertTrue(session.drawFramesUntil(10_000) { numbers() == listOf(6, 7) }, "Checking page 2 did not pair pages 6 and 7: ${numbers()}")
+            assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "The chapter completed before page 6 was drawn.")
+            gate.countDown()
+            assertTrue(session.drawFramesUntil(10_000) { saves.completions > 0 }, "Drawing the last spread did not complete the chapter.")
+            assertEquals(PageAnchor(PageId("p5"), 0.0), saves.updates.first { it.completed }.position.anchor)
+        } finally {
+            gate.countDown()
+            session.close()
+        }
+    }
+
+    @Test
+    fun neighbouringSpreadsWhoseReadsAreHeldDoNotKeepTheSpreadOnShowFromItsTurnToRead() = runBlocking {
+        val work = ParkingDispatcher()
+        val workScope = CoroutineScope(SupervisorJob() + work)
+        val held = mapOf("1.png" to CompletableDeferred<Unit>(), "2.png" to CompletableDeferred<Unit>())
+        val chapterPages = FakePages(held = held, turns = Mutex())
+        val session = session(
+            (0 until 7).map { page(it) }, start = PageAnchor(PageId("p3"), 0.0), chapterPages = chapterPages, resources = resources(ReaderLimits.Android),
+            mode = ReadingMode.TwoPages, direction = ReadingDirection.RightToLeft, scope = workScope,
+        )
+        try {
+            session.setViewport(1200, 900)
+            assertEquals(listOf(4, 5), session.rendered(900).numbers)
+            assertEquals(listOf("3.png", "4.png"), chapterPages.reads.take(2), "Pages of another spread were read first.")
+        } finally {
+            held.values.forEach { it.complete(Unit) }
+            session.close()
+            workScope.cancel()
+            work.close()
+        }
+    }
+
+    @Test
+    fun neighbouringSpreadsWhoseDecodingIsHeldLeaveTheDecodersToTheSpreadOnShow() = runBlocking {
+        val work = ParkingDispatcher()
+        val workScope = CoroutineScope(SupervisorJob() + work)
+        val gates = mapOf("1.png" to CountDownLatch(1), "2.png" to CountDownLatch(1), "5.png" to CountDownLatch(1), "6.png" to CountDownLatch(1))
+        val imaging = FakeImaging(pageGates = gates)
+        val resources = resources(ReaderLimits.Android)
+        val session = session(
+            (0 until 7).map { page(it) }, start = PageAnchor(PageId("p3"), 0.0), imaging = imaging, resources = resources,
+            mode = ReadingMode.TwoPages, direction = ReadingDirection.RightToLeft, scope = workScope,
+        )
+        try {
+            session.setViewport(1200, 900)
+            assertEquals(listOf(4, 5), session.rendered(900).numbers)
+            // Each page on show may need more than one band, decoded in any order, but every row of both comes before any other page.
+            val onShow = setOf("3.png", "4.png")
+            val first = imaging.decodes.toList().takeWhile { it.page in onShow }
+            for (name in onShow) {
+                assertEquals((0 until 1200).toSet(), first.filter { it.page == name }.flatMapTo(HashSet()) { it.top until it.bottom }, "$name was not decoded before pages of another spread: ${imaging.decodes.map { "${it.page} ${it.top}-${it.bottom}" }}")
+            }
+        } finally {
+            gates.values.forEach { it.countDown() }
+            session.close()
+            workScope.cancel()
+            work.close()
+        }
+        assertReleased(resources)
+    }
+
+    @Test
+    fun turningAwayFromASpreadWhoseReadIsUnfinishedReadsTheNewSpreadFirstAndTheEarlierOneAgainAfterIt() = runBlocking {
+        val work = ParkingDispatcher()
+        val workScope = CoroutineScope(SupervisorJob() + work)
+        val held = CompletableDeferred<Unit>()
+        val chapterPages = FakePages(held = mapOf("1.png" to held), turns = Mutex())
+        val resources = resources(ReaderLimits.Android)
+        val session = session(
+            (0 until 7).map { page(it) }, start = PageAnchor(PageId("p1"), 0.0), chapterPages = chapterPages, resources = resources,
+            mode = ReadingMode.TwoPages, direction = ReadingDirection.RightToLeft, scope = workScope,
+        )
+        try {
+            session.setViewport(1200, 900)
+            withTimeout(3_000) { while ("1.png" !in chapterPages.reads) delay(5) }
+            assertEquals(PageTurn.Moved, session.turn(forward = true))
+
+            val shown = withTimeoutOrNull(3_000) { session.rendered(900).numbers }
+            assertEquals(listOf(4, 5), shown, "The spread turned to was not shown while page 2's read was held: ${chapterPages.reads}")
+            assertEquals(listOf("1.png", "3.png", "4.png"), chapterPages.reads.take(3), "The spread turned away from was read first.")
+            held.complete(Unit)
+            withTimeout(5_000) { while (chapterPages.reads.count { it == "1.png" } < 2 || "2.png" !in chapterPages.reads) delay(5) }
+            session.rendered(900)
+            assertEquals(
+                mapOf("1.png" to 2, "2.png" to 1, "3.png" to 1, "4.png" to 1),
+                listOf("1.png", "2.png", "3.png", "4.png").associateWith { name -> chapterPages.reads.count { it == name } },
+                "Only the unfinished read starts again: ${chapterPages.reads}",
+            )
+        } finally {
+            held.complete(Unit)
+            session.close()
+            workScope.cancel()
+            work.close()
+        }
+        assertEquals(0, chapterPages.reading.get())
+        assertReleased(resources)
+    }
+
+    @Test
+    fun neighbouringReadStillUnderwayWhenQuickTurnsPassItGivesWayToTheSpreadOnShowAndTheChapterCompletesOnce() = runBlocking {
+        val work = ParkingDispatcher()
+        val workScope = CoroutineScope(SupervisorJob() + work)
+        val held = CompletableDeferred<Unit>()
+        val chapterPages = FakePages(held = mapOf("3.png" to held), turns = Mutex())
+        val resources = resources(ReaderLimits.Android)
+        val saves = Saves()
+        val session = session(
+            (0 until 7).map { page(it) }, start = PageAnchor(PageId("p1"), 0.0), chapterPages = chapterPages, resources = resources, saves = saves,
+            mode = ReadingMode.TwoPages, direction = ReadingDirection.RightToLeft, scope = workScope,
+        )
+        try {
+            session.setViewport(1200, 900)
+            assertEquals(listOf(2, 3), session.rendered(900).numbers)
+            // Reading ahead starts once the spread on show is drawn, and page 4's read stays underway.
+            withTimeout(3_000) { while ("3.png" !in chapterPages.reads) delay(5) }
+            assertEquals(PageTurn.Moved, session.turn(forward = true))
+            assertEquals(PageTurn.Moved, session.turn(forward = true))
+
+            val shown = withTimeoutOrNull(3_000) { session.rendered(900).numbers }
+            assertEquals(listOf(6, 7), shown, "The last spread was not shown while page 4's read was held: ${chapterPages.reads}")
+            held.complete(Unit)
+            assertTrue(session.drawFramesUntil(10_000) { saves.completions > 0 }, "Reaching the last spread did not complete the chapter.")
+            withTimeout(5_000) { while (chapterPages.reads.count { it == "3.png" } < 2) delay(5) }
+            assertEquals(1, chapterPages.reads.count { it == "5.png" }, "${chapterPages.reads}")
+            assertEquals(1, chapterPages.reads.count { it == "6.png" }, "${chapterPages.reads}")
+        } finally {
+            held.complete(Unit)
+            session.close()
+            workScope.cancel()
+            work.close()
+        }
+        assertEquals(1, saves.completions)
+        assertEquals(0, chapterPages.reading.get())
+        assertReleased(resources)
+    }
+
+    @Test
+    fun closingAfterQuickTurnsWhileAReadIsHeldReleasesEverythingWithoutWaitingForIt() = runBlocking {
+        val work = ParkingDispatcher()
+        val workScope = CoroutineScope(SupervisorJob() + work)
+        val held = CompletableDeferred<Unit>()
+        val chapterPages = FakePages(held = mapOf("1.png" to held), turns = Mutex())
+        val resources = resources(ReaderLimits.Android)
+        val saves = Saves()
+        val session = session(
+            (0 until 7).map { page(it) }, start = PageAnchor(PageId("p1"), 0.0), chapterPages = chapterPages, resources = resources, saves = saves,
+            mode = ReadingMode.TwoPages, direction = ReadingDirection.LeftToRight, scope = workScope,
+        )
+        try {
+            session.setViewport(1200, 900)
+            withTimeout(3_000) { while ("1.png" !in chapterPages.reads) delay(5) }
+            for (forward in listOf(true, false, true)) assertEquals(PageTurn.Moved, session.turn(forward))
+            assertEquals(listOf(4, 5), withTimeoutOrNull(3_000) { session.rendered(900).numbers }, "${chapterPages.reads}")
+            withTimeout(3_000) { session.close() }
+        } finally {
+            held.complete(Unit)
+            session.close()
+            workScope.cancel()
+            work.close()
+        }
+        assertTrue(chapterPages.reads.count { it == "3.png" } <= 2 && chapterPages.reads.count { it == "4.png" } <= 2, "${chapterPages.reads}")
+        assertEquals(0, chapterPages.reading.get())
+        assertEquals(0, saves.completions)
+        assertReleased(resources)
+    }
+
+    @Test
+    fun columnKeepsReadingAPageThatScrollsOutOfViewWhileItIsRead() = runBlocking {
+        val held = CompletableDeferred<Unit>()
+        val chapterPages = FakePages(held = mapOf("0.png" to held))
+        val resources = resources()
+        val session = session(pages, chapterPages = chapterPages, resources = resources)
+        try {
+            session.setViewport(400, 600)
+            withTimeout(3_000) { while ("0.png" !in chapterPages.reads) delay(5) }
+            assertEquals(700f, session.scrollBy(700f))
+            assertEquals(listOf(2, 3), session.rendered(600).numbers)
+            held.complete(Unit)
+            assertEquals(-700f, session.scrollBy(-700f))
+            assertEquals(listOf(1), session.rendered(600).numbers)
+            assertEquals(1, chapterPages.reads.count { it == "0.png" }, "The page above the view was read again: ${chapterPages.reads}")
+        } finally {
+            held.complete(Unit)
+            session.close()
+        }
+        assertReleased(resources)
+    }
+
+    @Test
+    fun pageEndingLessThanHalfARowIntoTheViewAtTheEndDoesNotKeepTheChapterFromCompleting() = runBlocking {
+        // At 1024 × 768 the second page is a quarter of its height, so the first ends 0.25, 0.5, 0.75 or 0 pixels into the view.
+        val readings = mutableListOf<String>()
+        for (height in listOf(3071, 3070, 3069, 3072)) {
+            val saves = Saves()
+            val session = session(listOf(page(0, 1024, 1536), page(1, 4096, height)), resources = resources(ReaderLimits.Android), saves = saves)
+            try {
+                session.setViewport(1024, 768)
+                session.rendered(768)
+                session.scrollBy(2_000f)
+                val completed = session.drawFramesUntil { saves.completions > 0 }
+                val (first, last) = (session.view.value as ReaderView.Showing).pages.let { it.first() to it.last() }
+                readings += "$height: completed $completed, first page ends at ${first.top + first.height}, last page from ${last.top}"
+                if (!completed) continue
+                assertEquals(768f, last.top + last.height)
+                if (first !== last) assertEquals(snapEdge(first.top + first.height), snapEdge(last.top), "The pages do not meet at one edge at $height.")
+            } finally {
+                session.close()
+            }
+        }
+        assertTrue(readings.all { "completed true" in it }, readings.joinToString("\n"))
+    }
+
+    @Test
+    fun pageEndingLessThanHalfARowIntoTheViewStillNeedsItsBandsWithoutFailing() = runBlocking {
+        val imaging = FakeImaging().apply { failing = { it.page == "0.png" && it.bottom == 1536 } }
+        val saves = Saves()
+        val session = session(listOf(page(0, 1024, 1536), page(1, 4096, 3071)), imaging = imaging, resources = resources(ReaderLimits.Android), saves = saves)
+        try {
+            session.setViewport(1024, 768)
+            session.coveredOrFailed(768)
+            session.scrollBy(2_000f)
+            assertTrue(!session.drawFramesUntil(1_000) { saves.completions > 0 }, "The chapter completed although its first page failed.")
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun pageThinnerThanARowTakesARowMeetingItsNeighboursAndTheViewsLastRowAtTheEnd() = runBlocking {
+        // A 30,000 × 10 page shown 900 pixels wide would be 0.3 pixels high.
+        val saves = Saves()
+        val chapter = listOf(page(0, 1024, 1536), page(1, 30_000, 10), page(2, 1024, 1536), page(3, 30_000, 10))
+        val session = session(chapter, resources = resources(ReaderLimits.Android), saves = saves)
+        try {
+            session.setViewport(900, 900)
+            session.rendered(900)
+            var at = 0f
+            for (fraction in listOf(0f, 0.25f, 0.5f, 0.75f)) {
+                assertEquals(1_000f + fraction - at, session.scrollBy(1_000f + fraction - at))
+                at = 1_000f + fraction
+                val (above, thin, below) = session.showing { it.numbers == listOf(1, 2, 3) && it.pages[0].top == snapEdge(-at).toFloat() }.pages
+                assertEquals(snapEdge(above.top + above.height), snapEdge(thin.top), "The thin page does not meet the page above at $fraction.")
+                assertEquals(snapEdge(thin.top) + 1, snapEdge(thin.top + thin.height), "The thin page does not take one row at $fraction.")
+                assertEquals(snapEdge(thin.top + thin.height), snapEdge(below.top), "The thin page does not meet the page below at $fraction.")
+            }
+            session.scrollBy(1_350.5f - at)
+            session.settle()
+            saves.awaitUpdates(1)
+            assertEquals(PageAnchor(PageId("p1"), 0.5), saves.updates.last().position.anchor, "A place inside the thin page is not kept.")
+
+            session.scrollBy(10_000f)
+            assertTrue(session.drawFramesUntil { saves.completions > 0 }, "Reaching the thin last page did not complete the chapter.")
+            val last = (session.view.value as ReaderView.Showing).pages.last()
+            assertEquals(900f, last.top + last.height)
+            assertEquals(899..899, last.drawnRows(last.tiles.single { it.bottom == last.height }), "The thin last page is not drawn on the view's last row.")
+        } finally {
+            session.close()
+        }
+    }
+
+    /** Two chapters whose first page ends half way through a view row 800 wide, and just above one 900 wide, with a page one row high below it. */
+    private val roundedEdges = listOf(
+        800 to listOf(page(0, 1080, 1920), page(1, 30_000, 10), page(2, 1600, 601)),
+        900 to listOf(page(0, 1200, 30_000), page(1, 30_000, 10), page(2, 1201, 800)),
+    )
+
+    @Test
+    fun pagesMeetingBetweenRowsAtTheEndOfAColumnDrawEveryViewRowOnce() = runBlocking {
+        val drawn = roundedEdges.map { (width, chapter) ->
+            val session = session(chapter, atEnd = true)
+            try {
+                session.setViewport(width, 900)
+                width to session.rendered(900).pages.map { page -> page.tiles.flatMap { page.drawnRows(it) } }
+            } finally {
+                session.close()
+            }
+        }
+        // Rows of the view drawn by no page, or by more than one.
+        val wrong = drawn.associate { (width, rows) ->
+            val counts = rows.flatten().filter { it in 0 until 900 }.groupingBy { it }.eachCount()
+            width to (0 until 900).filter { counts[it] != 1 }
+        }
+        assertEquals(mapOf(800 to emptyList(), 900 to emptyList()), wrong, "Pages draw rows ${drawn.map { (width, rows) -> width to rows.map { it.min()..it.max() } }}")
+        assertEquals(listOf(800 to listOf(599), 900 to listOf(299)), drawn.map { (width, rows) -> width to rows[1] }, "The page one row high is not drawn on the row its top rounds to.")
+    }
+
+    @Test
+    fun narrowPagesDecodeInShortBandsThatStayValidAcrossResizes() = runBlocking {
+        for (width in listOf(1, 2, 3)) {
+            val imaging = FakeImaging()
+            val resources = resources(ReaderLimits.Android)
+            val session = session(listOf(page(0, width, 30_000)), imaging = imaging, resources = resources, atEnd = true)
+            try {
+                for (viewWidth in listOf(800, 1200, 800)) {
+                    session.setViewport(viewWidth, 899)
+                    val last = session.rendered(899).pages.single()
+                    assertEquals(width, last.tiles.last().image.width)
+                    assertEquals(898, last.drawnRows(last.tiles.last()).last)
+                }
+                val band = imaging.decodes.single()
+                assertEquals(30_000, band.bottom)
+                assertTrue(band.bottom - band.top <= 512 * width, "Decoded rows ${band.top} to ${band.bottom} at width $width")
+                assertEquals(band.pixels * 4, resources.tileBytes.inUse)
+            } finally {
+                session.close()
+            }
+            assertReleased(resources)
+        }
+    }
+
+    @Test
+    fun anExtremePageHeightKeepsTheSharedRowAtTheEndOfTheColumn() = runBlocking {
+        for (height in listOf(299, 301)) {
+            val session = session(listOf(page(0, 2, 30_000), page(1, 1200, height)), atEnd = true)
+            try {
+                session.setViewport(1200, 900)
+                val (above, below) = session.rendered(900).pages
+                val boundary = 900 - height
+                assertEquals(boundary - 1, above.drawnRows(above.tiles.last()).last)
+                assertEquals(boundary, below.drawnRows(below.tiles.first()).first)
+            } finally {
+                session.close()
+            }
+        }
+    }
+
+    @Test
+    fun anExtremePageHeightCompletesWhenItsLastRowIsShown() = runBlocking {
+        val saves = Saves()
+        val session = session(listOf(page(0, 2, 30_000)), atEnd = true, saves = saves)
+        try {
+            session.setViewport(1200, 899)
+            session.rendered(899)
+            session.scrollBy(1f)
+            assertTrue(session.drawFramesUntil { saves.completions > 0 })
+        } finally {
+            session.close()
+        }
+    }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun translucentPagesMeetingBetweenRowsAtTheEndOfAColumnBlendEveryViewRowOnce() {
+        val shown = runBlocking {
+            val extreme = 1200 to listOf(page(0, 2, 30_000), page(1, 1200, 299))
+            (roundedEdges + extreme).map { (width, chapter) ->
+                val session = session(chapter, atEnd = true)
+                try {
+                    session.setViewport(width, 900)
+                    width to session.rendered(900).pages
+                } finally {
+                    session.close()
+                }
+            }
+        }
+        // Drawing needs Compose's graphics, which a UI test sets up.
+        runComposeUiTest {
+            fun translucent(width: Int, height: Int) = Bitmap().apply {
+                allocPixels(ImageInfo.makeN32(width, height, ColorAlphaType.UNPREMUL))
+                erase(0x80ffccbc.toInt())
+            }.asComposeImageBitmap()
+            val flat = translucent(8, 8)
+            val wrong = shown.associate { (width, pages) ->
+                // Every band drawn in one translucent colour over white: a row drawn twice is darker, and one left out stays white.
+                val repainted = pages.map { page ->
+                    page.copy(tiles = page.tiles.map { tile ->
+                        val image = if (width == 1200 && page.number == 1) translucent(tile.image.width, tile.image.height) else flat
+                        PageTile(image, tile.top, tile.bottom)
+                    })
+                }
+                val target = Bitmap().apply { allocN32Pixels(width, 900) }
+                val canvas = Canvas(target)
+                CanvasDrawScope().draw(Density(1f), LayoutDirection.Ltr, canvas.asComposeCanvas(), Size(width.toFloat(), 900f)) {
+                    drawRect(Color.White)
+                    drawPages(repainted)
+                }
+                canvas.close()
+                val pixels = IntArray(width * 900).also { target.asComposeImageBitmap().readPixels(it) }
+                val once = pixels[450 * width + width / 2]
+                assertTrue(once != 0xffffffff.toInt(), "No page was drawn at width $width.")
+                width to (0 until 900).filter { y -> pixels[y * width + width / 2] != once }
+            }
+            assertEquals(mapOf(800 to emptyList(), 900 to emptyList(), 1200 to emptyList()), wrong, "Rows not blended once, of pages at ${shown.map { (width, pages) -> width to pages.map { it.top to it.height } }}")
+        }
+    }
+
+    @Test
+    fun pagesOfAColumnShareEachEdgeAndAPageOneRowHighKeepsItsRowAtEveryFractionOfAPixel() = runBlocking {
+        for ((width, chapter) in roundedEdges) {
+            val session = session(chapter, atEnd = true)
+            try {
+                session.setViewport(width, 900)
+                session.showing()
+                // From the end back by a sixteenth of a pixel at a time, through edges that fall exactly half way through a row.
+                for (step in 0..48) {
+                    if (step > 0) assertEquals(-0.0625f, session.scrollBy(-0.0625f))
+                    val pages = (session.view.value as ReaderView.Showing).pages
+                    val rows = pages.map { snapEdge(it.top) until snapEdge(it.top + it.height) }
+                    val case = "$width wide, ${step / 16.0} pixels from the end: ${pages.map { it.top to it.height }}"
+                    assertTrue(rows.none { it.isEmpty() }, "A page takes no row $case")
+                    rows.zipWithNext { above, below -> assertEquals(above.last + 1, below.first, "Pages do not meet $case") }
+                    // Within half a pixel of the end, the view shows the end.
+                    if (step <= 8) assertEquals(900, rows.last().last + 1, "The last page does not end at the view's last row $case")
+                }
+            } finally {
+                session.close()
+            }
+        }
+    }
+
+    @Test
+    fun checkHoldingTheChaptersReadsYieldsThemToThePageANewLayoutShowsAndChecksAgainOnceItIsDrawn() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val chapterPages = FakePages(held = mapOf("0.png" to gate), turns = Mutex())
+        val resources = resources()
+        val saves = Saves()
+        val session = session(List(7) { page(it) }, chapterPages = chapterPages, resources = resources, saves = saves, atEnd = true)
+        try {
+            session.setViewport(1200, 900)
+            assertEquals(listOf(7), session.rendered(900).numbers)
+            session.scrollBy(50f)
+            assertTrue(session.drawFramesUntil { "0.png" in chapterPages.reads }, "Arriving at the end did not check the first page.")
+
+            session.setLayout(ReadingMode.TwoPages, ReadingDirection.RightToLeft)
+            val shown = withTimeoutOrNull(3_000) { session.rendered(900).numbers }
+            assertEquals(listOf(6, 7), shown, "Page 6 was not drawn while the check held the chapter's reads: ${chapterPages.reads}")
+            assertEquals(0, saves.completions)
+
+            gate.complete(Unit)
+            assertTrue(session.drawFramesUntil { saves.completions > 0 }, "Drawing the new layout did not check the chapter again: ${chapterPages.reads}")
+            assertTrue(!session.drawFramesUntil(300) { saves.completions > 1 })
+            assertEquals(1, saves.completions)
+            assertEquals(2, chapterPages.reads.count { it == "0.png" }, "The first page was not read once by each check: ${chapterPages.reads}")
+        } finally {
+            gate.complete(Unit)
+            session.close()
+        }
+        assertReleased(resources)
+        assertEquals(0, chapterPages.reading.get())
+    }
+
+    @Test
+    fun checkStoppedForThePageANewLayoutShowsKeepsThePagesItAlreadyCheckedAndChecksOnlyTheRest() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val chapterPages = FakePages(held = mapOf("2.png" to gate), turns = Mutex())
+        val resources = resources()
+        val saves = Saves()
+        val session = session(List(7) { page(it) }, chapterPages = chapterPages, resources = resources, saves = saves, atEnd = true)
+        try {
+            session.setViewport(1200, 900)
+            session.rendered(900)
+            session.scrollBy(50f)
+            assertTrue(session.drawFramesUntil { "2.png" in chapterPages.reads })
+            session.setLayout(ReadingMode.TwoPages, ReadingDirection.RightToLeft)
+            assertEquals(listOf(6, 7), withTimeoutOrNull(3_000) { session.rendered(900).numbers }, "${chapterPages.reads}")
+            gate.complete(Unit)
+            assertTrue(session.drawFramesUntil { saves.completions > 0 }, "${chapterPages.reads}")
+            assertEquals(
+                mapOf("0.png" to 1, "1.png" to 1, "2.png" to 2),
+                listOf("0.png", "1.png", "2.png").associateWith { name -> chapterPages.reads.count { it == name } },
+                "Pages checked before the check stopped were checked again: ${chapterPages.reads}",
+            )
+        } finally {
+            gate.complete(Unit)
+            session.close()
+        }
+        assertReleased(resources)
+    }
+
+    @Test
+    fun closingWhileACheckStartedAgainAfterANewLayoutHoldsTheChaptersReadsReleasesEverything() = runBlocking {
+        val gate = CompletableDeferred<Unit>()
+        val chapterPages = FakePages(held = mapOf("0.png" to gate), turns = Mutex())
+        val resources = resources()
+        val saves = Saves()
+        val session = session(List(7) { page(it) }, chapterPages = chapterPages, resources = resources, saves = saves, atEnd = true)
+        try {
+            session.setViewport(1200, 900)
+            session.rendered(900)
+            session.scrollBy(50f)
+            assertTrue(session.drawFramesUntil { "0.png" in chapterPages.reads })
+            session.setLayout(ReadingMode.TwoPages, ReadingDirection.RightToLeft)
+            assertEquals(listOf(6, 7), withTimeoutOrNull(3_000) { session.rendered(900).numbers }, "${chapterPages.reads}")
+            assertTrue(session.drawFramesUntil { chapterPages.reads.count { it == "0.png" } == 2 }, "The check did not start again: ${chapterPages.reads}")
+            // Turning the spread the other way shows the same pages, so the check keeps its read.
+            session.setLayout(ReadingMode.TwoPages, ReadingDirection.LeftToRight)
+            assertEquals(listOf(6, 7), session.rendered(900).numbers)
+            assertTrue(!session.drawFramesUntil(300) { chapterPages.reads.count { it == "0.png" } > 2 })
+        } finally {
+            withTimeout(3_000) { session.close() }
+            gate.complete(Unit)
+        }
+        assertReleased(resources)
+        assertEquals(0, chapterPages.reading.get())
+        assertTrue(chapterPages.closed)
+        assertEquals(0, saves.completions)
+    }
+
+    @Test
+    fun checkDecodingWhenANewLayoutShowsAnotherPageLetsThatPageDrawAndCompletesOnceItIsDrawn() = runBlocking {
+        val gate = CountDownLatch(1)
+        val imaging = FakeImaging(pageGates = mapOf("0.png" to gate))
+        val resources = resources()
+        val saves = Saves()
+        val session = session(List(7) { page(it) }, imaging = imaging, resources = resources, saves = saves, atEnd = true)
+        try {
+            session.setViewport(1200, 900)
+            session.rendered(900)
+            session.scrollBy(50f)
+            assertTrue(session.drawFramesUntil { imaging.decodingPage.getValue("0.png").isCompleted })
+
+            session.setLayout(ReadingMode.TwoPages, ReadingDirection.RightToLeft)
+            assertEquals(listOf(6, 7), withTimeoutOrNull(3_000) { session.rendered(900).numbers })
+            assertTrue(!session.drawFramesUntil(300) { saves.completions > 0 }, "The chapter completed while the first page was still decoding.")
+            gate.countDown()
+            assertTrue(session.drawFramesUntil { saves.completions > 0 })
+            assertEquals(1, saves.completions)
+        } finally {
+            gate.countDown()
+            session.close()
+        }
+        assertReleased(resources)
+        assertEquals(0, imaging.disposedTwice.get())
+        assertEquals(0, imaging.open.get())
     }
 
     private val notSaved = "couldn't be saved"
