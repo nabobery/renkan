@@ -11,8 +11,8 @@ import kotlin.time.Instant
 value class RepositoryId(val value: String)
 
 /**
- * A repository as stored. [snapshot] counts the catalogs it published here, and is 0 until the
- * first. [published], [refreshedAt] and the counts describe the last one, which stays until another
+ * A repository as stored. [snapshot] is 0 until the first catalog and grows with each one, and when
+ * the repository is turned off, so whatever was based on an earlier number has ended. [published], [refreshedAt] and the counts describe the last one, which stays until another
  * replaces it, also after a later [failure] and while the repository is not [enabled].
  */
 data class RepositoryRecord(
@@ -110,13 +110,17 @@ interface RepositoryWriter : RepositoryReader {
     fun recordRefreshFailure(ticket: RefreshTicket, reason: RefreshProblem, at: Instant)
 
     /**
-     * Enables or disables the repository, keeping its catalog. Disabling ends a running refresh.
+     * Enables or disables the repository, keeping its catalog. Disabling ends a running
+     * refresh, any probe of an extension from it and whatever waits for one.
      *
      * @throws LibraryStaleStateException when the repository was removed.
      */
     fun setRepositoryEnabled(id: RepositoryId, enabled: Boolean)
 
-    /** Deletes the repository, its catalog and its approvals. Nothing else in the library refers to them. */
+    /**
+     * Deletes the repository, its catalog and its approvals, and ends any probe of an extension from
+     * it. A version that was active stays recorded without an approval, so it can no longer be used.
+     */
     fun removeRepository(id: RepositoryId)
 
     /** @throws LibraryStaleStateException when the repository was removed. */

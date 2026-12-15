@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.text.KeyboardOptions
@@ -52,6 +53,8 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.renkan.activation.Extensions
+import app.renkan.activation.ExtensionsState
 import app.renkan.catalog.OriginUse
 import app.renkan.catalog.RepositoryQuestion
 import app.renkan.catalog.SourceRepositories
@@ -67,8 +70,15 @@ internal val RepositoryContentWidth = 720.dp
 
 /** The repositories the person added, each with where it comes from, how its last refresh went and what it asks. */
 @Composable
-internal fun RepositoriesScreen(repositories: SourceRepositories, onBack: () -> Unit, onOpen: (RepositoryId) -> Unit, modifier: Modifier = Modifier) {
+internal fun RepositoriesScreen(
+    repositories: SourceRepositories,
+    onBack: () -> Unit,
+    onOpen: (RepositoryId) -> Unit,
+    modifier: Modifier = Modifier,
+    extensions: Extensions? = null,
+) {
     val state = repositories.state.collectAsState().value
+    val installed = extensions?.state?.collectAsState()?.value
     var adding by rememberSaveable { mutableStateOf(false) }
     Scaffold(
         modifier = modifier,
@@ -101,6 +111,7 @@ internal fun RepositoriesScreen(repositories: SourceRepositories, onBack: () -> 
             items(state.repositories, key = { it.id.value }) { repository ->
                 RepositoryCard(repository, repositories, onOpen = { onOpen(repository.id) }, modifier = Modifier.repositoryContent())
             }
+            if (extensions != null && installed != null) yourExtensions(installed, extensions)
         }
     }
     if (adding) {
@@ -112,6 +123,23 @@ internal fun RepositoriesScreen(repositories: SourceRepositories, onBack: () -> 
             onDismiss = { adding = false },
         )
     }
+}
+
+/** Every extension the person installed or is installing, also those no repository lists any more. */
+private fun LazyListScope.yourExtensions(state: ExtensionsState, extensions: Extensions) {
+    state.unreadyExplanation()?.let { item { Explanation(it) } }
+    if (state.extensions.isEmpty()) return
+    item {
+        Text("Your extensions", Modifier.repositoryContent().semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+    }
+    items(state.extensions, key = { "extension:${it.packageName}" }) { ExtensionCard(it, extensions, Modifier.repositoryContent()) }
+}
+
+/** Why nothing can be installed yet, or null when it can. */
+internal fun ExtensionsState.unreadyExplanation(): String? = when {
+    !loaded -> "Checking the extensions on this device…"
+    !available -> "Renkan can't check the extensions on this device, so none can be installed or used until it restarts."
+    else -> null
 }
 
 internal fun Modifier.repositoryContent(): Modifier = widthIn(max = RepositoryContentWidth).fillMaxWidth()
@@ -190,7 +218,7 @@ internal fun RepositoryStatus(repository: SourceRepository) {
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        if (!repository.enabled) Text("Off. Renkan doesn't refresh it or list its extensions.", style = MaterialTheme.typography.bodyMedium)
+        if (!repository.enabled) Text("Off. Renkan doesn't refresh it, list its extensions or use the ones installed from it.", style = MaterialTheme.typography.bodyMedium)
         if (repository.refreshing) {
             Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
                 CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
@@ -235,7 +263,7 @@ internal fun RepositoryActions(repository: SourceRepository, repositories: Sourc
             text = {
                 Text(
                     "Renkan forgets ${repository.origin} and its list of extensions. Your library and reading progress stay. " +
-                        "Extensions already installed on this device also stay, but this repository no longer offers updates for them.",
+                        "Extensions you installed from it can't be used any more, even if you add the repository again, until you install them again.",
                 )
             },
             confirmButton = {
@@ -256,10 +284,7 @@ internal fun RepositoryActions(repository: SourceRepository, repositories: Sourc
 private fun Question(repository: SourceRepository, question: RepositoryQuestion, repositories: SourceRepositories) {
     val (text, allow, decline) = when (question) {
         is RepositoryQuestion.ContactOrigin -> Triple(
-            when (question.use) {
-                OriginUse.Redirect -> "${repository.origin} sends Renkan to another server, ${question.origin}. Allow this repository to use it from now on?"
-                OriginUse.PackageList -> "This repository keeps its list of extensions on another server, ${question.origin}. Allow this repository to use it from now on?"
-            },
+            originQuestion(repository.origin, question.use, question.origin),
             "Allow server",
             "Don't allow",
         )
@@ -281,21 +306,28 @@ private fun Question(repository: SourceRepository, question: RepositoryQuestion,
     }
 }
 
+internal fun originQuestion(subject: String, use: OriginUse, origin: String): String = when (use) {
+    OriginUse.Redirect -> "$subject sends Renkan to another server, $origin."
+    OriginUse.PackageList -> "This repository keeps its list of extensions on another server, $origin."
+    OriginUse.Package -> "This repository keeps its extensions on another server, $origin."
+} + " Allow this repository to use it from now on?"
+
 internal fun SourceRepository.title(): String = published?.name?.ifBlank { null } ?: origin
 
 internal fun counted(count: Int, noun: String): String = if (count == 1) "1 $noun" else "$count ${noun}s"
 
-private fun RefreshProblem.explanation(): String = when (this) {
+/** Why [what] could not be fetched. */
+internal fun RefreshProblem.explanation(what: String = "list"): String = when (this) {
     RefreshProblem.Unreachable -> "Renkan couldn't reach the server, or the connection broke off."
     RefreshProblem.TimedOut -> "The server took too long to answer."
     RefreshProblem.InsecureConnection -> "The server's secure connection couldn't be verified."
-    RefreshProblem.Refused -> "The server didn't provide the list. Check the address."
+    RefreshProblem.Refused -> "The server didn't provide the $what. Check the address."
     RefreshProblem.UnusableAddress -> "It leads to an address Renkan can't use. Every address must use https://."
     RefreshProblem.LocalAddress -> "It leads to an address on this device or local network, which Renkan doesn't follow."
-    RefreshProblem.TooLarge -> "The list is larger than Renkan accepts."
-    RefreshProblem.InvalidIndex -> "What the server sent isn't a list Renkan can read, or it arrived damaged."
+    RefreshProblem.TooLarge -> "The $what is larger than Renkan accepts."
+    RefreshProblem.InvalidIndex -> "What the server sent isn't a $what Renkan can read, or it arrived damaged."
     RefreshProblem.NeedsApproval -> "It needed your approval. Refresh to see the question again."
-    RefreshProblem.NotStored -> "The new list couldn't be saved on this device."
+    RefreshProblem.NotStored -> "The new $what couldn't be saved on this device."
 }
 
 /** The time now, updated every minute. */

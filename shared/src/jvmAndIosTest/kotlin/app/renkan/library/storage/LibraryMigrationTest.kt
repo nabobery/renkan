@@ -121,7 +121,7 @@ class LibraryMigrationTest {
             assertEquals(ReadingProgress(ChapterId("c1"), 0, null, null, null), db.read { it.readingProgress(ChapterId("c1")) })
         }
         withRawConnection(path) { connection ->
-            assertEquals(8, connection.long("PRAGMA user_version"))
+            assertEquals(9, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM reading_progress"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -175,7 +175,7 @@ class LibraryMigrationTest {
 
         withLibrary(path) { db -> assertEquals(expected, db.read { it.readingProgress(chapterId) }) }
         withRawConnection(path) { connection ->
-            assertEquals(8, connection.long("PRAGMA user_version"))
+            assertEquals(9, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM chapter_completion"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -261,7 +261,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version5Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(8, connection.long("PRAGMA user_version"))
+            assertEquals(9, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM reading_history"))
             assertEquals(0, connection.long("SELECT count(*) FROM chapter_bookmark"))
             assertEquals(0, connection.long("SELECT count(*) FROM edition_category"))
@@ -342,7 +342,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version6Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(8, connection.long("PRAGMA user_version"))
+            assertEquals(9, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM page WHERE orientation IS NOT NULL"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -376,7 +376,7 @@ class LibraryMigrationTest {
         }
 
         assertEquals(before, version7Columns(path))
-        withRawConnection(path) { connection -> assertEquals(8, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(9, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
     }
 
@@ -394,6 +394,147 @@ class LibraryMigrationTest {
             assertEquals(7, connection.long("PRAGMA user_version"))
             assertEquals(listOf("kept"), connection.texts("SELECT kept FROM catalog_choice"))
             assertEquals(0, connection.long("SELECT count(*) FROM sqlite_schema WHERE name = 'source_repository'"))
+        }
+    }
+
+    /** What version 8 of the app added to version 7. Kept verbatim so upgrades can be tested. */
+    private val version8 = version7.dropLast(1) + listOf(
+        """
+        CREATE TABLE source_repository (
+            id TEXT NOT NULL PRIMARY KEY,
+            address TEXT NOT NULL UNIQUE CHECK (address <> ''),
+            enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+            request INTEGER NOT NULL DEFAULT 0 CHECK (request >= 0),
+            snapshot INTEGER NOT NULL DEFAULT 0 CHECK (snapshot >= 0),
+            name TEXT,
+            badge_label TEXT,
+            signing_key TEXT CHECK (signing_key <> ''),
+            website TEXT,
+            discord TEXT,
+            icon_url TEXT,
+            separate_list_url TEXT,
+            refreshed_at INTEGER,
+            failure TEXT CHECK (failure <> ''),
+            failed_at INTEGER,
+            CHECK ((snapshot = 0) = (refreshed_at IS NULL) AND (snapshot = 0) = (name IS NULL)
+                AND (snapshot = 0) = (badge_label IS NULL) AND (snapshot = 0) = (signing_key IS NULL)
+                AND (snapshot = 0) = (website IS NULL)),
+            CHECK ((failure IS NULL) = (failed_at IS NULL))
+        ) STRICT
+        """,
+        """
+        CREATE TABLE repository_approved_origin (
+            repository_id TEXT NOT NULL REFERENCES source_repository (id) ON DELETE CASCADE,
+            origin TEXT NOT NULL CHECK (origin <> ''),
+            PRIMARY KEY (repository_id, origin)
+        ) STRICT
+        """,
+        """
+        CREATE TABLE catalog_package (
+            repository_id TEXT NOT NULL REFERENCES source_repository (id) ON DELETE CASCADE,
+            position INTEGER NOT NULL CHECK (position >= 0),
+            package_name TEXT NOT NULL CHECK (package_name <> ''),
+            name TEXT NOT NULL,
+            apk_url TEXT NOT NULL,
+            icon_url TEXT NOT NULL,
+            jar_url TEXT NOT NULL,
+            extension_library TEXT NOT NULL,
+            version_code INTEGER NOT NULL,
+            version_name TEXT NOT NULL,
+            content_warning INTEGER NOT NULL,
+            PRIMARY KEY (repository_id, position),
+            UNIQUE (repository_id, package_name)
+        ) STRICT
+        """,
+        """
+        CREATE TABLE catalog_source (
+            repository_id TEXT NOT NULL,
+            source_id INTEGER NOT NULL,
+            package_position INTEGER NOT NULL,
+            position INTEGER NOT NULL CHECK (position >= 0),
+            name TEXT NOT NULL,
+            language TEXT NOT NULL,
+            home_url TEXT NOT NULL,
+            message TEXT,
+            PRIMARY KEY (repository_id, source_id),
+            UNIQUE (repository_id, package_position, position),
+            FOREIGN KEY (repository_id, package_position) REFERENCES catalog_package (repository_id, position) ON DELETE CASCADE
+        ) STRICT
+        """,
+        """
+        CREATE TABLE catalog_source_mirror (
+            repository_id TEXT NOT NULL,
+            source_id INTEGER NOT NULL,
+            position INTEGER NOT NULL CHECK (position >= 0),
+            url TEXT NOT NULL,
+            PRIMARY KEY (repository_id, source_id, position),
+            FOREIGN KEY (repository_id, source_id) REFERENCES catalog_source (repository_id, source_id) ON DELETE CASCADE
+        ) STRICT
+        """,
+        """
+        CREATE TABLE catalog_choice (
+            kind TEXT NOT NULL CHECK (kind IN ('language', 'content')),
+            value TEXT NOT NULL CHECK (kind = 'language' OR value IN ('unspecified', 'mixed', 'nsfw', 'unrecognized')),
+            PRIMARY KEY (kind, value)
+        ) STRICT
+        """,
+        "PRAGMA user_version = 8",
+    )
+
+    private val version8Rows = version7Rows + listOf(
+        """
+        INSERT INTO source_repository (id, address, enabled, request, snapshot, name, badge_label, signing_key, website, refreshed_at)
+        VALUES ('r1', 'https://one.example/index.pb', 0, 5, 2, 'One', '1', 'key', '', 7)
+        """,
+        "INSERT INTO repository_approved_origin VALUES ('r1', 'https://other.example')",
+        "INSERT INTO catalog_package VALUES ('r1', 0, 'app.one', 'One', '', '', '', '1.6', 20, '1.6.20', 1)",
+        "INSERT INTO catalog_source VALUES ('r1', 9007199254740993, 0, 0, 'One', 'en', '', NULL)",
+        "INSERT INTO catalog_source_mirror VALUES ('r1', 9007199254740993, 0, 'https://mirror.example')",
+        "INSERT INTO catalog_choice VALUES ('language', 'en')",
+    )
+
+    /** Every column version 8 had, row by row, in a stable order. */
+    private fun version8Columns(path: String): List<String> = version7Columns(path) + withRawConnection(path) { connection ->
+        connection.rows(
+            """
+            SELECT id, address, enabled, request, snapshot, name, badge_label, signing_key, website, discord, icon_url, separate_list_url,
+                refreshed_at, failure, failed_at
+            FROM source_repository ORDER BY id
+            """,
+        ) +
+            connection.rows("SELECT repository_id, origin FROM repository_approved_origin") +
+            connection.rows("SELECT * FROM catalog_package") +
+            connection.rows("SELECT * FROM catalog_source") +
+            connection.rows("SELECT * FROM catalog_source_mirror") +
+            connection.rows("SELECT kind, value FROM catalog_choice")
+    }
+
+    @Test
+    fun version8LibraryIsUpgradedKeepingEveryRowWithoutInventingExtensions() = libraryTest { path ->
+        rawExecute(path, *(version8 + version8Rows).toTypedArray())
+        val before = version8Columns(path)
+
+        withLibrary(path) { db -> assertEquals(emptyMap(), db.read { it.activation.records() }) }
+
+        assertEquals(before, version8Columns(path))
+        withRawConnection(path) { connection -> assertEquals(9, connection.long("PRAGMA user_version")) }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun failedUpgradeLeavesTheVersion8FileUnchanged() = libraryTest { path ->
+        rawExecute(path, *(version8 + version8Rows).toTypedArray())
+        // The last table the upgrade creates, so the upgrade fails after creating the other.
+        rawExecute(path, "CREATE TABLE extension_probe (kept TEXT)", "INSERT INTO extension_probe VALUES ('kept')")
+        val before = version8Columns(path)
+
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+
+        assertEquals(before, version8Columns(path))
+        withRawConnection(path) { connection ->
+            assertEquals(8, connection.long("PRAGMA user_version"))
+            assertEquals(listOf("kept"), connection.texts("SELECT kept FROM extension_probe"))
+            assertEquals(0, connection.long("SELECT count(*) FROM sqlite_schema WHERE name = 'extension_version'"))
         }
     }
 
@@ -457,7 +598,7 @@ class LibraryMigrationTest {
 
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
 
-        withRawConnection(path) { connection -> assertEquals(8, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(9, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
     }

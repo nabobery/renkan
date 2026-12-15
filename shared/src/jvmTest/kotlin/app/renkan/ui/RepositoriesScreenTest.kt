@@ -106,6 +106,7 @@ class RepositoriesScreenTest {
         address = "https://one.example/index.pb",
         origin = "https://one.example",
         enabled = true,
+        snapshot = 1,
         published = published,
         separateListUrl = "https://lists.example/list.pb",
         refreshedAt = Clock.System.now() - 3.hours,
@@ -201,7 +202,7 @@ class RepositoriesScreenTest {
             click("Cancel refresh")
             assertEquals(1, onAllNodesWithText("Show extensions").fetchSemanticsNodes().size)
             repositories.state.update { it.copy(repositories = listOf(off)) }
-            assertShown("Off. Renkan doesn't refresh it or list its extensions.")
+            assertShown("Off. Renkan doesn't refresh it, list its extensions or use the ones installed from it.")
             assertAbsent("Show extensions")
             assertAbsent("Refresh")
             click("Turn on")
@@ -216,7 +217,7 @@ class RepositoriesScreenTest {
             openRepositories()
             onNodeWithText("Show extensions").performClick()
             onNodeWithText("Remove").performClick()
-            onNodeWithText("Extensions already installed on this device also stay", substring = true).assertIsDisplayed()
+            onNodeWithText("Extensions you installed from it can't be used any more", substring = true).assertIsDisplayed()
             assertEquals(emptyList(), repositories.calls)
             onNodeWithText("Remove repository").performClick()
             assertEquals(listOf("remove r1"), repositories.calls)

@@ -10,13 +10,14 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
+import app.renkan.activation.Extensions
 import app.renkan.catalog.SourceRepositories
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.RepositoryId
 
 /**
  * The shared application root that each platform launcher hosts: the library, the chapter open from
- * it, or with [repositories] the extension repositories.
+ * it, or with [repositories] the extension repositories. With [extensions] their extensions can be installed.
  *
  * [backHandler] lets a platform with a system Back action run the given action while it is enabled.
  */
@@ -25,6 +26,7 @@ fun RenkanApp(
     library: LocalLibrary? = null,
     darkTheme: Boolean = isSystemInDarkTheme(),
     repositories: SourceRepositories? = null,
+    extensions: Extensions? = null,
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
 ) {
     RenkanTheme(darkTheme = darkTheme) {
@@ -53,7 +55,7 @@ fun RenkanApp(
             }
             state.question?.let { QuestionDialog(it) }
         } else if (repositories != null && showingRepositories) {
-            saved.SaveableStateProvider("repositories") { Repositories(repositories, onBack = { showingRepositories = false }, backHandler) }
+            saved.SaveableStateProvider("repositories") { Repositories(repositories, extensions, onBack = { showingRepositories = false }, backHandler) }
         } else {
             saved.SaveableStateProvider("library") {
                 LibraryScreen(library, onRepositories = if (repositories == null) null else ({ showingRepositories = true }))
@@ -64,7 +66,12 @@ fun RenkanApp(
 
 /** The repositories, or the catalog of the one chosen from them until it is removed. */
 @Composable
-private fun Repositories(repositories: SourceRepositories, onBack: () -> Unit, backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit) {
+private fun Repositories(
+    repositories: SourceRepositories,
+    extensions: Extensions?,
+    onBack: () -> Unit,
+    backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit,
+) {
     val saved = rememberSaveableStateHolder()
     var chosen by rememberSaveable { mutableStateOf<String?>(null) }
     val state = repositories.state.collectAsState().value
@@ -72,8 +79,8 @@ private fun Repositories(repositories: SourceRepositories, onBack: () -> Unit, b
     LaunchedEffect(repositories, open) { repositories.open(open) }
     backHandler(true) { if (open != null) chosen = null else onBack() }
     if (open != null) {
-        saved.SaveableStateProvider(open.value) { RepositoryCatalogScreen(open, repositories, onBack = { chosen = null }) }
+        saved.SaveableStateProvider(open.value) { RepositoryCatalogScreen(open, repositories, onBack = { chosen = null }, extensions = extensions) }
     } else {
-        saved.SaveableStateProvider("list") { RepositoriesScreen(repositories, onBack, onOpen = { chosen = it.value }) }
+        saved.SaveableStateProvider("list") { RepositoriesScreen(repositories, onBack, onOpen = { chosen = it.value }, extensions = extensions) }
     }
 }

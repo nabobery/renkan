@@ -66,6 +66,8 @@ data class SourceRepository(
     /** The scheme, host and port the repository is fetched from. */
     val origin: String,
     val enabled: Boolean,
+    /** Grows with each catalog and when the repository is turned off, so what was based on an earlier number has ended. */
+    val snapshot: Long,
     val published: CatalogRepository?,
     val separateListUrl: String?,
     val refreshedAt: Instant?,
@@ -88,4 +90,4 @@ sealed interface RepositoryQuestion {
     data class AcceptSigningKey(val previous: String, val stated: String) : RepositoryQuestion
 }
 
-enum class OriginUse { Redirect, PackageList }
+enum class OriginUse { Redirect, PackageList, Package }

@@ -17,13 +17,13 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(8, connection.long("PRAGMA user_version"))
+            assertEquals(9, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf(
                     "catalog_choice", "catalog_package", "catalog_source", "catalog_source_mirror", "category", "chapter", "chapter_bookmark",
-                    "chapter_completion", "edition", "edition_category", "local_file_binding", "manifest_revision", "page", "reading_history",
-                    "reading_progress", "repository_approved_origin", "series", "source_repository",
+                    "chapter_completion", "edition", "edition_category", "extension_probe", "extension_version", "local_file_binding",
+                    "manifest_revision", "page", "reading_history", "reading_progress", "repository_approved_origin", "series", "source_repository",
                 ),
                 connection.texts("SELECT name FROM pragma_table_list WHERE schema = 'main' AND strict = 1 ORDER BY name"),
             )
@@ -166,6 +166,51 @@ class LibrarySchemaTest {
         assertEquals(emptyList(), integrityProblems(path))
     }
 
+    @Test
+    fun schemaRejectsExtensionRowsThatBreakActivationRules() = libraryTest { path ->
+        withLibrary(path) {}
+        val digest = "ab".repeat(32)
+        fun version(name: String = "app.two", role: String = "active", repository: String = "'r1'", signer: Any = "'$digest'", code: Any = 1, bytes: Any = "'$digest'") =
+            "INSERT INTO extension_version VALUES ('$name', '$role', $repository, $signer, $code, $bytes)"
+        fun probe(name: String = "app.two", repository: String = "'r1'", signer: Any = "'$digest'", code: Any = 1, bytes: Any = "'$digest'") =
+            "INSERT INTO extension_probe VALUES ('$name', $repository, $signer, $code, $bytes)"
+        val validRows = listOf(
+            "INSERT INTO source_repository (id, address) VALUES ('r1', 'https://one.example/index.pb')",
+            version("app.one"),
+            version("app.one", role = "last_good", repository = "NULL", code = "(-9223372036854775807 - 1)"),
+            probe("app.one"),
+        )
+        val invalidRows = mapOf(
+            "two active versions of one package" to version("app.one"),
+            "two probes of one package" to probe("app.one"),
+            "unknown role" to version(role = "newest"),
+            "version without a package" to version(name = ""),
+            "version of a missing repository" to version(repository = "'r9'"),
+            "version with a short signer" to version(signer = "'ab'"),
+            "version with an uppercase signer" to version(signer = "'${digest.uppercase()}'"),
+            "version without a signer" to version(signer = "NULL"),
+            "version code that is text" to version(code = "'x'"),
+            "version with a digest that is not hexadecimal" to version(bytes = "'${"zz".repeat(32)}'"),
+            "version without a digest" to version(bytes = "NULL"),
+            "probe without a package" to probe(name = ""),
+            "probe without a repository" to probe(repository = "NULL"),
+            "probe of a missing repository" to probe(repository = "'r9'"),
+            "probe with a short signer" to probe(signer = "'ab'"),
+            "probe with a digest that is not hexadecimal" to probe(bytes = "'${"zz".repeat(32)}'"),
+            "probe without a version code" to probe(code = "NULL"),
+        )
+
+        withRawConnection(path) { connection ->
+            connection.execSQL("PRAGMA foreign_keys = ON")
+            validRows.forEach(connection::execSQL)
+            for ((case, sql) in invalidRows) {
+                val failure = assertFailsWith<SQLiteException>(case) { connection.execSQL(sql) }
+                assertTrue("constraint failed" in failure.message.orEmpty() || "cannot store" in failure.message.orEmpty(), "$case: ${failure.message}")
+            }
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
     private fun packageRow(repository: String, position: Int, name: String) =
         "INSERT INTO catalog_package VALUES ('$repository', $position, '$name', '', '', '', '', '1.6', 1, '1', 0)"
 
@@ -175,16 +220,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 9")
+        rawExecute(path, "PRAGMA user_version = 10")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 9. This build supports version 8.", failure.message)
+        assertEquals("The library uses schema version 10. This build supports version 9.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(9, connection.long("PRAGMA user_version"))
+            assertEquals(10, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 8")
+        rawExecute(path, "PRAGMA user_version = 9")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 

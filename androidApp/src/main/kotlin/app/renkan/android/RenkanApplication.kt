@@ -1,6 +1,10 @@
 package app.renkan.android
 
 import android.app.Application
+import app.renkan.activation.AndroidPackageInspector
+import app.renkan.activation.ExtensionController
+import app.renkan.activation.IsolatedTrial
+import app.renkan.activation.isIsolatedProcess
 import app.renkan.catalog.RepositoryController
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
@@ -17,6 +21,8 @@ import kotlinx.coroutines.SupervisorJob
  * Holds the library for the whole process, so imports and an open chapter continue across activity
  * recreation. The library, staged copies and pages kept for reading live in the app's no-backup
  * directory, because file grants only work on this device.
+ *
+ * Android also creates this class in the process that runs extension code. Nothing is opened there.
  */
 class RenkanApplication : Application() {
 
@@ -27,8 +33,12 @@ class RenkanApplication : Application() {
     lateinit var repositories: RepositoryController
         private set
 
+    lateinit var extensions: ExtensionController
+        private set
+
     override fun onCreate() {
         super.onCreate()
+        if (isIsolatedProcess()) return
         val data = noBackupFilesDir
         val documents = AndroidDocuments(contentResolver, ArchiveStaging(File(data, "staging").toPath(), MAX_STAGED_BYTES))
         picker = AndroidChapterPicker(contentResolver, documents)
@@ -45,6 +55,15 @@ class RenkanApplication : Application() {
             ),
         )
         repositories = RepositoryController(library::openDatabase, scope, allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES)
+        extensions = ExtensionController(
+            database = library::openDatabase,
+            repositories = repositories.state,
+            scope = scope,
+            directory = File(data, "extensions").toPath(),
+            inspector = AndroidPackageInspector(packageManager),
+            trial = IsolatedTrial(this),
+            allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES,
+        )
     }
 
     private companion object {
