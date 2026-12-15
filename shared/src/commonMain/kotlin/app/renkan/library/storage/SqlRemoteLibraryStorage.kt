@@ -1,0 +1,365 @@
+package app.renkan.library.storage
+
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteStatement
+import app.renkan.activation.RuntimePackage
+import app.renkan.activation.Sha256
+import app.renkan.catalog.SourceId
+import kotlin.time.Instant
+import kotlin.uuid.Uuid
+
+/** Reads remote sources within a transaction. [requireActive] throws once the transaction has ended. */
+internal open class SqlRemoteLibraryReader(private val connection: SQLiteConnection, private val requireActive: () -> Unit) :
+    RemoteLibraryReader {
+
+    override fun sources(): List<SourceInstance> = list("$SOURCE_QUERY ORDER BY rowid") { it.toSource() }
+
+    override fun source(id: SourceInstanceId): SourceInstance? = list("$SOURCE_QUERY WHERE id = ?", id.value) { it.toSource() }.singleOrNull()
+
+    override fun sourceTicket(id: SourceInstanceId): SourceTicket =
+        list(
+            """
+            SELECT connection, digest FROM (SELECT i.connection, i.enabled, $USABLE_EXTENSION AS digest FROM source_instance i WHERE i.id = ?)
+            WHERE enabled = 1 AND digest IS NOT NULL
+            """,
+            id.value,
+        ) { SourceTicket(id, it.getLong(0), Sha256(it.getText(1))) }.singleOrNull() ?: stale("The source is off or no longer connected.")
+
+    override fun remoteEdition(editionId: EditionId): RemoteEdition? =
+        list("SELECT source_instance_id, series_key, edition_key, refreshed_at FROM remote_edition WHERE edition_id = ?", editionId.value) {
+            RemoteEdition(
+                editionId, SourceInstanceId(it.getText(0)), it.getText(1), it.textOrNull(2), Instant.fromEpochMilliseconds(it.getLong(3)),
+            )
+        }.singleOrNull()
+
+    override fun remoteEditionOf(chapterId: ChapterId): EditionId? =
+        list("SELECT edition_id FROM remote_chapter WHERE chapter_id = ?", chapterId.value) { EditionId(it.getText(0)) }.singleOrNull()
+
+    override fun remoteChapters(editionId: EditionId): List<RemoteChapter> =
+        list(
+            "SELECT chapter_id, chapter_key, name, position, listed FROM remote_chapter WHERE edition_id = ? ORDER BY position, listed DESC, rowid",
+            editionId.value,
+        ) { RemoteChapter(ChapterId(it.getText(0)), it.getText(1), it.textOrNull(2), it.getLong(3).toInt(), it.getLong(4) == 1L) }
+
+    override fun editionsTitled(title: String): List<EditionId> {
+        val wanted = title.comparable()
+        return list(
+            """
+            SELECT e.id, s.title FROM edition e JOIN series s ON s.id = e.series_id LEFT JOIN remote_edition m ON m.edition_id = e.id
+            WHERE e.removed_at IS NULL AND m.added IS NOT 0 ORDER BY e.rowid
+            """,
+        ) { EditionId(it.getText(0)) to it.getText(1) }.filter { it.second.comparable() == wanted }.map { it.first }
+    }
+
+    private fun String.comparable(): String = split(whitespace).filter { it.isNotEmpty() }.joinToString(" ").lowercase()
+
+    protected fun <T> list(sql: String, vararg arguments: Any?, row: (SQLiteStatement) -> T): List<T> {
+        requireActive()
+        return connection.prepare(sql).use { statement ->
+            statement.bindAll(*arguments)
+            buildList { while (statement.step()) add(row(statement)) }
+        }
+    }
+
+    protected fun stale(message: String): Nothing = throw LibraryStaleStateException(message)
+
+    private fun SQLiteStatement.toSource() = SourceInstance(
+        id = SourceInstanceId(getText(0)),
+        configuration = SourceConfiguration(
+            getText(1), SourceId(getLong(2)), textOrNull(3)?.let(SourceServer::stored), SourceProfileId(getText(4)),
+        ),
+        repositoryId = textOrNull(5)?.let(::RepositoryId),
+        repositoryAddress = getText(6),
+        signer = Sha256(getText(7)),
+        labels = SourceLabels(textOrNull(8), getText(9), textOrNull(10)),
+        enabled = getLong(11) == 1L,
+        connection = getLong(12),
+    )
+
+    protected companion object {
+        private val whitespace = Regex("\\s+")
+
+        /** The digest of the version that source `i` can use now, or null. */
+        const val USABLE_EXTENSION =
+            """
+            (SELECT v.digest FROM extension_version v JOIN source_repository r ON r.id = v.repository_id AND r.enabled = 1
+            WHERE v.package_name = i.package_name AND v.role = 'active' AND v.repository_id = i.repository_id AND v.signer = i.signer)
+            """
+
+        /** The digest of the Runtime that extensions can use now, or null. */
+        const val USABLE_RUNTIME =
+            """
+            (SELECT v.digest FROM extension_version v JOIN source_repository r ON r.id = v.repository_id AND r.enabled = 1
+            WHERE v.package_name = '${RuntimePackage.NAME}' AND v.role = 'active')
+            """
+
+        private const val SOURCE_QUERY =
+            """
+            SELECT id, package_name, source_id, server, profile_id, repository_id, repository_address, signer,
+                name, language, profile_name, enabled, connection
+            FROM source_instance
+            """
+    }
+}
+
+/** Runs a write and keeps its transaction from committing when the write fails. */
+internal interface WriteGuard {
+    fun <T> run(write: () -> T): T
+}
+
+internal class SqlRemoteLibraryWriter(connection: SQLiteConnection, requireActive: () -> Unit, private val guard: WriteGuard) :
+    SqlRemoteLibraryReader(connection, requireActive), RemoteLibraryWriter {
+
+    /**
+     * Ends the requests of every source whose repository is gone or whose usable extension differs
+     * from when this last ran, and of all sources when the usable Runtime does. The library does not
+     * know which extensions use the Runtime, and a request that is ended needlessly only has to be
+     * made again. Running this before each commit makes going away and coming back two changes, so a
+     * request from before both stays ended although the source looks the same again. A catalog
+     * refresh, a check of the active version, and a trial of another one that fails change nothing here.
+     */
+    fun settleConnections() = guard.run {
+        execute(
+            """
+            UPDATE source_instance AS i SET
+                connection = connection + 1, connected_repository_id = repository_id, extension = $USABLE_EXTENSION, runtime = $USABLE_RUNTIME
+            WHERE connected_repository_id IS NOT repository_id OR extension IS NOT $USABLE_EXTENSION OR runtime IS NOT $USABLE_RUNTIME
+            """,
+        )
+    }
+
+    // Reads settle first, so a connection or ticket read after a change in the same transaction outlives its commit.
+
+    override fun sources(): List<SourceInstance> {
+        settleConnections()
+        return super.sources()
+    }
+
+    override fun source(id: SourceInstanceId): SourceInstance? {
+        settleConnections()
+        return super.source(id)
+    }
+
+    override fun sourceTicket(id: SourceInstanceId): SourceTicket {
+        settleConnections()
+        return super.sourceTicket(id)
+    }
+
+    override fun addSource(configuration: SourceConfiguration, origin: SourceOrigin, labels: SourceLabels): SourceInstanceId = guard.run {
+        val address = approvedAddress(configuration, origin)
+        requireUnused(configuration, origin, except = null)
+        val id = SourceInstanceId(newId())
+        execute(
+            """
+            INSERT INTO source_instance
+                (id, package_name, source_id, server, profile_id, repository_id, repository_address, signer, name, language, profile_name)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            id.value, configuration.packageName, configuration.sourceId.value, configuration.server?.address, configuration.profile.value,
+            origin.repositoryId.value, address, origin.signer.hex, labels.name, labels.language, labels.profileName,
+        )
+        settleConnections()
+        id
+    }
+
+    override fun setSourceLabels(id: SourceInstanceId, labels: SourceLabels) = guard.run {
+        requireSource(id)
+        execute(
+            "UPDATE source_instance SET name = ?, language = ?, profile_name = ? WHERE id = ?",
+            labels.name, labels.language, labels.profileName, id.value,
+        )
+    }
+
+    override fun setSourceEnabled(id: SourceInstanceId, enabled: Boolean) = guard.run {
+        requireSource(id)
+        execute(
+            "UPDATE source_instance SET enabled = ?1, connection = connection + 1 WHERE id = ?2 AND enabled <> ?1",
+            if (enabled) 1 else 0, id.value,
+        )
+    }
+
+    override fun reconnectSource(id: SourceInstanceId, expectedConnection: Long, origin: SourceOrigin) = guard.run {
+        val source = requireSource(id)
+        if (source.connection != expectedConnection) stale("The source was turned off or on or connected again meanwhile.")
+        val address = approvedAddress(source.configuration, origin)
+        requireUnused(source.configuration, origin, except = id)
+        execute(
+            """
+            UPDATE source_instance SET repository_id = ?, repository_address = ?, signer = ?, enabled = 1, connection = connection + 1
+            WHERE id = ?
+            """,
+            origin.repositoryId.value, address, origin.signer.hex, id.value,
+        )
+        settleConnections()
+    }
+
+    override fun addEdition(ticket: SourceTicket, listing: RemoteEditionListing, at: Instant): RemoteAddResult = guard.run {
+        val edition = listing.snapshot()
+        requireCurrent(ticket)
+        val known = storedEdition(ticket.sourceId, edition)
+        if (known == null) {
+            val (seriesId, editionId) = create(ticket.sourceId, edition, added = true, at)
+            return@run RemoteAddResult(seriesId, editionId, RemoteAddOutcome.Added)
+        }
+        val outcome = when {
+            !known.added -> RemoteAddOutcome.Added
+            known.removed -> RemoteAddOutcome.Restored
+            else -> return@run RemoteAddResult(known.seriesId, known.id, RemoteAddOutcome.AlreadyInLibrary)
+        }
+        execute("UPDATE remote_edition SET added = 1 WHERE edition_id = ?", known.id.value)
+        execute("UPDATE edition SET removed_at = NULL WHERE id = ?", known.id.value)
+        store(known.id, edition, at)
+        RemoteAddResult(known.seriesId, known.id, outcome)
+    }
+
+    override fun keepForReading(ticket: SourceTicket, listing: RemoteEditionListing, at: Instant): EditionId = guard.run {
+        val edition = listing.snapshot()
+        requireCurrent(ticket)
+        storedEdition(ticket.sourceId, edition)?.id ?: create(ticket.sourceId, edition, added = false, at).second
+    }
+
+    override fun beginRefresh(editionId: EditionId): EditionRefreshTicket = guard.run {
+        val edition = edition(editionId)
+        if (edition == null || !edition.added || edition.removed) stale("The edition is not in the library.")
+        beginUpdate(edition)
+    }
+
+    override fun beginOpening(editionId: EditionId): EditionRefreshTicket = guard.run {
+        beginUpdate(edition(editionId) ?: stale("The edition has no source."))
+    }
+
+    override fun refreshEdition(ticket: EditionRefreshTicket, listing: RemoteEditionListing, at: Instant) = guard.run {
+        val edition = listing.snapshot()
+        requireCurrent(ticket.source)
+        val stored = remoteEdition(ticket.editionId) ?: stale("The edition has no source.")
+        require(stored.seriesKey == edition.seriesKey && stored.editionKey == edition.editionKey) { "The listing is of another edition." }
+        val current = list(
+            "SELECT 1 FROM remote_edition WHERE edition_id = ? AND source_instance_id = ? AND request = ?",
+            ticket.editionId.value, ticket.source.sourceId.value, ticket.request,
+        ) {}
+        if (current.isEmpty()) stale("The edition was refreshed again or removed meanwhile.")
+        store(ticket.editionId, edition, at)
+    }
+
+    /** Stores what [listing] says about [editionId], keeping every identity, and ends its earlier refreshes. */
+    private fun store(editionId: EditionId, listing: RemoteEditionListing, at: Instant) {
+        execute(
+            "UPDATE series SET title = ? WHERE id = (SELECT series_id FROM edition WHERE id = ?)",
+            listing.seriesTitle, editionId.value,
+        )
+        execute("UPDATE edition SET name = ? WHERE id = ?", listing.editionName, editionId.value)
+        execute("UPDATE remote_edition SET request = request + 1, refreshed_at = ? WHERE edition_id = ?", at.toEpochMilliseconds(), editionId.value)
+        val known = remoteChapters(editionId).associate { it.key to it.chapterId }
+        // Positions are unique among listed chapters, so all leave the order before any takes a new place.
+        execute("UPDATE remote_chapter SET listed = 0 WHERE edition_id = ?", editionId.value)
+        listing.chapters.forEachIndexed { position, chapter ->
+            val chapterId = known[chapter.key]
+            if (chapterId != null) {
+                execute("UPDATE chapter SET number = ?, translation = ? WHERE id = ?", chapter.number, chapter.translation, chapterId.value)
+                execute("UPDATE remote_chapter SET name = ?, position = ?, listed = 1 WHERE chapter_id = ?", chapter.name, position, chapterId.value)
+            } else {
+                val id = newId()
+                execute(
+                    "INSERT INTO chapter (id, edition_id, number, translation) VALUES (?, ?, ?, ?)",
+                    id, editionId.value, chapter.number, chapter.translation,
+                )
+                execute(
+                    "INSERT INTO remote_chapter (chapter_id, edition_id, chapter_key, name, position, listed) VALUES (?, ?, ?, ?, ?, 1)",
+                    id, editionId.value, chapter.key, chapter.name, position,
+                )
+            }
+        }
+    }
+
+    private class StoredEdition(val id: EditionId, val seriesId: SeriesId, val source: SourceInstanceId, val added: Boolean, val removed: Boolean)
+
+    private fun edition(id: EditionId): StoredEdition? = storedEditions("e.id = ?", id.value).singleOrNull()
+
+    /** The edition of [source] that the keys of [listing] name, in the library or not. */
+    private fun storedEdition(source: SourceInstanceId, listing: RemoteEditionListing): StoredEdition? = storedEditions(
+        "m.source_instance_id = ? AND m.series_key = ? AND m.edition_key IS ?", source.value, listing.seriesKey, listing.editionKey,
+    ).singleOrNull()
+
+    private fun storedEditions(condition: String, vararg arguments: Any?): List<StoredEdition> =
+        list(
+            """
+            SELECT e.id, e.series_id, m.source_instance_id, m.added, e.removed_at IS NOT NULL
+            FROM remote_edition m JOIN edition e ON e.id = m.edition_id WHERE $condition
+            """,
+            *arguments,
+        ) {
+            StoredEdition(
+                EditionId(it.getText(0)), SeriesId(it.getText(1)), SourceInstanceId(it.getText(2)), it.getLong(3) == 1L, it.getLong(4) == 1L,
+            )
+        }
+
+    private fun beginUpdate(edition: StoredEdition): EditionRefreshTicket {
+        val source = sourceTicket(edition.source)
+        val request = list("UPDATE remote_edition SET request = request + 1 WHERE edition_id = ? RETURNING request", edition.id.value) { it.getLong(0) }
+        return EditionRefreshTicket(source, edition.id, request.single())
+    }
+
+    private fun create(source: SourceInstanceId, listing: RemoteEditionListing, added: Boolean, at: Instant): Pair<SeriesId, EditionId> {
+        val seriesId = seriesOf(source, listing.seriesKey) ?: SeriesId(newId()).also {
+            execute("INSERT INTO series (id, title) VALUES (?, ?)", it.value, listing.seriesTitle)
+        }
+        val editionId = EditionId(newId())
+        execute("INSERT INTO edition (id, series_id) VALUES (?, ?)", editionId.value, seriesId.value)
+        execute(
+            """
+            INSERT INTO remote_edition (edition_id, source_instance_id, series_key, edition_key, refreshed_at, added)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            editionId.value, source.value, listing.seriesKey, listing.editionKey, at.toEpochMilliseconds(), if (added) 1 else 0,
+        )
+        store(editionId, listing, at)
+        return seriesId to editionId
+    }
+
+    private fun seriesOf(source: SourceInstanceId, seriesKey: String): SeriesId? =
+        list(
+            """
+            SELECT DISTINCT e.series_id FROM remote_edition m JOIN edition e ON e.id = m.edition_id
+            WHERE m.source_instance_id = ? AND m.series_key = ?
+            """,
+            source.value, seriesKey,
+        ) { SeriesId(it.getText(0)) }.singleOrNull()
+
+    private fun requireCurrent(ticket: SourceTicket) {
+        if (sourceTicket(ticket.sourceId) != ticket) stale("The source was changed or connected again meanwhile.")
+    }
+
+    private fun requireSource(id: SourceInstanceId): SourceInstance = source(id) ?: stale("There is no source $id.")
+
+    /**
+     * The address of [origin]'s repository, once its version of the package is the active one and its
+     * catalog lists the source for that version, which is what activating it checked. A catalog that
+     * moved on to another version says nothing of the active one. The Runtime is listed with a
+     * source it does not have.
+     */
+    private fun approvedAddress(configuration: SourceConfiguration, origin: SourceOrigin): String =
+        list(
+            """
+            SELECT r.address FROM source_repository r JOIN extension_version v ON v.repository_id = r.id
+            JOIN catalog_package p ON p.repository_id = r.id AND p.package_name = v.package_name AND p.version_code = v.version_code
+            JOIN catalog_source s ON s.repository_id = r.id AND s.package_position = p.position
+            WHERE r.id = ? AND r.enabled = 1 AND v.package_name = ? AND v.role = 'active' AND v.signer = ?
+            AND s.source_id = ? AND v.package_name <> '${RuntimePackage.NAME}'
+            """,
+            origin.repositoryId.value, configuration.packageName, origin.signer.hex, configuration.sourceId.value,
+        ) { it.getText(0) }.singleOrNull() ?: stale("The extension is not approved from this repository and signer, or the repository does not list this source for its active version.")
+
+    private fun requireUnused(configuration: SourceConfiguration, origin: SourceOrigin, except: SourceInstanceId?) {
+        sources().firstOrNull {
+            it.id != except && it.configuration == configuration && it.repositoryId == origin.repositoryId && it.signer == origin.signer
+        }?.let { throw SourceInstanceExistsException(it.id) }
+    }
+
+    private fun RemoteEditionListing.snapshot(): RemoteEditionListing = copy(chapters = chapters.toList())
+
+    private fun execute(sql: String, vararg arguments: Any?) {
+        list(sql, *arguments) {}
+    }
+
+    private fun newId(): String = Uuid.random().toString()
+}

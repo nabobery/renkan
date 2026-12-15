@@ -37,11 +37,16 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
         check(connection.inTransaction()) { "SQLite has rolled back the transaction." }
     }
 
+    /** Finishes what the transaction stores once its block returned, and throws when it must not commit. */
+    open fun prepareCommit() = checkCommittable()
+
     protected fun requireActive() = check(active) { "The transaction has ended." }
 
     override val catalog: RepositoryReader = SqlRepositoryReader(connection, ::requireActive)
 
     override val activation: ActivationReader = SqlActivationReader(connection, ::requireActive)
+
+    override val remote: RemoteLibraryReader = SqlRemoteLibraryReader(connection, ::requireActive)
 
     override fun series(): List<SeriesRecord> =
         list("SELECT id, title, source_id, source_series_key FROM series ORDER BY rowid") {
@@ -50,15 +55,10 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
         }
 
     override fun editions(seriesId: SeriesId): List<EditionRecord> =
-        list("SELECT id, name, favorite, removed_at FROM edition WHERE series_id = ? ORDER BY rowid", seriesId.value) {
-            EditionRecord(
-                id = EditionId(it.getText(0)),
-                seriesId = seriesId,
-                name = it.textOrNull(1),
-                favorite = it.getLong(2) == 1L,
-                removedAt = if (it.isNull(3)) null else Instant.fromEpochMilliseconds(it.getLong(3)),
-            )
-        }
+        list("$EDITION_QUERY WHERE e.series_id = ? ORDER BY e.rowid", seriesId.value) { it.toEdition() }
+
+    override fun edition(editionId: EditionId): EditionRecord? =
+        list("$EDITION_QUERY WHERE e.id = ?", editionId.value) { it.toEdition() }.singleOrNull()
 
     override fun chapters(editionId: EditionId): List<ChapterRecord> =
         list("SELECT id, number, translation FROM chapter WHERE edition_id = ? ORDER BY rowid", editionId.value) {
@@ -182,6 +182,15 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
         list(sql, *arguments) {}
     }
 
+    private fun SQLiteStatement.toEdition() = EditionRecord(
+        id = EditionId(getText(0)),
+        seriesId = SeriesId(getText(1)),
+        name = textOrNull(2),
+        favorite = getLong(3) == 1L,
+        removedAt = if (isNull(4)) null else Instant.fromEpochMilliseconds(getLong(4)),
+        added = getLong(5) == 1L,
+    )
+
     private fun SQLiteStatement.toLocalFileBinding() = LocalFileBinding(
         id = FileBindingId(getText(0)),
         accessReference = getText(1),
@@ -194,6 +203,12 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
     )
 
     private companion object {
+        const val EDITION_QUERY =
+            """
+            SELECT e.id, e.series_id, e.name, e.favorite, e.removed_at, ifnull(m.added, 1)
+            FROM edition e LEFT JOIN remote_edition m ON m.edition_id = e.id
+            """
+
         const val BINDING_COLUMNS =
             "id, access_reference, edition_id, chapter_id, file_modified_at, grant_reference, display_name, kind"
     }
@@ -205,11 +220,24 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
 
     override val activation: ActivationWriter = SqlActivationWriter(connection, ::requireActive) { poisonOnFailure(it) }
 
+    override val remote: SqlRemoteLibraryWriter = SqlRemoteLibraryWriter(
+        connection,
+        ::requireActive,
+        object : WriteGuard {
+            override fun <T> run(write: () -> T): T = poisonOnFailure(write)
+        },
+    )
+
     private var importFailure: Throwable? = null
 
     override fun checkCommittable() {
         importFailure?.let { throw it }
         super.checkCommittable()
+    }
+
+    override fun prepareCommit() {
+        super.prepareCommit()
+        remote.settleConnections()
     }
 
     override fun importEdition(edition: LocalEditionImport): EditionImportResult = poisonOnFailure {
@@ -359,6 +387,7 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
     override fun removeEdition(editionId: EditionId, removedAt: Instant) = poisonOnFailure {
         if (requireEdition(editionId) != null) stale("The edition was already removed.")
         execute("UPDATE edition SET removed_at = ? WHERE id = ?", removedAt.toEpochMilliseconds(), editionId.value)
+        execute("UPDATE remote_edition SET request = request + 1 WHERE edition_id = ?", editionId.value)
     }
 
     override fun restoreEdition(editionId: EditionId) = poisonOnFailure {
@@ -399,9 +428,15 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
         }
     }
 
-    /** Returns when [editionId] was removed, or null while it is in the library. */
+    /** Returns when [editionId] was removed, or null while it is in the library. One that was never added is in neither state. */
     private fun requireEdition(editionId: EditionId): Instant? =
-        list("SELECT removed_at FROM edition WHERE id = ?", editionId.value) {
+        list(
+            """
+            SELECT removed_at FROM edition WHERE id = ?1
+            AND NOT EXISTS (SELECT 1 FROM remote_edition WHERE edition_id = ?1 AND added = 0)
+            """,
+            editionId.value,
+        ) {
             if (it.isNull(0)) null else Instant.fromEpochMilliseconds(it.getLong(0))
         }.ifEmpty { stale("The library has no edition $editionId.") }.single()
 

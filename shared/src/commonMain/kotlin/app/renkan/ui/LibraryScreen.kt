@@ -173,7 +173,7 @@ fun LibraryScreen(library: LocalLibrary?, modifier: Modifier = Modifier, onRepos
         when {
             !state.loaded -> Box(contentModifier)
             library == null -> EmptyLibrary(contentModifier) {}
-            state.editions.isEmpty() -> BoxWithConstraints(contentModifier) {
+            state.editions.isEmpty() && state.history.isEmpty() -> BoxWithConstraints(contentModifier) {
                 val lines = noticeLines(maxHeight)
                 val statusHeight = maxHeight / 3
                 Column(Modifier.fillMaxSize()) {
@@ -361,8 +361,9 @@ private fun Status(state: LibraryState, library: LocalLibrary, noticeLines: Int,
 }
 
 /**
- * The editions, and the chapters read most recently beside them or on their own tab, below the
- * running action or the last notice, which stay in view however far the list is scrolled.
+ * The editions, or that there are none yet, and the chapters read most recently beside them or on
+ * their own tab, below the running action or the last notice, which stay in view however far the
+ * list is scrolled.
  */
 @Composable
 private fun LibraryContent(
@@ -446,6 +447,10 @@ private fun Editions(
     onDialog: (LibraryDialog) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    if (state.editions.isEmpty()) {
+        EmptyLibrary(modifier) { AddButtons(library, enabled = state.canStartAction, centered = true) }
+        return
+    }
     val idle = state.activity == null && state.writable
     val shown = state.editionsFor(filter)
     LazyColumn(
@@ -590,7 +595,7 @@ private fun LibraryEdition.tags(categories: List<LibraryCategory>): String? {
 }
 
 /**
- * A chapter that opens for reading when chosen, with a way to relink it when its file cannot be
+ * A chapter that opens for reading when chosen once its pages are known, with a way to relink it when its file cannot be
  * used, and a menu to mark it and bookmark it.
  */
 @Composable
@@ -606,7 +611,13 @@ private fun Chapter(chapter: LibraryChapter, editionLabel: String, writable: Boo
             Modifier
                 .weight(1f)
                 .clip(MaterialTheme.shapes.small)
-                .clickable(onClickLabel = "Read") { library.openChapter(chapter.id) }
+                .then(
+                    if (chapter.revision == null) {
+                        Modifier.semantics(mergeDescendants = true) {}
+                    } else {
+                        Modifier.clickable(onClickLabel = "Read") { library.openChapter(chapter.id) }
+                    },
+                )
                 .padding(horizontal = 8.dp, vertical = 4.dp),
         ) {
             Text(chapter.title, style = MaterialTheme.typography.bodyLarge)
@@ -626,7 +637,7 @@ private fun Chapter(chapter: LibraryChapter, editionLabel: String, writable: Boo
             ) { Text("Relink") }
         }
         Menu("More actions for ${chapter.title} in $editionLabel", chapter) { chapter, close ->
-            if (!chapter.read) {
+            if (!chapter.read && chapter.revision != null) {
                 DropdownMenuItem(
                     text = { Text("Mark as read") },
                     enabled = writable,
@@ -676,9 +687,19 @@ private fun <T> Menu(description: String, subject: T, items: @Composable (opened
 
 private class Opened<T>(val subject: T)
 
+/** What stays after these editions were removed. Only editions added from files have any on this device. */
+private fun List<LibraryEdition>.whatIsKept(): String = when {
+    none { it.fromSource } ->
+        "Files stay on this device. Renkan keeps access to them and their reading data, so you can restore these editions."
+    all { it.fromSource } -> "Renkan keeps their reading data, so you can restore these editions. Nothing changes at their sources."
+    else -> "Files you added stay on this device, and Renkan keeps access to them. Nothing changes at the source of other editions. " +
+        "Renkan keeps the reading data of all of them, so you can restore these editions."
+}
+
 private fun LibraryChapter.detail(): String = when (availability) {
     ChapterAvailability.Unavailable -> "Can't open the file"
     ChapterAvailability.Changed -> "Pages changed. Rescan to update."
+    ChapterAvailability.Unresolved -> if (bookmarked) "Pages not loaded · Bookmarked" else "Pages not loaded"
     ChapterAvailability.Ready, ChapterAvailability.Unchecked, ChapterAvailability.Unverified -> buildString {
         append(if (pageCount == 1) "1 page" else "$pageCount pages")
         if (failedPages > 0) append(" · $failedPages can't be shown")
@@ -950,7 +971,7 @@ private fun RemovedDialog(removed: List<LibraryEdition>, enabled: Boolean, libra
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    "Files stay on this device. Renkan keeps access to them and their reading data, so you can restore these editions.",
+                    removed.whatIsKept(),
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 if (removed.isEmpty()) Text("Nothing is removed.", style = MaterialTheme.typography.bodyMedium)

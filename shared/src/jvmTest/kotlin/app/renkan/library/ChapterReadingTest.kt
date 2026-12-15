@@ -1,5 +1,12 @@
 package app.renkan.library
 
+import androidx.sqlite.execSQL
+import app.renkan.activation.PackageApproval
+import app.renkan.activation.Sha256
+import app.renkan.catalog.CatalogDecoder
+import app.renkan.catalog.CatalogDecoding
+import app.renkan.catalog.CatalogFixtures
+import app.renkan.catalog.SourceId
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
@@ -15,10 +22,20 @@ import app.renkan.library.index.TestImages
 import app.renkan.library.index.TestZip
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.LibraryStaleStateException
+import app.renkan.library.storage.LibraryWriter
 import app.renkan.library.storage.PageReference
 import app.renkan.library.storage.ReadingDirection
 import app.renkan.library.storage.ReadingMode
 import app.renkan.library.storage.ReadingProgress
+import app.renkan.library.storage.RemoteAddOutcome
+import app.renkan.library.storage.RemoteChapterListing
+import app.renkan.library.storage.RemoteEditionListing
+import app.renkan.library.storage.SourceConfiguration
+import app.renkan.library.storage.SourceInstanceId
+import app.renkan.library.storage.SourceLabels
+import app.renkan.library.storage.SourceOrigin
+import app.renkan.library.storage.SourceProfileId
 import app.renkan.library.storage.long
 import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.rows
@@ -49,6 +66,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
 import kotlinx.coroutines.launch
@@ -58,10 +76,13 @@ import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.time.Clock
 
 /** Chapters open from the library at their saved place, and settled places are saved alongside other library work. */
 class ChapterReadingTest {
@@ -223,6 +244,30 @@ class ChapterReadingTest {
             fixture.scope.cancel()
             root.toFile().deleteRecursively()
         }
+    }
+
+    @Test
+    fun chapterWithoutPagesIsNeverOpenedNorTheNeighbourOfAnother() = fixture {
+        add(archive("Chapter 1.cbz", 1))
+        val local = idle().editions.single().chapters.single()
+        val unresolved = local.copy(id = ChapterId("remote"), title = "Remote", availability = ChapterAvailability.Unresolved, revision = null)
+        val mixed = idle().let { state -> state.copy(editions = state.editions.map { it.copy(chapters = listOf(local, unresolved, local.copy(ChapterId("last")))) }) }
+
+        assertNull(mixed.adjacentChapter(local.id, forward = true))
+        assertNull(mixed.adjacentChapter(ChapterId("last"), forward = false))
+
+        library.close()
+        withRawConnection(databasePath) { connection ->
+            connection.execSQL("INSERT INTO chapter (id, edition_id, number) SELECT 'remote', id, '2' FROM edition")
+        }
+        val reopened = LibraryController(databasePath, documents, picker, NoGrants, scope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()))
+        val listed = reopened.state.first { it.loaded }.editions.single().chapters
+        assertEquals(listOf(ChapterAvailability.Unchecked, ChapterAvailability.Unresolved), listed.map { it.availability })
+        reopened.openChapter(ChapterId("remote"))
+        assertNull(reopened.reader.value)
+        reopened.openChapter(local.id)
+        assertEquals(local.id, reopened.reader.value?.chapterId)
+        reopened.close()
     }
 
     private suspend fun ChapterReader.drawn(): ReaderView.Showing = withTimeout(30_000) {
@@ -860,6 +905,332 @@ class ChapterReadingTest {
         } finally {
             db.close()
         }
+    }
+
+    private suspend fun <T> Fixture.storage(block: suspend (LibraryDatabase) -> T): T {
+        val db = LibraryDatabase.open(databasePath)
+        return try {
+            block(db)
+        } finally {
+            db.close()
+        }
+    }
+
+    private suspend fun Fixture.restarted(): LibraryController =
+        LibraryController(databasePath, documents, picker, NoGrants, scope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()))
+            .also { library -> library.state.first { it.loaded } }
+
+    /** Adds a repository that lists one extension with one source, and approves the extension. */
+    private fun LibraryWriter.approvedOrigin(): SourceOrigin {
+        val signer = Sha256("ab".repeat(32))
+        val repository = catalog.addRepository("https://one.example/index.pb")
+        val index = CatalogFixtures.store(listOf(CatalogFixtures.extension("app.example", listOf(CatalogFixtures.source(7)), versionCode = 1)), signingKey = signer.hex)
+        catalog.activateCatalog(catalog.beginRefresh(repository), assertIs<CatalogDecoding.Decoded>(CatalogDecoder.decode(index)).catalog, Clock.System.now())
+        val approval = PackageApproval(repository, "app.example", signer, 1, Sha256("1".padStart(64, '0')))
+        activation.startProbe(approval, checkNotNull(catalog.repository(repository)).snapshot)
+        activation.activate(approval)
+        return SourceOrigin(repository, signer)
+    }
+
+    private val remoteListing = RemoteEditionListing(
+        "/series", "Remote", listOf("1", "2", "3").map { RemoteChapterListing("/$it", "Ch. $it", it) },
+    )
+
+    /**
+     * Makes [edition] one from a source, which was only read unless it was [added]. Its pages still come from its files,
+     * in place of the source pages the library cannot read yet.
+     */
+    private suspend fun Fixture.readFromASource(edition: LibraryEdition, added: Boolean = false): SourceInstanceId {
+        val source = storage { db ->
+            db.write { writer ->
+                writer.remote.addSource(SourceConfiguration("app.example", SourceId(7), null, SourceProfileId.Default), writer.approvedOrigin(), SourceLabels())
+            }
+        }
+        withRawConnection(databasePath) { connection ->
+            connection.execSQL("INSERT INTO remote_edition VALUES ('${edition.id.value}', '${source.value}', '/series', NULL, 0, 0, ${if (added) 1 else 0})")
+            edition.chapters.forEachIndexed { index, chapter ->
+                connection.execSQL(
+                    "INSERT INTO remote_chapter VALUES ('${chapter.id.value}', '${edition.id.value}', '/${index + 1}', 'Ch. ${index + 1}', $index, 1)",
+                )
+            }
+        }
+        return source
+    }
+
+    /** The chapter that opens, which takes a moment for a title the library does not list. */
+    private suspend fun LibraryController.reading(): ChapterReader =
+        withTimeout(10_000) { reader.filterNotNull().first() }.also { it.setViewport(400, 600) }
+
+    private suspend fun ChapterReader.moveAndSettle() {
+        drawn()
+        scrollBy(900f)
+        settle()
+    }
+
+    @Test
+    fun removedTitleFromASourceOpensAndResumesWhileItStaysRemovedUntilItIsRestored() = fixture {
+        val edition = addSeries("Ch. 1.cbz", "Ch. 2.cbz", "Ch. 3.cbz")
+        val (one, two) = edition.chapters
+        library.close()
+        readFromASource(edition, added = true)
+        fun LibraryState.assertStillRemoved() {
+            assertEquals(emptyList(), editions)
+            assertEquals(listOf(edition.id), removed.map { it.id })
+            assertEquals(emptyList(), history)
+        }
+
+        val first = restarted()
+        first.removeEdition(edition.id)
+        withTimeout(10_000) { first.state.first { it.removed.isNotEmpty() && !it.savingEditionChange } }
+        first.openChapter(one.id)
+        first.reading().moveAndSettle()
+        first.state.value.assertStillRemoved()
+        first.closeChapter()
+        withTimeout(10_000) { first.state.first { it.unlisted?.chapters?.first()?.started == true } }.assertStillRemoved()
+        first.close()
+
+        val second = restarted()
+        second.openChapter(one.id)
+        assertEquals(2, second.reading().firstShown().pages.first().number, "The chapter did not open where it was left.")
+        second.openAdjacentChapter(one.id, forward = true)
+        assertEquals(two.id, second.reader.value?.chapterId)
+        second.reading().moveAndSettle()
+        second.closeChapter()
+        withTimeout(10_000) { second.state.first { it.unlisted?.chapters?.get(1)?.started == true } }.assertStillRemoved()
+        second.close()
+
+        val third = restarted()
+        third.state.value.assertStillRemoved()
+        third.restoreEdition(edition.id)
+        val restored = withTimeout(10_000) { third.state.first { it.editions.isNotEmpty() && !it.savingEditionChange } }
+        assertEquals(emptyList(), restored.removed)
+        assertEquals(edition.chapters.map { it.id }, restored.editions.single().chapters.map { it.id })
+        assertEquals(listOf(true, true, false), restored.editions.single().chapters.map { it.started })
+        assertEquals(listOf(two.id, one.id), restored.history.map { it.chapterId })
+        third.close()
+    }
+
+    @Test
+    fun titleOfASourceThatIsGoneStaysReadableAndKeepsItsReadingOnceTheSourceIsConnectedAgain() = fixture {
+        val edition = addSeries("Ch. 1.cbz", "Ch. 2.cbz", "Ch. 3.cbz")
+        val one = edition.chapters.first()
+        library.close()
+        val source = readFromASource(edition, added = true)
+        storage { db -> db.write { writer -> writer.catalog.removeRepository(writer.catalog.repositories().single().id) } }
+
+        val without = restarted()
+        assertEquals(edition.chapters.map { it.id }, without.state.value.editions.single().chapters.map { it.id })
+        without.openChapter(one.id)
+        without.reading().moveAndSettle()
+        without.closeChapter()
+        withTimeout(10_000) { without.state.first { it.history.isNotEmpty() } }
+        without.close()
+
+        val progress = storage { db ->
+            val progress = db.read { it.readingProgress(one.id) }
+            assertFailsWith<LibraryStaleStateException> { db.write { it.remote.beginRefresh(edition.id) } }
+            db.write { writer -> writer.remote.reconnectSource(source, checkNotNull(writer.remote.source(source)).connection, writer.approvedOrigin()) }
+            val ticket = db.write { it.remote.beginRefresh(edition.id) }
+            db.write { it.remote.refreshEdition(ticket, remoteListing, Clock.System.now()) }
+            progress
+        }
+        assertNotNull(progress.position)
+
+        val again = restarted()
+        assertEquals(edition.chapters.map { it.id }, again.state.value.editions.single().chapters.map { it.id })
+        assertEquals(listOf(one.id), again.state.value.history.map { it.chapterId })
+        again.close()
+        assertEquals(progress, storage { db -> db.read { it.readingProgress(one.id) } })
+    }
+
+    @Test
+    fun titleRestoredWhileItsChapterIsOpenIsListedOnceAndKeepsItsNeighbours() = fixture {
+        val edition = addSeries("Ch. 1.cbz", "Ch. 2.cbz")
+        val (one, two) = edition.chapters
+        library.close()
+        readFromASource(edition, added = true)
+        storage { db -> db.write { it.removeEdition(edition.id, Clock.System.now()) } }
+
+        val reopened = restarted()
+        reopened.openChapter(one.id)
+        reopened.reading()
+        reopened.restoreEdition(edition.id)
+        val restored = withTimeout(10_000) { reopened.state.first { it.editions.isNotEmpty() && !it.savingEditionChange } }
+        assertNull(restored.unlisted)
+        assertEquals(two.id, restored.adjacentChapter(one.id, forward = true)?.id)
+        assertEquals(one.id, reopened.reader.value?.chapterId)
+        reopened.close()
+    }
+
+    @Test
+    fun chapterOpensWhenItsTitleIsRestoredBeforeTheLibraryLookedItUp() = fixture {
+        val edition = addSeries("Ch. 1.cbz", "Ch. 2.cbz")
+        val (one, two) = edition.chapters
+        library.close()
+        readFromASource(edition, added = true)
+        storage { db -> db.write { it.removeEdition(edition.id, Clock.System.now()) } }
+
+        val reopened = restarted()
+        val busy = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val restoring = scope.launch {
+            reopened.openDatabase().write { writer ->
+                busy.complete(Unit)
+                runBlocking { release.await() }
+                writer.restoreEdition(edition.id)
+            }
+        }
+        busy.await()
+        reopened.openChapter(one.id)
+        release.complete(Unit)
+        restoring.join()
+
+        assertEquals(one.id, reopened.reading().chapterId)
+        val shown = reopened.state.value
+        assertEquals(listOf(edition.id), shown.editions.map { it.id })
+        assertEquals(emptyList(), shown.removed)
+        assertNull(shown.unlisted)
+        assertEquals(two.id, shown.adjacentChapter(one.id, forward = true)?.id)
+        reopened.close()
+    }
+
+    @Test
+    fun closingWhileAnUnlistedTitleIsBeingShownKeepsItsChapterFromOpening() = fixture {
+        val edition = addSeries("Ch. 1.cbz")
+        library.close()
+        readFromASource(edition)
+
+        val reopened = restarted()
+        val closed = CompletableDeferred<Unit>()
+        // Sees the title on the thread that shows it, and goes back at once.
+        val watching = scope.launch(Dispatchers.Unconfined) {
+            reopened.state.first { it.unlisted != null }
+            reopened.closeChapter()
+            closed.complete(Unit)
+        }
+        reopened.openChapter(edition.chapters.single().id)
+        withTimeout(10_000) { closed.await() }
+        delay(200)
+        assertNull(reopened.reader.value)
+        assertNull(reopened.state.value.unlisted)
+        watching.join()
+        reopened.close()
+    }
+
+    @Test
+    fun openingAnUnlistedTitleGivesWayToWhatThePersonDoesNext() = fixture {
+        val edition = addSeries("Ch. 1.cbz", "Ch. 2.cbz")
+        val (one, two) = edition.chapters
+        add(archive("Local.cbz", 1))
+        val local = idle().editions.single { it.id != edition.id }
+        library.close()
+        readFromASource(edition)
+
+        val reopened = restarted()
+        // The library looks an unlisted title up before opening it, and the person goes on meanwhile.
+        val busy = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val writing = scope.launch {
+            reopened.openDatabase().write {
+                busy.complete(Unit)
+                runBlocking { release.await() }
+            }
+        }
+        busy.await()
+        reopened.openChapter(one.id)
+        reopened.openChapter(two.id)
+        release.complete(Unit)
+        writing.join()
+        assertEquals(two.id, reopened.reading().chapterId)
+        reopened.closeChapter()
+
+        reopened.openChapter(one.id)
+        reopened.openChapter(local.chapters.single().id)
+        assertEquals(local.chapters.single().id, reopened.reader.value?.chapterId)
+        delay(200)
+        assertEquals(local.chapters.single().id, reopened.reader.value?.chapterId)
+        reopened.closeChapter()
+
+        reopened.openChapter(one.id)
+        reopened.closeChapter()
+        delay(200)
+        assertNull(reopened.reader.value)
+
+        reopened.removeEdition(local.id)
+        withTimeout(10_000) { reopened.state.first { it.removed.isNotEmpty() && !it.savingEditionChange } }
+        reopened.openChapter(local.chapters.single().id)
+        delay(200)
+        assertNull(reopened.reader.value, "A removed local title opened.")
+        reopened.close()
+    }
+
+    @Test
+    fun titleReadBeforeItIsAddedOpensFromHistoryAfterARestartAndKeepsItsReadingWhenAdded() = fixture {
+        val edition = addSeries("Ch. 1.cbz", "Ch. 2.cbz", "Ch. 3.cbz")
+        val (one, two) = edition.chapters
+        library.close()
+        val source = readFromASource(edition)
+
+        val first = restarted()
+        val listed = first.state.value
+        assertEquals(listOf(emptyList(), emptyList()), listOf(listed.editions, listed.removed))
+        assertNull(listed.unlisted)
+        assertEquals(emptyList(), listed.history)
+
+        // Looking at a chapter saves nothing. Moving in it does.
+        first.openChapter(one.id)
+        first.reading().drawn()
+        first.closeChapter()
+        first.openChapter(one.id)
+        first.reading().run {
+            drawn()
+            assertEquals(emptyList(), first.state.value.history)
+            scrollBy(900f)
+            settle()
+        }
+        first.closeChapter()
+        assertEquals(listOf(one.id), withTimeout(10_000) { first.state.first { it.history.isNotEmpty() } }.history.map { it.chapterId })
+        first.close()
+
+        val second = restarted()
+        val recent = second.state.value
+        assertEquals(listOf(emptyList(), emptyList()), listOf(recent.editions, recent.removed))
+        val entry = recent.history.single()
+        assertEquals(one.id to edition.id, entry.chapterId to entry.editionId)
+        assertNull(recent.unlisted, "Listing recent chapters loaded their title's pages.")
+        second.openChapter(entry.chapterId)
+        assertEquals(2, second.reading().firstShown().pages.first().number, "The chapter did not open where it was left.")
+        assertEquals(two.id, second.state.value.adjacentChapter(one.id, forward = true)?.id)
+        second.openAdjacentChapter(one.id, forward = true)
+        assertEquals(two.id, second.reader.value?.chapterId)
+        second.reading().run {
+            drawn()
+            scrollBy(900f)
+            settle()
+        }
+        second.closeChapter()
+        withTimeout(10_000) { second.state.first { it.history.size == 2 } }
+        second.markRead(assertNotNull(second.state.value.unlisted).chapters[0])
+        withTimeout(10_000) { second.state.first { it.unlisted?.chapters?.get(0)?.read == true } }
+        second.close()
+
+        val (before, added) = storage { db ->
+            val before = db.read { reader -> listOf(one, two).map { reader.readingProgress(it.id) } to reader.readingHistory(10) }
+            val ticket = db.read { it.remote.sourceTicket(source) }
+            before to db.write { it.remote.addEdition(ticket, remoteListing, Clock.System.now()) }
+        }
+        assertEquals(edition.id to RemoteAddOutcome.Added, added.editionId to added.outcome)
+        storage { db ->
+            assertEquals(before, db.read { reader -> listOf(one, two).map { reader.readingProgress(it.id) } to reader.readingHistory(10) })
+        }
+
+        val third = restarted()
+        val shown = third.state.value
+        assertEquals(edition.chapters.map { it.id }, shown.editions.single().chapters.map { it.id })
+        assertEquals(listOf(true, false, false), shown.editions.single().chapters.map { it.read })
+        assertEquals(listOf(true, true, false), shown.editions.single().chapters.map { it.started })
+        assertEquals(listOf(two.id, one.id), shown.history.map { it.chapterId })
+        third.close()
     }
 
     @Test

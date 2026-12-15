@@ -43,7 +43,9 @@ interface LocalLibrary {
 
     /**
      * Opens [chapterId] for reading at its saved place, alongside any running action. Does nothing
-     * while a chapter is open or when this platform cannot show pages.
+     * while a chapter is open or when this platform cannot show pages. A chapter from a source also
+     * opens when its edition was never added or is removed, which neither adds nor restores it. The
+     * library looks such a chapter up first, and the next call that opens or closes a chapter ends that.
      */
     fun openChapter(chapterId: ChapterId)
 
@@ -81,7 +83,8 @@ interface LocalLibrary {
     /**
      * Takes the edition out of the library without touching its files. Its access to them, its
      * chapters' identities and its reading data are kept, so [restoreEdition], or adding its files
-     * again, brings it back. Refused while an action runs.
+     * again, brings it back. An edition from a source has no files, and nothing changes at the
+     * source. Refused while an action runs.
      */
     fun removeEdition(editionId: EditionId)
 
@@ -114,9 +117,12 @@ interface LocalLibrary {
  * true from when a removal or restore is accepted until the last one accepted is shown.
  *
  * [editions] are the editions in the library, including those of hidden categories, and [removed]
- * those taken out of it, the most recently removed first. [history] lists chapters of [editions]
- * by when they were last read, the most recent first: at least the [HISTORY_LENGTH] most recent,
- * and the [HISTORY_LENGTH] most recent outside hidden categories. [historyFor] chooses those shown.
+ * those taken out of it, the most recently removed first. [unlisted] is the edition from a source
+ * whose chapter was opened last, when it was never added or is removed. Its chapters continue into
+ * each other and take marks like those of [editions]. [history] lists chapters of [editions], and
+ * of editions from a source that were read and never added, by when they were last read, the most
+ * recent first: at least the [HISTORY_LENGTH] most recent, and the [HISTORY_LENGTH] most recent
+ * outside hidden categories. [historyFor] chooses those shown.
  */
 data class LibraryState(
     val loaded: Boolean = false,
@@ -130,16 +136,21 @@ data class LibraryState(
     val history: List<LibraryHistoryEntry> = emptyList(),
     val undoableRemoval: EditionId? = null,
     val savingEditionChange: Boolean = false,
+    val unlisted: LibraryEdition? = null,
 ) {
     /** Whether adding, [LocalLibrary.rescan] or [LocalLibrary.relink] can start now. Asked for otherwise, they are ignored. */
     val canStartAction: Boolean get() = writable && activity == null && !savingEditionChange
 
-    /** The chapter after [chapterId] in its edition when [forward], or the one before it, or null when there is none. */
+    /** The chapter after [chapterId] in its edition when [forward], or the one before it, or null when there is none or its pages are not known. */
     fun adjacentChapter(chapterId: ChapterId, forward: Boolean): LibraryChapter? {
-        val chapters = editions.firstOrNull { edition -> edition.chapters.any { it.id == chapterId } }?.chapters ?: return null
+        val chapters = editionOf(chapterId)?.chapters ?: return null
         val index = chapters.indexOfFirst { it.id == chapterId }
-        return chapters.getOrNull(if (forward) index + 1 else index - 1)
+        return chapters.getOrNull(if (forward) index + 1 else index - 1)?.takeIf { it.revision != null }
     }
+
+    /** The edition of [chapterId] in [editions] or [unlisted], or null for another one. */
+    fun editionOf(chapterId: ChapterId): LibraryEdition? =
+        (editions + listOfNotNull(unlisted)).firstOrNull { edition -> edition.chapters.any { it.id == chapterId } }
 
     companion object {
         /** How many recently read chapters are shown. */
@@ -149,7 +160,8 @@ data class LibraryState(
 
 /**
  * [categories] are those the edition belongs to. [removedAt] is set for an edition in
- * [LibraryState.removed]. [chapters] are in the order they are read in.
+ * [LibraryState.removed]. [chapters] are in the order they are read in. [fromSource] says it was added
+ * from a source and has no files on this device.
  */
 data class LibraryEdition(
     val id: EditionId,
@@ -159,6 +171,7 @@ data class LibraryEdition(
     val favorite: Boolean = false,
     val categories: Set<CategoryId> = emptySet(),
     val removedAt: Instant? = null,
+    val fromSource: Boolean = false,
 )
 
 /**
@@ -166,6 +179,7 @@ data class LibraryEdition(
  * was read to its end since its reading progress last started over, and [started] that it has a
  * saved place. [revision] is the chapter's current set of pages, and [generation] counts how often
  * its progress started over, so a mark made from this listing is refused once either is out of date.
+ * A chapter from a source has no [revision] until its pages are known, and then only takes a bookmark.
  */
 data class LibraryChapter(
     val id: ChapterId,
@@ -177,7 +191,7 @@ data class LibraryChapter(
     val bookmarked: Boolean = false,
     val started: Boolean = false,
     val generation: Long = 0,
-    val revision: ManifestRevisionId,
+    val revision: ManifestRevisionId?,
 )
 
 data class LibraryCategory(val id: CategoryId, val name: String, val hidden: Boolean)
@@ -210,6 +224,9 @@ enum class ChapterAvailability {
      * the file or in the library cannot be compared, so the chapter is not known to match.
      */
     Unverified,
+
+    /** Listed by its source, with pages this library does not know yet, so it cannot be read or marked. */
+    Unresolved,
 }
 
 enum class LibraryActivity { Adding, Checking, Relinking }

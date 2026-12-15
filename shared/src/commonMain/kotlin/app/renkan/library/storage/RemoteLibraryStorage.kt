@@ -1,0 +1,159 @@
+package app.renkan.library.storage
+
+import app.renkan.activation.Sha256
+import kotlin.time.Instant
+
+/**
+ * Permission to store what a source answers. It ends once the library stored that the source was
+ * turned off or connected again, its repository was removed or turned off, or another version of its
+ * extension became active. Replacing, removing or turning off the Keiyoushi Runtime ends it too.
+ * Undoing such a change does not bring the permission back.
+ */
+data class SourceTicket(val sourceId: SourceInstanceId, val connection: Long, val extension: Sha256)
+
+/** Permission to store one refresh of [editionId]. It also ends when another begins or the edition is removed. */
+data class EditionRefreshTicket(val source: SourceTicket, val editionId: EditionId, val request: Long)
+
+/** Where an edition comes from. */
+data class RemoteEdition(
+    val editionId: EditionId,
+    val sourceId: SourceInstanceId,
+    val seriesKey: String,
+    val editionKey: String?,
+    val refreshedAt: Instant,
+)
+
+/**
+ * A chapter of a remote edition. It exists before any of its pages are known, and then has no
+ * manifest revision. [position] is its place in the source's order when last [listed].
+ */
+data class RemoteChapter(
+    val chapterId: ChapterId,
+    val key: String,
+    val name: String?,
+    val position: Int,
+    /** Whether the last listing still had it. A chapter the source dropped keeps its reading state. */
+    val listed: Boolean,
+)
+
+enum class RemoteAddOutcome {
+    /** The edition is new to the library, with any reading done before it was added. */
+    Added,
+
+    /** The edition had been removed from the library and is back with the same identities. */
+    Restored,
+
+    /** The edition is in the library already and was left as it was. */
+    AlreadyInLibrary,
+}
+
+data class RemoteAddResult(val seriesId: SeriesId, val editionId: EditionId, val outcome: RemoteAddOutcome)
+
+/** The source is set up already, as [existing]. The write rolls back. */
+class SourceInstanceExistsException(val existing: SourceInstanceId) : Exception("This source is set up already.")
+
+interface RemoteLibraryReader {
+    /** Every configured source in the order it was added, including those that cannot be used now. */
+    fun sources(): List<SourceInstance>
+
+    fun source(id: SourceInstanceId): SourceInstance?
+
+    /**
+     * Permission to ask [id] for something and store the answer. Ask outside any transaction. It
+     * does not say that the extension can run: its file may be damaged, which the library does not
+     * record, and its code decides whether it still has the source.
+     *
+     * @throws LibraryStaleStateException when the source is off, its repository is off or removed,
+     *   or no version of its extension from that repository and signer is active.
+     */
+    fun sourceTicket(id: SourceInstanceId): SourceTicket
+
+    /** Where [editionId] comes from, or null for an edition of local files. */
+    fun remoteEdition(editionId: EditionId): RemoteEdition?
+
+    /** The edition that has [chapterId], in the library or not, or null for a chapter of local files. */
+    fun remoteEditionOf(chapterId: ChapterId): EditionId?
+
+    /** Chapters in the source's order. One it no longer lists comes after the one that took its place. */
+    fun remoteChapters(editionId: EditionId): List<RemoteChapter>
+
+    /**
+     * The editions in the library, from files or any source, whose series has the same title,
+     * ignoring case and spacing. Use it to ask before adding, never to join entries.
+     */
+    fun editionsTitled(title: String): List<EditionId>
+}
+
+/** A write that fails rolls back, even when its block catches the exception. */
+interface RemoteLibraryWriter : RemoteLibraryReader {
+    /**
+     * Sets up a source that the repository of [origin] lists for the version of a package active with
+     * its approval. Once it lists another version, the extension is updated first. Its library starts
+     * empty, also when a source that lost its connection was configured the same way.
+     *
+     * @throws SourceInstanceExistsException when [origin] has a source with this [configuration].
+     * @throws LibraryStaleStateException when the package is not approved from [origin], or its
+     *   catalog does not list the source for the active version.
+     */
+    fun addSource(configuration: SourceConfiguration, origin: SourceOrigin, labels: SourceLabels): SourceInstanceId
+
+    fun setSourceLabels(id: SourceInstanceId, labels: SourceLabels)
+
+    /** Turns the source off, which ends its requests, or on again. Turning it on connects it to nothing new. */
+    fun setSourceEnabled(id: SourceInstanceId, enabled: Boolean)
+
+    /**
+     * Connects a source to [origin] and turns it on, because the person said it is the same source.
+     * Its configuration and everything added from it stay.
+     *
+     * @throws SourceInstanceExistsException when [origin] has another source with its configuration.
+     * @throws LibraryStaleStateException when its connection is not [expectedConnection] or its
+     *   package is not approved from [origin], or its catalog does not list the source for the
+     *   active version.
+     */
+    fun reconnectSource(id: SourceInstanceId, expectedConnection: Long, origin: SourceOrigin)
+
+    /**
+     * Adds [listing] as an edition of its own, with its chapters and without pages or file access,
+     * or the one its keys name, with its identities and reading, when that was only read or removed.
+     *
+     * @throws LibraryStaleStateException when [ticket] has ended.
+     */
+    fun addEdition(ticket: SourceTicket, listing: RemoteEditionListing, at: Instant): RemoteAddResult
+
+    /**
+     * Stores [listing] without adding it to the library, so a chapter opened from a source can save
+     * its place, and returns its edition. Opening one is when to call this, not finding it in a
+     * search. An edition stored before stays as it is, whether it was added, only read or removed,
+     * so update one that lacks the chapter with [beginOpening]. [addEdition] later adds it with the
+     * same identities.
+     *
+     * @throws LibraryStaleStateException when [ticket] has ended.
+     */
+    fun keepForReading(ticket: SourceTicket, listing: RemoteEditionListing, at: Instant): EditionId
+
+    /**
+     * Permission to look for changes of an edition in the library, also without the person asking.
+     *
+     * @throws LibraryStaleStateException when the edition is local, removed or was never added, or
+     *   as [sourceTicket].
+     */
+    fun beginRefresh(editionId: EditionId): EditionRefreshTicket
+
+    /**
+     * Permission to update an edition because the person opens it from its source, whether it is in
+     * the library, only read or removed. Storing the update neither adds nor restores it. Removing
+     * the edition meanwhile ends the permission, as it ends one from [beginRefresh].
+     *
+     * @throws LibraryStaleStateException when the edition is local, or as [sourceTicket].
+     */
+    fun beginOpening(editionId: EditionId): EditionRefreshTicket
+
+    /**
+     * Updates names, numbers and order and adds new chapters. A chapter [listing] lacks is kept as
+     * no longer listed. Pages, progress, history and bookmarks stay as they are.
+     *
+     * @throws LibraryStaleStateException when [ticket] has ended.
+     */
+    fun refreshEdition(ticket: EditionRefreshTicket, listing: RemoteEditionListing, at: Instant)
+}

@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 9
+    const val VERSION = 10
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -288,6 +288,64 @@ internal object LibrarySchema {
                 digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*')
             ) STRICT
             """,
+        ),
+        // Sources the person configured, and the editions and chapters added from them by the keys
+        // each source gives them. Keys are unique within one source instance only. Removing a
+        // repository disconnects its sources and keeps everything added from them. A source's
+        // connected_repository_id, extension and runtime are its repository, and the digests of the
+        // extension version and the Keiyoushi Runtime it could use, when its connection last grew.
+        // An edition that is not added was only read: it has reading state and is not in the library.
+        listOf(
+            """
+            CREATE TABLE source_instance (
+                id TEXT NOT NULL PRIMARY KEY,
+                package_name TEXT NOT NULL CHECK (package_name <> ''),
+                source_id INTEGER NOT NULL CHECK (source_id <> 0),
+                server TEXT CHECK (server <> '' AND server NOT GLOB '*[?#@]*'),
+                profile_id TEXT NOT NULL CHECK (profile_id <> ''),
+                repository_id TEXT REFERENCES source_repository (id) ON DELETE SET NULL,
+                repository_address TEXT NOT NULL CHECK (repository_address <> ''),
+                signer TEXT NOT NULL CHECK (length(signer) = 64 AND signer NOT GLOB '*[^0-9a-f]*'),
+                name TEXT CHECK (name <> ''),
+                language TEXT NOT NULL,
+                profile_name TEXT CHECK (profile_name <> ''),
+                enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+                connection INTEGER NOT NULL DEFAULT 1 CHECK (connection >= 1),
+                connected_repository_id TEXT,
+                extension TEXT CHECK (length(extension) = 64 AND extension NOT GLOB '*[^0-9a-f]*'),
+                runtime TEXT CHECK (length(runtime) = 64 AND runtime NOT GLOB '*[^0-9a-f]*')
+            ) STRICT
+            """,
+            """
+            CREATE UNIQUE INDEX source_instance_configuration
+            ON source_instance (repository_id, signer, package_name, source_id, ifnull(server, ''), profile_id)
+            """,
+            """
+            CREATE TABLE remote_edition (
+                edition_id TEXT NOT NULL PRIMARY KEY REFERENCES edition (id),
+                source_instance_id TEXT NOT NULL REFERENCES source_instance (id),
+                series_key TEXT NOT NULL CHECK (series_key <> ''),
+                edition_key TEXT CHECK (edition_key <> ''),
+                request INTEGER NOT NULL DEFAULT 0 CHECK (request >= 0),
+                refreshed_at INTEGER NOT NULL,
+                added INTEGER NOT NULL CHECK (added IN (0, 1))
+            ) STRICT
+            """,
+            "CREATE UNIQUE INDEX remote_edition_key ON remote_edition (source_instance_id, series_key, ifnull(edition_key, ''))",
+            "CREATE UNIQUE INDEX chapter_in_edition ON chapter (id, edition_id)",
+            """
+            CREATE TABLE remote_chapter (
+                chapter_id TEXT NOT NULL PRIMARY KEY,
+                edition_id TEXT NOT NULL REFERENCES remote_edition (edition_id),
+                chapter_key TEXT NOT NULL CHECK (chapter_key <> ''),
+                name TEXT CHECK (name <> ''),
+                position INTEGER NOT NULL CHECK (position >= 0),
+                listed INTEGER NOT NULL CHECK (listed IN (0, 1)),
+                UNIQUE (edition_id, chapter_key),
+                FOREIGN KEY (chapter_id, edition_id) REFERENCES chapter (id, edition_id)
+            ) STRICT
+            """,
+            "CREATE UNIQUE INDEX remote_chapter_order ON remote_chapter (edition_id, position) WHERE listed = 1",
         ),
     )
 
