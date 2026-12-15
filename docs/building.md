@@ -164,6 +164,8 @@ adb reverse tcp:8080 tcp:8080
 
 Then add `http://127.0.0.1:8080/index.pb`. Other builds accept only `https://`.
 
+A version of an extension becomes active only if it creates exactly the sources its index lists, with the same IDs and languages. To try an extension that uses the Keiyoushi Runtime, also add an index that lists `keiyoushi.runtime`, install it, and choose **Check now** on the extension.
+
 ## Storage and permissions
 
 | Platform | Library location | File access |

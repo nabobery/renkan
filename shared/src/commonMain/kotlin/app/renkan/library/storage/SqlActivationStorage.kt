@@ -82,10 +82,10 @@ internal class SqlActivationWriter(connection: SQLiteConnection, requireActive: 
         record(candidate.packageName).probeFailed(candidate)?.let { store(candidate.packageName, it) }
     }
 
-    override fun recover(damaged: Set<Sha256>): Map<String, Recovery> {
+    override fun recover(damaged: Set<Sha256>, unreadable: Set<Sha256>): Map<String, Recovery> {
         val enabled = list("SELECT id FROM source_repository WHERE enabled = 1") { RepositoryId(it.getText(0)) }.toSet()
         return records().mapValues { (packageName, record) ->
-            val recovery = record.recover { it.standing(enabled, damaged) }
+            val recovery = record.recover { it.standing(enabled, if (it == record.active) damaged else damaged + unreadable) }
             if (recovery.record != record) store(packageName, recovery.record)
             recovery
         }

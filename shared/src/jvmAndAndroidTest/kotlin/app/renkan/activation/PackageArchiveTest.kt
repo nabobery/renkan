@@ -102,4 +102,16 @@ class PackageArchiveTest {
         bytes.putInt(record + 24, 1)
         assertFalse(accepts(expanding, maxContentBytes = 999))
     }
+
+    @Test
+    fun textIsFoundInEveryCodeFileAndNowhereElse() {
+        fun contains(vararg entries: Pair<String, String>): Boolean {
+            Files.write(file, zip(*entries.map { (name, content) -> name to content.encodeToByteArray() }.toTypedArray()))
+            return PackageArchive.codeContains(file, "sought.v1")
+        }
+        assertTrue(contains("classes.dex" to "sought.v1"))
+        assertTrue(contains("classes.dex" to "other", "classes12.dex" to "..sought.sought.v1.."))
+        assertFalse(contains("classes.dex" to "sought.v2 sought.v", "assets/classes.dex" to "sought.v1", "classes.txt" to "sought.v1"))
+        assertFalse(contains("classes.dex" to ""))
+    }
 }

@@ -41,9 +41,11 @@ interface ActivationWriter : ActivationReader {
 
     /**
      * Settles what an earlier process left behind, by package name. [damaged] holds the recorded
-     * digests whose files are missing or changed. Run it before any extension code.
+     * digests whose files are missing or changed, and [unreadable] those that could not be checked.
+     * A version of either kind never replaces a damaged one, but an active unreadable one keeps its
+     * place. Run it before any extension code.
      */
-    fun recover(damaged: Set<Sha256>): Map<String, Recovery>
+    fun recover(damaged: Set<Sha256>, unreadable: Set<Sha256> = emptySet()): Map<String, Recovery>
 
     /** Forgets every version of [packageName], so its files are no longer kept. */
     fun remove(packageName: String)

@@ -68,6 +68,15 @@ internal open class SqlRepositoryReader(
         return SourceCatalog(published, packages, repository.separateListUrl)
     }
 
+    override fun repositoriesListing(packageName: String): List<RepositoryRecord> = list(
+        """
+        $REPOSITORY_QUERY
+        WHERE r.enabled = 1 AND EXISTS (SELECT 1 FROM catalog_package p WHERE p.repository_id = r.id AND p.package_name = ?)
+        ORDER BY r.rowid
+        """,
+        packageName,
+    ) { it.toRepository() }
+
     override fun approvedOrigins(id: RepositoryId): Set<String> =
         list("SELECT origin FROM repository_approved_origin WHERE repository_id = ?", id.value) { it.getText(0) }.toSet()
 

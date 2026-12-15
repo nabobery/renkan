@@ -90,6 +90,24 @@ class RepositoryStorageTest {
     }
 
     @Test
+    fun onlyRepositoriesThatAreOnAreFoundByWhatTheyListNow() = libraryTest { path ->
+        withLibrary(path) { db ->
+            suspend fun listing(name: String) = db.read { it.catalog.repositoriesListing(name) }.map { it.id }
+            val one = db.write { it.catalog.addRepository(address) }
+            val two = db.write { it.catalog.addRepository("https://two.example/index.pb") }
+            db.activate(two, first)
+            db.activate(one, first)
+            assertEquals(listOf(one, two), listing("app.example.one"))
+
+            db.activate(one, second)
+            assertEquals(listOf(two), listing("app.example.one"))
+            db.write { it.catalog.setRepositoryEnabled(two, false) }
+            assertEquals(emptyList(), listing("app.example.one"))
+            assertEquals(listOf(one), listing("app.example.two"))
+        }
+    }
+
+    @Test
     fun failureKeepsTheCatalogAndIsRememberedUntilASuccess() = libraryTest { path ->
         val id = withLibrary(path) { db ->
             val id = db.write { it.catalog.addRepository(address) }

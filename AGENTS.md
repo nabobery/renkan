@@ -8,7 +8,7 @@ Renkan is an offline-first manga reader built with Kotlin Multiplatform and Comp
 | --- | --- | --- |
 | `shared/src/commonMain` | Domain models, extension catalog decoding, SQLite storage, natural page ordering, image checks, layout and completion rules, Compose UI screens | Keep pure Kotlin and Compose Multiplatform. Put zero `java.*`, `android.*`, or Apple types here. |
 | `shared/src/jvmAndAndroidMain` | Local file access, ZIP and folder indexing, `LibraryController`, `ReaderSession`, shared resource budgets, extension repository fetching | Shared JVM and Android I/O only. Keep Android `Context` and AWT or Swing out. |
-| `shared/src/androidMain` | `AndroidPageImaging` (`BitmapRegionDecoder` + EXIF orientation), extension package inspection, and the isolated process that runs extension code | Android-specific adapters only. |
+| `shared/src/androidMain` | `AndroidPageImaging` (`BitmapRegionDecoder` + EXIF orientation), extension package inspection, the isolated process that runs extension code, and the library extensions are built against (`eu.kanade.tachiyomi`, `uy.kohesive.injekt`, `androidx.preference`) | Android-specific adapters only. |
 | `shared/src/jvmMain` | `PathDocuments`, `DesktopPageImaging` (ImageIO + Skia) | Desktop JVM adapters only. |
 | `shared/src/iosMain` | `RenkanViewController` (`ComposeUIViewController`) | Thin Apple UI bridge only. |
 | `shared/src/commonTest` | Pure unit tests (ordering, XML, image headers, layout, completion, filters) | Runs on JVM, Android host, and iOS simulator. |
@@ -47,7 +47,7 @@ Run a focused test class during iteration:
 6. **Keep file access device-local and non-destructive.** Store platform grants and paths in `local_file_binding` rather than shared identity records. Removing an edition hides it and keeps its files and grants intact. Reconcile held Android grants against committed bindings after every import, relink, or failure.
 7. **Keep private notes and attribution out of Git.** Never commit ignored local working notes (see `.gitignore`), local paths, test libraries, or credentials. Keep AI attribution and orchestration notes out of commit messages, PR descriptions, and public docs.
 
-8. **Run extension code only in `TrialService`'s isolated process.** Never load it in the app's process or an ordinary second one, and never hand the process library paths, grants, or credentials. Record a trial before any of the code runs, and keep the active version until the trial succeeds. See [ADR 0009](docs/adr/0009-android-extensions-in-isolated-processes.md).
+8. **Run extension code only in `TrialService`'s isolated process.** Never load it in the app's process or an ordinary second one, and never hand the process library paths, grants, or credentials. The Keiyoushi Runtime is extension code too. Record a trial before any of the code runs, and keep the active version until the trial succeeds. See [ADR 0009](docs/adr/0009-android-extensions-in-isolated-processes.md) and [ADR 0010](docs/adr/0010-extension-runtime-and-source-listing.md).
 
 ## Repo skills
 

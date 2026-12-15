@@ -16,6 +16,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -118,6 +119,22 @@ class PackageFilesTest {
         file.toFile().setWritable(true)
         Files.delete(file)
         assertNull(files.find(digest))
+    }
+
+    @Test
+    fun aFileThatCannotBeReadIsNeitherFoundNorMissingAndAddingItAgainRepairsIt() = runBlocking {
+        val digest = add(first)
+        // Windows does not take these rights away.
+        if (directory.toFile().setExecutable(false)) {
+            assertFailsWith<IOException> { files.find(digest) }
+            assertTrue(directory.toFile().setExecutable(true))
+        }
+        if (assertNotNull(files.find(digest)).toFile().setReadable(false)) {
+            assertFailsWith<IOException> { files.find(digest) }
+            assertEquals(digest, add(first))
+            assertNotNull(files.find(digest))
+        }
+        Unit
     }
 
     @Test

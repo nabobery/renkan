@@ -25,8 +25,15 @@ import app.renkan.activation.ExtensionStatus
 import app.renkan.activation.ExtensionStep
 import app.renkan.activation.Extensions
 import app.renkan.activation.ExtensionsState
+import app.renkan.activation.ModuleAnswer
+import app.renkan.activation.ModuleGap
 import app.renkan.activation.PackageApproval
+import app.renkan.activation.ProvidedSource
+import app.renkan.activation.RuntimeModule
+import app.renkan.activation.RuntimeOffer
+import app.renkan.activation.RuntimeStatus
 import app.renkan.activation.Sha256
+import app.renkan.activation.SourceDifference
 import app.renkan.activation.Standing
 import app.renkan.activation.TrialOutcome
 import app.renkan.catalog.CatalogPackage
@@ -94,6 +101,10 @@ class ExtensionControlsTest {
             calls += "answer $packageName $allow"
         }
 
+        override fun check(packageName: String) {
+            calls += "check $packageName"
+        }
+
         override fun cancel(packageName: String) {
             calls += "cancel $packageName"
         }
@@ -107,8 +118,10 @@ class ExtensionControlsTest {
 
     private fun version(code: Long) = PackageApproval(id, "app.Alpha", Sha256("ab".repeat(32)), code, Sha256("cd".repeat(32)))
 
-    private fun catalogOf(vararg packages: CatalogPackage, body: ComposeUiTest.() -> Unit) = runComposeUiTest {
-        setContent { Box(Modifier.size(400.dp, 900.dp)) { RenkanApp(darkTheme = false, repositories = Repositories(*packages), extensions = extensions) } }
+    private fun catalogOf(vararg packages: CatalogPackage, body: ComposeUiTest.() -> Unit) = catalogOf(Repositories(*packages), body)
+
+    private fun catalogOf(repositories: Repositories, body: ComposeUiTest.() -> Unit) = runComposeUiTest {
+        setContent { Box(Modifier.size(400.dp, 900.dp)) { RenkanApp(darkTheme = false, repositories = repositories, extensions = extensions) } }
         onNodeWithContentDescription("Extension repositories").performClick()
         click("Show extensions")
         body()
@@ -191,6 +204,63 @@ class ExtensionControlsTest {
         assertShown("Installed: version code 20")
         click("Dismiss")
         assertEquals(listOf("cancel app.Alpha", "cancel app.Alpha"), extensions.calls)
+    }
+
+    @Test
+    fun aFailedCheckSaysTheVersionStaysInstalled() = catalogOf(listed("Alpha")) {
+        extensions.show(ExtensionStatus("app.Alpha", active = version(21)))
+        click("Check now")
+        extensions.show(ExtensionStatus("app.Alpha", active = version(21), step = ExtensionStep.Checking))
+        assertShown("Checking the extension…")
+        click("Stop checking")
+        assertEquals(listOf("check app.Alpha", "cancel app.Alpha"), extensions.calls)
+        val differences = listOf(SourceDifference.NotProvided(SourceId(1)), SourceDifference.NotListed(SourceId(2)), SourceDifference.NotListed(SourceId(3)))
+        extensions.show(ExtensionStatus("app.Alpha", active = version(21), problem = ExtensionProblem.SourcesDiffer(21, differences)))
+        assertShown("Version code 21 stays installed, but failed the check. Its sources aren't the ones the repository lists: 1 source missing, 2 sources not listed.")
+        extensions.show(ExtensionStatus("app.Alpha", active = version(20), problem = ExtensionProblem.TrialFailed(21, TrialOutcome.RuntimeFailed(TrialOutcome.TimedOut))))
+        assertShown("Version code 21 wasn't installed. The Keiyoushi Runtime it uses failed first. It didn't respond in time.")
+        extensions.show(ExtensionStatus("app.Alpha", active = version(21), standing = Standing.TurnedOff))
+        waitForIdle()
+        assertAbsent("Check now")
+    }
+
+    @Test
+    fun onlySourcesInTheChosenLanguagesAreNamed() {
+        val sources = listOf("en", "es", "all", "de", "fr", "it", "").mapIndexed { index, language -> ProvidedSource(SourceId(index.toLong()), "Alpha", language) }
+        val repositories = Repositories(listed("Alpha"))
+        catalogOf(repositories) {
+            extensions.show(ExtensionStatus("app.Alpha", active = version(21), sources = sources))
+            assertShown("Sources: Alpha (en), Alpha (es), Alpha (all), Alpha (de), Alpha (fr) and 2 more")
+            repositories.state.value = repositories.state.value.copy(choices = ContentChoices(languages = setOf("en", "es")))
+            assertShown("Sources in your languages: Alpha (en), Alpha (es)")
+            extensions.show(ExtensionStatus("app.Alpha", active = version(21), sources = sources.drop(2)))
+            assertShown("None of its 5 sources is in a language you chose.")
+        }
+    }
+
+    @Test
+    fun whatAnExtensionLacksOfTheRuntimeIsExplainedWithAWayOut() = catalogOf(listed("Alpha")) {
+        fun show(runtime: RuntimeStatus) = extensions.show(ExtensionStatus("app.Alpha", active = version(21), runtime = runtime))
+        show(RuntimeStatus.Missing(emptyList()))
+        assertShown("Add a repository that lists keiyoushi.runtime to install it.")
+        show(RuntimeStatus.Missing(listOf(RuntimeOffer(RepositoryId("r2"), "Two"))))
+        click("Install Runtime from Two")
+        assertEquals(listOf("install r2 keiyoushi.runtime"), extensions.calls)
+        show(RuntimeStatus.Unusable(Standing.TurnedOff))
+        assertShown("Turn its repository on to use it.")
+        show(RuntimeStatus.NotTried)
+        assertShown("Check it to see whether the installed version has what it needs.")
+        show(RuntimeStatus.Lacking(listOf(ModuleGap("sound", null, ModuleAnswer.TooOld), ModuleGap("images", 1, ModuleAnswer.TooOld), ModuleGap("video", 2, ModuleAnswer.Unsuitable), ModuleGap("scripts", 1, ModuleAnswer.Unclear))))
+        assertShown("has no sound, which this extension needs. Update the Runtime.")
+        assertShown("needs a newer images than version 1 of the installed Keiyoushi Runtime. Update the Runtime.")
+        assertShown("scripts of the installed Keiyoushi Runtime may not fit this extension. Update both.")
+        assertShown("video of the installed Keiyoushi Runtime doesn't fit this extension. Update both.")
+        show(RuntimeStatus.Lacking(listOf(ModuleGap("sound", null, ModuleAnswer.TooOld)), ineffective = listOf("webviewpatch")))
+        assertShown("has no sound, which this extension needs. Update the Runtime. This extension uses webviewpatch of the Keiyoushi Runtime, which has no effect in Renkan.")
+        show(RuntimeStatus.Ineffective(listOf("webviewpatch")))
+        assertShown("webviewpatch of the Keiyoushi Runtime, which has no effect in Renkan")
+        show(RuntimeStatus.Ready(listOf(RuntimeModule("images", 1, 1))))
+        assertShown("The Keiyoushi Runtime has what this extension asked for: images.")
     }
 
     @Test

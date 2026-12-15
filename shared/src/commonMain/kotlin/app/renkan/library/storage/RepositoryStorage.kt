@@ -82,6 +82,9 @@ interface RepositoryReader {
     /** The last catalog [id] published, exactly as it was published, or null when it has none. */
     fun catalog(id: RepositoryId): SourceCatalog?
 
+    /** Every repository that is on and whose last catalog lists [packageName], in the order it was added. */
+    fun repositoriesListing(packageName: String): List<RepositoryRecord>
+
     /** Origins other than its own that the person allowed [id] to be fetched from. */
     fun approvedOrigins(id: RepositoryId): Set<String>
 

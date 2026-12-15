@@ -11,11 +11,13 @@ import app.renkan.catalog.OriginUse
 import app.renkan.catalog.RepositoriesState
 import app.renkan.catalog.RepositoryController
 import app.renkan.catalog.RepositoryFetcher
+import app.renkan.catalog.SourceId
 import app.renkan.catalog.gzip
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.RepositoryId
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.withLibrary
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
@@ -38,8 +40,10 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
@@ -52,13 +56,24 @@ class ExtensionControllerTest {
     private val other = "app.example.two"
     private val index = "https://one.example/index.pb"
 
+    /** An extension that uses the Runtime, which comes from a repository of its own. */
+    private val dependent = "app.example.dependent"
+    private val runtimeKey = Sha256("ba".repeat(32))
+    private val runtimeIndex = "https://runtime.example/index.pb"
+    private val images = RuntimeModule("images", api = 2, lowestApi = 1)
+
     /** The bytes of version [code] of [packageName], which the scripted inspector reads back. */
     private fun bytes(code: Long, packageName: String = name) = "$packageName $code".encodeToByteArray()
 
     private fun digest(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").result(bytes)
     private fun MessageDigest.result(bytes: ByteArray): Sha256 = apply { update(bytes) }.result()
 
-    private fun version(repository: RepositoryId?, code: Long) = PackageApproval(repository, name, key, code, digest(bytes(code)))
+    private fun version(repository: RepositoryId?, code: Long, packageName: String = name) =
+        PackageApproval(repository, packageName, if (packageName == RuntimePackage.NAME) runtimeKey else key, code, digest(bytes(code, packageName)))
+
+    /** The source the repository lists for [packageName]. */
+    private fun sourceOf(packageName: String = name) = ProvidedSource(SourceId(packageName.hashCode().toLong()), "Source", "en")
+    private fun started(packageName: String = name) = TrialReport(TrialOutcome.Started(listOf(sourceOf(packageName))))
 
     @AfterTest
     fun deleteFiles() {
@@ -68,15 +83,23 @@ class ExtensionControllerTest {
         }
     }
 
+    /** The package whose file fails to be read. */
+    @Volatile
+    private var unreadable: String? = null
+
     private val inspector = PackageInspector { file ->
         val (packageName, code) = Files.readAllBytes(file).decodeToString().split(' ')
-        InspectedPackage(packageName, code.toLong(), "1.6", setOf(key), digestOf(file), ContentWarning.Safe, listOf("$packageName.Main"))
+        if (packageName == unreadable) throw IOException("unreadable")
+        InspectedPackage(packageName, code.toLong(), "1.6", setOf(if (packageName == RuntimePackage.NAME) runtimeKey else key), digestOf(file), ContentWarning.Safe, listOf("$packageName.Main"), usesRuntime = packageName == dependent)
     }
 
-    /** Serves both packages in version [listed], each from [packageOrigin]. */
+    /** Serves the packages in version [listed], each from [packageOrigin], and the Runtime in version [runtimeListed] from its own repository. */
     private inner class Network : CatalogTransport {
         @Volatile
         var listed = 20L
+
+        @Volatile
+        var runtimeListed = 1L
 
         @Volatile
         var packageOrigin = "https://one.example"
@@ -90,10 +113,19 @@ class ExtensionControllerTest {
             val packageName = address.text.substringAfterLast('/').substringBefore('-')
             if (packageName == stalled) awaitCancellation()
             return CatalogResponse.Body(
-                if (address.text == index) {
+                if (address.text == runtimeIndex) {
+                    val runtime = RuntimePackage.NAME
                     gzip(
                         CatalogFixtures.store(
-                            listOf(name, other).map { extension(it, listOf(source(it.hashCode().toLong())), apkUrl = "$packageOrigin/$it-$listed", versionCode = listed) },
+                            listOf(extension(runtime, listOf(source(7)), apkUrl = "https://runtime.example/$runtime-$runtimeListed", versionCode = runtimeListed)),
+                            signingKey = runtimeKey.hex,
+                            name = "Runtime repository",
+                        ),
+                    )
+                } else if (address.text == index) {
+                    gzip(
+                        CatalogFixtures.store(
+                            listOf(name, other, dependent).map { extension(it, listOf(source(it.hashCode().toLong())), apkUrl = "$packageOrigin/$it-$listed", versionCode = listed) },
                             signingKey = key.hex,
                         ),
                     )
@@ -104,14 +136,21 @@ class ExtensionControllerTest {
         }
     }
 
-    private class Trial : PackageTrial {
+    private inner class Trial : PackageTrial {
         val runs = ConcurrentLinkedQueue<String>()
 
         @Volatile
-        var answer: suspend (String) -> TrialOutcome = { TrialOutcome.Started }
+        var answer: suspend (String) -> TrialReport = { ran ->
+            val packageName = ran.substringBefore(' ')
+            when {
+                packageName == RuntimePackage.NAME -> TrialReport(TrialOutcome.Started(), modules = listOf(images))
+                " with " in ran -> started(packageName).copy(modules = listOf(images), lookups = listOf(ModuleLookup("images", ModuleAnswer.Accepted)))
+                else -> started(packageName)
+            }
+        }
 
-        override suspend fun run(file: Path, entryClasses: List<String>): TrialOutcome {
-            val ran = "${Files.readAllBytes(file).decodeToString()} ${entryClasses.joinToString()}"
+        override suspend fun run(tried: PackageCode, runtime: PackageCode?): TrialReport {
+            val ran = listOfNotNull(tried, runtime).joinToString(" with ") { "${Files.readAllBytes(it.file).decodeToString()} ${it.entryClasses.joinToString()}" }
             runs += ran
             return answer(ran)
         }
@@ -125,7 +164,8 @@ class ExtensionControllerTest {
 
         suspend fun addRepository(address: String): RepositoryId {
             repositories.add(address)
-            return withTimeout(30.seconds) { repositories.state.first { state -> state.repositories.any { it.published != null && !it.refreshing } } }.repositories.first().id
+            return withTimeout(30.seconds) { repositories.state.first { state -> state.repositories.any { it.address == address && it.published != null && !it.refreshing } } }
+                .repositories.single { it.address == address }.id
         }
 
         suspend fun refresh(id: RepositoryId) {
@@ -181,11 +221,11 @@ class ExtensionControllerTest {
             val recorded = CompletableDeferred<ActivationRecord>()
             trial.answer = {
                 recorded.complete(record(name))
-                TrialOutcome.Started
+                started()
             }
             extensions.answer(name, question, allow = true)
 
-            assertEquals(ExtensionStatus(name, active = version(id, 20)), status(name) { it.active != null && it.step == null })
+            assertEquals(ExtensionStatus(name, active = version(id, 20), sources = listOf(sourceOf())), status(name) { it.active != null && it.step == null })
             assertEquals(ActivationRecord(probing = version(id, 20)), recorded.await())
             assertEquals(listOf("$name 20 $name.Main"), trial.runs.toList())
             assertEquals(ActivationRecord(active = version(id, 20)), record(name))
@@ -227,17 +267,17 @@ class ExtensionControllerTest {
             refresh(id)
             val outcomes = listOf(TrialOutcome.Incompatible("a.B"), TrialOutcome.Failed("no"), TrialOutcome.Died, TrialOutcome.TimedOut, TrialOutcome.Unavailable)
             for (outcome in outcomes) {
-                trial.answer = { outcome }
+                trial.answer = { TrialReport(outcome) }
                 extensions.install(id, name)
                 val status = status(name) { it.step == null && (it.problem as? ExtensionProblem.TrialFailed)?.outcome == outcome }
-                assertEquals(ExtensionStatus(name, active = version(id, 20), problem = ExtensionProblem.TrialFailed(21, outcome)), status)
+                assertEquals(ExtensionStatus(name, active = version(id, 20), problem = ExtensionProblem.TrialFailed(21, outcome), sources = listOf(sourceOf())), status)
                 assertEquals(ActivationRecord(active = version(id, 20)), record(name))
                 assertContentEquals(bytes(20), Files.readAllBytes(directory.resolve(fileOf(20))))
             }
             // A failure is not retried by itself.
             assertEquals(1 + outcomes.size, trial.runs.size)
 
-            trial.answer = { TrialOutcome.Started }
+            trial.answer = { started() }
             extensions.install(id, name)
             status(name) { it.active == version(id, 21) && it.step == null && it.problem == null }
             assertEquals(ActivationRecord(active = version(id, 21), lastGood = version(id, 20)), record(name))
@@ -350,7 +390,7 @@ class ExtensionControllerTest {
         app(path) {
             val id = addRepository(index)
             val started = CompletableDeferred<Unit>()
-            val answer = CompletableDeferred<TrialOutcome>()
+            val answer = CompletableDeferred<TrialReport>()
             trial.answer = {
                 started.complete(Unit)
                 answer.await()
@@ -363,7 +403,7 @@ class ExtensionControllerTest {
             refresh(id)
             // The question is gone, so the refresh was noticed.
             until { it.of(other) == null }
-            answer.complete(TrialOutcome.Started)
+            answer.complete(started())
             assertEquals(version(id, 20), status(name) { it.step == null }.active)
         }
     }
@@ -424,7 +464,7 @@ class ExtensionControllerTest {
             network.listed = 21
             refresh(id)
             val started = CompletableDeferred<Unit>()
-            val answer = CompletableDeferred<TrialOutcome>()
+            val answer = CompletableDeferred<TrialReport>()
             trial.answer = {
                 started.complete(Unit)
                 withContext(NonCancellable) { answer.await() }
@@ -432,9 +472,9 @@ class ExtensionControllerTest {
             extensions.install(id, name)
             started.await()
             extensions.cancel(name)
-            answer.complete(TrialOutcome.Started)
+            answer.complete(started())
 
-            assertEquals(ExtensionStatus(name, active = version(id, 20)), status(name) { it.step == null })
+            assertEquals(ExtensionStatus(name, active = version(id, 20), sources = listOf(sourceOf())), status(name) { it.step == null })
             assertEquals(ActivationRecord(active = version(id, 20)), record(name))
         }
     }
@@ -501,7 +541,7 @@ class ExtensionControllerTest {
         }
         assertTrue(directory.resolve(fileOf(20)).toFile().delete())
         // The file is whole again however its trial ends.
-        app(path, trial = Trial().apply { answer = { TrialOutcome.Died } }) {
+        app(path, trial = Trial().apply { answer = { TrialReport(TrialOutcome.Died) } }) {
             extensions.install(id, name)
             val status = status(name) { it.step == null && it.problem != null }
             assertEquals(ExtensionStatus(name, active = version(id, 20), problem = ExtensionProblem.TrialFailed(20, TrialOutcome.Died)), status)
@@ -544,6 +584,476 @@ class ExtensionControllerTest {
             assertEquals(ExtensionStep.Downloading, extensions.state.value.of(name)?.step)
             extensions.cancel(name)
             until { it.of(name) == null }
+        }
+    }
+
+    @Test
+    fun aVersionWhoseSourcesDifferFromItsListingDoesNotBecomeActive() = libraryTest { path ->
+        app(path) {
+            val id = addRepository(index)
+            install(id, name)
+            network.listed = 21
+            refresh(id)
+            val another = ProvidedSource(SourceId(sourceOf().id.value + 1), "Source", "en")
+            trial.answer = { TrialReport(TrialOutcome.Started(listOf(another))) }
+            extensions.install(id, name)
+
+            val problem = ExtensionProblem.SourcesDiffer(21, listOf(SourceDifference.NotProvided(sourceOf().id), SourceDifference.NotListed(another.id)))
+            val status = status(name) { it.step == null && it.problem != null }
+            assertEquals(ExtensionStatus(name, active = version(id, 20), problem = problem, sources = listOf(sourceOf())), status)
+            assertEquals(ActivationRecord(active = version(id, 20)), record(name))
+        }
+    }
+
+    @Test
+    fun theRuntimeIsInstalledOnItsOwnApprovalAndOnlyWhenItOffersModules() = libraryTest { path ->
+        app(path) {
+            val id = addRepository(runtimeIndex)
+            trial.answer = { TrialReport(TrialOutcome.Started()) }
+            extensions.install(id, RuntimePackage.NAME)
+            val question = assertIs<ExtensionQuestion.Approve>(status(RuntimePackage.NAME) { it.question != null && it.step == null }.question)
+            assertEquals(version(id, 1, RuntimePackage.NAME), question.request)
+            extensions.answer(RuntimePackage.NAME, question, allow = true)
+            assertEquals(ExtensionStatus(RuntimePackage.NAME, problem = ExtensionProblem.NoModules(1)), status(RuntimePackage.NAME) { it.step == null && it.problem != null })
+
+            trial.answer = { TrialReport(TrialOutcome.Started(), modules = listOf(images)) }
+            install(id, RuntimePackage.NAME)
+            // Its listing names a source it does not have.
+            val installed = ExtensionStatus(RuntimePackage.NAME, active = version(id, 1, RuntimePackage.NAME), sources = emptyList(), modules = listOf(images))
+            assertEquals(installed, extensions.state.value.of(RuntimePackage.NAME))
+        }
+    }
+
+    @Test
+    fun anExtensionShowsWhatItFindsOfTheRuntimeAndCanBeCheckedAgain() = libraryTest { path ->
+        app(path) {
+            val id = addRepository(index)
+            install(id, dependent)
+            assertEquals(RuntimeStatus.Missing(emptyList()), extensions.state.value.of(dependent)?.runtime)
+            val runtimeId = addRepository(runtimeIndex)
+            status(dependent) { it.runtime == RuntimeStatus.Missing(listOf(RuntimeOffer(runtimeId, "Runtime repository"))) }
+
+            install(runtimeId, RuntimePackage.NAME)
+            assertEquals(RuntimeStatus.NotTried, status(dependent) { it.runtime !is RuntimeStatus.Missing }.runtime)
+            assertNull(extensions.state.value.of(RuntimePackage.NAME)?.runtime)
+
+            trial.runs.clear()
+            extensions.check(dependent)
+            assertEquals(RuntimeStatus.Ready(listOf(images)), status(dependent) { it.step == null && it.runtime != RuntimeStatus.NotTried }.runtime)
+            assertEquals(listOf("$dependent 20 $dependent.Main with ${RuntimePackage.NAME} 1 ${RuntimePackage.NAME}.Main"), trial.runs.toList())
+            assertEquals(ActivationRecord(active = version(id, 20, dependent)), record(dependent))
+
+            // What was found of one version of the Runtime says nothing about another.
+            network.runtimeListed = 2
+            refresh(runtimeId)
+            extensions.install(runtimeId, RuntimePackage.NAME)
+            status(RuntimePackage.NAME) { it.active?.versionCode == 2L && it.step == null }
+            status(dependent) { it.runtime == RuntimeStatus.NotTried }
+        }
+        app(path) {
+            assertEquals(RuntimeStatus.NotTried, extensions.state.value.of(dependent)?.runtime)
+            assertNull(extensions.state.value.of(dependent)?.sources)
+        }
+    }
+
+    @Test
+    fun anExtensionThatDoesNotUseTheRuntimeNeverRunsWithIt() = libraryTest { path ->
+        app(path) {
+            install(addRepository(runtimeIndex), RuntimePackage.NAME)
+            trial.runs.clear()
+            install(addRepository(index), name)
+            assertEquals(listOf("$name 20 $name.Main"), trial.runs.toList())
+            assertNull(extensions.state.value.of(name)?.runtime)
+        }
+    }
+
+    @Test
+    fun aRuntimeThatMayNotBeUsedRunsNowhereAndEndsWhatUsesIt() = libraryTest { path ->
+        app(path) {
+            val runtimeId = addRepository(runtimeIndex)
+            val id = addRepository(index)
+            install(runtimeId, RuntimePackage.NAME)
+            install(id, dependent)
+            val working = trial.answer
+            val ends = listOf<Pair<() -> Unit, RuntimeStatus>>(
+                { repositories.setEnabled(runtimeId, false) } to RuntimeStatus.Unusable(Standing.TurnedOff),
+                { extensions.remove(RuntimePackage.NAME) } to RuntimeStatus.Missing(listOf(RuntimeOffer(runtimeId, "Runtime repository"))),
+            )
+            for ((end, expected) in ends) {
+                val started = CompletableDeferred<Unit>()
+                val stopped = CompletableDeferred<Unit>()
+                trial.answer = {
+                    started.complete(Unit)
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        stopped.complete(Unit)
+                    }
+                }
+                extensions.check(dependent)
+                withTimeout(30.seconds) { started.await() }
+                end()
+                withTimeout(30.seconds) { stopped.await() }
+                val status = status(dependent) { it.step == null && it.runtime == expected }
+                assertEquals(version(id, 20, dependent), status.active)
+
+                trial.answer = working
+                trial.runs.clear()
+                extensions.check(dependent)
+                withTimeout(30.seconds) { extensions.state.first { trial.runs.isNotEmpty() && it.of(dependent)?.step == null } }
+                assertEquals(listOf("$dependent 20 $dependent.Main"), trial.runs.toList())
+                repositories.setEnabled(runtimeId, true)
+                status(dependent) { (it.runtime as? RuntimeStatus.Unusable) == null }
+            }
+        }
+    }
+
+    @Test
+    fun aFailingRuntimeIsNamedAndLeavesBothVersionsInPlace() = libraryTest { path ->
+        app(path) {
+            val runtimeId = addRepository(runtimeIndex)
+            val id = addRepository(index)
+            install(runtimeId, RuntimePackage.NAME)
+            val working = trial.answer
+            val outcome = TrialOutcome.RuntimeFailed(TrialOutcome.Died)
+            trial.answer = { TrialReport(outcome) }
+            install(id, dependent)
+            // Without an installed version, there is nothing to check again.
+            assertEquals(ExtensionStatus(dependent, problem = ExtensionProblem.TrialFailed(20, outcome)), extensions.state.value.of(dependent))
+
+            trial.answer = working
+            extensions.install(id, dependent)
+            extensions.answer(dependent, status(dependent) { it.question != null && it.step == null }.question!!, allow = true)
+            status(dependent) { it.active != null && it.step == null }
+            trial.answer = { TrialReport(outcome) }
+            extensions.check(dependent)
+            val status = status(dependent) { it.step == null && it.problem != null }
+            assertEquals(ExtensionProblem.TrialFailed(20, outcome), status.problem)
+            assertEquals(version(id, 20, dependent), status.active)
+            assertEquals(RuntimeStatus.NotTried, status.runtime)
+            assertEquals(ActivationRecord(active = version(runtimeId, 1, RuntimePackage.NAME)), record(RuntimePackage.NAME))
+        }
+    }
+
+    @Test
+    fun aCheckThatDidNotFinishKeepsTheVersionActive() = libraryTest { path ->
+        var id = RepositoryId("none")
+        app(path) {
+            id = addRepository(index)
+            install(id, name)
+            val recorded = CompletableDeferred<ActivationRecord>()
+            trial.answer = {
+                recorded.complete(record(name))
+                TrialReport(TrialOutcome.Died)
+            }
+            extensions.check(name)
+            assertEquals(ActivationRecord(active = version(id, 20), probing = version(id, 20)), withTimeout(30.seconds) { recorded.await() })
+            assertEquals(ExtensionProblem.TrialFailed(20, TrialOutcome.Died), status(name) { it.step == null && it.problem != null }.problem)
+            assertEquals(ActivationRecord(active = version(id, 20)), record(name))
+            db.write { it.activation.startProbe(version(id, 20), snapshot = 1) }
+        }
+        app(path) {
+            assertEquals(ExtensionStatus(name, active = version(id, 20), problem = ExtensionProblem.Interrupted(20)), extensions.state.value.of(name))
+            // A later listing says nothing about the version in use.
+            network.listed = 21
+            refresh(id)
+            val kept = ProvidedSource(SourceId(5), "Earlier", "en")
+            trial.answer = { TrialReport(TrialOutcome.Started(listOf(kept))) }
+            extensions.check(name)
+            assertEquals(ExtensionStatus(name, active = version(id, 20), sources = listOf(kept)), status(name) { it.step == null && it.sources != null })
+        }
+    }
+
+    @Test
+    fun anExtensionThatStallsCanBeStoppedAndHoldsUpNoOtherAfterwards() = libraryTest { path ->
+        app(path) {
+            val id = addRepository(index)
+            install(id, name)
+            val working = trial.answer
+            val started = CompletableDeferred<Unit>()
+            trial.answer = { ran ->
+                if (ran.startsWith(name)) {
+                    started.complete(Unit)
+                    awaitCancellation()
+                }
+                working(ran)
+            }
+            extensions.check(name)
+            withTimeout(30.seconds) { started.await() }
+            extensions.cancel(name)
+            install(id, other)
+            assertEquals(listOf(sourceOf(other)), extensions.state.value.of(other)?.sources)
+            assertEquals(ExtensionStatus(name, active = version(id, 20), sources = listOf(sourceOf())), status(name) { it.step == null })
+        }
+    }
+
+    @Test
+    fun nothingBecomesActiveWhenTheUseOfItsRuntimeEndedMeanwhile() = libraryTest { path ->
+        app(path) {
+            val runtimeId = addRepository(runtimeIndex)
+            val id = addRepository(index)
+            install(runtimeId, RuntimePackage.NAME)
+            val working = trial.answer
+            val ends = listOf<suspend () -> Unit>(
+                {
+                    // On again before anybody could see it turned off.
+                    db.write {
+                        it.catalog.setRepositoryEnabled(runtimeId, false)
+                        it.catalog.setRepositoryEnabled(runtimeId, true)
+                    }
+                },
+                { db.write { it.catalog.setRepositoryEnabled(runtimeId, false) } },
+            )
+            for (end in ends) {
+                trial.answer = { ran -> working(ran).also { end() } }
+                install(id, dependent)
+                assertEquals(ActivationRecord(), record(dependent))
+                assertNull(extensions.state.value.of(dependent)?.active)
+            }
+            assertEquals(ActivationRecord(active = version(runtimeId, 1, RuntimePackage.NAME)), record(RuntimePackage.NAME))
+        }
+    }
+
+    @Test
+    fun turningTheRepositoryOfTheRuntimeOffAndOnAtOnceStopsWhatUsesIt() = libraryTest { path ->
+        app(path) {
+            val runtimeId = addRepository(runtimeIndex)
+            val id = addRepository(index)
+            install(runtimeId, RuntimePackage.NAME)
+            install(id, dependent)
+            val started = CompletableDeferred<Unit>()
+            val stopped = CompletableDeferred<Unit>()
+            trial.answer = {
+                started.complete(Unit)
+                try {
+                    awaitCancellation()
+                } finally {
+                    stopped.complete(Unit)
+                }
+            }
+            extensions.check(dependent)
+            withTimeout(30.seconds) { started.await() }
+            db.write {
+                it.catalog.setRepositoryEnabled(runtimeId, false)
+                it.catalog.setRepositoryEnabled(runtimeId, true)
+            }
+            repositories.choose { it.copy(languages = setOf("en")) }
+            withTimeout(30.seconds) { stopped.await() }
+            assertEquals(version(id, 20, dependent), status(dependent) { it.step == null }.active)
+        }
+    }
+
+    @Test
+    fun aCheckWhoseRecordEndedMeanwhileShowsNothing() = libraryTest { path ->
+        var id = RepositoryId("none")
+        app(path) {
+            id = addRepository(index)
+            install(id, name)
+        }
+        app(path) {
+            trial.answer = {
+                db.write { writer ->
+                    writer.catalog.setRepositoryEnabled(id, false)
+                    writer.catalog.setRepositoryEnabled(id, true)
+                }
+                started()
+            }
+            extensions.check(name)
+            withTimeout(30.seconds) { extensions.state.first { trial.runs.isNotEmpty() && it.of(name)?.step == null } }
+            val status = extensions.state.value.of(name)
+            assertNull(status?.sources)
+            assertEquals(version(id, 20), status?.active)
+        }
+    }
+
+    @Test
+    fun anInstalledFileThatCannotBeReadDisablesNoOtherExtension() = libraryTest { path ->
+        app(path) {
+            val id = addRepository(index)
+            install(id, name)
+            install(id, other)
+        }
+        unreadable = name
+        app(path) {
+            assertEquals(true, extensions.state.value.available)
+            extensions.check(other)
+            assertEquals(listOf(sourceOf(other)), status(other) { it.step == null && it.sources != null }.sources)
+        }
+    }
+
+    @Test
+    fun whatAnExtensionLacksOfTheRuntimeIsShownAlsoWhenItFailsBecauseOfThat() = libraryTest { path ->
+        app(path) {
+            val runtimeId = addRepository(runtimeIndex)
+            val id = addRepository(index)
+            install(runtimeId, RuntimePackage.NAME)
+            install(id, dependent)
+            val lookups = listOf(ModuleLookup("images", ModuleAnswer.TooOld))
+            val lacking = RuntimeStatus.Lacking(listOf(ModuleGap("images", 2, ModuleAnswer.TooOld)))
+            val another = TrialOutcome.Started(listOf(sourceOf(other)))
+            for (outcome in listOf(TrialOutcome.Failed("Update the Runtime"), another)) {
+                trial.answer = { TrialReport(outcome, listOf(images), lookups) }
+                extensions.check(dependent)
+                val status = status(dependent) { it.step == null && it.problem != null }
+                assertEquals(lacking, status.runtime)
+                assertEquals(version(id, 20, dependent), status.active)
+                extensions.cancel(dependent)
+                status(dependent) { it.problem == null }
+            }
+            // The same for a version that is not installed.
+            extensions.remove(dependent)
+            until { it.of(dependent) == null }
+            install(id, dependent)
+            assertEquals(lacking, status(dependent) { it.step == null && it.problem != null }.runtime)
+        }
+    }
+
+    @Test
+    fun theRuntimeIsRecordedAsRunningButNotBlamedForAnInterruptedExtension() = libraryTest { path ->
+        var id = RepositoryId("none")
+        var runtimeId = RepositoryId("none")
+        app(path) {
+            runtimeId = addRepository(runtimeIndex)
+            id = addRepository(index)
+            install(runtimeId, RuntimePackage.NAME)
+            val recorded = CompletableDeferred<PackageApproval?>()
+            val working = trial.answer
+            trial.answer = { ran ->
+                recorded.complete(record(RuntimePackage.NAME).probing)
+                working(ran)
+            }
+            install(id, dependent)
+            assertEquals(version(runtimeId, 1, RuntimePackage.NAME), recorded.await())
+            assertEquals(ActivationRecord(active = version(runtimeId, 1, RuntimePackage.NAME)), record(RuntimePackage.NAME))
+            db.write {
+                it.activation.startProbe(version(id, 20, dependent), snapshot = 1)
+                it.activation.startProbe(version(runtimeId, 1, RuntimePackage.NAME), snapshot = 1)
+            }
+        }
+        app(path) {
+            assertEquals(ExtensionProblem.Interrupted(20), extensions.state.value.of(dependent)?.problem)
+            assertEquals(ExtensionStatus(RuntimePackage.NAME, active = version(runtimeId, 1, RuntimePackage.NAME)), extensions.state.value.of(RuntimePackage.NAME))
+        }
+    }
+
+    @Test
+    fun anActivationEndsTheTrialOfTheRuntimeInTheSameTransaction() = libraryTest { path ->
+        app(path) {
+            val runtimeId = addRepository(runtimeIndex)
+            val id = addRepository(index)
+            install(runtimeId, RuntimePackage.NAME)
+            val working = trial.answer
+            coroutineScope {
+                val seen = CompletableDeferred<ActivationRecord>()
+                trial.answer = { ran ->
+                    // Transactions take turns, so one of these reads waits for its turn right after the activation.
+                    repeat(4) {
+                        launch(Dispatchers.Default) {
+                            while (!seen.isCompleted) {
+                                db.read { if (it.activation.record(dependent).active != null) seen.complete(it.activation.record(RuntimePackage.NAME)) }
+                            }
+                        }
+                    }
+                    working(ran)
+                }
+                install(id, dependent)
+                assertEquals(ActivationRecord(active = version(runtimeId, 1, RuntimePackage.NAME)), withTimeout(30.seconds) { seen.await() })
+            }
+        }
+    }
+
+    @Test
+    fun versionsWhoseFilesCannotBeReadNowAreKeptAndUsedAgainLater() = libraryTest { path ->
+        var id = RepositoryId("none")
+        app(path) {
+            id = addRepository(index)
+            install(id, name)
+            network.listed = 21
+            refresh(id)
+            install(id, name)
+            install(id, other)
+        }
+        val record = ActivationRecord(active = version(id, 21), lastGood = version(id, 20))
+        val active = directory.resolve(fileOf(21))
+        // One file that cannot be opened, and then a directory that does not tell what is in it. Windows takes neither right away.
+        val rights = listOf<(Boolean) -> Boolean>({ active.toFile().setReadable(it) }, { directory.toFile().setExecutable(it) })
+        for (allow in rights) {
+            if (!allow(false)) continue
+            app(path) {
+                assertEquals(ExtensionStatus(name, active = version(id, 21), standing = Standing.Damaged), extensions.state.value.of(name))
+                assertEquals(if (allow === rights[0]) Standing.Usable else Standing.Damaged, extensions.state.value.of(other)?.standing)
+                assertEquals(record, record(name))
+            }
+            assertTrue(allow(true))
+            assertContentEquals(bytes(21), Files.readAllBytes(active))
+            assertContentEquals(bytes(20), Files.readAllBytes(directory.resolve(fileOf(20))))
+            app(path) {
+                assertEquals(ExtensionStatus(name, active = version(id, 21)), extensions.state.value.of(name))
+                assertEquals(record, record(name))
+            }
+        }
+        // A file that is known to be missing does give way to the version before it.
+        active.toFile().setWritable(true)
+        Files.delete(active)
+        app(path) {
+            assertEquals(ExtensionStatus(name, active = version(id, 20), problem = ExtensionProblem.Restored(21)), extensions.state.value.of(name))
+            assertEquals(ActivationRecord(active = version(id, 20)), record(name))
+        }
+    }
+
+    @Test
+    fun anUnreadableEarlierVersionDoesNotReplaceADamagedOne() = libraryTest { path ->
+        var id = RepositoryId("none")
+        app(path) {
+            id = addRepository(index)
+            install(id, name)
+            network.listed = 21
+            refresh(id)
+            install(id, name)
+        }
+        directory.resolve(fileOf(21)).toFile().run {
+            setWritable(true)
+            writeText("damaged")
+        }
+        val earlier = directory.resolve(fileOf(20)).toFile()
+        if (!earlier.setReadable(false)) return@libraryTest
+        app(path) {
+            assertEquals(ExtensionStatus(name, active = version(id, 21), standing = Standing.Damaged), extensions.state.value.of(name))
+            assertEquals(ActivationRecord(active = version(id, 21), lastGood = version(id, 20)), record(name))
+        }
+        assertTrue(earlier.setReadable(true))
+        assertContentEquals(bytes(20), Files.readAllBytes(earlier.toPath()))
+        app(path) { assertEquals(ExtensionStatus(name, active = version(id, 20), problem = ExtensionProblem.Restored(21)), extensions.state.value.of(name)) }
+    }
+
+    @Test
+    fun turningTheRepositoryOffAndEndingDuringATrialBlamesNoRuntime() = libraryTest { path ->
+        var runtimeId = RepositoryId("none")
+        val ended = "$path-ended"
+        app(path) {
+            runtimeId = addRepository(runtimeIndex)
+            val id = addRepository(index)
+            install(runtimeId, RuntimePackage.NAME)
+            val stored = CompletableDeferred<ActivationRecord>()
+            trial.answer = {
+                withContext(NonCancellable) {
+                    repositories.setEnabled(id, false)
+                    withTimeout(30.seconds) { repositories.state.first { state -> state.repositories.single { it.id == id }.enabled.not() } }
+                    // What a start finds when Renkan ends right here.
+                    db.read { reader ->
+                        listOf("", "-wal").map { Path.of(path + it) to Path.of(ended + it) }.filter { Files.exists(it.first) }.forEach { Files.copy(it.first, it.second) }
+                        stored.complete(reader.activation.record(RuntimePackage.NAME))
+                    }
+                }
+                awaitCancellation()
+            }
+            extensions.install(id, dependent)
+            extensions.answer(dependent, status(dependent) { it.question != null && it.step == null }.question!!, allow = true)
+            assertEquals(version(runtimeId, 1, RuntimePackage.NAME), withTimeout(30.seconds) { stored.await() }.probing)
+        }
+        app(ended) {
+            assertEquals(ExtensionStatus(RuntimePackage.NAME, active = version(runtimeId, 1, RuntimePackage.NAME)), extensions.state.value.of(RuntimePackage.NAME))
+            assertEquals(ActivationRecord(active = version(runtimeId, 1, RuntimePackage.NAME)), record(RuntimePackage.NAME))
         }
     }
 

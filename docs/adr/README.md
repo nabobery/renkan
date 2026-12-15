@@ -13,5 +13,6 @@ Architecture decision records capture durable technical choices and their conseq
 | [0007](./0007-strict-extension-catalog-decoding.md) | Strict, bounded extension catalog decoding with exact source IDs |
 | [0008](./0008-extension-repositories-with-last-good-catalogs.md) | Extension repositories fetched on request, with guarded last-good catalogs |
 | [0009](./0009-android-extensions-in-isolated-processes.md) | Android extensions kept as private files and run only in an isolated process |
+| [0010](./0010-extension-runtime-and-source-listing.md) | Keiyoushi Runtime as its own package, and sources compared with their listing |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.

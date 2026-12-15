@@ -71,6 +71,11 @@ kotlin {
             implementation(libs.androidx.sqlite.bundled)
             implementation(libs.kotlinx.coroutines.core)
         }
+        androidMain.dependencies {
+            // Extensions are built against these and find them in the app.
+            implementation(libs.okhttp)
+            implementation(libs.kotlinx.serialization.json)
+        }
         commonTest.dependencies {
             implementation(libs.kotlin.test)
         }

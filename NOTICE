@@ -1,0 +1,7 @@
+Renkan's Android app declares types that extensions were compiled against. Their names and signatures follow these projects:
+
+- Mihon and Tachiyomi (https://github.com/mihonapp/mihon), and the extension library of Keiyoushi (https://github.com/keiyoushi/extensions-source): eu.kanade.tachiyomi. Apache License 2.0.
+- Injekt (https://github.com/kohesive/injekt): uy.kohesive.injekt. MIT License.
+- AndroidX Preference (https://developer.android.com/jetpack/androidx/releases/preference): androidx.preference. Apache License 2.0.
+
+The Apache License 2.0 is at https://www.apache.org/licenses/LICENSE-2.0.

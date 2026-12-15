@@ -23,7 +23,10 @@ interface Extensions {
     /** Answers [question], which must still be the one asked about [packageName]. Allowing it continues the installation. */
     fun answer(packageName: String, question: ExtensionQuestion, allow: Boolean)
 
-    /** Stops an installation. A version that became active by then stays. */
+    /** Runs the active version again to see which sources it creates and what it finds of the Runtime. It stays active however that ends. */
+    fun check(packageName: String)
+
+    /** Stops an installation or check. A version that became active by then stays. */
     fun cancel(packageName: String)
 
     /** Stops an installation and forgets every version of [packageName]. */
@@ -47,11 +50,17 @@ data class ExtensionStatus(
     val standing: Standing = Standing.Usable,
     val step: ExtensionStep? = null,
     val question: ExtensionQuestion? = null,
-    /** How the last installation ended, or what the last start found, when that was not as the person wanted. */
+    /** How the last installation or check ended, or what the last start found, when that was not as the person wanted. */
     val problem: ExtensionProblem? = null,
+    /** The sources [active] created when it last ran since Renkan started, or null when it has not. */
+    val sources: List<ProvidedSource>? = null,
+    /** The modules [active] offered when it last ran since Renkan started, when it is the Runtime. */
+    val modules: List<RuntimeModule> = emptyList(),
+    /** What the version tried last, or else [active], can expect of the Runtime, or null when it does not use one. */
+    val runtime: RuntimeStatus? = null,
 )
 
-enum class ExtensionStep { Downloading, Trying, Removing }
+enum class ExtensionStep { Downloading, Trying, Checking, Removing }
 
 sealed interface ExtensionQuestion {
     val repositoryId: RepositoryId
@@ -79,6 +88,12 @@ sealed interface ExtensionProblem {
     data class Rejected(val problems: List<CandidateProblem>) : ExtensionProblem
     data class TrialFailed(val versionCode: Long, val outcome: TrialOutcome) : ExtensionProblem
 
+    /** The version started, but its sources are not the ones its repository lists for it. */
+    data class SourcesDiffer(val versionCode: Long, val differences: List<SourceDifference>) : ExtensionProblem
+
+    /** The Runtime started, but offers no module. */
+    data class NoModules(val versionCode: Long) : ExtensionProblem
+
     /** Renkan ended while it tried the version. It is tried again only when the person asks. */
     data class Interrupted(val versionCode: Long) : ExtensionProblem
 
@@ -89,10 +104,24 @@ sealed interface ExtensionProblem {
     data object NotSaved : ExtensionProblem
 }
 
+/**
+ * What was seen of a package that ran until [outcome]. [modules] are those of the Runtime that ran, and
+ * [lookups] the ones the code asked it for until then, also when it failed because of them. All of
+ * this is what the code itself says.
+ */
+data class TrialReport(
+    val outcome: TrialOutcome,
+    val modules: List<RuntimeModule> = emptyList(),
+    val lookups: List<ModuleLookup> = emptyList(),
+)
+
 /** How trying a package ended. Everything but [Started] leaves the active version in place. */
 sealed interface TrialOutcome {
-    /** Its code loaded and started. */
-    data object Started : TrialOutcome
+    /** Its code loaded, started and created [sources], as that code itself says. */
+    data class Started(val sources: List<ProvidedSource> = emptyList()) : TrialOutcome
+
+    /** The Runtime it uses ended with [outcome] before any of its own code ran. */
+    data class RuntimeFailed(val outcome: TrialOutcome) : TrialOutcome
 
     /** It needs [missing], which Renkan does not provide. */
     data class Incompatible(val missing: String) : TrialOutcome
