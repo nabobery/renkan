@@ -136,10 +136,12 @@ private sealed interface LibraryDialog {
  * An edition in a hidden category is left out of All, Favorites and the chapters read most recently.
  * Choosing any category it belongs to lists it. Show hidden categories adds the chips of hidden
  * categories and includes their editions among the chapters read most recently.
+ *
+ * [onRepositories] shows the extension repositories, on a platform that has them.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LibraryScreen(library: LocalLibrary?, modifier: Modifier = Modifier) {
+fun LibraryScreen(library: LocalLibrary?, modifier: Modifier = Modifier, onRepositories: (() -> Unit)? = null) {
     val state = library?.state?.collectAsState()?.value ?: LibraryState(loaded = true)
     var dialog by remember { mutableStateOf<LibraryDialog?>(null) }
     var filter by rememberSaveable(stateSaver = LibraryFilterSaver) { mutableStateOf<LibraryFilter>(LibraryFilter.All) }
@@ -158,6 +160,7 @@ fun LibraryScreen(library: LocalLibrary?, modifier: Modifier = Modifier) {
                             TextButton(onClick = { dialog = LibraryDialog.Removed }) { Text("Removed (${state.removed.size})") }
                         }
                     }
+                    if (onRepositories != null) IconButton(onClick = onRepositories) { Icon(RepositoriesIcon, contentDescription = "Extension repositories") }
                 },
             )
         },
@@ -1010,3 +1013,8 @@ private val MoreActions: ImageVector by lazy {
         )
         .build()
 }
+
+private val RepositoriesIcon = ImageVector.Builder("Repositories", 24.dp, 24.dp, 24f, 24f).addPath(
+    addPathNodes("M4 5h16v3H4zM4 10.5h16v3H4zM4 16h10v3H4zM17 15h2v2h2v2h-2v2h-2v-2h-2v-2h2z"),
+    fill = SolidColor(Color.Black),
+).build()

@@ -5,8 +5,6 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
-import androidx.compose.runtime.collectAsState
-import androidx.compose.runtime.getValue
 import app.renkan.ui.RenkanApp
 
 class MainActivity : ComponentActivity() {
@@ -16,9 +14,11 @@ class MainActivity : ComponentActivity() {
         val application = application as RenkanApplication
         application.picker.attach(this)
         setContent {
-            val reader by application.library.reader.collectAsState()
-            BackHandler(enabled = reader != null) { application.library.closeChapter() }
-            RenkanApp(application.library)
+            RenkanApp(
+                library = application.library,
+                repositories = application.repositories,
+                backHandler = { enabled, onBack -> BackHandler(enabled, onBack) },
+            )
         }
     }
 

@@ -17,12 +17,13 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(7, connection.long("PRAGMA user_version"))
+            assertEquals(8, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf(
-                    "category", "chapter", "chapter_bookmark", "chapter_completion", "edition", "edition_category", "local_file_binding",
-                    "manifest_revision", "page", "reading_history", "reading_progress", "series",
+                    "catalog_choice", "catalog_package", "catalog_source", "catalog_source_mirror", "category", "chapter", "chapter_bookmark",
+                    "chapter_completion", "edition", "edition_category", "local_file_binding", "manifest_revision", "page", "reading_history",
+                    "reading_progress", "repository_approved_origin", "series", "source_repository",
                 ),
                 connection.texts("SELECT name FROM pragma_table_list WHERE schema = 'main' AND strict = 1 ORDER BY name"),
             )
@@ -107,18 +108,83 @@ class LibrarySchemaTest {
     }
 
     @Test
+    fun schemaRejectsRepositoryRowsThatBreakCatalogRules() = libraryTest { path ->
+        withLibrary(path) {}
+        val catalogColumns = "name, badge_label, signing_key, website, refreshed_at"
+        val validRows = listOf(
+            "INSERT INTO source_repository (id, address) VALUES ('r0', 'https://never.example/index.pb')",
+            "INSERT INTO source_repository (id, address, snapshot, $catalogColumns) VALUES ('r1', 'https://one.example/index.pb', 1, '', '', 'key', '', 0)",
+            "INSERT INTO source_repository (id, address, snapshot, $catalogColumns) VALUES ('r2', 'https://two.example/index.pb', 1, '', '', 'key', '', 0)",
+            packageRow("r1", 0, "app.one"),
+            // Another repository may list the same package and the same source.
+            packageRow("r2", 0, "app.one"),
+            sourceRow("r1", Long.MIN_VALUE, 0, 0),
+            sourceRow("r2", Long.MIN_VALUE, 0, 0),
+            "INSERT INTO catalog_source_mirror VALUES ('r1', (-9223372036854775807 - 1), 0, 'https://mirror.example')",
+            "INSERT INTO repository_approved_origin VALUES ('r1', 'https://other.example')",
+            "INSERT INTO catalog_choice VALUES ('language', ''), ('content', 'nsfw')",
+        )
+        val invalidRows = mapOf(
+            "two repositories at one address" to "INSERT INTO source_repository (id, address) VALUES ('r3', 'https://one.example/index.pb')",
+            "empty address" to "INSERT INTO source_repository (id, address) VALUES ('r4', '')",
+            "enabled that is neither 0 nor 1" to "UPDATE source_repository SET enabled = 2 WHERE id = 'r0'",
+            "negative request" to "UPDATE source_repository SET request = -1 WHERE id = 'r0'",
+            "negative snapshot" to "UPDATE source_repository SET snapshot = -1 WHERE id = 'r1'",
+            "catalog without a refresh time" to "UPDATE source_repository SET refreshed_at = NULL WHERE id = 'r1'",
+            "refresh time without a catalog" to "UPDATE source_repository SET refreshed_at = 1 WHERE id = 'r0'",
+            "catalog without a signing key" to "UPDATE source_repository SET signing_key = NULL WHERE id = 'r1'",
+            "failure without a time" to "UPDATE source_repository SET failure = 'unreachable' WHERE id = 'r1'",
+            "empty failure" to "UPDATE source_repository SET failure = '', failed_at = 1 WHERE id = 'r1'",
+            "package of a missing repository" to packageRow("no-repository", 0, "app.two"),
+            "package named twice in one repository" to packageRow("r1", 1, "app.one"),
+            "two packages at one position" to packageRow("r1", 0, "app.two"),
+            "package without a name" to packageRow("r1", 2, ""),
+            "negative package position" to packageRow("r1", -1, "app.two"),
+            "source of a missing package" to sourceRow("r1", 5, 9, 0),
+            "source ID twice in one repository" to sourceRow("r1", Long.MIN_VALUE, 0, 1),
+            "two sources at one position" to sourceRow("r1", 6, 0, 0),
+            "negative source position" to sourceRow("r1", 7, 0, -1),
+            "source ID that is text" to sourceRow("r1", "'x'", 0, 1),
+            "mirror of a missing source" to "INSERT INTO catalog_source_mirror VALUES ('r1', 99, 0, 'https://mirror.example')",
+            "two mirrors at one position" to "INSERT INTO catalog_source_mirror VALUES ('r1', (-9223372036854775807 - 1), 0, 'https://again.example')",
+            "approval for a missing repository" to "INSERT INTO repository_approved_origin VALUES ('no-repository', 'https://other.example')",
+            "approval recorded twice" to "INSERT INTO repository_approved_origin VALUES ('r1', 'https://other.example')",
+            "approval of nothing" to "INSERT INTO repository_approved_origin VALUES ('r1', '')",
+            "choice of an unknown kind" to "INSERT INTO catalog_choice VALUES ('mood', 'good')",
+            "unknown content choice" to "INSERT INTO catalog_choice VALUES ('content', 'anything')",
+            "choice made twice" to "INSERT INTO catalog_choice VALUES ('language', '')",
+        )
+
+        withRawConnection(path) { connection ->
+            connection.execSQL("PRAGMA foreign_keys = ON")
+            validRows.forEach(connection::execSQL)
+            for ((case, sql) in invalidRows) {
+                val failure = assertFailsWith<SQLiteException>(case) { connection.execSQL(sql) }
+                assertTrue("constraint failed" in failure.message.orEmpty() || "cannot store" in failure.message.orEmpty(), "$case: ${failure.message}")
+            }
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    private fun packageRow(repository: String, position: Int, name: String) =
+        "INSERT INTO catalog_package VALUES ('$repository', $position, '$name', '', '', '', '', '1.6', 1, '1', 0)"
+
+    private fun sourceRow(repository: String, id: Any, packagePosition: Int, position: Int) =
+        "INSERT INTO catalog_source VALUES ('$repository', ${if (id == Long.MIN_VALUE) "(-9223372036854775807 - 1)" else id}, $packagePosition, $position, '', '', '', NULL)"
+
+    @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 8")
+        rawExecute(path, "PRAGMA user_version = 9")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 8. This build supports version 7.", failure.message)
+        assertEquals("The library uses schema version 9. This build supports version 8.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(8, connection.long("PRAGMA user_version"))
+            assertEquals(9, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 7")
+        rawExecute(path, "PRAGMA user_version = 8")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 

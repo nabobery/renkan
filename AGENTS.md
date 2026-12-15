@@ -6,8 +6,8 @@ Renkan is an offline-first manga reader built with Kotlin Multiplatform and Comp
 
 | Path | What it is | Rule |
 | --- | --- | --- |
-| `shared/src/commonMain` | Domain models, SQLite storage, natural page ordering, image checks, layout and completion rules, Compose UI screens | Keep pure Kotlin and Compose Multiplatform. Put zero `java.*`, `android.*`, or Apple types here. |
-| `shared/src/jvmAndAndroidMain` | Local file access, ZIP and folder indexing, `LibraryController`, `ReaderSession`, shared resource budgets | Shared JVM and Android I/O only. Keep Android `Context` and AWT or Swing out. |
+| `shared/src/commonMain` | Domain models, extension catalog decoding, SQLite storage, natural page ordering, image checks, layout and completion rules, Compose UI screens | Keep pure Kotlin and Compose Multiplatform. Put zero `java.*`, `android.*`, or Apple types here. |
+| `shared/src/jvmAndAndroidMain` | Local file access, ZIP and folder indexing, `LibraryController`, `ReaderSession`, shared resource budgets, extension repository fetching | Shared JVM and Android I/O only. Keep Android `Context` and AWT or Swing out. |
 | `shared/src/androidMain` | `AndroidPageImaging` (`BitmapRegionDecoder` + EXIF orientation) | Android-specific adapters only. |
 | `shared/src/jvmMain` | `PathDocuments`, `DesktopPageImaging` (ImageIO + Skia) | Desktop JVM adapters only. |
 | `shared/src/iosMain` | `RenkanViewController` (`ComposeUIViewController`) | Thin Apple UI bridge only. |

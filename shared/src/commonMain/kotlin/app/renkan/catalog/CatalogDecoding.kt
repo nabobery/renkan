@@ -113,10 +113,22 @@ sealed interface CatalogProblem {
  * rejects the whole index.
  */
 internal object CatalogDecoder {
-    fun decode(index: ByteArray, limits: CatalogLimits = CatalogLimits()): CatalogDecoding {
-        if (index.size > limits.maxInflatedBytes) return CatalogDecoding.Rejected(CatalogProblem.InflatedTooLarge(limits.maxInflatedBytes))
+    fun decode(index: ByteArray, limits: CatalogLimits = CatalogLimits()): CatalogDecoding =
+        decoding(index, limits) { it.catalog() }
+
+    /**
+     * Decodes [list], the `ExtensionList` message published at [index]'s separate list address, under
+     * the same rules as an embedded list, and returns [index] with its packages.
+     */
+    fun decodeSeparateList(list: ByteArray, index: SourceCatalog, limits: CatalogLimits = CatalogLimits()): CatalogDecoding {
+        require(index.separateListUrl != null && index.packages.isEmpty())
+        return decoding(list, limits) { index.copy(packages = it.separateList()) }
+    }
+
+    private fun decoding(bytes: ByteArray, limits: CatalogLimits, decode: (IndexDecoding) -> SourceCatalog): CatalogDecoding {
+        if (bytes.size > limits.maxInflatedBytes) return CatalogDecoding.Rejected(CatalogProblem.InflatedTooLarge(limits.maxInflatedBytes))
         return try {
-            CatalogDecoding.Decoded(IndexDecoding(index, limits).catalog())
+            CatalogDecoding.Decoded(decode(IndexDecoding(bytes, limits)))
         } catch (rejection: CatalogRejection) {
             CatalogDecoding.Rejected(rejection.problem)
         }
@@ -167,6 +179,9 @@ private class IndexDecoding(private val index: ByteArray, private val limits: Ca
         if (signingKey.isBlank()) reject(CatalogProblem.BlankSigningKey)
         return SourceCatalog(CatalogRepository(name, badgeLabel, signingKey, contact.website, contact.discord, iconUrl), packages, separateListUrl)
     }
+
+    /** The whole message as a package list of its own. */
+    fun separateList(): List<CatalogPackage> = packages(WireReader(index, 0, index.size, "list", limits))
 
     private companion object {
         const val EMBEDDED_LIST = 101

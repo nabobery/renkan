@@ -17,6 +17,17 @@ android {
         targetSdk = libs.versions.android.targetSdk.get().toInt()
         versionCode = 1
         versionName = "0.1.0"
+        buildConfigField("boolean", "LOOPBACK_REPOSITORIES", "false")
+    }
+
+    buildTypes {
+        // Installs beside the app and accepts extension repositories served over plain HTTP from
+        // the device itself, to replay fixtures. No other build accepts plain HTTP.
+        create("fixture") {
+            initWith(getByName("debug"))
+            applicationIdSuffix = ".fixture"
+            buildConfigField("boolean", "LOOPBACK_REPOSITORIES", "true")
+        }
     }
 
     compileOptions {
@@ -25,6 +36,7 @@ android {
     }
 
     buildFeatures {
+        buildConfig = true
         compose = true
     }
 }
