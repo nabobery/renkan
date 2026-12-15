@@ -8,6 +8,7 @@ paths:
   - "shared/src/jvmAndIosTest/kotlin/app/renkan/library/storage/ReadingProgressTest.kt"
   - "shared/src/jvmAndAndroidMain/kotlin/app/renkan/library/LibraryController.kt"
   - "shared/src/commonMain/kotlin/app/renkan/library/index/PageImageCheck.kt"
+  - "shared/src/jvmAndAndroidMain/kotlin/app/renkan/library/index/ChapterPages.kt"
   - "shared/src/jvmAndAndroidMain/kotlin/app/renkan/library/index/PngStreamCheck.kt"
   - "shared/src/jvmAndAndroidMain/kotlin/app/renkan/library/index/LocalChapterIndexer.kt"
   - "androidApp/src/main/kotlin/app/renkan/android/RenkanApplication.kt"

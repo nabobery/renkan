@@ -6,6 +6,8 @@ paths:
   - "shared/src/*/kotlin/app/renkan/library/index/**"
   - "shared/src/jvmAndAndroidMain/kotlin/app/renkan/library/LibraryController.kt"
   - "shared/src/jvmTest/kotlin/app/renkan/library/LibraryControllerTest.kt"
+  - "shared/src/jvmAndAndroidMain/kotlin/app/renkan/reader/ReaderResources.kt"
+  - "gradle/libs.versions.toml"
   - "androidApp/src/main/**"
   - "desktopApp/src/main/**"
 ---
@@ -17,8 +19,8 @@ person could realistically be given, such as a CBZ with a particular header, and
 the result it causes.
 
 - `ZipPreflight` and the `commons-compress` reader must accept the same entries
-  and byte ranges. When one changes, name an archive that the two would now read
-  differently, or leave the point out.
+  and byte ranges. When one changes, including by a `commons-compress` upgrade,
+  name an archive that the two would now read differently, or leave the point out.
 - Limits must apply while bytes are streamed. A declared size is a claim by the
   file, so it can reject input early but cannot prove that the input fits.
 - A SQLite commit can succeed and the caller can still see a cancellation.

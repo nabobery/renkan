@@ -10,8 +10,8 @@ when the behavior it names is removed, and name the assertion that is missing. A
 fake such as `FakeImaging` or `FakeReader` can hide a platform difference, so
 check that its behavior matches the real implementation.
 
-`AGENTS.md` asks tests to wait on explicit signals. Report only the violations
-described below. These forms of waiting are acceptable:
+Apply rule 2 of `AGENTS.md` on explicit signals and barrier order. Under that rule,
+these forms of waiting are acceptable:
 
 - waiting for a `StateFlow` value, a barrier or a returned job;
 - polling a condition until a deadline, such as `awaitAttempts` in

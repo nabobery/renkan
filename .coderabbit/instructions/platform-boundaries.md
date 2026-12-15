@@ -10,9 +10,10 @@ paths:
   - "gradle/libs.versions.toml"
 ---
 
-Spend review effort on the mistakes that hosted CI cannot catch. CI compiles
-every source set when its files change, so a `java.*` import in `commonMain`
-already fails the Apple workflow.
+Spend review effort on the mistakes that hosted CI cannot catch. The Apple
+workflow compiles the iOS simulator target, so a `java.*` import in `commonMain`
+already fails it. No workflow compiles the `iosArm64` device target, so check code
+that depends on the architecture or runs only on a device.
 
 Check the Android API level of every `java.*`, `javax.*` and `android.*` call
 added to `jvmAndAndroidMain`, `androidMain` or `androidApp`. The minimum is
