@@ -1,6 +1,7 @@
 package app.renkan.reader
 
 import app.renkan.library.index.ChapterChangedException
+import app.renkan.library.index.ChapterContainerException
 import app.renkan.library.index.ChapterPages
 import app.renkan.library.index.CheckedImage
 import app.renkan.library.index.PageReadException
@@ -16,6 +17,8 @@ import app.renkan.library.storage.ReadingMode
 import app.renkan.library.storage.ReadingPosition
 import app.renkan.library.storage.ReadingPositionUpdate
 import app.renkan.library.storage.ReadingStateResetException
+import app.renkan.source.SourceFailure
+import app.renkan.source.explanation
 import java.io.IOException
 import kotlin.math.floor
 import kotlinx.coroutines.CancellationException
@@ -45,7 +48,8 @@ import kotlinx.coroutines.withContext
  * What opening a chapter found: its current [revision], the [start] to restore in it, its [pages],
  * and whether it was [completed] in this [generation]. Saves carry the generation and the revision,
  * so the library refuses them once either is out of date. [mode] and [direction] are the layout to
- * show it in, and [atEnd] opens it at its end instead of at [start].
+ * show it in, and [atEnd] opens it at its end instead of at [start]. A chapter [fromSource] has no
+ * file, and its pages take the digest of the first image read of them.
  */
 internal class LoadedChapter(
     val chapterId: ChapterId,
@@ -57,7 +61,11 @@ internal class LoadedChapter(
     val mode: ReadingMode = ReadingMode.Continuous,
     val direction: ReadingDirection = ReadingDirection.TopToBottom,
     val atEnd: Boolean = false,
-)
+    val fromSource: Boolean = false,
+) {
+    /** Whether [page] can be read at all. A file's page without a digest has nothing to be checked against. */
+    fun canRead(page: PageReference): Boolean = page.failure == null && (fromSource || page.contentSha256 != null)
+}
 
 /** The library cannot reach a chapter's file or folder. */
 internal class ChapterUnavailableException(message: String) : IOException(message)
@@ -535,7 +543,7 @@ class ReaderSession internal constructor(
                 stale = true
             }
             completion = ChapterCompletion(loaded.revision.pages.size, loaded.completed).also { completion ->
-                loaded.revision.pages.forEachIndexed { index, page -> if (page.cannotBeShown() != null) completion.onFailed(index, completion.attempt(index)) }
+                loaded.revision.pages.forEachIndexed { index, page -> if (!loaded.canRead(page)) completion.onFailed(index, completion.attempt(index)) }
             }
             aspects = loaded.revision.pages.map { page -> page.shownAspect() }.toTypedArray()
             mode = loaded.mode
@@ -814,7 +822,7 @@ class ReaderSession internal constructor(
             val arrangement = (if (mode == ReadingMode.Continuous) columnArrangement() else screenArrangement()) ?: return
             pages.keys.filter { it !in arrangement.near }.forEach { pages.remove(it)!!.job.cancel() }
             val onShowNeedReading = arrangement.visible.any { index ->
-                chapter.revision.pages[index].cannotBeShown() == null && index !in failures && pages[index]?.read != true
+                chapter.canRead(chapter.revision.pages[index]) && index !in failures && pages[index]?.read != true
             }
             // A check would keep the chapter's reads, or a decoder, from pages on show, so it stops, and the next frame that draws the end checks again.
             if (onShowNeedReading && checks != null) {
@@ -832,7 +840,7 @@ class ReaderSession internal constructor(
             }
             for ((index, placement) in arrangement.near) {
                 val reference = chapter.revision.pages[index]
-                if (replacingPages || reference.cannotBeShown() != null || index in failures) continue
+                if (replacingPages || !chapter.canRead(reference) || index in failures) continue
                 val page = pages.getOrPut(index) { PageWork(index, reference, chapter.pages, completion!!.attempt(index), placement.shape) }
                 page.want(placement)
             }
@@ -845,10 +853,10 @@ class ReaderSession internal constructor(
                 shown.all {
                     it.isDrawnInside(viewWidth, viewHeight) || (mode == ReadingMode.Continuous && it !== shown.last() && it.drawsNoRowsInside(viewHeight))
                 } && visible.all { index ->
-                    chapter.revision.pages[index].cannotBeShown() == null && index !in failures && pages[index]?.showsWhatIsVisible(lastOfChapter = index == last) == true
+                    chapter.canRead(chapter.revision.pages[index]) && index !in failures && pages[index]?.showsWhatIsVisible(lastOfChapter = index == last) == true
                 }
             aroundMayStart.value = mode == ReadingMode.Continuous || visible.all { index ->
-                chapter.revision.pages[index].cannotBeShown() != null || index in failures || pages[index]?.let { it.failure != null || it.showsWhatIsVisible(lastOfChapter = false) } == true
+                !chapter.canRead(chapter.revision.pages[index]) || index in failures || pages[index]?.let { it.failure != null || it.showsWhatIsVisible(lastOfChapter = false) } == true
             }
             state.value = ReaderView.Showing(shown, notice, problem(chapter), ++frame, mode, direction)
         }
@@ -859,7 +867,7 @@ class ReaderSession internal constructor(
         if (stale) return null
         unreachable?.let { return ReaderProblem(it.message, it.actions) }
         val failed = chapter.revision.pages.indices.mapNotNull { index ->
-            (chapter.revision.pages[index].cannotBeShown() ?: failures[index])?.let { index to it }
+            (chapter.unreadable(index) ?: failures[index])?.let { index to it }
         }
         val (first, problem) = failed.firstOrNull() ?: return null
         val message = if (failed.size == 1) "Page ${first + 1}: ${problem.message}" else "${failed.size} pages can't be shown. Page ${first + 1}: ${problem.message}"
@@ -1065,7 +1073,7 @@ class ReaderSession internal constructor(
             bottom = (placement.top + placement.height).toFloat(),
             height = placement.height.toFloat(),
             tiles = page?.shownTiles(placement.height).orEmpty(),
-            failure = (chapter.revision.pages[index].cannotBeShown() ?: failures[index])?.message ?: page?.failure,
+            failure = (chapter.unreadable(index) ?: failures[index])?.message ?: page?.failure,
             left = placement.left.toFloat(),
             width = placement.width?.toFloat(),
         )
@@ -1377,24 +1385,41 @@ class ReaderSession internal constructor(
         }
     }
 
-    private fun PageReference.cannotBeShown(): PageProblem? = when {
-        failure != null -> PageProblem("This page couldn't be read when it was added.", RESCAN)
-        contentSha256 == null -> PageProblem("This page was added before Renkan could check it. Rescan your library to show it.", RESCAN)
-        else -> null
+    private fun LoadedChapter.unreadable(index: Int): PageProblem? = when {
+        canRead(revision.pages[index]) -> null
+        revision.pages[index].failure != null -> PageProblem("This page couldn't be read when it was added.", RESCAN)
+        else -> PageProblem("This page was added before Renkan could check it. Rescan your library to show it.", RESCAN)
     }
 
     private fun describeOpening(failure: Exception): PageProblem = when (failure) {
+        is SourceFailure -> PageProblem(failure.problem.explanation(), RETRY)
         is ChapterUnavailableException, is IOException ->
             PageProblem("Renkan can't open this chapter's file. Rescan your library or relink the chapter.", REACH)
         else -> PageProblem("This chapter can't be opened.", RETRY)
     }
 
     private fun describePage(failure: Exception): PageProblem = when (failure) {
+        is SourceFailure -> PageProblem(failure.problem.explanation(), RETRY)
+        is BudgetExceededException -> PageProblem("This page is too large to show on this device.", RETRY)
+        is PageStorageException -> PageProblem("There isn't enough storage to show this page.", RETRY)
+        else -> if (chapter?.fromSource == true) describeSourcePage(failure) else describeFilePage(failure)
+    }
+
+    private fun describeSourcePage(failure: Exception): PageProblem = when (failure) {
+        is ChapterChangedException -> PageProblem(
+            "This chapter's pages changed at their source. Using the new pages starts it again from its first page.",
+            setOf(ReaderAction.Retry, ReaderAction.UseNewPages),
+        )
+        is PageReadException, is ChapterContainerException -> PageProblem("The source sent a damaged or incomplete page.", RETRY)
+        is PageDecodeException -> PageProblem("This page can't be decoded.", RETRY)
+        is IOException -> PageProblem("The connection to the source broke off.", RETRY)
+        else -> PageProblem("This page can't be shown.", RETRY)
+    }
+
+    private fun describeFilePage(failure: Exception): PageProblem = when (failure) {
         is ChapterChangedException -> PageProblem("This page is missing or changed since it was added. Retry once it's back, or rescan your library to update it.", RETRY + RESCAN)
         is PageReadException -> PageProblem("This page can't be read.", RETRY + RESCAN)
         is PageDecodeException -> PageProblem("This page can't be decoded.", RETRY + RESCAN)
-        is BudgetExceededException -> PageProblem("This page is too large to show on this device.", RETRY)
-        is PageStorageException -> PageProblem("There isn't enough storage to show this page.", RETRY)
         is IOException -> PageProblem("Renkan couldn't read this page.", REACH)
         else -> PageProblem("This page can't be shown.", RETRY)
     }

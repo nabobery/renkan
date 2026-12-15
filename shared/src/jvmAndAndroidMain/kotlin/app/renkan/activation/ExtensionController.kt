@@ -26,6 +26,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -36,6 +37,18 @@ import kotlinx.coroutines.withContext
 
 /** The code of a checked package: its [file] and the classes to start it with. */
 data class PackageCode(val file: Path, val entryClasses: List<String>)
+
+/** The [code] of an active version, checked just now, and whether it [usesRuntime]. */
+class ActiveCode(val code: PackageCode, val usesRuntime: Boolean)
+
+/** Finds the code of extensions in use, to run their sources. */
+fun interface ActivePackages {
+    /**
+     * The code of version [digest] of [packageName], or null unless that is the active version, its
+     * repository is on and its file is whole. Ask just before each use.
+     */
+    suspend fun code(packageName: String, digest: Sha256): ActiveCode?
+}
 
 /** Runs a package's code where it can reach nothing of Renkan's. */
 fun interface PackageTrial {
@@ -69,7 +82,7 @@ class ExtensionController internal constructor(
     fetcher: RepositoryFetcher,
     private val inspector: PackageInspector,
     private val trial: PackageTrial,
-) : Extensions {
+) : Extensions, ActivePackages {
 
     /**
      * Keeps the package files in [directory], which must be private to the app. [allowLoopbackHttp]
@@ -198,6 +211,22 @@ class ExtensionController internal constructor(
                 }
             }
         }.start()
+    }
+
+    override suspend fun code(packageName: String, digest: Sha256): ActiveCode? {
+        state.first { it.loaded }
+        fun isUsable() = synchronized(lock) { ready && records[packageName]?.active?.let { it.digest == digest && it.standing(enabled, damaged) == Standing.Usable } == true }
+        if (!isUsable()) return null
+        val file = files.find(digest)
+        val inspected = file?.let { inspector.inspect(it) }
+        if (file == null || inspected == null) {
+            synchronized(lock) {
+                damaged = damaged + digest
+                render()
+            }
+            return null
+        }
+        return ActiveCode(PackageCode(file, inspected.entryClasses), inspected.usesRuntime).takeIf { isUsable() }
     }
 
     /** Stops every task and waits until none uses the database. Nothing starts afterwards. */

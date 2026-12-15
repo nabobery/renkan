@@ -1,8 +1,6 @@
 package app.renkan.activation
 
-import android.app.Application
 import android.app.Service
-import android.content.Context
 import android.content.Intent
 import android.os.Binder
 import android.os.Build
@@ -10,23 +8,19 @@ import android.os.IBinder
 import android.os.Parcel
 import android.os.ParcelFileDescriptor
 import android.os.Process
+import android.os.RemoteException
 import android.os.SystemClock
-import app.renkan.catalog.CatalogLimits
 import app.renkan.catalog.SourceId
-import dalvik.system.InMemoryDexClassLoader
-import eu.kanade.tachiyomi.network.NetworkHelper
+import app.renkan.source.SourceHost
+import app.renkan.source.SourceProtocol
 import eu.kanade.tachiyomi.source.CatalogueSource
-import eu.kanade.tachiyomi.source.Source
-import eu.kanade.tachiyomi.source.SourceFactory
-import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.lang.reflect.InvocationTargetException
-import java.nio.ByteBuffer
-import java.util.TreeMap
 import java.util.concurrent.atomic.AtomicBoolean
-import java.util.zip.ZipInputStream
 import kotlin.concurrent.thread
-import uy.kohesive.injekt.Injekt
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Whether this is the process Android gives [TrialService]: one with an identity of its own, no
@@ -37,18 +31,26 @@ fun isIsolatedProcess(): Boolean =
 
 /**
  * Starts the code of one package and lets it create its sources, after starting the Runtime it uses
- * when there is one. It must be declared with `android:isolatedProcess="true"` and not exported, and
+ * when there is one, or runs one source of an active package for as long as Renkan asks it for
+ * something. Either uses up the process, which ends afterwards. It must be declared with `android:isolatedProcess="true"` and not exported, and
  * refuses to run anywhere else. It receives only open package files, class names and where to send
- * the answer. The code sees Android's classes and, through [ExtensionLibrary], those extensions are
+ * the answers. The code sees Android's classes and, through [ExtensionLibrary], those extensions are
  * built for. Those are Renkan's too, but nothing here holds anything of the library.
  */
 class TrialService : Service() {
 
-    private val used = AtomicBoolean()
-
     override fun onBind(intent: Intent): IBinder = object : Binder() {
+        private var source: SourceHost? = null
+
         override fun onTransact(code: Int, data: Parcel, reply: Parcel?, flags: Int): Boolean {
-            if (code != TrialProtocol.START || !isIsolatedProcess() || !used.compareAndSet(false, true)) return false
+            if (!isIsolatedProcess()) return false
+            if (code == TrialProtocol.END) Process.killProcess(Process.myPid())
+            source?.let { return it.onTransact(code, data) }
+            if (code != TrialProtocol.START && code != SourceProtocol.OPEN || !used.compareAndSet(false, true)) return false
+            if (code == SourceProtocol.OPEN) {
+                source = SourceHost(applicationContext, data)
+                return true
+            }
             val tried = OpenedCode(data)
             val runtime = if (data.readInt() == 1) OpenedCode(data) else null
             val answer = data.readStrongBinder()
@@ -63,10 +65,8 @@ class TrialService : Service() {
     private fun run(tried: OpenedCode, runtime: OpenedCode?, onRuntimeStarting: (Boolean) -> Unit): TrialReport {
         var registration: RuntimeRegistration? = null
         val outcome = try {
-            Injekt.provide(Application::class.java, ExtensionContext(applicationContext))
-            Injekt.provide(NetworkHelper::class.java, NetworkHelper())
-            // Android's own loader, so the library decides what else of this app is seen.
-            val library = ExtensionLibrary(javaClass.classLoader!!, Context::class.java.classLoader)
+            ExtensionCode.provide(ExtensionContext(applicationContext)) { throw IOException("Renkan makes no requests while it tries an extension.") }
+            val library = ExtensionCode.library()
             if (runtime != null) {
                 onRuntimeStarting(true)
                 start(runtime, library)
@@ -84,59 +84,14 @@ class TrialService : Service() {
         return TrialReport(outcome, registration?.modules.orEmpty(), registration?.lookups.orEmpty())
     }
 
-    private fun start(code: OpenedCode, library: ClassLoader): List<ProvidedSource> {
-        val loader = loaderOf(codeOf(code.file), library)
-        val sources = code.entryClasses.flatMap { name ->
-            val constructor = Class.forName(name, true, loader).getDeclaredConstructor()
-            constructor.isAccessible = true
-            when (val entry = constructor.newInstance()) {
-                is SourceFactory -> entry.createSources()
-                is Source -> listOf(entry)
-                else -> throw IllegalArgumentException("$name is neither a source nor a factory of sources.")
-            }
-        }
-        if (sources.size > CatalogLimits().maxSourcesPerPackage) throw IllegalArgumentException("The package has ${sources.size} sources.")
-        return sources.map { ProvidedSource(SourceId(it.id), it.name, (it as? CatalogueSource)?.lang.orEmpty()) }
-    }
+    private fun start(code: OpenedCode, library: ClassLoader): List<ProvidedSource> =
+        ExtensionCode.start(code, library).map { ProvidedSource(SourceId(it.id), it.name, (it as? CatalogueSource)?.lang.orEmpty()) }
 
     /** Sources look modules up in the background as well, so this waits a moment for the first and for others after it. */
     private fun RuntimeRegistration.awaitLookups() {
         val deadline = SystemClock.elapsedRealtime() + FIRST_LOOKUP_MILLIS
         while (lookups.isEmpty() && SystemClock.elapsedRealtime() < deadline) Thread.sleep(POLL_MILLIS)
         if (lookups.isNotEmpty()) Thread.sleep(SETTLE_MILLIS)
-    }
-
-    private fun codeOf(file: ParcelFileDescriptor): List<ByteBuffer> {
-        val code = TreeMap<Int, ByteBuffer>()
-        var room = MAX_CODE_BYTES
-        ZipInputStream(ParcelFileDescriptor.AutoCloseInputStream(file)).use { zip ->
-            while (true) {
-                val entry = zip.nextEntry ?: break
-                val number = PackageArchive.CODE_FILE.matchEntire(entry.name)?.groupValues?.get(1)?.let { it.ifEmpty { "1" }.toInt() } ?: continue
-                val bytes = zip.readAtMost(room)
-                room -= bytes.size
-                if (code.put(number, ByteBuffer.wrap(bytes)) != null) throw IOException("The package has two files named ${entry.name}.")
-            }
-        }
-        if (code.isEmpty()) throw IOException("The package has no code.")
-        return code.values.toList()
-    }
-
-    private fun ZipInputStream.readAtMost(limit: Int): ByteArray {
-        val bytes = ByteArrayOutputStream()
-        val chunk = ByteArray(64 * 1024)
-        while (true) {
-            val count = read(chunk)
-            if (count == -1) return bytes.toByteArray()
-            if (bytes.size() + count > limit) throw IOException("The package has too much code.")
-            bytes.write(chunk, 0, count)
-        }
-    }
-
-    private fun loaderOf(code: List<ByteBuffer>, library: ClassLoader): ClassLoader = when {
-        code.size == 1 -> InMemoryDexClassLoader(code.single(), library)
-        Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 -> InMemoryDexClassLoader(code.toTypedArray(), library)
-        else -> throw ClassNotFoundException("support for several code files, which needs Android 8.1")
     }
 
     private fun Throwable.toOutcome(): TrialOutcome {
@@ -149,7 +104,9 @@ class TrialService : Service() {
     }
 
     private companion object {
-        const val MAX_CODE_BYTES = 64 * 1024 * 1024
+        /** Of the process, because Android can give another service the process whose code has not ended. */
+        val used = AtomicBoolean()
+
         const val MAX_CAUSES = 20
 
         /** How Android's loader quotes the class it did not find, before it lists where it looked. */
@@ -177,6 +134,23 @@ internal object TrialProtocol {
     private const val ANSWER = IBinder.FIRST_CALL_TRANSACTION + 1
     private const val RUNTIME_STARTING = IBinder.FIRST_CALL_TRANSACTION + 2
 
+    /** Ends the process. Handled on a Binder thread, so code that holds up every other thread ends too. */
+    const val END = IBinder.FIRST_CALL_TRANSACTION + 3
+
+    /** Ends the process of [service], which is unbound already, and waits for that. Unbinding alone may leave it running. */
+    suspend fun end(service: IBinder) {
+        val ended = CompletableDeferred<Unit>()
+        val recipient = IBinder.DeathRecipient { ended.complete(Unit) }
+        try {
+            service.linkToDeath(recipient, 0)
+            send(service, END) {}
+        } catch (_: RemoteException) {
+            return
+        }
+        withTimeoutOrNull(MAX_ENDING) { ended.await() }
+        service.unlinkToDeath(recipient, 0)
+    }
+
     fun start(service: IBinder, tried: OpenedCode, runtime: OpenedCode?, onRuntimeStarting: (Boolean) -> Unit, onAnswer: (TrialReport) -> Unit) = send(service, START) { data ->
         tried.writeTo(data)
         data.writeInt(if (runtime == null) 0 else 1)
@@ -203,7 +177,7 @@ internal object TrialProtocol {
     fun answer(to: IBinder, report: TrialReport) = send(to, ANSWER) { it.writeByteArray(TrialAnswer.encode(report)) }
 
     /** Returns at once unless it [waits], so a service that does not respond holds up no thread of Renkan's. */
-    private fun send(to: IBinder, code: Int, waits: Boolean = false, write: (Parcel) -> Unit) {
+    fun send(to: IBinder, code: Int, waits: Boolean = false, write: (Parcel) -> Unit) {
         val data = Parcel.obtain()
         try {
             write(data)
@@ -212,4 +186,6 @@ internal object TrialProtocol {
             data.recycle()
         }
     }
+
+    private val MAX_ENDING = 5.seconds
 }

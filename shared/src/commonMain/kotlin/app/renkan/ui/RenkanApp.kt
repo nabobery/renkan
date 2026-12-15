@@ -14,10 +14,12 @@ import app.renkan.activation.Extensions
 import app.renkan.catalog.SourceRepositories
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.RepositoryId
+import app.renkan.source.Sources
 
 /**
  * The shared application root that each platform launcher hosts: the library, the chapter open from
- * it, or with [repositories] the extension repositories. With [extensions] their extensions can be installed.
+ * it, or with [repositories] the extension repositories. With [extensions] their extensions can be
+ * installed, and with [sources] read from.
  *
  * [backHandler] lets a platform with a system Back action run the given action while it is enabled.
  */
@@ -27,12 +29,14 @@ fun RenkanApp(
     darkTheme: Boolean = isSystemInDarkTheme(),
     repositories: SourceRepositories? = null,
     extensions: Extensions? = null,
+    sources: Sources? = null,
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
 ) {
     RenkanTheme(darkTheme = darkTheme) {
         val reader = library?.reader?.collectAsState()?.value
         val saved = rememberSaveableStateHolder()
         var showingRepositories by rememberSaveable { mutableStateOf(false) }
+        var showingSources by rememberSaveable { mutableStateOf(false) }
         backHandler(reader != null) { library?.closeChapter() }
         if (library != null && reader != null) {
             val state = library.state.collectAsState().value
@@ -50,17 +54,47 @@ fun RenkanApp(
                         onPreviousChapter = state.adjacentChapter(reader.chapterId, forward = false)?.let { { library.openAdjacentChapter(reader.chapterId, forward = false) } },
                         onNextChapter = state.adjacentChapter(reader.chapterId, forward = true)?.let { { library.openAdjacentChapter(reader.chapterId, forward = true) } },
                         questionOpen = state.question != null,
+                        onUseNewPages = { library.useNewPages(reader.chapterId) },
                     ),
                 )
             }
             state.question?.let { QuestionDialog(it) }
         } else if (repositories != null && showingRepositories) {
             saved.SaveableStateProvider("repositories") { Repositories(repositories, extensions, onBack = { showingRepositories = false }, backHandler) }
+        } else if (sources != null && showingSources) {
+            saved.SaveableStateProvider("sources") { Sources(sources, onBack = { showingSources = false }, backHandler) }
         } else {
             saved.SaveableStateProvider("library") {
-                LibraryScreen(library, onRepositories = if (repositories == null) null else ({ showingRepositories = true }))
+                LibraryScreen(
+                    library,
+                    onRepositories = if (repositories == null) null else ({ showingRepositories = true }),
+                    onSources = if (sources == null) null else ({ showingSources = true }),
+                    onRefresh = sources?.let { it::refresh },
+                )
             }
         }
+    }
+}
+
+/** The sources, what the one being browsed lists, or the chapters of a title chosen there. */
+@Composable
+private fun Sources(sources: Sources, onBack: () -> Unit, backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit) {
+    val saved = rememberSaveableStateHolder()
+    val state = sources.state.collectAsState().value
+    val browsing = state.browsing
+    val opened = browsing?.opened
+    val leave = {
+        when {
+            opened != null -> sources.open(null)
+            browsing != null -> sources.browse(null)
+            else -> onBack()
+        }
+    }
+    backHandler(true, leave)
+    when {
+        opened != null -> SourceTitleScreen(opened, state, sources, leave)
+        browsing != null -> saved.SaveableStateProvider("browse:${browsing.source.value}") { SourceBrowseScreen(browsing, state, sources, leave) }
+        else -> saved.SaveableStateProvider("list") { SourcesScreen(state, sources, leave) }
     }
 }
 

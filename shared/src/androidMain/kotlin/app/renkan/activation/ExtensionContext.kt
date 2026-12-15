@@ -7,12 +7,12 @@ import android.content.SharedPreferences
 import java.util.concurrent.ConcurrentHashMap
 
 /**
- * The application extensions are given in [TrialService]'s process. Their settings last as long as
- * that process, because it has no files.
+ * The application extensions are given in [TrialService]'s process. Their settings start as [given],
+ * by file and key, and last as long as that process, because it has no files.
  */
-internal class ExtensionContext(base: Context) : Application() {
+internal class ExtensionContext(base: Context, given: Map<String, Map<String, String>> = emptyMap()) : Application() {
 
-    private val settings = ConcurrentHashMap<String, SharedPreferences>()
+    private val settings = ConcurrentHashMap<String, SharedPreferences>(given.mapValues { MemorySettings(it.value) })
 
     init {
         attachBaseContext(ContextWrapper(base))
@@ -20,12 +20,12 @@ internal class ExtensionContext(base: Context) : Application() {
 
     override fun getApplicationContext(): Context = this
 
-    override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = settings.getOrPut(name.orEmpty()) { MemorySettings() }
+    override fun getSharedPreferences(name: String?, mode: Int): SharedPreferences = settings.getOrPut(name.orEmpty()) { MemorySettings(emptyMap()) }
 }
 
-private class MemorySettings : SharedPreferences {
+private class MemorySettings(given: Map<String, String>) : SharedPreferences {
 
-    private val values = HashMap<String, Any>()
+    private val values = HashMap<String, Any>(given)
     private val listeners = LinkedHashSet<SharedPreferences.OnSharedPreferenceChangeListener>()
 
     private inline fun <reified T> value(key: String?, default: T): T = synchronized(values) { values[key]?.let { it as T } ?: default }

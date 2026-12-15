@@ -113,6 +113,15 @@ class LocalChapterIndexer(val limits: ChapterIndexLimits = ChapterIndexLimits())
     private fun modifiedAt(path: Path): Instant = Instant.fromEpochMilliseconds(Files.getLastModifiedTime(path).toMillis())
 }
 
+/**
+ * What one pass over a page's bytes found. [sha256] is null when they could not be read to their
+ * end. A page that passed every check has an image, and any other one a [failure].
+ */
+internal class ScannedPage(val sha256: String?, private val failure: PageFailure?, private val image: CheckedImage?) {
+    /** @throws PageReadException when the page failed a check. */
+    fun checked(): CheckedImage = image ?: throw PageReadException(failure!!)
+}
+
 /** Reads entries of one chapter in a single streaming pass each, within one [ReadBudget]. */
 internal class ChapterScan(private val limits: ChapterIndexLimits, private val checkpoint: () -> Unit) {
 
@@ -164,27 +173,37 @@ internal class ChapterScan(private val limits: ChapterIndexLimits, private val c
     }
 
     /**
-     * Streams the page [entry] into [sink] through the checks indexing made, and returns what the
-     * image check found. A PNG must also pass [PngStreamCheck] in the same pass, which indexing does
-     * not apply, and which stops once the image check rejects the page, so that check's failure is
-     * reported. [sink] receives no byte past the entry's recorded size, or past
-     * [ChapterIndexLimits.maxEntryBytes] when it has none.
+     * Streams the page [entry] into [sink] as [scanPage] does, and returns what the image check found.
      *
      * @throws ChapterChangedException when the bytes no longer match [expectedSha256].
      * @throws PageReadException when the page fails a check.
      */
     fun readPage(entry: SourceEntry, source: ChapterSource, expectedSha256: String?, sink: PageSink): CheckedImage {
+        val page = scanPage(entry, source, sink)
+        if (expectedSha256 != null && page.sha256 != null && page.sha256 != expectedSha256) {
+            throw ChapterChangedException("The bytes of ${entry.name} changed since it was indexed.")
+        }
+        return page.checked()
+    }
+
+    /**
+     * Streams the page [entry] into [sink] through the checks indexing made. A PNG must also pass
+     * [PngStreamCheck] in the same pass, which indexing does not apply, and which stops once the
+     * image check rejects the page, so that check's failure is reported. [sink] receives no byte
+     * past the entry's recorded size, or past [ChapterIndexLimits.maxEntryBytes] when it has none.
+     */
+    fun scanPage(entry: SourceEntry, source: ChapterSource, sink: PageSink): ScannedPage {
         val budget = ReadBudget(limits).apply { entry.declaredBytes?.let { admit(entry.name, it) } }
         val check = PageImageCheck(limits)
         PngStreamCheck(limits, checkpoint).use { stream ->
             val content = read(source, entry, budget, keepBytes = false, image = check, unknownSizeLimit = limits.maxEntryBytes.toLong(), sink = sink, stream = stream)
-            if (expectedSha256 != null && content.sha256 != null && content.sha256 != expectedSha256) {
-                throw ChapterChangedException("The bytes of ${entry.name} changed since it was indexed.")
-            }
-            content.failure?.let { throw PageReadException(it) }
+            content.failure?.let { return ScannedPage(content.sha256, it, null) }
             val image = content.image as PageImageResult.Valid
-            if (image.format == ImageFormat.Png && stream.problem() != null) throw PageReadException(DamagedImage)
-            return CheckedImage(image.format, image.width, image.height, content.byteCount, check.wholeImageBytes, image.orientation)
+            if (image.format == ImageFormat.Png && stream.problem() != null) return ScannedPage(content.sha256, DamagedImage, null)
+            return ScannedPage(
+                content.sha256, null,
+                CheckedImage(image.format, image.width, image.height, content.byteCount, check.wholeImageBytes, image.orientation),
+            )
         }
     }
 

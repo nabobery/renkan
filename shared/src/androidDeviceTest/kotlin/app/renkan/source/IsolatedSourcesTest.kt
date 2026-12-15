@@ -1,0 +1,240 @@
+package app.renkan.source
+
+import android.system.Os
+import androidx.test.platform.app.InstrumentationRegistry
+import app.renkan.activation.PackageCode
+import app.renkan.catalog.SourceId
+import app.renkan.library.storage.SourceServer
+import java.io.DataInputStream
+import java.io.File
+import java.net.InetAddress
+import java.net.ServerSocket
+import java.net.Socket
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.concurrent.thread
+import kotlin.test.AfterTest
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNotEquals
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.TimeSource
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+
+/** The real isolated process, with a source from this test's own package and a server in this one. */
+class IsolatedSourcesTest {
+    private val context = InstrumentationRegistry.getInstrumentation().targetContext
+    private val reached = CopyOnWriteArrayList<String>()
+    private val stalled = CompletableDeferred<Unit>()
+
+    /** Completed when the connection of a stalled answer is closed. */
+    private val dropped = CompletableDeferred<Unit>()
+    private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
+    private val large = ByteArray(3_000_000) { (it * 31).toByte() }
+
+    init {
+        thread(isDaemon = true) { while (!server.isClosed) runCatching { server.accept() }.onSuccess { thread(isDaemon = true) { runCatching { serve(it) } } } }
+    }
+
+    private fun serve(connection: Socket) = connection.use {
+        val lines = it.getInputStream().bufferedReader().lineSequence().takeWhile(String::isNotEmpty).toList()
+        reached += lines.joinToString("\n")
+        val out = it.getOutputStream()
+        when (lines.first().split(' ')[1]) {
+            "/silent" -> { stalled.complete(Unit); Thread.sleep(60_000) }
+            "/stall" -> {
+                out.write("HTTP/1.1 200 OK\r\nContent-Length: ${large.size}\r\n\r\n".encodeToByteArray())
+                out.write(large, 0, STALLED_AFTER)
+                out.flush()
+                stalled.complete(Unit)
+                runCatching { it.getInputStream().read() }
+                dropped.complete(Unit)
+            }
+            "/large" -> { out.write("HTTP/1.1 200 OK\r\nContent-Length: ${large.size}\r\nConnection: close\r\n\r\n".encodeToByteArray()); out.write(large) }
+            "/denied" -> out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encodeToByteArray())
+            else -> out.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".encodeToByteArray())
+        }
+    }
+
+    @AfterTest
+    fun stop() = server.close()
+
+    private val sources = IsolatedSources(context, allowLoopbackHttp = true)
+
+    private fun start(key: String = "secret") = "http://127.0.0.1:${server.localPort}".let { address ->
+        SourceStart(
+            PackageCode(File(context.packageCodePath).toPath(), listOf(FixtureSource::class.java.name)), SourceId(FixtureSource.ID),
+            mapOf("server" to address), SourceAccess(SourceServer.parse(address)!!, "X-API-Key", key),
+        )
+    }
+
+    private fun <T> running(sources: IsolatedSources = this.sources, block: suspend CoroutineScope.(RunningSource) -> T): T = runBlocking {
+        withTimeout(60.seconds) {
+            val source = sources.start(start())
+            try { block(source) } finally { source.end() }
+        }
+    }
+
+    private suspend fun RunningSource.say(text: String) = titles(SourceQuery.Search(text), 1).titles.single().title
+
+    @Test
+    fun answersCrossTheProcessAndRequestsCarryRenkansKey() = running { source ->
+        assertEquals("popular 3", source.titles(SourceQuery.Popular, 3).titles.single().title)
+        assertEquals(listOf("1", "2"), source.chapters(ListedTitle("/t", "T")).chapters.map { it.name })
+        assertEquals("ok", source.say("/plain"))
+        assertTrue("X-API-Key: secret" in reached.single().lines())
+        assertEquals(SourceProblem.Unsupported, assertFailsWith<SourceFailure> { source.titles(SourceQuery.Latest, 1) }.problem)
+        assertEquals("as asked", assertFailsWith<SourceFailure> { source.say("throw") }.detail)
+    }
+
+    @Test
+    fun codeRunsInAnIsolatedProcessWithoutANetwork() = running { source ->
+        assertTrue(source.say("uid").toInt() % 100_000 in 90_000..99_999)
+        assertNotEquals("connected", source.say("connect"))
+        assertTrue(reached.isEmpty())
+    }
+
+    @Test
+    fun everySourceGetsAProcessNothingRanInBefore() {
+        val (first, kept) = running { it.say("kept"); it.say("pid") to it.say("kept") }
+        assertEquals("1", kept)
+        val (second, fresh) = running { it.say("pid") to it.say("kept") }
+        assertNotEquals(first, second)
+        assertEquals("0", fresh)
+    }
+
+    @Test
+    fun largeImageArrivesWholeAndARefusedOneSaysWhy() = running { source ->
+        val page = SourcePage(0, "", "http://127.0.0.1:${server.localPort}/large")
+        val image = source.image(page)
+        assertEquals(large.size.toLong(), image.byteCount)
+        assertContentEquals(large, withContext(Dispatchers.IO) { image.bytes.use { it.readBytes() } })
+        val refused = assertFailsWith<SourceFailure> { source.image(page.copy(imageUrl = "http://127.0.0.1:${server.localPort}/denied")) }
+        assertEquals(SourceProblem.NotPermitted, refused.problem)
+    }
+
+    @Test
+    fun cancellingReleasesACallWhoseServerIsSilent() = running { source ->
+        val call = async(Dispatchers.Default) { source.say("/silent") }
+        stalled.await()
+        assertPrompt { call.cancelAndJoin() }
+        assertEquals("ok", source.say("/plain"))
+    }
+
+    @Test
+    fun closingReleasesAReadOfAnImageThatStalls() = running { source ->
+        val image = source.image(SourcePage(0, "", "http://127.0.0.1:${server.localPort}/stall"))
+        // With all of it read, the extension waits for the server and would not notice a closed line.
+        withContext(Dispatchers.IO) { DataInputStream(image.bytes).readFully(ByteArray(STALLED_AFTER)) }
+        val reading = async(Dispatchers.IO) { runCatching { image.bytes.read() } }
+        assertPrompt {
+            image.bytes.close()
+            assertTrue(reading.await().isFailure)
+            dropped.await()
+        }
+        assertEquals("ok", source.say("/plain"))
+    }
+
+    @Test
+    fun imageThatStallsEndsWithItsCall() = running(IsolatedSources(context, allowLoopbackHttp = true, callTimeout = 2.seconds)) { source ->
+        val image = source.image(SourcePage(0, "", "http://127.0.0.1:${server.localPort}/stall"))
+        withTimeout(5.seconds) {
+            val failure = withContext(Dispatchers.IO) { assertFailsWith<SourceFailure> { image.bytes.readBytes() } }
+            assertEquals(SourceProblem.TimedOut, failure.problem)
+            dropped.await()
+        }
+        image.bytes.close()
+        assertTrue(source.ended)
+    }
+
+    @Test
+    fun answersTheSourceNeverReadsDoNotHoldUpItsLaterRequests() = running(IsolatedSources(context, allowLoopbackHttp = true, requestTimeout = 3.seconds)) { source ->
+        assertEquals("${FixtureSource.HOARDED}", source.say("hoard"))
+        assertFailsWith<SourceFailure> { source.say("/plain") }
+        // Nothing here can see the first of them end.
+        var answer: String? = null
+        while (answer == null) answer = try { source.say("/plain") } catch (_: SourceFailure) { null.also { delay(100) } }
+        assertEquals("ok", answer)
+    }
+
+    @Test
+    fun codeThatNeverReturnsHoldsUpNeitherTheCallerNorTheNextSource() {
+        running { source ->
+            val call = async(Dispatchers.Default) { source.say("spin") }
+            assertEquals("popular 1", source.titles(SourceQuery.Popular, 1).titles.single().title)
+            assertPrompt { call.cancelAndJoin() }
+        }
+        assertEquals("0", running { it.say("kept") })
+    }
+
+    @Test
+    fun startGivenUpAtAnyPointLeavesNothingBehind() {
+        for (after in listOf(0, 5, 20, 60, 150, 400)) {
+            runBlocking {
+                val starting = launch(Dispatchers.Default) {
+                    val source = sources.start(start())
+                    try {
+                        source.say("kept")
+                        awaitCancellation()
+                    } finally {
+                        source.end()
+                    }
+                }
+                delay(after.milliseconds)
+                assertPrompt { starting.cancelAndJoin() }
+            }
+            running { source ->
+                assertEquals("0", source.say("kept"), "after $after ms")
+                assertEquals("ok", source.say("/plain"))
+            }
+        }
+    }
+
+    @Test
+    fun sourceThatDoesNotAnswerInTimeIsNotUsedAgain() = running(IsolatedSources(context, allowLoopbackHttp = true, callTimeout = 1.seconds)) { source ->
+        assertEquals(SourceProblem.TimedOut, assertFailsWith<SourceFailure> { source.say("spin") }.problem)
+        assertTrue(source.ended)
+        assertFailsWith<SourceFailure> { source.say("/plain") }
+        assertTrue(reached.isEmpty())
+    }
+
+    @Test
+    fun startsThatFailKeepNothingOpen(): Unit = runBlocking {
+        val unknown = start().let { SourceStart(it.code, SourceId(1), it.settings, it.access) }
+        fun sockets() = File("/proc/self/fd").listFiles()!!.count { file -> runCatching { Os.readlink(file.path) }.getOrNull()?.startsWith("socket:") == true }
+        assertFailsWith<SourceFailure> { sources.start(unknown) }
+        val before = sockets()
+        repeat(STARTS) { assertFailsWith<SourceFailure> { sources.start(unknown) } }
+        assertTrue(sockets() < before + STARTS, "$before sockets were open, now ${sockets()}.")
+    }
+
+    @Test
+    fun codeThatEndsItsProcessFailsTheCallAndEndsTheSource() = running { source ->
+        assertEquals(SourceProblem.Failed, assertFailsWith<SourceFailure> { source.say("die") }.problem)
+        assertTrue(source.ended)
+    }
+
+    private suspend fun assertPrompt(block: suspend () -> Unit) {
+        val started = TimeSource.Monotonic.markNow()
+        block()
+        assertTrue(started.elapsedNow() < 3.seconds, "It took ${started.elapsedNow()}.")
+    }
+
+    private companion object {
+        const val STALLED_AFTER = 500_000
+        const val STARTS = 4
+    }
+}

@@ -115,6 +115,7 @@ class ReaderLibraryActions(
     val onPreviousChapter: (() -> Unit)? = null,
     val onNextChapter: (() -> Unit)? = null,
     val questionOpen: Boolean = false,
+    val onUseNewPages: () -> Unit = {},
 )
 
 /**
@@ -220,6 +221,7 @@ private fun Actions(actions: Set<ReaderAction>, retry: () -> Unit, library: Read
     val color = if (inverse) MaterialTheme.colorScheme.inversePrimary else MaterialTheme.colorScheme.primary
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (ReaderAction.Retry in actions) TextButton(onClick = retry) { Text("Retry", color = color) }
+        if (library != null && ReaderAction.UseNewPages in actions) TextButton(onClick = library.onUseNewPages) { Text("Use new pages", color = color) }
         if (library != null && ReaderAction.Rescan in actions) {
             TextButton(onClick = library.onRescan, enabled = library.enabled) { Text("Rescan", color = if (library.enabled) color else color.copy(alpha = 0.5f)) }
         }

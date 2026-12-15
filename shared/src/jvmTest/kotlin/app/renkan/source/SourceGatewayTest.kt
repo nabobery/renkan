@@ -1,0 +1,344 @@
+package app.renkan.source
+
+import app.renkan.activation.ActiveCode
+import app.renkan.activation.ActivePackages
+import app.renkan.library.index.ByteArraySink
+import app.renkan.library.index.ChapterChangedException
+import app.renkan.library.index.ChapterPages
+import app.renkan.library.index.TestImages
+import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.ManifestRevision
+import app.renkan.library.storage.RemoteAddOutcome
+import app.renkan.library.storage.SourceInstanceId
+import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.withLibrary
+import app.renkan.source.SourceFixture.KOMGA
+import app.renkan.source.SourceFixture.addSource
+import app.renkan.source.SourceFixture.approveExtension
+import app.renkan.source.SourceFixture.sourceIds
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertNotEquals
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+
+/** Asks scripted sources through the real library database and session sharing. */
+class SourceGatewayTest {
+    private val title = ListedTitle("/series/1", "Seed")
+    private val images = listOf(TestImages.png(30, 40), TestImages.png(40, 30), TestImages.png(50, 50))
+
+    private inner class Fixture(val db: LibraryDatabase, scope: CoroutineScope) {
+        val server = ScriptedServer().apply {
+            titles = { _, _ -> ListedTitles(listOf(title), hasMore = true) }
+            chapters = { ListedChapters("Seed", listOf(ListedChapter("/b/1", "1 - One", 1f, null), ListedChapter("/b/2", " ", 2.5f, "Group"))) }
+            pages = { List(images.size) { SourcePage(it, "https://library.example/p$it?token=${listings.incrementAndGet()}", null) } }
+            image = { images[it.index] }
+        }
+        val listings = AtomicInteger()
+        val runner = FakeRunner { server }
+        val secrets = FakeSecrets()
+
+        @Volatile var code: ActiveCode? = SourceFixture.code()
+        val sessions = SourceSessions(runner, scope)
+        /** How often the gateway turned to the library. */
+        val lookups = MutableStateFlow(0)
+        val gateway = SourceGateway({ lookups.update { it + 1 }; db }, sessions, { ActivePackages { _, _ -> code } }, secrets)
+
+        suspend fun source(id: Int = 0, packageName: String = KOMGA): SourceInstanceId =
+            db.addSource(sourceIds[id], packageName).also { secrets.kept[it] = "key-$id" }
+
+        suspend fun turnOffAndOn(source: SourceInstanceId) {
+            db.write { it.remote.setSourceEnabled(source, false) }
+            db.write { it.remote.setSourceEnabled(source, true) }
+        }
+
+        suspend fun revision(chapter: ChapterId): ManifestRevision? = db.read { it.manifestRevisions(chapter).lastOrNull() }
+
+        suspend fun ChapterPages.bytes(chapter: ChapterId, index: Int): ByteArray =
+            ByteArraySink().also { read(revision(chapter)!!.pages[index], it) }.bytes()
+
+        suspend fun opened(source: SourceInstanceId): ChapterId = gateway.keepForReading(gateway.chapters(source, title), "/b/1")
+    }
+
+    private fun gatewayTest(body: suspend Fixture.() -> Unit) = libraryTest { path ->
+        withLibrary(path) { db ->
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            try {
+                Fixture(db, scope).body()
+            } finally {
+                scope.cancel()
+            }
+        }
+    }
+
+    private suspend fun assertProblem(problem: SourceProblem, block: suspend () -> Unit) =
+        assertEquals(problem, assertFailsWith<SourceFailure> { block() }.problem)
+
+    @Test
+    fun sourceIsAskedWithoutItsKeyAndTheAnswerIsNotStored() = gatewayTest {
+        val source = source()
+        val asked = CompletableDeferred<Pair<SourceQuery, Int>>()
+        server.titles = { query, page -> ListedTitles(listOf(title), hasMore = false).also { asked.complete(query to page) } }
+
+        assertEquals(ListedTitles(listOf(title), hasMore = false), gateway.titles(source, SourceQuery.Search("seed"), 2))
+
+        assertEquals(SourceQuery.Search("seed") to 2, asked.await())
+        val start = runner.started.single().start
+        assertEquals(mapOf("Address" to "https://library.example/komga", "API key" to ServerSignIn.PLACEHOLDER), start.settings)
+        assertEquals("key-0", start.access.secret)
+        assertEquals(sourceIds[0], start.sourceId)
+        assertEquals(emptyList(), db.read { it.series() })
+    }
+
+    @Test
+    fun sourceThatMayOrCannotRunIsNamedAndNotStarted() = gatewayTest {
+        val source = source()
+        code = null
+        assertProblem(SourceProblem.Unavailable) { gateway.titles(source, SourceQuery.Popular, 1) }
+        code = SourceFixture.code(usesRuntime = true)
+        assertProblem(SourceProblem.Unsupported) { gateway.titles(source, SourceQuery.Popular, 1) }
+        code = SourceFixture.code()
+        secrets.kept.clear()
+        assertProblem(SourceProblem.SignInNeeded) { gateway.titles(source, SourceQuery.Popular, 1) }
+        db.write { it.remote.setSourceEnabled(source, false) }
+        assertProblem(SourceProblem.Unavailable) { gateway.titles(source, SourceQuery.Popular, 1) }
+        val unknown = source(packageName = "app.example.unknown")
+        assertProblem(SourceProblem.Unsupported) { gateway.titles(unknown, SourceQuery.Popular, 1) }
+        assertEquals(0, runner.started.size)
+    }
+
+    @Test
+    fun answerThatComesAfterThePermissionEndedIsDropped() = gatewayTest {
+        val source = source()
+        val chapter = opened(source)
+        val asked = CompletableDeferred<Unit>()
+        val answer = CompletableDeferred<Unit>()
+        server.pages = {
+            asked.complete(Unit)
+            answer.await()
+            listOf(SourcePage(0, "/p", null))
+        }
+        val opening = scopeAsync { runCatching { gateway.open(chapter) } }
+        withTimeout(10_000) { asked.await() }
+        turnOffAndOn(source)
+        answer.complete(Unit)
+
+        assertEquals(SourceProblem.Unavailable, (withTimeout(10_000) { opening.await() }.exceptionOrNull() as SourceFailure).problem)
+        assertNull(revision(chapter))
+    }
+
+    private fun <T> scopeAsync(block: suspend () -> T) = CoroutineScope(Dispatchers.Default).async { block() }
+
+    @Test
+    fun chapterOpenedFromABrowsedTitleIsStoredWithoutBeingAddedAndKeepsItsIdentityWhenAdded() = gatewayTest {
+        val source = source()
+        val listing = gateway.chapters(source, title)
+        val chapter = gateway.keepForReading(listing, "/b/2")
+        val edition = db.read { it.remote.remoteEditionOf(chapter) }!!
+        assertTrue(db.read { !it.edition(edition)!!.added })
+        assertEquals(listOf("1 - One", null), db.read { reader -> reader.remote.remoteChapters(edition).map { it.name } })
+        assertEquals(listOf("1" to null, "2.5" to "Group"), db.read { reader -> reader.chapters(edition).map { it.number to it.translation } })
+
+        val added = gateway.add(listing, allowSameTitle = false)
+        assertEquals(edition, added.editionId)
+        assertEquals(RemoteAddOutcome.Added, added.outcome)
+        assertEquals(chapter, gateway.keepForReading(listing, "/b/2"))
+    }
+
+    @Test
+    fun titleStoredBeforeIsAskedForAgainWhenItLacksTheChapter() = gatewayTest {
+        val source = source()
+        val before = opened(source)
+        server.chapters = { ListedChapters("Seed", listOf(ListedChapter("/b/1", "1", 1f, null), ListedChapter("/b/3", "3", 3f, null))) }
+        val fresh = gateway.chapters(source, title)
+        val third = gateway.keepForReading(fresh, "/b/3")
+        assertEquals(db.read { it.remote.remoteEditionOf(before) }, db.read { it.remote.remoteEditionOf(third) })
+        assertProblem(SourceProblem.NotFound) { gateway.keepForReading(fresh, "/b/9") }
+    }
+
+    @Test
+    fun anotherEditionWithTheTitleIsAddedOnlyWhenThePersonSaysSo() = gatewayTest {
+        val (one, two) = listOf(source(0), source(1))
+        gateway.add(gateway.chapters(one, title), allowSameTitle = false)
+        val other = gateway.chapters(two, title)
+        assertFailsWith<SameTitleException> { gateway.add(other, allowSameTitle = false) }
+        assertEquals(1, db.read { it.series() }.size)
+        assertEquals(RemoteAddOutcome.Added, gateway.add(other, allowSameTitle = true).outcome)
+        // The edition itself is no other one.
+        assertEquals(RemoteAddOutcome.AlreadyInLibrary, gateway.add(gateway.chapters(one, title), allowSameTitle = true).outcome)
+    }
+
+    @Test
+    fun refreshCountsNewChaptersAndAnUnusableListingChangesNothing() = gatewayTest {
+        val source = source()
+        val edition = gateway.add(gateway.chapters(source, title), allowSameTitle = false).editionId
+        val listed = server.chapters
+        server.chapters = { listing -> listed(listing).let { it.copy(chapters = it.chapters + ListedChapter("/b/3", "3", 3f, null)) } }
+        assertEquals(1, gateway.refresh(edition))
+        val stored = db.read { it.remote.remoteChapters(edition) }
+        assertEquals(3, stored.size)
+
+        for (bad in listOf("/b/1", " ", "a\u0000b")) {
+            server.chapters = { listing -> listed(listing).let { it.copy(chapters = it.chapters + ListedChapter(bad, "x", 9f, null)) } }
+            assertProblem(SourceProblem.Failed) { gateway.refresh(edition) }
+        }
+        assertEquals(stored, db.read { it.remote.remoteChapters(edition) })
+    }
+
+    @Test
+    fun pagesAreListedOnceKeepTheirFirstDigestsAndOpenAgainWithoutTheSource() = gatewayTest {
+        val source = source()
+        val chapter = opened(source)
+        val pages = gateway.open(chapter)
+        images.forEachIndexed { index, image -> assertContentEquals(image, pages.bytes(chapter, index)) }
+        assertEquals(images.size, listings.get())
+        val stored = revision(chapter)!!
+        assertTrue(stored.pages.all { it.contentSha256 != null && it.size != null })
+        assertTrue(stored.pages.none { "token" in it.entryName })
+
+        server.pages = { throw SourceFailure(SourceProblem.Unreachable) }
+        val offline = gateway.open(chapter)
+        assertProblem(SourceProblem.Unreachable) { offline.bytes(chapter, 1) }
+        server.pages = { List(images.size) { SourcePage(it, "/p", null) } }
+        assertContentEquals(images[1], offline.bytes(chapter, 1))
+        assertEquals(stored, revision(chapter))
+    }
+
+    @Test
+    fun changedImageOrPageCountIsRefusedUntilThePersonReplacesThePages() = gatewayTest {
+        val source = source()
+        val chapter = opened(source)
+        gateway.open(chapter).bytes(chapter, 0)
+        val first = revision(chapter)!!
+
+        server.image = { images[2] }
+        assertFailsWith<ChapterChangedException> { gateway.open(chapter).bytes(chapter, 0) }
+        server.pages = { listOf(SourcePage(0, "/p", null)) }
+        assertFailsWith<ChapterChangedException> { gateway.open(chapter).bytes(chapter, 1) }
+        assertEquals(first, revision(chapter))
+
+        val replaced = gateway.open(chapter, replacing = first.id)
+        assertContentEquals(images[2], replaced.bytes(chapter, 0))
+        assertEquals(listOf(2, 1), revision(chapter)!!.let { listOf(it.revision, it.pages.size) })
+        assertNotEquals(first.pages[0].contentSha256, revision(chapter)!!.pages[0].contentSha256)
+    }
+
+    @Test
+    fun openingFromBeforeTheSourceWasConnectedAgainReadsAndEstablishesNothingMore() = gatewayTest {
+        val source = source()
+        val chapter = opened(source)
+        val pages = gateway.open(chapter)
+        turnOffAndOn(source)
+        assertProblem(SourceProblem.Unavailable) { pages.bytes(chapter, 0) }
+        assertNull(revision(chapter)!!.pages[0].contentSha256)
+        assertContentEquals(images[0], gateway.open(chapter).bytes(chapter, 0))
+
+        // The permission ends while the image is on its way.
+        val late = gateway.open(chapter)
+        server.image = {
+            turnOffAndOn(source)
+            images[it.index]
+        }
+        assertProblem(SourceProblem.Unavailable) { late.bytes(chapter, 1) }
+        assertNull(revision(chapter)!!.pages[1].contentSha256)
+
+        // A page whose digest is known needs the permission just the same.
+        server.image = { images[it.index] }
+        val established = gateway.open(chapter)
+        server.image = {
+            turnOffAndOn(source)
+            images[it.index]
+        }
+        assertProblem(SourceProblem.Unavailable) { established.bytes(chapter, 0) }
+    }
+
+    @Test
+    fun sourceTurnedOffWhileItWaitsForAnotherOneIsNotStarted() = gatewayTest {
+        val (one, two) = listOf(source(0), source(1))
+        val asked = CompletableDeferred<Unit>()
+        val answer = CompletableDeferred<Unit>()
+        server.titles = { _, _ ->
+            asked.complete(Unit)
+            answer.await()
+            ListedTitles(emptyList(), hasMore = false)
+        }
+        val first = scopeAsync { gateway.titles(one, SourceQuery.Popular, 1) }
+        withTimeout(10_000) { asked.await() }
+        val before = lookups.value
+        val waiting = scopeAsync { runCatching { gateway.titles(two, SourceQuery.Popular, 1) } }
+        withTimeout(10_000) { lookups.first { it > before } }
+        db.write { it.remote.setSourceEnabled(two, false) }
+        gateway.endWhatIsNotPermitted()
+        answer.complete(Unit)
+        withTimeout(10_000) { first.await() }
+
+        assertEquals(SourceProblem.Unavailable, (withTimeout(10_000) { waiting.await() }.exceptionOrNull() as SourceFailure).problem)
+        assertEquals(1, runner.started.size)
+    }
+
+    @Test
+    fun twoInstancesWithTheSameKeysStaySeparateAndTakeTurns() = gatewayTest {
+        val sources = listOf(source(0), source(1))
+        val chapters = sources.map { opened(it) }
+        assertEquals(2, chapters.toSet().size)
+        gateway.open(chapters[0]).bytes(chapters[0], 0)
+        assertNull(revision(chapters[1]))
+        gateway.open(chapters[1]).bytes(chapters[1], 1)
+        assertEquals(listOf(true, false, false), revision(chapters[0])!!.pages.map { it.contentSha256 != null })
+        assertEquals(listOf(false, true, false), revision(chapters[1])!!.pages.map { it.contentSha256 != null })
+        assertEquals(setOf("key-0", "key-1"), runner.started.map { it.start.access.secret }.toSet())
+    }
+
+    @Test
+    fun newKeyIsUsedFromTheNextRequestOn() = gatewayTest {
+        val source = source()
+        gateway.titles(source, SourceQuery.Popular, 1)
+        gateway.changeSecret(source, "another")
+        gateway.titles(source, SourceQuery.Popular, 1)
+        assertEquals(listOf("key-0", "another"), runner.started.map { it.start.access.secret })
+    }
+
+    @Test
+    fun sourceThatIsNoLongerPermittedEndsAndOneThatIsStays() = gatewayTest {
+        val source = source()
+        gateway.titles(source, SourceQuery.Popular, 1)
+        gateway.endWhatIsNotPermitted()
+        assertTrue(runner.started.single().alive)
+        db.write { it.approveExtension(versionCode = 2) }
+        gateway.endWhatIsNotPermitted()
+        assertTrue(!runner.started.single().alive)
+    }
+
+    @Test
+    fun cancelledRequestGivesTheSourceBack() = gatewayTest {
+        val (one, two) = listOf(source(0), source(1))
+        val asked = CompletableDeferred<Unit>()
+        server.titles = { _, _ ->
+            asked.complete(Unit)
+            awaitCancellation()
+        }
+        val stalled = CoroutineScope(Dispatchers.Default).launch { gateway.titles(one, SourceQuery.Popular, 1) }
+        withTimeout(10_000) { asked.await() }
+        stalled.cancelAndJoin()
+        server.titles = { _, _ -> ListedTitles(emptyList(), false) }
+        withTimeout(10_000) { gateway.titles(two, SourceQuery.Popular, 1) }
+        assertEquals(2, runner.started.size)
+    }
+}

@@ -46,6 +46,8 @@ interface LocalLibrary {
      * while a chapter is open or when this platform cannot show pages. A chapter from a source also
      * opens when its edition was never added or is removed, which neither adds nor restores it. The
      * library looks such a chapter up first, and the next call that opens or closes a chapter ends that.
+     * A chapter whose pages are not known yet opens when [LibraryState.canOpen] it, and the reader
+     * asks its source for them.
      */
     fun openChapter(chapterId: ChapterId)
 
@@ -60,6 +62,12 @@ interface LocalLibrary {
      * for a chapter that was already left changes nothing.
      */
     fun openAdjacentChapter(from: ChapterId, forward: Boolean)
+
+    /**
+     * Reads the open chapter [chapterId] again with the pages its source has now, from its first page,
+     * and keeps the earlier set. Does nothing unless it is open and shows pages from a source.
+     */
+    fun useNewPages(chapterId: ChapterId)
 
     fun setFavorite(editionId: EditionId, favorite: Boolean)
 
@@ -122,7 +130,8 @@ interface LocalLibrary {
  * each other and take marks like those of [editions]. [history] lists chapters of [editions], and
  * of editions from a source that were read and never added, by when they were last read, the most
  * recent first: at least the [HISTORY_LENGTH] most recent, and the [HISTORY_LENGTH] most recent
- * outside hidden categories. [historyFor] chooses those shown.
+ * outside hidden categories. [historyFor] chooses those shown. [readsSources] says whether chapters
+ * from a source can be requested here.
  */
 data class LibraryState(
     val loaded: Boolean = false,
@@ -137,16 +146,20 @@ data class LibraryState(
     val undoableRemoval: EditionId? = null,
     val savingEditionChange: Boolean = false,
     val unlisted: LibraryEdition? = null,
+    val readsSources: Boolean = false,
 ) {
     /** Whether adding, [LocalLibrary.rescan] or [LocalLibrary.relink] can start now. Asked for otherwise, they are ignored. */
     val canStartAction: Boolean get() = writable && activity == null && !savingEditionChange
 
-    /** The chapter after [chapterId] in its edition when [forward], or the one before it, or null when there is none or its pages are not known. */
+    /** The chapter after [chapterId] in its edition when [forward], or the one before it, or null when there is none or it cannot be opened. */
     fun adjacentChapter(chapterId: ChapterId, forward: Boolean): LibraryChapter? {
-        val chapters = editionOf(chapterId)?.chapters ?: return null
-        val index = chapters.indexOfFirst { it.id == chapterId }
-        return chapters.getOrNull(if (forward) index + 1 else index - 1)?.takeIf { it.revision != null }
+        val edition = editionOf(chapterId) ?: return null
+        val index = edition.chapters.indexOfFirst { it.id == chapterId }
+        return edition.chapters.getOrNull(if (forward) index + 1 else index - 1)?.takeIf { canOpen(edition, it) }
     }
+
+    /** Whether [chapter] of [edition] has known pages, or a source that can be asked for them. */
+    fun canOpen(edition: LibraryEdition, chapter: LibraryChapter): Boolean = chapter.revision != null || (readsSources && edition.fromSource)
 
     /** The edition of [chapterId] in [editions] or [unlisted], or null for another one. */
     fun editionOf(chapterId: ChapterId): LibraryEdition? =
@@ -160,8 +173,8 @@ data class LibraryState(
 
 /**
  * [categories] are those the edition belongs to. [removedAt] is set for an edition in
- * [LibraryState.removed]. [chapters] are in the order they are read in. [fromSource] says it was added
- * from a source and has no files on this device.
+ * [LibraryState.removed]. [chapters] are in the order they are read in. [sourceName] is the source
+ * it was added from, or null for one made from files on this device.
  */
 data class LibraryEdition(
     val id: EditionId,
@@ -171,8 +184,10 @@ data class LibraryEdition(
     val favorite: Boolean = false,
     val categories: Set<CategoryId> = emptySet(),
     val removedAt: Instant? = null,
-    val fromSource: Boolean = false,
-)
+    val sourceName: String? = null,
+) {
+    val fromSource: Boolean get() = sourceName != null
+}
 
 /**
  * [failedPages] counts pages of the current revision that cannot be shown. [read] says the chapter
@@ -225,7 +240,7 @@ enum class ChapterAvailability {
      */
     Unverified,
 
-    /** Listed by its source, with pages this library does not know yet, so it cannot be read or marked. */
+    /** Listed by its source, with pages this library does not know until it is opened, so it cannot be marked. */
     Unresolved,
 }
 

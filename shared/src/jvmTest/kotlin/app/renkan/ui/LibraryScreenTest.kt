@@ -15,6 +15,7 @@ import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
@@ -109,6 +110,10 @@ class LibraryScreenTest {
             calls += "${if (forward) "next" else "previous"} ${from.value}"
             val chapter = state.value.adjacentChapter(from, forward) ?: return
             reader.value = FakeReader(chapter.title, chapterId = chapter.id)
+        }
+
+        override fun useNewPages(chapterId: ChapterId) {
+            calls += "new pages ${chapterId.value}"
         }
 
         override fun setFavorite(editionId: EditionId, favorite: Boolean) {
@@ -259,10 +264,11 @@ class LibraryScreenTest {
     @Test
     fun chapterWithoutPagesOffersABookmarkAndNoReading() {
         val unresolved = standard.chapters[0].copy(pageCount = 0, availability = ChapterAvailability.Unresolved, revision = null)
-        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard.copy(chapters = listOf(unresolved), fromSource = true))))
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard.copy(chapters = listOf(unresolved), sourceName = "Komga"))))
         runComposeUiTest {
             setContent { RenkanApp(library = library, darkTheme = false) }
 
+            onNodeWithText("From Komga").assertIsDisplayed()
             onNode(hasText("Ch. 41") and hasText("Pages not loaded")).assertIsDisplayed()
             onAllNodes(hasText("Ch. 41") and hasClickAction()).assertCountEquals(0)
             onNodeWithContentDescription("More actions for Ch. 41 in Standard").performClick()
@@ -270,6 +276,22 @@ class LibraryScreenTest {
             onNodeWithText("Bookmark").performClick()
         }
         assertEquals(listOf("bookmark c1 true"), library.calls)
+    }
+
+    @Test
+    fun chaptersOfALongTitleAreLaidOutOnlyAsTheyAreReached() {
+        val chapters = List(3_000) { LibraryChapter(ChapterId("n$it"), "Part $it", pageCount = 0, failedPages = 0, ChapterAvailability.Unresolved, revision = null) }
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard.copy(chapters = chapters, sourceName = "Komga"), collector)))
+        runComposeUiTest {
+            setContent { Box(Modifier.size(400.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
+
+            onNodeWithText("Part 0").assertIsDisplayed()
+            onAllNodesWithText("Part 2999").assertCountEquals(0)
+            onNode(hasScrollToNodeAction()).performScrollToIndex(2 + chapters.size)
+            onNodeWithText("Part 2999").assertIsDisplayed()
+            onAllNodesWithText("Part 0").assertCountEquals(0)
+            onNode(isHeading() and hasText("Collector")).assertIsDisplayed()
+        }
     }
 
     @Test
@@ -314,7 +336,7 @@ class LibraryScreenTest {
 
     @Test
     fun emptyLibraryStillOpensAndLeavesChaptersReadWithoutAddingTheirTitle() {
-        val unadded = standard.copy(fromSource = true)
+        val unadded = standard.copy(sourceName = "Komga")
         for ((width, tabs) in listOf(400.dp to true, 1000.dp to false)) {
             val library = FakeLibrary(LibraryState(loaded = true, history = listOf(entry("c2", unadded, "Ch. 42", minutesAgo = 5))), unlisted = unadded)
             runComposeUiTest {
@@ -486,7 +508,7 @@ class LibraryScreenTest {
 
     @Test
     fun removedListPromisesFilesOnlyForEditionsThatHaveThem() {
-        val remote = collector.copy(fromSource = true)
+        val remote = collector.copy(sourceName = "Komga")
         val local = "Files stay on this device. Renkan keeps access to them and their reading data, so you can restore these editions."
         val expected = mapOf(
             listOf(standard) to local,

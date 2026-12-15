@@ -51,7 +51,8 @@ value class SourceProfileId(val value: String) {
  * The server a person set for a source, as part of its identity. Equal servers have equal [address]:
  * the scheme and host are lowercase, and the default port, a final dot of the host and final
  * slashes are left out. Nothing else is normalized, so a server written in two other ways counts as
- * two servers rather than sharing a library by mistake. Being a server here permits no connection.
+ * two servers rather than sharing a library by mistake. A path that servers could read in more than
+ * one way is refused. Being a server here permits no connection.
  */
 @JvmInline
 value class SourceServer private constructor(val address: String) {
@@ -61,6 +62,8 @@ value class SourceServer private constructor(val address: String) {
     companion object {
         private const val MAX_LENGTH = 2048
         private val invalidInPath = Regex("[^A-Za-z0-9._~!$&'()*+,;=:/%-]|%(?![0-9A-Fa-f]{2})")
+        private val ambiguousInPath = Regex("%(?:25|2[EeFf]|5[Cc])|\\\\|(?:^|/)\\.{1,2}(?![A-Za-z0-9._~-])")
+        private val encodedBytes = Regex("(?:%[0-9A-Fa-f]{2})+")
         private val defaultPorts = mapOf("http" to 80, "https" to 443)
 
         /**
@@ -75,7 +78,7 @@ value class SourceServer private constructor(val address: String) {
             val rest = text.substringAfter("://")
             val authority = rest.substringBefore('/')
             val path = rest.removePrefix(authority).trimEnd('/')
-            if (path.split('/').any { it == "." || it == ".." } || invalidInPath in path) return null
+            if (!isUnambiguousPath(path) || invalidInPath in path) return null
 
             val bracketed = authority.startsWith('[')
             val host = (if (bracketed) authority.substringBefore(']', "") + "]" else authority.substringBefore(':')).lowercase()
@@ -88,6 +91,22 @@ value class SourceServer private constructor(val address: String) {
                 else -> portText.drop(1).toInt().takeIf { it in 1..65_535 } ?: return null
             }
             return SourceServer("$scheme://$name${if (port == defaultPort) "" else ":$port"}$path")
+        }
+
+        /**
+         * Whether every server and proxy finds the same segments in [path], still encoded. Some
+         * decode separators and dots first, or drop what follows a semicolon, and then leave a
+         * directory that others stay in. So dots at the start of a segment may only begin a plain name,
+         * and what is encoded must be UTF-8 text without control characters, in its one valid form.
+         */
+        internal fun isUnambiguousPath(path: String): Boolean = ambiguousInPath !in path && decoded(path)?.none(Char::isISOControl) == true
+
+        private fun decoded(path: String): String? = try {
+            path.replace(encodedBytes) { run ->
+                run.value.split('%').drop(1).map { it.toInt(16).toByte() }.toByteArray().decodeToString(throwOnInvalidSequence = true)
+            }
+        } catch (_: CharacterCodingException) {
+            null
         }
 
         internal fun stored(address: String): SourceServer = SourceServer(address)
@@ -114,7 +133,7 @@ value class SourceServer private constructor(val address: String) {
         }
 
         private fun isHostName(host: String) =
-            host.split('.').all { label -> label.isNotEmpty() && label.all { it in 'a'..'z' || it in '0'..'9' || it == '-' || it == '_' } }
+            host.length <= 253 && host.split('.').all { label -> label.length in 1..63 && label.all { it in 'a'..'z' || it in '0'..'9' || it == '-' || it == '_' } }
     }
 }
 

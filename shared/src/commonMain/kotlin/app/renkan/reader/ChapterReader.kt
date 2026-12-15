@@ -97,6 +97,9 @@ enum class ReaderAction {
 
     /** Choose where the chapter's file or folder is now. */
     Relink,
+
+    /** Read the pages the chapter's source has now in place of the ones read before. */
+    UseNewPages,
 }
 
 /** A problem with the chapter, whichever page has it, and what can be done about it. */

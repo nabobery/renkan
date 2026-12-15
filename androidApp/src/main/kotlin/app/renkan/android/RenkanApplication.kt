@@ -12,6 +12,10 @@ import app.renkan.reader.AndroidPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ReaderResources
+import app.renkan.source.KeystoreSecrets
+import app.renkan.source.SourceController
+import app.renkan.source.SourceGateway
+import app.renkan.source.isolatedSessions
 import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -20,7 +24,7 @@ import kotlinx.coroutines.SupervisorJob
 /**
  * Holds the library for the whole process, so imports and an open chapter continue across activity
  * recreation. The library, staged copies and pages kept for reading live in the app's no-backup
- * directory, because file grants only work on this device.
+ * directory, because file grants and the keys of sources only work on this device.
  *
  * Android also creates this class in the process that runs extension code. Nothing is opened there.
  */
@@ -35,6 +39,8 @@ class RenkanApplication : Application() {
 
     lateinit var extensions: ExtensionController
         private set
+    lateinit var sources: SourceController
+        private set
 
     override fun onCreate() {
         super.onCreate()
@@ -43,6 +49,9 @@ class RenkanApplication : Application() {
         val documents = AndroidDocuments(contentResolver, ArchiveStaging(File(data, "staging").toPath(), MAX_STAGED_BYTES))
         picker = AndroidChapterPicker(contentResolver, documents)
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val sessions = isolatedSessions(this, scope, allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES)
+        val secrets = KeystoreSecrets(File(data, "source-keys"))
+        val gateway = SourceGateway({ library.openDatabase() }, sessions, { extensions }, secrets)
         library = LibraryController(
             databasePath = File(data, "library.db").path,
             documents = documents,
@@ -53,6 +62,7 @@ class RenkanApplication : Application() {
                 ReaderResources(ReaderLimits.Android, ArchiveStaging(File(data, "pages").toPath(), MAX_STAGED_BYTES)),
                 AndroidPageImaging(),
             ),
+            remoteChapters = gateway,
         )
         repositories = RepositoryController(library::openDatabase, scope, allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES)
         extensions = ExtensionController(
@@ -61,7 +71,11 @@ class RenkanApplication : Application() {
             scope = scope,
             directory = File(data, "extensions").toPath(),
             inspector = AndroidPackageInspector(packageManager),
-            trial = IsolatedTrial(this),
+            trial = sessions.apart(IsolatedTrial(this)),
+            allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES,
+        )
+        sources = SourceController(
+            library::openDatabase, gateway, secrets, library, repositories.state, extensions.state, scope,
             allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES,
         )
     }

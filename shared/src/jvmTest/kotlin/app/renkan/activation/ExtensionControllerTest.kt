@@ -27,6 +27,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -522,6 +523,34 @@ class ExtensionControllerTest {
             assertEquals(ExtensionStatus(name, active = version(id, 20), standing = Standing.Damaged), extensions.state.value.of(name))
             extensions.install(id, name)
             status(name) { it.active == version(id, 21) && it.standing == Standing.Usable && it.step == null }
+        }
+    }
+
+    @Test
+    fun onlyTheUsableActiveVersionsCheckedFileIsHandedOut() = libraryTest { path ->
+        app(path) {
+            val id = addRepository(index)
+            assertNull(extensions.code(name, digest(bytes(20))))
+            install(id, name)
+
+            val code = assertNotNull(extensions.code(name, digest(bytes(20))))
+            assertEquals(directory.resolve(fileOf(20)), code.code.file)
+            assertEquals(listOf("$name.Main"), code.code.entryClasses)
+            assertFalse(code.usesRuntime)
+            assertNull(extensions.code(name, digest(bytes(21))))
+
+            repositories.setEnabled(id, false)
+            status(name) { it.standing != Standing.Usable }
+            assertNull(extensions.code(name, digest(bytes(20))))
+            repositories.setEnabled(id, true)
+            status(name) { it.standing == Standing.Usable }
+
+            directory.resolve(fileOf(20)).toFile().run {
+                setWritable(true)
+                writeText("damaged")
+            }
+            assertNull(extensions.code(name, digest(bytes(20))))
+            assertEquals(Standing.Damaged, status(name) { it.standing != Standing.Usable }.standing)
         }
     }
 

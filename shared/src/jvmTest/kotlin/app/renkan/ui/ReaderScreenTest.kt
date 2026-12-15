@@ -216,7 +216,22 @@ class ReaderScreenTest {
         onRescan = { calls += "rescan" },
         onRelink = { calls += "relink" },
         onCancel = { calls += "cancel" },
+        onUseNewPages = { calls += "new pages" },
     )
+
+    @Test
+    fun pagesThatChangedAtTheirSourceAreReplacedOnlyWhenChosen() {
+        val problem = ReaderProblem("This chapter's pages changed at their source.", setOf(ReaderAction.Retry, ReaderAction.UseNewPages))
+        val reader = FakeReader("Ch. 7", showing.copy(notice = null, problem = problem))
+        val calls = mutableListOf<String>()
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}, library = libraryActions(calls)) } }
+
+            assertEquals(emptyList(), calls)
+            onNodeWithText("Use new pages").performClick()
+        }
+        assertEquals(listOf("new pages"), calls)
+    }
 
     @Test
     fun problemWithPagesOutsideTheViewOffersWhatCanBeDoneFromTheKeyboardToo() {
