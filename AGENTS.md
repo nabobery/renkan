@@ -27,7 +27,7 @@ Use a vendor JDK 21 (such as Eclipse Temurin) because Compose desktop packaging 
 ./gradlew :shared:jvmTest
 ./gradlew :shared:testAndroidHostTest
 ./gradlew :shared:iosSimulatorArm64Test -Prenkan.iosSimulator=<UDID>
-./gradlew :androidApp:assembleDebug :androidApp:lintDebug
+./gradlew :androidApp:assembleDebug :shared:lintAndroidMain :androidApp:lintDebug
 ./gradlew :desktopApp:jar :desktopApp:createDistributable
 ```
 
@@ -59,7 +59,7 @@ Load these repo-local skills under `.agents/skills/` when your task hits their a
 
 ## Verification and reviews
 
-Run focused tests for every changed behavior before review, then run the applicable target tasks (`:shared:jvmTest`, `:shared:testAndroidHostTest`, `:androidApp:assembleDebug`, `:androidApp:lintDebug`, `:desktopApp:jar`, and `:shared:iosSimulatorArm64Test` when `commonMain`, `iosMain`, or `jvmAndIosTest` changed). Distinguish local checks, hosted CI, and unverified targets (such as Windows MSI launch or on-device Android region decoding) in every summary.
+Run focused tests for every changed behavior before review, then run the applicable target tasks (`:shared:jvmTest`, `:shared:testAndroidHostTest`, `:androidApp:assembleDebug`, `:shared:lintAndroidMain`, `:androidApp:lintDebug`, `:desktopApp:jar`, and `:shared:iosSimulatorArm64Test` when `commonMain`, `iosMain`, or `jvmAndIosTest` changed). Distinguish local checks, hosted CI, and unverified targets (such as Windows MSI launch or on-device Android region decoding) in every summary.
 
 Review substantial changes adversarially against the exact diff, affected callers, and test assertions. Verify every candidate finding against current source before editing, separate real defects from intentional choices recorded in [docs/adr/](docs/adr/README.md), and re-verify after consequential fixes.
 

@@ -35,5 +35,5 @@ jobs:
           cache-provider: basic
           validate-wrappers: true
 
-      - name: Test and build
-        run: ./gradlew --console=plain :shared:jvmTest :shared:testAndroidHostTest :androidApp:assembleDebug :desktopApp:jar
+      - name: Test, lint and build
+        run: ./gradlew --console=plain :shared:jvmTest :shared:testAndroidHostTest :shared:lintAndroidMain :androidApp:lintDebug :androidApp:assembleDebug :desktopApp:jar
