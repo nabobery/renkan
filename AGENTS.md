@@ -63,4 +63,4 @@ Run focused tests for every changed behavior before review, then run the applica
 
 Review substantial changes adversarially against the exact diff, affected callers, and test assertions. Verify every candidate finding against current source before editing, separate real defects from intentional choices recorded in [docs/adr/](docs/adr/README.md), and re-verify after consequential fixes.
 
-CodeRabbit reviews pull requests with `.coderabbit.yaml` and the documents in `.coderabbit/`. When you move or rename a file or symbol that one of them names, update it in the same change.
+CodeRabbit reviews pull requests with `.coderabbit.yaml` and the documents in `.coderabbit/`. When you move or rename a file or symbol that one of them names, update it in the same change. `python3 .github/scripts/check_coderabbit_references.py` reports names and paths that no longer exist, and CI runs it.
