@@ -9,6 +9,8 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
@@ -17,6 +19,7 @@ import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.v2.runComposeUiTest
@@ -137,6 +140,13 @@ class RepositoriesScreenTest {
 
     private fun ComposeUiTest.scrollTo(text: String) = onNode(hasScrollToNodeAction()).performScrollToNode(hasText(text, substring = true))
 
+    /** Clicks the button labelled [text], wherever it is in the list. */
+    private fun ComposeUiTest.click(text: String) {
+        val button = hasText(text) and hasClickAction()
+        onNode(hasScrollToNodeAction()).performScrollToNode(hasAnyDescendant(button) or button)
+        onNode(button).performScrollTo().performClick()
+    }
+
     private fun ComposeUiTest.assertShown(text: String) {
         scrollTo(text)
         onAllNodesWithText(text, substring = true).onFirst().assertIsDisplayed()
@@ -187,14 +197,14 @@ class RepositoriesScreenTest {
         val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one, two)))
         ui(repositories) {
             openRepositories()
-            onNodeWithText("Refresh").performClick()
-            onNodeWithText("Cancel refresh").performClick()
+            click("Refresh")
+            click("Cancel refresh")
             assertEquals(1, onAllNodesWithText("Show extensions").fetchSemanticsNodes().size)
             repositories.state.update { it.copy(repositories = listOf(off)) }
             assertShown("Off. Renkan doesn't refresh it or list its extensions.")
             assertAbsent("Show extensions")
             assertAbsent("Refresh")
-            onNodeWithText("Turn on").performClick()
+            click("Turn on")
             assertEquals(listOf("refresh r1", "cancel r2", "enable r3 true"), repositories.calls)
         }
     }
@@ -221,11 +231,11 @@ class RepositoriesScreenTest {
         ui(repositories) {
             openRepositories()
             assertShown("keeps its list of extensions on another server, https://lists.example.")
-            onNodeWithText("Don't allow").performClick()
-            onNodeWithText("Allow server").performClick()
+            click("Don't allow")
+            click("Allow server")
             repositories.state.update { it.copy(repositories = listOf(one.copy(question = RepositoryQuestion.AcceptSigningKey("old-key", "new-key")))) }
             assertShown("Before: old-key\nNow: new-key")
-            onNodeWithText("Accept new key").performClick()
+            click("Accept new key")
             assertEquals(listOf("answer r1 false", "answer r1 true", "answer r1 true"), repositories.calls)
         }
     }
@@ -301,9 +311,12 @@ class RepositoriesScreenTest {
         onNodeWithText("ja").performClick()
         onNodeWithText("Done").performClick()
         assertShown("Showing 2 of 4 extensions. 1 hidden by your content choices. 1 hidden by your languages.")
-        assertShown("Show 1 source")
-        assertEquals(2, onAllNodesWithText("Show 1 source").fetchSemanticsNodes().size)
-        assertAbsent("Future")
+        assertShown("Package: app.Alpha")
+        scrollTo("Show 1 source")
+        onAllNodesWithText("Show 1 source").onFirst().performClick()
+        assertShown("Address: https://alpha-ja.example")
+        assertAbsent("alpha-en")
+        assertShown("Package: app.Nihongo")
     }
 
     @Test
