@@ -1,5 +1,6 @@
 package app.renkan.library.index
 
+import app.renkan.library.cause
 import app.renkan.library.index.ContainerProblem.EntryTooLarge
 import app.renkan.library.index.ContainerProblem.TooManyEntries
 import app.renkan.library.index.ContainerProblem.TotalTooLarge
@@ -20,6 +21,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -204,17 +206,16 @@ class DocumentFolderIndexTest {
         val folder = EndlessFolder(count = null)
 
         supervisorScope {
-            var failure: Throwable? = null
             val job = launch(Dispatchers.IO, start = CoroutineStart.LAZY) {
                 LocalChapterIndexer(ChapterIndexLimits(maxEntries = Int.MAX_VALUE)).indexFolder(folder, null)
             }
-            job.invokeOnCompletion { failure = it }
+            val cause = job.cause()
             job.start()
             while (folder.produced.get() < 1_000) Thread.sleep(1)
             val producedBeforeCancelling = folder.produced.get()
             job.cancel()
             assertNotNull(withTimeoutOrNull(5_000) { job.join() }, "the listing should end")
-            assertIs<CancellationException>(failure)
+            assertIs<CancellationException>(withTimeout(5_000) { cause.await() })
             val producedAfterCancelling = folder.produced.get() - producedBeforeCancelling
             assertTrue(producedAfterCancelling < 100_000, "listed $producedAfterCancelling children after cancelling")
         }
@@ -241,14 +242,13 @@ class DocumentFolderIndexTest {
         }
 
         supervisorScope {
-            var failure: Throwable? = null
             val job = launch(Dispatchers.IO, start = CoroutineStart.LAZY) { LocalChapterIndexer().indexFolder(folder, null) }
-            job.invokeOnCompletion { failure = it }
+            val cause = job.cause()
             job.start()
             assertTrue(waiting.await(10, SECONDS), "the provider call should wait")
             job.cancel()
             assertNotNull(withTimeoutOrNull(5_000) { job.join() }, "the call should end while the provider waits")
-            assertIs<CancellationException>(failure)
+            assertIs<CancellationException>(withTimeout(5_000) { cause.await() })
             assertTrue(closed.await(5, SECONDS), "what the provider returned late should be closed")
         }
     }
@@ -284,14 +284,13 @@ class DocumentFolderIndexTest {
         ) { _, _ -> stalled }
 
         supervisorScope {
-            var failure: Throwable? = null
             val job = launch(Dispatchers.IO, start = CoroutineStart.LAZY) { LocalChapterIndexer().indexFolder(folder, null) }
-            job.invokeOnCompletion { failure = it }
+            val cause = job.cause()
             job.start()
             assertTrue(blocked.await(10, SECONDS), "the read should block")
             job.cancel()
             assertNotNull(withTimeoutOrNull(5_000) { job.join() }, "the call should end while the read is blocked")
-            assertIs<CancellationException>(failure)
+            assertIs<CancellationException>(withTimeout(5_000) { cause.await() })
             assertEquals(0, closed.count, "the stream should be closed")
         }
     }

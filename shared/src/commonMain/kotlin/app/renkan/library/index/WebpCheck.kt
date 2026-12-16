@@ -172,7 +172,7 @@ internal class WebpCheck(private val limits: ChapterIndexLimits) {
         state = if (chunkSize % 2 == 1L) State.Padding else State.ChunkHeader
     }
 
-    /** Whether the lossless data that ended was whole up to its pixels, whose state is then counted. */
+    /** Whether the lossless data that ended was whole up to the prefix codes of its pixels. What a decoder keeps for them is then counted. */
     private fun endLossless(): Boolean {
         wholeImageBytes += lossless?.takeIf { it.complete }?.wholeImageBytes ?: return false
         lossless = null

@@ -11,6 +11,10 @@ import app.renkan.library.index.PageDigests
 import app.renkan.library.index.RemotePageImage
 import app.renkan.library.index.RemotePages
 import app.renkan.library.index.TestWebps
+import app.renkan.library.index.TestWebps.ICCP
+import app.renkan.library.index.TestWebps.chunk
+import app.renkan.library.index.TestWebps.riff
+import app.renkan.library.index.TestWebps.vp8x
 import app.renkan.library.index.TestZip
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ManifestRevision
@@ -26,12 +30,20 @@ import app.renkan.reader.RealImages.close
 import app.renkan.reader.RealImages.colorAt
 import app.renkan.reader.RealImages.shortened
 import app.renkan.reader.RealImages.stripedWebp
+import java.awt.Transparency
+import java.awt.color.ColorSpace
+import java.awt.color.ICC_ColorSpace
+import java.awt.color.ICC_Profile
 import java.awt.image.BufferedImage
+import java.awt.image.ComponentColorModel
+import java.awt.image.DataBuffer
 import java.io.ByteArrayInputStream
+import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import javax.imageio.ImageIO
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -122,6 +134,26 @@ class DesktopWebpTest {
                 for (top in listOf(0, 200, 440)) assertFailsWith<Exception>("$kind, $kept kept, from row $top") { decoder.decode(top, top + 40, 1) }
             }
         }
+    }
+
+    @Test
+    fun profileIsAppliedAsForAJpegAndOneThatMeansNothingIsIgnored() = runBlocking {
+        val profile = ICC_Profile.getInstance(ColorSpace.CS_LINEAR_RGB)
+        val plain = TestWebps.solid(20, 20, 0xFF804020.toInt())
+        val image = plain.copyOfRange(12, plain.size)
+        fun withProfile(data: ByteArray) = riff(vp8x(ICCP, 20, 20), chunk("ICCP", data), image)
+        val model = ComponentColorModel(ICC_ColorSpace(profile), false, false, Transparency.OPAQUE, DataBuffer.TYPE_BYTE)
+        val raster = model.createCompatibleWritableRaster(20, 20)
+        for (y in 0 until 20) for (x in 0 until 20) raster.setPixel(x, y, intArrayOf(0x80, 0x40, 0x20))
+        val jpeg = ByteArrayOutputStream().also { assertTrue(ImageIO.write(BufferedImage(model, raster, false, null), "jpeg", it)) }.toByteArray()
+
+        suspend fun shown(file: ByteArray): Int = decoding(file) { decoder, _ -> decoder.decode(5, 15, 1).image.colorAt(10, 5) }
+
+        assertEquals(0x804020, shown(plain))
+        assertEquals(0x804020, shown(withProfile(ByteArray(300))))
+        // Linear light of one half is much lighter in sRGB.
+        assertTrue(close(0xBC8963, shown(withProfile(profile.data)), tolerance = 2))
+        assertTrue(close(0xBC8963, shown(jpeg), tolerance = 4))
     }
 
     @Test
