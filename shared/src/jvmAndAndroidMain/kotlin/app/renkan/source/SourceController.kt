@@ -398,7 +398,8 @@ class SourceController(
                 synchronized(lock) {
                     if (opening !== job) return@synchronized
                     opened = answer.getOrNull()
-                    showTitle { it.copy(chapters = answer.getOrNull()?.listing?.chapters, details = answer.getOrNull()?.details?.on(browsing.source) ?: it.details, added = answer.getOrNull()?.inLibrary == true, loading = false, problem = answer.exceptionOrNull()?.sourceProblem()) }
+                    val source = mutableState.value.sources.firstOrNull { it.id == browsing.source }
+                    showTitle { it.copy(chapters = answer.getOrNull()?.listing?.chapters, details = answer.getOrNull()?.details?.on(source) ?: it.details, added = answer.getOrNull()?.inLibrary == true, loading = false, problem = answer.exceptionOrNull()?.sourceProblem()) }
                 }
             }.also { opening = it }
         }.start()
@@ -491,10 +492,9 @@ class SourceController(
     }
 
     /** Without a web page outside the person's server or the sites they allowed, which the extension alone would have chosen. */
-    private fun TitleDetails.on(source: SourceInstanceId): TitleDetails {
-        val configured = mutableState.value.sources.firstOrNull { it.id == source }
-        configured?.website?.let { website -> return if (page?.let { SiteOrigin.of(it, allowLoopbackHttp) } in website.sites) this else copy(page = null) }
-        val server = configured?.server.orEmpty()
+    private fun TitleDetails.on(source: ConfiguredSource?): TitleDetails {
+        source?.website?.let { website -> return if (page?.let { SiteOrigin.of(it, allowLoopbackHttp) } in website.sites) this else copy(page = null) }
+        val server = source?.server.orEmpty()
         val address = page?.takeIf { it.all { character -> character in '!'..'~' } }?.let { SourceServer.parse(it.substringBefore('#').substringBefore('?'))?.address }
         return if (server.isNotEmpty() && address != null && (address == server || address.startsWith("$server/"))) this else copy(page = null)
     }
@@ -628,8 +628,11 @@ class SourceController(
             )
         }
         synchronized(lock) {
-            mutableState.update { it.copy(loaded = true, sources = sources, offers = stored.offers, needingUpdate = stored.needingUpdate) }
-            mutableState.value.browsing?.source?.let { source -> showTitle { it.copy(details = it.details.on(source)) } }
+            mutableState.update { state ->
+                // At once, so no title is shown with the web page of a site that is no longer allowed.
+                val browsing = state.browsing?.run { copy(opened = opened?.run { copy(details = details.on(sources.firstOrNull { it.id == source })) }) }
+                state.copy(loaded = true, sources = sources, offers = stored.offers, needingUpdate = stored.needingUpdate, browsing = browsing)
+            }
             search.retain { mutableState.value.mayAsk(it) }
         }
     }
