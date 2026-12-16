@@ -31,7 +31,10 @@ interface Sources {
     /** Uses the extension that [source]'s standing names from now on, if that is still what it was when shown. */
     fun reconnect(source: ConfiguredSource)
 
-    /** Lists what [source] has, or stops asking for anything when it is null. */
+    /**
+     * Lists what [source] has, or stops asking for anything when it is null. Everything asked while
+     * browsing it goes to the connection it has now, so once that ends it has to be browsed again.
+     */
     fun browse(source: SourceInstanceId?)
 
     fun list(query: SourceQuery)
@@ -150,7 +153,7 @@ data class Browsing(
     val opened: OpenedTitle? = null,
     /** Whether only [opened] is shown, because it came from a search of all sources or a link. */
     val titleOnly: Boolean = false,
-    /** The only connection of the source [opened] may come from, or null for the one it has. */
+    /** The only connection of the source that what is shown may come from. */
     val connection: Long? = null,
     /** What the source offers, once it said so, or [offersProblem] why it did not. */
     val offers: SourceAbilities? = null,

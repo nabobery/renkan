@@ -598,6 +598,33 @@ class SourceControllerTest {
     }
 
     @Test
+    fun listIsNeitherContinuedNorOpenedOverAnotherConnectionUntilItsSourceIsBrowsedAgain() = sourcesTest {
+        val source = setUp()
+        browsing { it.offers != null }
+        val asked = CopyOnWriteArrayList<String>()
+        server.titles = { _, page -> asked += "titles $page"; ListedTitles(listOf(ListedTitle("/$page", "Title $page")), hasMore = true) }
+        server.chapters = { asked += "chapters"; ListedChapters(it.title, emptyList()) }
+        server.abilities = { asked += "abilities"; SourceAbilities(latest = true, filters = emptyList()) }
+        library.openDatabase().write { it.remote.setSourceEnabled(source.id, false); it.remote.setSourceEnabled(source.id, true) }
+        extensionsChanged()
+        until { it.sources.single().connection != source.connection }
+
+        sources.more()
+        val listed = browsing { it.problem != null }
+        assertEquals(SourceProblem.Unavailable, listed.problem)
+        sources.open(listed.titles.single())
+        assertEquals(SourceProblem.Unavailable, browsing { it.opened?.loading == false }.opened!!.problem)
+        sources.open(null)
+        sources.loadFilters()
+        assertEquals(SourceProblem.Unavailable, browsing { it.offersProblem != null }.offersProblem)
+        assertEquals(emptyList(), asked)
+
+        sources.browse(null)
+        sources.browse(source.id)
+        assertEquals(listOf("Title 1"), browsing { it.titles.isNotEmpty() }.titles.map { it.title })
+    }
+
+    @Test
     fun partThatOnlyRepeatsTitlesEndsTheList() = sourcesTest {
         server.titles = { _, _ -> ListedTitles(listOf(ListedTitle("/1", "Title 1")), hasMore = true) }
         setUp()

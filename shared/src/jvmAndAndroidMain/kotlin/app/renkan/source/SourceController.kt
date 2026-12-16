@@ -159,14 +159,16 @@ class SourceController(
         }
     }
 
-    override fun browse(source: SourceInstanceId?) = synchronized(lock) {
+    override fun browse(source: SourceInstanceId?): Unit = synchronized(lock) {
+        val known = mutableState.value.sources.firstOrNull { it.id == source }
+        if (source != null && known == null) return
         if (source != null) search.stop()
         forget()
         describing?.cancel()
         covering.cancel()
         covering = SupervisorJob(work)
         covers.forget()
-        mutableState.update { it.copy(browsing = source?.let(::Browsing)) }
+        mutableState.update { it.copy(browsing = known?.let { source -> Browsing(source.id, connection = source.connection) }) }
         if (source != null) {
             list(SourceQuery.Popular)
             loadFilters()
@@ -176,12 +178,13 @@ class SourceController(
 
     override fun loadFilters() {
         synchronized(lock) {
-            val source = mutableState.value.browsing?.source ?: return
+            val browsing = mutableState.value.browsing ?: return
+            val source = browsing.source
             describing?.cancel()
             show { it.copy(offersProblem = null) }
             scope.launch(work, start = CoroutineStart.LAZY) {
                 val job = coroutineContext[Job]
-                val answer = answerOf { withKey(source) { gateway.abilities(source) } }
+                val answer = answerOf { withKey(source) { gateway.abilities(source, browsing.connection) } }
                 synchronized(lock) {
                     if (describing === job) show { if (it.source == source) it.copy(offers = answer.getOrNull() ?: it.offers, offersProblem = answer.exceptionOrNull()?.sourceProblem()) else it }
                 }
@@ -265,7 +268,7 @@ class SourceController(
             val page = listed + 1
             scope.launch(work, start = CoroutineStart.LAZY) {
                 val job = coroutineContext[Job]
-                val answer = answerOf { withKey(browsing.source) { gateway.titles(browsing.source, browsing.query, page) } }
+                val answer = answerOf { withKey(browsing.source) { gateway.titles(browsing.source, browsing.query, page, browsing.connection) } }
                 synchronized(lock) {
                     if (listing !== job) return@synchronized
                     answer.onSuccess { listed = page }

@@ -66,7 +66,7 @@ class SourceGateway(
     }
 
     /** What [source] offers beside its popular titles. */
-    suspend fun abilities(source: SourceInstanceId): SourceAbilities = ask(source) { it.abilities() }.value
+    suspend fun abilities(source: SourceInstanceId, connection: Long? = null): SourceAbilities = ask(source, connection = connection) { it.abilities() }.value
 
     /**
      * The one page that is the cover at [address], requested by [source] and checked like a page of

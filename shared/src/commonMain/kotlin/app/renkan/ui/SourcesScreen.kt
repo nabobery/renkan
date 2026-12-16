@@ -287,7 +287,10 @@ internal fun SourceBrowseScreen(
                     if (browsing.offers?.filters?.isNotEmpty() == true || browsing.filters.isNotEmpty()) {
                         TextButton(onClick = { filtering = true }) { Text(if (browsing.filters.isEmpty()) "Filters" else "Filters (${browsing.filters.size})") }
                     }
-                    if (browsing.offersProblem != null) TextButton(onClick = sources::loadFilters) { Text("Load the filters again") }
+                }
+                browsing.offersProblem?.let {
+                    Text("The filters couldn't be loaded. ${it.explanation()}", color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    TextButton(onClick = sources::loadFilters) { Text("Load the filters again") }
                 }
                 SavedSearches(browsing, shown, sources, onSave = { naming = true }) {
                     search = it.text
@@ -296,7 +299,7 @@ internal fun SourceBrowseScreen(
             }
         }
         // A source may list a title more than once, so its key cannot name the row.
-        itemsIndexed(browsing.titles) { _, title -> TitleRow(browsing.source, title, sources) }
+        itemsIndexed(browsing.titles) { _, title -> TitleRow(browsing, title, sources) }
         item(key = "end") {
             ListEnd(browsing.loading, browsing.problem, sources) {
                 if (browsing.hasMore) {
@@ -352,13 +355,13 @@ private fun SaveSearchDialog(text: String, saved: List<SavedSearch>, onDismiss: 
 private const val MAX_NAME = 200
 
 @Composable
-private fun TitleRow(source: SourceInstanceId, title: ListedTitle, sources: Sources) {
+private fun TitleRow(browsing: Browsing, title: ListedTitle, sources: Sources) {
     Row(
         Modifier.repositoryContent().clickable(onClickLabel = "Show chapters") { sources.open(title) }.heightIn(min = 48.dp).padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        title.cover?.let { Cover(source, it, sources, Modifier.size(48.dp, 72.dp)) }
+        title.cover?.let { Cover(browsing.source, it, sources, Modifier.size(48.dp, 72.dp), browsing.connection) }
         Text(title.title.ifBlank { title.key }, style = MaterialTheme.typography.bodyLarge)
     }
 }
@@ -419,7 +422,8 @@ private val TitleStatus.label: String
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources: Sources, onBack: () -> Unit, modifier: Modifier = Modifier) {
-    SourceList(opened.title.title, if (state.browsing?.titleOnly == true) "Back to the search" else "Back to the list", onBack, state, sources, modifier) {
+    val name = opened.title.title.ifBlank { opened.title.key }
+    SourceList(name, if (state.browsing?.titleOnly == true) "Back to the search" else "Back to the list", onBack, state, sources, modifier) {
         val chapters = opened.chapters
         val cover = opened.details.cover ?: opened.title.cover
         if (cover != null || opened.details != TitleDetails()) {
@@ -439,7 +443,7 @@ internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources
     if (opened.asksSameTitle) {
         AlertDialog(
             onDismissRequest = sources::declineSameTitle,
-            title = { Text("Add another “${opened.title.title}”?") },
+            title = { Text("Add another “$name”?") },
             text = { Text("Your library already has an edition with this title. This one is kept apart, with its own chapters and reading progress.") },
             confirmButton = { TextButton(onClick = { sources.add(allowSameTitle = true) }) { Text("Add anyway") } },
             dismissButton = { TextButton(onClick = sources::declineSameTitle) { Text("Cancel") } },
