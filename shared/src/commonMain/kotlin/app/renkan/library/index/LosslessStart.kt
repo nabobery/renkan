@@ -1,10 +1,11 @@
 package app.renkan.library.index
 
 /**
- * Reads the start of WebP lossless data for an image of [width] × [height] up to its pixels: the
- * transforms, the color cache and how many groups of prefix codes the pixels use. That decides how
- * much memory a decoder needs for the image, which a few bytes can make many times larger than the
- * image itself. Keeps only the codes of the small image it is reading, never any pixels.
+ * Reads the start of WebP lossless data for an image of [width] × [height]: the transforms, the
+ * color cache and how many groups of prefix codes the pixels use. That decides how much memory a
+ * decoder needs for the image, which a few bytes can make many times larger than the image itself.
+ * Keeps only the codes of the small image it is reading, never any pixels. The prefix codes of the
+ * pixels come next and are left to the decoder.
  */
 internal class LosslessStart(private val width: Int, private val height: Int) {
 
@@ -12,7 +13,7 @@ internal class LosslessStart(private val width: Int, private val height: Int) {
     var invalid = false
         private set
 
-    /** Whether everything before the pixels was read. */
+    /** Whether everything before the prefix codes of the pixels was read. */
     var complete = false
         private set
 
