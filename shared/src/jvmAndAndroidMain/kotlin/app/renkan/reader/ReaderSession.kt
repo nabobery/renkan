@@ -118,9 +118,9 @@ internal class ChapterUnavailableException(message: String) : IOException(messag
  * from the place, and closing waits for it.
  * A chapter loaded as completed is not checked again. The completion is saved with the place, and
  * every later save keeps it. A failed page stays failed until [retry], which looks the chapter up
- * again, and reads failed pages and the rows that failed again. Once saving stops because the
- * library holds other pages or progress started over, only opening the chapter again helps, so no
- * action is offered.
+ * again, and reads failed pages and the rows that failed again. Pages that a source already sent are
+ * kept through it. Once saving stops because the library holds other pages or progress started over,
+ * only opening the chapter again helps, so no action is offered.
  */
 class ReaderSession internal constructor(
     override val title: String,
@@ -181,6 +181,9 @@ class ReaderSession internal constructor(
 
     /** The person's own input brought the view to the end of the chapter, and it stayed there. */
     private var arrived = false
+
+    /** The person wants no read mark offered before they reach the end again. */
+    private var declinedReadMark = false
 
     /** The pages without evidence of a chapter with a file were checked since the person arrived at the end. */
     private var checked = false
@@ -250,9 +253,9 @@ class ReaderSession internal constructor(
             save(update)
             val cleared = synchronized(lock) {
                 if (update.completed) savedCompleted = true
-                if (update !== latestSave) return@synchronized false
-                failedSave = null
-                (notice == NOT_SAVED).also { if (it) notice = null }
+                val latest = update === latestSave
+                if (latest) failedSave = null
+                ((latest && notice == NOT_SAVED) || (update.completed && notice == NOT_MARKED)).also { if (it) notice = null }
             }
             if (cleared) refresh()
         } catch (failure: CancellationException) {
@@ -403,6 +406,14 @@ class ReaderSession internal constructor(
         }
     }
 
+    override fun declineReadMark() {
+        synchronized(lock) {
+            if (closed || (state.value as? ReaderView.Showing)?.offersReadMark != true) return
+            declinedReadMark = true
+        }
+        refresh()
+    }
+
     /** Records the mark and shows the outcome. The chapter then counts as completed, so later places keep the mark. */
     private suspend fun recordMark(chapter: LoadedChapter) {
         try {
@@ -477,6 +488,7 @@ class ReaderSession internal constructor(
     /** The view is no longer at the end, so the person must reach it again, and checks for it stop. Called under lock. */
     private fun leaveTheEnd() {
         arrived = false
+        declinedReadMark = false
         checked = false
         checks?.cancel()
         checks = null
@@ -529,7 +541,7 @@ class ReaderSession internal constructor(
                 false
             } else {
                 closed = true
-                takeEveryPageOffTheView()
+                takePagesOffTheView()
                 true
             }
         }
@@ -610,9 +622,10 @@ class ReaderSession internal constructor(
     /**
      * Looks the chapter up again as look-up [number] and, when it holds the same revision in the
      * same generation, reads it from what the library found: failed pages start a new attempt, and
-     * every page is read again. Otherwise saving stops, since the person must open the chapter again.
-     * A look-up that is no longer the latest changes nothing, and the latest one that does not
-     * replace the pages lets the current ones be read again.
+     * every page is read again, except that a source is not asked for the pages it already sent.
+     * Otherwise saving stops, since the person must open the chapter again. A look-up that is no
+     * longer the latest changes nothing, and the latest one that does not replace the pages lets the
+     * current ones be read again.
      */
     private suspend fun reload(number: Int) {
         var loaded: LoadedChapter? = null
@@ -642,8 +655,10 @@ class ReaderSession internal constructor(
                     loaded.revision.id != chapter.revision.id -> CHANGED.also { lookingUp = false }
                     else -> {
                         replacingPages = true
-                        takeEveryPageOffTheView()
-                        replacedWork = pageJob.children.toList()
+                        val kept = if (loaded.fromSource) pages.filterValues { it.read && it.failure == null } else emptyMap()
+                        takePagesOffTheView(except = kept.keys)
+                        val keptWork = kept.values.mapTo(HashSet()) { it.job }
+                        replacedWork = pageJob.children.filter { it !in keptWork }.toList()
                         null
                     }
                 }
@@ -660,6 +675,8 @@ class ReaderSession internal constructor(
                 chapter = loaded
                 failures.keys.forEach { completion!!.onRetry(it) }
                 if (loaded.fromSource) retried += failures.keys
+                // A page kept above may have failed since.
+                failures.keys.forEach { pages.remove(it)?.job?.cancel() }
                 failures.clear()
                 unreachable = null
                 checked = false
@@ -693,14 +710,13 @@ class ReaderSession internal constructor(
         }
     }
 
-    /** Stops the work of every page and shows none of its bands, which that work then releases. Called under lock. */
-    private fun takeEveryPageOffTheView() {
-        pages.values.forEach { it.job.cancel() }
-        pages.clear()
+    /** Stops the work of every page [except] those and shows none of its bands, which that work then releases. Called under lock. */
+    private fun takePagesOffTheView(except: Set<Int> = emptySet()) {
+        pages.keys.filter { it !in except }.forEach { pages.remove(it)!!.job.cancel() }
         checks?.cancel()
         checks = null
         endShown = false
-        (state.value as? ReaderView.Showing)?.let { shown -> state.value = shown.copy(pages = shown.pages.map { it.copy(tiles = emptyList()) }, frame = ++frame) }
+        (state.value as? ReaderView.Showing)?.let { shown -> state.value = shown.copy(pages = shown.pages.map { if (it.number - 1 in except) it else it.copy(tiles = emptyList()) }, frame = ++frame) }
     }
 
     /** Stops saving with [message], [CHANGED] or [RESET], after which only opening the chapter again helps. */
@@ -891,7 +907,7 @@ class ReaderSession internal constructor(
             }
             for ((index, placement) in arrangement.near) {
                 val reference = chapter.revision.pages[index]
-                if (replacingPages || !chapter.canRead(reference) || index in failures) continue
+                if (!chapter.canRead(reference) || index in failures || (replacingPages && index !in pages)) continue
                 val page = pages.getOrPut(index) { PageWork(index, reference, chapter.pages, completion!!.attempt(index), placement.shape) }
                 page.want(placement)
             }
@@ -900,7 +916,7 @@ class ReaderSession internal constructor(
             val shown = visible.map { index -> visiblePage(index, arrangement.near.getValue(index), chapter) }
             val last = chapter.revision.pages.lastIndex
             // A page of the column before the last whose edge rounds to no row of the view draws nothing in it, though its bands and checks still count.
-            endShown = arrangement.atEnd && visible.lastOrNull() == last && shown.last().drawsItsLastBandInside(viewWidth, viewHeight) &&
+            endShown = !replacingPages && arrangement.atEnd && visible.lastOrNull() == last && shown.last().drawsItsLastBandInside(viewWidth, viewHeight) &&
                 shown.all {
                     it.isDrawnInside(viewWidth, viewHeight) || (mode == ReadingMode.Continuous && it !== shown.last() && it.drawsNoRowsInside(viewHeight))
                 } && visible.all { index ->
@@ -923,7 +939,7 @@ class ReaderSession internal constructor(
      */
     private fun offersReadMark(chapter: LoadedChapter): Boolean {
         val completion = completion!!
-        if (!chapter.fromSource || !saving || !arrived || marking != null || completion.completed) return false
+        if (!chapter.fromSource || !saving || !arrived || declinedReadMark || marking != null || completion.completed) return false
         return completion.failedPages.isNotEmpty() || completion.unconfirmedPages.any { index ->
             pages[index]?.settled != false && index !in retried
         }

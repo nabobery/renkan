@@ -333,10 +333,12 @@ class RemotePagesTest {
             RemotePageImage(response, image.size.toLong())
         }
         val read = async(Dispatchers.Default) { resources.readPage(pages, page) }
-        withTimeout(5_000) { requested.await() }
-
-        read.cancel()
-        answer.complete(Unit)
+        try {
+            withTimeout(5_000) { requested.await() }
+            read.cancel()
+        } finally {
+            answer.complete(Unit)
+        }
         withTimeout(5_000) { read.join() }
 
         assertTrue(response.closed)
@@ -356,10 +358,12 @@ class RemotePagesTest {
         }
         val pages = remote(digests) { RemotePageImage(Response(image), image.size.toLong()) }
         val read = async(Dispatchers.Default) { runCatching { resources.readPage(pages, page) } }
-        withTimeout(5_000) { establishing.await() }
-
-        pages.close()
-        established.complete(Unit)
+        try {
+            withTimeout(5_000) { establishing.await() }
+            pages.close()
+        } finally {
+            established.complete(Unit)
+        }
 
         assertTrue(withTimeout(5_000) { read.await() }.isFailure)
         assertNothingKept()

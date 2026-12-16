@@ -59,6 +59,7 @@ private class RelaySockets(private val port: FetchPort) : SocketFactory() {
 private class RelaySocket(private val port: FetchPort) : Socket(null as SocketImpl?) {
     private val written = ByteArrayOutputStream()
     private var tunnel: String? = null
+    private var consented = false
     private var fetch: PendingFetch? = null
     private var closed = false
 
@@ -83,7 +84,7 @@ private class RelaySocket(private val port: FetchPort) : Socket(null as SocketIm
             if (length == 0) return 0
             answer?.let { current ->
                 val count = current.read(bytes, offset, length)
-                // Only the answer to CONNECT is followed by another.
+                // Only the answers to CONNECT and to a request still without its body are followed by another.
                 if (count != -1 || fetch != null) return count
             }
             answer = next()
@@ -92,7 +93,15 @@ private class RelaySocket(private val port: FetchPort) : Socket(null as SocketIm
     }
 
     private fun next(): InputStream {
-        val request = HttpText.request(synchronized(written) { written.toByteArray().also { written.reset() } })
+        val bytes = synchronized(written) {
+            val bytes = written.toByteArray()
+            if (consented || !HttpText.awaitsConsent(bytes)) bytes.also { written.reset() } else null
+        }
+        if (bytes == null) {
+            consented = true
+            return ByteArrayInputStream("HTTP/1.1 100 Continue\r\n\r\n".encodeToByteArray())
+        }
+        val request = HttpText.request(bytes)
         if (request.method == "CONNECT") {
             tunnel = "https://${request.target}"
             return ByteArrayInputStream("HTTP/1.1 200 OK\r\n\r\n".encodeToByteArray())
@@ -100,7 +109,9 @@ private class RelaySocket(private val port: FetchPort) : Socket(null as SocketIm
         val url = tunnel?.plus(request.target) ?: request.target
         val started = synchronized(this) {
             if (closed) throw SocketException("Socket closed")
-            port.start(FetchRequest(request.method, url, request.headers, request.body)).also { fetch = it }
+            // The whole body is there, so the server is not asked whether it wants one.
+            val headers = request.headers.filterNot { it.first.equals("Expect", ignoreCase = true) }
+            port.start(FetchRequest(request.method, url, headers, request.body)).also { fetch = it }
         }
         val head = FetchHead.read(FramedInput(started.answer).readAtMost(FetchRequest.MAX_BYTES)) ?: throw SourceFailure(SourceProblem.Failed)
         return SequenceInputStream(ByteArrayInputStream(HttpText.head(head)), FramedInput(started.answer))
@@ -139,12 +150,21 @@ private object HttpText {
         if (end == -1) throw IOException("The request is incomplete.")
         val lines = bytes.decodeToString(0, end).split("\r\n")
         val (method, target) = lines.first().split(' ').also { if (it.size != 3) throw IOException("The request is malformed.") }
-        val headers = lines.drop(1).map { line -> line.substringBefore(':') to line.substringAfter(':').trim() }
+        val headers = headers(lines)
         val rest = bytes.copyOfRange(end + HEAD_END.size, bytes.size)
-        fun header(name: String) = headers.firstOrNull { it.first.equals(name, ignoreCase = true) }?.second
-        val body = if (header("Transfer-Encoding") != null) unchunked(rest) else header("Content-Length")?.let { rest }
+        val body = if (headers.value("Transfer-Encoding") != null) unchunked(rest) else headers.value("Content-Length")?.let { rest }
         return Request(method, target, headers, body)
     }
+
+    /** Whether [bytes] are only the head of a request whose body follows once the server agrees to take it. */
+    fun awaitsConsent(bytes: ByteArray): Boolean {
+        val end = bytes.indexOfHeadEnd()
+        if (end == -1 || end + HEAD_END.size != bytes.size) return false
+        return headers(bytes.decodeToString(0, end).split("\r\n")).value("Expect").equals("100-continue", ignoreCase = true)
+    }
+
+    private fun headers(head: List<String>) = head.drop(1).map { line -> line.substringBefore(':') to line.substringAfter(':').trim() }
+    private fun List<Pair<String, String>>.value(name: String) = firstOrNull { it.first.equals(name, ignoreCase = true) }?.second
 
     /** The connection ends with the body, so a length is stated only when the server stated one. */
     fun head(head: FetchHead): ByteArray = buildString {

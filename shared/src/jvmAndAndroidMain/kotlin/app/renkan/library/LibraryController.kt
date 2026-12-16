@@ -74,6 +74,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
@@ -518,26 +519,41 @@ class LibraryController internal constructor(
     /** Opens [chapterId] as [LocalLibrary.openChapter] says, and also does nothing once the library is closing. */
     override fun openChapter(chapterId: ChapterId) {
         val reading = reading ?: return
+        val lookUp = openListed(chapterId, reading) ?: return
+        scope.launch { lookUpAndOpen(chapterId, lookUp, reading) }
+    }
+
+    /** Opens [chapterId] as [openChapter] does, unless the caller is cancelled before it is open. */
+    internal suspend fun openWhileWanted(chapterId: ChapterId) {
+        val reading = reading ?: return
+        currentCoroutineContext().ensureActive()
+        val lookUp = openListed(chapterId, reading) ?: return
+        lookUpAndOpen(chapterId, lookUp, reading)
+    }
+
+    /** Opens [chapterId] if the library lists it. Otherwise returns the request to look it up with, or null when nothing may open. */
+    private fun openListed(chapterId: ChapterId, reading: PageReading): Any? {
         val edition = state.value.editions.firstOrNull { edition -> edition.chapters.any { it.id == chapterId } }
         val chapter = edition?.chapters?.first { it.id == chapterId }
         val request = Any()
         synchronized(sessions) {
-            if (shutdown != null || attached != null) return
+            if (shutdown != null || attached != null) return null
             opening = request
-            if (chapter != null) {
-                if (!state.value.canOpen(edition, chapter)) return
-                attach(chapter, reading)
-            }
+            if (chapter == null) return request
+            if (!state.value.canOpen(edition, chapter)) return null
+            attach(chapter, reading)
         }
-        if (chapter != null) publishSession() else scope.launch { lookUpAndOpen(chapterId, request, reading) }
+        publishSession()
+        return null
     }
 
     /**
      * Opens [chapterId] of an edition from a source that the library did not list when it was asked
-     * for, unless [request] gave way to a later one. An edition that was added or restored since is
-     * shown in the library first.
+     * for, unless [request] gave way to a later one or the caller is cancelled. An edition that was
+     * added or restored since is shown in the library first.
      */
     private suspend fun lookUpAndOpen(chapterId: ChapterId, request: Any, reading: PageReading) {
+        val caller = currentCoroutineContext()
         listing.withLock {
             val (edition, listed) = try {
                 database.await().read { reader ->
@@ -559,7 +575,7 @@ class LibraryController internal constructor(
             val shownBefore = state.value.unlisted
             // Shown before the chapter, so its neighbours are known, and an observer may close it already.
             mutableState.update { if (listed == null) it.copy(unlisted = edition.withAvailability()) else it.showing(listed) }
-            val opened = synchronized(sessions) { mayOpen(request).also { if (it) attach(chapter, reading) } }
+            val opened = synchronized(sessions) { (mayOpen(request) && caller.isActive).also { if (it) attach(chapter, reading) } }
             if (!opened) {
                 if (listed == null) mutableState.update { it.copy(unlisted = shownBefore) }
                 return
