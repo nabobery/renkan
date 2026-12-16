@@ -36,6 +36,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.withTimeout
 
 /** Loads candidates with the library's real database, package files and fetcher, and a scripted network. */
 class CandidateLoaderTest {
@@ -122,9 +123,9 @@ class CandidateLoaderTest {
             val transport = Transport { if ("releases" in it) CatalogResponse.Redirect("https://assets.example/one") else CatalogResponse.Body(bytes) }
             val loader = loader(db, transport)
 
-            assertEquals(CandidateLoad.NeedsApproval(OriginUse.Package, "https://releases.example", snapshot = 1), loader.load(id, name))
+            assertEquals(CandidateLoad.NeedsApproval("Example", OriginUse.Package, "https://releases.example", snapshot = 1), loader.load(id, name))
             db.write { it.catalog.approveOrigin(id, "https://releases.example") }
-            assertEquals(CandidateLoad.NeedsApproval(OriginUse.Redirect, "https://assets.example", snapshot = 1), loader.load(id, name))
+            assertEquals(CandidateLoad.NeedsApproval("Example", OriginUse.Redirect, "https://assets.example", snapshot = 1), loader.load(id, name))
             db.write { it.catalog.approveOrigin(id, "https://assets.example") }
             assertIs<CandidateLoad.Checked>(loader.load(id, name))
             assertEquals(listOf("https://releases.example/one.apk", "https://releases.example/one.apk", "https://assets.example/one"), transport.requests)
@@ -199,7 +200,7 @@ class CandidateLoaderTest {
             }
             coroutineScope {
                 val loading = async { loader(db, transport).load(id, name) }
-                asked.await()
+                withTimeout(30.seconds) { asked.await() }
                 loading.cancelAndJoin()
             }
             assertEquals(emptyList(), directory.toFile().list().orEmpty().toList())

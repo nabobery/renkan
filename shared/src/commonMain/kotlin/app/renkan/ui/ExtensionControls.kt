@@ -87,7 +87,7 @@ internal fun ExtensionControls(
     status?.runtime?.let { Text(it.explanation(), style = MaterialTheme.typography.bodyMedium) }
     if (step != null) Progress(step)
     if (step == null) status?.question?.let { ExtensionQuestionCard(it, packageName, extensions) }
-    if (step == null) status?.problem?.let { ErrorText(it.explanation(status.active)) }
+    if (step == null) status?.problem?.let { ErrorText(it.explanation(status.usableVersion())) }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (step != null) {
             if (step != ExtensionStep.Removing) TextButton(onClick = { extensions.cancel(packageName) }) { Text(if (step == ExtensionStep.Checking) "Stop checking" else "Cancel installation") }
@@ -122,6 +122,9 @@ internal fun ExtensionControls(
         )
     }
 }
+
+/** The installed version unless only installing it again can help. What was tried then may be another file with its version code. */
+private fun ExtensionStatus.usableVersion(): PackageApproval? = active.takeUnless { standing == Standing.Damaged || standing == Standing.Revoked }
 
 private fun ExtensionStatus?.installLabel(listed: CatalogPackage): String? {
     val active = this?.active
@@ -179,7 +182,7 @@ private fun ExtensionQuestionCard(question: ExtensionQuestion, packageName: Stri
 }
 
 private fun ExtensionQuestion.text(): String = when (this) {
-    is ExtensionQuestion.ContactOrigin -> originQuestion("The repository", use, origin)
+    is ExtensionQuestion.ContactOrigin -> originQuestion(repositoryName.ifBlank { "The repository" }, use, origin)
     is ExtensionQuestion.Approve -> buildString {
         append("Approve ${listed.name.ifBlank { listed.packageName }} ${listed.versionName} from ${repositoryName.ifBlank { "this repository" }}?\n\n")
         reasons.forEach { append(it.explanation()).append('\n') }

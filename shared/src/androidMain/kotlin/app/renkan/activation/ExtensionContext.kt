@@ -48,7 +48,7 @@ private class MemorySettings : SharedPreferences {
         synchronized(values) { listeners -= listener }
     }
 
-    /** Collects changes by key, where null removes the key. */
+    /** Collects changes by key until they are committed, where null removes the key. */
     private inner class Editor : SharedPreferences.Editor {
         private val changes = LinkedHashMap<String, Any?>()
         private var clear = false
@@ -65,12 +65,15 @@ private class MemorySettings : SharedPreferences {
         override fun clear() = apply { clear = true }
 
         override fun commit(): Boolean {
-            val told = synchronized(values) {
+            val (changed, told) = synchronized(values) {
                 if (clear) values.clear()
                 for ((key, value) in changes) if (value == null) values -= key else values[key] = value
-                listeners.toList()
+                val keys = changes.keys.toList()
+                clear = false
+                changes.clear()
+                keys to listeners.toList()
             }
-            for (key in changes.keys) told.forEach { it.onSharedPreferenceChanged(this@MemorySettings, key) }
+            for (key in changed) told.forEach { it.onSharedPreferenceChanged(this@MemorySettings, key) }
             return true
         }
 
