@@ -236,6 +236,20 @@ class ReaderSessionTest {
         suspend fun awaitUpdates(count: Int) = withTimeout(5_000) { while (updates.size < count) delay(5) }
     }
 
+    /** Records what is marked read, once [hold] is released, unless [failWith] says why it cannot be. */
+    private class Marks(@Volatile var failWith: Exception? = null, private val hold: CompletableDeferred<Unit>? = null) {
+        val attempts = AtomicInteger()
+        val marked: MutableList<Triple<ChapterId, ManifestRevisionId, Long>> = CopyOnWriteArrayList()
+
+        suspend fun mark(chapter: ChapterId, revision: ManifestRevisionId, generation: Long) {
+            val failure = failWith
+            attempts.incrementAndGet()
+            hold?.await()
+            failure?.let { throw it }
+            marked += Triple(chapter, revision, generation)
+        }
+    }
+
     private fun session(
         pages: List<PageReference>,
         start: PageAnchor? = null,
@@ -249,14 +263,17 @@ class ReaderSessionTest {
         mode: ReadingMode = ReadingMode.Continuous,
         direction: ReadingDirection = ReadingDirection.TopToBottom,
         atEnd: Boolean = false,
+        fromSource: Boolean = false,
+        marks: Marks = Marks(),
     ) = ReaderSession(
         title = "Chapter",
         chapterId = chapterId,
         resources = resources,
         imaging = imaging,
         scope = scope,
-        load = load ?: { LoadedChapter(chapterId, generation, revision(pages), start, chapterPages, mode = mode, direction = direction, atEnd = atEnd) },
+        load = load ?: { LoadedChapter(chapterId, generation, revision(pages), start, chapterPages, mode = mode, direction = direction, atEnd = atEnd, fromSource = fromSource) },
         save = saves::save,
+        mark = marks::mark,
     )
 
     private suspend fun ReaderSession.showing(predicate: (ReaderView.Showing) -> Boolean = { true }): ReaderView.Showing =
@@ -757,6 +774,7 @@ class ReaderSessionTest {
             imaging = FakeImaging(),
             scope = scope,
             load = { LoadedChapter(id, 0, revision, null, FakePages()) },
+            mark = { _, _, _ -> error("Nothing was marked read.") },
             save = { update ->
                 saving.complete(Unit)
                 proceed.await()
@@ -828,6 +846,7 @@ class ReaderSessionTest {
             imaging = FakeImaging(),
             scope = scope,
             load = { LoadedChapter(chapterId, 0, revision(pages), null, FakePages()) },
+            mark = { _, _, _ -> error("Nothing was marked read.") },
             save = { update ->
                 saving.complete(Unit)
                 proceed.await()
@@ -2870,5 +2889,234 @@ class ReaderSessionTest {
             assertEquals(emptyList(), saves.updates, "$failure")
             assertTrue(!session.placeNotSaved, "$failure")
         }
+    }
+
+    private val online = (0 until 12).map { page(it) }
+
+    @Test
+    fun endOfAChapterFromASourceOffersAReadMarkAndAsksForNoSkippedPage() = runBlocking {
+        val pagesObject = FakePages()
+        val saves = Saves()
+        val marks = Marks()
+        val session = session(online, chapterPages = pagesObject, saves = saves, marks = marks, fromSource = true)
+        session.setViewport(400, 600)
+        session.rendered(600)
+        session.markRead()
+        session.scrollBy(100_000f)
+        session.settle()
+        session.showing { it.offersReadMark }
+
+        assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "The chapter completed without its skipped pages.")
+        // Pages beside the view are drawn by now, so only drawing the same view again could change it.
+        val still = session.showing().frame
+        assertTrue(!session.drawFramesUntil(300) { saves.completions > 0 })
+        assertEquals(still, session.showing().frame, "Drawing the end kept changing what is shown.")
+        assertEquals(emptyList(), pagesObject.reads.filter { it in online.subList(3, 9).map(PageReference::entryName) })
+        assertEquals(0, marks.attempts.get())
+
+        session.markRead()
+        session.showing { !it.offersReadMark }
+        session.markRead()
+        withTimeout(5_000) { while (!session.savedAsRead) delay(5) }
+        session.scrollBy(-300f)
+        session.settle()
+        session.close()
+
+        assertEquals(listOf(Triple(chapterId, revisionId, 3L)), marks.marked.toList())
+        assertTrue(saves.updates.last().completed, "A later place was saved without the mark.")
+        assertEquals(listOf(false), saves.updates.dropLast(1).map { it.completed })
+    }
+
+    @Test
+    fun readMarkIsOfferedOnlyOnceThePersonReachesTheEndAndWhileTheyStay() = runBlocking {
+        for (mode in ReadingMode.entries) {
+            val session = session(online, fromSource = true, mode = mode, atEnd = true)
+            session.setViewport(800, 1000)
+            session.drawn()
+            assertTrue(!session.drawFramesUntil(300) { (session.view.value as ReaderView.Showing).offersReadMark }, "Opening at the end offered it in $mode.")
+            session.setViewport(780, 1000)
+            session.drawn()
+            assertTrue(!session.drawFramesUntil(300) { (session.view.value as ReaderView.Showing).offersReadMark }, "Resizing offered it in $mode.")
+
+            if (mode == ReadingMode.Continuous) session.scrollBy(40f) else assertEquals(PageTurn.Arrived, session.turn(forward = true))
+            session.showing { it.offersReadMark }
+            if (mode == ReadingMode.Continuous) session.scrollBy(-300f) else session.turn(forward = false)
+            session.showing { !it.offersReadMark }
+            session.close()
+        }
+    }
+
+    @Test
+    fun chapterRestoredAtItsEndOffersAReadMarkOnTheFirstStepForwardAndTheNextStepStillLeavesIt() = runBlocking {
+        for (mode in listOf(ReadingMode.SinglePage, ReadingMode.TwoPages)) {
+            val pagesObject = FakePages()
+            val saves = Saves()
+            val session = session(online, start = PageAnchor(PageId("p11"), 0.0), chapterPages = pagesObject, saves = saves, fromSource = true, mode = mode)
+            session.setViewport(800, 1000)
+            session.drawn()
+            assertTrue(!session.drawFramesUntil(300) { (session.view.value as ReaderView.Showing).offersReadMark }, "Restoring offered it in $mode.")
+
+            assertEquals(PageTurn.Arrived, session.turn(forward = true))
+            session.showing { it.offersReadMark }
+            assertTrue(!session.drawFramesUntil(300) { saves.attempts.get() > 0 })
+            assertEquals(PageTurn.PastEnd, session.turn(forward = true))
+            session.close()
+            assertEquals(emptyList(), pagesObject.reads.filter { it in online.subList(0, 8).map(PageReference::entryName) }, "$mode")
+        }
+    }
+
+    @Test
+    fun chapterWithAFileChecksItsSkippedPagesAndNeverOffersAReadMark() = runBlocking {
+        val saves = Saves()
+        val marks = Marks()
+        val session = session(online, chapterPages = FakePages(missing = setOf("5.png")), saves = saves, marks = marks)
+        session.setViewport(400, 600)
+        session.rendered(600)
+        session.scrollBy(100_000f)
+        assertTrue(session.drawFramesUntil { (session.view.value as ReaderView.Showing).problem != null }, "The skipped pages were not checked.")
+        assertTrue(!session.drawFramesUntil(300) { (session.view.value as ReaderView.Showing).offersReadMark })
+        session.markRead()
+        session.close()
+        assertEquals(0, marks.attempts.get())
+        assertEquals(0, saves.completions)
+    }
+
+    @Test
+    fun pageStillBeingReadBesideTheEndHoldsBackTheReadMarkUntilTheChapterCompletes() = runBlocking {
+        val held = CompletableDeferred<Unit>()
+        val pagesObject = FakePages(held = mapOf("0.png" to held))
+        val saves = Saves()
+        val session = session(online.take(2), start = PageAnchor(PageId("p1"), 0.0), chapterPages = pagesObject, saves = saves, fromSource = true)
+        session.setViewport(400, 600)
+        session.rendered(600)
+        session.scrollBy(40f)
+        assertTrue(!session.drawFramesUntil(300) { (session.view.value as ReaderView.Showing).offersReadMark }, "It was offered while the page was on its way.")
+        held.complete(Unit)
+        assertTrue(session.drawFramesUntil { saves.completions > 0 })
+        assertTrue(!session.showing().offersReadMark)
+        session.close()
+        assertEquals(listOf("0.png", "1.png"), pagesObject.reads.sorted())
+    }
+
+    @Test
+    fun pageBesideTheEndThatNoRoomIsLeftToDecodeLeavesTheReadMarkOffered() = runBlocking {
+        val room = 8L shl 20
+        val pagesObject = FakePages(wholeImageBytesOf = mapOf("0.png" to room))
+        val imaging = FakeImaging()
+        val session = session(
+            online.take(2), start = PageAnchor(PageId("p1"), 0.0), chapterPages = pagesObject, imaging = imaging, fromSource = true,
+            resources = resources(tileBytes = room, tileBytesTarget = 1L shl 20),
+        )
+        session.setViewport(400, 600)
+        session.rendered(600)
+        session.scrollBy(40f)
+        session.showing { it.offersReadMark }
+        session.close()
+        assertEquals(1, pagesObject.reads.count { it == "0.png" })
+        assertEquals(setOf("1.png"), imaging.decodes.mapTo(HashSet()) { it.page })
+    }
+
+    @Test
+    fun retriedPageThatSettlesDuringTheCheckOfAnotherIsCheckedTooAndTheChapterCompletes() = runBlocking {
+        val long = listOf(page(0), page(1, height = 12_000), page(2))
+        val besideTheEnd = CompletableDeferred<Unit>()
+        val opened = CopyOnWriteArrayList<FakePages>()
+        val imaging = FakeImaging().apply { failing = { it.page == "0.png" || (it.page == "1.png" && it.top == 0) } }
+        val saves = Saves()
+        val session = session(long, imaging = imaging, saves = saves, load = {
+            val chapterPages = FakePages(held = if (opened.isEmpty()) emptyMap() else mapOf("1.png" to besideTheEnd)).also { opened += it }
+            LoadedChapter(chapterId, 3, revision(long), null, chapterPages, fromSource = true)
+        })
+        session.setViewport(400, 600)
+        session.showing { "2 pages" in it.problem?.message.orEmpty() }
+        session.scrollBy(100_000f)
+        session.showing { it.offersReadMark }
+
+        imaging.failing = { false }
+        session.retry()
+        // The check listed its pages before it read this one, while the page beside the end was still on its way.
+        assertTrue(session.drawFramesUntil { opened.size == 2 && "0.png" in opened[1].reads }, "The skipped failed page was not checked.")
+        besideTheEnd.complete(Unit)
+        assertTrue(session.drawFramesUntil { saves.completions > 0 }, "The rows that failed in the other page were not checked.")
+        assertTrue(!session.showing().offersReadMark)
+        session.close()
+    }
+
+    @Test
+    fun retryAtTheEndOfAChapterFromASourceReadsTheFailedPageAgainAndNoSkippedOne() = runBlocking {
+        val opened = CopyOnWriteArrayList<FakePages>()
+        val saves = Saves()
+        val session = session(online, saves = saves, load = {
+            val chapterPages = FakePages(missing = if (opened.isEmpty()) setOf("1.png") else emptySet()).also { opened += it }
+            LoadedChapter(chapterId, 3, revision(online), null, chapterPages, fromSource = true)
+        })
+        session.setViewport(400, 600)
+        session.showing { it.problem != null }
+        session.scrollBy(100_000f)
+        session.showing { it.offersReadMark && it.problem != null }
+
+        session.retry()
+        assertTrue(session.drawFramesUntil { opened.size == 2 && "1.png" in opened[1].reads }, "The failed page was not read again.")
+        session.showing { it.offersReadMark && it.problem == null }
+        assertTrue(!session.drawFramesUntil(300) { saves.completions > 0 })
+        session.close()
+        assertEquals(emptyList(), opened.flatMap { it.reads }.filter { it in online.subList(3, 9).map(PageReference::entryName) })
+        assertEquals(1, opened[1].reads.count { it == "1.png" })
+    }
+
+    @Test
+    fun readMarkThatCannotBeSavedSaysSoAndCanBeAskedForAgain() = runBlocking {
+        val marks = Marks(failWith = IOException("The disk is full."))
+        val session = session(online, marks = marks, fromSource = true)
+        session.setViewport(400, 600)
+        session.rendered(600)
+        session.scrollBy(100_000f)
+        session.showing { it.offersReadMark }
+        session.markRead()
+        session.showing { it.notice != null && it.offersReadMark }
+        assertTrue(!session.savedAsRead)
+
+        marks.failWith = null
+        session.markRead()
+        session.showing { it.notice == null && !it.offersReadMark }
+        session.close()
+        assertEquals(1, marks.marked.size)
+    }
+
+    @Test
+    fun readMarkOfAChapterThatChangedOrWasResetStopsSavingInstead() = runBlocking {
+        for (failure in listOf(LibraryStaleStateException("revised"), ReadingStateResetException("reset"))) {
+            val marks = Marks(failWith = failure)
+            val session = session(online, marks = marks, fromSource = true)
+            session.setViewport(400, 600)
+            session.rendered(600)
+            session.scrollBy(100_000f)
+            session.showing { it.offersReadMark }
+            session.markRead()
+            session.showing { it.notice != null && !it.offersReadMark }
+            session.markRead()
+            session.close()
+            assertEquals(1, marks.attempts.get(), "$failure")
+            assertTrue(!session.savedAsRead, "$failure")
+        }
+    }
+
+    @Test
+    fun closingWaitsForAReadMarkTheMomentAfterItWasAskedFor() = runBlocking {
+        val hold = CompletableDeferred<Unit>()
+        val marks = Marks(hold = hold)
+        val session = session(online, marks = marks, fromSource = true)
+        session.setViewport(400, 600)
+        session.rendered(600)
+        session.scrollBy(100_000f)
+        session.showing { it.offersReadMark }
+        session.markRead()
+        val closing = scope.launch { session.close() }
+        withTimeout(5_000) { while (marks.attempts.get() == 0) delay(5) }
+        assertNull(withTimeoutOrNull(200) { closing.join() }, "Closing left the mark behind.")
+        hold.complete(Unit)
+        withTimeout(5_000) { closing.join() }
+        assertEquals(1, marks.marked.size)
+        assertTrue(session.savedAsRead)
     }
 }

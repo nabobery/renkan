@@ -223,8 +223,8 @@ class IsolatedSourcesTest {
     fun deadlineThatPassesOnceAnImageIsClosedLeavesTheSourceInUse() {
         val deadlines = Deadlines()
         running(IsolatedSources(context, allowLoopbackHttp = true, imageDeadline = { deadlines.await() })) { source ->
-            source.cover("http://127.0.0.1:${server.localPort}/large").bytes.close()
-            deadlines.set.receive()
+            // Closing before the deadline is set would cancel it, and there would be none to pass.
+            source.cover("http://127.0.0.1:${server.localPort}/large").bytes.use { deadlines.set.receive() }
             deadlines.pass(1)
             assertEquals("ok", source.say("/plain"))
         }

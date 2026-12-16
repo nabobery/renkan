@@ -4,6 +4,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import app.renkan.activation.ExtensionsState
 import app.renkan.activation.PackageApproval
 import app.renkan.activation.RuntimePackage
+import app.renkan.catalog.CatalogPackage
 import app.renkan.catalog.RepositoriesState
 import app.renkan.discovery.SearchReply
 import app.renkan.discovery.SearchState
@@ -124,7 +125,11 @@ class SourceController(
                 return@change "${offer.name} is already set up for this server. Choose another of the extension's sources for another account."
             }
             // Without it the source asks for its key, also after ending right here.
-            gateway.changeSecret(id, secret)
+            try {
+                gateway.changeSecret(id, secret)
+            } catch (_: IOException) {
+                return@change "${offer.name} was added, but its key couldn't be saved. Choose Change key to enter it again."
+            }
             publish()
             // Whatever the person opened while this was stored stays.
             synchronized(lock) { if (mutableState.value.browsing == null && !searching) browse(id) }
@@ -220,18 +225,23 @@ class SourceController(
                 null
             } catch (_: SourceInstanceExistsException) {
                 "This source is already set up with that extension."
+            } catch (stale: LibraryStaleStateException) {
+                if (!database().read { reader -> reader.isOutdated(source.id) }) throw stale
+                "The repository lists a newer version of this extension. Update it, then try again."
             }
         }
     }
 
-    override fun browse(source: SourceInstanceId?) = synchronized(lock) {
+    override fun browse(source: SourceInstanceId?): Unit = synchronized(lock) {
+        val known = mutableState.value.sources.firstOrNull { it.id == source }
+        if (source != null && known == null) return
         if (source != null) search.stop()
         forget()
         describing?.cancel()
         covering.cancel()
         covering = SupervisorJob(work)
         covers.forget()
-        mutableState.update { it.copy(browsing = source?.let(::Browsing)) }
+        mutableState.update { it.copy(browsing = known?.let { source -> Browsing(source.id, connection = source.connection) }) }
         if (source != null) {
             list(SourceQuery.Popular)
             loadFilters()
@@ -241,12 +251,13 @@ class SourceController(
 
     override fun loadFilters() {
         synchronized(lock) {
-            val source = mutableState.value.browsing?.source ?: return
+            val browsing = mutableState.value.browsing ?: return
+            val source = browsing.source
             describing?.cancel()
             show { it.copy(offersProblem = null) }
             scope.launch(work, start = CoroutineStart.LAZY) {
                 val job = coroutineContext[Job]
-                val answer = answerOf { withKey(source) { gateway.abilities(source) } }
+                val answer = answerOf { withKey(source) { gateway.abilities(source, browsing.connection) } }
                 synchronized(lock) {
                     if (describing === job) show { if (it.source == source) it.copy(offers = answer.getOrNull() ?: it.offers, offersProblem = answer.exceptionOrNull()?.sourceProblem()) else it }
                 }
@@ -340,7 +351,7 @@ class SourceController(
             val page = listed + 1
             scope.launch(work, start = CoroutineStart.LAZY) {
                 val job = coroutineContext[Job]
-                val answer = answerOf { withKey(browsing.source) { gateway.titles(browsing.source, browsing.query, page) } }
+                val answer = answerOf { withKey(browsing.source) { gateway.titles(browsing.source, browsing.query, page, browsing.connection) } }
                 synchronized(lock) {
                     if (listing !== job) return@synchronized
                     answer.onSuccess { listed = page }
@@ -585,7 +596,13 @@ class SourceController(
 
     private suspend fun publish() = publishing.withLock {
         val stored = try {
-            database().read { reader -> Stored(reader.remote.sources(), reader.installed(), reader.offers(), reader.remote.sources().associate { it.id to reader.remote.siteOrigins(it.id).toList() }) }
+            database().read { reader ->
+                val sources = reader.remote.sources()
+                Stored(
+                    sources, reader.installed(), reader.offers(), reader.outdated().map { it.name.ifBlank { it.packageName } },
+                    sources.associate { it.id to reader.remote.siteOrigins(it.id).toList() },
+                )
+            }
         } catch (failure: CancellationException) {
             throw failure
         } catch (_: Exception) {
@@ -607,13 +624,19 @@ class SourceController(
             )
         }
         synchronized(lock) {
-            mutableState.update { it.copy(loaded = true, sources = sources, offers = stored.offers) }
+            mutableState.update { it.copy(loaded = true, sources = sources, offers = stored.offers, needingUpdate = stored.needingUpdate) }
             search.retain { mutableState.value.mayAsk(it) }
         }
     }
 
     /** The active versions that may be used by name, each with its repository's address. */
-    private class Stored(val sources: List<SourceInstance>, val installed: Map<String, Pair<PackageApproval, String>>, val offers: List<SourceOffer>, val sites: Map<SourceInstanceId, List<SiteOrigin>>) {
+    private class Stored(
+        val sources: List<SourceInstance>,
+        val installed: Map<String, Pair<PackageApproval, String>>,
+        val offers: List<SourceOffer>,
+        val needingUpdate: List<String>,
+        val sites: Map<SourceInstanceId, List<SiteOrigin>>,
+    ) {
         fun standing(source: SourceInstance, hasKey: Boolean): SourceStanding {
             val (active, address) = installed[source.configuration.packageName] ?: return if (source.enabled) SourceStanding.ExtensionMissing else SourceStanding.Off
             val origin = SourceOrigin(active.repositoryId!!, active.signer)
@@ -640,6 +663,16 @@ class SourceController(
             val sites = if (needsServer) null else (listOf(source.homeUrl) + source.mirrorUrls).mapNotNull { SiteOrigin.of(it, allowLoopbackHttp) }.distinct().take(MAX_SITES)
             if (sites?.isEmpty() == true) null else SourceOffer(active.packageName, SourceOrigin(active.repositoryId, active.signer), source.id, source.name, source.language, sites)
         }
+    }
+
+    /** The newer versions listed for installed extensions Renkan can sign in for. A repository vouches only for the sources of the version it lists. */
+    private fun LibraryReader.outdated(): List<CatalogPackage> = installed().values.map { it.first }.filter { ServerSignIn.of(it.packageName) != null }.mapNotNull { active ->
+        catalog.catalog(active.repositoryId!!)?.packages?.firstOrNull { it.packageName == active.packageName && it.versionCode > active.versionCode }
+    }
+
+    private fun LibraryReader.isOutdated(source: SourceInstanceId): Boolean {
+        val packageName = remote.sources().firstOrNull { it.id == source }?.configuration?.packageName
+        return outdated().any { it.packageName == packageName }
     }
 
     private companion object {

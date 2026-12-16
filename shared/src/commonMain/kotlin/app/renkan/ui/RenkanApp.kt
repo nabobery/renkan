@@ -109,6 +109,13 @@ private fun Sources(
     val state = sources.state.collectAsState().value
     val browsing = state.browsing
     val opened = browsing?.opened
+    val source = browsing?.source?.value
+    var browsed by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(source) {
+        // What was typed for a source ends with browsing it, however that ended, but not with opening a title or chapter.
+        if (browsed != source) browsed?.let { saved.removeState("browse:$it") }
+        browsed = source
+    }
     val leave = {
         when {
             opened != null -> sources.open(null)

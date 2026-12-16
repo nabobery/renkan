@@ -251,6 +251,7 @@ class RepositoriesScreenTest {
         assertShown("Showing 3 of 4 extensions. 1 hidden by your content choices.")
         assertShown("Notice for alpha-en: Moved to a new site")
         onNodeWithText("Show 2 sources").performClick()
+        assertShown("Notice for alpha-en: Moved to a new site")
         assertShown("ID: 9007199254740993")
         assertShown("Mirrors: https://m1.example, https://m2.example")
         assertShown("Not supported: extension library 1.7")

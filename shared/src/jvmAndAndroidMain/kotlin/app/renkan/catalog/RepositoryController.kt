@@ -37,7 +37,8 @@ import kotlinx.coroutines.withTimeoutOrNull
  * Each refresh is its own job. It takes a ticket in one transaction, fetches and decodes outside any,
  * and publishes in another that checks the ticket, so a response that arrives after the repository
  * was refreshed again, disabled or removed changes nothing. Up to [MAX_RUNNING] refreshes run at
- * once, each for at most [deadline], and others wait for one to end.
+ * once, and others wait for one to end. Each has [deadline] to fetch and decode, and what it got in
+ * time is stored even when storing takes longer.
  *
  * Changes run one at a time in the order they were asked for and never wait for a refresh. Whatever
  * is shown is read after the commits it reflects, also when a refresh was cancelled while it

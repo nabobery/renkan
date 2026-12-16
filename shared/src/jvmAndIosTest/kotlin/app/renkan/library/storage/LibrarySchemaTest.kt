@@ -126,6 +126,7 @@ class LibrarySchemaTest {
             "INSERT INTO catalog_choice VALUES ('language', ''), ('content', 'nsfw')",
         )
         val invalidRows = mapOf(
+            "two repositories with one ID" to "INSERT INTO source_repository (id, address) VALUES ('r0', 'https://three.example/index.pb')",
             "two repositories at one address" to "INSERT INTO source_repository (id, address) VALUES ('r3', 'https://one.example/index.pb')",
             "empty address" to "INSERT INTO source_repository (id, address) VALUES ('r4', '')",
             "enabled that is neither 0 nor 1" to "UPDATE source_repository SET enabled = 2 WHERE id = 'r0'",
@@ -134,6 +135,7 @@ class LibrarySchemaTest {
             "catalog without a refresh time" to "UPDATE source_repository SET refreshed_at = NULL WHERE id = 'r1'",
             "refresh time without a catalog" to "UPDATE source_repository SET refreshed_at = 1 WHERE id = 'r0'",
             "catalog without a signing key" to "UPDATE source_repository SET signing_key = NULL WHERE id = 'r1'",
+            "empty signing key" to "UPDATE source_repository SET signing_key = '' WHERE id = 'r1'",
             "failure without a time" to "UPDATE source_repository SET failure = 'unreachable' WHERE id = 'r1'",
             "empty failure" to "UPDATE source_repository SET failure = '', failed_at = 1 WHERE id = 'r1'",
             "package of a missing repository" to packageRow("no-repository", 0, "app.two"),
@@ -148,6 +150,7 @@ class LibrarySchemaTest {
             "source ID that is text" to sourceRow("r1", "'x'", 0, 1),
             "mirror of a missing source" to "INSERT INTO catalog_source_mirror VALUES ('r1', 99, 0, 'https://mirror.example')",
             "two mirrors at one position" to "INSERT INTO catalog_source_mirror VALUES ('r1', (-9223372036854775807 - 1), 0, 'https://again.example')",
+            "negative mirror position" to "INSERT INTO catalog_source_mirror VALUES ('r1', (-9223372036854775807 - 1), -1, 'https://again.example')",
             "approval for a missing repository" to "INSERT INTO repository_approved_origin VALUES ('no-repository', 'https://other.example')",
             "approval recorded twice" to "INSERT INTO repository_approved_origin VALUES ('r1', 'https://other.example')",
             "approval of nothing" to "INSERT INTO repository_approved_origin VALUES ('r1', '')",
