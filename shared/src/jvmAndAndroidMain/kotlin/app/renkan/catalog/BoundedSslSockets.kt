@@ -100,6 +100,8 @@ private class BoundedSslSocket(private val socket: SSLSocket, allowance: Receive
     override fun startHandshake() = socket.startHandshake()
     override fun getSession(): SSLSession = socket.session
     override fun getHandshakeSession(): SSLSession? = socket.handshakeSession
+    // Added in API 29. Only a platform that has it calls it.
+    @Suppress("NewApi")
     override fun getApplicationProtocol(): String? = socket.applicationProtocol
     override fun getSSLParameters(): SSLParameters = socket.sslParameters
     override fun setSSLParameters(parameters: SSLParameters) {
