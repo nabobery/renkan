@@ -190,20 +190,16 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
             ) {
                 shown?.problem?.let { Problem(it, retry, library) }
                 if (shown?.offersReadMark == true) {
-                    // Forgotten with the offer, so the next one is shown again.
-                    var dismissed by remember { mutableStateOf(false) }
-                    if (!dismissed) {
-                        ReadMarkOffer(
-                            onMarkRead = {
-                                reader.markRead()
-                                focus.requestFocus()
-                            },
-                            onDismiss = {
-                                dismissed = true
-                                focus.requestFocus()
-                            },
-                        )
-                    }
+                    ReadMarkOffer(
+                        onMarkRead = {
+                            reader.markRead()
+                            focus.requestFocus()
+                        },
+                        onDismiss = {
+                            reader.declineReadMark()
+                            focus.requestFocus()
+                        },
+                    )
                 }
                 shown?.notice?.let { Bar { Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }
                 library?.activity?.let { activity ->

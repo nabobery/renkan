@@ -5,6 +5,7 @@ import app.renkan.activation.ActivePackages
 import app.renkan.library.index.ByteArraySink
 import app.renkan.library.index.ChapterChangedException
 import app.renkan.library.index.ChapterPages
+import app.renkan.library.index.PageSink
 import app.renkan.library.index.TestImages
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.LibraryDatabase
@@ -34,10 +35,8 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.flow.MutableStateFlow
-import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -59,12 +58,10 @@ class SourceGatewayTest {
 
         @Volatile var code: ActiveCode? = SourceFixture.code()
         val sessions = SourceSessions(runner, scope)
-        /** How often the gateway turned to the library. */
-        val lookups = MutableStateFlow(0)
 
         /** Runs each time before the gateway gets the library. */
         @Volatile var turning: suspend () -> Unit = {}
-        val gateway = SourceGateway({ lookups.update { it + 1 }; turning(); db }, sessions, { ActivePackages { _, _ -> code } }, secrets)
+        val gateway = SourceGateway({ turning(); db }, sessions, { ActivePackages { _, _ -> code } }, secrets)
 
         suspend fun source(id: Int = 0, packageName: String = KOMGA): SourceInstanceId =
             db.addSource(sourceIds[id], packageName).also { secrets.kept[it] = "key-$id" }
@@ -277,22 +274,19 @@ class SourceGatewayTest {
     @Test
     fun sourceTurnedOffWhileItWaitsForAnotherOneIsNotStarted() = gatewayTest {
         val (one, two) = listOf(source(0), source(1))
-        val asked = CompletableDeferred<Unit>()
-        val answer = CompletableDeferred<Unit>()
-        server.titles = { _, _ ->
-            asked.complete(Unit)
-            answer.await()
-            ListedTitles(emptyList(), hasMore = false)
+        gateway.titles(one, SourceQuery.Popular, 1)
+        val ending = CompletableDeferred<Unit>()
+        val ended = CompletableDeferred<Unit>()
+        server.ending = {
+            ending.complete(Unit)
+            ended.await()
         }
-        val first = scopeAsync { gateway.titles(one, SourceQuery.Popular, 1) }
-        withTimeout(10_000) { asked.await() }
-        val before = lookups.value
         val waiting = scopeAsync { runCatching { gateway.titles(two, SourceQuery.Popular, 1) } }
-        withTimeout(10_000) { lookups.first { it > before } }
+        // It has its permission by now, and starts once the other one ended.
+        withTimeout(10_000) { ending.await() }
         db.write { it.remote.setSourceEnabled(two, false) }
         gateway.endWhatIsNotPermitted()
-        answer.complete(Unit)
-        withTimeout(10_000) { first.await() }
+        ended.complete(Unit)
 
         assertEquals(SourceProblem.Unavailable, (withTimeout(10_000) { waiting.await() }.exceptionOrNull() as SourceFailure).problem)
         assertEquals(1, runner.started.size)
@@ -365,6 +359,61 @@ class SourceGatewayTest {
             assertEquals(1, gateway.refresh(edition))
             assertEquals(if (saved) "another" else "key-0", runner.started.last().start.access.secret)
         }
+    }
+
+    @Test
+    fun pagesListedForTheKeyBeforeAreNotStored() = gatewayTest {
+        val source = source()
+        val chapter = opened(source)
+        val listed = server.pages
+        val answered = CompletableDeferred<Unit>()
+        val released = CompletableDeferred<Unit>()
+        server.pages = { asked ->
+            turning = {
+                answered.complete(Unit)
+                released.await()
+            }
+            listed(asked)
+        }
+        val opening = scopeAsync { runCatching { gateway.open(chapter) } }
+        withTimeout(10_000) { answered.await() }
+        gateway.changeSecret(source, "another")
+        released.complete(Unit)
+
+        assertEquals(SourceProblem.Unavailable, (withTimeout(10_000) { opening.await() }.exceptionOrNull() as? SourceFailure)?.problem)
+        assertNull(revision(chapter))
+        gateway.open(chapter)
+        assertEquals(images.size, revision(chapter)!!.pages.size)
+    }
+
+    @Test
+    fun openingFromBeforeTheKeyChangedReadsAndEstablishesNothingMore() = gatewayTest {
+        val source = source()
+        val chapter = opened(source)
+        val first = gateway.open(chapter)
+        // The key changes while the image arrives.
+        val bytes = ByteArraySink()
+        val changing = object : PageSink by bytes {
+            override fun begin(declaredBytes: Long?) {
+                bytes.begin(declaredBytes)
+                runBlocking { gateway.changeSecret(source, "another") }
+            }
+        }
+        assertProblem(SourceProblem.Unavailable) { first.read(revision(chapter)!!.pages[0], changing) }
+        assertNull(revision(chapter)!!.pages[0].contentSha256)
+
+        val asked = AtomicInteger()
+        val image = server.image
+        server.image = { page -> image(page).also { asked.incrementAndGet() } }
+        assertProblem(SourceProblem.Unavailable) { first.bytes(chapter, 1) }
+        assertEquals(0, asked.get())
+        // Also when it was opened with pages stored before.
+        val known = gateway.open(chapter)
+        gateway.changeSecret(source, "a third")
+        assertProblem(SourceProblem.Unavailable) { known.bytes(chapter, 1) }
+        assertNull(revision(chapter)!!.pages[1].contentSha256)
+
+        assertContentEquals(images[1], gateway.open(chapter).bytes(chapter, 1))
     }
 
     @Test

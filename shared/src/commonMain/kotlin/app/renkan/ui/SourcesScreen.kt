@@ -53,6 +53,7 @@ import androidx.compose.ui.unit.dp
 import app.renkan.library.storage.RemoteChapterListing
 import app.renkan.source.Browsing
 import app.renkan.source.ConfiguredSource
+import app.renkan.source.MAX_SEARCH_TEXT
 import app.renkan.source.OpenedTitle
 import app.renkan.source.SourceOffer
 import app.renkan.source.SourceProblem
@@ -236,7 +237,7 @@ internal fun SourceBrowseScreen(browsing: Browsing, state: SourcesState, sources
             Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = search,
-                    onValueChange = { search = it },
+                    onValueChange = { search = it.take(MAX_SEARCH_TEXT) },
                     label = { Text("Search this source") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),

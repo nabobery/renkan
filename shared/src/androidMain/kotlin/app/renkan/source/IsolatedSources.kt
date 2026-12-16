@@ -214,9 +214,16 @@ private class IsolatedSource(
 
     override suspend fun image(page: SourcePage): RemotePageImage {
         val started = TimeSource.Monotonic.markNow()
-        return exchange(Kind.Image, SourceWire.write(listOf(page))) { number, line ->
-            val length = DataInputStream(FramedInput(line.input).readAtMost(Long.SIZE_BYTES).inputStream()).readLong()
-            RemotePageImage(ImageBody(number, line, callTimeout - started.elapsedNow()), length.takeIf { it >= 0 })
+        var body: ImageBody? = null
+        try {
+            return exchange(Kind.Image, SourceWire.write(listOf(page))) { number, line ->
+                val length = DataInputStream(FramedInput(line.input).readAtMost(Long.SIZE_BYTES).inputStream()).readLong()
+                RemotePageImage(ImageBody(number, line, callTimeout - started.elapsedNow()).also { body = it }, length.takeIf { it >= 0 })
+            }
+        } catch (failure: Throwable) {
+            // It was there, but nobody is left to close it.
+            body?.close()
+            throw failure
         }
     }
 

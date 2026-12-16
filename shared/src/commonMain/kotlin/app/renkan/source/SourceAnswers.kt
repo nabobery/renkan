@@ -12,6 +12,9 @@ data class ListedChapter(val key: String, val name: String, val number: Float?, 
 /** A title's chapters from the first to the last. */
 data class ListedChapters(val title: String, val chapters: List<ListedChapter>)
 
+/** The longest text to search for, in characters. */
+const val MAX_SEARCH_TEXT = 4_096
+
 /** What to list of a source. */
 sealed interface SourceQuery {
     data object Popular : SourceQuery

@@ -1132,6 +1132,12 @@ class RemoteLibraryTest {
             assertFailsWith<IllegalArgumentException> { db.storePages(ticket, chapter, 0) }
             assertFailsWith<LibraryStaleStateException> { db.storePages(ticket, ChapterId("unknown"), 1) }
             assertEquals(emptyList(), db.read { it.manifestRevisions(chapter) })
+
+            val files = LocalChapterImport("local/Seed/Ch. 1.cbz", "1", null, listOf(LocalPageImport("1.png", 0, firstDigest, size = size)), kind = ChapterKind.Archive)
+            val local = db.write { it.importEdition(LocalEditionImport("Seed", null, null, listOf(files))) }.chapters.single().chapterId
+            val before = db.read { it.manifestRevisions(local) }
+            assertFailsWith<LibraryStaleStateException> { db.storePages(ticket, local, 2, replacing = before.single().id) }
+            assertEquals(before, db.read { it.manifestRevisions(local) })
         }
     }
 }

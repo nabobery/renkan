@@ -1,5 +1,11 @@
 package app.renkan.source
 
+import android.content.ComponentName
+import android.content.Context
+import android.content.ContextWrapper
+import android.content.Intent
+import android.content.ServiceConnection
+import android.os.IBinder
 import android.system.Os
 import androidx.test.platform.app.InstrumentationRegistry
 import app.renkan.activation.PackageCode
@@ -10,6 +16,7 @@ import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.concurrent.thread
 import kotlin.test.AfterTest
@@ -19,7 +26,6 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
-import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CompletableDeferred
@@ -39,6 +45,9 @@ class IsolatedSourcesTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
     private val reached = CopyOnWriteArrayList<String>()
     private val stalled = CompletableDeferred<Unit>()
+
+    /** Completed when code that never returns asks for its last address. */
+    private val spinning = CompletableDeferred<Unit>()
 
     /** Completed when the connection of a stalled answer is closed. */
     private val dropped = CompletableDeferred<Unit>()
@@ -65,6 +74,7 @@ class IsolatedSourcesTest {
             }
             "/large" -> { out.write("HTTP/1.1 200 OK\r\nContent-Length: ${large.size}\r\nConnection: close\r\n\r\n".encodeToByteArray()); out.write(large) }
             "/denied" -> out.write("HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n".encodeToByteArray())
+            "/spinning" -> { spinning.complete(Unit); out.write("HTTP/1.1 204 No Content\r\nConnection: close\r\n\r\n".encodeToByteArray()) }
             else -> out.write("HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".encodeToByteArray())
         }
     }
@@ -163,7 +173,6 @@ class IsolatedSourcesTest {
     @Test
     fun answersTheSourceNeverReadsDoNotHoldUpItsLaterRequests() = running(IsolatedSources(context, allowLoopbackHttp = true, requestTimeout = 3.seconds)) { source ->
         assertEquals("${FixtureSource.HOARDED}", source.say("hoard"))
-        assertFailsWith<SourceFailure> { source.say("/plain") }
         // Nothing here can see the first of them end.
         var answer: String? = null
         while (answer == null) answer = try { source.say("/plain") } catch (_: SourceFailure) { null.also { delay(100) } }
@@ -171,9 +180,17 @@ class IsolatedSourcesTest {
     }
 
     @Test
+    fun requestBeyondThoseASourceMayHaveOpenIsRefused() = running { source ->
+        assertEquals("${FixtureSource.HOARDED}", source.say("hoard"))
+        assertFailsWith<SourceFailure> { source.say("/plain") }
+        assertEquals(FixtureSource.HOARDED, reached.size)
+    }
+
+    @Test
     fun codeThatNeverReturnsHoldsUpNeitherTheCallerNorTheNextSource() {
         running { source ->
-            val call = async(Dispatchers.Default) { source.say("spin") }
+            val call = async(Dispatchers.Default) { source.say("reach, then spin") }
+            spinning.await()
             assertEquals("popular 1", source.titles(SourceQuery.Popular, 1).titles.single().title)
             assertPrompt { call.cancelAndJoin() }
         }
@@ -182,22 +199,25 @@ class IsolatedSourcesTest {
 
     @Test
     fun startGivenUpAtAnyPointLeavesNothingBehind() {
-        for (after in listOf(0, 5, 20, 60, 150, 400)) {
+        for (given in StartStep.entries) {
+            val steps = StartSteps(context)
             runBlocking {
                 val starting = launch(Dispatchers.Default) {
-                    val source = sources.start(start())
+                    val source = IsolatedSources(steps, allowLoopbackHttp = true).start(start())
                     try {
+                        steps.take(StartStep.Started)
                         source.say("kept")
+                        steps.take(StartStep.Answered)
                         awaitCancellation()
                     } finally {
                         source.end()
                     }
                 }
-                delay(after.milliseconds)
+                withTimeout(30.seconds) { steps.taken(given) }
                 assertPrompt { starting.cancelAndJoin() }
             }
             running { source ->
-                assertEquals("0", source.say("kept"), "after $after ms")
+                assertEquals("0", source.say("kept"), "given up at $given")
                 assertEquals("ok", source.say("/plain"))
             }
         }
@@ -231,6 +251,30 @@ class IsolatedSourcesTest {
         val started = TimeSource.Monotonic.markNow()
         block()
         assertTrue(started.elapsedNow() < 3.seconds, "It took ${started.elapsedNow()}.")
+    }
+
+    private enum class StartStep { Bound, Connected, Started, Answered }
+
+    /** Says when a source's start took each [StartStep]. */
+    private class StartSteps(base: Context) : ContextWrapper(base) {
+        private val steps = StartStep.entries.associateWith { CompletableDeferred<Unit>() }
+        private val connections = ConcurrentHashMap<ServiceConnection, ServiceConnection>()
+
+        fun take(step: StartStep) = steps.getValue(step).complete(Unit)
+        suspend fun taken(step: StartStep) = steps.getValue(step).await()
+
+        override fun bindService(service: Intent, connection: ServiceConnection, flags: Int): Boolean {
+            val watched = object : ServiceConnection by connection {
+                override fun onServiceConnected(name: ComponentName, service: IBinder) {
+                    connection.onServiceConnected(name, service)
+                    take(StartStep.Connected)
+                }
+            }
+            connections[connection] = watched
+            return super.bindService(service, watched, flags).also { take(StartStep.Bound) }
+        }
+
+        override fun unbindService(connection: ServiceConnection) = super.unbindService(connections.remove(connection) ?: connection)
     }
 
     private companion object {

@@ -61,7 +61,7 @@ class SourceGateway(
 ) : RemoteChapters {
     /**
      * Held while a source gets another account, until the one before can answer nothing more, and while
-     * storing what an account listed. So that is stored before such a change begins, or not at all.
+     * storing what an account sent. So that is stored before such a change begins, or not at all.
      */
     private val accounts = Mutex()
 
@@ -126,14 +126,15 @@ class SourceGateway(
             val stored = reader.remote.remoteChapters(edition.editionId).first { it.chapterId == chapterId }
             Triple(edition.sourceId, ListedChapter(stored.key, stored.name.orEmpty(), null, null), reader.manifestRevisions(chapterId).lastOrNull())
         } ?: throw SourceFailure(SourceProblem.NotFound)
+        val account = accounts.withLock { accountOf(source) }
         // Pages replaced by an earlier try of the same choice are not replaced again.
         val opened = if (known != null && known.id != replacing) {
-            OpenedChapter(chapterId, known.id, known.pages.size, source, chapter, listed = null)
+            OpenedChapter(chapterId, known.id, known.pages.size, source, account, chapter, listed = null)
         } else {
             val answer = ask(source) { it.pages(chapter) }
             if (answer.value.isEmpty()) throw SourceFailure(SourceProblem.Failed, "It lists no pages for this chapter.")
-            val revision = store { it.remote.storePages(answer.ticket, chapterId, known?.id, answer.value.size) }
-            OpenedChapter(chapterId, revision.id, revision.pages.size, source, chapter, answer)
+            val revision = storeFrom(source, account) { it.remote.storePages(answer.ticket, chapterId, known?.id, answer.value.size) }
+            OpenedChapter(chapterId, revision.id, revision.pages.size, source, account, chapter, answer)
         }
         return RemotePages(limits, opened, opened)
     }
@@ -170,14 +171,16 @@ class SourceGateway(
     /**
      * The pages of one opening of a chapter. The source is asked where they are once, when the first
      * one is needed, and again after a failure, since such addresses may expire. All of it happens
-     * under the one permission the first answer had, so pages from before and after the source was
-     * connected again never mix: opening the chapter again gets another one.
+     * under the one permission the first answer had and while the source keeps its [account], so pages
+     * from before and after the source was connected again or got another key never mix: opening the
+     * chapter again gets another one.
      */
     private inner class OpenedChapter(
         private val chapterId: ChapterId,
         private val revisionId: ManifestRevisionId,
         private val pageCount: Int,
         private val source: SourceInstanceId,
+        private val account: Int,
         private val chapter: ListedChapter,
         private var listed: Answer<List<SourcePage>>?,
     ) : RemotePageSource, PageDigests {
@@ -188,6 +191,7 @@ class SourceGateway(
         private var permission: SourceTicket? = listed?.ticket
 
         override suspend fun open(page: PageReference): RemotePageImage {
+            accounts.withLock { requireAccount(source, account) }
             val answer = listing.withLock {
                 listed ?: ask(source, permission) { it.pages(chapter) }.also {
                     permission = it.ticket
@@ -206,7 +210,7 @@ class SourceGateway(
             }
         }
 
-        override suspend fun establish(page: PageReference, sha256: String, image: CheckedImage): String = store {
+        override suspend fun establish(page: PageReference, sha256: String, image: CheckedImage): String = storeFrom(source, account) {
             it.remote.establishPage(
                 checkNotNull(permission), chapterId, revisionId, page.id, sha256, PageSize(image.width, image.height, image.byteCount), image.orientation,
             )
@@ -276,10 +280,17 @@ class SourceGateway(
 
     private suspend fun <T> store(write: (LibraryWriter) -> T): T = permitted { database().write(write) }
 
-    /** Stores [listed] with [write], unless its source got another account since it was asked. */
-    private suspend fun <T> storeListed(listed: TitleListing, write: (LibraryWriter) -> T): T = accounts.withLock {
-        if (accountOf(listed.ticket.sourceId) != listed.account) throw SourceFailure(SourceProblem.Unavailable)
+    private suspend fun <T> storeListed(listed: TitleListing, write: (LibraryWriter) -> T): T = storeFrom(listed.ticket.sourceId, listed.account, write)
+
+    /** Stores with [write] what [source] answered, unless it got another account than the [account] it was asked with. */
+    private suspend fun <T> storeFrom(source: SourceInstanceId, account: Int, write: (LibraryWriter) -> T): T = accounts.withLock {
+        requireAccount(source, account)
         store(write)
+    }
+
+    /** Called while holding [accounts]. */
+    private fun requireAccount(source: SourceInstanceId, account: Int) {
+        if (accountOf(source) != account) throw SourceFailure(SourceProblem.Unavailable)
     }
 
     private inline fun <T> permitted(block: () -> T): T = try {

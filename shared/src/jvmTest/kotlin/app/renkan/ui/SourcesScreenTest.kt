@@ -31,6 +31,7 @@ import app.renkan.library.storage.SourceOrigin
 import app.renkan.source.Browsing
 import app.renkan.source.ConfiguredSource
 import app.renkan.source.ListedTitle
+import app.renkan.source.MAX_SEARCH_TEXT
 import app.renkan.source.OpenedTitle
 import app.renkan.source.SourceOffer
 import app.renkan.source.SourceProblem
@@ -198,6 +199,15 @@ class SourcesScreenTest {
             listOf("browse s", "more", "list Search(text=se)", "open /seed", "read /2", "add false", "add true", "open null", "browse null"),
             sources.calls,
         )
+    }
+
+    @Test
+    fun longerSearchTextThanASourceTakesIsCutAsItIsTyped() = test(
+        SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id)),
+    ) { sources ->
+        onNode(hasSetTextAction()).performTextInput("a".repeat(MAX_SEARCH_TEXT + 1))
+        onNode(hasSetTextAction()).performImeAction()
+        assertEquals(listOf("list Search(text=${"a".repeat(MAX_SEARCH_TEXT)})"), sources.calls)
     }
 
     @Test
