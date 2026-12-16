@@ -300,7 +300,7 @@ class LibraryScreenTest {
             SourceStanding.ExtensionDamaged to "The extension for Komga is damaged",
             SourceStanding.ExtensionUnreadable to "couldn't read the extension for Komga",
             SourceStanding.KeyMissing to "can't read the key for Komga",
-            other to "from another repository or signer",
+            other to "isn't the one Komga was set up with",
         )
         val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(home, local, work)))
         val sources = SourcesScreenTest.FakeSources(SourcesState())

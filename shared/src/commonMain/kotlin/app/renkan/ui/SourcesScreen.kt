@@ -237,7 +237,7 @@ internal fun SourceStanding.noteInLibrary(name: String): String? = when (this) {
     SourceStanding.ExtensionMissing -> "The extension for $name isn't installed, or its repository is off or removed. See what to do under Sources."
     SourceStanding.ExtensionDamaged -> "The extension for $name is damaged or missing. See what to do under Sources."
     SourceStanding.ExtensionUnreadable -> "Renkan couldn't read the extension for $name. See what to do under Sources."
-    is SourceStanding.OtherExtension -> "The extension for $name is from another repository or signer now. Choose whether to use it under Sources."
+    is SourceStanding.OtherExtension -> "The installed extension isn't the one $name was set up with. Choose whether to use it under Sources."
 }
 
 @Composable
