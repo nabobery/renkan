@@ -659,18 +659,25 @@ class SourceController(
     }
 
     /** What the repositories list for the active versions of extensions that read a server Renkan can sign in to, or websites. */
-    private fun LibraryReader.offers(): List<SourceOffer> = installed().values.map { it.first }.filter { it.packageName != RuntimePackage.NAME }.flatMap { active ->
-        val listed = catalog.catalog(active.repositoryId!!)?.packages?.firstOrNull { it.packageName == active.packageName && it.versionCode == active.versionCode }
-        val needsServer = ServerSignIn.of(active.packageName) != null
-        listed?.sources.orEmpty().mapNotNull { source ->
-            val sites = if (needsServer) null else (listOf(source.homeUrl) + source.mirrorUrls).mapNotNull { SiteOrigin.of(it, allowLoopbackHttp) }.distinct().take(MAX_SITES)
-            if (sites?.isEmpty() == true) null else SourceOffer(active.packageName, SourceOrigin(active.repositoryId, active.signer), source.id, source.name, source.language, sites)
-        }
+    private fun LibraryReader.offers(): List<SourceOffer> = installed().values.flatMap { (active, _) ->
+        listed(active).firstOrNull { it.versionCode == active.versionCode }?.let { offered(active, it) }.orEmpty()
     }
 
-    /** The newer versions listed for installed extensions Renkan can sign in for. A repository vouches only for the sources of the version it lists. */
-    private fun LibraryReader.outdated(): List<CatalogPackage> = installed().values.map { it.first }.filter { ServerSignIn.of(it.packageName) != null }.mapNotNull { active ->
-        catalog.catalog(active.repositoryId!!)?.packages?.firstOrNull { it.packageName == active.packageName && it.versionCode > active.versionCode }
+    /** The newer versions listed for installed extensions with sources to set up. A repository vouches only for the sources of the version it lists. */
+    private fun LibraryReader.outdated(): List<CatalogPackage> = installed().values.mapNotNull { (active, _) ->
+        listed(active).firstOrNull { it.versionCode > active.versionCode && offered(active, it).isNotEmpty() }
+    }
+
+    private fun LibraryReader.listed(active: PackageApproval): List<CatalogPackage> =
+        catalog.catalog(active.repositoryId!!)?.packages.orEmpty().filter { it.packageName == active.packageName }
+
+    private fun offered(active: PackageApproval, listed: CatalogPackage): List<SourceOffer> {
+        if (active.packageName == RuntimePackage.NAME) return emptyList()
+        val needsServer = ServerSignIn.of(active.packageName) != null
+        return listed.sources.mapNotNull { source ->
+            val sites = if (needsServer) null else (listOf(source.homeUrl) + source.mirrorUrls).mapNotNull { SiteOrigin.of(it, allowLoopbackHttp) }.distinct().take(MAX_SITES)
+            if (sites?.isEmpty() == true) null else SourceOffer(active.packageName, SourceOrigin(active.repositoryId!!, active.signer), source.id, source.name, source.language, sites)
+        }
     }
 
     private fun LibraryReader.isOutdated(source: SourceInstanceId): Boolean {

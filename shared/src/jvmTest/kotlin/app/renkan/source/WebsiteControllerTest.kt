@@ -17,6 +17,7 @@ import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
 import app.renkan.library.index.TestImages
 import app.renkan.library.storage.LibraryWriter
+import app.renkan.library.storage.RepositoryId
 import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceOrigin
@@ -94,9 +95,13 @@ class WebsiteControllerTest {
         fun source(): ConfiguredSource = sources.state.value.sources.single()
         suspend fun source(condition: (ConfiguredSource) -> Boolean): ConfiguredSource = until { it.sources.singleOrNull()?.let(condition) == true }.sources.single()
 
-        suspend fun approve() {
-            library.openDatabase().write { it.approveSite() }
-            // Says so itself to nobody, so any change publishes it.
+        suspend fun approve(versionCode: Long = 1) {
+            library.openDatabase().write { it.approveSite(versionCode) }
+            publish()
+        }
+
+        /** Shows what was written to the library, which tells nobody by itself, as any change does. */
+        suspend fun publish() {
             sources.setEnabled(SourceInstanceId("none"), true)
             notice()
         }
@@ -110,6 +115,13 @@ class WebsiteControllerTest {
     }
 
     private fun LibraryWriter.approveSite(versionCode: Long = 1) {
+        val id = listSite(versionCode)
+        val version = PackageApproval(id, packageName, SourceFixture.signer, versionCode, SourceFixture.digest(versionCode))
+        activation.startProbe(version, checkNotNull(catalog.repository(id)).snapshot)
+        activation.activate(version)
+    }
+
+    private fun LibraryWriter.listSite(versionCode: Long): RepositoryId {
         val id = catalog.repositories().firstOrNull { it.address == SITES_INDEX }?.id ?: catalog.addRepository(SITES_INDEX)
         val listed = CatalogFixtures.extension(
             packageName,
@@ -121,9 +133,7 @@ class WebsiteControllerTest {
         )
         val index = CatalogFixtures.store(listOf(listed), signingKey = SourceFixture.signer.hex)
         catalog.activateCatalog(catalog.beginRefresh(id), assertIs<CatalogDecoding.Decoded>(CatalogDecoder.decode(index)).catalog, Instant.fromEpochSeconds(1))
-        val version = PackageApproval(id, packageName, SourceFixture.signer, versionCode, SourceFixture.digest(versionCode))
-        activation.startProbe(version, checkNotNull(catalog.repository(id)).snapshot)
-        activation.activate(version)
+        return id
     }
 
     private fun websiteTest(test: suspend Fixture.() -> Unit) {
@@ -178,11 +188,11 @@ class WebsiteControllerTest {
 
     @Test
     fun sourceWhoseUpdateNeedsTheRuntimeSaysSoInsteadOfAskingForAnInstallation() = websiteTest {
-        setUp()
+        val before = setUp()
         val started = runner.started.size
         code = SourceFixture.code(versionCode = 2, usesRuntime = true)
-        library.openDatabase().write { it.approveSite(versionCode = 2) }
-        sources.browse(source().id)
+        approve(versionCode = 2)
+        sources.browse(source { it.connection > before.connection }.id)
         val problem = until { it.browsing?.problem != null }.browsing!!.problem!!
         assertEquals(SourceProblem.RuntimeUnsupported, problem)
         assertTrue("Keiyoushi Runtime" in problem.explanation())
@@ -312,6 +322,16 @@ class WebsiteControllerTest {
     }
 
     @Test
+    fun websiteExtensionWhoseRepositoryListsANewerVersionAsksForItsUpdate() = websiteTest {
+        val source = setUp()
+        library.openDatabase().write { it.listSite(versionCode = 2) }
+        publish()
+        val outdated = until { it.offers.isEmpty() }
+        assertEquals(1, outdated.needingUpdate.size)
+        assertEquals(SourceStanding.Ready, outdated.sources.single { it.id == source.id }.standing)
+    }
+
+    @Test
     fun coverIsAskedForAgainOnceTheSiteItLedToIsAllowed() = websiteTest {
         val source = setUp()
         var asked = 0
@@ -335,26 +355,6 @@ class WebsiteControllerTest {
         assertEquals(3, asked)
     }
 
-    @Test
-    fun coverThatIsMissingForAnotherReasonIsNotAskedForAgain() = websiteTest {
-        val source = setUp()
-        var asked = 0
-        server.cover = { asked++; access.requests.refused(images); throw SourceFailure(SourceProblem.NotFound) }
-        assertNull(sources.cover(source.id, "https://manga.example/1.png"))
-        assertEquals(1, asked)
-    }
-
-    @Test
-    fun sourceOfAWebsiteIsNamedWithItsLanguage() = websiteTest {
-        val source = setUp()
-        val language = library.openDatabase().read { it.remote.source(source.id) }!!.labels.language
-        assertTrue(language.isNotEmpty())
-        assertTrue(source.name.endsWith(" ($language)"), source.name)
-        sources.open(ListedTitle("/s/1", "Title"))
-        until { it.browsing?.opened?.chapters != null }
-        sources.add()
-        val edition = withTimeout(20_000) { library.state.first { it.editions.isNotEmpty() } }.editions.single()
-        assertEquals(source.name, edition.sourceName)
     @Test
     fun coverIsAskedForAgainWhenItsSiteWasAllowedBeforeTheRefusalWasAnswered() = websiteTest {
         val source = setUp()
@@ -410,6 +410,26 @@ class WebsiteControllerTest {
         assertEquals(2, asked)
     }
 
+    @Test
+    fun coverThatIsMissingForAnotherReasonIsNotAskedForAgain() = websiteTest {
+        val source = setUp()
+        var asked = 0
+        server.cover = { asked++; access.requests.refused(images); throw SourceFailure(SourceProblem.NotFound) }
+        assertNull(sources.cover(source.id, "https://manga.example/1.png"))
+        assertEquals(1, asked)
+    }
+
+    @Test
+    fun sourceOfAWebsiteIsNamedWithItsLanguage() = websiteTest {
+        val source = setUp()
+        val language = library.openDatabase().read { it.remote.source(source.id) }!!.labels.language
+        assertTrue(language.isNotEmpty())
+        assertTrue(source.name.endsWith(" ($language)"), source.name)
+        sources.open(ListedTitle("/s/1", "Title"))
+        until { it.browsing?.opened?.chapters != null }
+        sources.add()
+        val edition = withTimeout(20_000) { library.state.first { it.editions.isNotEmpty() } }.editions.single()
+        assertEquals(source.name, edition.sourceName)
     }
 
     @Test
