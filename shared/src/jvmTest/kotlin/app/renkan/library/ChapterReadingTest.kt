@@ -49,6 +49,9 @@ import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ReaderResources
 import app.renkan.reader.ReaderView
 import app.renkan.reader.RealImages
+import app.renkan.reader.RealImages.bandColor
+import app.renkan.reader.RealImages.close as similar
+import app.renkan.reader.RealImages.colorAt
 import java.nio.ByteBuffer
 import java.nio.channels.ClosedChannelException
 import java.nio.channels.SeekableByteChannel
@@ -403,6 +406,46 @@ class ChapterReadingTest {
         assertEquals(-300f, carried.pages.first().top)
         assertEquals(1, dropped.pages.first().number)
         assertEquals(0f, dropped.pages.first().top)
+    }
+
+    @Test
+    fun chapterAddedBeforeWebpCountedKeepsItsPagesUntilItsUpdateIsAccepted() = fixture {
+        // An ignored name stands for a WebP page in an archive that an earlier version added.
+        fun chapter(second: String) = files.resolve("Chapter.cbz").also { file ->
+            val entries = listOf(1, 3, 4).map { TestZip.Entry("$it.png", RealImages.stripedPng(800, 1200, band = 1200, first = it), TestZip.DEFLATED) }
+            Files.write(file, TestZip.archive(listOf(entries[0], TestZip.Entry(second, RealImages.stripedWebp(800, 1200, band = 1200, first = 2), TestZip.DEFLATED)) + entries.drop(1)))
+        }
+        add(chapter("2.ignored"))
+        open().apply {
+            drawn()
+            scrollBy(900f)
+            settle()
+        }
+        close()
+        chapter("2.webp")
+
+        idle()
+        library.rescan()
+        library.state.mapNotNull { it.question }.first().answer(false)
+        val declined = idle()
+        val kept = open().drawn()
+        close()
+        rescanAccepting()
+        val reader = open()
+        val carried = reader.drawn()
+        reader.scrollBy(-600f)
+        val added = reader.view.first { view -> view is ReaderView.Showing && view.pages.any { it.number == 2 && it.tiles.isNotEmpty() } } as ReaderView.Showing
+        close()
+
+        assertEquals("1 chapter has changed pages.", declined.notice)
+        assertEquals(2, kept.pages.first().number)
+        assertEquals(-300f, kept.pages.first().top)
+        assertNull(kept.problem)
+        assertTrue(similar(bandColor(3), kept.pages.first().tiles.first().image.colorAt(10, 10)))
+        assertEquals(3, carried.pages.first().number, "The page added before it moves the saved image, not the place in it.")
+        assertEquals(-300f, carried.pages.first().top)
+        assertTrue(similar(bandColor(3), carried.pages.first().tiles.first().image.colorAt(10, 10)))
+        assertTrue(similar(bandColor(2), added.pages.first { it.number == 2 }.tiles.first().image.colorAt(10, 10)))
     }
 
     @Test

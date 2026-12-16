@@ -49,7 +49,7 @@ object TestImages {
     }
 
     /** Writes values least significant bit first and Huffman codes most significant bit first, as deflate does. */
-    private class BitWriter {
+    class BitWriter {
         private val output = ArrayList<Byte>()
         private var current = 0
         private var used = 0

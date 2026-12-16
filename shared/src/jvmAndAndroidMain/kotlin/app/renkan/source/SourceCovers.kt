@@ -10,6 +10,7 @@ import app.renkan.reader.PageReading
 import app.renkan.reader.ResourceBudget
 import app.renkan.reader.shownHeight
 import app.renkan.reader.shownWidth
+import app.renkan.reader.workingBytes
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
@@ -52,7 +53,7 @@ internal class SourceCovers(private val reading: PageReading) {
                 try {
                     withContext(reading.resources.decoding + NonCancellable) { decoder = reading.imaging.open(page.bytes, image) }
                     val pixels = (image.shownWidth / sample + 1L) * (rows / sample + 1L)
-                    reading.resources.tileBytes.reserve(pixels * (BYTES_PER_PIXEL + decoder!!.extraBytesPerPixel) + image.wholeImageBytes).use {
+                    reading.resources.tileBytes.reserve(pixels * BYTES_PER_PIXEL + decoder!!.workingBytes(image, pixels)).use {
                         var tile: DecodedTile? = null
                         withContext(reading.resources.decoding + NonCancellable) { tile = decoder!!.decode(0, rows, sample) }
                         tile!!.image

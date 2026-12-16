@@ -6,7 +6,7 @@ import app.renkan.library.storage.PageFailure.ImageTooLarge
 import app.renkan.library.storage.PageFailure.UnsupportedFormat
 import app.renkan.library.storage.PageOrientation
 
-enum class ImageFormat { Png, Jpeg }
+enum class ImageFormat { Png, Jpeg, WebP }
 
 sealed interface PageImageResult {
     /** [width] and [height] are as the file stores them, before [orientation] turns the image for display. */
@@ -15,7 +15,7 @@ sealed interface PageImageResult {
 }
 
 /**
- * Checks the structure of a PNG or JPEG file as its bytes stream past, without decoding pixels.
+ * Checks the structure of a PNG, JPEG or still WebP file as its bytes stream past, without decoding pixels.
  * Memory use does not depend on the file size.
  *
  * A PNG needs its signature, a valid header chunk first, intact chunk checksums, image data chunks
@@ -23,14 +23,16 @@ sealed interface PageImageResult {
  * segments, one frame header before its first scan, frame and scan headers whose lengths match
  * their component counts, entropy-coded data in every scan, and an end marker after a scan. A
  * stuffed `FF 00` counts as data, while restart markers and fill bytes do not. A second frame, as
- * in hierarchical JPEG, is an unsupported format. Bytes after the end are ignored. Dimensions beyond
- * [ChapterIndexLimits.maxImageSide] or [ChapterIndexLimits.maxImagePixels] fail the image.
+ * in hierarchical JPEG, is an unsupported format. Bytes after the end are ignored. A WebP needs what
+ * [WebpCheck] describes. Dimensions beyond [ChapterIndexLimits.maxImageSide] or
+ * [ChapterIndexLimits.maxImagePixels] fail the image.
  *
  * A JPEG's orientation comes from the first APP1 segment before its first scan that holds EXIF
  * data: the orientation entry of its first image file directory, a single SHORT from 1 to 8, when
  * that directory lies wholly inside the segment. Only
  * that segment is kept, which its 16-bit length bounds. Any other or malformed value leaves the
- * image upright and valid. PNG images are always upright.
+ * image upright and valid. A WebP's comes from its first `EXIF` chunk in the same way, when the
+ * directory lies within its first 64 KiB. PNG images are always upright.
  */
 internal class PageImageCheck(private val limits: ChapterIndexLimits) {
 
@@ -38,15 +40,19 @@ internal class PageImageCheck(private val limits: ChapterIndexLimits) {
         Sniff,
         PngChunkHeader, PngChunkData, PngChunkCrc,
         JpegMarkerPrefix, JpegMarkerCode, JpegLengthHigh, JpegLengthLow, JpegSegment, JpegEntropy, JpegEntropyPrefix,
+        Webp,
         Done,
     }
 
     /**
      * Bytes a decoder may need for the whole image, whatever region it decodes: 0 for images it can
      * decode row by row, and an upper estimate for an interlaced PNG or a progressive JPEG, whose
-     * later passes refine rows decoded before. Set once the header was read.
+     * later passes refine rows decoded before. Set once the header was read. For a WebP it also
+     * counts the rows being decoded, and is final only once the whole file was read, since its alpha
+     * and lossless data decide it.
      */
     var wholeImageBytes = 0L
+        get() = webp?.wholeImageBytes ?: field
         private set
 
     private var state = State.Sniff
@@ -56,8 +62,9 @@ internal class PageImageCheck(private val limits: ChapterIndexLimits) {
     private var width = 0
     private var height = 0
 
-    private val sniffed = ByteArray(PNG_SIGNATURE.size)
+    private val sniffed = ByteArray(WEBP_SIGNATURE.length)
     private var sniffedCount = 0
+    private var webp: WebpCheck? = null
 
     private val chunkHeader = ByteArray(8)
     private var chunkHeaderCount = 0
@@ -101,6 +108,7 @@ internal class PageImageCheck(private val limits: ChapterIndexLimits) {
     fun result(): PageImageResult {
         failure?.let { return PageImageResult.Failed(it) }
         valid?.let { return it }
+        webp?.takeIf { it.complete }?.let { return PageImageResult.Valid(ImageFormat.WebP, it.width, it.height, it.orientation) }
         return PageImageResult.Failed(if (format == null) UnsupportedFormat else DamagedImage)
     }
 
@@ -128,6 +136,7 @@ internal class PageImageCheck(private val limits: ChapterIndexLimits) {
                 0xFF -> Unit
                 else -> if (scanHasData) jpegMarker(byte) else fail(DamagedImage)
             }
+            State.Webp -> webp(byte)
             State.Done -> Unit
         }
     }
@@ -135,16 +144,28 @@ internal class PageImageCheck(private val limits: ChapterIndexLimits) {
     private fun sniff(byte: Int) {
         sniffed[sniffedCount++] = byte.toByte()
         val startsLikeJpeg = sniffed[0] == 0xFF.toByte()
-        val startsLikePng = (0 until sniffedCount).all { sniffed[it] == PNG_SIGNATURE[it] }
+        val startsLikePng = sniffedCount <= PNG_SIGNATURE.size && (0 until sniffedCount).all { sniffed[it] == PNG_SIGNATURE[it] }
+        val startsLikeWebp = (0 until sniffedCount).all { WEBP_SIGNATURE[it] == '?' || sniffed[it] == WEBP_SIGNATURE[it].code.toByte() }
         if (startsLikeJpeg && sniffedCount == 2 && byte == 0xD8) {
             format = ImageFormat.Jpeg
             state = State.JpegMarkerPrefix
+        } else if (startsLikeWebp) {
+            if (sniffedCount < WEBP_SIGNATURE.length) return
+            format = ImageFormat.WebP
+            state = State.Webp
+            webp = WebpCheck(limits).also { check -> for (index in RIFF_BYTES until sniffedCount) check.feed(sniffed[index].toInt() and 0xFF) }
         } else if (!startsLikePng && !(startsLikeJpeg && sniffedCount == 1)) {
             fail(UnsupportedFormat)
         } else if (sniffedCount == PNG_SIGNATURE.size) {
             format = ImageFormat.Png
             state = State.PngChunkHeader
         }
+    }
+
+    private fun webp(byte: Int) {
+        val check = webp!!
+        check.feed(byte)
+        check.failure?.let(::fail)
     }
 
     private fun pngChunkHeader(byte: Int) {
@@ -281,40 +302,6 @@ internal class PageImageCheck(private val limits: ChapterIndexLimits) {
         this.height = height.toInt()
     }
 
-    /** The orientation in EXIF data that starts with a TIFF header, or [PageOrientation.Normal] when it has none or is malformed. */
-    private fun exifOrientation(tiff: ByteArray): PageOrientation {
-        if (tiff.size < TIFF_HEADER_BYTES) return PageOrientation.Normal
-        val littleEndian = when {
-            tiff[0] == 'I'.code.toByte() && tiff[1] == 'I'.code.toByte() -> true
-            tiff[0] == 'M'.code.toByte() && tiff[1] == 'M'.code.toByte() -> false
-            else -> return PageOrientation.Normal
-        }
-        fun u16(at: Int): Int {
-            val first = tiff[at].toInt() and 0xFF
-            val second = tiff[at + 1].toInt() and 0xFF
-            return if (littleEndian) first or (second shl 8) else (first shl 8) or second
-        }
-        fun u32(at: Int): Long {
-            val first = u16(at).toLong()
-            val second = u16(at + 2).toLong()
-            return if (littleEndian) first or (second shl 16) else (first shl 16) or second
-        }
-        if (u16(2) != TIFF_MAGIC) return PageOrientation.Normal
-        val directory = u32(4)
-        if (directory < TIFF_HEADER_BYTES || directory > tiff.size - 2L) return PageOrientation.Normal
-        val start = directory.toInt()
-        val entries = u16(start)
-        if (start + 2 + IFD_ENTRY_BYTES * entries > tiff.size) return PageOrientation.Normal
-        for (index in 0 until entries) {
-            val entry = start + 2 + IFD_ENTRY_BYTES * index
-            if (u16(entry) == ORIENTATION_TAG) {
-                val single = u16(entry + 2) == TIFF_SHORT && u32(entry + 4) == 1L
-                return if (single) PageOrientation.ofExif(u16(entry + 8)) else PageOrientation.Normal
-            }
-        }
-        return PageOrientation.Normal
-    }
-
     private fun complete() {
         valid = PageImageResult.Valid(format!!, width, height, orientation)
         state = State.Done
@@ -334,16 +321,14 @@ internal class PageImageCheck(private val limits: ChapterIndexLimits) {
 
     private companion object {
         val PNG_SIGNATURE = byteArrayOf(-119, 80, 78, 71, 13, 10, 26, 10)
+
+        /** Its question marks stand for the file's size. */
+        const val WEBP_SIGNATURE = "RIFF????WEBP"
+        const val RIFF_BYTES = 4
         const val SOS = 0xDA
         val PROGRESSIVE_FRAMES = setOf(0xC2, 0xC6, 0xCA, 0xCE)
         const val MAX_SCAN_COMPONENTS = 4
         const val APP1 = 0xE1
-        val EXIF_IDENTIFIER = byteArrayOf('E'.code.toByte(), 'x'.code.toByte(), 'i'.code.toByte(), 'f'.code.toByte(), 0, 0)
-        const val TIFF_HEADER_BYTES = 8
-        const val TIFF_MAGIC = 42
-        const val TIFF_SHORT = 3
-        const val IFD_ENTRY_BYTES = 12
-        const val ORIENTATION_TAG = 0x0112
     }
 }
 

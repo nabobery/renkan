@@ -9,7 +9,8 @@ interface PageImaging {
     /**
      * Opens [bytes], a page that passed the checks of [image], for decoding parts of it as
      * [CheckedImage.orientation] shows them. Opening reads the image's header and never decodes the
-     * whole image.
+     * whole image. A decoder that needs memory for the whole file or image, as for a WebP, takes it
+     * only while [PageDecoder.decode] runs, since that is what callers reserve it for.
      */
     fun open(bytes: PageBytes, image: CheckedImage): PageDecoder
 }
@@ -30,6 +31,13 @@ interface PageDecoder : Closeable {
     val extraBytesPerPixel: Int
 
     /**
+     * Bytes that exist only while a band is decoded, whatever the band's size, beyond
+     * [CheckedImage.wholeImageBytes]: copies of the file, or the whole image when this platform
+     * cannot decode a part of it alone.
+     */
+    val extraBytesPerDecode: Long get() = 0
+
+    /**
      * Decodes the full-width band of rows from [top] up to but excluding [bottom] of the page as
      * shown, keeping every [sample]th pixel in each direction, so the result is about
      * width / [sample] pixels wide and already oriented.
@@ -42,6 +50,10 @@ interface PageDecoder : Closeable {
  * its pixels only where nothing can still draw it.
  */
 class DecodedTile(val image: ImageBitmap, val dispose: () -> Unit = {})
+
+/** What decoding [pixels] pixels of [image] at once needs beyond the band that is drawn. Reserved until the band is ready. */
+internal fun PageDecoder.workingBytes(image: CheckedImage, pixels: Long): Long =
+    pixels * extraBytesPerPixel + extraBytesPerDecode + image.wholeImageBytes
 
 /** The width [CheckedImage] is shown at, once its orientation is applied. */
 internal val CheckedImage.shownWidth: Int get() = orientation.displayedWidth(width, height)

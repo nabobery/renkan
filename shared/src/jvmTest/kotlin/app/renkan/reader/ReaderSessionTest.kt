@@ -157,6 +157,7 @@ class ReaderSessionTest {
     private class FakeImaging(
         private val gate: CountDownLatch? = null,
         private val extraBytes: Int = 0,
+        private val extraBytesPerDecode: Long = 0,
         private val pageGates: Map<String, CountDownLatch> = emptyMap(),
         private val during: (Decode) -> Unit = {},
     ) : PageImaging {
@@ -187,6 +188,7 @@ class ReaderSessionTest {
                 override val width = image.shownWidth
                 override val height = image.shownHeight
                 override val extraBytesPerPixel = extraBytes
+                override val extraBytesPerDecode = this@FakeImaging.extraBytesPerDecode
 
                 override fun decode(top: Int, bottom: Int, sample: Int): DecodedTile {
                     val decode = Decode(name, top, bottom, sample, width)
@@ -647,6 +649,32 @@ class ReaderSessionTest {
 
         assertTrue(resources.tileBytes.peak <= resources.tileBytes.capacity)
         assertReleased(resources)
+    }
+
+    @Test
+    fun decoderThatNeedsAllThatIsLeftForEachBandIsUsedAndOneByteMoreIsTooMuch() = runBlocking {
+        // One band of 100 × 100 pixels, four bytes drawn and two worked with for each.
+        val band = 100L * 100 * 4
+        val wholeImage = 5_000L
+        val perDecode = (1L shl 20) - band - 100 * 100 * 2 - wholeImage
+        for (more in 0L..1L) {
+            val resources = resources(tileBytes = 1L shl 20, tileBytesTarget = band)
+            val imaging = FakeImaging(extraBytes = 2, extraBytesPerDecode = perDecode + more)
+            val session = session(listOf(page(0, 100, 100)), chapterPages = FakePages(wholeImageBytes = wholeImage), imaging = imaging, resources = resources)
+            session.setViewport(100, 100)
+
+            val shown = session.coveredOrFailed(100).pages.single()
+            session.close()
+
+            if (more == 0L) {
+                assertNull(shown.failure)
+                assertEquals(resources.tileBytes.capacity, resources.tileBytes.peak)
+            } else {
+                assertEquals("This page is too large to show on this device.", shown.failure)
+                assertEquals(0, imaging.decodes.size, "Nothing is decoded without room for it.")
+            }
+            assertReleased(resources)
+        }
     }
 
     @Test
@@ -2105,7 +2133,7 @@ class ReaderSessionTest {
         try {
             session.setViewport(1200, 900)
             assertEquals(listOf(4, 5), session.rendered(900).numbers)
-            assertEquals(listOf("3.png", "4.png"), chapterPages.reads.take(2), "Pages of another spread were read first.")
+            assertEquals(listOf("3.png", "4.png"), chapterPages.reads.toList().take(2), "Pages of another spread were read first.")
         } finally {
             held.values.forEach { it.complete(Unit) }
             session.close()
@@ -2161,7 +2189,7 @@ class ReaderSessionTest {
 
             val shown = withTimeoutOrNull(3_000) { session.rendered(900).numbers }
             assertEquals(listOf(4, 5), shown, "The spread turned to was not shown while page 2's read was held: ${chapterPages.reads}")
-            assertEquals(listOf("1.png", "3.png", "4.png"), chapterPages.reads.take(3), "The spread turned away from was read first.")
+            assertEquals(listOf("1.png", "3.png", "4.png"), chapterPages.reads.toList().take(3), "The spread turned away from was read first.")
             held.complete(Unit)
             withTimeout(5_000) { while (chapterPages.reads.count { it == "1.png" } < 2 || "2.png" !in chapterPages.reads) delay(5) }
             session.rendered(900)

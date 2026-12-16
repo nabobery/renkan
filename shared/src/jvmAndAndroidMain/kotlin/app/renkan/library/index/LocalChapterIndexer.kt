@@ -43,7 +43,7 @@ class LocalChapterIndexer(val limits: ChapterIndexLimits = ChapterIndexLimits())
         indexArchive(withContext(Dispatchers.IO) { modifiedAt(file) }) { FileChannel.open(file, READ) }
 
     /**
-     * Indexes the PNG and JPEG files directly inside [folder], which must be its own real path, so
+     * Indexes the PNG, JPEG and WebP files directly inside [folder], which must be its own real path, so
      * that no part of it is a link. Where the platform opens files relative to an open folder, pages
      * are read from the folder found there when indexing starts. Elsewhere each page is opened only
      * while [folder] still leads to that folder, and otherwise the chapter fails with an [IOException].
@@ -54,7 +54,7 @@ class LocalChapterIndexer(val limits: ChapterIndexLimits = ChapterIndexLimits())
         }
     }
 
-    /** Indexes the PNG and JPEG files directly inside a folder that a document provider lists. */
+    /** Indexes the PNG, JPEG and WebP files directly inside a folder that a document provider lists. */
     suspend fun indexFolder(folder: ChapterFolder, fileModifiedAt: Instant?): ChapterIndex = onIo { reads ->
         ChapterScan(limits, reads::checkpoint).index(DocumentFolderSource.list(folder, limits, reads), fileModifiedAt)
     }

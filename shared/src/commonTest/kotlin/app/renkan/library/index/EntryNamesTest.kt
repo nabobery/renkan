@@ -30,12 +30,14 @@ class EntryNamesTest {
     }
 
     @Test
-    fun pngAndJpegNamesArePagesInAnyFolderAndCase() {
+    fun pngJpegAndWebpNamesArePagesInAnyFolderAndCase() {
         assertEquals(Page, EntryNames.role("page-1.png"))
         assertEquals(Page, EntryNames.role("sub/PAGE-2.PNG"))
         assertEquals(Page, EntryNames.role("page-5.jpg"))
         assertEquals(Page, EntryNames.role("page-5.JPEG"))
         assertEquals(Page, EntryNames.role("page-8.png"))
+        assertEquals(Page, EntryNames.role("page-9.webp"))
+        assertEquals(Page, EntryNames.role("sub/page-9.WebP"))
     }
 
     @Test
@@ -48,7 +50,7 @@ class EntryNamesTest {
     @Test
     fun otherFilesFoldersAndMacMetadataAreIgnored() {
         val ignored = listOf(
-            "notes.txt", "page.webp", "png", "page.png/", "__MACOSX/page-1.png", "__MACOSX/._page-1.png",
+            "notes.txt", "page.gif", "page.avif", "png", "page.png/", "__MACOSX/page-1.png", "__MACOSX/._page-1.png",
             "._page-1.png", "sub/._page-1.png", "page.png.txt",
         )
         ignored.forEach { assertEquals(Ignored, EntryNames.role(it), it) }

@@ -118,7 +118,7 @@ enum class ContainerProblem {
     /** The chapter declares or expands to more bytes than one chapter may. */
     TotalTooLarge,
 
-    /** No entry is a PNG or JPEG page. */
+    /** No entry is a PNG, JPEG or WebP page. */
     NoPages,
 }
 

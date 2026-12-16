@@ -14,11 +14,16 @@ import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
 import app.renkan.reader.DesktopPageImaging
+import app.renkan.reader.RealImages
+import app.renkan.reader.RealImages.bandColor
+import app.renkan.reader.RealImages.close
+import app.renkan.reader.RealImages.colorAt
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ReaderResources
 import app.renkan.library.index.EncodedPngs
 import app.renkan.library.index.TestImages
+import app.renkan.library.index.TestWebps
 import app.renkan.source.SourceFixture.KOMGA
 import app.renkan.source.SourceFixture.approveExtension
 import java.io.IOException
@@ -410,6 +415,10 @@ class SourceControllerTest {
                 "/broken" -> ByteArray(50) { 1 }
                 // Decoding this one holds all of it, which is more than the reader allows itself.
                 "/interlaced" -> EncodedPngs.png(6000, 6000, EncodedPngs.zlib(EncodedPngs.interlacedRows(6000, 6000, 8)), depth = 8, colorType = 0, interlace = 1)
+                "/webp" -> RealImages.stripedWebp(1000, 1500, band = 1500, first = 3)
+                "/short" -> RealImages.shortened(RealImages.stripedWebp(1000, 1500, band = 100), kept = 0.6)
+                // All of its pixels, for the platform's decoder and for its lossless data, are more than the reader allows itself.
+                "/lossless" -> TestWebps.solid(3000, 6000, -1)
                 else -> TestImages.png(1000, 1500)
             }
         }
@@ -419,6 +428,11 @@ class SourceControllerTest {
         assertEquals(1, asked.get())
         assertNull(sources.cover(source.id, "/broken"))
         assertNull(sources.cover(source.id, "/interlaced"))
+        val webp = assertNotNull(sources.cover(source.id, "/webp"))
+        assertEquals(250 to 375, webp.width to webp.height)
+        assertTrue(close(bandColor(3), webp.colorAt(125, 300)))
+        assertNull(sources.cover(source.id, "/short"))
+        assertNull(sources.cover(source.id, "/lossless"))
         assertEquals(listOf(0L, 0L, 0L), listOf(resources.decoders, resources.inputBytes, resources.tileBytes).map { it.inUse })
         assertEquals(emptyList(), Files.list(root.resolve("pages")).use { it.toList() })
 

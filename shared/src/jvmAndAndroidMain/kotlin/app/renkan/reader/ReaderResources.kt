@@ -105,6 +105,13 @@ internal class VerifiedPage(val bytes: PageBytes, val image: CheckedImage)
 sealed class PageBytes : Closeable {
     abstract val size: Long
 
+    /**
+     * Whether a decoder already reached the end of the image data in these bytes, so that decoding
+     * parts of it need not look for missing data again.
+     */
+    @Volatile
+    internal var decodedToTheEnd: Boolean = false
+
     /** Bytes held in memory against [ReaderResources.inputBytes]. */
     class InMemory internal constructor(val bytes: ByteArray, private val reservation: ResourceBudget.Reservation) : PageBytes() {
         override val size: Long get() = bytes.size.toLong()

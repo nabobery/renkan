@@ -78,6 +78,23 @@ class ArchiveIndexTest {
     }
 
     @Test
+    fun webpPagesKeepTheirPlaceWhetherOrNotTheyCanBeShown() {
+        val short = TestWebps.lossy.copyOf(TestWebps.lossy.size - 2)
+        val animation = TestWebps.riff(TestWebps.vp8x(TestWebps.ANIMATION), TestWebps.chunk("ANIM", ByteArray(6)))
+        val index = index(
+            TestZip.archive(listOf(Entry("10.webp", TestWebps.lossless), Entry("2.WEBP", TestWebps.lossyWithAlpha), Entry("3.webp", short), Entry("4.webp", animation), Entry("5.png", TestWebps.lossy, DEFLATED))),
+        )
+
+        assertEquals(
+            listOf("2.WEBP" to null, "3.webp" to DamagedImage, "4.webp" to UnsupportedFormat, "5.png" to null, "10.webp" to null),
+            index.pages.map { it.entryName to it.failure },
+        )
+        for (page in index.pages.filter { it.failure == null }) {
+            assertEquals(Triple(ImageFormat.WebP, TestWebps.WIDTH, TestWebps.HEIGHT), Triple(page.format, page.width, page.height), page.entryName)
+        }
+    }
+
+    @Test
     fun mixedChapterIsIndexedInNaturalOrderKeepingSourcePositionsAndFailures() {
         val index = index(TestZip.archive(MixedChapter.entries()))
 
