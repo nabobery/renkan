@@ -66,7 +66,12 @@ sealed interface ExtensionQuestion {
     val repositoryId: RepositoryId
 
     /** Whether the repository may also be fetched from [origin], which is not its own. */
-    data class ContactOrigin(override val repositoryId: RepositoryId, val use: OriginUse, val origin: String) : ExtensionQuestion
+    data class ContactOrigin(
+        override val repositoryId: RepositoryId,
+        val repositoryName: String,
+        val use: OriginUse,
+        val origin: String,
+    ) : ExtensionQuestion
 
     /** Whether to try the version [request] names and use it when it works. */
     data class Approve(

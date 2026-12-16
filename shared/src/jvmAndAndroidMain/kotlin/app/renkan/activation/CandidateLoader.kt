@@ -51,7 +51,7 @@ internal class CandidateLoader(
         }
         val bytes = when (fetched) {
             is PackageFetch.Fetched -> fetched.bytes
-            is PackageFetch.NeedsApproval -> return CandidateLoad.NeedsApproval(fetched.use, fetched.origin, offer.snapshot)
+            is PackageFetch.NeedsApproval -> return CandidateLoad.NeedsApproval(offer.repository.name, fetched.use, fetched.origin, offer.snapshot)
         }
         val digest = try {
             files.add { ByteArrayInputStream(bytes) }
@@ -95,7 +95,7 @@ internal sealed interface CandidateLoad {
     data class Checked(val candidate: PackageCandidate, val snapshot: Long, val verdict: CandidateVerdict) : CandidateLoad
 
     /** The catalog published as [snapshot] keeps the package on [origin], which nobody approved for the repository. It was not contacted. */
-    data class NeedsApproval(val use: OriginUse, val origin: String, val snapshot: Long) : CandidateLoad
+    data class NeedsApproval(val repositoryName: String, val use: OriginUse, val origin: String, val snapshot: Long) : CandidateLoad
 
     data class NotDownloaded(val problem: RefreshProblem) : CandidateLoad
 

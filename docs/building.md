@@ -30,7 +30,7 @@ The Gradle wrapper pins Gradle 9.6.1 and checks the distribution's SHA-256 check
 
 Tests that open the bundled SQLite library live in `shared/src/jvmAndIosTest` and run on the JVM and the iOS simulator. The Android host test JVM cannot load the library's Android native code, so they are not part of `testAndroidHostTest`. Tests for indexing chapter archives and folders, for staging copies of files that cannot be read in place, and for matching system picker results to picks live in `shared/src/jvmAndAndroidTest` and run on the JVM and the Android host. Reading tests that need no decoder, such as page access, private page copies and the shared memory budgets, also live there. Tests of the desktop file access, tests that add, rescan, relink and read real files through it and an on-disk library, the reading session and screen tests, and the desktop decoder tests live in `shared/src/jvmTest`. Some of them create symbolic links and, except on Windows, a named pipe. One starts a child JVM with a 40 MB heap to check that a 1200 × 30000 page is decoded in bands. Android's region decoder cannot run on the host JVM, so these tests do not cover Android page decoding, including how Android turns and mirrors pages.
 
-Tests of the extension catalog decoder and source ID text live in `shared/src/commonTest`, and tests of compressed catalogs live in `shared/src/jvmAndAndroidTest`. They use small synthetic indexes. To replay a published index as well, pass a local copy and a JSON array of its source IDs as decimal strings, extracted independently in index order. The test checks the index's SHA-256, its package and source counts and every ID in order. Without these properties it checks nothing.
+Tests of the extension catalog decoder and source ID text live in `shared/src/commonTest`, and tests of compressed catalogs live in `shared/src/jvmAndAndroidTest`. They use small synthetic indexes. To replay a published index as well, pass a local copy of the [Keiyoushi index at revision `0387c71e8e97f3d364edd5c22bb63451aff1d975`](https://github.com/keiyoushi/extensions/blob/0387c71e8e97f3d364edd5c22bb63451aff1d975/index.pb), as published and still compressed, and a JSON array of its source IDs as decimal strings, extracted independently in index order. The test accepts no other index. It checks the index's SHA-256, its package and source counts and every ID in order. Without these properties it checks nothing.
 
 ```sh
 ./gradlew :shared:jvmTest :shared:testAndroidHostTest -Prenkan.catalogIndex=/path/to/index.pb -Prenkan.catalogSourceIds=/path/to/ids.json
@@ -158,9 +158,9 @@ If the library database cannot be opened, the add buttons stay disabled. This ca
 
 On Android, **Extension repositories** in the library's top bar lists the repositories you added. A repository publishes a list of extensions for reading from online sources. Renkan can show these lists and install extensions from them. [Sources](#sources) describes which of them it can read from.
 
-- **Add repository** takes the `https://` address of a repository's index file. Renkan contacts a repository only when you add it, choose **Refresh**, or allow something it asked. Renkan keeps up to 100 repositories.
+- **Add repository** takes the `https://` address of a repository's index file. Renkan contacts a repository only when you add it, choose **Refresh**, **Install** or **Update**, or allow something it asked. Renkan keeps up to 100 repositories.
 - Each repository shows where it comes from, when it was last refreshed and how many extensions and sources it lists. If a refresh fails, the repository says why and keeps its last list, which stays available offline and after a restart. **Cancel refresh** stops a refresh.
-- Repositories refresh independently, so a slow one does not hold up the others. Up to eight refresh at once, and each stops after a minute.
+- Repositories refresh independently, so a slow one does not hold up the others. Up to eight refresh at once, and each gives up after a minute if it doesn't have the whole list by then.
 - If a repository sends Renkan to another server, or keeps its list on one, Renkan names that server and asks first. It also asks before accepting a list that states a different signing key. Renkan does not follow an address on your device or local network unless the repository itself is there.
 - **Show extensions** lists what the repository published: each extension's package, version, languages and content, and each source's ID, address, mirrors and notice. Only extensions declared safe are listed until you choose other content. **Languages** limits the list. Both choices apply to every repository. An extension this version of Renkan cannot use says why.
 - **Turn off** keeps a repository and its last list, but neither refreshes nor shows the list. **Remove** deletes the repository and its list. Neither changes your library. Extensions installed from a repository cannot be used while it is off, and after it was removed only once you install them again.
@@ -172,17 +172,17 @@ On Android, **Extension repositories** in the library's top bar lists the reposi
 - An extension must be signed with APK signature scheme 2, alone or with later schemes, so that the signature covers the whole file. It may expand to at most 32 MiB.
 - Renkan provides version 1.6 of the library extensions are built against. One that needs a part Renkan does not have is reported as incompatible.
 - **Update** appears when the repository lists a newer version. If the update fails, the installed version stays as it was.
-- If Renkan stops during a trial, it says so on the next start and does not try that version again unless you ask. If the file of the active version is damaged, Renkan goes back to the version before it, if it has one it can still use. Otherwise it asks you to install the extension again.
+- If Renkan stops during a trial, it says so on the next start and does not try that version again unless you ask. It doesn't report an interrupted check of the installed Keiyoushi Runtime, because the Runtime may only have run beside an extension. If the file of the active version is damaged, Renkan goes back to the version before it, if it has one it can still use. Otherwise it asks you to install the extension again.
 - **Your extensions**, below the repositories, also lists extensions no repository offers any more. **Remove extension** stops Renkan using one. Renkan deletes the files of every version it kept on its next start.
 
 Extensions are Renkan's own copies. They do not appear among the apps in Android's settings.
 
-To try repositories without a public server, use the `fixture` build. It installs beside the app and also accepts `http://` addresses on the device itself. Serve a folder containing an index, and forward the port to the device:
+To try repositories without a public server, use the `fixture` build. It installs beside the app and also accepts `http://` addresses on the device itself. Forward the port to the device, then serve a folder containing an index. The server runs until you stop it:
 
 ```sh
 ./gradlew :androidApp:installFixture
-python3 -m http.server 8080 --bind 127.0.0.1 --directory /path/to/folder
 adb reverse tcp:8080 tcp:8080
+python3 -m http.server 8080 --bind 127.0.0.1 --directory /path/to/folder
 ```
 
 Then add `http://127.0.0.1:8080/index.pb`. Other builds accept only `https://`.
@@ -257,7 +257,7 @@ Each pull request and each push to `main` run these workflows:
 
 | Workflow | Runner | Checks | Runs when these change |
 | --- | --- | --- | --- |
-| CI | Linux | Shared tests on the JVM and the Android host, the Android debug APK and the desktop JAR | Anything |
+| CI | Linux | Shared tests on the JVM and the Android host, Android lint for `shared` and `androidApp`, the Android debug APK, the desktop JAR, and the paths and names used in the CodeRabbit documents | Anything |
 | Apple | macOS | Shared tests on an iOS simulator, a simulator build of the iOS app and a launch check | `shared`, `iosApp`, Gradle files or the workflow |
 | Windows | Windows | Shared JVM tests, the MSI package, installation and a launch check of the installed app | `shared`, `desktopApp`, Gradle files or the workflow |
 
