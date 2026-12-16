@@ -104,6 +104,10 @@ internal fun SourcesScreen(state: SourcesState, sources: Sources, onBack: () -> 
             item { Button(onClick = onSearch, modifier = Modifier.repositoryContent()) { Text("Search all sources") } }
         }
         items(state.sources, key = { it.id.value }) { source -> SourceCard(source, sources, onChangeKey = { changingKey = source }) }
+        if (!state.available) {
+            item { Explanation("Renkan couldn't check its extensions when it started, so no source can be used or set up. Restart Renkan.") }
+            return@SourceList
+        }
         item {
             Text("Set up a source", Modifier.repositoryContent().semantics { heading() }, style = MaterialTheme.typography.titleLarge)
         }

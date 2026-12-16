@@ -123,8 +123,8 @@ class ExtensionController internal constructor(
     /** What could not be read at the start. Only another start or installation looks again. */
     private var unreadable = emptySet<Sha256>()
 
-    /** How often a file was installed or tried again, so a failed read that began before does not count against it. */
-    private var repairs = 0
+    /** How often each file was installed or tried again, so a failed read that began before does not count against it. */
+    private val repairs = HashMap<Sha256, Int>()
     private val tasks = HashMap<String, Task>()
     private val asked = HashMap<String, Asked>()
     private val problems = HashMap<String, ExtensionProblem>()
@@ -224,21 +224,19 @@ class ExtensionController internal constructor(
     override suspend fun code(packageName: String, digest: Sha256): ActiveCode? {
         state.first { it.loaded }
         fun isUsable() = synchronized(lock) { ready && records[packageName]?.active?.let { it.digest == digest && it.standing() == Standing.Usable } == true }
-        val repairsBefore = synchronized(lock) { repairs }
+        val repairsBefore = synchronized(lock) { repairs[digest] }
         if (!isUsable()) return null
         val file = files.find(digest)
         val inspected = file?.let { inspector.inspect(it) }
         if (file == null || inspected == null) {
             synchronized(lock) {
-                if (repairs == repairsBefore) {
+                if (repairs[digest] == repairsBefore) {
                     damaged = damaged + digest
                     render()
                 }
             }
             return null
         }
-        // Known already, unless the file could not be inspected when Renkan started.
-        if (inspected.usesRuntime) synchronized(lock) { if (usingRuntime.add(digest)) render() }
         return ActiveCode(PackageCode(file, inspected.entryClasses), inspected.usesRuntime).takeIf { isUsable() }
     }
 
@@ -270,11 +268,13 @@ class ExtensionController internal constructor(
             } catch (_: IOException) {
                 // What could not be deleted only takes up space. The next start tries again.
             }
-            val active = found.values.mapNotNull { it.record.active?.digest }.filter { it !in broken && it !in unread && usesRuntime(it) }
+            val active = found.values.mapNotNull { it.record.active }.filter { it.packageName != RuntimePackage.NAME && it.digest !in broken && it.digest !in unread }
+            val uses = active.associate { it.digest to usesRuntime(it.digest) }
             synchronized(lock) {
                 damaged = broken
-                unreadable = unread
-                usingRuntime += active
+                // What one of these needs is unknown, so nothing may say that it can be used.
+                unreadable = unread + uses.filterValues { it == null }.keys
+                usingRuntime += uses.filterValues { it == true }.keys
                 for ((packageName, recovery) in found) {
                     val outcome = recovery.outcome
                     if (outcome is RecoveryOutcome.Restored) {
@@ -367,7 +367,7 @@ class ExtensionController internal constructor(
             synchronized(lock) {
                 damaged = damaged - approval.digest
                 unreadable = unreadable - approval.digest
-                repairs++
+                repairs[approval.digest] = (repairs[approval.digest] ?: 0) + 1
             }
             probe(task, approval, checked.candidate.inspected, file, checked.candidate.listed, checked.snapshot) {
                 it.activation.activate(approval)
@@ -472,13 +472,13 @@ class ExtensionController internal constructor(
         return UsableRuntime(active, PackageCode(file, inspected.entryClasses), enabled.getValue(checkNotNull(active.repositoryId)).snapshot)
     }
 
-    /** Whether the stored version uses the Runtime. One that cannot be read says so when it runs. */
-    private suspend fun usesRuntime(digest: Sha256): Boolean = try {
-        inspect(digest)?.usesRuntime == true
+    /** Whether the stored version uses the Runtime, or null when its file could not be inspected. */
+    private suspend fun usesRuntime(digest: Sha256): Boolean? = try {
+        inspect(digest)?.usesRuntime
     } catch (failure: CancellationException) {
         throw failure
     } catch (_: Exception) {
-        false
+        null
     }
 
     private suspend fun inspect(digest: Sha256): InspectedPackage? = files.find(digest)?.let { inspector.inspect(it) }

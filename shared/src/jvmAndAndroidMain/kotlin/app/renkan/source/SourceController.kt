@@ -164,7 +164,8 @@ class SourceController(
     }
 
     private suspend fun activeVersion(offer: SourceOffer): PackageApproval =
-        database().read { it.activation.record(offer.packageName).active } ?: throw LibraryStaleStateException("The extension was removed meanwhile.")
+        database().read { it.installed()[offer.packageName]?.first }?.takeIf { SourceOrigin(it.repositoryId!!, it.signer) == offer.origin }
+            ?: throw LibraryStaleStateException("The extension changed meanwhile.")
 
     /** Another version, or another file of the same one, may not start, and nobody checked it. */
     private fun LibraryReader.requireActive(checked: PackageApproval) {
@@ -173,21 +174,23 @@ class SourceController(
 
     /** Why a source of [offer] could not start with its [active] version, so that none is stored, or null when nothing speaks against it. */
     private suspend fun refusalToSetUp(offer: SourceOffer, active: PackageApproval): String? {
-        val needsRuntime = try {
-            gateway.needsRuntime(offer.packageName, active.digest)
+        val refusal = try {
+            when (gateway.needsRuntime(offer.packageName, active.digest)) {
+                false -> return null
+                true -> "${offer.name} uses the Keiyoushi Runtime, which Renkan can't run for reading yet."
+                null -> when {
+                    !known.available -> "Renkan couldn't check its extensions when it started, so no source can be set up. Restart Renkan."
+                    known.of(active)?.standing == Standing.Unreadable ->
+                        "Renkan couldn't read the extension for ${offer.name} when it started. Restart Renkan, or install the extension again under Extension repositories."
+                    else -> "Renkan can't use the extension for ${offer.name} now. Its file may be damaged or missing. Look for it under Extension repositories."
+                }
+            }
         } catch (_: IOException) {
-            return "Renkan couldn't read the extension for ${offer.name} just now. Try again."
+            "Renkan couldn't read the extension for ${offer.name} just now. Try again."
         }
         // What was turned off, removed or updated meanwhile has no file to speak of.
-        if (needsRuntime == null) database().read { it.requireActive(active) }
-        return when {
-            needsRuntime == true -> "${offer.name} uses the Keiyoushi Runtime, which Renkan can't run for reading yet."
-            needsRuntime == false -> null
-            !known.available -> "Renkan couldn't check its extensions when it started, so no source can be set up. Restart Renkan."
-            known.of(active)?.standing == Standing.Unreadable ->
-                "Renkan couldn't read the extension for ${offer.name} when it started. Restart Renkan, or install the extension again under Extension repositories."
-            else -> "Renkan can't use the extension for ${offer.name} now. Its file may be damaged or missing. Look for it under Extension repositories."
-        }
+        database().read { it.requireActive(active) }
+        return refusal
     }
 
     override fun approveSite(source: SourceInstanceId, site: SiteOrigin) = change {
@@ -651,7 +654,7 @@ class SourceController(
             )
         }
         synchronized(lock) {
-            mutableState.update { it.copy(loaded = true, sources = sources, offers = stored.offers) }
+            mutableState.update { it.copy(loaded = true, available = known.available, sources = sources, offers = stored.offers) }
             search.retain { mutableState.value.mayAsk(it) }
         }
     }

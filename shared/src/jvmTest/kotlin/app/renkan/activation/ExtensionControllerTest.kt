@@ -1299,15 +1299,18 @@ class ExtensionControllerTest {
     }
 
     @Test
-    fun useOfTheRuntimeThatCouldNotBeSeenAtTheStartIsKnownOnceTheCodeIsAskedFor() = libraryTest { path ->
+    fun aVersionWhoseUseOfTheRuntimeCouldNotBeSeenAtTheStartIsNotUsedUntilTheNextOne() = libraryTest { path ->
         runtimeVersions += name to 20L
         app(path) { install(addRepository(index), name) }
-        unreadable = name
-        app(path) {
-            assertEquals(Standing.Usable to false, extensions.state.value.of(name)!!.let { it.standing to it.activeUsesRuntime })
-            unreadable = null
-            assertEquals(true, extensions.code(name, digest(bytes(20)))?.usesRuntime)
-            assertTrue(extensions.state.value.of(name)!!.activeUsesRuntime)
+        for (fail in listOf({ unreadable = name }, { inspecting = { false } })) {
+            fail()
+            app(path) {
+                assertEquals(Standing.Unreadable to false, extensions.state.value.of(name)!!.let { it.standing to it.activeUsesRuntime })
+                unreadable = null
+                inspecting = { true }
+                assertNull(extensions.code(name, digest(bytes(20))))
+            }
+            app(path) { assertEquals(Standing.Usable to true, extensions.state.value.of(name)!!.let { it.standing to it.activeUsesRuntime }) }
         }
     }
 
@@ -1355,6 +1358,30 @@ class ExtensionControllerTest {
             inspecting = { false }
             assertNull(extensions.code(name, digest(bytes(20))))
             assertEquals(Standing.Damaged, extensions.state.value.of(name)?.standing)
+        }
+    }
+
+    @Test
+    fun aReadThatFailsCountsAgainstItsFileAlsoWhenAnotherWasInstalledMeanwhile() = libraryTest { path ->
+        app(path) {
+            val id = addRepository(index)
+            install(id, name)
+            val asked = CompletableDeferred<Unit>()
+            val installed = CompletableDeferred<Unit>()
+            inspecting = {
+                inspecting = { true }
+                asked.complete(Unit)
+                installed.await()
+                false
+            }
+            coroutineScope {
+                val late = async { extensions.code(name, digest(bytes(20))) }
+                asked.await()
+                install(id, dependent)
+                installed.complete(Unit)
+                assertNull(late.await())
+            }
+            assertEquals(Standing.Damaged to Standing.Usable, extensions.state.value.let { it.of(name)?.standing to it.of(dependent)?.standing })
         }
     }
 

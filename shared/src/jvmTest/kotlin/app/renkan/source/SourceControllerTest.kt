@@ -84,7 +84,7 @@ class SourceControllerTest {
 
         /** Runs once the file of the active version was checked. */
         @Volatile var whenChecked: suspend () -> Unit = {}
-        val gateway: SourceGateway = SourceGateway({ beforeLibrary(); library.openDatabase() }, SourceSessions(runner, scope), { ActivePackages { _, _ -> if (readable) code.also { whenChecked() } else throw IOException("unreadable") } }, secrets)
+        val gateway: SourceGateway = SourceGateway({ beforeLibrary(); library.openDatabase() }, SourceSessions(runner, scope), { ActivePackages { _, _ -> code.also { whenChecked(); if (!readable) throw IOException("unreadable") } } }, secrets)
         val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
         private val reading = PageReading(resources, DesktopPageImaging())
         val library: LibraryController = LibraryController(
@@ -798,6 +798,7 @@ class SourceControllerTest {
         installed.value = ExtensionsState(loaded = true, available = false)
         val state = until { it.loaded }
         assertEquals(SourceStanding.ExtensionsUnavailable, state.sources.single().standing)
+        assertFalse(state.available)
 
         sources.setUp(state.offers[1], "https://library.example", "the-key")
         val refusal = until { it.notice != null || it.sources.size > 1 }.notice.orEmpty()
@@ -827,6 +828,35 @@ class SourceControllerTest {
             assertTrue("changed meanwhile" in refusal, refusal)
             library.openDatabase().write { it.catalog.setRepositoryEnabled(it.catalog.repositories().single().id, true) }
         }
+    }
+
+    @Test
+    fun setUpSaysThatTheExtensionChangedWhenItsFileCouldNotBeReadEither() = sourcesTest {
+        approve()
+        val offer = until { it.offers.isNotEmpty() }.offers[0]
+        readable = false
+        whenChecked = {
+            whenChecked = {}
+            library.openDatabase().write { it.activation.remove(KOMGA) }
+        }
+        sources.setUp(offer, "https://library.example", "the-key")
+        val refusal = until { it.notice != null }.notice!!
+        assertTrue("changed meanwhile" in refusal, refusal)
+    }
+
+    @Test
+    fun setUpFromAnOfferOfAnotherRepositoryLooksAtNoFile() = sourcesTest {
+        approve()
+        val offer = until { it.offers.isNotEmpty() }.offers[0]
+        library.openDatabase().write { it.activation.remove(KOMGA) }
+        approve(address = "https://other.example/index.pb")
+        code = null
+        var checked = false
+        whenChecked = { checked = true }
+        sources.setUp(offer, "https://library.example", "the-key")
+        val refusal = until { it.notice != null }.notice!!
+        assertTrue("changed meanwhile" in refusal, refusal)
+        assertFalse(checked)
     }
 
     @Test

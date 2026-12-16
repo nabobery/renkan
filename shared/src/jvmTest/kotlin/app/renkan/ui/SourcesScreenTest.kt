@@ -293,6 +293,16 @@ class SourcesScreenTest {
     }
 
     @Test
+    fun nothingIsSetUpWhileTheExtensionsCouldNotBeChecked() = test(SourcesState(loaded = true, available = false)) { sources ->
+        onNodeWithText("Renkan couldn't check its extensions", substring = true).assertIsDisplayed()
+        onAllNodesWithText("A source needs an extension", substring = true).assertCountEquals(0)
+        sources.state.update { it.copy(offers = listOf(offer)) }
+        onAllNodesWithText("Set up", substring = true).assertCountEquals(0)
+        sources.state.update { it.copy(available = true) }
+        onNodeWithText("Set up a source").assertIsDisplayed()
+    }
+
+    @Test
     fun sourceIsBrowsedSearchedAndLeftOneStepAtATime() = test(SourcesState(loaded = true, sources = listOf(ready))) { sources ->
         onNodeWithText("Browse Home").performClick()
         sources.state.update { it.copy(browsing = it.browsing!!.copy(titles = listOf(seed, seed), hasMore = true)) }
