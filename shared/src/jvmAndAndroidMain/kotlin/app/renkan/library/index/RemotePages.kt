@@ -3,11 +3,11 @@ package app.renkan.library.index
 import app.renkan.library.storage.PageFailure.ChecksumMismatch
 import app.renkan.library.storage.PageReference
 import java.io.InputStream
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.ensureActive
 
 /**
  * A source's final image for one page, after any transformation the source applies. [byteCount] is
@@ -60,8 +60,8 @@ internal class RemotePages(
     private val owner = Job()
 
     override suspend fun read(page: PageReference, sink: PageSink): CheckedImage = coroutineScope {
-        owner.ensureActive()
-        val reading = async(Dispatchers.IO) { request(page, sink) }
+        // Started once closing can end it, so closed pages request nothing.
+        val reading = async(Dispatchers.IO, CoroutineStart.LAZY) { request(page, sink) }
         val closing = owner.invokeOnCompletion { reading.cancel() }
         try {
             reading.await()

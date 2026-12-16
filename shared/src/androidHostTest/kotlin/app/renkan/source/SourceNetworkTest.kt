@@ -26,7 +26,9 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.seconds
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
+import okio.BufferedSink
 
 /** An extension's client, its relay and Renkan's side of it, against a server on this machine. */
 class SourceNetworkTest {
@@ -110,6 +112,25 @@ class SourceNetworkTest {
         client().newCall(get("/list").post(body.toRequestBody()).build()).execute().close()
         assertEquals("POST", seen.single().method)
         assertContentEquals(body, seen.single().body)
+    }
+
+    @Test
+    fun postedBodyThatWaitsForTheServersConsentArrivesWhole() {
+        val body = ByteArray(100_000) { it.toByte() }
+        val chunked = object : RequestBody() {
+            override fun contentType() = null
+            override fun writeTo(sink: BufferedSink) { sink.write(body) }
+        }
+        val client = client()
+        for (sent in listOf(body.toRequestBody(), chunked)) {
+            client.newCall(get("/list").header("Expect", "100-continue").post(sent).build()).execute().use { assertEquals("ok", it.body.string()) }
+        }
+        assertEquals(2, seen.size)
+        for (received in seen) {
+            assertContentEquals(body, received.body)
+            // The body is there already, so nothing is left to wait for.
+            assertNull(received.headers["expect"])
+        }
     }
 
     @Test

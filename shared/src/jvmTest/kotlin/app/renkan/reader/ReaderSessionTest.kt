@@ -3065,6 +3065,80 @@ class ReaderSessionTest {
     }
 
     @Test
+    fun retryInAChapterFromASourceKeepsThePagesThatWereRead() = runBlocking {
+        val opened = CopyOnWriteArrayList<FakePages>()
+        val imaging = FakeImaging()
+        val resources = resources()
+        val session = session(online, imaging = imaging, resources = resources, load = {
+            val chapterPages = FakePages(missing = if (opened.isEmpty()) setOf("5.png") else emptySet()).also { opened += it }
+            LoadedChapter(chapterId, 3, revision(online), PageAnchor(PageId("p4"), 0.5), chapterPages, fromSource = true)
+        })
+        session.setViewport(400, 600)
+        session.showing { it.problem != null }
+        withTimeout(5_000) { while (!imaging.decodes.map { it.page }.containsAll(listOf("4.png", "6.png"))) delay(5) }
+        val before = imaging.decodes.count { it.page != "5.png" }
+
+        session.retry()
+        session.rendered(600)
+        session.close()
+        assertEquals(listOf("5.png"), opened[1].reads)
+        assertEquals(before, imaging.decodes.count { it.page != "5.png" }, "A page that was read was decoded again.")
+        assertEquals(listOf(1, 1), opened.map { it.closes.get() })
+        assertEquals(imaging.produced.get(), imaging.disposed.get())
+        assertReleased(resources)
+    }
+
+    @Test
+    fun chapterThatCompletesTakesBackThatItCouldNotBeMarkedRead() = runBlocking {
+        val opened = CopyOnWriteArrayList<FakePages>()
+        val saves = Saves()
+        val session = session(online.take(2), saves = saves, marks = Marks(failWith = IOException("The disk is full.")), load = {
+            val chapterPages = FakePages(missing = if (opened.isEmpty()) setOf("1.png") else emptySet()).also { opened += it }
+            LoadedChapter(chapterId, 3, revision(online.take(2)), null, chapterPages, fromSource = true)
+        })
+        session.setViewport(400, 600)
+        session.showing { it.problem != null }
+        session.scrollBy(100_000f)
+        session.showing { it.offersReadMark }
+        session.markRead()
+        session.showing { it.notice != null }
+
+        session.retry()
+        assertTrue(session.drawFramesUntil { saves.completions > 0 }, "The chapter was not completed.")
+        session.showing { it.notice == null }
+        assertTrue(session.savedAsRead)
+        session.close()
+    }
+
+    @Test
+    fun declinedReadMarkIsOfferedAgainOnlyOnceTheEndIsReachedAgain() = runBlocking {
+        val session = session(online, fromSource = true)
+        session.setViewport(400, 600)
+        session.rendered(600)
+        session.scrollBy(100_000f)
+        session.showing { it.offersReadMark }
+        session.declineReadMark()
+        assertTrue(!session.showing().offersReadMark)
+        session.markRead()
+        assertTrue(!session.savedAsRead)
+
+        // The end stays on show, though the pages are laid out and read again.
+        session.setViewport(500, 700)
+        assertTrue(!session.rendered(700).offersReadMark)
+        session.setLayout(ReadingMode.SinglePage, ReadingDirection.RightToLeft)
+        assertTrue(!session.showing { it.mode == ReadingMode.SinglePage && it.pages.all { page -> page.tiles.isNotEmpty() } }.offersReadMark)
+        session.setLayout(ReadingMode.Continuous, ReadingDirection.TopToBottom)
+        session.retry()
+        assertTrue(!session.drawFramesUntil(300) { (session.view.value as? ReaderView.Showing)?.offersReadMark == true }, "The declined offer came back.")
+
+        session.scrollBy(-2_000f)
+        session.rendered(700)
+        session.scrollBy(100_000f)
+        session.showing { it.offersReadMark }
+        session.close()
+    }
+
+    @Test
     fun readMarkThatCannotBeSavedSaysSoAndCanBeAskedForAgain() = runBlocking {
         val marks = Marks(failWith = IOException("The disk is full."))
         val session = session(online, marks = marks, fromSource = true)
@@ -3087,7 +3161,8 @@ class ReaderSessionTest {
     fun readMarkOfAChapterThatChangedOrWasResetStopsSavingInstead() = runBlocking {
         for (failure in listOf(LibraryStaleStateException("revised"), ReadingStateResetException("reset"))) {
             val marks = Marks(failWith = failure)
-            val session = session(online, marks = marks, fromSource = true)
+            val saves = Saves()
+            val session = session(online, saves = saves, marks = marks, fromSource = true)
             session.setViewport(400, 600)
             session.rendered(600)
             session.scrollBy(100_000f)
@@ -3095,7 +3170,10 @@ class ReaderSessionTest {
             session.markRead()
             session.showing { it.notice != null && !it.offersReadMark }
             session.markRead()
+            session.scrollBy(-1_000f)
+            session.settle()
             session.close()
+            assertEquals(0, saves.attempts.get(), "$failure")
             assertEquals(1, marks.attempts.get(), "$failure")
             assertTrue(!session.savedAsRead, "$failure")
         }
