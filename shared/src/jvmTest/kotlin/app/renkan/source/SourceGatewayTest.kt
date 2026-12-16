@@ -410,7 +410,7 @@ class SourceGatewayTest {
     }
 
     @Test
-    fun openingFromBeforeTheKeyChangedReadsAndEstablishesNothingMore() = gatewayTest {
+    fun openChapterReadsOnWithAnotherKeyAndEstablishesNothingTheKeyBeforeWasSent() = gatewayTest {
         val source = source()
         val chapter = opened(source)
         val first = gateway.open(chapter)
@@ -425,18 +425,29 @@ class SourceGatewayTest {
         assertProblem(SourceProblem.Unavailable) { first.read(revision(chapter)!!.pages[0], changing) }
         assertNull(revision(chapter)!!.pages[0].contentSha256)
 
-        val asked = AtomicInteger()
-        val image = server.image
-        server.image = { page -> image(page).also { asked.incrementAndGet() } }
-        assertProblem(SourceProblem.Unavailable) { first.bytes(chapter, 1) }
-        assertEquals(0, asked.get())
-        // Also when it was opened with pages stored before.
-        val known = gateway.open(chapter)
+        val listed = server.pages
+        val listing = AtomicInteger()
+        server.pages = { listed(it).also { listing.incrementAndGet() } }
+        assertContentEquals(images[1], first.bytes(chapter, 1))
+        assertContentEquals(images[0], first.bytes(chapter, 0))
+        // It was listed again for the other key, and only once.
+        assertEquals(1, listing.get())
+        assertEquals("another", runner.started.last().start.access.secret)
+        // What it shows is still held to the pages stored before.
+        server.pages = { listed(it).take(1) }
         gateway.changeSecret(source, "a third")
-        assertProblem(SourceProblem.Unavailable) { known.bytes(chapter, 1) }
-        assertNull(revision(chapter)!!.pages[1].contentSha256)
+        assertFailsWith<ChapterChangedException> { first.bytes(chapter, 2) }
+        assertNull(revision(chapter)!!.pages[2].contentSha256)
 
-        assertContentEquals(images[1], gateway.open(chapter).bytes(chapter, 1))
+        // Another permission still needs another opening, also when the key changed as well.
+        turnOffAndOn(source)
+        gateway.changeSecret(source, "a fourth")
+        server.pages = listed
+        assertProblem(SourceProblem.Unavailable) { first.bytes(chapter, 2) }
+        first.close()
+        gateway.changeSecret(source, "a fifth")
+        assertTrue(runCatching { first.bytes(chapter, 2) }.isFailure)
+        assertContentEquals(images[2], gateway.open(chapter).bytes(chapter, 2))
     }
 
     @Test

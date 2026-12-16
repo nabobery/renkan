@@ -8,6 +8,7 @@ import app.renkan.library.index.ChapterIndexLimits
 import app.renkan.library.index.ChapterPages
 import app.renkan.library.index.CheckedImage
 import app.renkan.library.index.PageDigests
+import app.renkan.library.index.PageSink
 import app.renkan.library.index.RemotePageImage
 import app.renkan.library.index.RemotePageSource
 import app.renkan.library.index.RemotePages
@@ -194,7 +195,7 @@ class SourceGateway(
             val revision = storeFrom(source, account) { it.remote.storePages(answer.ticket, chapterId, known?.id, answer.value.size) }
             OpenedChapter(chapterId, revision.id, revision.pages.size, source, account, chapter, answer)
         }
-        return RemotePages(limits, opened, opened)
+        return OpenedPages(opened)
     }
 
     /** Ends a running source that may no longer be used. Call after anything that can end a permission. */
@@ -277,26 +278,55 @@ class SourceGateway(
     suspend fun needsRuntime(packageName: String, extension: Sha256): Boolean = packages().code(packageName, extension)?.usesRuntime == true
 
     /**
-     * The pages of one opening of a chapter. The source is asked where they are once, when the first
-     * one is needed, and again after a failure, since such addresses may expire. All of it happens
-     * under the one permission the first answer had and while the source keeps its [account], so pages
-     * from before and after the source was connected again or got another key never mix: opening the
-     * chapter again gets another one.
+     * The pages of one opening of a chapter. A read that starts after the source got another account
+     * asks as that one, so the person can sign in and read on. What the account before was asked for
+     * is still refused.
+     */
+    private inner class OpenedPages(private var opened: OpenedChapter) : ChapterPages {
+        /** Pages of [opened], after those of each account before. Guarded by itself, as is [opened]. */
+        private val pages = mutableListOf(RemotePages(limits, opened, opened))
+        private var closed = false
+
+        override suspend fun read(page: PageReference, sink: PageSink): CheckedImage {
+            val account = accounts.withLock { accountOf(opened.source) }
+            val current = synchronized(pages) {
+                if (account > opened.account) {
+                    opened = opened.askedAs(account)
+                    // Closed with this opening, which ends what still arrives for the account before.
+                    pages += RemotePages(limits, opened, opened).also { if (closed) it.close() }
+                }
+                pages.last()
+            }
+            return current.read(page, sink)
+        }
+
+        override fun close() = synchronized(pages) {
+            closed = true
+            pages.forEach { it.close() }
+        }
+    }
+
+    /**
+     * Where the pages of one opening are, as one [account] of the source sees them. The source is
+     * asked once, when the first one is needed, and again after a failure, since such addresses may
+     * expire. All of it happens under the one permission the first answer had, so pages from before
+     * and after the source was connected again never mix: opening the chapter again gets another one.
      */
     private inner class OpenedChapter(
         private val chapterId: ChapterId,
         private val revisionId: ManifestRevisionId,
         private val pageCount: Int,
-        private val source: SourceInstanceId,
-        private val account: Int,
+        val source: SourceInstanceId,
+        val account: Int,
         private val chapter: ListedChapter,
         private var listed: Answer<List<SourcePage>>?,
+        @Volatile private var permission: SourceTicket? = listed?.ticket,
     ) : RemotePageSource, PageDigests {
         /** Guards [listed]. */
         private val listing = Mutex()
 
-        @Volatile
-        private var permission: SourceTicket? = listed?.ticket
+        /** The same opening under the same permission, with nothing listed yet. */
+        fun askedAs(account: Int) = OpenedChapter(chapterId, revisionId, pageCount, source, account, chapter, listed = null, permission)
 
         override suspend fun open(page: PageReference): RemotePageImage {
             accounts.withLock { requireAccount(source, account) }
