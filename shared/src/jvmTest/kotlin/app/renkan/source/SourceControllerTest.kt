@@ -754,7 +754,7 @@ class SourceControllerTest {
                 answered.complete(Unit)
                 released.await()
             }
-            before(title).let { it.copy(chapters = it.chapters + ListedChapter("/b/3", "Three", 3f, null)) }
+            before(title).let { it.copy(chapters = it.chapters + ListedChapter("/b/3", "Three", 3f)) }
         }
         sources.refresh(edition)
         withTimeout(20_000) { answered.await() }
