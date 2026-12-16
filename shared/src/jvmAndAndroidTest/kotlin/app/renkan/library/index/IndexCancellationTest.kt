@@ -1,5 +1,6 @@
 package app.renkan.library.index
 
+import app.renkan.library.cause
 import app.renkan.library.index.TestImages.png
 import java.nio.ByteBuffer
 import java.nio.channels.AsynchronousCloseException
@@ -14,6 +15,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -33,18 +35,17 @@ class IndexCancellationTest {
 
         for (cancelAt in listOf(1, 3, totalReads / 4, totalReads - 10)) {
             var readsAfterCancel = 0
-            var failure: Throwable? = null
             lateinit var channel: TrackingChannel
             val job = launch(Dispatchers.Default, start = CoroutineStart.LAZY) { LocalChapterIndexer().indexArchive(null) { channel } }
             channel = TrackingChannel(archive) { tracked ->
                 if (job.isCancelled) readsAfterCancel++
                 if (tracked.reads == cancelAt) job.cancel()
             }
-            job.invokeOnCompletion { failure = it }
+            val cause = job.cause()
             job.start()
             job.join()
 
-            assertIs<CancellationException>(failure, "cancelled at read $cancelAt")
+            assertIs<CancellationException>(withTimeout(5_000) { cause.await() }, "cancelled at read $cancelAt")
             assertEquals(0, readsAfterCancel, "reads after cancelling at read $cancelAt of $totalReads")
             assertTrue(channel.closed, "closed after cancelling at read $cancelAt")
         }
@@ -55,9 +56,8 @@ class IndexCancellationTest {
         // A supervisor keeps a failure of the call from cancelling this test before its own checks.
         for (blockAt in listOf(1, 40)) supervisorScope {
             val channel = BlockingChannel(archive, blockAt)
-            var failure: Throwable? = null
             val job = launch(Dispatchers.IO, start = CoroutineStart.LAZY) { LocalChapterIndexer().indexArchive(null) { channel } }
-            job.invokeOnCompletion { failure = it }
+            val cause = job.cause()
             try {
                 job.start()
                 assertTrue(channel.blocked.await(10, SECONDS), "read $blockAt should block")
@@ -67,7 +67,7 @@ class IndexCancellationTest {
                 channel.close()
                 job.join()
             }
-            assertIs<CancellationException>(failure, "blocked at read $blockAt")
+            assertIs<CancellationException>(withTimeout(5_000) { cause.await() }, "blocked at read $blockAt")
         }
     }
 

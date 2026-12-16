@@ -1,5 +1,6 @@
 package app.renkan.library.access
 
+import app.renkan.library.cause
 import app.renkan.library.index.ChapterContainerException
 import app.renkan.library.index.ContainerProblem.TotalTooLarge
 import app.renkan.library.index.LocalChapterIndexer
@@ -21,6 +22,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -120,16 +122,19 @@ class ArchiveStagingTest {
             val staging = ArchiveStaging(directory, maxBytes = 1_000_000)
 
             supervisorScope {
-                var failure: Throwable? = null
                 val job = launch(Dispatchers.IO, start = CoroutineStart.LAZY) { staging.withStagedCopy({ stalled }) {} }
-                job.invokeOnCompletion { failure = it }
-                job.start()
-                assertTrue(blocked.await(10, SECONDS), "the copy should block")
-                job.cancel()
-                assertNotNull(withTimeoutOrNull(5_000) { job.join() }, "the copy should end while the provider stalls")
-                assertIs<CancellationException>(failure)
+                val cause = job.cause()
+                try {
+                    job.start()
+                    assertTrue(blocked.await(10, SECONDS), "the copy should block")
+                    job.cancel()
+                    assertNotNull(withTimeoutOrNull(5_000) { job.join() }, "the copy should end while the provider stalls")
+                    assertIs<CancellationException>(withTimeout(5_000) { cause.await() })
+                    assertEquals(0, closed.count, "the stream should be closed")
+                } finally {
+                    stalled.close()
+                }
             }
-            assertEquals(0, closed.count, "the stream should be closed")
             assertEquals(emptyList(), directory.listDirectoryEntries())
         } finally {
             directory.toFile().deleteRecursively()
