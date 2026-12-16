@@ -4,6 +4,7 @@ import android.system.Os
 import androidx.test.platform.app.InstrumentationRegistry
 import app.renkan.activation.PackageCode
 import app.renkan.catalog.SourceId
+import app.renkan.library.index.RemotePageImage
 import app.renkan.library.storage.SourceServer
 import java.io.DataInputStream
 import java.io.File
@@ -17,6 +18,7 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.milliseconds
@@ -25,9 +27,11 @@ import kotlin.time.TimeSource
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -176,6 +180,88 @@ class IsolatedSourcesTest {
         assertTrue(source.ended)
     }
 
+    /** The end of the time each image has, which comes only when told to, also for one that no longer waits for it. */
+    private class Deadlines {
+        val set = Channel<Unit>(Channel.UNLIMITED)
+        private val over = CompletableDeferred<Unit>()
+        private val passed = Channel<Unit>(Channel.UNLIMITED)
+
+        suspend fun await() {
+            set.trySend(Unit)
+            withContext(NonCancellable) { over.await() }
+            passed.trySend(Unit)
+        }
+
+        /** Lets [count] of them pass, with time for what they do then. */
+        suspend fun pass(count: Int) {
+            over.complete(Unit)
+            repeat(count) { passed.receive() }
+            delay(300)
+        }
+    }
+
+    @Test
+    fun deadlineThatPassesOnceAnImageIsWholeLeavesTheSourceInUse() {
+        for (ask in listOf<suspend RunningSource.(String) -> RemotePageImage>({ image(SourcePage(0, "", it)) }, { cover(it) })) {
+            val deadlines = Deadlines()
+            running(IsolatedSources(context, allowLoopbackHttp = true, imageDeadline = { deadlines.await() })) { source ->
+                val image = source.ask("http://127.0.0.1:${server.localPort}/large")
+                deadlines.set.receive()
+                assertContentEquals(large, withContext(Dispatchers.IO) { image.bytes.readBytes() })
+                deadlines.pass(1)
+                assertFalse(source.ended)
+                assertEquals(-1, withContext(Dispatchers.IO) { image.bytes.read() })
+                assertEquals("ok", source.say("/plain"))
+                image.bytes.close()
+                image.bytes.close()
+                assertEquals("ok", source.say("/plain"))
+            }
+        }
+    }
+
+    @Test
+    fun deadlineThatPassesOnceAnImageIsClosedLeavesTheSourceInUse() {
+        val deadlines = Deadlines()
+        running(IsolatedSources(context, allowLoopbackHttp = true, imageDeadline = { deadlines.await() })) { source ->
+            source.cover("http://127.0.0.1:${server.localPort}/large").bytes.close()
+            deadlines.set.receive()
+            deadlines.pass(1)
+            assertEquals("ok", source.say("/plain"))
+        }
+    }
+
+    @Test
+    fun deadlineThatPassesOnceWhoeverAskedForAnImageIsGoneLeavesTheSourceInUse() {
+        val deadlines = Deadlines()
+        running(IsolatedSources(context, allowLoopbackHttp = true, imageDeadline = { deadlines.await() })) { source ->
+            repeat(GIVEN_UP) {
+                val asking = launch(Dispatchers.Default) {
+                    source.image(SourcePage(0, "", "http://127.0.0.1:${server.localPort}/large")).bytes.use { awaitCancellation() }
+                }
+                deadlines.set.receive()
+                asking.cancelAndJoin()
+            }
+            deadlines.pass(GIVEN_UP)
+            assertEquals("ok", source.say("/plain"))
+        }
+    }
+
+    @Test
+    fun deadlineThatPassesBeforeAnImageIsWholeEndsTheSource() {
+        val deadlines = Deadlines()
+        running(IsolatedSources(context, allowLoopbackHttp = true, imageDeadline = { deadlines.await() })) { source ->
+            val cover = source.cover("http://127.0.0.1:${server.localPort}/stall")
+            val reading = async(Dispatchers.IO) { runCatching { cover.bytes.readBytes() } }
+            stalled.await()
+            assertFalse(source.ended)
+            deadlines.pass(1)
+            assertEquals(SourceProblem.TimedOut, (withTimeout(5.seconds) { reading.await() }.exceptionOrNull() as SourceFailure).problem)
+            cover.bytes.close()
+            assertTrue(source.ended)
+            assertFailsWith<SourceFailure> { source.say("/plain") }
+        }
+    }
+
     @Test
     fun answersTheSourceNeverReadsDoNotHoldUpItsLaterRequests() = running(IsolatedSources(context, allowLoopbackHttp = true, requestTimeout = 3.seconds)) { source ->
         assertEquals("${FixtureSource.HOARDED}", source.say("hoard"))
@@ -252,5 +338,6 @@ class IsolatedSourcesTest {
     private companion object {
         const val STALLED_AFTER = 500_000
         const val STARTS = 4
+        const val GIVEN_UP = 40
     }
 }

@@ -19,6 +19,7 @@ import java.io.DataInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -58,6 +59,8 @@ internal class IsolatedSources(
     /** Longer than one request may take, so a server that stalls is reported as such. */
     private val callTimeout: Duration = 90.seconds,
     private val requestTimeout: Duration = 60.seconds,
+    /** Returns once the time an image has left is over. */
+    private val imageDeadline: suspend (Duration) -> Unit = { delay(it) },
 ) : SourceRunner {
 
     override suspend fun start(start: SourceStart): RunningSource {
@@ -90,7 +93,7 @@ internal class IsolatedSources(
             context.unbindService(connection)
             throw failure
         }
-        val source = IsolatedSource(context, connection, service, broker, callTimeout)
+        val source = IsolatedSource(context, connection, service, broker, callTimeout, imageDeadline)
         try {
             source.open(start, timeout)
         } catch (failure: Throwable) {
@@ -130,6 +133,7 @@ private class IsolatedSource(
     private val service: IBinder,
     private val broker: SourceBroker,
     private val callTimeout: Duration,
+    private val imageDeadline: suspend (Duration) -> Unit,
 ) : RunningSource {
     private val fetching = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
@@ -220,9 +224,16 @@ private class IsolatedSource(
 
     private suspend fun image(kind: Kind, argument: ByteArray): RemotePageImage {
         val started = TimeSource.Monotonic.markNow()
-        return exchange(kind, argument) { number, line ->
-            val length = DataInputStream(FramedInput(line.input).readAtMost(Long.SIZE_BYTES).inputStream()).readLong()
-            RemotePageImage(ImageBody(number, line, callTimeout - started.elapsedNow()), length.takeIf { it >= 0 })
+        var body: ImageBody? = null
+        try {
+            return exchange(kind, argument) { number, line ->
+                val length = DataInputStream(FramedInput(line.input).readAtMost(Long.SIZE_BYTES).inputStream()).readLong()
+                RemotePageImage(ImageBody(number, line, callTimeout - started.elapsedNow()).also { body = it }, length.takeIf { it >= 0 })
+            }
+        } catch (failure: Throwable) {
+            // It was there, but nobody is left to close it.
+            body?.close()
+            throw failure
         }
     }
 
@@ -230,15 +241,12 @@ private class IsolatedSource(
     private inner class ImageBody(private val number: Int, private val line: Line, left: Duration) : InputStream() {
         private val body = FramedInput(line.input)
 
-        @Volatile
-        private var late = false
-
-        @Volatile
-        private var whole = false
+        /** How it ended, which the first to say so decides. */
+        private val end = AtomicReference<ImageEnd?>(null)
 
         private val limit = fetching.launch {
-            delay(left)
-            late = true
+            imageDeadline(left)
+            if (!end.compareAndSet(null, ImageEnd.Late)) return@launch
             lost = true
             abandon(number, line)
         }
@@ -247,14 +255,14 @@ private class IsolatedSource(
         override fun read(bytes: ByteArray, offset: Int, length: Int): Int = timed { body.read(bytes, offset, length) }
 
         private inline fun timed(read: () -> Int): Int = try {
-            read().also { if (it == -1) whole = true }
+            read().also { if (it == -1 && end.compareAndSet(null, ImageEnd.Whole)) limit.cancel() }
         } catch (failure: IOException) {
-            throw if (late) SourceFailure(SourceProblem.TimedOut, cause = failure) else failure
+            throw if (end.get() == ImageEnd.Late) SourceFailure(SourceProblem.TimedOut, cause = failure) else failure
         }
 
         override fun close() {
             limit.cancel()
-            if (whole) line.close() else abandon(number, line)
+            if (end.compareAndSet(null, ImageEnd.Closed)) abandon(number, line) else line.close()
         }
     }
 
@@ -337,6 +345,9 @@ private class IsolatedSource(
     }
 
     private fun Parcel.readDescriptor(): ParcelFileDescriptor? = runCatching { ParcelFileDescriptor.CREATOR.createFromParcel(this) }.getOrNull()
+
+    /** [Whole] once all of it was read, [Late] when its time was over before, and [Closed] when it was given up before either. */
+    private enum class ImageEnd { Whole, Late, Closed }
 
     private companion object {
         const val MAX_FETCHES = 16
