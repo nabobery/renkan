@@ -234,12 +234,13 @@ class SourceGateway(
     /** The sites [source] asked for that the person has not allowed. */
     fun asked(source: SourceInstanceId): List<SiteOrigin> = requests[source]?.refused?.value.orEmpty()
 
+    /** The sites [source] may use, also one that already runs. */
+    suspend fun sites(source: SourceInstanceId): Set<SiteOrigin> = permitting.withLock { database().read { it.remote.siteOrigins(source) } }
+
     /** Lets [source] use [site] from its next request on, also while it runs. */
     suspend fun approveSite(source: SourceInstanceId, site: SiteOrigin) {
-        database().write { it.remote.approveSite(source, site) }
         permitting.withLock {
-            // It may have been removed since, and the source started again without it.
-            if (site !in database().read { it.remote.siteOrigins(source) }) return
+            database().write { it.remote.approveSite(source, site) }
             websites[source]?.approve(site)
             requests[source]?.approved(site)
         }
@@ -371,9 +372,10 @@ class SourceGateway(
             if (isEmpty(answer) && seen.problemSince(before) == SourceProblem.SignInNeeded) throw SourceFailure(SourceProblem.SignInNeeded)
             return answer
         } catch (failure: SourceFailure) {
-            val problem = seen.problemSince(before)
-            if (failure.problem != SourceProblem.Failed || problem == null) throw failure
-            throw SourceFailure(problem, failure.detail, failure)
+            val problem = if (failure.problem == SourceProblem.Failed) seen.problemSince(before) ?: failure.problem else failure.problem
+            val refused = if (problem == SourceProblem.OriginNotApproved) seen.refusedSince(before) else emptySet()
+            if (problem == failure.problem && refused.isEmpty()) throw failure
+            throw SourceFailure(problem, failure.detail, failure, refused)
         } finally {
             if (seen.problemSince(before) == SourceProblem.OriginNotApproved) mutableRefusals.update { it + 1 }
         }

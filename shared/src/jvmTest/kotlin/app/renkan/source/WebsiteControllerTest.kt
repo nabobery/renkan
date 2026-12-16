@@ -355,6 +355,61 @@ class WebsiteControllerTest {
         sources.add()
         val edition = withTimeout(20_000) { library.state.first { it.editions.isNotEmpty() } }.editions.single()
         assertEquals(source.name, edition.sourceName)
+    @Test
+    fun coverIsAskedForAgainWhenItsSiteWasAllowedBeforeTheRefusalWasAnswered() = websiteTest {
+        val source = setUp()
+        val refused = CompletableDeferred<Unit>()
+        val released = CompletableDeferred<Unit>()
+        var asked = 0
+        server.cover = {
+            asked++
+            if (images !in access.origins) {
+                access.requests.refused(images)
+                refused.complete(Unit)
+                released.await()
+                throw SourceFailure(SourceProblem.OriginNotApproved, images.address)
+            }
+            TestImages.png(30, 40)
+        }
+        val cover = scope.async { sources.cover(source.id, "https://manga.example/1.png") }
+        withTimeout(20_000) { refused.await() }
+        sources.approveSite(source.id, images)
+        source { images in it.website!!.sites && images !in it.website!!.asked }
+        released.complete(Unit)
+
+        assertNotNull(withTimeout(20_000) { cover.await() })
+        assertEquals(2, asked)
+    }
+
+    @Test
+    fun coverWaitsForItsSiteNoLongerThanTheSourceStaysConnected() = websiteTest {
+        val source = setUp()
+        server.cover = {
+            access.requests.refused(images)
+            throw SourceFailure(SourceProblem.OriginNotApproved, images.address)
+        }
+        val cover = scope.async { sources.cover(source.id, "https://manga.example/1.png") }
+        source { images in it.website!!.asked }
+        sources.setEnabled(source.id, false)
+        assertNull(withTimeout(20_000) { cover.await() })
+    }
+
+    @Test
+    fun coverStillRefusedOnceItsSiteIsAllowedIsNotAskedForWithoutEnd() = websiteTest {
+        val source = setUp()
+        var asked = 0
+        server.cover = {
+            asked++
+            access.requests.refused(images)
+            throw SourceFailure(SourceProblem.OriginNotApproved, images.address)
+        }
+        val cover = scope.async { sources.cover(source.id, "https://manga.example/1.png") }
+        source { images in it.website!!.asked }
+        sources.approveSite(source.id, images)
+        assertNull(withTimeout(20_000) { cover.await() })
+        assertEquals(2, asked)
+    }
+
     }
 
     @Test

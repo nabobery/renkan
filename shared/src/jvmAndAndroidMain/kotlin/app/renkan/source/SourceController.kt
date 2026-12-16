@@ -44,6 +44,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -300,10 +301,13 @@ class SourceController(
             if (from != null && from != connection) return null
             scope.async(covering) {
                 var answer = askForCover(source, address, connection)
-                while (answer.exceptionOrNull()?.sourceProblem() == SourceProblem.OriginNotApproved) {
+                // Each site is worth one more request, so this ends.
+                val allowed = HashSet<SiteOrigin>()
+                while (true) {
                     // What Renkan refused, since the extension may name another site or none.
-                    val refused = gateway.asked(source)
-                    this@SourceController.state.first { shown -> shown.sources.any { it.id == source && it.website?.sites.orEmpty().any(refused::contains) } }
+                    val refused = (answer.exceptionOrNull() as? SourceFailure)?.refused.orEmpty() - allowed
+                    if (refused.isEmpty()) break
+                    allowed += allowedOf(refused, source, connection) ?: break
                     answer = askForCover(source, address, connection)
                 }
                 answer.getOrNull()
@@ -319,6 +323,11 @@ class SourceController(
             asking.cancel()
         }
     }
+
+    /** Those of [sites] that the person lets [source] use, once there are any, or null when it cannot be asked over [connection] any more. */
+    private suspend fun allowedOf(sites: Set<SiteOrigin>, source: SourceInstanceId, connection: Long): Set<SiteOrigin>? = state.map { shown ->
+        shown.sources.firstOrNull { it.id == source && it.connection == connection && it.standing == SourceStanding.Ready }?.let { sites.intersect(it.website?.sites.orEmpty().toSet()) }
+    }.first { it == null || it.isNotEmpty() }
 
     private suspend fun askForCover(source: SourceInstanceId, address: String, connection: Long): Result<ImageBitmap> =
         answerOf { withKey(source) { covers.cover(Triple(source, connection, address)) { gateway.cover(source, address, connection) } } }
@@ -595,14 +604,9 @@ class SourceController(
     }
 
     private suspend fun publish() = publishing.withLock {
-        val stored = try {
-            database().read { reader ->
-                val sources = reader.remote.sources()
-                Stored(
-                    sources, reader.installed(), reader.offers(), reader.outdated().map { it.name.ifBlank { it.packageName } },
-                    sources.associate { it.id to reader.remote.siteOrigins(it.id).toList() },
-                )
-            }
+        val (stored, sites) = try {
+            database().read { reader -> Stored(reader.remote.sources(), reader.installed(), reader.offers(), reader.outdated().map { it.name.ifBlank { it.packageName } }) }
+                .let { stored -> stored to stored.sources.filter { it.configuration.server == null }.associate { it.id to gateway.sites(it.id).toList() } }
         } catch (failure: CancellationException) {
             throw failure
         } catch (_: Exception) {
@@ -620,7 +624,7 @@ class SourceController(
             ConfiguredSource(
                 source.id, source.displayName, server?.address.orEmpty(), stored.standing(source, hasKey = server == null || source in keys),
                 source.connection, source.configuration.packageName,
-                if (server == null) WebsiteAccess(stored.sites.getValue(source.id), gateway.asked(source.id), signedIn = source in keys) else null,
+                if (server == null) WebsiteAccess(sites.getValue(source.id), gateway.asked(source.id), signedIn = source in keys) else null,
             )
         }
         synchronized(lock) {
@@ -635,7 +639,6 @@ class SourceController(
         val installed: Map<String, Pair<PackageApproval, String>>,
         val offers: List<SourceOffer>,
         val needingUpdate: List<String>,
-        val sites: Map<SourceInstanceId, List<SiteOrigin>>,
     ) {
         fun standing(source: SourceInstance, hasKey: Boolean): SourceStanding {
             val (active, address) = installed[source.configuration.packageName] ?: return if (source.enabled) SourceStanding.ExtensionMissing else SourceStanding.Off

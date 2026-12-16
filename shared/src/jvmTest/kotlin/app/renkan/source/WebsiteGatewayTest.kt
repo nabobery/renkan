@@ -141,6 +141,24 @@ class WebsiteGatewayTest {
     }
 
     @Test
+    fun siteCountsAsAllowedOnlyOnceTheRunningSourceMayUseIt() = websiteTest {
+        val source = source()
+        gateway.titles(source, SourceQuery.Popular, 1)
+        val stored = HeldDispatcher()
+        val approving = CoroutineScope(stored).async(start = CoroutineStart.UNDISPATCHED) { gateway.approveSite(source, images) }
+        withTimeout(10.seconds) { stored.holds.await() }
+        assertEquals(setOf(site, images), db.read { it.remote.siteOrigins(source) })
+        val sites = CoroutineScope(Dispatchers.Default).async { gateway.sites(source) }
+        assertNull(withTimeoutOrNull(200) { sites.await() })
+        assertEquals(setOf(site), access.origins)
+        stored.release()
+
+        assertEquals(setOf(site, images), withTimeout(10.seconds) { sites.await() })
+        assertEquals(setOf(site, images), access.origins)
+        approving.await()
+    }
+
+    @Test
     fun failureAfterAnEarlierRefusalKeepsItsOwnReason() = websiteTest {
         val source = source()
         server.titles = { _, _ -> request(images); error("unreachable") }
@@ -421,7 +439,7 @@ class WebsiteGatewayTest {
     }
 
     @Test
-    fun siteRemovedBeforeItsApprovalReachedTheSourceStaysRemovedOnceItStartedAgain() = websiteTest {
+    fun siteRemovedBeforeItsApprovalReachedTheSourceStaysRemoved() = websiteTest {
         val source = source()
         gateway.titles(source, SourceQuery.Popular, 1)
         val stored = HeldDispatcher()
@@ -429,12 +447,13 @@ class WebsiteGatewayTest {
         withTimeout(10.seconds) { stored.holds.await() }
         assertEquals(setOf(site, images), db.read { it.remote.siteOrigins(source) })
 
-        gateway.removeSite(source, images)
-        gateway.titles(source, SourceQuery.Popular, 1)
-        assertEquals(2, runner.started.size)
+        val removing = CoroutineScope(Dispatchers.Default).async(start = CoroutineStart.UNDISPATCHED) { gateway.removeSite(source, images) }
         stored.release()
-        approving.await()
+        withTimeout(10.seconds) { approving.await(); removing.await() }
+        assertEquals(setOf(site), access.origins)
+        gateway.titles(source, SourceQuery.Popular, 1)
 
+        assertEquals(2, runner.started.size)
         assertEquals(setOf(site), access.origins)
     }
 
@@ -453,7 +472,6 @@ class WebsiteGatewayTest {
         assertNull(access.session.header(site))
         assertEquals(emptyMap(), secrets.kept.toMap())
     }
-}
 
     @Test
     fun whatWasListedBeforeASignInIsNotStoredOnceItIsOrMayBeReplaced() = listedBefore(
@@ -519,3 +537,4 @@ class WebsiteGatewayTest {
             assertEquals(if (succeeds) keptAfterSuccess else keptAfterFailure, access.session.header(site))
         }
     }
+}
