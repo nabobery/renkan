@@ -229,10 +229,12 @@ Offline reading is not available yet.
 ### Websites
 
 - For a website, **Set up** names the sites that the repository lists for the source. Only its first address is chosen beforehand. The extension reaches no other site until you allow it. Each approval is for one address, with its scheme, host and port, and not for a whole domain.
-- When a source asks for another site, such as the one that has its images, Renkan refuses the request and says so. Allow the site there or under **Sites…** in **Sources**, then try again. Setting up one website can take several approvals. Removing a site closes what you have open from that source.
+- When a source asks for another site, such as the one that has its images, Renkan refuses the request and says so. Allow the site there or under **Sites…** in **Sources**, then try again. Setting up one website can take several approvals. Removing a site closes what you have open from that source. Renkan then sends that site nothing, but keeps its sign-in cookies, encrypted, until you choose **Sign out** or sign in again.
 - Renkan offers no site that is given as an IP address or a local name, or that uses plain `http://`. It also refuses a name that leads to your device or local network, unless the device uses a proxy, which then looks the name up.
 - **Sign in…** shows the website's own page. It shows only sites you allowed, and the window names the one on show. Choose **Done** when you are signed in. Renkan then keeps the site's cookies on the device, encrypted, and adds them to requests itself, without giving them to the extension. If you leave the page without **Done**, Renkan stores no sign-in. What you already sent to the site stays with the site.
 - Allowing sites limits what the extension asks for, not what a website does on its own sign-in page. A site can send what you enter there on to another site before Android lets Renkan stop it. Renkan then hides that page and goes back. The sign-in window says so above the page, so check the site it names before you enter anything.
+- If a website sends you to another site to sign in, that site must be allowed too. Renkan offers to allow it only when the source itself asks for it, so you cannot sign in to some websites.
+- If the app ends while the sign-in page is open, Renkan stores no sign-in and removes what the page kept the next time it starts.
 - A website that no longer accepts how you are signed in offers **Sign in again…**. **Sign out** deletes the cookies. Each source has its own.
 - A website you allowed can learn what you search for and read there, and can tell the extension who is signed in.
 

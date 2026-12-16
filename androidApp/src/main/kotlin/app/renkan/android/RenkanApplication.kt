@@ -82,6 +82,7 @@ class RenkanApplication : Application(), HasSignInPages {
             library::openDatabase, gateway, secrets, library, reading, repositories.state, extensions.state, scope,
             allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES, siteSignIn = signInPages,
         )
+        signInPages.clearLeftOver()
     }
 
     private companion object {

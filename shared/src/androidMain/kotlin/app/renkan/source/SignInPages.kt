@@ -4,8 +4,13 @@ import android.content.Context
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
+import android.webkit.CookieManager
+import android.webkit.WebStorage
+import android.webkit.WebView
 import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
+import java.io.File
+import java.io.IOException
 
 /** The application, which outlives the sign-in page and waits for its answer. */
 interface HasSignInPages {
@@ -22,6 +27,47 @@ class SignInPages(private val context: Context) : SiteSignIn {
 
     /** The request whose page found nothing of an earlier one, so it is not cleared again when Android makes its page anew. */
     internal var cleared: String? = null
+
+    /** Names the last request whose page may have kept something that is not removed yet. A later process finds it too. */
+    private val mark by lazy { File(context.noBackupFilesDir, "sign-in-page") }
+
+    /**
+     * Removes what a page kept whose request was lost, also with the process. Does nothing while one
+     * is open, whose page does so itself. Call on the main thread when the app starts.
+     */
+    fun clearLeftOver() {
+        if (requests.isOpen || !mark.exists() || WebView.getCurrentWebViewPackage() == null) return
+        WebView(context).apply { clearCache(true) }.destroy()
+        clear {}
+    }
+
+    /** Notes that the page of [request] is about to keep something. Returns false when that cannot be noted. */
+    internal fun mark(request: SignInRequest): Boolean = try {
+        mark.writeText(request.id)
+        true
+    } catch (_: IOException) {
+        false
+    }
+
+    /** Removes what any page left and tells [then] whether no cookie remains. */
+    internal fun clear(then: (Boolean) -> Unit) {
+        val marked = marked()
+        WebStorage.getInstance().deleteAllData()
+        val cookies = CookieManager.getInstance()
+        cookies.removeAllCookies {
+            cookies.flush()
+            val isClear = !cookies.hasCookies()
+            // A page that opened meanwhile has a mark of its own.
+            if (isClear && marked == marked()) mark.delete()
+            then(isClear)
+        }
+    }
+
+    private fun marked(): String? = try {
+        mark.readText()
+    } catch (_: IOException) {
+        null
+    }
 
     override suspend fun ask(source: SourceInstanceId, sites: List<SiteOrigin>): SiteCookies? = requests.ask(source, sites)
 

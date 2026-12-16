@@ -1,5 +1,6 @@
 package app.renkan.source
 
+import android.accessibilityservice.AccessibilityServiceInfo
 import android.app.Activity
 import android.app.Instrumentation
 import android.content.Intent
@@ -9,10 +10,12 @@ import android.os.SystemClock
 import android.view.InputDevice
 import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.accessibility.AccessibilityNodeInfo
 import android.webkit.CookieManager
 import androidx.test.platform.app.InstrumentationRegistry
 import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
+import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
 import java.net.Socket
@@ -285,6 +288,16 @@ class SignInActivityTest {
         assertEquals(emptyList(), filesWith(value))
     }
 
+    @Test
+    fun noFileOfTheAppHoldsWhatAPageKeptForItsSessionAfterwards() {
+        val value = "recognizable".reversed() + SystemClock.elapsedRealtimeNanos()
+        signingIn(site.origin) { page, _ ->
+            page.script("sessionStorage.setItem('kept', '$value')")
+            await("it is written") { filesWith(value).isNotEmpty() }
+        }
+        runBlocking { await("no file holds it") { filesWith(value).isEmpty() } }
+    }
+
     private fun filesWith(text: String) = listOf(Charsets.ISO_8859_1, Charsets.UTF_16LE).flatMap { charset ->
         val sought = text.toByteArray(charset).toString(Charsets.ISO_8859_1)
         instrumentation.targetContext.dataDir.walk().filter { it.isFile && sought in runCatching { it.readText(Charsets.ISO_8859_1) }.getOrDefault("") }.map { it.path }.toList()
@@ -344,6 +357,78 @@ class SignInActivityTest {
         opening { instrumentation.targetContext.startActivity(intent) }.first.awaitEnd()
         assertEquals(emptyList(), site.reached.toList())
     }
+
+    @Test
+    fun requestLostWhileItsPageIsMadeAnewLeavesNothing() = signingIn(site.origin) { page, asked ->
+        page.script("location.href = '/login'")
+        page.awaitTitle("in")
+        val marked = mark.exists()
+        // As between the end of one page and the start of the next, when there is none to take away.
+        onPage { pages.page = null }
+        asked.cancelAndJoin()
+        onPage { page.recreate() }
+        page.awaitEnd()
+        await("nothing is left") { onPage { !CookieManager.getInstance().hasCookies() } && !mark.exists() }
+        assertTrue(marked)
+    }
+
+    @Test
+    fun nextStartOfTheAppRemovesWhatALostSignInKept() = runBlocking {
+        val value = "recognizable".reversed() + SystemClock.elapsedRealtimeNanos()
+        CookieManager.getInstance().setCookie("${site.origin}/", "kept=$value; max-age=99999")
+        CookieManager.getInstance().flush()
+        assertTrue(filesWith(value).isNotEmpty())
+        mark.writeText("lost")
+        onPage { SignInPages(instrumentation.targetContext).clearLeftOver() }
+        await("nothing is left") { onPage { !CookieManager.getInstance().hasCookies() } && !mark.exists() }
+        assertEquals(emptyList(), filesWith(value))
+    }
+
+    @Test
+    fun pageOfALostRequestLeavesTheOneThatIsOpenAlone() = signingIn(site.origin) { page, asked ->
+        page.script("location.href = '/login'")
+        page.awaitTitle("in")
+        opening { page.startActivity(Intent(page, SignInActivity::class.java).putExtra(SignInActivity.REQUEST, "gone")) }.first.awaitEnd()
+        onPage { page.done.performClick() }
+        assertEquals("session=secret", assertNotNull(asked.await()).header(site.origin))
+    }
+
+    @Test
+    fun clearingForAnEarlierSignInDoesNotForgetANewerOne() = runBlocking {
+        CookieManager.getInstance().setCookie("${site.origin}/", "kept=one; max-age=99999")
+        onPage {
+            mark.writeText("earlier")
+            pages.clearLeftOver()
+            mark.writeText("newer")
+        }
+        await("the earlier is cleared") { onPage { !CookieManager.getInstance().hasCookies() } }
+        assertEquals("newer", mark.readText())
+        assertTrue(mark.delete())
+    }
+
+    @Test
+    fun siteThatCannotBeAllowedFromHereIsNotPromised() = signingIn(site.origin) { page, _ ->
+        page.script("location.href = 'https://login.example/in'")
+        await("a refusal") { onPage { page.notice.isShown } }
+        val told = onPage { page.notice.text.toString() }
+        assertTrue("https://login.example" in told, told)
+        assertTrue("only when the source itself asks for it" in told, told)
+    }
+
+    @Test
+    fun otherSiteIsChosenFromItsMenu() = signingIn(site.origin, site.named) { page, _ ->
+        fun press(text: String): Boolean {
+            val found = instrumentation.uiAutomation.windows.mapNotNull { it.root }.flatMap { it.findAccessibilityNodeInfosByText(text) }
+            val target = found.mapNotNull { node -> generateSequence(node) { it.parent }.firstOrNull { it.isClickable } }.firstOrNull() ?: return false
+            return target.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        }
+        instrumentation.uiAutomation.serviceInfo = instrumentation.uiAutomation.serviceInfo.apply { flags = flags or AccessibilityServiceInfo.FLAG_RETRIEVE_INTERACTIVE_WINDOWS }
+        await("the menu") { withContext(Dispatchers.IO) { press("Other site") } }
+        await("the site") { withContext(Dispatchers.IO) { press(site.named.address) } }
+        await("its page") { onPage { page.shownSite.text.toString() } == site.named.address }
+    }
+
+    private val mark get() = File(instrumentation.targetContext.noBackupFilesDir, "sign-in-page")
 
     private companion object {
         const val OPENS_WITHIN = 20_000L

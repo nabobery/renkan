@@ -65,7 +65,8 @@ interface Sources {
 
     /**
      * The image at [address], which [source] gave as a cover, at a size for lists, or null when there
-     * is none to show. With [from], only that connection of the source is asked.
+     * is none to show. With [from], only that connection of the source is asked. While a site it needs
+     * is not allowed, this waits until one that was refused is, and then asks again.
      */
     suspend fun cover(source: SourceInstanceId, address: String, from: Long? = null): ImageBitmap?
 

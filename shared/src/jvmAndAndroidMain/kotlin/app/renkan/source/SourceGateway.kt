@@ -33,6 +33,7 @@ import java.io.InputStream
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Clock
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -40,6 +41,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
 /** A title's chapters as [ticket]'s source listed them, ready to be stored while that permission lasts. */
 class TitleListing internal constructor(val ticket: SourceTicket, val listing: RemoteEditionListing, val details: TitleDetails = TitleDetails(), val inLibrary: Boolean = false)
@@ -66,12 +68,16 @@ class SourceGateway(
 ) : RemoteChapters {
     private val sites = SiteSessions(secrets)
     private val mutableRefusals = MutableStateFlow(0L)
+    private val mutableEndedSignIns = MutableStateFlow(0L)
 
     /** What became of each website source's requests, also of those before it last started. */
     private val requests = ConcurrentHashMap<SourceInstanceId, SiteRequests>()
 
     /** What each website source may use, as it last started. */
     private val websites = ConcurrentHashMap<SourceInstanceId, SourceAccess.Sites>()
+
+    /** Held while [websites] takes over which sites the library allows, so none of them goes back to what it allowed before. */
+    private val permitting = Mutex()
 
     /**
      * Part [page] of what [source] lists for [query], counted from 1. Stores nothing. A source that
@@ -197,20 +203,29 @@ class SourceGateway(
     /** Counts the requests for sites the person did not allow, so [asked] may have changed when it does. */
     val refusals: StateFlow<Long> = mutableRefusals.asStateFlow()
 
+    /** Counts the sign-ins that an answer of their site ended. */
+    val endedSignIns: StateFlow<Long> = mutableEndedSignIns.asStateFlow()
+
     /** The sites [source] asked for that the person has not allowed. */
     fun asked(source: SourceInstanceId): List<SiteOrigin> = requests[source]?.refused?.value.orEmpty()
 
     /** Lets [source] use [site] from its next request on, also while it runs. */
     suspend fun approveSite(source: SourceInstanceId, site: SiteOrigin) {
         database().write { it.remote.approveSite(source, site) }
-        websites[source]?.approve(site)
-        requests[source]?.approved(site)
+        permitting.withLock {
+            // It may have been removed since, and the source started again without it.
+            if (site !in database().read { it.remote.siteOrigins(source) }) return
+            websites[source]?.approve(site)
+            requests[source]?.approved(site)
+        }
     }
 
     /** Ends what [source] does, and every opening of its chapters, so nothing more comes from [site]. */
     suspend fun removeSite(source: SourceInstanceId, site: SiteOrigin) {
-        database().write { it.remote.removeSite(source, site) }
-        websites[source]?.remove(site)
+        permitting.withLock {
+            database().write { it.remote.removeSite(source, site) }
+            websites[source]?.remove(site)
+        }
         endWhatIsNotPermitted()
     }
 
@@ -229,8 +244,12 @@ class SourceGateway(
 
     /** Forgets how the person signed in to [source] and ends what it does. */
     suspend fun signOut(source: SourceInstanceId) {
-        sites.signOut(source) { database().write { it.remote.endPermission(source) } }
-        sessions.end { (it as SourceTicket).sourceId == source }
+        try {
+            sites.signOut(source) { database().write { it.remote.endPermission(source) } }
+        } finally {
+            // What runs still has the session before, also when not all of this could be stored.
+            withContext(NonCancellable) { sessions.end { (it as SourceTicket).sourceId == source } }
+        }
     }
 
     /**
@@ -350,6 +369,7 @@ class SourceGateway(
         sessions.scope.launch {
             try {
                 sites.save(session)
+                if (session.cookies.isEmpty) mutableEndedSignIns.update { it + 1 }
             } catch (failure: CancellationException) {
                 throw failure
             } catch (_: Exception) {
@@ -394,13 +414,12 @@ class SourceGateway(
         } catch (failure: IOException) {
             throw SourceFailure(SourceProblem.SignInNeeded, cause = failure)
         }
-        val access = SourceAccess.Sites(emptySet(), session, requests.computeIfAbsent(source) { SiteRequests() }) { keep(session) }
-        // An answer to the start before may still be on its way, and what it changes would go unseen here.
-        websites[source]?.end()
-        // Known before the library is read, so a site allowed in between is not missed.
-        websites[source] = access
-        load { it.remote.siteOrigins(source) }.forEach(access::approve)
-        return access
+        return permitting.withLock {
+            // An answer to the start before may still be on its way, and what it changes would go unseen here.
+            websites[source]?.end()
+            SourceAccess.Sites(load { it.remote.siteOrigins(source) }, session, requests.computeIfAbsent(source) { SiteRequests() }) { keep(session) }
+                .also { websites[source] = it }
+        }
     }
 
     private suspend fun <T> load(read: (LibraryReader) -> T): T = permitted { database().read(read) }

@@ -221,6 +221,38 @@ class SiteNetworkTest {
     }
 
     @Test
+    fun cookieThatCoversAnotherAllowedSiteIsRenewedAndEndedThereToo() {
+        val session = session(site to "session=one; theme=dark", images to "session=one")
+        val broker = broker(site, images, session = session)
+        site.respond = { it.responseHeaders["Set-Cookie"] = "session=two; Domain=127.0.0.1; Path=/"; it.answer(200) }
+        ask(broker, "${site.address}/")
+        ask(broker, "${images.address}/")
+        assertEquals("session=two", images.seen.single()["cookie"])
+        assertEquals("session=two; theme=dark", session.header(site.origin))
+        site.respond = { it.responseHeaders["Set-Cookie"] = "session=; Domain=127.0.0.1; Path=/; Max-Age=0"; it.answer(200) }
+        ask(broker, "${site.address}/")
+        assertNull(session.header(images.origin))
+        assertEquals("theme=dark", session.header(site.origin))
+    }
+
+    @Test
+    fun cookieIsRenewedNowhereElseThanWhereItWasCopiedToAndMayStillGo() {
+        val named = SiteOrigin.of(images.address.replace("127.0.0.1", "localhost"), allowLoopback = true)!!
+        site.respond = { it.responseHeaders["Set-Cookie"] = "session=two; Domain=127.0.0.1; Path=/"; it.answer(200) }
+        fun after(approved: Set<SiteOrigin>, cookies: Map<SiteOrigin, String>): SiteSession {
+            val session = SiteSession(SiteCookies.signedIn(cookies + (site.origin to "session=one")))
+            ask(broker(SourceAccess.Sites(approved + site.origin, session, requests)), "${site.address}/")
+            assertEquals("session=two", session.header(site.origin))
+            return session
+        }
+        assertEquals("session=other", after(setOf(images.origin), mapOf(images.origin to "session=other")).header(images.origin))
+        assertEquals("theme=dark", after(setOf(images.origin), mapOf(images.origin to "theme=dark")).header(images.origin))
+        assertNull(after(setOf(images.origin), emptyMap()).header(images.origin))
+        assertEquals("session=one", after(emptySet(), mapOf(images.origin to "session=one")).header(images.origin))
+        assertEquals("session=one", after(setOf(named), mapOf(named to "session=one")).header(named))
+    }
+
+    @Test
     fun siteThatAsksForSignInIsRememberedAndOtherRefusalsAreNot() {
         for ((status, expected) in listOf(401 to SourceProblem.SignInNeeded, 403 to null, 404 to null, 429 to null, 503 to null)) {
             site.respond = { it.answer(status) }

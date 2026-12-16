@@ -19,7 +19,6 @@ import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
-import android.webkit.WebStorage
 import android.webkit.WebView
 import android.webkit.WebViewClient
 import android.widget.Button
@@ -58,7 +57,10 @@ class SignInActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         // Android may restore this page after the process that asked for it ended.
-        val request = pages.find(id) ?: return finish()
+        val request = pages.find(id) ?: run {
+            pages.clearLeftOver()
+            return finish()
+        }
         this.request = request
         pages.page = this
         title = "Sign in"
@@ -69,9 +71,9 @@ class SignInActivity : Activity() {
         }
         if (WebView.getCurrentWebViewPackage() == null) return tell("This device has no web view to show the page with.")
         if (pages.cleared == request.id) return open(request)
-        clearBrowser { isClear ->
-            if (ended || isDestroyed) return@clearBrowser
-            if (!isClear) return@clearBrowser tell("Renkan couldn't remove what an earlier sign-in left, so it doesn't open the page.")
+        pages.clear { isClear ->
+            if (ended || isDestroyed) return@clear
+            if (!isClear) return@clear tell("Renkan couldn't remove what an earlier sign-in left, so it doesn't open the page.")
             pages.cleared = request.id
             open(request)
         }
@@ -125,6 +127,7 @@ class SignInActivity : Activity() {
     }.show()
 
     private fun open(request: SignInRequest) {
+        if (!pages.mark(request)) return tell("This device has no room to open the page safely.")
         // A worker would go on without the page. None can start when its script is not loaded.
         ServiceWorkerController.getInstance().serviceWorkerWebSettings.blockNetworkLoads = true
         val view = WebView(this)
@@ -211,7 +214,7 @@ class SignInActivity : Activity() {
 
     private fun tellRefused(url: String) {
         val site = SiteOrigin.of(url)
-        tell(if (site == null) "This page leads to an address that isn't a website Renkan can open." else "This page leads to ${site.address}, which this source may not use. If you trust it, allow it under the source's sites first.")
+        tell(if (site == null) "This page leads to an address that isn't a website Renkan can open." else "This page leads to ${site.address}, which this source may not use. Renkan offers to allow a site only when the source itself asks for it, so you may not be able to sign in here.")
     }
 
     private fun tell(text: String) {
@@ -227,7 +230,7 @@ class SignInActivity : Activity() {
         web = null
         if (WebView.getCurrentWebViewPackage() == null) pages.answer(request.id, null)
         // Nobody can ask for another page until this one is answered, so this removes nothing of the next.
-        else clearBrowser { pages.answer(request.id, cookies) }
+        else pages.clear { pages.answer(request.id, cookies) }
         finish()
     }
 
@@ -242,16 +245,6 @@ class SignInActivity : Activity() {
         web?.destroy()
         web = null
         if (pages.page === this) pages.page = null
-    }
-
-    /** Removes what any page left and tells [then] whether no cookie remains. */
-    private fun clearBrowser(then: (Boolean) -> Unit) {
-        WebStorage.getInstance().deleteAllData()
-        val cookies = CookieManager.getInstance()
-        cookies.removeAllCookies {
-            cookies.flush()
-            then(!cookies.hasCookies())
-        }
     }
 
     internal companion object {

@@ -17,11 +17,11 @@ class SiteSession(cookies: SiteCookies) {
 
     fun header(site: SiteOrigin): String? = cookies.header(site)
 
-    /** Renews the cookie [name] of [site], or removes it when [value] is null, if signing in created it. Returns whether it did. */
+    /** Renews the cookie [name] of [site] and its copies at [others], or removes them when [value] is null, if signing in created it. Returns whether it did. */
     @Synchronized
-    fun changed(site: SiteOrigin, name: String, value: String?): Boolean {
+    fun changed(site: SiteOrigin, name: String, value: String?, others: Collection<SiteOrigin> = emptyList()): Boolean {
         val before = cookies
-        cookies = before.changed(site, name, value)
+        cookies = before.changed(site, name, value, others)
         return cookies !== before
     }
 }

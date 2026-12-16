@@ -15,13 +15,18 @@ class SiteCookies private constructor(private val bySite: Map<SiteOrigin, Map<St
     /** Every value, to tell whether something repeats one. */
     internal fun values(): List<String> = bySite.values.flatMap { it.values }
 
-    /** These with [value] for the cookie [name] of [site], or without it when that is null. A cookie that is not here stays away. */
-    fun changed(site: SiteOrigin, name: String, value: String?): SiteCookies {
-        val known = bySite[site] ?: return this
-        val before = known[name] ?: return this
-        if (value != null && (!value.isSendable() || size() - before.length + value.length > MAX_CHARS)) return this
-        val now = if (value == null) known - name else known + (name to value)
-        return SiteCookies(if (now.isEmpty()) bySite - site else bySite + (site to now))
+    /**
+     * These with [value] for the cookie [name] of [site], or without it when that is null. So are its
+     * copies at [others], which are those with the value it had. A cookie that is not here stays away.
+     */
+    fun changed(site: SiteOrigin, name: String, value: String?, others: Collection<SiteOrigin> = emptyList()): SiteCookies {
+        val before = bySite[site]?.get(name) ?: return this
+        val copies = others.filterTo(hashSetOf(site)) { bySite[it]?.get(name) == before }
+        if (value != null && (!value.isSendable() || size() + copies.size * (value.length - before.length) > MAX_CHARS)) return this
+        return SiteCookies(
+            bySite.mapValues { (at, cookies) -> if (at !in copies) cookies else if (value == null) cookies - name else cookies + (name to value) }
+                .filterValues { it.isNotEmpty() },
+        )
     }
 
     /** As text that [decode] reads. */
