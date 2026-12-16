@@ -9,6 +9,7 @@ import app.renkan.catalog.CatalogFixtures.store
 import app.renkan.catalog.CatalogProblem.Counted
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import kotlin.test.assertIs
 import kotlin.test.fail
 
@@ -321,7 +322,11 @@ class CatalogDecoderTest {
         val noApk = decoded(oneResources(omit = 1)).packages.single()
         assertEquals("", noApk.apkUrl)
         assertEquals(PackageSupport.Unsupported(listOf(UnsupportedReason.NoAndroidPackage)), noApk.support)
-        assertEquals(PackageSupport.Unsupported(listOf(UnsupportedReason.NoAndroidPackage)), decoded(oneResources(apkUrl = "")).packages.single().support)
+        for (blank in listOf("", " ", "\t\n")) {
+            val unusable = decoded(oneResources(apkUrl = blank)).packages.single()
+            assertEquals(blank, unusable.apkUrl)
+            assertEquals(PackageSupport.Unsupported(listOf(UnsupportedReason.NoAndroidPackage)), unusable.support, "'$blank'")
+        }
 
         listOf(oneSource(Tweak(omit = setOf(1)), id = 0), oneSource(Tweak(), id = 0)).forEach { index ->
             val pkg = decoded(index).packages.single()
@@ -492,5 +497,36 @@ class CatalogDecoderTest {
         val named = store(listOf(extension("app.example", listOf(source(1)), name = longName)))
         assertEquals(longName, decoded(named, CatalogLimits(maxTextBytes = 300)).packages.single().name)
         assertEquals(CatalogProblem.TextTooLong("package", 1, 299), problem(named, CatalogLimits(maxTextBytes = 299)))
+    }
+
+    /** The `ExtensionList` message as published on its own. */
+    private fun separateList(vararg extensions: ProtoWriter.() -> Unit) = proto { extensions.forEach { message(1, it) } }
+
+    private val indexWithSeparateList = (CatalogDecoder.decode(CatalogFixtures.store(null, separateListUrl = "list.pb")) as CatalogDecoding.Decoded).catalog
+
+    @Test
+    fun separateListIsReadLikeAnEmbeddedOne() {
+        val extensions = arrayOf(extension("app.one", listOf(source(1), source(2))), extension("app.two", listOf(source(Long.MIN_VALUE))))
+        val embedded = (CatalogDecoder.decode(CatalogFixtures.store(extensions.toList())) as CatalogDecoding.Decoded).catalog
+
+        val result = CatalogDecoder.decodeSeparateList(separateList(*extensions), indexWithSeparateList)
+
+        assertEquals(CatalogDecoding.Decoded(embedded.copy(separateListUrl = "list.pb")), result)
+        assertEquals(CatalogDecoding.Decoded(indexWithSeparateList), CatalogDecoder.decodeSeparateList(ByteArray(0), indexWithSeparateList))
+    }
+
+    @Test
+    fun separateListIsHeldToTheSameRulesAndLimits() {
+        val one = extension("app.one", listOf(source(1)))
+        fun problem(list: ByteArray, limits: CatalogLimits = CatalogLimits()) =
+            (CatalogDecoder.decodeSeparateList(list, indexWithSeparateList, limits) as CatalogDecoding.Rejected).problem
+
+        assertEquals(CatalogProblem.DuplicatePackage("app.one"), problem(separateList(one, one)))
+        assertEquals(CatalogProblem.DuplicateSourceId(SourceId(1)), problem(separateList(one, extension("app.two", listOf(source(1))))))
+        assertEquals(CatalogProblem.TooMany(CatalogProblem.Counted.Packages, 0), problem(separateList(one), CatalogLimits(maxPackages = 0)))
+        assertEquals(CatalogProblem.Truncated("list"), problem(separateList(one).dropLast(1).toByteArray()))
+        assertEquals(CatalogProblem.InflatedTooLarge(3), problem(separateList(one), CatalogLimits(maxInflatedBytes = 3)))
+        // A whole index is not a package list.
+        assertTrue(CatalogDecoder.decodeSeparateList(CatalogFixtures.sample, indexWithSeparateList) is CatalogDecoding.Rejected)
     }
 }

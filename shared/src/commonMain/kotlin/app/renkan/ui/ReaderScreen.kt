@@ -546,7 +546,7 @@ private val ReadingModeIcon: ImageVector by lazy { lineIcon("ReadingMode", "M12 
 
 private val Check: ImageVector by lazy { lineIcon("Check", "M5 12.5L10 17.5L19 7") }
 
-private val BackArrow: ImageVector by lazy {
+internal val BackArrow: ImageVector by lazy {
     ImageVector.Builder(name = "BackArrow", defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f)
         .addPath(
             pathData = addPathNodes("M20 12H5M11 5L4 12L11 19"),

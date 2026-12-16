@@ -1,6 +1,7 @@
 package app.renkan.android
 
 import android.app.Application
+import app.renkan.catalog.RepositoryController
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.reader.AndroidPageImaging
@@ -23,23 +24,27 @@ class RenkanApplication : Application() {
         private set
     lateinit var library: LibraryController
         private set
+    lateinit var repositories: RepositoryController
+        private set
 
     override fun onCreate() {
         super.onCreate()
         val data = noBackupFilesDir
         val documents = AndroidDocuments(contentResolver, ArchiveStaging(File(data, "staging").toPath(), MAX_STAGED_BYTES))
         picker = AndroidChapterPicker(contentResolver, documents)
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         library = LibraryController(
             databasePath = File(data, "library.db").path,
             documents = documents,
             picker = picker,
             grants = AndroidGrants(contentResolver),
-            scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+            scope = scope,
             reading = PageReading(
                 ReaderResources(ReaderLimits.Android, ArchiveStaging(File(data, "pages").toPath(), MAX_STAGED_BYTES)),
                 AndroidPageImaging(),
             ),
         )
+        repositories = RepositoryController(library::openDatabase, scope, allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES)
     }
 
     private companion object {

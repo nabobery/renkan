@@ -134,6 +134,15 @@ class LibraryController internal constructor(
     private val database = scope.async(Dispatchers.IO) { LibraryDatabase.open(databasePath) }
     private val serial = Mutex()
 
+    /**
+     * The library's open database, for storage that shares its file, such as extension repositories.
+     * SQLite accepts one writer, so nothing else opens the file. It closes with the library, so such
+     * users stop first.
+     *
+     * @throws Exception when the library could not be opened.
+     */
+    suspend fun openDatabase(): LibraryDatabase = database.await()
+
     /** What the last check found for each chapter. Actions write it while edits and closing chapters publish it. */
     private val availability = ConcurrentHashMap<ChapterId, ChapterAvailability>()
 

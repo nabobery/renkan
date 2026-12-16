@@ -80,7 +80,7 @@ data class CatalogPackage(
         get() {
             val reasons = buildList {
                 if (extensionLibrary !in SUPPORTED_LIBRARIES) add(UnsupportedReason.ExtensionLibrary(extensionLibrary))
-                if (apkUrl.isEmpty()) add(UnsupportedReason.NoAndroidPackage)
+                if (apkUrl.isBlank()) add(UnsupportedReason.NoAndroidPackage)
                 if (contentWarning is ContentWarning.Unrecognized) add(UnsupportedReason.UnrecognizedContentWarning(contentWarning.code))
                 if (sources.isEmpty()) add(UnsupportedReason.NoSources)
                 sources.filter { it.id == UnsupportedReason.ReservedSourceId.ID }.forEach { add(UnsupportedReason.ReservedSourceId(it.id)) }
@@ -106,13 +106,27 @@ data class CatalogSource(
 
 /** The content warning a repository declares for a package. */
 sealed interface ContentWarning {
-    data object Unspecified : ContentWarning
-    data object Safe : ContentWarning
-    data object Mixed : ContentWarning
-    data object Nsfw : ContentWarning
+    /** The number the index gives this warning, which [of] reads. */
+    val code: Long
+
+    data object Unspecified : ContentWarning {
+        override val code = 0L
+    }
+
+    data object Safe : ContentWarning {
+        override val code = 1L
+    }
+
+    data object Mixed : ContentWarning {
+        override val code = 2L
+    }
+
+    data object Nsfw : ContentWarning {
+        override val code = 3L
+    }
 
     /** A value this version does not know. It is never treated as safe. */
-    data class Unrecognized(val code: Long) : ContentWarning
+    data class Unrecognized(override val code: Long) : ContentWarning
 
     companion object {
         fun of(code: Long): ContentWarning = when (code) {

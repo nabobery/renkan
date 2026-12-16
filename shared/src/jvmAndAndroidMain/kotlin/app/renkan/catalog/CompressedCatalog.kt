@@ -35,13 +35,20 @@ internal object CompressedCatalog {
     private const val RESERVED = 0xE0
     private const val CHUNK_BYTES = 64 * 1024
 
-    fun decode(compressed: ByteArray, limits: CatalogLimits = CatalogLimits()): CatalogDecoding {
-        val index = try {
+    fun decode(compressed: ByteArray, limits: CatalogLimits = CatalogLimits()): CatalogDecoding =
+        inflated(compressed, limits) { CatalogDecoder.decode(it, limits) }
+
+    /** Decodes the package list published at [index]'s separate list address, compressed as an index is. */
+    fun decodeSeparateList(compressed: ByteArray, index: SourceCatalog, limits: CatalogLimits = CatalogLimits()): CatalogDecoding =
+        inflated(compressed, limits) { CatalogDecoder.decodeSeparateList(it, index, limits) }
+
+    private fun inflated(compressed: ByteArray, limits: CatalogLimits, decode: (ByteArray) -> CatalogDecoding): CatalogDecoding {
+        val bytes = try {
             inflate(compressed, limits)
         } catch (rejection: CatalogRejection) {
             return CatalogDecoding.Rejected(rejection.problem)
         }
-        return CatalogDecoder.decode(index, limits)
+        return decode(bytes)
     }
 
     private fun inflate(compressed: ByteArray, limits: CatalogLimits): ByteArray {

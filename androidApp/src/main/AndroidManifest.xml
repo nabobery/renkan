@@ -1,6 +1,9 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
+    <!-- Fetches the catalogs of extension repositories the person adds. -->
+    <uses-permission android:name="android.permission.INTERNET" />
+
     <application
         android:name=".RenkanApplication"
         android:allowBackup="false"
@@ -9,7 +12,8 @@
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
         android:supportsRtl="true"
-        android:theme="@style/Theme.Renkan">
+        android:theme="@style/Theme.Renkan"
+        android:usesCleartextTraffic="false">
 
         <activity
             android:name=".MainActivity"

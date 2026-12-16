@@ -11,6 +11,9 @@ import kotlinx.coroutines.withContext
 import kotlin.time.Instant
 
 interface LibraryReader {
+    /** The extension repositories the person added and what they published. */
+    val catalog: RepositoryReader
+
     /** All series in the order they were added. */
     fun series(): List<SeriesRecord>
     fun editions(seriesId: SeriesId): List<EditionRecord>
@@ -44,6 +47,8 @@ interface LibraryReader {
 }
 
 interface LibraryWriter : LibraryReader {
+    override val catalog: RepositoryWriter
+
     /**
      * Adds an edition or updates one imported before. Existing chapters are found only through
      * their file bindings, and an existing series also through its [SourceReference].

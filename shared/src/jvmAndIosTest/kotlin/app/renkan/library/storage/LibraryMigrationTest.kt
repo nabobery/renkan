@@ -1,6 +1,7 @@
 package app.renkan.library.storage
 
 import androidx.sqlite.SQLiteException
+import app.renkan.catalog.ContentChoices
 import app.renkan.library.storage.ChapterImportOutcome.Revised
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -120,7 +121,7 @@ class LibraryMigrationTest {
             assertEquals(ReadingProgress(ChapterId("c1"), 0, null, null, null), db.read { it.readingProgress(ChapterId("c1")) })
         }
         withRawConnection(path) { connection ->
-            assertEquals(7, connection.long("PRAGMA user_version"))
+            assertEquals(8, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM reading_progress"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -174,7 +175,7 @@ class LibraryMigrationTest {
 
         withLibrary(path) { db -> assertEquals(expected, db.read { it.readingProgress(chapterId) }) }
         withRawConnection(path) { connection ->
-            assertEquals(7, connection.long("PRAGMA user_version"))
+            assertEquals(8, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM chapter_completion"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -260,7 +261,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version5Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(7, connection.long("PRAGMA user_version"))
+            assertEquals(8, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM reading_history"))
             assertEquals(0, connection.long("SELECT count(*) FROM chapter_bookmark"))
             assertEquals(0, connection.long("SELECT count(*) FROM edition_category"))
@@ -341,10 +342,59 @@ class LibraryMigrationTest {
 
         assertEquals(before, version6Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(7, connection.long("PRAGMA user_version"))
+            assertEquals(8, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM page WHERE orientation IS NOT NULL"))
         }
         assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    /** What version 7 of the app added to version 6. Kept verbatim so upgrades can be tested. */
+    private val version7 = version6.dropLast(1) + listOf(
+        "ALTER TABLE page ADD COLUMN orientation INTEGER CHECK (orientation BETWEEN 1 AND 8)",
+        "PRAGMA user_version = 7",
+    )
+
+    private val version7Rows = version6Rows + listOf(
+        "UPDATE page SET orientation = 6 WHERE id = 'p41'",
+        "UPDATE series SET source_id = '007', source_series_key = 'key' WHERE id = 's1'",
+    )
+
+    /** Every column version 7 had, row by row, in a stable order. */
+    private fun version7Columns(path: String): List<String> =
+        version6Columns(path) + withRawConnection(path) { it.rows("SELECT id, orientation FROM page ORDER BY id") }
+
+    @Test
+    fun version7LibraryIsUpgradedKeepingEveryRowWithoutInventingRepositories() = libraryTest { path ->
+        rawExecute(path, *(version7 + version7Rows).toTypedArray())
+        val before = version7Columns(path)
+
+        withLibrary(path) { db ->
+            db.read { reader ->
+                assertEquals(emptyList(), reader.catalog.repositories())
+                assertEquals(ContentChoices(), reader.catalog.contentChoices())
+            }
+        }
+
+        assertEquals(before, version7Columns(path))
+        withRawConnection(path) { connection -> assertEquals(8, connection.long("PRAGMA user_version")) }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun failedUpgradeLeavesTheVersion7FileUnchanged() = libraryTest { path ->
+        rawExecute(path, *(version7 + version7Rows).toTypedArray())
+        // The last table the upgrade creates, so the upgrade fails after creating the others.
+        rawExecute(path, "CREATE TABLE catalog_choice (kept TEXT)", "INSERT INTO catalog_choice VALUES ('kept')")
+        val before = version7Columns(path)
+
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+
+        assertEquals(before, version7Columns(path))
+        withRawConnection(path) { connection ->
+            assertEquals(7, connection.long("PRAGMA user_version"))
+            assertEquals(listOf("kept"), connection.texts("SELECT kept FROM catalog_choice"))
+            assertEquals(0, connection.long("SELECT count(*) FROM sqlite_schema WHERE name = 'source_repository'"))
+        }
     }
 
     @Test
@@ -407,7 +457,7 @@ class LibraryMigrationTest {
 
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
 
-        withRawConnection(path) { connection -> assertEquals(7, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(8, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
     }

@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 7
+    const val VERSION = 8
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -179,6 +179,90 @@ internal object LibrarySchema {
         // paged reading modes and directions, which earlier versions cannot read.
         listOf(
             "ALTER TABLE page ADD COLUMN orientation INTEGER CHECK (orientation BETWEEN 1 AND 8)",
+        ),
+        // Extension repositories the person added, the last catalog each one published, the other
+        // origins each may be fetched from, and which languages and content to list. A source ID is
+        // unique within one repository only, and never refers to a series or a chapter.
+        listOf(
+            """
+            CREATE TABLE source_repository (
+                id TEXT NOT NULL PRIMARY KEY,
+                address TEXT NOT NULL UNIQUE CHECK (address <> ''),
+                enabled INTEGER NOT NULL DEFAULT 1 CHECK (enabled IN (0, 1)),
+                request INTEGER NOT NULL DEFAULT 0 CHECK (request >= 0),
+                snapshot INTEGER NOT NULL DEFAULT 0 CHECK (snapshot >= 0),
+                name TEXT,
+                badge_label TEXT,
+                signing_key TEXT CHECK (signing_key <> ''),
+                website TEXT,
+                discord TEXT,
+                icon_url TEXT,
+                separate_list_url TEXT,
+                refreshed_at INTEGER,
+                failure TEXT CHECK (failure <> ''),
+                failed_at INTEGER,
+                CHECK ((snapshot = 0) = (refreshed_at IS NULL) AND (snapshot = 0) = (name IS NULL)
+                    AND (snapshot = 0) = (badge_label IS NULL) AND (snapshot = 0) = (signing_key IS NULL)
+                    AND (snapshot = 0) = (website IS NULL)),
+                CHECK ((failure IS NULL) = (failed_at IS NULL))
+            ) STRICT
+            """,
+            """
+            CREATE TABLE repository_approved_origin (
+                repository_id TEXT NOT NULL REFERENCES source_repository (id) ON DELETE CASCADE,
+                origin TEXT NOT NULL CHECK (origin <> ''),
+                PRIMARY KEY (repository_id, origin)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE catalog_package (
+                repository_id TEXT NOT NULL REFERENCES source_repository (id) ON DELETE CASCADE,
+                position INTEGER NOT NULL CHECK (position >= 0),
+                package_name TEXT NOT NULL CHECK (package_name <> ''),
+                name TEXT NOT NULL,
+                apk_url TEXT NOT NULL,
+                icon_url TEXT NOT NULL,
+                jar_url TEXT NOT NULL,
+                extension_library TEXT NOT NULL,
+                version_code INTEGER NOT NULL,
+                version_name TEXT NOT NULL,
+                content_warning INTEGER NOT NULL,
+                PRIMARY KEY (repository_id, position),
+                UNIQUE (repository_id, package_name)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE catalog_source (
+                repository_id TEXT NOT NULL,
+                source_id INTEGER NOT NULL,
+                package_position INTEGER NOT NULL,
+                position INTEGER NOT NULL CHECK (position >= 0),
+                name TEXT NOT NULL,
+                language TEXT NOT NULL,
+                home_url TEXT NOT NULL,
+                message TEXT,
+                PRIMARY KEY (repository_id, source_id),
+                UNIQUE (repository_id, package_position, position),
+                FOREIGN KEY (repository_id, package_position) REFERENCES catalog_package (repository_id, position) ON DELETE CASCADE
+            ) STRICT
+            """,
+            """
+            CREATE TABLE catalog_source_mirror (
+                repository_id TEXT NOT NULL,
+                source_id INTEGER NOT NULL,
+                position INTEGER NOT NULL CHECK (position >= 0),
+                url TEXT NOT NULL,
+                PRIMARY KEY (repository_id, source_id, position),
+                FOREIGN KEY (repository_id, source_id) REFERENCES catalog_source (repository_id, source_id) ON DELETE CASCADE
+            ) STRICT
+            """,
+            """
+            CREATE TABLE catalog_choice (
+                kind TEXT NOT NULL CHECK (kind IN ('language', 'content')),
+                value TEXT NOT NULL CHECK (kind = 'language' OR value IN ('unspecified', 'mixed', 'nsfw', 'unrecognized')),
+                PRIMARY KEY (kind, value)
+            ) STRICT
+            """,
         ),
     )
 

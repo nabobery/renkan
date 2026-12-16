@@ -36,6 +36,8 @@ Tests of the extension catalog decoder and source ID text live in `shared/src/co
 ./gradlew :shared:jvmTest :shared:testAndroidHostTest -Prenkan.catalogIndex=/path/to/index.pb -Prenkan.catalogSourceIds=/path/to/ids.json
 ```
 
+Tests of repository addresses, redirects and the HTTP client live in `shared/src/jvmAndAndroidTest`. The HTTP tests talk to a small server on the test machine itself. Tests of repository storage live in `shared/src/jvmAndIosTest`. Tests of refreshing live in `shared/src/jvmTest`, including some that stop a child JVM just before and just after it commits a catalog. No test contacts the internet.
+
 Run each task once with network access to cache its dependencies. Then repeat the same tasks with `--offline`.
 
 ## Local files
@@ -127,13 +129,34 @@ Renkan usually skips unreadable chapters. If skipping a chapter would split a se
 
 On desktop, Renkan can detect a missing chapter by its saved path directly inside the selected folder. A missing chapter in the same series does not block adding the others. Android document IDs do not reliably identify the parent of a missing file, so Android checks only entries the provider lists.
 
-If the library database cannot be opened, the add buttons stay disabled. This can happen when a newer version of Renkan wrote the database. Opening the library upgrades its database in place, keeping every chapter and its reading progress. A database upgraded this way, including one upgraded to record read chapters, to organize the library, or to record page orientations and reading layouts, cannot be opened by an earlier version of Renkan.
+If the library database cannot be opened, the add buttons stay disabled. This can happen when a newer version of Renkan wrote the database. Opening the library upgrades its database in place, keeping every chapter and its reading progress. A database upgraded this way, including one upgraded to record read chapters, to organize the library, to record page orientations and reading layouts, or to keep extension repositories, cannot be opened by an earlier version of Renkan.
 
-### Storage and permissions
+## Extension repositories
+
+On Android, **Extension repositories** in the library's top bar lists the repositories you added. A repository publishes a list of extensions for reading from online sources. Renkan can show these lists, but cannot install extensions or read from online sources yet.
+
+- **Add repository** takes the `https://` address of a repository's index file. Renkan contacts a repository only when you add it, choose **Refresh**, or allow something it asked. Renkan keeps up to 100 repositories.
+- Each repository shows where it comes from, when it was last refreshed and how many extensions and sources it lists. If a refresh fails, the repository says why and keeps its last list, which stays available offline and after a restart. **Cancel refresh** stops a refresh.
+- Repositories refresh independently, so a slow one does not hold up the others. Up to eight refresh at once, and each gives up after a minute if it doesn't have the whole list by then.
+- If a repository sends Renkan to another server, or keeps its list on one, Renkan names that server and asks first. It also asks before accepting a list that states a different signing key. Renkan does not follow an address on your device or local network unless the repository itself is there.
+- **Show extensions** lists what the repository published: each extension's package, version, languages and content, and each source's ID, address, mirrors and notice. Only extensions declared safe are listed until you choose other content. **Languages** limits the list. Both choices apply to every repository. An extension this version of Renkan cannot use says why.
+- **Turn off** keeps a repository and its last list, but neither refreshes nor shows the list. **Remove** deletes the repository and its list. Neither changes your library or anything installed on the device.
+
+To try repositories without a public server, use the `fixture` build. It installs beside the app and also accepts `http://` addresses on the device itself. Forward the port to the device, then serve a folder containing an index. The server runs until you stop it:
+
+```sh
+./gradlew :androidApp:installFixture
+adb reverse tcp:8080 tcp:8080
+python3 -m http.server 8080 --bind 127.0.0.1 --directory /path/to/folder
+```
+
+Then add `http://127.0.0.1:8080/index.pb`. Other builds accept only `https://`.
+
+## Storage and permissions
 
 | Platform | Library location | File access |
 | --- | --- | --- |
-| Android | `library.db` in the app's no-backup directory | The system picker grants read access to selected documents and folders. Renkan releases a grant when no chapter needs it. Archives that cannot be read in place use a temporary copy in `staging`. Reading such a chapter copies it when the first page is read and reuses the copy for the pages that follow. If reading a page is interrupted, the copy is deleted and the next page read copies the archive again. Pages kept in files while reading go to `pages`. |
+| Android | `library.db` in the app's no-backup directory | Renkan uses the network permission only for extension repositories. The system picker grants read access to selected documents and folders. Renkan releases a grant when no chapter needs it. Archives that cannot be read in place use a temporary copy in `staging`. Reading such a chapter copies it when the first page is read and reuses the copy for the pages that follow. If reading a page is interrupted, the copy is deleted and the next page read copies the archive again. Pages kept in files while reading go to `pages`. |
 | macOS | `~/Library/Application Support/Renkan/library.db` | The unsandboxed app reads selected paths directly. It checks the folder identity before and after opening each page. |
 | Windows | `%LOCALAPPDATA%\Renkan\library.db` | The Swing chooser selects folders. If Java provides no file identity, the app cannot distinguish a replacement directory at the same path. |
 | Linux | `$XDG_DATA_HOME/renkan/library.db` or `~/.local/share/renkan/library.db` | Where supported, the app opens pages relative to the directory handle it used for listing. |

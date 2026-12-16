@@ -8,6 +8,21 @@ import app.renkan.library.storage.ChapterImportOutcome.Unchanged
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
 
+internal fun SQLiteStatement.bindAll(vararg arguments: Any?) {
+    arguments.forEachIndexed { index, argument ->
+        when (argument) {
+            null -> bindNull(index + 1)
+            is String -> bindText(index + 1, argument)
+            is Int -> bindLong(index + 1, argument.toLong())
+            is Long -> bindLong(index + 1, argument)
+            is Double -> bindDouble(index + 1, argument)
+            else -> error("Unsupported argument type ${argument::class}")
+        }
+    }
+}
+
+internal fun SQLiteStatement.textOrNull(column: Int): String? = if (isNull(column)) null else getText(column)
+
 internal open class SqlLibraryReader(private val connection: SQLiteConnection) : LibraryReader {
 
     private var active = true
@@ -18,9 +33,13 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
 
     /** Throws when the transaction must not commit, even though its block returned. */
     open fun checkCommittable() {
-        check(active) { "The transaction has ended." }
+        requireActive()
         check(connection.inTransaction()) { "SQLite has rolled back the transaction." }
     }
+
+    protected fun requireActive() = check(active) { "The transaction has ended." }
+
+    override val catalog: RepositoryReader = SqlRepositoryReader(connection, ::requireActive)
 
     override fun series(): List<SeriesRecord> =
         list("SELECT id, title, source_id, source_series_key FROM series ORDER BY rowid") {
@@ -150,18 +169,9 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
         }
 
     protected fun <T> list(sql: String, vararg arguments: Any?, row: (SQLiteStatement) -> T): List<T> {
-        check(active) { "The transaction has ended." }
+        requireActive()
         return connection.prepare(sql).use { statement ->
-            arguments.forEachIndexed { index, argument ->
-                when (argument) {
-                    null -> statement.bindNull(index + 1)
-                    is String -> statement.bindText(index + 1, argument)
-                    is Int -> statement.bindLong(index + 1, argument.toLong())
-                    is Long -> statement.bindLong(index + 1, argument)
-                    is Double -> statement.bindDouble(index + 1, argument)
-                    else -> error("Unsupported argument type ${argument::class}")
-                }
-            }
+            statement.bindAll(*arguments)
             buildList { while (statement.step()) add(row(statement)) }
         }
     }
@@ -169,8 +179,6 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
     protected fun execute(sql: String, vararg arguments: Any?) {
         list(sql, *arguments) {}
     }
-
-    protected fun SQLiteStatement.textOrNull(column: Int): String? = if (isNull(column)) null else getText(column)
 
     private fun SQLiteStatement.toLocalFileBinding() = LocalFileBinding(
         id = FileBindingId(getText(0)),
@@ -190,6 +198,8 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
 }
 
 internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader(connection), LibraryWriter {
+
+    override val catalog: RepositoryWriter = SqlRepositoryWriter(connection, ::requireActive) { poisonOnFailure(it) }
 
     private var importFailure: Throwable? = null
 
