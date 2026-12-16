@@ -22,6 +22,7 @@ Protect memory bounds, data integrity, and reading progress accuracy across cont
 - Bind every `ReaderSession` to its chapter revision and unread generation. Reject late writes from superseded revisions or older generations, and never let a generic failure overwrite a `CHANGED` or `RESET` notice.
 - Keep unsettled movement out of persistence on `close()`. When adding or updating save-error recovery, retain only the latest failed settled save, retry on next `settle()` or once after draining in-flight saves on `close()`, and clear the unsaved notice only when the latest save succeeds.
 - Require all three conditions for automatic completion: user-driven arrival at the final edge (or forward action on a one-screen chapter), a drawn frame covering every visible terminal page (both pages on a final spread), and current-attempt validation plus decode evidence for every page in the chapter.
+- Never ask a chapter's source for a page only to complete the chapter. Skipped pages are read at the end only for chapters with a file. A chapter from a source offers **Mark as read** there instead, with the opened revision and generation. See [ADR 0006](../../../docs/adr/0006-reading-progress-generations-and-completion.md).
 
 ## Deterministic tests
 

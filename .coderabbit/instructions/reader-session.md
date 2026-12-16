@@ -37,6 +37,13 @@ its end, or with a page that never decoded. A missed completion is a smaller
 defect than a false one. `PngStreamCheck` is part of that evidence, so a PNG it
 wrongly accepts can complete a chapter.
 
+A chapter from a source is never asked for a page only to complete it. Look for a
+request whose only purpose is evidence. Pages around the view and pages the person
+retries may be asked for. Its end offers `markRead()` instead, which records what
+the person says and needs no evidence. That is not a false completion. Report it
+when it can run without that choice, or against a revision or generation other
+than the one that was opened.
+
 For decoding, compare the bytes reserved with the bytes held at the peak. The
 orientation copy in `AndroidPageImaging` holds two bitmaps at once, and the
 reservation must cover both. `wholeImageBytes` from `PageImageCheck` is added to
