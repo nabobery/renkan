@@ -30,7 +30,7 @@ The Gradle wrapper pins Gradle 9.6.1 and checks the distribution's SHA-256 check
 
 Tests that open the bundled SQLite library live in `shared/src/jvmAndIosTest` and run on the JVM and the iOS simulator. The Android host test JVM cannot load the library's Android native code, so they are not part of `testAndroidHostTest`. Tests for indexing chapter archives and folders, for staging copies of files that cannot be read in place, and for matching system picker results to picks live in `shared/src/jvmAndAndroidTest` and run on the JVM and the Android host. Reading tests that need no decoder, such as page access, private page copies and the shared memory budgets, also live there. Tests of the desktop file access, tests that add, rescan, relink and read real files through it and an on-disk library, the reading session and screen tests, and the desktop decoder tests live in `shared/src/jvmTest`. Some of them create symbolic links and, except on Windows, a named pipe. One starts a child JVM with a 40 MB heap to check that a 1200 × 30000 page is decoded in bands. Android's region decoder cannot run on the host JVM, so these tests do not cover Android page decoding, including how Android turns and mirrors pages.
 
-Tests of the extension catalog decoder and source ID text live in `shared/src/commonTest`, and tests of compressed catalogs live in `shared/src/jvmAndAndroidTest`. They use small synthetic indexes. To replay a published index as well, pass a local copy and a JSON array of its source IDs as decimal strings, extracted independently in index order. The test checks the index's SHA-256, its package and source counts and every ID in order. Without these properties it checks nothing.
+Tests of the extension catalog decoder and source ID text live in `shared/src/commonTest`, and tests of compressed catalogs live in `shared/src/jvmAndAndroidTest`. They use small synthetic indexes. To replay a published index as well, pass a local copy of the [Keiyoushi index at revision `0387c71e8e97f3d364edd5c22bb63451aff1d975`](https://github.com/keiyoushi/extensions/blob/0387c71e8e97f3d364edd5c22bb63451aff1d975/index.pb), as published and still compressed, and a JSON array of its source IDs as decimal strings, extracted independently in index order. The test accepts no other index. It checks the index's SHA-256, its package and source counts and every ID in order. Without these properties it checks nothing.
 
 ```sh
 ./gradlew :shared:jvmTest :shared:testAndroidHostTest -Prenkan.catalogIndex=/path/to/index.pb -Prenkan.catalogSourceIds=/path/to/ids.json
@@ -203,7 +203,7 @@ Each pull request and each push to `main` run these workflows:
 
 | Workflow | Runner | Checks | Runs when these change |
 | --- | --- | --- | --- |
-| CI | Linux | Shared tests on the JVM and the Android host, the Android debug APK and the desktop JAR | Anything |
+| CI | Linux | Shared tests on the JVM and the Android host, Android lint for `shared` and `androidApp`, the Android debug APK, the desktop JAR, and the paths and names used in the CodeRabbit documents | Anything |
 | Apple | macOS | Shared tests on an iOS simulator, a simulator build of the iOS app and a launch check | `shared`, `iosApp`, Gradle files or the workflow |
 | Windows | Windows | Shared JVM tests, the MSI package, installation and a launch check of the installed app | `shared`, `desktopApp`, Gradle files or the workflow |
 
