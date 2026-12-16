@@ -137,17 +137,17 @@ On Android, **Extension repositories** in the library's top bar lists the reposi
 
 - **Add repository** takes the `https://` address of a repository's index file. Renkan contacts a repository only when you add it, choose **Refresh**, or allow something it asked. Renkan keeps up to 100 repositories.
 - Each repository shows where it comes from, when it was last refreshed and how many extensions and sources it lists. If a refresh fails, the repository says why and keeps its last list, which stays available offline and after a restart. **Cancel refresh** stops a refresh.
-- Repositories refresh independently, so a slow one does not hold up the others. Up to eight refresh at once, and each stops after a minute.
+- Repositories refresh independently, so a slow one does not hold up the others. Up to eight refresh at once, and each gives up after a minute if it doesn't have the whole list by then.
 - If a repository sends Renkan to another server, or keeps its list on one, Renkan names that server and asks first. It also asks before accepting a list that states a different signing key. Renkan does not follow an address on your device or local network unless the repository itself is there.
 - **Show extensions** lists what the repository published: each extension's package, version, languages and content, and each source's ID, address, mirrors and notice. Only extensions declared safe are listed until you choose other content. **Languages** limits the list. Both choices apply to every repository. An extension this version of Renkan cannot use says why.
 - **Turn off** keeps a repository and its last list, but neither refreshes nor shows the list. **Remove** deletes the repository and its list. Neither changes your library or anything installed on the device.
 
-To try repositories without a public server, use the `fixture` build. It installs beside the app and also accepts `http://` addresses on the device itself. Serve a folder containing an index, and forward the port to the device:
+To try repositories without a public server, use the `fixture` build. It installs beside the app and also accepts `http://` addresses on the device itself. Forward the port to the device, then serve a folder containing an index. The server runs until you stop it:
 
 ```sh
 ./gradlew :androidApp:installFixture
-python3 -m http.server 8080 --bind 127.0.0.1 --directory /path/to/folder
 adb reverse tcp:8080 tcp:8080
+python3 -m http.server 8080 --bind 127.0.0.1 --directory /path/to/folder
 ```
 
 Then add `http://127.0.0.1:8080/index.pb`. Other builds accept only `https://`.

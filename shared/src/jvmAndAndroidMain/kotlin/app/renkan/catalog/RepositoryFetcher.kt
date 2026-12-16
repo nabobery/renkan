@@ -44,7 +44,9 @@ internal class RepositoryFetcher(
             is CatalogDecoding.Decoded -> result.catalog
             is CatalogDecoding.Rejected -> throw CatalogFetchException(
                 when (result.problem) {
-                    is CatalogProblem.InflatedTooLarge, is CatalogProblem.CompressedTooLarge, is CatalogProblem.TooMany -> RefreshProblem.TooLarge
+                    is CatalogProblem.InflatedTooLarge, is CatalogProblem.CompressedTooLarge, is CatalogProblem.TooMany,
+                    is CatalogProblem.RecordTooLarge, is CatalogProblem.TextTooLong,
+                    -> RefreshProblem.TooLarge
                     else -> RefreshProblem.InvalidIndex
                 },
                 CatalogRejection(result.problem),
