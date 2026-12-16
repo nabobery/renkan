@@ -76,6 +76,7 @@ kotlin {
             implementation(libs.kotlinx.coroutines.core)
         }
         androidMain.dependencies {
+            implementation(libs.androidx.webkit)
             // Extensions are built against these and find them in the app.
             implementation(libs.jsoup)
             implementation(libs.okhttp)
