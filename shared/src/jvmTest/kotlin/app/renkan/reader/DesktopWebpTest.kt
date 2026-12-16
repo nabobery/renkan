@@ -145,6 +145,7 @@ class DesktopWebpTest {
             )
         },
         save = { saves += it },
+        mark = { _, _, _ -> error("Nothing was marked read.") },
     )
 
     private suspend fun ReaderSession.shows(number: Int, failed: Boolean = false): ReaderView.Showing = withTimeout(30_000) {
@@ -200,16 +201,18 @@ class DesktopWebpTest {
     }
 
     @Test
-    fun skippedPageWhoseDataEndsEarlyKeepsTheChapterUnreadUntilItsNewImageIsAccepted() = runBlocking {
+    fun pageWhoseDataEndsEarlyKeepsTheChapterUnreadUntilItsNewImageIsAccepted() = runBlocking {
         val whole = List(4) { stripedWebp(400, 600, band = 60, first = it * 10) }
         var files = whole.mapIndexed { index, file -> if (index == 1) shortened(file, 0.9) else file }
         val resources = resources()
         val digests = firstDigests()
-        val session = session(List(4, ::reference), remote(digests) { files }, resources, ReadingMode.SinglePage, PageAnchor(PageId("p2"), 0.0))
+        val session = session(List(4, ::reference), remote(digests) { files }, resources, ReadingMode.SinglePage)
         session.setViewport(400, 600)
-        session.shows(3)
-        session.turn(forward = true)
-        session.shows(4)
+        session.shows(1)
+        for (number in 2..4) {
+            session.turn(forward = true)
+            session.shows(number, failed = number == 2)
+        }
 
         session.drawUntil { (session.view.value as ReaderView.Showing).problem != null }
         assertEquals("Page 2: This page can't be decoded.", (session.view.value as ReaderView.Showing).problem!!.message)
@@ -221,10 +224,13 @@ class DesktopWebpTest {
         session.closeAndCheckNothingIsKept(resources)
 
         // Accepting the new pages opens them as a revision without digests.
-        val accepted = session(List(4, ::reference), remote { files }, resources, ReadingMode.SinglePage, PageAnchor(PageId("p2"), 0.0))
+        val accepted = session(List(4, ::reference), remote { files }, resources, ReadingMode.SinglePage)
         accepted.setViewport(400, 600)
-        accepted.shows(3)
-        accepted.turn(forward = true)
+        accepted.shows(1)
+        for (number in 2..4) {
+            accepted.turn(forward = true)
+            accepted.shows(number)
+        }
         accepted.drawUntil { saves.any { it.completed } }
         accepted.closeAndCheckNothingIsKept(resources)
     }
