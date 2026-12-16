@@ -58,10 +58,11 @@ private fun List<SourceFilter>.placed(above: List<FilterStep> = emptyList()): Li
 /** What the next search of [browsing]'s source is narrowed with. */
 @Composable
 internal fun SourceFiltersScreen(browsing: Browsing, state: SourcesState, sources: Sources, onBack: () -> Unit, onSearch: () -> Unit) {
-    val offered = browsing.offers?.filters.orEmpty()
-    val placed = remember(offered) { offered.placed() }
+    val offered = browsing.offers?.filters
+    val placed = remember(offered) { offered.orEmpty().placed() }
     val current = remember(browsing.filters) { browsing.filters.associate { it.path to it.value } }
-    val missing = remember(placed, browsing.filters) { placed.mapTo(HashSet()) { it.path }.let { paths -> browsing.filters.filter { it.path !in paths } } }
+    // Only once the source said what it offers.
+    val missing = remember(offered, browsing.filters) { if (offered == null) emptyList() else placed.mapTo(HashSet()) { it.path }.let { paths -> browsing.filters.filter { it.path !in paths } } }
     var resets by remember { mutableIntStateOf(0) }
     SourceList("Filters", "Back to the list", onBack, state, sources) {
         item(key = "actions") {
@@ -78,6 +79,9 @@ internal fun SourceFiltersScreen(browsing: Browsing, state: SourcesState, source
         }
         item(key = "limits") {
             Explanation("Filters the extension loads from your server, such as its libraries or genres, may be missing. Renkan gives extensions no place to keep them.")
+        }
+        if (offered == null) {
+            item(key = "loading") { Column(Modifier.repositoryContent()) { browsing.offersProblem?.let { FiltersProblem(it, sources) } ?: Asking() } }
         }
         if (missing.isNotEmpty()) {
             item(key = "missing") { Explanation("The source no longer offers: ${missing.joinToString { it.path.last().name }}. Reset the filters to search again.") }
