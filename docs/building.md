@@ -36,7 +36,28 @@ Tests of the extension catalog decoder and source ID text live in `shared/src/co
 ./gradlew :shared:jvmTest :shared:testAndroidHostTest -Prenkan.catalogIndex=/path/to/index.pb -Prenkan.catalogSourceIds=/path/to/ids.json
 ```
 
-Tests of repository addresses, redirects and the HTTP client live in `shared/src/jvmAndAndroidTest`. The HTTP tests talk to a small server on the test machine itself. Tests of repository storage and of sources and the editions added from them live in `shared/src/jvmAndIosTest`. Tests of refreshing live in `shared/src/jvmTest`, including some that stop a child JVM just before and just after it commits a catalog. No test contacts the internet. Tests of approving, trying and recovering extensions use a scripted trial. Running extension code in an isolated process needs a device and has no automated test.
+Tests of repository addresses, redirects and the HTTP client live in `shared/src/jvmAndAndroidTest`. The HTTP tests talk to a small server on the test machine itself. Tests of repository storage and of sources and the editions added from them live in `shared/src/jvmAndIosTest`. Tests of refreshing live in `shared/src/jvmTest`, including some that stop a child JVM just before and just after it commits a catalog. No test contacts the internet. Tests of approving, trying and recovering extensions use a scripted trial, and tests of browsing and reading sources use a scripted source. What crosses the process boundary and the requests Renkan makes for a source are tested in `shared/src/jvmAndAndroidTest` and `shared/src/androidHostTest`.
+
+Tests in `shared/src/androidDeviceTest` need a connected device or emulator. They start code from the test's own package in the real isolated process, as a trial and as a source, and use the device's key storage:
+
+```sh
+./gradlew :shared:connectedAndroidDeviceTest
+```
+
+`PublishedExtensionTest` there also reads from a real server through a published Komga extension, and does nothing without its arguments. The server must have exactly one title, with `Standard` in its name and five chapters, for each of two accounts. Copy the package to the device, forward the port, build and install the tests, and start them with the instrumentation runner:
+
+```sh
+adb push komga.apk /data/local/tmp/komga.apk
+adb reverse tcp:25600 tcp:25600
+./gradlew :shared:assembleAndroidDeviceTest
+adb install -r -t shared/build/outputs/apk/androidTest/shared-androidTest.apk
+adb shell am instrument -w -e class app.renkan.source.PublishedExtensionTest \
+  -e renkan.komga /data/local/tmp/komga.apk -e renkan.komgaServer http://127.0.0.1:25600 \
+  -e renkan.komgaKeys <KEY_1>,<KEY_2> -e renkan.komgaPages <SHA256_1>,<SHA256_2>,... \
+  app.renkan.shared.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+`renkan.komgaPages` holds the SHA-256 of every page in reading order, taken from the files the server was given. Use a server and accounts made for testing.
 
 Run each task once with network access to cache its dependencies. Then repeat the same tasks with `--offline`.
 
@@ -89,11 +110,13 @@ An edition's chapters are listed and read in the order of their titles, counting
 
 #### Finishing a chapter
 
-Renkan marks a chapter **Read** in the library once you reach its end yourself, by scrolling, a key or a page turn, or by moving forward on a chapter that fits in one screen, and a frame draws every part of the visible pages, down to the chapter's last row, with no part still loading or failed. With a page at a time, the last screen counts once you turn to it, or turn forward on it when you did not turn to it, and every page on that screen must be drawn, including the one beside the last page. Every page must also have been read, checked and decoded without failing in this visit. If you skipped pages, Renkan reads and decodes them one at a time while you stay at the end, then completes the chapter. Opening a chapter at its end, including the previous chapter, restoring its place there, resizing the window, or decoding the end ahead of the view never marks it read. Opening the next chapter before Renkan finished checking never marks the one you left read. A chapter with a page that cannot be shown is not marked read until **Retry**, **Rescan** or **Relink** lets that page be shown. A retried page must decode again the rows that failed, at whatever size they are now shown. If you are still at the end when a retry succeeds, the chapter is marked read without another scroll.
+Renkan marks a chapter **Read** in the library once you reach its end yourself, by scrolling, a key or a page turn, or by moving forward on a chapter that fits in one screen, and a frame draws every part of the visible pages, down to the chapter's last row, with no part still loading or failed. With a page at a time, the last screen counts once you turn to it, or turn forward on it when you did not turn to it, and every page on that screen must be drawn, including the one beside the last page. Every page must also have been read, checked and decoded without failing in this visit. If you skipped pages of a chapter from a file or folder, Renkan reads and decodes them one at a time while you stay at the end, then completes the chapter. Opening a chapter at its end, including the previous chapter, restoring its place there, resizing the window, or decoding the end ahead of the view never marks it read. Opening the next chapter before Renkan finished checking never marks the one you left read. A chapter with a page that cannot be shown is not marked read by itself until **Retry**, **Rescan** or **Relink** lets that page be shown. A retried page must decode again the rows that failed, at whatever size they are now shown. If you are still at the end when a retry succeeds, the chapter is marked read without another scroll.
+
+Renkan never downloads pages of a chapter from a source only to finish it. If you skipped some, read them on an earlier visit, or one could not be shown, the end of the chapter offers **Mark as read** over the pages. Choosing it does what **Mark as read** in the library does, also for a title you only browsed or removed, which stays out of the library. You can ignore it and read on. **Not now** uncovers the page until you leave the end and reach it again. It also goes away when you leave the end, and opening a chapter at its end does not show it until you move. If the chapter's pages were replaced or its progress started over meanwhile, Renkan marks nothing and says so. **Retry** downloads the pages that failed again, and the chapter then completes by itself if every other page was read in this visit.
 
 Before a PNG page counts towards finishing a chapter, Renkan checks its whole compressed image data: every chunk checksum, a single complete zlib stream with a valid checksum, the exact number of rows for its size and interlacing, and valid row filters. Zero bytes after the stream in its last data chunk are accepted as padding, which some encoders write. Any other data after the stream, such as a second stream or a later data chunk that is not empty, fails the page, and Renkan never decompresses it. A page larger than the image size limits fails before any of its data is decompressed. A page that fails this check shows a message, although adding it to the library succeeded. JPEG pages get the structural checks made when they are added and must decode, but Renkan does not validate their compressed data in full, so a damaged area inside a JPEG can still count.
 
-A chapter stays read when you read it again or leave it, and Renkan does not check its pages again when you reach its end. When you return to the library, it shows whether the chapter is read as its saved progress records. Reading progress is kept per start of reading: **Mark as unread** starts a chapter's progress over, clearing its place, while keeping the record that it was read before. If progress starts over while a chapter is open or still opening, Renkan stops saving its place and says so, separately from a chapter that changed. A skipped page that cannot be decoded beside the pages on screen within the decoded-pixel limit leaves the chapter unread and says it is too large to show, while Renkan checks the other skipped pages. A page too large to show offers **Retry**, which may succeed once fewer pixels are on screen, for example in a smaller window.
+A chapter stays read when you read it again or leave it, and Renkan does not check its pages again when you reach its end. When you return to the library, it shows whether the chapter is read as its saved progress records. Reading progress is kept per start of reading: **Mark as unread** starts a chapter's progress over, clearing its place, while keeping the record that it was read before. If progress starts over while a chapter is open or still opening, Renkan stops saving its place and says so, separately from a chapter that changed. In a chapter from a file or folder, a skipped page that cannot be decoded beside the pages on screen within the decoded-pixel limit leaves the chapter unread and says it is too large to show, while Renkan checks the other skipped pages. A page too large to show offers **Retry**, which may succeed once fewer pixels are on screen, for example in a smaller window.
 
 Reading uses fixed limits for the whole app, whichever chapter is open:
 
@@ -129,11 +152,11 @@ Renkan usually skips unreadable chapters. If skipping a chapter would split a se
 
 On desktop, Renkan can detect a missing chapter by its saved path directly inside the selected folder. A missing chapter in the same series does not block adding the others. Android document IDs do not reliably identify the parent of a missing file, so Android checks only entries the provider lists.
 
-If the library database cannot be opened, the add buttons stay disabled. This can happen when a newer version of Renkan wrote the database. Opening the library upgrades its database in place, keeping every chapter and its reading progress. A database upgraded this way, including one upgraded to record read chapters, to organize the library, to record page orientations and reading layouts, to keep extension repositories, or to keep extensions, cannot be opened by an earlier version of Renkan.
+If the library database cannot be opened, the add buttons stay disabled. This can happen when a newer version of Renkan wrote the database. Opening the library upgrades its database in place, keeping every chapter and its reading progress. A database upgraded this way, including one upgraded to record read chapters, to organize the library, to record page orientations and reading layouts, to keep extension repositories, to keep extensions, or to keep sources, cannot be opened by an earlier version of Renkan.
 
 ## Extension repositories
 
-On Android, **Extension repositories** in the library's top bar lists the repositories you added. A repository publishes a list of extensions for reading from online sources. Renkan can show these lists and install extensions from them, but cannot read from online sources yet.
+On Android, **Extension repositories** in the library's top bar lists the repositories you added. A repository publishes a list of extensions for reading from online sources. Renkan can show these lists and install extensions from them. [Sources](#sources) describes which of them it can read from.
 
 - **Add repository** takes the `https://` address of a repository's index file. Renkan contacts a repository only when you add it, choose **Refresh**, **Install** or **Update**, or allow something it asked. Renkan keeps up to 100 repositories.
 - Each repository shows where it comes from, when it was last refreshed and how many extensions and sources it lists. If a refresh fails, the repository says why and keeps its last list, which stays available offline and after a restart. **Cancel refresh** stops a refresh.
@@ -166,11 +189,28 @@ Then add `http://127.0.0.1:8080/index.pb`. Other builds accept only `https://`.
 
 A version of an extension becomes active only if it creates exactly the sources its index lists, with the same IDs and languages. To try an extension that uses the Keiyoushi Runtime, also add an index that lists `keiyoushi.runtime`, install it, and choose **Check now** on the extension.
 
+## Sources
+
+On Android, **Sources** in the library's top bar sets up your own Komga server, read through its extension. Other extensions can be installed but not set up yet. Renkan asks a source only when you browse it, open a chapter from it or check it for new ones.
+
+- **Set up** takes the server's `https://` address and an API key, which you create in your account settings on the server. Renkan keeps the key on the device, encrypted, and adds it to requests itself, without giving it to the extension. The extension reaches no address but that server. **Change key** replaces it with another key of the same account. If the key can't be saved during setup, the source stays and asks for it again.
+- The extension offers several sources. Use another one for a second account. Each has its own library entries and reading progress, even for the same title.
+- Renkan sets up sources only of the version its repository lists. When the repository lists a newer one, **Sources** asks you to update the extension first. Sources you set up before keep working.
+- **Browse** lists titles by popularity or date, or those your search finds. Choosing a title lists its chapters, and choosing a chapter opens it. Reading a title does not add it to the library, but its chapters appear under **Recently read**. **Add to library** keeps the progress you already have. If the library has an edition with that title, Renkan asks before adding another.
+- **Check for new chapters** in an edition's **More actions** menu asks its source. Nothing is checked in the background.
+- Renkan keeps each chapter's number of pages and your place, but not its images, so reading needs the server. Without it, a chapter you opened before still opens, says why its pages cannot be shown, and offers **Retry**.
+- If a chapter's images differ from those you read before, Renkan does not show them until you choose **Use new pages**. The chapter then starts again from its first page.
+- **Turn off** stops Renkan asking a source. What you added from it stays. A source cannot be deleted yet. If its extension or repository was removed, **Sources** says what to install, or asks before it connects the source to the extension installed now.
+
+Covers, filters and offline reading are not available yet, and neither are sources that need a web page to sign in or the Keiyoushi Runtime.
+
+To try a source without a public server, use the `fixture` build described above. It accepts `http://` addresses on the device itself for sources too. Forward the server's port with `adb reverse`.
+
 ## Storage and permissions
 
 | Platform | Library location | File access |
 | --- | --- | --- |
-| Android | `library.db` in the app's no-backup directory | Renkan uses the network permission only for extension repositories and the extensions you install. Extension packages are in `extensions`. The system picker grants read access to selected documents and folders. Renkan releases a grant when no chapter needs it. Archives that cannot be read in place use a temporary copy in `staging`. Reading such a chapter copies it when the first page is read and reuses the copy for the pages that follow. If reading a page is interrupted, the copy is deleted and the next page read copies the archive again. Pages kept in files while reading go to `pages`. |
+| Android | `library.db` in the app's no-backup directory | Renkan uses the network permission only for extension repositories, the extensions you install and the sources you set up. Extension packages are in `extensions`, and the encrypted keys of sources in `source-keys`. The system picker grants read access to selected documents and folders. Renkan releases a grant when no chapter needs it. Archives that cannot be read in place use a temporary copy in `staging`. Reading such a chapter copies it when the first page is read and reuses the copy for the pages that follow. If reading a page is interrupted, the copy is deleted and the next page read copies the archive again. Pages kept in files while reading go to `pages`. |
 | macOS | `~/Library/Application Support/Renkan/library.db` | The unsandboxed app reads selected paths directly. It checks the folder identity before and after opening each page. |
 | Windows | `%LOCALAPPDATA%\Renkan\library.db` | The Swing chooser selects folders. If Java provides no file identity, the app cannot distinguish a replacement directory at the same path. |
 | Linux | `$XDG_DATA_HOME/renkan/library.db` or `~/.local/share/renkan/library.db` | Where supported, the app opens pages relative to the directory handle it used for listing. |

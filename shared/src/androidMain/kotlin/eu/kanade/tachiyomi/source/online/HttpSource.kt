@@ -1,6 +1,7 @@
 package eu.kanade.tachiyomi.source.online
 
 import eu.kanade.tachiyomi.network.NetworkHelper
+import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.source.CatalogueSource
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
@@ -9,6 +10,7 @@ import java.security.MessageDigest
 import okhttp3.Headers
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.Response
 import uy.kohesive.injekt.Injekt
 
 /** A source that reads a website. */
@@ -35,9 +37,11 @@ abstract class HttpSource : CatalogueSource {
 
     protected open fun headersBuilder(): Headers.Builder = Headers.Builder()
 
-    open suspend fun getImageUrl(page: Page): String = throw UnsupportedOperationException("Renkan does not read pages from sources.")
+    open suspend fun getImageUrl(page: Page): String = throw UnsupportedOperationException("The source names no image for a page.")
 
-    protected open fun imageRequest(page: Page): Request = throw UnsupportedOperationException("Renkan does not read pages from sources.")
+    protected open fun imageRequest(page: Page): Request = Request.Builder().url(page.imageUrl!!).headers(headers).build()
+
+    open suspend fun getImage(page: Page): Response = client.newCall(imageRequest(page)).await()
 
     abstract fun getMangaUrl(manga: SManga): String
 

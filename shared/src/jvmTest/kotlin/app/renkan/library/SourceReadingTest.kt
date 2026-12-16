@@ -1,0 +1,528 @@
+package app.renkan.library
+
+import app.renkan.activation.ActivePackages
+import app.renkan.library.access.ArchiveStaging
+import app.renkan.library.access.ChapterPicker
+import app.renkan.library.access.LocalDocument
+import app.renkan.library.access.NoGrants
+import app.renkan.library.access.PathDocuments
+import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.ReadingProgress
+import app.renkan.library.storage.SourceInstanceId
+import app.renkan.reader.ChapterReader
+import app.renkan.reader.DesktopPageImaging
+import app.renkan.reader.PageReading
+import app.renkan.reader.ReaderAction
+import app.renkan.reader.ReaderLimits
+import app.renkan.reader.ReaderResources
+import app.renkan.reader.ReaderView
+import app.renkan.reader.RealImages
+import app.renkan.source.FakeRunner
+import app.renkan.source.FakeSecrets
+import app.renkan.source.ListedChapter
+import app.renkan.source.ListedChapters
+import app.renkan.source.ListedTitle
+import app.renkan.source.ScriptedServer
+import app.renkan.source.SourceFailure
+import app.renkan.source.SourceFixture
+import app.renkan.source.SourceFixture.addSource
+import app.renkan.source.SourceGateway
+import app.renkan.source.SourcePage
+import app.renkan.source.SourceProblem
+import app.renkan.source.SourceSessions
+import app.renkan.source.explanation
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+/** Chapters of a source open from the library through the real gateway, database, reader and desktop decoders. */
+class SourceReadingTest {
+    private object NoPicker : ChapterPicker {
+        override suspend fun pickArchive(): LocalDocument? = null
+        override suspend fun pickFolder(): LocalDocument? = null
+    }
+
+    /** One run of the app over [root]. */
+    private class App(root: Path, val server: ScriptedServer, val secrets: FakeSecrets) {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val gateway: SourceGateway = SourceGateway(
+            { library.openDatabase() }, SourceSessions(FakeRunner { server }, scope), { ActivePackages { _, _ -> SourceFixture.code() } }, secrets,
+        )
+        val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
+        val library: LibraryController = LibraryController(
+            root.resolve("library.db").toString(), PathDocuments(), NoPicker, NoGrants, scope, PageReading(resources, DesktopPageImaging()), gateway,
+        )
+
+        suspend fun state(condition: (LibraryState) -> Boolean): LibraryState = withTimeout(20_000) { library.state.first { it.loaded && condition(it) } }
+
+        suspend fun addedChapters(source: SourceInstanceId): List<LibraryChapter> {
+            gateway.add(gateway.chapters(source, title), allowSameTitle = true)
+            library.showStored(null)
+            return state { it.editions.isNotEmpty() }.editions.single().chapters
+        }
+
+        suspend fun open(chapter: ChapterId): ChapterReader {
+            library.openChapter(chapter)
+            return withTimeout(20_000) { library.reader.filterNotNull().first() }.also { it.setViewport(400, 600) }
+        }
+
+        suspend fun close() {
+            library.close()
+            scope.cancel()
+        }
+    }
+
+    private class Fixture(val root: Path) {
+        /** The colour of each page the server has, per chapter key. */
+        @Volatile var colours = mapOf("/1" to listOf(1, 2, 3), "/2" to listOf(4), "/3" to listOf(5, 6))
+
+        /** The positions of the images asked for, in order. */
+        val asked = CopyOnWriteArrayList<Int>()
+
+        /** The positions of the images the server refuses. */
+        @Volatile var refused = emptySet<Int>()
+        val server = ScriptedServer().apply {
+            chapters = { ListedChapters("Seed", colours.keys.map { ListedChapter(it, "Ch. ${it.drop(1)}", it.drop(1).toFloat(), null) }) }
+            pages = { chapter -> colours.getValue(chapter.key).mapIndexed { index, label -> SourcePage(index, label.toString(), null) } }
+            image = {
+                asked += it.index
+                if (it.index in refused) throw SourceFailure(SourceProblem.ServerFailed)
+                image(it.url.toInt())
+            }
+        }
+        val secrets = FakeSecrets()
+        private val runs = mutableListOf<App>()
+
+        fun app() = App(root, server, secrets).also { runs += it }
+
+        suspend fun close() = runs.forEach { it.close() }
+    }
+
+    private fun sourceTest(test: suspend Fixture.() -> Unit) {
+        val root = Files.createTempDirectory("renkan-source-reading").toRealPath()
+        try {
+            runBlocking {
+                withTimeout(60_000) {
+                    val fixture = Fixture(root)
+                    try {
+                        fixture.test()
+                    } finally {
+                        fixture.close()
+                    }
+                }
+            }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    private suspend fun ChapterReader.drawn(): ReaderView.Showing = withTimeout(20_000) {
+        view.first { it is ReaderView.Showing && it.pages.all { page -> page.tiles.isNotEmpty() } } as ReaderView.Showing
+    }
+
+    private suspend fun ChapterReader.failed(): ReaderView.Showing = withTimeout(20_000) {
+        view.first { it is ReaderView.Showing && it.problem != null } as ReaderView.Showing
+    }
+
+    private val ChapterReader.offersReadMark: Boolean get() = (view.value as? ReaderView.Showing)?.offersReadMark == true
+
+    /** Reports every frame as drawn, as the screen does, until [done] or [millis] pass. Returns whether [done]. */
+    private suspend fun ChapterReader.drawFramesUntil(millis: Long = 20_000, done: suspend () -> Boolean): Boolean = withTimeoutOrNull(millis) {
+        while (!done()) {
+            (view.value as? ReaderView.Showing)?.let { drawn(it.frame) }
+            delay(5)
+        }
+        true
+    } ?: false
+
+    /** Scrolls a page at a time to the end, and waits for each page to be drawn. */
+    private suspend fun ChapterReader.readToTheEnd() {
+        drawn()
+        while (scrollBy(600f) > 0f) drawn()
+        settle()
+    }
+
+    private suspend fun App.progress(chapter: ChapterId): ReadingProgress = library.openDatabase().read { it.readingProgress(chapter) }
+
+    private fun assertShows(label: Int, view: ReaderView.Showing) {
+        val tile = view.pages.first().tiles.first().image
+        assertTrue(RealImages.close(RealImages.bandColor(label), with(RealImages) { tile.colorAt(tile.width / 2, 0) }))
+    }
+
+    private suspend fun App.addSource(secrets: FakeSecrets) = library.openDatabase().addSource().also { secrets.kept[it] = "key" }
+
+    @Test
+    fun chapterIsResolvedWhenItOpensSavesNothingUntilMovedAndResumesAfterARestartWithoutItsSource() = sourceTest {
+        val first = app()
+        val (one, two) = first.addedChapters(first.addSource(secrets))
+        assertEquals(listOf(ChapterAvailability.Unresolved, null), listOf(one.availability, one.revision))
+
+        val reader = first.open(one.id)
+        assertShows(1, reader.drawn())
+        // Its pages are known to the library as soon as it opened.
+        assertEquals(3, first.state { it.editions.single().chapters[0].revision != null }.editions.single().chapters[0].pageCount)
+        reader.setViewport(500, 700)
+        reader.setViewport(400, 600)
+        assertNull(first.library.openDatabase().read { it.readingProgress(one.id) }.position)
+        reader.drawn()
+        reader.scrollBy(900f)
+        reader.settle()
+        first.close()
+
+        server.pages = { throw SourceFailure(SourceProblem.Unreachable) }
+        val second = app()
+        second.state { it.editions.isNotEmpty() }
+        val resumed = second.open(one.id)
+        val offline = resumed.failed()
+        assertTrue(offline.problem!!.message.endsWith(SourceProblem.Unreachable.explanation()))
+        assertEquals(setOf(ReaderAction.Retry), offline.problem!!.actions)
+        assertEquals(2, offline.pages.first().number)
+        val before = second.library.openDatabase().read { it.readingProgress(one.id) }
+        server.pages = { colours.getValue(it.key).mapIndexed { index, label -> SourcePage(index, label.toString(), null) } }
+        resumed.retry()
+        assertShows(2, resumed.drawn())
+        assertEquals(before, second.library.openDatabase().read { it.readingProgress(one.id) })
+
+        // The next chapter was never opened and is asked for as it opens.
+        second.library.openAdjacentChapter(one.id, forward = true)
+        val next = second.library.reader.value!!.also { it.setViewport(400, 600) }
+        assertEquals(two.id, next.chapterId)
+        assertShows(4, next.drawn())
+    }
+
+    @Test
+    fun sourceThatDoesNotAnswerLeavesTheChapterUnresolvedUntilARetry() = sourceTest {
+        val app = app()
+        val (one) = app.addedChapters(app.addSource(secrets))
+        val answer = server.pages
+        server.pages = { throw SourceFailure(SourceProblem.SignInNeeded) }
+        val reader = app.open(one.id)
+        val failed = withTimeout(20_000) { reader.view.first { it is ReaderView.Failed } } as ReaderView.Failed
+        assertEquals(SourceProblem.SignInNeeded.explanation(), failed.message)
+        assertEquals(setOf(ReaderAction.Retry), failed.actions)
+        server.pages = answer
+        reader.retry()
+        assertShows(1, reader.drawn())
+    }
+
+    @Test
+    fun goingBackEndsARequestTheServerNeverAnswers() = sourceTest {
+        val app = app()
+        val (one, two) = app.addedChapters(app.addSource(secrets))
+        val asked = CompletableDeferred<Unit>()
+        val answer = server.pages
+        server.pages = {
+            asked.complete(Unit)
+            awaitCancellation()
+        }
+        app.open(one.id)
+        withTimeout(20_000) { asked.await() }
+        app.library.closeChapter()
+        server.pages = answer
+        assertShows(4, app.open(two.id).drawn())
+    }
+
+    @Test
+    fun chapterWhoseOpeningIsGivenUpWhileItIsLookedUpStaysClosed() = sourceTest {
+        val app = app()
+        val chapter = app.gateway.keepForReading(app.gateway.chapters(app.addSource(secrets), title), "/1")
+        val database = app.library.openDatabase()
+        val held = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val writing = app.scope.launch(Dispatchers.IO) {
+            database.write {
+                held.complete(Unit)
+                release.await()
+            }
+        }
+        try {
+            withTimeout(20_000) { held.await() }
+            // Runs until it waits for the database.
+            val opening = app.scope.launch(start = CoroutineStart.UNDISPATCHED) { app.library.openWhileWanted(chapter) }
+            opening.cancel()
+            release.countDown()
+            withTimeout(20_000) { opening.join() }
+        } finally {
+            release.countDown()
+        }
+        writing.join()
+        assertNull(app.library.reader.value)
+        assertNull(app.library.state.value.unlisted)
+
+        app.library.openWhileWanted(chapter)
+        assertEquals(chapter, app.library.reader.value?.chapterId)
+    }
+
+    @Test
+    fun chapterIsCompletedOnlyByReadingEveryPageOfItsSource() = sourceTest {
+        val app = app()
+        val (_, two) = app.addedChapters(app.addSource(secrets))
+        val reader = app.open(two.id)
+        reader.drawn()
+        reader.scrollBy(10_000f)
+        reader.settle()
+        assertTrue(reader.drawFramesUntil { app.progress(two.id).completed }, "The chapter was not completed.")
+    }
+
+    @Test
+    fun jumpingToTheEndOfFiftyPagesAsksForNoneOfTheSkippedOnesAndCanBeMarkedRead() = sourceTest {
+        colours = mapOf("/1" to (1..50).toList())
+        val app = app()
+        val (one) = app.addedChapters(app.addSource(secrets))
+        val reader = app.open(one.id)
+        reader.drawn()
+        reader.scrollBy(100_000f)
+        reader.settle()
+        assertTrue(reader.drawFramesUntil { reader.offersReadMark }, "The end offered no read mark.")
+
+        assertTrue(!reader.drawFramesUntil(1_000) { app.progress(one.id).completed }, "The chapter completed without its skipped pages.")
+        assertEquals(emptyList(), asked.filter { it in 3..46 }, "Skipped pages were asked for.")
+        assertEquals(asked.toSet().size, asked.size, "A page was asked for again.")
+        val settled = app.progress(one.id)
+        assertNotNull(settled.position)
+        val requests = asked.size
+
+        reader.markRead()
+        assertTrue(reader.drawFramesUntil { app.progress(one.id).completed })
+        assertTrue(!reader.offersReadMark)
+        assertEquals(settled.copy(completed = true), app.progress(one.id))
+        app.library.closeChapter()
+        app.state { it.editions.single().chapters.single().read }
+        assertEquals(requests, asked.size)
+    }
+
+    @Test
+    fun chapterReadOverTwoVisitsIsNotReadAgainFromItsSourceToCompleteIt() = sourceTest {
+        colours = mapOf("/1" to (1..10).toList())
+        val first = app()
+        val (one) = first.addedChapters(first.addSource(secrets))
+        first.open(one.id).apply {
+            drawn()
+            repeat(4) {
+                scrollBy(600f)
+                drawn()
+            }
+            settle()
+        }
+        first.close()
+        asked.clear()
+
+        val second = app()
+        second.state { it.editions.isNotEmpty() }
+        val resumed = second.open(one.id)
+        resumed.drawn()
+        assertTrue(!resumed.drawFramesUntil(300) { resumed.offersReadMark }, "Resuming offered a read mark.")
+        resumed.readToTheEnd()
+        assertTrue(resumed.drawFramesUntil { resumed.offersReadMark })
+        assertTrue(!resumed.drawFramesUntil(500) { second.progress(one.id).completed })
+        assertEquals(emptyList(), asked.filter { it < 3 }, "Pages of the visit before were asked for.")
+
+        // Reopened at its end, nothing is offered until the person moves there.
+        second.library.closeChapter()
+        val atEnd = second.open(one.id)
+        atEnd.drawn()
+        assertTrue(!atEnd.drawFramesUntil(300) { atEnd.offersReadMark }, "Reopening at the end offered a read mark.")
+        assertTrue(!second.progress(one.id).completed)
+        atEnd.scrollBy(40f)
+        assertTrue(atEnd.drawFramesUntil { atEnd.offersReadMark })
+    }
+
+    @Test
+    fun chapterReadPageByPageCompletesWithoutAReadMarkAndAsksForEachPageOnce() = sourceTest {
+        colours = mapOf("/1" to (1..8).toList())
+        val app = app()
+        val (one) = app.addedChapters(app.addSource(secrets))
+        val reader = app.open(one.id)
+        reader.readToTheEnd()
+        var offered = false
+        assertTrue(reader.drawFramesUntil {
+            offered = offered || reader.offersReadMark
+            app.progress(one.id).completed
+        })
+        assertTrue(!offered, "A chapter read in full offered a read mark.")
+        assertEquals((0..7).toList(), asked.sorted())
+    }
+
+    @Test
+    fun refusedPageKeepsTheChapterUnreadUntilARetryReadsItAgain() = sourceTest {
+        colours = mapOf("/1" to (1..8).toList())
+        refused = setOf(2)
+        val app = app()
+        val (one) = app.addedChapters(app.addSource(secrets))
+        val reader = app.open(one.id)
+        reader.drawn()
+        while (reader.scrollBy(600f) > 0f) {
+            withTimeout(20_000) { reader.view.first { it is ReaderView.Showing && it.pages.all { page -> page.tiles.isNotEmpty() || page.failure != null } } }
+        }
+        reader.settle()
+        assertEquals(setOf(ReaderAction.Retry), reader.failed().problem!!.actions)
+        assertTrue(reader.drawFramesUntil { reader.offersReadMark }, "A chapter with a refused page offered no read mark.")
+        assertTrue(!reader.drawFramesUntil(300) { app.progress(one.id).completed })
+        assertEquals(1, asked.count { it == 2 }, "The refused page was asked for again without a retry.")
+
+        // Each retry asks for it once, however often the end is drawn after it fails again.
+        for (retries in 1..2) {
+            reader.retry()
+            assertTrue(reader.drawFramesUntil { asked.count { it == 2 } == 1 + retries && reader.offersReadMark }, "Retry $retries did not ask for the page.")
+            assertTrue(!reader.drawFramesUntil(300) { asked.count { it == 2 } > 1 + retries }, "Drawing the end asked for the refused page again.")
+        }
+
+        refused = emptySet()
+        asked.clear()
+        reader.retry()
+        assertTrue(reader.drawFramesUntil { app.progress(one.id).completed }, "The retry did not complete the chapter.")
+        assertEquals(1, asked.count { it == 2 })
+        assertEquals(emptyList(), asked.filter { it in 0..1 || it in 3..4 }, "The retry asked for pages that were read before.")
+    }
+
+    @Test
+    fun goingBackRightAfterMarkingReadKeepsTheMarkAndGoingBackWithoutItLeavesTheChapterUnread() = sourceTest {
+        colours = mapOf("/1" to (1..10).toList(), "/2" to (11..20).toList())
+        val app = app()
+        val (one, two) = app.addedChapters(app.addSource(secrets))
+        for (chapter in listOf(one, two)) {
+            val reader = app.open(chapter.id)
+            reader.drawn()
+            reader.scrollBy(100_000f)
+            assertTrue(reader.drawFramesUntil { reader.offersReadMark })
+            if (chapter == one) reader.markRead()
+            app.library.closeChapter()
+        }
+        val chapters = app.state { it.editions.single().chapters[0].read && it.editions.single().chapters[1].revision != null }.editions.single().chapters
+        app.close()
+        assertEquals(listOf(true, false), chapters.map { it.read })
+        assertEquals(listOf(true, false), app().let { again -> listOf(one, two).map { again.progress(it.id).completed } })
+    }
+
+    @Test
+    fun progressStartedOverElsewhereRefusesTheReadMark() = sourceTest {
+        colours = mapOf("/1" to (1..10).toList())
+        val app = app()
+        val (one) = app.addedChapters(app.addSource(secrets))
+        val reader = app.open(one.id)
+        reader.drawn()
+        reader.scrollBy(100_000f)
+        assertTrue(reader.drawFramesUntil { reader.offersReadMark })
+        app.library.openDatabase().write { it.resetReading(one.id, expectedGeneration = 0) }
+
+        reader.markRead()
+        withTimeout(20_000) { reader.view.first { it is ReaderView.Showing && it.notice != null && !it.offersReadMark } }
+        assertEquals(ReadingProgress(one.id, 1, null, null, null), app.progress(one.id))
+    }
+
+    @Test
+    fun titlesOutsideTheLibraryAreMarkedReadWithoutJoiningItOrItsHistory() = sourceTest {
+        colours = mapOf("/1" to (1..10).toList())
+        val app = app()
+        val listing = app.gateway.chapters(app.addSource(secrets), title)
+        val chapter = app.gateway.keepForReading(listing, "/1")
+        val reader = app.open(chapter)
+        reader.drawn()
+        reader.scrollBy(100_000f)
+        assertTrue(reader.drawFramesUntil { reader.offersReadMark })
+        reader.markRead()
+        assertTrue(reader.drawFramesUntil { app.progress(chapter).completed })
+        app.close()
+
+        val browsed = app()
+        val state = browsed.state { true }
+        assertEquals(emptyList(), state.editions + state.removed)
+        assertEquals(emptyList(), state.history)
+        assertNull(browsed.progress(chapter).position)
+    }
+
+    @Test
+    fun removedTitleIsMarkedReadAndStaysRemoved() = sourceTest {
+        colours = mapOf("/1" to (1..10).toList())
+        val app = app()
+        val (one) = app.addedChapters(app.addSource(secrets))
+        val edition = app.state { true }.editions.single().id
+        app.library.removeEdition(edition)
+        app.state { it.removed.isNotEmpty() }
+        val reader = app.open(one.id)
+        reader.drawn()
+        reader.scrollBy(100_000f)
+        assertTrue(reader.drawFramesUntil { reader.offersReadMark })
+        reader.markRead()
+        assertTrue(reader.drawFramesUntil { app.progress(one.id).completed })
+        app.library.closeChapter()
+
+        val state = app.state { state -> state.removed.singleOrNull()?.chapters?.single()?.read == true }
+        assertEquals(edition, state.removed.single().id)
+        assertEquals(emptyList(), state.editions)
+        assertEquals(emptyList(), state.history)
+    }
+
+    @Test
+    fun changedPagesAreOfferedAndReadFromTheirStartOnlyWhenChosen() = sourceTest {
+        val app = app()
+        val (one) = app.addedChapters(app.addSource(secrets))
+        val reader = app.open(one.id)
+        reader.drawn()
+        reader.scrollBy(900f)
+        reader.settle()
+        app.library.closeChapter()
+        // Its place is on the second page, which stays the same.
+        val second = app.library.openDatabase().read { it.manifestRevisions(one.id) }.single().pages[1].id
+        app.state { it.history.isNotEmpty() }
+        assertEquals(second, app.progress(one.id).position?.anchor?.pageId)
+        colours = colours + ("/1" to listOf(7, 2, 3, 8))
+
+        val changed = app.open(one.id)
+        assertEquals(setOf(ReaderAction.Retry, ReaderAction.UseNewPages), changed.failed().problem!!.actions)
+        app.library.useNewPages(one.id)
+        val replaced = withTimeout(20_000) { app.library.reader.first { it != null && it !== changed }!! }.also { it.setViewport(400, 600) }
+        assertShows(7, replaced.drawn())
+        assertEquals(4, app.state { it.editions.single().chapters[0].pageCount == 4 }.editions.single().chapters[0].pageCount)
+        assertEquals(2, app.library.openDatabase().read { it.manifestRevisions(one.id) }.size)
+    }
+
+    @Test
+    fun chapterOfATitleThatWasOnlyBrowsedIsReadWithHistoryAndStaysOutOfTheLibrary() = sourceTest {
+        val app = app()
+        val source = app.addSource(secrets)
+        val listing = app.gateway.chapters(source, title)
+        val chapter = app.gateway.keepForReading(listing, "/1")
+        val reader = app.open(chapter)
+        reader.drawn()
+        reader.scrollBy(900f)
+        reader.settle()
+        app.library.closeChapter()
+        val state = app.state { it.history.isNotEmpty() }
+        assertEquals(listOf(chapter), state.history.map { it.chapterId })
+        assertEquals(emptyList(), state.editions)
+
+        val edition: EditionId = app.gateway.add(listing, allowSameTitle = false).editionId
+        app.library.showStored(null)
+        val added = app.state { it.editions.isNotEmpty() }.editions.single()
+        assertEquals(edition, added.id)
+        assertTrue(assertNotNull(added.chapters.firstOrNull { it.id == chapter }).started)
+    }
+
+    private companion object {
+        val title = ListedTitle("/series", "Seed")
+
+        fun image(label: Int): ByteArray = RealImages.stripedPng(800, 1200, band = 1200, first = label)
+    }
+}

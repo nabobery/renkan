@@ -1010,4 +1010,134 @@ class RemoteLibraryTest {
             assertTrue(db.read { it.isBookmarked(chapter) })
         }
     }
+
+    private val firstDigest = "1a".repeat(32)
+    private val otherDigest = "2b".repeat(32)
+    private val size = PageSize(800, 1200, 12_345)
+
+    private suspend fun LibraryDatabase.ticket(source: SourceInstanceId): SourceTicket = read { it.remote.sourceTicket(source) }
+
+    private suspend fun LibraryDatabase.storePages(ticket: SourceTicket, chapter: ChapterId, count: Int, replacing: ManifestRevisionId? = null) =
+        write { it.remote.storePages(ticket, chapter, replacing, count) }
+
+    private suspend fun LibraryDatabase.pagesOf(chapter: ChapterId): ManifestRevision = read { it.manifestRevisions(chapter).last() }
+
+    @Test
+    fun chapterFromASourceKeepsItsPagesAndTheirFirstDigestsAcrossARestart() = libraryTest { path ->
+        val (chapter, stored) = withLibrary(path) { db ->
+            val source = db.addSource()
+            val chapter = db.chapterId(db.add(source).editionId, "/seed/42a")
+            val revision = db.storePages(db.ticket(source), chapter, 3)
+            val ticket = db.ticket(source)
+            val digest = db.write { it.remote.establishPage(ticket, chapter, revision.id, revision.pages[1].id, firstDigest, size, PageOrientation.Rotate90) }
+            assertEquals(firstDigest, digest)
+            chapter to revision
+        }
+        assertEquals(listOf("1", "2", "3"), stored.pages.map { it.entryName })
+        assertEquals(listOf(0, 1, 2), stored.pages.map { it.sourceOrdinal })
+        assertTrue(stored.pages.all { it.contentSha256 == null && it.failure == null && it.size == null })
+
+        withLibrary(path) { db ->
+            val reopened = db.pagesOf(chapter)
+            assertEquals(stored.id, reopened.id)
+            assertEquals(stored.pages.map { it.id }, reopened.pages.map { it.id })
+            assertEquals(listOf(null, firstDigest, null), reopened.pages.map { it.contentSha256 })
+            assertEquals(size, reopened.pages[1].size)
+            assertEquals(PageOrientation.Rotate90, reopened.pages[1].orientation)
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun laterReadOfAPageGetsTheDigestOfTheFirstOneAndReplacesNothing() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val source = db.addSource()
+            val chapter = db.chapterId(db.add(source).editionId, "/seed/42a")
+            val ticket = db.ticket(source)
+            val revision = db.storePages(ticket, chapter, 1)
+            val page = revision.pages.single().id
+            db.write { it.remote.establishPage(ticket, chapter, revision.id, page, firstDigest, size, PageOrientation.Normal) }
+
+            val digest = db.write { it.remote.establishPage(ticket, chapter, revision.id, page, otherDigest, PageSize(1, 1, 1), PageOrientation.Rotate180) }
+
+            assertEquals(firstDigest, digest)
+            assertEquals(size, db.pagesOf(chapter).pages.single().size)
+        }
+    }
+
+    @Test
+    fun replacingPagesNeedsTheRevisionThePersonSawAndKeepsTheEarlierOne() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val source = db.addSource()
+            val chapter = db.chapterId(db.add(source).editionId, "/seed/42a")
+            val ticket = db.ticket(source)
+            val first = db.storePages(ticket, chapter, 2)
+            db.write { it.remote.establishPage(ticket, chapter, first.id, first.pages[0].id, firstDigest, size, PageOrientation.Normal) }
+
+            assertFailsWith<LibraryStaleStateException> { db.storePages(ticket, chapter, 3) }
+            val second = db.storePages(ticket, chapter, 3, replacing = first.id)
+            assertFailsWith<LibraryStaleStateException> { db.storePages(ticket, chapter, 4, replacing = first.id) }
+
+            assertEquals(2, second.revision)
+            assertEquals(listOf(null, null, null), second.pages.map { it.contentSha256 })
+            assertEquals(listOf(first.id, second.id), db.read { reader -> reader.manifestRevisions(chapter).map { it.id } })
+            // A page still on its way from before the replacement.
+            assertFailsWith<LibraryStaleStateException> {
+                db.write { it.remote.establishPage(ticket, chapter, first.id, first.pages[1].id, otherDigest, size, PageOrientation.Normal) }
+            }
+        }
+    }
+
+    @Test
+    fun pagesAnsweredToAnEndedPermissionOrAnotherSourceStoreNothing() = libraryTest { path ->
+        val chapters = withLibrary(path) { db ->
+            val (one, two) = db.write { writer ->
+                val origin = writer.origin()
+                komgaIds.take(2).map { writer.remote.addSource(configuration(it), origin, SourceLabels()) }
+            }
+            val chapters = listOf(one, two).map { db.chapterId(db.add(it).editionId, "/seed/42a") }
+            val revision = db.storePages(db.ticket(one), chapters[0], 1)
+            val page = revision.pages.single().id
+            val ended = db.ticket(one)
+            val other = db.ticket(two)
+            db.write { it.remote.setSourceEnabled(one, false) }
+            db.write { it.remote.setSourceEnabled(one, true) }
+
+            for (ticket in listOf(ended, other)) {
+                assertFailsWith<LibraryStaleStateException> { db.storePages(ticket, chapters[0], 2, replacing = revision.id) }
+                assertFailsWith<LibraryStaleStateException> {
+                    db.write { it.remote.establishPage(ticket, chapters[0], revision.id, page, firstDigest, size, PageOrientation.Normal) }
+                }
+            }
+            assertFailsWith<LibraryStaleStateException> { db.storePages(db.ticket(one), chapters[1], 1) }
+            // A page of another chapter.
+            val mine = db.storePages(other, chapters[1], 1)
+            assertFailsWith<LibraryStaleStateException> {
+                db.write { it.remote.establishPage(other, chapters[1], mine.id, page, firstDigest, size, PageOrientation.Normal) }
+            }
+            chapters
+        }
+        withLibrary(path) { db ->
+            assertEquals(listOf(1, 1), chapters.map { db.pagesOf(it).revision })
+            assertEquals(listOf(null, null), chapters.map { db.pagesOf(it).pages.single().contentSha256 })
+        }
+    }
+
+    @Test
+    fun chapterOfLocalFilesOrWithoutPagesIsRefused() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val source = db.addSource()
+            val chapter = db.chapterId(db.add(source).editionId, "/seed/42a")
+            val ticket = db.ticket(source)
+            assertFailsWith<IllegalArgumentException> { db.storePages(ticket, chapter, 0) }
+            assertFailsWith<LibraryStaleStateException> { db.storePages(ticket, ChapterId("unknown"), 1) }
+            assertEquals(emptyList(), db.read { it.manifestRevisions(chapter) })
+
+            val files = LocalChapterImport("local/Seed/Ch. 1.cbz", "1", null, listOf(LocalPageImport("1.png", 0, firstDigest, size = size)), kind = ChapterKind.Archive)
+            val local = db.write { it.importEdition(LocalEditionImport("Seed", null, null, listOf(files))) }.chapters.single().chapterId
+            val before = db.read { it.manifestRevisions(local) }
+            assertFailsWith<LibraryStaleStateException> { db.storePages(ticket, local, 2, replacing = before.single().id) }
+            assertEquals(before, db.read { it.manifestRevisions(local) })
+        }
+    }
 }

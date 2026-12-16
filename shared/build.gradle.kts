@@ -19,6 +19,9 @@ kotlin {
         }
         minSdk = libs.versions.android.minSdk.get().toInt()
         withHostTest {}
+        withDeviceTest {
+            instrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
+        }
         compilerOptions {
             jvmTarget = JvmTarget.JVM_17
         }
@@ -75,10 +78,18 @@ kotlin {
         androidMain.dependencies {
             // Extensions are built against these and find them in the app.
             implementation(libs.okhttp)
+            implementation(libs.okhttp.brotli)
+            implementation(libs.okhttp.zstd)
             implementation(libs.kotlinx.serialization.json)
+            implementation(libs.kotlinx.serialization.json.okio)
         }
         commonTest.dependencies {
             implementation(libs.kotlin.test)
+        }
+        getByName("androidDeviceTest").dependencies {
+            implementation(libs.kotlin.test)
+            implementation(libs.androidx.test.runner)
+            implementation(libs.okhttp)
         }
         jvmTest.dependencies {
             implementation(libs.compose.ui.test)
@@ -102,3 +113,6 @@ providers.gradleProperty("renkan.iosSimulator").orNull?.let { simulator ->
         device = simulator
     }
 }
+
+// Compose resources gives this task no output directory, which fails it. The device tests have no resources.
+tasks.matching { it.name == "copyAndroidDeviceTestComposeResourcesToAndroidAssets" }.configureEach { enabled = false }

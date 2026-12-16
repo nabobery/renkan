@@ -4,6 +4,7 @@ import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
@@ -216,7 +217,22 @@ class ReaderScreenTest {
         onRescan = { calls += "rescan" },
         onRelink = { calls += "relink" },
         onCancel = { calls += "cancel" },
+        onUseNewPages = { calls += "new pages" },
     )
+
+    @Test
+    fun pagesThatChangedAtTheirSourceAreReplacedOnlyWhenChosen() {
+        val problem = ReaderProblem("This chapter's pages changed at their source.", setOf(ReaderAction.Retry, ReaderAction.UseNewPages))
+        val reader = FakeReader("Ch. 7", showing.copy(notice = null, problem = problem))
+        val calls = mutableListOf<String>()
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}, library = libraryActions(calls)) } }
+
+            assertEquals(emptyList(), calls)
+            onNodeWithText("Use new pages").performClick()
+        }
+        assertEquals(listOf("new pages"), calls)
+    }
 
     @Test
     fun problemWithPagesOutsideTheViewOffersWhatCanBeDoneFromTheKeyboardToo() {
@@ -447,6 +463,51 @@ class ReaderScreenTest {
         }
         assertEquals(1, reader.retries)
         assertEquals(listOf(true), reader.turns)
+    }
+
+    @Test
+    fun readMarkIsOfferedWithoutHoldingUpReadingAndGivesTheKeyboardBackToThePages() {
+        val reader = FakeReader("Ch. 7", paged(ReadingDirection.RightToLeft))
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+            onAllNodesWithText("Mark as read").assertCountEquals(0)
+
+            reader.view.value = paged(ReadingDirection.RightToLeft).copy(offersReadMark = true, frame = 1)
+            onNodeWithText("Mark as read").assertIsDisplayed()
+            onRoot().performKeyInput { pressKey(Key.PageDown) }
+            waitForIdle()
+            assertEquals(listOf(true), reader.turns)
+            assertEquals(0, reader.readMarks)
+
+            onNodeWithText("Mark as read").performClick()
+            waitForIdle()
+            onRoot().performKeyInput { pressKey(Key.PageDown) }
+            waitForIdle()
+        }
+        assertEquals(1, reader.readMarks)
+        assertEquals(listOf(true, true), reader.turns)
+    }
+
+    @Test
+    fun readMarkOfferIsReachedByKeyboardAndDismissingItGivesTheKeyboardBackToThePages() {
+        val offered = paged(ReadingDirection.TopToBottom).copy(offersReadMark = true)
+        val reader = FakeReader("Ch. 7", offered)
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+            waitForIdle()
+            onRoot().performKeyInput { pressKey(Key.Tab) }
+            onNodeWithText("Mark as read").assertIsFocused()
+
+            onNodeWithText("Not now").performClick()
+            waitForIdle()
+            assertEquals(1, reader.declinedReadMarks)
+            reader.view.value = offered.copy(offersReadMark = false, frame = 1)
+            onAllNodesWithText("Mark as read").assertCountEquals(0)
+            onRoot().performKeyInput { pressKey(Key.PageDown) }
+            waitForIdle()
+            assertEquals(listOf(true), reader.turns)
+        }
+        assertEquals(0, reader.readMarks)
     }
 
     @Test

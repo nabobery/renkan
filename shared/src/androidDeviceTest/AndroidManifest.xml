@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <uses-permission android:name="android.permission.INTERNET" />
+
+    <!-- The servers these tests talk to are on the device itself. -->
+    <application android:usesCleartextTraffic="true">
+        <service
+            android:name="app.renkan.activation.TrialService"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":extensions" />
+    </application>
+</manifest>

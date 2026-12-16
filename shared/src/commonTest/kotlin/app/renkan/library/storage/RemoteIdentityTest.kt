@@ -31,7 +31,7 @@ class RemoteIdentityTest {
     fun serversThatMayDifferStayDifferent() {
         val servers = listOf(
             "https://library.example", "http://library.example", "https://library.example:8443", "https://library.example/a",
-            "https://library.example/A", "https://library.example/%61", "https://www.library.example",
+            "https://library.example/A", "https://library.example/%61", "https://library.example/%E6%BC%AB%e7%94%bb", "https://library.example/a%20b", "https://www.library.example",
             "https://library.example/~a/b-c_d.e!$&'()*+,;=:f",
         )
         assertEquals(servers.size, servers.map { checkNotNull(SourceServer.parse(it)) }.toSet().size)
@@ -49,7 +49,11 @@ class RemoteIdentityTest {
             "https://library.example/%zz", "https://library.example/a%2", "http://[1:2]", "http://[1::2::3]", "http://[1:2:3:4:5:6:7:8:9]",
             "http://[12345::1]", "http://[:1:2:3:4:5:6:7]", "http://[::1:]", "http://[::1.2.3]", "http://[::1.2.3.256]", "http://[1.2.3.4::]",
             "http://[1::2:3:4:5:6:7:8]", "http://[::ffff:192.0.2.007]", "https://library.example/a[b]", "https://library.example/a|b",
-            "https://library.example/<a>",
+            "https://library.example/<a>", "https://library.example/a%2Fb", "https://library.example/a%5cb", "https://library.example/%2e%2E/a",
+            "https://library.example/a%252fb", "https://library.example/a%00", "https://library.example/a/..;x/b", "https://library.example/.;/b", "https://library.example/a/..%3Bx/b", "https://library.example/a/.%3b/b",
+            "https://library.example/%c0%ae%c0%ae/b", "https://library.example/a%C0%AFb", "https://library.example/%e0%80%ae/b", "https://library.example/%0a../b",
+            "https://" + "a".repeat(64) + ".example", "https://" + "a.".repeat(126) + "ab",
+            "https://library.example/a%7F", "https://library.example/%ff", "https://library.example/%ed%a0%80", "https://library.example/%c3",
         )
         for (text in refused) assertEquals(null, SourceServer.parse(text), text)
     }

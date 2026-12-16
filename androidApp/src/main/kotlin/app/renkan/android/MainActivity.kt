@@ -18,6 +18,7 @@ class MainActivity : ComponentActivity() {
                 library = application.library,
                 repositories = application.repositories,
                 extensions = application.extensions,
+                sources = application.sources,
                 backHandler = { enabled, onBack -> BackHandler(enabled, onBack) },
             )
         }

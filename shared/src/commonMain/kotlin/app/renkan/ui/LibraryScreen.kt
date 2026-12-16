@@ -6,6 +6,7 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
@@ -25,8 +26,10 @@ import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
@@ -137,11 +140,18 @@ private sealed interface LibraryDialog {
  * Choosing any category it belongs to lists it. Show hidden categories adds the chips of hidden
  * categories and includes their editions among the chapters read most recently.
  *
- * [onRepositories] shows the extension repositories, on a platform that has them.
+ * [onRepositories] shows the extension repositories and [onSources] the sources set up with their
+ * extensions, on a platform that has them. [onRefresh] asks an edition's source for new chapters.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-fun LibraryScreen(library: LocalLibrary?, modifier: Modifier = Modifier, onRepositories: (() -> Unit)? = null) {
+fun LibraryScreen(
+    library: LocalLibrary?,
+    modifier: Modifier = Modifier,
+    onRepositories: (() -> Unit)? = null,
+    onSources: (() -> Unit)? = null,
+    onRefresh: ((EditionId) -> Unit)? = null,
+) {
     val state = library?.state?.collectAsState()?.value ?: LibraryState(loaded = true)
     var dialog by remember { mutableStateOf<LibraryDialog?>(null) }
     var filter by rememberSaveable(stateSaver = LibraryFilterSaver) { mutableStateOf<LibraryFilter>(LibraryFilter.All) }
@@ -160,6 +170,7 @@ fun LibraryScreen(library: LocalLibrary?, modifier: Modifier = Modifier, onRepos
                             TextButton(onClick = { dialog = LibraryDialog.Removed }) { Text("Removed (${state.removed.size})") }
                         }
                     }
+                    if (onSources != null) TextButton(onClick = onSources) { Text("Sources") }
                     if (onRepositories != null) IconButton(onClick = onRepositories) { Icon(RepositoriesIcon, contentDescription = "Extension repositories") }
                 },
             )
@@ -202,6 +213,7 @@ fun LibraryScreen(library: LocalLibrary?, modifier: Modifier = Modifier, onRepos
                 showHidden = showHidden,
                 onShowHidden = { showHidden = it },
                 onDialog = { dialog = it },
+                onRefresh = onRefresh,
                 modifier = contentModifier,
             )
         }
@@ -374,6 +386,7 @@ private fun LibraryContent(
     showHidden: Boolean,
     onShowHidden: (Boolean) -> Unit,
     onDialog: (LibraryDialog) -> Unit,
+    onRefresh: ((EditionId) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     val history = state.historyFor(includeHidden = showHidden)
@@ -393,7 +406,7 @@ private fun LibraryContent(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 4.dp),
             )
-            Panes(state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, Modifier.weight(1f))
+            Panes(state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, Modifier.weight(1f))
         }
     }
 }
@@ -409,12 +422,13 @@ private fun Panes(
     showHidden: Boolean,
     onShowHidden: (Boolean) -> Unit,
     onDialog: (LibraryDialog) -> Unit,
+    onRefresh: ((EditionId) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(modifier.fillMaxWidth()) {
         if (maxWidth >= TwoPaneWidth) {
             Row(Modifier.fillMaxSize()) {
-                Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, Modifier.weight(1f).fillMaxHeight())
+                Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, Modifier.weight(1f).fillMaxHeight())
                 VerticalDivider()
                 History(history, heading = true, onOpen = library::openChapter, modifier = Modifier.width(HistoryWidth).fillMaxHeight())
             }
@@ -427,7 +441,7 @@ private fun Panes(
                     Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Recently read", maxLines = 1, overflow = TextOverflow.Ellipsis) })
                 }
                 if (tab == 0) {
-                    Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, Modifier.weight(1f))
+                    Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, Modifier.weight(1f))
                 } else {
                     History(history, heading = false, onOpen = library::openChapter, modifier = Modifier.weight(1f))
                 }
@@ -445,6 +459,7 @@ private fun Editions(
     showHidden: Boolean,
     onShowHidden: (Boolean) -> Unit,
     onDialog: (LibraryDialog) -> Unit,
+    onRefresh: ((EditionId) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     if (state.editions.isEmpty()) {
@@ -456,7 +471,6 @@ private fun Editions(
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
-        verticalArrangement = Arrangement.spacedBy(16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
         item {
@@ -465,7 +479,7 @@ private fun Editions(
             }
         }
         item {
-            Filters(state, filter, onFilter, showHidden, onShowHidden, Modifier.widthIn(max = ContentWidth).fillMaxWidth())
+            Filters(state, filter, onFilter, showHidden, onShowHidden, Modifier.padding(top = 16.dp).widthIn(max = ContentWidth).fillMaxWidth())
         }
         if (shown.isEmpty()) {
             item {
@@ -473,21 +487,23 @@ private fun Editions(
                     text = state.emptyMessage(filter),
                     style = MaterialTheme.typography.bodyLarge,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.widthIn(max = ContentWidth).fillMaxWidth(),
+                    modifier = Modifier.padding(top = 16.dp).widthIn(max = ContentWidth).fillMaxWidth(),
                 )
             }
         }
-        items(shown, key = { it.id.value }) { edition ->
-            Edition(
-                edition,
-                categories = state.categories,
-                writable = state.writable,
-                idle = idle,
-                canRelink = state.canStartAction,
-                library = library,
-                onDialog = onDialog,
-                modifier = Modifier.widthIn(max = ContentWidth).fillMaxWidth(),
-            )
+        for (edition in shown) {
+            // A source can list thousands of chapters, so each is an item of its own in the edition's card.
+            item(key = "edition:${edition.id.value}", contentType = "edition") {
+                CardPart(first = true, last = edition.chapters.isEmpty(), Modifier.padding(top = 16.dp)) {
+                    EditionHeader(edition, state.categories, state.writable, idle, library, onDialog, onRefresh)
+                }
+            }
+            itemsIndexed(edition.chapters, key = { _, chapter -> "chapter:${chapter.id.value}" }, contentType = { _, _ -> "chapter" }) { index, chapter ->
+                CardPart(first = false, last = index == edition.chapters.lastIndex) {
+                    if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant)
+                    Chapter(chapter, edition.label(), state.canOpen(edition, chapter), state.writable, state.canStartAction, library)
+                }
+            }
         }
     }
 }
@@ -526,64 +542,87 @@ private fun CategoryChip(category: LibraryCategory, filter: LibraryFilter, onFil
     FilterChip(selected = filter == chosen, onClick = { onFilter(chosen) }, label = { Text(category.name) })
 }
 
+/** One list item of a card that consists of several, rounded where the card starts and ends. */
 @Composable
-private fun Edition(
+private fun CardPart(first: Boolean, last: Boolean, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+    val whole = MaterialTheme.shapes.large
+    val square = CornerSize(0.dp)
+    Surface(
+        modifier.widthIn(max = ContentWidth).fillMaxWidth(),
+        shape = whole.copy(
+            topStart = if (first) whole.topStart else square,
+            topEnd = if (first) whole.topEnd else square,
+            bottomStart = if (last) whole.bottomStart else square,
+            bottomEnd = if (last) whole.bottomEnd else square,
+        ),
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+    ) {
+        Column(Modifier.padding(top = if (first) 8.dp else 0.dp, bottom = if (last) 8.dp else 0.dp), content = content)
+    }
+}
+
+@Composable
+private fun EditionHeader(
     edition: LibraryEdition,
     categories: List<LibraryCategory>,
     writable: Boolean,
     idle: Boolean,
-    canRelink: Boolean,
     library: LocalLibrary,
     onDialog: (LibraryDialog) -> Unit,
-    modifier: Modifier = Modifier,
+    onRefresh: ((EditionId) -> Unit)?,
 ) {
-    Surface(modifier, shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
-        Column(Modifier.padding(vertical = 8.dp)) {
-            Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)) {
-                Column(Modifier.weight(1f)) {
-                    Text(
-                        text = edition.seriesTitle,
-                        style = MaterialTheme.typography.titleLarge,
-                        modifier = Modifier.semantics { heading() },
-                    )
-                    edition.editionName?.let {
-                        Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                    edition.tags(categories)?.let {
-                        Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    }
-                }
-                Menu("More actions for ${edition.label()}", edition) { edition, close ->
-                    DropdownMenuItem(
-                        text = { Text(if (edition.favorite) "Remove from favorites" else "Add to favorites") },
-                        enabled = writable,
-                        onClick = {
-                            close()
-                            library.setFavorite(edition.id, !edition.favorite)
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Categories…") },
-                        enabled = writable,
-                        onClick = {
-                            close()
-                            onDialog(LibraryDialog.EditionCategories(edition.id))
-                        },
-                    )
-                    DropdownMenuItem(
-                        text = { Text("Remove from library") },
-                        enabled = idle,
-                        onClick = {
-                            close()
-                            library.removeEdition(edition.id)
-                        },
-                    )
-                }
+    Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)) {
+        Column(Modifier.weight(1f)) {
+            Text(
+                text = edition.seriesTitle,
+                style = MaterialTheme.typography.titleLarge,
+                modifier = Modifier.semantics { heading() },
+            )
+            edition.editionName?.let {
+                Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            edition.chapters.forEachIndexed { index, chapter ->
-                if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                Chapter(chapter, edition.label(), writable, canRelink, library)
+            edition.sourceName?.let {
+                Text("From $it", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+            edition.tags(categories)?.let {
+                Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        Menu("More actions for ${edition.label()}", edition) { edition, close ->
+            if (edition.fromSource && onRefresh != null) {
+                DropdownMenuItem(
+                    text = { Text("Check for new chapters") },
+                    enabled = writable,
+                    onClick = {
+                        close()
+                        onRefresh(edition.id)
+                    },
+                )
+            }
+            DropdownMenuItem(
+                text = { Text(if (edition.favorite) "Remove from favorites" else "Add to favorites") },
+                enabled = writable,
+                onClick = {
+                    close()
+                    library.setFavorite(edition.id, !edition.favorite)
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("Categories…") },
+                enabled = writable,
+                onClick = {
+                    close()
+                    onDialog(LibraryDialog.EditionCategories(edition.id))
+                },
+            )
+            DropdownMenuItem(
+                text = { Text("Remove from library") },
+                enabled = idle,
+                onClick = {
+                    close()
+                    library.removeEdition(edition.id)
+                },
+            )
         }
     }
 }
@@ -595,11 +634,11 @@ private fun LibraryEdition.tags(categories: List<LibraryCategory>): String? {
 }
 
 /**
- * A chapter that opens for reading when chosen once its pages are known, with a way to relink it when its file cannot be
+ * A chapter that opens for reading when chosen if it [canOpen], with a way to relink it when its file cannot be
  * used, and a menu to mark it and bookmark it.
  */
 @Composable
-private fun Chapter(chapter: LibraryChapter, editionLabel: String, writable: Boolean, canRelink: Boolean, library: LocalLibrary) {
+private fun Chapter(chapter: LibraryChapter, editionLabel: String, canOpen: Boolean, writable: Boolean, canRelink: Boolean, library: LocalLibrary) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -612,10 +651,10 @@ private fun Chapter(chapter: LibraryChapter, editionLabel: String, writable: Boo
                 .weight(1f)
                 .clip(MaterialTheme.shapes.small)
                 .then(
-                    if (chapter.revision == null) {
-                        Modifier.semantics(mergeDescendants = true) {}
-                    } else {
+                    if (canOpen) {
                         Modifier.clickable(onClickLabel = "Read") { library.openChapter(chapter.id) }
+                    } else {
+                        Modifier.semantics(mergeDescendants = true) {}
                     },
                 )
                 .padding(horizontal = 8.dp, vertical = 4.dp),

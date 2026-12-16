@@ -12,6 +12,7 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -39,10 +40,12 @@ class IsolatedTrial(private val context: Context, private val timeout: Duration 
         val runtimeStarting = AtomicBoolean()
         val connection = object : ServiceConnection {
             private var connected = false
+            var service: IBinder? = null
 
             override fun onServiceConnected(name: ComponentName, service: IBinder) {
                 if (connected || report.isCompleted) return
                 connected = true
+                this.service = service
                 try {
                     TrialProtocol.start(service, tried, runtime, onRuntimeStarting = runtimeStarting::set) { report.complete(it) }
                 } catch (_: RemoteException) {
@@ -71,6 +74,7 @@ class IsolatedTrial(private val context: Context, private val timeout: Duration 
             TrialReport(TrialOutcome.Unavailable)
         } finally {
             context.unbindService(connection)
+            connection.service?.let { withContext(NonCancellable) { TrialProtocol.end(it) } }
         }
     }
 }

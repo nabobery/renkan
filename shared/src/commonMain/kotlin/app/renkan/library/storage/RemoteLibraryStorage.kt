@@ -156,4 +156,32 @@ interface RemoteLibraryWriter : RemoteLibraryReader {
      * @throws LibraryStaleStateException when [ticket] has ended.
      */
     fun refreshEdition(ticket: EditionRefreshTicket, listing: RemoteEditionListing, at: Instant)
+
+    /**
+     * Records that [chapterId] has [pageCount] pages, whose images are not known yet. The pages are
+     * named by their place, never by an address, which may expire. [replacing] is the revision the
+     * person chose to replace, which stays with its pages, or null for a chapter without pages.
+     *
+     * @throws LibraryStaleStateException when [ticket] has ended or is of another source, or the
+     *   chapter's current revision is not [replacing].
+     */
+    fun storePages(ticket: SourceTicket, chapterId: ChapterId, replacing: ManifestRevisionId?, pageCount: Int): ManifestRevision
+
+    /**
+     * Returns the digest that every image of [pageId] must have: the one recorded before, or else
+     * [sha256] of the first image that was read whole and passed its checks, which this records with
+     * its [size] and [orientation].
+     *
+     * @throws LibraryStaleStateException when [ticket] has ended or is of another source, or the page
+     *   is not in [revisionId] or that is no longer the chapter's current revision.
+     */
+    fun establishPage(
+        ticket: SourceTicket,
+        chapterId: ChapterId,
+        revisionId: ManifestRevisionId,
+        pageId: PageId,
+        sha256: String,
+        size: PageSize,
+        orientation: PageOrientation,
+    ): String
 }

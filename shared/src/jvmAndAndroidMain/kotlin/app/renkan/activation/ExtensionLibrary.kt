@@ -15,7 +15,7 @@ internal class ExtensionLibrary(private val own: ClassLoader, system: ClassLoade
 
     private companion object {
         val PACKAGES = listOf(
-            "androidx.preference.", "eu.kanade.tachiyomi.", "kotlin.", "kotlinx.coroutines.", "kotlinx.serialization.", "okhttp3.", "okio.",
+            "androidx.preference.", "com.squareup.zstd.", "eu.kanade.tachiyomi.", "kotlin.", "kotlinx.coroutines.", "kotlinx.serialization.", "okhttp3.", "okio.",
             "uy.kohesive.injekt.",
         )
     }

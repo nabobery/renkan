@@ -242,6 +242,55 @@ internal class SqlRemoteLibraryWriter(connection: SQLiteConnection, requireActiv
         store(ticket.editionId, edition, at)
     }
 
+    override fun storePages(ticket: SourceTicket, chapterId: ChapterId, replacing: ManifestRevisionId?, pageCount: Int): ManifestRevision = guard.run {
+        require(pageCount > 0) { "A chapter needs at least one page." }
+        requireCurrent(ticket, chapterId)
+        val current = currentRevision(chapterId)
+        if (current?.first != replacing) stale("The chapter has other pages than the caller saw.")
+        val revision = ManifestRevision(
+            ManifestRevisionId(newId()),
+            chapterId,
+            (current?.second ?: 0) + 1,
+            List(pageCount) { PageReference(PageId(newId()), it, (it + 1).toString(), it, contentSha256 = null, failure = null) },
+            publicationDate = null,
+        )
+        execute("INSERT INTO manifest_revision (id, chapter_id, revision) VALUES (?, ?, ?)", revision.id.value, chapterId.value, revision.revision)
+        for (page in revision.pages) {
+            execute(
+                "INSERT INTO page (id, manifest_revision_id, ordinal, entry_name, source_ordinal) VALUES (?, ?, ?, ?, ?)",
+                page.id.value, revision.id.value, page.ordinal, page.entryName, page.sourceOrdinal,
+            )
+        }
+        revision
+    }
+
+    override fun establishPage(
+        ticket: SourceTicket,
+        chapterId: ChapterId,
+        revisionId: ManifestRevisionId,
+        pageId: PageId,
+        sha256: String,
+        size: PageSize,
+        orientation: PageOrientation,
+    ): String = guard.run {
+        requireCurrent(ticket, chapterId)
+        if (currentRevision(chapterId)?.first != revisionId) stale("The chapter has other pages than the caller saw.")
+        execute(
+            """
+            UPDATE page SET content_sha256 = ?, width = ?, height = ?, byte_count = ?, orientation = ?
+            WHERE id = ? AND manifest_revision_id = ? AND content_sha256 IS NULL AND failure IS NULL
+            """,
+            sha256, size.width, size.height, size.byteCount, orientation.code, pageId.value, revisionId.value,
+        )
+        list("SELECT content_sha256 FROM page WHERE id = ? AND manifest_revision_id = ?", pageId.value, revisionId.value) { it.textOrNull(0) }
+            .singleOrNull() ?: stale("The chapter has no such page.")
+    }
+
+    private fun currentRevision(chapterId: ChapterId): Pair<ManifestRevisionId, Int>? =
+        list("SELECT id, revision FROM manifest_revision WHERE chapter_id = ? ORDER BY revision DESC LIMIT 1", chapterId.value) {
+            ManifestRevisionId(it.getText(0)) to it.getLong(1).toInt()
+        }.singleOrNull()
+
     /** Stores what [listing] says about [editionId], keeping every identity, and ends its earlier refreshes. */
     private fun store(editionId: EditionId, listing: RemoteEditionListing, at: Instant) {
         execute(
@@ -328,6 +377,13 @@ internal class SqlRemoteLibraryWriter(connection: SQLiteConnection, requireActiv
 
     private fun requireCurrent(ticket: SourceTicket) {
         if (sourceTicket(ticket.sourceId) != ticket) stale("The source was changed or connected again meanwhile.")
+    }
+
+    /** Also that [chapterId] is a chapter of the ticket's source. */
+    private fun requireCurrent(ticket: SourceTicket, chapterId: ChapterId) {
+        requireCurrent(ticket)
+        val owner = remoteEditionOf(chapterId)?.let(::remoteEdition)?.sourceId
+        if (owner != ticket.sourceId) stale("The chapter is not from this source.")
     }
 
     private fun requireSource(id: SourceInstanceId): SourceInstance = source(id) ?: stale("There is no source $id.")

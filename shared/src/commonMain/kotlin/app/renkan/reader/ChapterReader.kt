@@ -22,7 +22,9 @@ import kotlinx.coroutines.flow.StateFlow
  * The chapter counts as read once the person brings the view to its end, a drawn frame shows its
  * last rows there, together with every other page on that screen, and every page was read, checked
  * and decoded without failing. Opening, restoring or resizing at the end never counts, nor does
- * decoding the end ahead of the view.
+ * decoding the end ahead of the view. Pages skipped in a chapter with a file are read and checked at
+ * its end. Those of a chapter from a source are never asked for just to complete it, and the person
+ * can mark it read there instead.
  */
 interface ChapterReader {
     val title: String
@@ -67,6 +69,17 @@ interface ChapterReader {
      * chapter, or its reading progress started over, places are no longer saved.
      */
     fun retry()
+
+    /**
+     * Records the chapter as read because the person says so, keeping its place and adding nothing
+     * to the reading history. Does nothing unless [view] offers it as
+     * [ReaderView.Showing.offersReadMark]. When the library holds other pages for the chapter, or
+     * its reading progress started over, nothing is recorded and places are no longer saved.
+     */
+    fun markRead()
+
+    /** Takes back the offer of [markRead] until the person leaves the chapter's end and reaches it again. */
+    fun declineReadMark()
 }
 
 /** What turning a page did. */
@@ -97,6 +110,9 @@ enum class ReaderAction {
 
     /** Choose where the chapter's file or folder is now. */
     Relink,
+
+    /** Read the pages the chapter's source has now in place of the ones read before. */
+    UseNewPages,
 }
 
 /** A problem with the chapter, whichever page has it, and what can be done about it. */
@@ -116,6 +132,8 @@ sealed interface ReaderView {
      * including pages outside the view. [frame] identifies this state, and changes whenever a
      * drawing of it would show something else or say something new about the chapter's end.
      * [mode] and [direction] are the layout pages are shown in, and [pages] are in reading order.
+     * [offersReadMark] says that the person reached the end of a chapter from a source, and that it
+     * does not count as read by itself because some of its pages were not read in this visit.
      */
     data class Showing(
         val pages: List<VisiblePage>,
@@ -124,6 +142,7 @@ sealed interface ReaderView {
         val frame: Long = 0,
         val mode: ReadingMode = ReadingMode.Continuous,
         val direction: ReadingDirection = ReadingDirection.TopToBottom,
+        val offersReadMark: Boolean = false,
     ) : ReaderView
 }
 
