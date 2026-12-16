@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 11
+    const val VERSION = 12
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -397,6 +397,16 @@ internal object LibrarySchema {
                 among INTEGER NOT NULL CHECK (among > earlier),
                 PRIMARY KEY (search_id, position, depth),
                 FOREIGN KEY (search_id, position) REFERENCES saved_search_filter (search_id, position) ON DELETE CASCADE
+            ) STRICT
+            """,
+        ),
+        // The sites a person let a website source use, each an exact scheme, host and port.
+        listOf(
+            """
+            CREATE TABLE source_origin (
+                source_instance_id TEXT NOT NULL REFERENCES source_instance (id),
+                origin TEXT NOT NULL CHECK (origin GLOB 'http*://?*' AND substr(origin, instr(origin, '://') + 3) NOT GLOB '*[^a-z0-9._:-]*'),
+                PRIMARY KEY (source_instance_id, origin)
             ) STRICT
             """,
         ),

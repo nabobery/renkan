@@ -61,11 +61,19 @@ internal class FakeSecrets : SourceSecrets {
     @Volatile var keeping: suspend () -> Unit = {}
     @Volatile var keptOne: suspend () -> Unit = {}
 
+    /** Run after a secret was deleted. */
+    @Volatile var deletedOne: suspend () -> Unit = {}
+
     override suspend fun read(id: SourceInstanceId): String? = kept[id]
 
     override suspend fun write(id: SourceInstanceId, secret: String) {
         keeping()
         kept[id] = secret
         keptOne()
+    }
+
+    override suspend fun delete(id: SourceInstanceId) {
+        kept.remove(id)
+        deletedOne()
     }
 }

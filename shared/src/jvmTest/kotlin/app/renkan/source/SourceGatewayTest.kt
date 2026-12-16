@@ -113,7 +113,7 @@ class SourceGatewayTest {
         code = null
         assertProblem(SourceProblem.Unavailable) { gateway.titles(source, SourceQuery.Popular, 1) }
         code = SourceFixture.code(usesRuntime = true)
-        assertProblem(SourceProblem.Unsupported) { gateway.titles(source, SourceQuery.Popular, 1) }
+        assertProblem(SourceProblem.RuntimeUnsupported) { gateway.titles(source, SourceQuery.Popular, 1) }
         code = SourceFixture.code()
         secrets.kept.clear()
         assertProblem(SourceProblem.SignInNeeded) { gateway.titles(source, SourceQuery.Popular, 1) }

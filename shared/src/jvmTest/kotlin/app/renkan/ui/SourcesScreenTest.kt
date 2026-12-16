@@ -42,6 +42,7 @@ import app.renkan.source.ConfiguredSource
 import app.renkan.source.FilterChoice
 import app.renkan.source.FilterStep
 import app.renkan.source.FilterValue
+import app.renkan.library.storage.SiteOrigin
 import app.renkan.source.IncludeRule
 import app.renkan.source.ListedTitle
 import app.renkan.source.OpenedTitle
@@ -66,13 +67,33 @@ import kotlinx.coroutines.flow.update
 
 @OptIn(ExperimentalTestApi::class)
 class SourcesScreenTest {
-    private class FakeSources(state: SourcesState) : Sources {
+    internal class FakeSources(state: SourcesState) : Sources {
         override val state = MutableStateFlow(state)
         override val found = MutableStateFlow(SearchState<SearchedSource, ListedTitle>())
         val calls = mutableListOf<String>()
 
         override fun setUp(offer: SourceOffer, address: String, key: String) {
             calls += "set up ${offer.name} $address $key"
+        }
+
+        override fun setUpWebsite(offer: SourceOffer, sites: Set<SiteOrigin>) {
+            calls += "set up ${offer.name} $sites"
+        }
+
+        override fun approveSite(source: SourceInstanceId, site: SiteOrigin) {
+            calls += "allow ${source.value} $site"
+        }
+
+        override fun removeSite(source: SourceInstanceId, site: SiteOrigin) {
+            calls += "remove ${source.value} $site"
+        }
+
+        override fun signIn(source: SourceInstanceId) {
+            calls += "sign in ${source.value}"
+        }
+
+        override fun signOut(source: SourceInstanceId) {
+            calls += "sign out ${source.value}"
         }
 
         override fun changeKey(source: SourceInstanceId, key: String) {
@@ -115,9 +136,10 @@ class SourcesScreenTest {
 
         override suspend fun cover(source: SourceInstanceId, address: String, from: Long?): ImageBitmap? {
             covers += address
-            return ImageBitmap(2, 3)
+            return if (hasCovers) ImageBitmap(2, 3) else null
         }
 
+        var hasCovers = true
         val covers = mutableListOf<String>()
 
         override fun more() {

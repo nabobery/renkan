@@ -81,7 +81,7 @@ class IsolatedSourcesTest {
     private fun start(key: String = "secret") = "http://127.0.0.1:${server.localPort}".let { address ->
         SourceStart(
             PackageCode(File(context.packageCodePath).toPath(), listOf(FixtureSource::class.java.name)), SourceId(FixtureSource.ID),
-            mapOf("server" to address), SourceAccess(SourceServer.parse(address)!!, "X-API-Key", key),
+            mapOf("server" to address), SourceAccess.Server(SourceServer.parse(address)!!, "X-API-Key", key),
         )
     }
 

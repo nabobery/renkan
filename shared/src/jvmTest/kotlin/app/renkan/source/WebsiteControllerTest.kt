@@ -1,0 +1,309 @@
+package app.renkan.source
+
+import app.renkan.activation.ActiveCode
+import app.renkan.activation.ActivePackages
+import app.renkan.activation.ExtensionsState
+import app.renkan.activation.PackageApproval
+import app.renkan.catalog.CatalogDecoder
+import app.renkan.catalog.CatalogDecoding
+import app.renkan.catalog.CatalogFixtures
+import app.renkan.catalog.RepositoriesState
+import app.renkan.discovery.SearchState
+import app.renkan.library.LibraryController
+import app.renkan.library.access.ArchiveStaging
+import app.renkan.library.access.ChapterPicker
+import app.renkan.library.access.LocalDocument
+import app.renkan.library.access.NoGrants
+import app.renkan.library.access.PathDocuments
+import app.renkan.library.index.TestImages
+import app.renkan.library.storage.LibraryWriter
+import app.renkan.library.storage.SiteOrigin
+import app.renkan.library.storage.SourceInstanceId
+import app.renkan.reader.DesktopPageImaging
+import app.renkan.reader.PageReading
+import app.renkan.reader.ReaderLimits
+import app.renkan.reader.ReaderResources
+import app.renkan.source.SourceFixture.KOMGA
+import app.renkan.source.SourceFixture.approveExtension
+import java.io.IOException
+import java.nio.file.Files
+import java.nio.file.Path
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlin.time.Instant
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+
+/** What the person does with a website source, through the real gateway, library and database. */
+class WebsiteControllerTest {
+    private companion object {
+        const val SITES_INDEX = "https://sites.example/index.pb"
+    }
+
+    private object NoPicker : ChapterPicker {
+        override suspend fun pickArchive(): LocalDocument? = null
+        override suspend fun pickFolder(): LocalDocument? = null
+    }
+
+    private val site = SiteOrigin.of("https://manga.example")!!
+    private val mirror = SiteOrigin.of("https://mirror.example")!!
+    private val images = SiteOrigin.of("https://img.example")!!
+    private val packageName = "app.example.site"
+    private val cookies = SiteCookies.signedIn(mapOf(site to "session=one"))
+
+    private inner class Fixture(root: Path) {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val server = ScriptedServer().apply {
+            titles = { query, _ -> ListedTitles(listOf(ListedTitle("/s/1", (query as? SourceQuery.Search)?.text ?: "Title")), hasMore = false) }
+            chapters = { ListedChapters(it.title, listOf(ListedChapter("/b/1", "One", 1f)), TitleDetails(page = "https://manga.example/s/1")) }
+            cover = { TestImages.png(30, 40) }
+        }
+        val runner = FakeRunner { server }
+        val secrets = FakeSecrets()
+        @Volatile var code: ActiveCode = SourceFixture.code()
+        val gateway: SourceGateway = SourceGateway({ library.openDatabase() }, SourceSessions(runner, scope), { ActivePackages { _, _ -> code } }, secrets)
+        private val reading = PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE)), DesktopPageImaging())
+        val library: LibraryController = LibraryController(root.resolve("library.db").toString(), PathDocuments(), NoPicker, NoGrants, scope, reading, gateway)
+        @Volatile var signIn: suspend (List<SiteOrigin>) -> SiteCookies? = { null }
+        val sources = SourceController(
+            library::openDatabase, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), MutableStateFlow(ExtensionsState()), scope,
+            siteSignIn = { _, sites -> signIn(sites) },
+        )
+
+        val access: SourceAccess.Sites get() = runner.started.last().start.access as SourceAccess.Sites
+
+        suspend fun until(condition: (SourcesState) -> Boolean): SourcesState = withTimeout(20_000) { sources.state.first(condition) }
+        suspend fun listed(): Browsing = until { it.browsing?.let { browsing -> !browsing.loading && browsing.titles.isNotEmpty() } == true }.browsing!!
+        suspend fun notice(): String = until { it.notice != null }.notice!!.also { sources.dismissNotice() }
+        fun source(): ConfiguredSource = sources.state.value.sources.single()
+        suspend fun source(condition: (ConfiguredSource) -> Boolean): ConfiguredSource = until { it.sources.singleOrNull()?.let(condition) == true }.sources.single()
+
+        suspend fun approve() {
+            library.openDatabase().write { it.approveSite() }
+            // Says so itself to nobody, so any change publishes it.
+            sources.setEnabled(SourceInstanceId("none"), true)
+            notice()
+        }
+
+        suspend fun setUp(): ConfiguredSource {
+            approve()
+            sources.setUpWebsite(until { it.offers.isNotEmpty() }.offers.first { it.sites != null }, setOf(site))
+            listed()
+            return source { it.website != null }
+        }
+    }
+
+    private fun LibraryWriter.approveSite(versionCode: Long = 1) {
+        val id = catalog.repositories().firstOrNull { it.address == SITES_INDEX }?.id ?: catalog.addRepository(SITES_INDEX)
+        val listed = CatalogFixtures.extension(
+            packageName,
+            listOf(
+                CatalogFixtures.source(7, homeUrl = "https://manga.example/home", mirrors = listOf("https://mirror.example", "https://manga.example/", "http://plain.example", "https://192.168.1.1")),
+                CatalogFixtures.source(8, homeUrl = ""),
+            ),
+            versionCode = versionCode,
+        )
+        val index = CatalogFixtures.store(listOf(listed), signingKey = SourceFixture.signer.hex)
+        catalog.activateCatalog(catalog.beginRefresh(id), assertIs<CatalogDecoding.Decoded>(CatalogDecoder.decode(index)).catalog, Instant.fromEpochSeconds(1))
+        val version = PackageApproval(id, packageName, SourceFixture.signer, versionCode, SourceFixture.digest(versionCode))
+        activation.startProbe(version, checkNotNull(catalog.repository(id)).snapshot)
+        activation.activate(version)
+    }
+
+    private fun websiteTest(test: suspend Fixture.() -> Unit) {
+        val root = Files.createTempDirectory("renkan-websites").toRealPath()
+        try {
+            runBlocking {
+                withTimeout(60_000) {
+                    val fixture = Fixture(root)
+                    try {
+                        fixture.test()
+                    } finally {
+                        fixture.sources.close()
+                        fixture.library.close()
+                        fixture.scope.cancel()
+                    }
+                }
+            }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun websiteIsOfferedWithThePublicSitesItsRepositoryNames() = websiteTest {
+        library.openDatabase().write { it.approveExtension(KOMGA) }
+        approve()
+        val offers = until { it.offers.isNotEmpty() }.offers
+        assertEquals(listOf(listOf(site, mirror)), offers.filter { it.packageName == packageName }.map { it.sites })
+        assertTrue(offers.filter { it.packageName == KOMGA }.let { it.isNotEmpty() && it.all { offer -> offer.sites == null } })
+    }
+
+    @Test
+    fun settingUpAllowsOnlyWhatThePersonChoseAndListsWhatThereIs() = websiteTest {
+        val source = setUp()
+        assertEquals(SourceStanding.Ready, source.standing)
+        assertEquals(WebsiteAccess(listOf(site)), source.website)
+        assertEquals(setOf(site), access.origins)
+        assertEquals(emptyMap(), secrets.kept.toMap())
+        sources.setUpWebsite(sources.state.value.offers.first { it.sites != null }, setOf(site, mirror))
+        assertTrue("already set up" in notice())
+        assertEquals(listOf(site), source().website!!.sites)
+    }
+
+    @Test
+    fun extensionThatNeedsTheRuntimeIsNotSetUp() = websiteTest {
+        approve()
+        code = SourceFixture.code(usesRuntime = true)
+        sources.setUpWebsite(until { it.offers.isNotEmpty() }.offers.first { it.sites != null }, setOf(site))
+        assertTrue("Runtime" in notice())
+        assertEquals(emptyList(), library.openDatabase().read { it.remote.sources() })
+    }
+
+    @Test
+    fun sourceWhoseUpdateNeedsTheRuntimeSaysSoInsteadOfAskingForAnInstallation() = websiteTest {
+        setUp()
+        val started = runner.started.size
+        code = SourceFixture.code(versionCode = 2, usesRuntime = true)
+        library.openDatabase().write { it.approveSite(versionCode = 2) }
+        sources.browse(source().id)
+        val problem = until { it.browsing?.problem != null }.browsing!!.problem!!
+        assertEquals(SourceProblem.RuntimeUnsupported, problem)
+        assertTrue("Keiyoushi Runtime" in problem.explanation())
+        assertTrue(listOf("install", "update").none { problem.explanation().contains(it, ignoreCase = true) })
+        assertEquals(started, runner.started.size)
+    }
+
+    @Test
+    fun siteThatWasRefusedIsShownAndAskedAgainOnlyWhenThePersonSaysSo() = websiteTest {
+        setUp()
+        var asked = 0
+        server.titles = { _, _ ->
+            asked++
+            if (images !in access.origins) { access.requests.refused(images); throw SourceFailure(SourceProblem.Failed) }
+            ListedTitles(listOf(ListedTitle("/s/2", "Second")), hasMore = false)
+        }
+        sources.list(SourceQuery.Latest)
+        assertEquals(SourceProblem.OriginNotApproved, until { it.browsing?.problem != null }.browsing!!.problem)
+        assertEquals(listOf(images), source { it.website!!.asked.isNotEmpty() }.website!!.asked)
+
+        sources.approveSite(source().id, images)
+
+        assertEquals(WebsiteAccess(listOf(site, images)), source { images in it.website!!.sites }.website)
+        assertEquals(1, asked)
+        assertEquals(SourceProblem.OriginNotApproved, sources.state.value.browsing!!.problem)
+        sources.retry()
+        assertEquals(listOf("Second"), listed().titles.map { it.title })
+    }
+
+    @Test
+    fun removingASiteEndsWhatTheSourceDoes() = websiteTest {
+        val before = setUp()
+        sources.removeSite(before.id, site)
+        val after = source { it.website!!.sites.isEmpty() }
+        assertTrue(after.connection > before.connection)
+        withTimeout(20_000) { runner.started.first().ending.await() }
+    }
+
+    @Test
+    fun leavingTheSignInPageChangesNothing() = websiteTest {
+        val source = setUp()
+        val left = CompletableDeferred<List<SiteOrigin>>()
+        signIn = { left.complete(it); null }
+        sources.signIn(source.id)
+        assertEquals(listOf(site), left.await())
+        signIn = { SiteCookies.None }
+        sources.signIn(source.id)
+        assertTrue("sign" in notice())
+        assertNotNull(sources.state.value.browsing)
+        assertFalse(source().website!!.signedIn)
+        assertEquals(1, runner.started.size)
+    }
+
+    @Test
+    fun signingInDropsWhatWasFoundBeforeItIsStored() = websiteTest {
+        val source = setUp()
+        sources.browse(null)
+        sources.search("before")
+        withTimeout(20_000) { sources.found.first { it.sources.singleOrNull()?.entries?.isNotEmpty() == true } }
+        val storing = CompletableDeferred<Unit>()
+        val go = CompletableDeferred<Unit>()
+        secrets.keeping = { storing.complete(Unit); go.await() }
+        signIn = { cookies }
+        sources.signIn(source.id)
+        withTimeout(20_000) { storing.await() }
+        assertEquals(SearchState<SearchedSource, ListedTitle>(), sources.found.value)
+        sources.browse(source.id)
+        assertTrue(sources.state.value.browsing!!.loading)
+        go.complete(Unit)
+        listed()
+        assertEquals("session=one", access.session.header(site))
+        val after = source { it.website!!.signedIn }
+        assertEquals(source.connection, after.connection)
+        assertFalse("one" in sources.state.value.toString())
+    }
+
+    @Test
+    fun signInThatCannotBeStoredSaysSoAndLeavesThePersonSignedOut() = websiteTest {
+        val source = setUp()
+        secrets.keeping = { throw IOException("full") }
+        signIn = { cookies }
+        sources.signIn(source.id)
+        assertTrue("couldn't be saved" in notice())
+        assertFalse(source().website!!.signedIn)
+    }
+
+    @Test
+    fun sourceTurnedOffWhileThePageWasOpenKeepsNoSignIn() = websiteTest {
+        val source = setUp()
+        val open = CompletableDeferred<Unit>()
+        val done = CompletableDeferred<Unit>()
+        signIn = { open.complete(Unit); done.await(); cookies }
+        sources.signIn(source.id)
+        withTimeout(20_000) { open.await() }
+        sources.setEnabled(source.id, false)
+        source { it.standing == SourceStanding.Off }
+        done.complete(Unit)
+        assertTrue("changed meanwhile" in notice())
+        assertEquals(emptyMap(), secrets.kept.toMap())
+    }
+
+    @Test
+    fun signingOutForgetsItAndTheListItGave() = websiteTest {
+        val source = setUp()
+        signIn = { cookies }
+        sources.signIn(source.id)
+        source { it.website!!.signedIn }
+        sources.browse(source.id)
+        listed()
+        sources.signOut(source.id)
+        val after = source { !it.website!!.signedIn }
+        assertNull(sources.state.value.browsing)
+        assertTrue(after.connection > source.connection)
+        assertEquals(emptyMap(), secrets.kept.toMap())
+    }
+
+    @Test
+    fun titlesWebPageIsOfferedOnlyOnAnAllowedSite() = websiteTest {
+        setUp()
+        suspend fun page(): String? {
+            sources.open(ListedTitle("/s/1", "Title"))
+            return until { it.browsing?.opened?.chapters != null }.browsing!!.opened!!.details.page.also { sources.open(null) }
+        }
+        assertEquals("https://manga.example/s/1", page())
+        server.chapters = { ListedChapters(it.title, emptyList(), TitleDetails(page = "https://other.example/s/1")) }
+        assertNull(page())
+    }
+}

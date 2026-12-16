@@ -10,7 +10,7 @@ import dalvik.system.InMemoryDexClassLoader
 import eu.kanade.tachiyomi.network.NetworkHelper
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.SourceFactory
-import java.io.ByteArrayOutputStream
+import java.io.FileInputStream
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.util.TreeMap
@@ -40,7 +40,8 @@ internal object ExtensionCode {
 
     /** Starts the entry classes of [code] and lets them create their sources. */
     fun start(code: OpenedCode, library: ClassLoader): List<Source> {
-        val loader = loaderOf(codeOf(code.file), library)
+        val assets = FileInputStream(code.file.fileDescriptor).let { file -> PackageAssets.read(file).also { file.channel.position(0) } }
+        val loader = loaderOf(codeOf(code.file), PackageResources(library, assets))
         val sources = code.entryClasses.flatMap { name ->
             val constructor = Class.forName(name, true, loader).getDeclaredConstructor()
             constructor.isAccessible = true
@@ -68,17 +69,6 @@ internal object ExtensionCode {
         }
         if (code.isEmpty()) throw IOException("The package has no code.")
         return code.values.toList()
-    }
-
-    private fun ZipInputStream.readAtMost(limit: Int): ByteArray {
-        val bytes = ByteArrayOutputStream()
-        val chunk = ByteArray(64 * 1024)
-        while (true) {
-            val count = read(chunk)
-            if (count == -1) return bytes.toByteArray()
-            if (bytes.size() + count > limit) throw IOException("The package has too much code.")
-            bytes.write(chunk, 0, count)
-        }
     }
 
     private fun loaderOf(code: List<ByteBuffer>, library: ClassLoader): ClassLoader = when {

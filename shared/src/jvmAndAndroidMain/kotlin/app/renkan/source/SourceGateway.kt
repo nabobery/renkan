@@ -1,6 +1,7 @@
 package app.renkan.source
 
 import app.renkan.activation.ActivePackages
+import app.renkan.activation.Sha256
 import app.renkan.library.RemoteChapters
 import app.renkan.library.index.ChapterChangedException
 import app.renkan.library.index.ChapterIndexLimits
@@ -22,13 +23,21 @@ import app.renkan.library.storage.PageSize
 import app.renkan.library.storage.RemoteAddResult
 import app.renkan.library.storage.RemoteChapterListing
 import app.renkan.library.storage.RemoteEditionListing
+import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstance
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceTicket
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.time.Clock
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
@@ -55,6 +64,14 @@ class SourceGateway(
     private val secrets: SourceSecrets,
     private val limits: ChapterIndexLimits = ChapterIndexLimits(),
 ) : RemoteChapters {
+    private val sites = SiteSessions(secrets)
+    private val mutableRefusals = MutableStateFlow(0L)
+
+    /** What became of each website source's requests, also of those before it last started. */
+    private val requests = ConcurrentHashMap<SourceInstanceId, SiteRequests>()
+
+    /** What each website source may use, as it last started. */
+    private val websites = ConcurrentHashMap<SourceInstanceId, SourceAccess.Sites>()
 
     /**
      * Part [page] of what [source] lists for [query], counted from 1. Stores nothing. A source that
@@ -62,7 +79,7 @@ class SourceGateway(
      */
     suspend fun titles(source: SourceInstanceId, query: SourceQuery, page: Int, connection: Long? = null): ListedTitles {
         require(page >= 1) { "Parts are counted from 1." }
-        return ask(source, connection = connection) { it.titles(query, page) }.value
+        return ask(source, connection = connection, isEmpty = { it.titles.isEmpty() }) { it.titles(query, page) }.value
     }
 
     /** What [source] offers beside its popular titles. */
@@ -80,7 +97,7 @@ class SourceGateway(
                 val (lease, ticket) = use(source, permission, connection)
                 permission = ticket
                 try {
-                    val image = lease.source.cover(address)
+                    val image = reporting(source) { lease.source.cover(address) }
                     RemotePageImage(ReleasingStream(image.bytes, lease), image.byteCount)
                 } catch (failure: Throwable) {
                     lease.close()
@@ -153,7 +170,7 @@ class SourceGateway(
         val opened = if (known != null && known.id != replacing) {
             OpenedChapter(chapterId, known.id, known.pages.size, source, chapter, listed = null)
         } else {
-            val answer = ask(source) { it.pages(chapter) }
+            val answer = ask(source, isEmpty = { it.isEmpty() }) { it.pages(chapter) }
             if (answer.value.isEmpty()) throw SourceFailure(SourceProblem.Failed, "It lists no pages for this chapter.")
             val revision = store { it.remote.storePages(answer.ticket, chapterId, known?.id, answer.value.size) }
             OpenedChapter(chapterId, revision.id, revision.pages.size, source, chapter, answer)
@@ -177,6 +194,48 @@ class SourceGateway(
         sessions.end { (it as SourceTicket).sourceId == source }
     }
 
+    /** Counts the requests for sites the person did not allow, so [asked] may have changed when it does. */
+    val refusals: StateFlow<Long> = mutableRefusals.asStateFlow()
+
+    /** The sites [source] asked for that the person has not allowed. */
+    fun asked(source: SourceInstanceId): List<SiteOrigin> = requests[source]?.refused?.value.orEmpty()
+
+    /** Lets [source] use [site] from its next request on, also while it runs. */
+    suspend fun approveSite(source: SourceInstanceId, site: SiteOrigin) {
+        database().write { it.remote.approveSite(source, site) }
+        websites[source]?.approve(site)
+        requests[source]?.approved(site)
+    }
+
+    /** Ends what [source] does, and every opening of its chapters, so nothing more comes from [site]. */
+    suspend fun removeSite(source: SourceInstanceId, site: SiteOrigin) {
+        database().write { it.remote.removeSite(source, site) }
+        websites[source]?.remove(site)
+        endWhatIsNotPermitted()
+    }
+
+    /**
+     * Signs [source] in with [cookies], if it still has the [connection] the person saw. Openings of
+     * its chapters go on with them.
+     *
+     * @throws LibraryStaleStateException when the source was changed or turned off meanwhile.
+     */
+    suspend fun signIn(source: SourceInstanceId, connection: Long, cookies: SiteCookies) {
+        sites.signIn(source, cookies) {
+            if (database().read { it.remote.sourceTicket(source) }.connection != connection) throw LibraryStaleStateException("The source was changed meanwhile.")
+        }
+        sessions.end { (it as SourceTicket).sourceId == source }
+    }
+
+    /** Forgets how the person signed in to [source] and ends what it does. */
+    suspend fun signOut(source: SourceInstanceId) {
+        sites.signOut(source) { database().write { it.remote.endPermission(source) } }
+        sessions.end { (it as SourceTicket).sourceId == source }
+    }
+
+    /** Whether version [extension] of [packageName] needs the Keiyoushi Runtime, beside which no source runs yet. */
+    suspend fun needsRuntime(packageName: String, extension: Sha256): Boolean = packages().code(packageName, extension)?.usesRuntime == true
+
     /**
      * The pages of one opening of a chapter. The source is asked where they are once, when the first
      * one is needed, and again after a failure, since such addresses may expire. All of it happens
@@ -199,7 +258,7 @@ class SourceGateway(
 
         override suspend fun open(page: PageReference): RemotePageImage {
             val answer = listing.withLock {
-                listed ?: ask(source, permission) { it.pages(chapter) }.also {
+                listed ?: ask(source, permission, isEmpty = { it.isEmpty() }) { it.pages(chapter) }.also {
                     permission = it.ticket
                     listed = it
                 }
@@ -207,7 +266,7 @@ class SourceGateway(
             if (answer.value.size != pageCount) throw ChapterChangedException("The source lists ${answer.value.size} pages instead of $pageCount.")
             val lease = use(source, answer.ticket).first
             try {
-                val image = lease.source.image(answer.value[page.ordinal])
+                val image = reporting(source) { lease.source.image(answer.value[page.ordinal]) }
                 return RemotePageImage(ReleasingStream(image.bytes, lease), image.byteCount, image.sha256)
             } catch (failure: Throwable) {
                 lease.close()
@@ -231,7 +290,7 @@ class SourceGateway(
     private class Answer<T>(val ticket: SourceTicket, val value: T)
 
     private suspend fun listing(source: SourceInstanceId, title: ListedTitle, permission: SourceTicket?, connection: Long? = null): TitleListing {
-        val answer = ask(source, permission, connection) { it.chapters(title) }
+        val answer = ask(source, permission, connection, isEmpty = { it.chapters.isEmpty() }) { it.chapters(title) }
         val listing = try {
             RemoteEditionListing(
                 title.key,
@@ -251,18 +310,53 @@ class SourceGateway(
         source: SourceInstanceId,
         permission: SourceTicket? = null,
         connection: Long? = null,
+        isEmpty: (T) -> Boolean = { false },
         request: suspend (RunningSource) -> T,
     ): Answer<T> {
         val (lease, ticket) = use(source, permission, connection)
-        val value = lease.use { request(it.source) }
+        val value = lease.use { reporting(source, isEmpty) { request(it.source) } }
         if (load { it.remote.sourceTicket(source) } != ticket) throw SourceFailure(SourceProblem.Unavailable)
         return Answer(ticket, value)
+    }
+
+    /**
+     * Runs [request] of [source]. When the extension fails without a reason of its own, what Renkan
+     * saw of its requests says why. That may come from another call at the same time, so a known
+     * reason stays. An answer that [isEmpty] counts for nothing when a site asked to sign in.
+     */
+    private suspend fun <T> reporting(source: SourceInstanceId, isEmpty: (T) -> Boolean = { false }, request: suspend () -> T): T {
+        val seen = requests.computeIfAbsent(source) { SiteRequests() }
+        val before = seen.mark()
+        try {
+            val answer = request()
+            if (isEmpty(answer) && seen.problemSince(before) == SourceProblem.SignInNeeded) throw SourceFailure(SourceProblem.SignInNeeded)
+            return answer
+        } catch (failure: SourceFailure) {
+            val problem = seen.problemSince(before)
+            if (failure.problem != SourceProblem.Failed || problem == null) throw failure
+            throw SourceFailure(problem, failure.detail, failure)
+        } finally {
+            if (seen.problemSince(before) == SourceProblem.OriginNotApproved) mutableRefusals.update { it + 1 }
+        }
+    }
+
+    /** Keeps renewed cookies, for which nobody waits. Without them the site may ask to sign in again, which the person can do. */
+    private fun keep(session: SiteSession) {
+        sessions.scope.launch {
+            try {
+                sites.save(session)
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (_: Exception) {
+                // The session goes on until the app ends.
+            }
+        }
     }
 
     private suspend fun use(source: SourceInstanceId, permission: SourceTicket?, connection: Long? = null): Pair<SourceSessions.Lease, SourceTicket> {
         val (ticket, instance) = load { it.remote.sourceTicket(source) to it.remote.source(source)!! }
         if ((permission != null && permission != ticket) || (connection != null && connection != ticket.connection)) throw SourceFailure(SourceProblem.Unavailable)
-        return sessions.acquire(ticket) { start(instance, ticket) } to ticket
+        return reporting(source) { sessions.acquire(ticket) { start(instance, ticket) } } to ticket
     }
 
     /** Checks the permission, the extension's file and whether Renkan can sign in for it, just before it starts. */
@@ -270,20 +364,38 @@ class SourceGateway(
         // Other sources may have had their turn since it was given.
         if (load { it.remote.sourceTicket(instance.id) } != ticket) throw SourceFailure(SourceProblem.Unavailable)
         val configuration = instance.configuration
-        val signIn = ServerSignIn.of(configuration.packageName) ?: throw SourceFailure(SourceProblem.Unsupported)
-        val server = configuration.server ?: throw SourceFailure(SourceProblem.Unsupported)
+        val signIn = ServerSignIn.of(configuration.packageName)
+        // One that needs a server has it, and any other reads websites.
+        if ((signIn == null) != (configuration.server == null)) throw SourceFailure(SourceProblem.Unsupported)
         val active = try {
             packages().code(configuration.packageName, ticket.extension)
         } catch (failure: IOException) {
             throw SourceFailure(SourceProblem.Unavailable, cause = failure)
         } ?: throw SourceFailure(SourceProblem.Unavailable)
-        if (active.usesRuntime) throw SourceFailure(SourceProblem.Unsupported)
-        val secret = try {
-            secrets.read(instance.id)
+        if (active.usesRuntime) throw SourceFailure(SourceProblem.RuntimeUnsupported)
+        val access = if (signIn == null || configuration.server == null) website(instance.id) else SourceAccess.Server(configuration.server, signIn.header, secret(instance.id))
+        return SourceStart(active.code, configuration.sourceId, configuration.server?.let { signIn?.settings(it.address) }.orEmpty(), access)
+    }
+
+    private suspend fun secret(source: SourceInstanceId): String = try {
+        secrets.read(source)
+    } catch (failure: IOException) {
+        throw SourceFailure(SourceProblem.SignInNeeded, cause = failure)
+    } ?: throw SourceFailure(SourceProblem.SignInNeeded)
+
+    private suspend fun website(source: SourceInstanceId): SourceAccess.Sites {
+        val session = try {
+            sites.open(source)
         } catch (failure: IOException) {
             throw SourceFailure(SourceProblem.SignInNeeded, cause = failure)
-        } ?: throw SourceFailure(SourceProblem.SignInNeeded)
-        return SourceStart(active.code, configuration.sourceId, signIn.settings(server.address), SourceAccess(server, signIn.header, secret))
+        }
+        val access = SourceAccess.Sites(emptySet(), session, requests.computeIfAbsent(source) { SiteRequests() }) { keep(session) }
+        // An answer to the start before may still be on its way, and what it changes would go unseen here.
+        websites[source]?.end()
+        // Known before the library is read, so a site allowed in between is not missed.
+        websites[source] = access
+        load { it.remote.siteOrigins(source) }.forEach(access::approve)
+        return access
     }
 
     private suspend fun <T> load(read: (LibraryReader) -> T): T = permitted { database().read(read) }

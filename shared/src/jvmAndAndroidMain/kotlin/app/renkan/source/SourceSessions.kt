@@ -26,7 +26,7 @@ import kotlinx.coroutines.withContext
  * it are done and it ended. Requests are served in the order they came, so a source in constant use
  * cannot hold up another one. A source nobody used for [idle] ends.
  */
-class SourceSessions internal constructor(private val runner: SourceRunner, private val scope: CoroutineScope, private val idle: Duration = 30.seconds) {
+class SourceSessions internal constructor(private val runner: SourceRunner, internal val scope: CoroutineScope, private val idle: Duration = 30.seconds) {
 
     /** Held while deciding what runs next, also while waiting for what runs now. */
     private val gate = Mutex()

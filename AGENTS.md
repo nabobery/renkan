@@ -8,7 +8,7 @@ Renkan is an offline-first manga reader built with Kotlin Multiplatform and Comp
 | --- | --- | --- |
 | `shared/src/commonMain` | Domain models, extension catalog decoding, searching across sources, SQLite storage, natural page ordering, image checks, layout and completion rules, Compose UI screens | Keep pure Kotlin and Compose Multiplatform. Put zero `java.*`, `android.*`, or Apple types here. |
 | `shared/src/jvmAndAndroidMain` | Local file access, ZIP and folder indexing, `LibraryController`, `ReaderSession`, shared resource budgets, extension repository fetching, source sessions and browsing | Shared JVM and Android I/O only. Keep Android `Context` and AWT or Swing out. |
-| `shared/src/androidMain` | `AndroidPageImaging` (`BitmapRegionDecoder` + EXIF orientation), extension package inspection, the isolated process that runs extension code, the broker that makes its requests, source keys in the Android Keystore, and the library extensions are built against (`eu.kanade.tachiyomi`, `uy.kohesive.injekt`, `androidx.preference`) | Android-specific adapters only. |
+| `shared/src/androidMain` | `AndroidPageImaging` (`BitmapRegionDecoder` + EXIF orientation), extension package inspection, the isolated process that runs extension code, the broker that makes its requests, the page to sign in on a website, source keys and cookies in the Android Keystore, and the library extensions are built against (`eu.kanade.tachiyomi`, `uy.kohesive.injekt`, `androidx.preference`) | Android-specific adapters only. |
 | `shared/src/jvmMain` | `PathDocuments`, `DesktopPageImaging` (ImageIO + Skia) | Desktop JVM adapters only. |
 | `shared/src/iosMain` | `RenkanViewController` (`ComposeUIViewController`) | Thin Apple UI bridge only. |
 | `shared/src/commonTest` | Pure unit tests (ordering, XML, image headers, layout, completion, filters) | Runs on JVM, Android host, and iOS simulator. |
@@ -16,7 +16,7 @@ Renkan is an offline-first manga reader built with Kotlin Multiplatform and Comp
 | `shared/src/jvmAndAndroidTest` | Archive indexing, staging, picker routing, page bytes, and budget tests | Runs on JVM and Android host. |
 | `shared/src/jvmTest` | Desktop I/O, process-death, `LibraryController`, `ReaderSession`, and Compose UI tests | Runs on desktop JVM. |
 | `shared/src/androidHostTest` | Tests of the Android request broker against a local server | Runs on the Android host. |
-| `shared/src/androidDeviceTest` | Tests of the isolated process, Keystore and WebP decoding | Needs a device or emulator; see [the build guide](docs/building.md). |
+| `shared/src/androidDeviceTest` | Tests of the isolated process, sign-in page, Keystore and WebP decoding | Needs a device or emulator; see [the build guide](docs/building.md). |
 | `androidApp` | Android launcher, SAF picker and grants, `AndroidManifest.xml` | Thin launcher and OS grants only. Keep `allowBackup="false"`. |
 | `desktopApp` | Desktop launcher, AWT and Swing pickers, DMG and MSI packaging | Thin launcher and window wiring only. |
 | `iosApp` | Xcode project and SwiftUI wrapper linking the static `Shared` framework | Thin Apple shell only. |
@@ -49,7 +49,7 @@ Run a focused test class during iteration:
 6. **Keep file access device-local and non-destructive.** Store platform grants and paths in `local_file_binding` rather than shared identity records. Removing an edition hides it and keeps its files and grants intact. Reconcile held Android grants against committed bindings after every import, relink, or failure.
 7. **Keep private notes and attribution out of Git.** Never commit ignored local working notes (see `.gitignore`), local paths, test libraries, or credentials. Keep AI attribution and orchestration notes out of commit messages, PR descriptions, and public docs.
 
-8. **Run extension code only in `TrialService`'s isolated process.** Never load it in the app's process or an ordinary second one, and never hand the process library paths, grants, or credentials. The Keiyoushi Runtime is extension code too. Record a trial before any of a version's code runs, and keep the active version until the trial succeeds. Its requests go through `SourceBroker`, which adds the source's key only for the server the person set. See ADRs [0009](docs/adr/0009-android-extensions-in-isolated-processes.md), [0010](docs/adr/0010-extension-runtime-and-source-listing.md) and [0012](docs/adr/0012-source-calls-through-a-request-broker.md).
+8. **Run extension code only in `TrialService`'s isolated process.** Never load it in the app's process or an ordinary second one, and never hand the process library paths, grants, or credentials. The Keiyoushi Runtime is extension code too. Record a trial before any of a version's code runs, and keep the active version until the trial succeeds. Its requests go through `SourceBroker`, which connects only to the server the person set or the websites they approved, and adds the source's key or cookies only there. See ADRs [0009](docs/adr/0009-android-extensions-in-isolated-processes.md), [0010](docs/adr/0010-extension-runtime-and-source-listing.md), [0012](docs/adr/0012-source-calls-through-a-request-broker.md) and [0015](docs/adr/0015-website-sources.md).
 
 ## Repo skills
 

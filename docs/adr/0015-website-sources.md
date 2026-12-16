@@ -1,0 +1,51 @@
+# ADR 0015: Website sources
+
+## Status
+
+Proposed.
+
+## Context
+
+[ADR 0012](./0012-source-calls-through-a-request-broker.md) lets a source reach one server: the one the person set. Most published extensions read websites instead. Such a source has its address built in, keeps its images on other hosts, and may find out only while it runs which host has an image. Some sites show more to a person who is signed in, and expect cookies for that.
+
+The extension still runs without a network and is still not trusted. It may hide a refused request, report it as something else, or ask for an address only to learn whether it answers.
+
+## Decision
+
+### Approved sites
+
+- Set up a website source without a server. Its approvals are exact origins: `https`, a host and a port. A subdomain is another origin, and there is no approval for a whole domain.
+- Suggest the origins that the repository lists for the source, before any of its code runs. The person approves them while setting it up. Only the first, its own address, is chosen beforehand. Every further one is approved when the source first asks for it.
+- Refuse a request to any other origin before a connection is made. Renkan's side remembers the origin, so the person is told even when the extension says nothing or something else. It remembers at most eight per source. Nothing is retried until the person asks. Allowing a site counts as asking for the covers on it that are missing.
+- Never offer an address without a public name: one given as an IP address, a local name, or one that uses plain `http`. After a name is looked up, refuse it when any of its addresses belongs to this device, its network or its carrier. The build for trying local fixtures also accepts this device. When the device uses a proxy, the proxy looks the name up, so Renkan cannot make this second check.
+- Follow no redirect. The extension asks for the next address, which needs its own approval.
+- Keep approvals with the source instance. Adding one leaves what is open as it is. Taking one back ends the source's permission, as turning it off does, so a chapter that was read under it must be opened again. One whose pages were never listed has nothing of it, and asks under the approvals there are.
+
+### Signing in
+
+- Show the site's own page in a window of Renkan's process, only when the person asks for it. The page may run scripts. It gets no bridge to the app, no files, downloads, further windows, device permissions or third-party cookies, and no service worker, which would outlive it. The window always shows the current host, and shows pages only of approved origins.
+- Show one such window at a time, for one source instance. Turning the device keeps it. Going back or losing the process counts as not signing in, stores nothing, and opens nothing again by itself.
+- Take the cookies for each approved origin when the person says they are done. These are the ones a browser would send there, so a cookie that a site sets for its whole domain, or for its host on another port, is taken for each approved origin it covers. Clear what the window stored before and after each use, so two profiles of one site never meet. If cookies cannot be cleared, do not show the page. The window does not read the cache of web pages, because Android does not tell when that was cleared.
+- Encrypt the cookies as ADR 0012 does for keys, bound to their source instance and outside backups. Only the request broker adds them, each to its own origin. What the extension says about cookies or authorization is dropped.
+- Let an answer renew or remove a cookie that signing in created, and never add one. Otherwise an extension could finish a site's automated check without the person. An answer that arrives after its site was removed, or after the source started again, changes none. The extension never sees `Set-Cookie`, nor a header that repeats a cookie long enough to be recognized. That includes cookies replaced while the request was on its way. If too many were replaced to remember, the answer is passed on without headers.
+- Offer signing in when a site answers `401` and the call then fails without a reason of its own or lists nothing. Other refusals stay refusals. No expiry is shown, because Android does not tell it.
+- Signing in ends the running source and keeps the source's permission, so the page that failed can be tried again. What was listed before is cleared, because another account may see other titles. Signing out deletes the cookies and ends the permission. Saving a renewed cookie checks first that its session is still the current one. It happens after the answer, which does not wait for it, so a renewal can be lost when the app ends just then.
+
+### What extensions are given
+
+- Give extensions jsoup, which most of them are built for, and the version of kotlinx.coroutines they are built with. An older one lacks functions their compiled code calls.
+- Leave out QuickJs. Its published Android library, 0.9.2, is aligned for 4 KB memory pages only, which devices with 16 KB pages do not support. An extension that needs it is told apart as unsupported.
+- Let a package read its own files below `assets/`, bounded in number and size while they are read. Never offer it code, such as an `.apk`, `.dex` or `.so` file. Some packages carry a second network stack that way, which could not work without a network.
+- Keep no data that a source attaches to a chapter for itself. A chapter that needs it is refused.
+
+## Consequences
+
+A person can browse and read a website whose extension needs only requests, and sees each host it uses. Setting one up can take several approvals. A site that picks another image host for each chapter asks often, because no approval covers a domain.
+
+An approved site learns what the extension sends it, such as search text and what is read. The answers it sends can tell the extension who is signed in. What the sign-in page loads inside its frame does not pass the broker, and can come from hosts that were not approved. An approved site can also pass a form on to another host with a `307` or `308` answer. Android tells Renkan only after that request, so the other host receives the form, which the approved site already had. Renkan then hides that page at once and goes back. The window says so beside the site's address, before anything is entered.
+
+Extensions that show pages in a web view of their own, change the app's web views, or solve a site's automated check do not work. Renkan does not do that for them, and says that the source needs something it does not support. Cookies an extension sets itself, such as one that confirms an age, are dropped, so the site may refuse some titles.
+
+Extensions that use the Keiyoushi Runtime are still refused, both when the person sets one up and whenever a source starts, because an update can begin to need it. Either way Renkan names the Runtime as what it cannot run for reading. Some of these extensions may depend on it to sign in.
+
+A title is refused when its source lists two chapters under one address, as [ADR 0011](./0011-source-instances-and-remote-editions.md) decides. Some sites do that when two groups released the same chapter. Settings keep their defaults. Website sources exist only on Android.

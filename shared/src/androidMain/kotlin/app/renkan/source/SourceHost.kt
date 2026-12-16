@@ -238,6 +238,8 @@ internal class SourceHost(context: Context, opened: Parcel) {
             }
         }
         causes.lastOrNull { it is LinkageError || it is ClassNotFoundException }?.let { return SourceFailure(SourceProblem.Unsupported, it.message) }
+        // An isolated process has no window system for a web view, which then fails in ways of its own.
+        if (causes.any { cause -> cause.stackTrace.any { it.className.startsWith("android.webkit.") } }) return SourceFailure(SourceProblem.Unsupported, "A web view of the extension's own.")
         return SourceFailure(SourceProblem.Failed, message ?: javaClass.name)
     }
 

@@ -42,7 +42,7 @@ class PublishedExtensionTest {
         val sources = IsolatedSources(context, allowLoopbackHttp = true)
 
         fun start(id: Long, key: String) = ServerSignIn.Komga.let {
-            SourceStart(code, SourceId(id), it.settings(address), SourceAccess(SourceServer.parse(address)!!, it.header, key))
+            SourceStart(code, SourceId(id), it.settings(address), SourceAccess.Server(SourceServer.parse(address)!!, it.header, key))
         }
         for ((id, key) in ids.zip(keys)) {
             val source = sources.start(start(id, key))

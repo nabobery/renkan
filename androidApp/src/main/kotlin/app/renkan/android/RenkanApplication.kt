@@ -12,7 +12,9 @@ import app.renkan.reader.AndroidPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ReaderResources
+import app.renkan.source.HasSignInPages
 import app.renkan.source.KeystoreSecrets
+import app.renkan.source.SignInPages
 import app.renkan.source.SourceController
 import app.renkan.source.SourceGateway
 import app.renkan.source.isolatedSessions
@@ -28,7 +30,7 @@ import kotlinx.coroutines.SupervisorJob
  *
  * Android also creates this class in the process that runs extension code. Nothing is opened there.
  */
-class RenkanApplication : Application() {
+class RenkanApplication : Application(), HasSignInPages {
 
     lateinit var picker: AndroidChapterPicker
         private set
@@ -41,6 +43,7 @@ class RenkanApplication : Application() {
         private set
     lateinit var sources: SourceController
         private set
+    override val signInPages = SignInPages(this)
 
     override fun onCreate() {
         super.onCreate()
@@ -77,7 +80,7 @@ class RenkanApplication : Application() {
         )
         sources = SourceController(
             library::openDatabase, gateway, secrets, library, reading, repositories.state, extensions.state, scope,
-            allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES,
+            allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES, siteSignIn = signInPages,
         )
     }
 

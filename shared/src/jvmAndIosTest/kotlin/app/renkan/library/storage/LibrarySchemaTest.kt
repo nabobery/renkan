@@ -17,14 +17,14 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(11, connection.long("PRAGMA user_version"))
+            assertEquals(12, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf(
                     "catalog_choice", "catalog_package", "catalog_source", "catalog_source_mirror", "category", "chapter", "chapter_bookmark",
                     "chapter_completion", "edition", "edition_category", "extension_probe", "extension_version", "local_file_binding",
                     "manifest_revision", "page", "reading_history", "reading_progress", "remote_chapter", "remote_chapter_group", "remote_edition", "repository_approved_origin",
-                    "saved_search", "saved_search_filter", "saved_search_filter_step", "series", "source_instance", "source_repository",
+                    "saved_search", "saved_search_filter", "saved_search_filter_step", "series", "source_instance", "source_origin", "source_repository",
                 ),
                 connection.texts("SELECT name FROM pragma_table_list WHERE schema = 'main' AND strict = 1 ORDER BY name"),
             )
@@ -232,6 +232,7 @@ class LibrarySchemaTest {
         fun filter(position: Int = 9, kind: String = "toggle", label: String = "NULL", number: Any = 1, ascending: Any = "NULL", search: String = "q1", among: Any = if (kind == "option" || kind == "sort") 4 else "NULL") =
             "INSERT INTO saved_search_filter VALUES ('$search', $position, '$kind', $label, $number, $among, $ascending)"
         fun step(position: Int = 0, depth: Int = 9, earlier: Int = 0, among: Int = 1) = "INSERT INTO saved_search_filter_step VALUES ('q1', $position, $depth, 'Type', $earlier, $among)"
+        fun site(source: String = "i1", origin: String = "https://other.example") = "INSERT INTO source_origin VALUES ('$source', '$origin')"
         val validRows = listOf(
             "INSERT INTO source_repository (id, address) VALUES ('r1', 'https://one.example/index.pb'), ('r2', 'https://two.example/index.pb')",
             "INSERT INTO series (id, title) VALUES ('s1', 'Remote')",
@@ -260,6 +261,7 @@ class LibrarySchemaTest {
             filter(0, "option", "'Books'", 3), filter(1, "text", "''", "NULL"), filter(2, "toggle", number = 0), filter(3, "include", number = 2),
             filter(4, "sort", "'Name'", 0, 1),
             step(depth = 0), step(depth = 1),
+            site(origin = "https://manga.example"), site("i2", "https://manga.example"), site(origin = "https://manga.example:8443"), site(origin = "http://127.0.0.1:8080"),
         )
         val invalidRows = mapOf(
             "second source with one configuration" to source(sourceId = smallest),
@@ -339,6 +341,16 @@ class LibrarySchemaTest {
             "negative depth" to step(depth = -1),
             "negative count of earlier filters" to step(earlier = -1),
             "step beyond the filters of its name" to step(earlier = 1),
+            "site approved twice" to site(origin = "https://manga.example"),
+            "site of a missing source" to site("none"),
+            "site without an address" to site(origin = ""),
+            "site without a host" to site(origin = "https://"),
+            "site of another kind" to site(origin = "ftp://manga.example"),
+            "site with a path" to site(origin = "https://manga.example/a"),
+            "site with a credential" to site(origin = "https://name@manga.example"),
+            "site with a query" to site(origin = "https://manga.example?a"),
+            "site for every subdomain" to site(origin = "https://*.manga.example"),
+            "site in capital letters" to site(origin = "https://Manga.example"),
         )
 
         withRawConnection(path) { connection ->
@@ -349,7 +361,7 @@ class LibrarySchemaTest {
                 assertTrue("constraint failed" in failure.message.orEmpty() || "cannot store" in failure.message.orEmpty(), "$case: ${failure.message}")
             }
             // The rows each case changes one part of are themselves valid.
-            listOf(source(), edition(), chapter(), group(), search(), filter(), step()).forEach(connection::execSQL)
+            listOf(source(), edition(), chapter(), group(), search(), filter(), step(), site()).forEach(connection::execSQL)
             connection.execSQL("DELETE FROM saved_search WHERE id = 'q1'")
             assertEquals(0, connection.long("SELECT (SELECT count(*) FROM saved_search_filter) + (SELECT count(*) FROM saved_search_filter_step)"))
             connection.execSQL("DELETE FROM source_repository WHERE id = 'r1'")
@@ -367,16 +379,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 12")
+        rawExecute(path, "PRAGMA user_version = 13")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 12. This build supports version 11.", failure.message)
+        assertEquals("The library uses schema version 13. This build supports version 12.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(12, connection.long("PRAGMA user_version"))
+            assertEquals(13, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 11")
+        rawExecute(path, "PRAGMA user_version = 12")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 

@@ -3,11 +3,52 @@ package app.renkan.source
 import app.renkan.activation.PackageCode
 import app.renkan.catalog.SourceId
 import app.renkan.library.index.RemotePageImage
+import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceServer
 
-/** How Renkan signs in to [server]: with [secret] in the header named [header]. */
-internal class SourceAccess(val server: SourceServer, val header: String, val secret: String) {
-    override fun toString() = "SourceAccess($server)"
+/** Where a source's requests may go, and what only Renkan adds to them. */
+internal sealed interface SourceAccess {
+
+    /** The person's own [server], signing in with [secret] in the header named [header]. */
+    class Server(val server: SourceServer, val header: String, val secret: String) : SourceAccess {
+        override fun toString() = "Server($server)"
+    }
+
+    /**
+     * The websites the person let a source use, with the cookies of [session], for one start of it.
+     * [requests] hears what was refused. [renewed] is called after an answer changed a cookie and must not wait.
+     */
+    class Sites(origins: Set<SiteOrigin>, val session: SiteSession, val requests: SiteRequests, private val renewed: () -> Unit = {}) : SourceAccess {
+        private var ended = false
+
+        @Volatile
+        var origins: Set<SiteOrigin> = origins
+            private set
+
+        /** Lets the source use [site] as well, also while it runs. */
+        @Synchronized
+        fun approve(site: SiteOrigin) {
+            origins = origins + site
+        }
+
+        @Synchronized
+        fun remove(site: SiteOrigin) {
+            origins = origins - site
+        }
+
+        /** Renews the cookie [name] of [site], or removes it when [value] is null, unless the source may no longer use the site or ended. Returns whether it did. */
+        @Synchronized
+        fun renew(site: SiteOrigin, name: String, value: String?): Boolean =
+            (!ended && site in origins && session.changed(site, name, value)).also { if (it) renewed() }
+
+        /** Lets no answer to this start change a cookie from now on. */
+        @Synchronized
+        fun end() {
+            ended = true
+        }
+
+        override fun toString() = "Sites($origins)"
+    }
 }
 
 /**

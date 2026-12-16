@@ -76,6 +76,7 @@ kotlin {
         }
         androidMain.dependencies {
             // Extensions are built against these and find them in the app.
+            implementation(libs.jsoup)
             implementation(libs.okhttp)
             implementation(libs.okhttp.brotli)
             implementation(libs.okhttp.zstd)
@@ -88,6 +89,7 @@ kotlin {
         getByName("androidDeviceTest").dependencies {
             implementation(libs.kotlin.test)
             implementation(libs.androidx.test.runner)
+            implementation(libs.jsoup)
             implementation(libs.okhttp)
         }
         jvmTest.dependencies {

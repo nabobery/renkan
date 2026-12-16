@@ -61,6 +61,7 @@ internal class IsolatedSources(
     private val requestTimeout: Duration = 60.seconds,
     /** Returns once the time an image has left is over. */
     private val imageDeadline: suspend (Duration) -> Unit = { delay(it) },
+    private val brokerOf: (SourceAccess) -> SourceBroker = { SourceBroker(it, allowLoopbackHttp, deadline = requestTimeout) },
 ) : SourceRunner {
 
     override suspend fun start(start: SourceStart): RunningSource {
@@ -76,7 +77,7 @@ internal class IsolatedSources(
 
     private suspend fun connect(start: SourceStart): RunningSource {
         val broker = try {
-            SourceBroker(start.access, allowLoopbackHttp, deadline = requestTimeout)
+            brokerOf(start.access)
         } catch (failure: IllegalArgumentException) {
             throw SourceFailure(SourceProblem.AddressRefused, cause = failure)
         }

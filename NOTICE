@@ -5,3 +5,7 @@ Renkan's Android app declares types that extensions were compiled against. Their
 - AndroidX Preference (https://developer.android.com/jetpack/androidx/releases/preference): androidx.preference. Apache License 2.0.
 
 The Apache License 2.0 is at https://www.apache.org/licenses/LICENSE-2.0.
+
+Renkan's Android app includes this library, which extensions share:
+
+- jsoup 1.22.2 (https://jsoup.org). MIT License. Copyright (c) 2009-2026 Jonathan Hedley <https://jsoup.org/>.

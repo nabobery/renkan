@@ -78,6 +78,9 @@ interface RemoteLibraryReader {
      */
     fun sourceTicket(id: SourceInstanceId): SourceTicket
 
+    /** The sites a website source may use. A source on the person's own server has none. */
+    fun siteOrigins(id: SourceInstanceId): Set<SiteOrigin>
+
     /** Where [editionId] comes from, or null for an edition of local files. */
     fun remoteEdition(editionId: EditionId): RemoteEdition?
 
@@ -107,11 +110,22 @@ interface RemoteLibraryWriter : RemoteLibraryReader {
      * its approval. Once it lists another version, the extension is updated first. Its library starts
      * empty, also when a source that lost its connection was configured the same way.
      *
+     * A source without a server starts with [sites], which the person approved.
+     *
      * @throws SourceInstanceExistsException when [origin] has a source with this [configuration].
      * @throws LibraryStaleStateException when the package is not approved from [origin], or its
      *   catalog does not list the source for the active version.
      */
-    fun addSource(configuration: SourceConfiguration, origin: SourceOrigin, labels: SourceLabels): SourceInstanceId
+    fun addSource(configuration: SourceConfiguration, origin: SourceOrigin, labels: SourceLabels, sites: Set<SiteOrigin> = emptySet()): SourceInstanceId
+
+    /** Lets a website source use [site] as well. What it has open goes on. */
+    fun approveSite(id: SourceInstanceId, site: SiteOrigin)
+
+    /** Takes back the approval of [site], if there was one, and with it every permission given before. */
+    fun removeSite(id: SourceInstanceId, site: SiteOrigin)
+
+    /** Ends every permission given to [id] before, as when the person signed out of it. */
+    fun endPermission(id: SourceInstanceId)
 
     /** Keeps [query] for [source] under [name], in place of one saved under the same name before. */
     fun saveSearch(source: SourceInstanceId, name: String, query: SourceQuery.Search): SavedSearchId
