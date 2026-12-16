@@ -331,6 +331,15 @@ class SourcesScreenTest {
     }
 
     @Test
+    fun sourcesThatCouldNotBeReadAreNotTakenForNone() = test(SourcesState(loaded = true, unread = true)) { sources ->
+        onNodeWithText("Renkan couldn't read its sources", substring = true).assertIsDisplayed()
+        for (absent in listOf("A source needs an extension", "Set up a source")) onAllNodesWithText(absent, substring = true).assertCountEquals(0)
+        sources.state.update { it.copy(unread = false) }
+        onAllNodesWithText("Renkan couldn't read its sources", substring = true).assertCountEquals(0)
+        onNodeWithText("Set up a source").assertIsDisplayed()
+    }
+
+    @Test
     fun sourceIsBrowsedSearchedAndLeftOneStepAtATime() = test(SourcesState(loaded = true, sources = listOf(ready))) { sources ->
         onNodeWithText("Browse Home").performClick()
         sources.state.update { it.copy(browsing = it.browsing!!.copy(titles = listOf(seed, seed), hasMore = true)) }

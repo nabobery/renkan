@@ -220,6 +220,18 @@ class WebsiteControllerTest {
     }
 
     @Test
+    fun extensionWhoseRepositoryWasJustTurnedOnIsNotCalledDamaged() = websiteTest {
+        setUp()
+        found { it.copy(standing = Standing.TurnedOff) }
+        // Its controller gives no file before it knows that the repository is on.
+        code = null
+        publish()
+        sources.setUpWebsite(sources.state.value.offers.first { it.sites != null }, setOf(site))
+        val refusal = notice()
+        assertTrue("Try again" in refusal && "damaged" !in refusal, refusal)
+    }
+
+    @Test
     fun websiteIsNotSetUpWithAnotherVersionThanTheOneChecked() = websiteTest {
         approve()
         whenChecked = {
@@ -495,6 +507,7 @@ class WebsiteControllerTest {
         }
         val cover = scope.async { sources.cover(source.id, "https://manga.example/1.png") }
         source { images in it.website!!.asked }
+        code = null
         found { it.copy(standing = Standing.Damaged) }
         source { it.standing == SourceStanding.ExtensionDamaged }
         sources.approveSite(source.id, images)

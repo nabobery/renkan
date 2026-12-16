@@ -771,7 +771,8 @@ class SourceControllerTest {
 
     @Test
     fun sourceWhoseActiveVersionNeedsTheRuntimeSaysSoBeforeItIsAsked() = sourcesTest {
-        server.cover = { TestImages.png(30, 40) }
+        val covers = CopyOnWriteArrayList<String>()
+        server.cover = { covers += it; TestImages.png(30, 40) }
         val source = setUp()
         assertNotNull(sources.cover(source.id, "/1"))
         val started = runner.started.size
@@ -781,9 +782,11 @@ class SourceControllerTest {
             until { it.sources.single().standing == expected }
         }
 
-        // What already runs may finish with a damaged file, so its covers still show.
+        // What already runs may finish with a damaged file, so it is still asked for covers.
         stands(status.copy(standing = Standing.Damaged), SourceStanding.ExtensionDamaged)
-        assertNotNull(sources.cover(source.id, "/1"))
+        assertNotNull(sources.cover(source.id, "/2"))
+        assertEquals(listOf("/1", "/2"), covers.toList())
+        assertEquals(started, runner.started.size)
 
         stands(status.copy(activeUsesRuntime = true), SourceStanding.RuntimeUnsupported)
         assertNull(sources.cover(source.id, "/1"))
@@ -842,21 +845,23 @@ class SourceControllerTest {
     fun sourcesThatCannotBeReadSayWhatToDoInsteadOfLoadingForever() = sourcesTest(ExtensionsState()) {
         libraryFails = true
         installed.value = ExtensionsState(loaded = true, available = false)
-        assertTrue("Restart Renkan" in until { it.loaded }.notice.orEmpty())
+        until { it.loaded }
         sources.dismissNotice()
-        assertEquals(SourcesState(loaded = true, available = false), sources.state.value)
+        assertEquals(SourcesState(loaded = true, available = false, unread = true), sources.state.value)
     }
 
     @Test
     fun sourcesThatCannotBeReadLeaveTheExtensionsThatWereCheckedAvailable() = sourcesTest(ExtensionsState()) {
         libraryFails = true
         installed.value = ExtensionsState(loaded = true)
-        assertTrue("Restart Renkan" in until { it.loaded }.notice.orEmpty())
+        until { it.loaded }
         sources.dismissNotice()
-        assertEquals(SourcesState(loaded = true), sources.state.value)
+        assertEquals(SourcesState(loaded = true, unread = true), sources.state.value)
         libraryFails = false
         approve()
-        assertEquals(setOf(KOMGA), until { it.offers.isNotEmpty() }.offers.map { it.packageName }.toSet())
+        val state = until { it.offers.isNotEmpty() }
+        assertEquals(setOf(KOMGA), state.offers.map { it.packageName }.toSet())
+        assertFalse(state.unread)
     }
 
     @Test

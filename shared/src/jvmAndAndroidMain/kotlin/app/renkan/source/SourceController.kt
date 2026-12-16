@@ -180,6 +180,8 @@ class SourceController(
 
     /** Why a source of [offer] could not start with its [active] version, so that none is stored, or null when nothing speaks against it. */
     private suspend fun refusalToSetUp(offer: SourceOffer, active: PackageApproval): String? {
+        // From before the file is asked for, since what is known may catch up meanwhile.
+        val known = known
         val refusal = try {
             when (gateway.needsRuntime(offer.packageName, active.digest)) {
                 false -> return null
@@ -188,6 +190,8 @@ class SourceController(
                     !known.available -> "Renkan couldn't check its extensions when it started, so no source can be set up. Restart Renkan."
                     known.of(active)?.standing == Standing.Unreadable ->
                         "Renkan couldn't read the extension for ${offer.name} when it started. Restart Renkan, or install the extension again under Extension repositories."
+                    // The library has its repository on, which what checks the files learns a moment later.
+                    known.of(active)?.standing == Standing.TurnedOff -> "The extension for ${offer.name} is still being turned on. Try again."
                     else -> "Renkan can't use the extension for ${offer.name} now. Its file may be damaged or missing. Look for it under Extension repositories."
                 }
             }
@@ -655,7 +659,7 @@ class SourceController(
         } catch (_: Exception) {
             synchronized(lock) {
                 // What is shown stays. Before anything is, waiting longer would not help.
-                mutableState.update { if (it.loaded) it else it.copy(loaded = true, available = known.available, notice = "Renkan couldn't read its sources. Restart Renkan.") }
+                mutableState.update { if (it.loaded && !it.unread) it else it.copy(loaded = true, available = known.available, unread = true) }
             }
             return@withLock
         }
@@ -678,7 +682,7 @@ class SourceController(
             mutableState.update { state ->
                 // At once, so no title is shown with the web page of a site that is no longer allowed.
                 val browsing = state.browsing?.run { copy(opened = opened?.run { copy(details = details.on(sources.firstOrNull { it.id == source })) }) }
-                state.copy(loaded = true, available = known.available, sources = sources, offers = stored.offers, needingUpdate = stored.needingUpdate, browsing = browsing)
+                state.copy(loaded = true, available = known.available, unread = false, sources = sources, offers = stored.offers, needingUpdate = stored.needingUpdate, browsing = browsing)
             }
             search.retain { mutableState.value.mayAsk(it) }
         }

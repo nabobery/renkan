@@ -121,12 +121,14 @@ interface Sources {
 /**
  * [loaded] is false until the extensions were checked, since nothing says before whether a source can
  * be asked. [available] is false when that check failed, so no source can be used or set up until
- * Renkan restarts. [offers] are the sources of installed extensions that Renkan knows how to set up.
+ * Renkan restarts. [unread] is true while the sources could not be read, so nothing else here says
+ * which there are. [offers] are the sources of installed extensions that Renkan knows how to set up.
  * [notice] says why the last change failed.
  */
 data class SourcesState(
     val loaded: Boolean = false,
     val available: Boolean = true,
+    val unread: Boolean = false,
     val sources: List<ConfiguredSource> = emptyList(),
     val offers: List<SourceOffer> = emptyList(),
     /** Installed extensions, by name, whose repository lists a newer version. They offer nothing until updated. */

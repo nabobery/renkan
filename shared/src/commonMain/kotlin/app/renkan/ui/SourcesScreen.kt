@@ -97,6 +97,10 @@ internal fun SourcesScreen(state: SourcesState, sources: Sources, onBack: () -> 
             item { Explanation(CHECKING_EXTENSIONS) }
             return@SourceList
         }
+        if (state.unread) {
+            item { Explanation("Renkan couldn't read its sources. Restart Renkan.") }
+            return@SourceList
+        }
         item {
             Explanation("A source is a website or your own server, read through an extension you installed. Renkan asks it only when you browse it, open a chapter or check for new ones.")
         }

@@ -322,14 +322,17 @@ class LibraryScreenTest {
             for ((standing, text) in mapOf(SourceStanding.RuntimeUnsupported to "The extension for Komga uses the Keiyoushi Runtime", SourceStanding.ExtensionsUnavailable to "couldn't check its extensions")) {
                 sources.state.value = SourcesState(loaded = true, sources = listOf(ready.copy(standing = standing), ready.copy(id = work.sourceId!!)))
                 onNodeWithText(text, substring = true).assertIsDisplayed()
-                for (word in listOf("Sources.", "nstall", "pdate")) onAllNodes(hasText("for Komga uses", substring = true) and hasText(word, substring = true)).assertCountEquals(0)
+                for (word in listOf("Sources.", "nstall", "pdate")) onAllNodes(hasText(text, substring = true) and hasText(word, substring = true)).assertCountEquals(0)
                 onNode(hasText("Ch. 41") and hasText("3 pages", substring = true)).assertIsDisplayed()
             }
             onNode(hasText("Ch. 41") and hasClickAction()).performClick()
+            onNodeWithContentDescription("Back to library").performClick()
+            onNodeWithText("couldn't check its extensions", substring = true).assertIsDisplayed()
             sources.state.value = SourcesState(loaded = true, sources = listOf(ready, ready.copy(id = work.sourceId!!)))
-            onAllNodesWithText("Sources.", substring = true).assertCountEquals(0)
+            onNode(hasText("Ch. 41") and hasText("3 pages", substring = true)).assertIsDisplayed()
+            for (text in said.values + "couldn't check its extensions" + "Sources.") onAllNodesWithText(text, substring = true).assertCountEquals(0)
         }
-        assertEquals(listOf("open c1"), library.calls)
+        assertEquals(listOf("open c1", "close"), library.calls)
         assertEquals(emptyList(), sources.calls)
     }
 
