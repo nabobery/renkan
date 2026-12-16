@@ -37,6 +37,7 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Website sources through the real database and session sharing. The scripted source uses its access as the broker does. */
 class WebsiteGatewayTest {
@@ -453,3 +454,68 @@ class WebsiteGatewayTest {
         assertEquals(emptyMap(), secrets.kept.toMap())
     }
 }
+
+    @Test
+    fun whatWasListedBeforeASignInIsNotStoredOnceItIsOrMayBeReplaced() = listedBefore(
+        change = { gateway.signIn(it, connection(it), cookies("two")) },
+        fail = { secrets.keeping = { throw IOException("No space left") } },
+        keptAfterFailure = "session=one",
+        keptAfterSuccess = "session=two",
+    )
+
+    @Test
+    fun whatWasListedBeforeASignOutIsNotStoredOnceItIsOrMayBeOver() = listedBefore(
+        change = { gateway.signOut(it) },
+        fail = { secrets.deletedOne = { database = { database = { db }; throw IOException("full") } } },
+        keptAfterFailure = null,
+        keptAfterSuccess = null,
+    )
+
+    /** A refresh has its answer but stored nothing yet when the person makes [change], which stores everything or, after [fail], not. */
+    private fun listedBefore(change: suspend Fixture.(SourceInstanceId) -> Unit, fail: Fixture.() -> Unit, keptAfterFailure: String?, keptAfterSuccess: String?) {
+        for (succeeds in listOf(true, false)) websiteTest {
+            val source = source()
+            gateway.signIn(source, connection(source), cookies("one"))
+            val opened = gateway.chapters(source, title)
+            val edition = gateway.add(opened, allowSameTitle = false).editionId
+            val stored = db.read { it.remote.remoteChapters(edition) }
+            val listed = server.chapters
+            val answered = CompletableDeferred<Unit>()
+            val released = CompletableDeferred<Unit>()
+            server.chapters = { listing ->
+                database = {
+                    database = { db }
+                    answered.complete(Unit)
+                    released.await()
+                    db
+                }
+                listed(listing).let { it.copy(chapters = it.chapters + ListedChapter("/2", "Two", 2f)) }
+            }
+            val refreshing = CoroutineScope(Dispatchers.Default).async { runCatching { gateway.refresh(edition) } }
+            withTimeout(10_000) { answered.await() }
+
+            val ending = CompletableDeferred<Unit>()
+            val ended = CompletableDeferred<Unit>()
+            server.ending = {
+                ending.complete(Unit)
+                ended.await()
+            }
+            if (!succeeds) fail()
+            val changing = CoroutineScope(Dispatchers.Default).async { runCatching { change(source) } }
+            withTimeout(10_000) { ending.await() }
+            // The source still ends while the earlier answer is ready to be stored.
+            released.complete(Unit)
+            val early = withTimeoutOrNull(200) { refreshing.await() }
+            ended.complete(Unit)
+
+            assertFalse(early?.isSuccess == true)
+            assertEquals(succeeds, withTimeout(10_000) { changing.await() }.isSuccess)
+            assertEquals(SourceProblem.Unavailable, (withTimeout(10_000) { refreshing.await() }.exceptionOrNull() as? SourceFailure)?.problem)
+            assertProblem(SourceProblem.Unavailable) { gateway.add(opened, allowSameTitle = true) }
+            assertProblem(SourceProblem.Unavailable) { gateway.keepForReading(opened, "/1") }
+            assertEquals(stored, db.read { it.remote.remoteChapters(edition) })
+
+            assertEquals(1, gateway.refresh(edition))
+            assertEquals(if (succeeds) keptAfterSuccess else keptAfterFailure, access.session.header(site))
+        }
+    }

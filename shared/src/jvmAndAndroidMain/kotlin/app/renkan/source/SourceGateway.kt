@@ -78,7 +78,7 @@ class SourceGateway(
     /** How often each source got another account, or may have. Guarded by [accounts]. */
     private val accountChanges = HashMap<SourceInstanceId, Int>()
 
-    private val sites = SiteSessions(secrets)
+    private val siteSessions = SiteSessions(secrets)
     private val mutableRefusals = MutableStateFlow(0L)
     private val mutableEndedSignIns = MutableStateFlow(0L)
 
@@ -260,21 +260,15 @@ class SourceGateway(
      *
      * @throws LibraryStaleStateException when the source was changed or turned off meanwhile.
      */
-    suspend fun signIn(source: SourceInstanceId, connection: Long, cookies: SiteCookies) {
-        sites.signIn(source, cookies) {
+    suspend fun signIn(source: SourceInstanceId, connection: Long, cookies: SiteCookies) = changingAccount(source) {
+        siteSessions.signIn(source, cookies) {
             if (database().read { it.remote.sourceTicket(source) }.connection != connection) throw LibraryStaleStateException("The source was changed meanwhile.")
         }
-        sessions.end { (it as SourceTicket).sourceId == source }
     }
 
     /** Forgets how the person signed in to [source] and ends what it does. */
-    suspend fun signOut(source: SourceInstanceId) {
-        try {
-            sites.signOut(source) { database().write { it.remote.endPermission(source) } }
-        } finally {
-            // What runs still has the session before, also when not all of this could be stored.
-            withContext(NonCancellable) { sessions.end { (it as SourceTicket).sourceId == source } }
-        }
+    suspend fun signOut(source: SourceInstanceId) = changingAccount(source) {
+        siteSessions.signOut(source) { database().write { it.remote.endPermission(source) } }
     }
 
     /** Whether version [extension] of [packageName] needs the Keiyoushi Runtime, beside which no source runs yet. */
@@ -389,7 +383,7 @@ class SourceGateway(
     private fun keep(session: SiteSession) {
         sessions.scope.launch {
             try {
-                sites.save(session)
+                siteSessions.save(session)
                 if (session.cookies.isEmpty) mutableEndedSignIns.update { it + 1 }
             } catch (failure: CancellationException) {
                 throw failure
@@ -431,7 +425,7 @@ class SourceGateway(
 
     private suspend fun website(source: SourceInstanceId): SourceAccess.Sites {
         val session = try {
-            sites.open(source)
+            siteSessions.open(source)
         } catch (failure: IOException) {
             throw SourceFailure(SourceProblem.SignInNeeded, cause = failure)
         }
