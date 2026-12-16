@@ -31,6 +31,7 @@ class FixtureSource : HttpSource() {
         "kept" -> said(kept.toString()).also { kept++ }
         "connect" -> said(runCatching { Socket("127.0.0.1", port()).close() }.exceptionOrNull()?.javaClass?.name ?: "connected")
         "die" -> { Process.killProcess(Process.myPid()); error("unreachable") }
+        "reach, then spin" -> { client.newCall(okhttp3.Request.Builder().url("$baseUrl/spinning").build()).execute().close(); while (true) Thread.yield(); error("unreachable") }
         "spin" -> { while (true) Thread.yield(); error("unreachable") }
         "hoard" -> said("${List(HOARDED) { client.newCall(okhttp3.Request.Builder().url("$baseUrl/large").build()).execute() }.also { unread = it }.size}")
         "filters" -> said(filters.joinToString { filter -> (filter as? Filter.Group<*>)?.state?.joinToString { "${(it as Filter<*>).name}=${it.state}" } ?: "${filter.name}=${filter.state}" })

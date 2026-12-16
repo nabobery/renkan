@@ -44,6 +44,7 @@ import app.renkan.source.FilterStep
 import app.renkan.source.FilterValue
 import app.renkan.source.IncludeRule
 import app.renkan.source.ListedTitle
+import app.renkan.source.MAX_SEARCH_TEXT
 import app.renkan.source.OpenedTitle
 import app.renkan.source.SearchedSource
 import app.renkan.source.SourceAbilities
@@ -469,6 +470,15 @@ class SourcesScreenTest {
     ) {
         onNodeWithText("/unnamed").assertExists()
         onNodeWithText("Add another “/unnamed”?").assertIsDisplayed()
+    }
+
+    @Test
+    fun longerSearchTextThanASourceTakesIsCutAsItIsTyped() = test(
+        SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id)),
+    ) { sources ->
+        onNode(hasSetTextAction()).performTextInput("a".repeat(MAX_SEARCH_TEXT + 1))
+        onNode(hasSetTextAction()).performImeAction()
+        assertEquals("list ${SourceQuery.Search("a".repeat(MAX_SEARCH_TEXT))}", sources.calls.last())
     }
 
     @Test

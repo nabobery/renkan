@@ -35,8 +35,10 @@ import app.renkan.source.explanation
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
@@ -44,6 +46,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -241,6 +244,37 @@ class SourceReadingTest {
     }
 
     @Test
+    fun chapterWhoseOpeningIsGivenUpWhileItIsLookedUpStaysClosed() = sourceTest {
+        val app = app()
+        val chapter = app.gateway.keepForReading(app.gateway.chapters(app.addSource(secrets), title), "/1")
+        val database = app.library.openDatabase()
+        val held = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val writing = app.scope.launch(Dispatchers.IO) {
+            database.write {
+                held.complete(Unit)
+                release.await()
+            }
+        }
+        try {
+            withTimeout(20_000) { held.await() }
+            // Runs until it waits for the database.
+            val opening = app.scope.launch(start = CoroutineStart.UNDISPATCHED) { app.library.openWhileWanted(chapter) }
+            opening.cancel()
+            release.countDown()
+            withTimeout(20_000) { opening.join() }
+        } finally {
+            release.countDown()
+        }
+        writing.join()
+        assertNull(app.library.reader.value)
+        assertNull(app.library.state.value.unlisted)
+
+        app.library.openWhileWanted(chapter)
+        assertEquals(chapter, app.library.reader.value?.chapterId)
+    }
+
+    @Test
     fun chapterIsCompletedOnlyByReadingEveryPageOfItsSource() = sourceTest {
         val app = app()
         val (_, two) = app.addedChapters(app.addSource(secrets))
@@ -248,12 +282,7 @@ class SourceReadingTest {
         reader.drawn()
         reader.scrollBy(10_000f)
         reader.settle()
-        withTimeout(20_000) {
-            reader.view.first { view ->
-                (view as? ReaderView.Showing)?.let { reader.drawn(it.frame) }
-                app.library.openDatabase().read { it.readingProgress(two.id) }.completed
-            }
-        }
+        assertTrue(reader.drawFramesUntil { app.progress(two.id).completed }, "The chapter was not completed.")
     }
 
     @Test
@@ -451,7 +480,13 @@ class SourceReadingTest {
         val (one) = app.addedChapters(app.addSource(secrets))
         val reader = app.open(one.id)
         reader.drawn()
+        reader.scrollBy(900f)
+        reader.settle()
         app.library.closeChapter()
+        // Its place is on the second page, which stays the same.
+        val second = app.library.openDatabase().read { it.manifestRevisions(one.id) }.single().pages[1].id
+        app.state { it.history.isNotEmpty() }
+        assertEquals(second, app.progress(one.id).position?.anchor?.pageId)
         colours = colours + ("/1" to listOf(7, 2, 3, 8))
 
         val changed = app.open(one.id)

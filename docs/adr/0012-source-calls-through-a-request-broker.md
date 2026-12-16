@@ -43,8 +43,10 @@ Android reuses one process for an isolated service, so two sources, or a source 
 - Compare every later image with that digest. The first digest is a point of comparison. It does not prove that the server sent the right page, or that this device can draw it: as with an archive, an image can pass the checks and still fail to decode. Should the server replace such an image, **Use new pages** accepts the new one.
 - When an image or the number of pages differs, show nothing of it and say so. Only the person can choose **Use new pages**, which appends a revision and starts the chapter again from its first page.
 - Open a known chapter without asking the source, so its place, marks and number of pages are there offline. Images are not kept, so each page then says why it cannot be shown and can be tried again.
-- Ask for the pages around the view and for those the person retries, and for no others. [ADR 0006](0006-reading-progress-generations-and-completion.md) says how such a chapter is completed or marked read.
-- Use one permission, as ADR 0011 describes it, for all of one opening. Turning the source off or replacing its extension ends it, and the chapter must be opened again.
+- Ask for the pages around the view and for those the person retries, and for no others. **Retry** asks again for the pages that failed, keeps those that were read, and asks for no skipped one.
+- Never ask a source for a page just to complete a chapter, also after it was resumed. For these chapters this replaces the part of item 4 of [ADR 0006](0006-reading-progress-generations-and-completion.md) that checks skipped pages at the end. The rest of that item stands, so such a chapter is completed only when every page was read and decoded in one visit.
+- When the person stays at the end of such a chapter and a page failed or was not read in this visit, offer **Mark as read** over the pages without holding up reading. The person can dismiss the offer, since it covers part of the last page, and it stays away until they leave the end and reach it again. It records what marking the chapter in the library records, against the revision and generation the reader opened. It works for a title that was only browsed or was removed, which stays out of the library. Opening, restoring or resizing at the end offers nothing.
+- Use one permission, as ADR 0011 describes it, and one key for all of one opening. Turning the source off, replacing its extension or changing its key ends it, and what arrives after that is not stored. **Retry** opens the chapter again.
 
 ## Consequences
 
@@ -53,6 +55,8 @@ A person can browse and search their own Komga server, read a title before or af
 An extension can still send what it knows, such as search text and what is being read, to the server the person set, and nowhere else. It can also show anything as a title or a page.
 
 Switching between two sources, or trying an extension while reading, starts a process each time. A slow call of one source delays the other.
+
+A chapter from a source that is read over two visits stays unread until the person marks it, because evidence from the earlier visit is not kept. Jumping to its last page costs only the pages around it, whatever the chapter's length.
 
 Pages cannot be read offline. Covers, filters, sources that need a web page to sign in, servers that keep images on another host, and requests over WebSocket do not work.
 
