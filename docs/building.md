@@ -147,9 +147,9 @@ On Android, **Extension repositories** in the library's top bar lists the reposi
 - **Install** downloads an extension of at most 4 MiB and checks its signature, name and version against the repository's list. Renkan then shows the signing key and asks you to approve it. If the file is on another server, Renkan names that server and asks first.
 - Renkan first tries an approved version in a separate process that cannot reach your library, files or network. The version becomes active only if it starts within 30 seconds. **Cancel installation** stops the download or the trial.
 - An extension must be signed with APK signature scheme 2, alone or with later schemes, so that the signature covers the whole file. It may expand to at most 32 MiB.
-- Most published extensions need an extension library that Renkan does not provide yet. Renkan reports them as incompatible.
+- Renkan provides version 1.6 of the library extensions are built against. One that needs a part Renkan does not have is reported as incompatible.
 - **Update** appears when the repository lists a newer version. If the update fails, the installed version stays as it was.
-- If Renkan stops during a trial, it says so on the next start and does not try that version again unless you ask. If the file of the active version is damaged, Renkan goes back to the version before it, if it has one it can still use. Otherwise it asks you to install the extension again.
+- If Renkan stops during a trial, it says so on the next start and does not try that version again unless you ask. It doesn't report an interrupted check of the installed Keiyoushi Runtime, because the Runtime may only have run beside an extension. If the file of the active version is damaged, Renkan goes back to the version before it, if it has one it can still use. Otherwise it asks you to install the extension again.
 - **Your extensions**, below the repositories, also lists extensions no repository offers any more. **Remove extension** stops Renkan using one. Renkan deletes the files of every version it kept on its next start.
 
 Extensions are Renkan's own copies. They do not appear among the apps in Android's settings.

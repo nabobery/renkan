@@ -1,5 +1,9 @@
 package app.renkan.activation
 
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteDriver
+import androidx.sqlite.SQLiteStatement
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import app.renkan.catalog.CatalogAddress
 import app.renkan.catalog.CatalogFixtures
 import app.renkan.catalog.CatalogFixtures.extension
@@ -15,7 +19,9 @@ import app.renkan.catalog.SourceId
 import app.renkan.catalog.gzip
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.RepositoryId
+import app.renkan.library.storage.SqlActivationReader
 import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.useThenClose
 import app.renkan.library.storage.withLibrary
 import java.io.IOException
 import java.nio.file.Files
@@ -40,10 +46,8 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
@@ -185,7 +189,13 @@ class ExtensionControllerTest {
     }
 
     /** Runs [body] with production controllers over [path] as one run of the app would, and closes them. */
-    private suspend fun app(path: String, network: Network = Network(), trial: Trial = Trial(), body: suspend App.() -> Unit) = withLibrary(path) { db ->
+    private suspend fun app(
+        path: String,
+        network: Network = Network(),
+        trial: Trial = Trial(),
+        driver: SQLiteDriver = BundledSQLiteDriver(),
+        body: suspend App.() -> Unit,
+    ) = LibraryDatabase.open(path, driver).useThenClose { db ->
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val fetcher = RepositoryFetcher(network)
         val repositories = RepositoryController({ db }, scope, fetcher)
@@ -938,26 +948,36 @@ class ExtensionControllerTest {
 
     @Test
     fun anActivationEndsTheTrialOfTheRuntimeInTheSameTransaction() = libraryTest { path ->
-        app(path) {
+        val driver = CommitWatchingDriver()
+        app(path, driver = driver) {
             val runtimeId = addRepository(runtimeIndex)
             val id = addRepository(index)
             install(runtimeId, RuntimePackage.NAME)
-            val working = trial.answer
-            coroutineScope {
-                val seen = CompletableDeferred<ActivationRecord>()
-                trial.answer = { ran ->
-                    // Transactions take turns, so one of these reads waits for its turn right after the activation.
-                    repeat(4) {
-                        launch(Dispatchers.Default) {
-                            while (!seen.isCompleted) {
-                                db.read { if (it.activation.record(dependent).active != null) seen.complete(it.activation.record(RuntimePackage.NAME)) }
-                            }
-                        }
+            val activated = ConcurrentLinkedQueue<ActivationRecord>()
+            driver.committed = { connection ->
+                val stored = SqlActivationReader(connection) {}
+                if (stored.record(dependent).active != null) activated += stored.record(RuntimePackage.NAME)
+            }
+            install(id, dependent)
+            assertEquals(ActivationRecord(active = version(runtimeId, 1, RuntimePackage.NAME)), activated.first())
+        }
+    }
+
+    /** Calls [committed] right after each commit, before anything else can use the library. */
+    private class CommitWatchingDriver : SQLiteDriver {
+        @Volatile
+        var committed: (SQLiteConnection) -> Unit = {}
+
+        override fun open(fileName: String): SQLiteConnection {
+            val connection = BundledSQLiteDriver().open(fileName)
+            return object : SQLiteConnection by connection {
+                override fun prepare(sql: String): SQLiteStatement {
+                    val statement = connection.prepare(sql)
+                    if (sql != "COMMIT") return statement
+                    return object : SQLiteStatement by statement {
+                        override fun step(): Boolean = statement.step().also { committed(connection) }
                     }
-                    working(ran)
                 }
-                install(id, dependent)
-                assertEquals(ActivationRecord(active = version(runtimeId, 1, RuntimePackage.NAME)), withTimeout(30.seconds) { seen.await() })
             }
         }
     }

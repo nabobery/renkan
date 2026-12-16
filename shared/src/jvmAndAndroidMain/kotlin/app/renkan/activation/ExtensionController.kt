@@ -176,8 +176,11 @@ class ExtensionController internal constructor(
     }
 
     override fun check(packageName: String) {
-        val active = synchronized(lock) { records[packageName]?.active?.takeIf { it.standing(enabled, damaged) == Standing.Usable } } ?: return
-        begin(packageName, active.repositoryId ?: return, ExtensionStep.Checking) { recheck(it, active) }
+        synchronized(lock) {
+            val active = records[packageName]?.active?.takeIf { it.standing(enabled, damaged) == Standing.Usable } ?: return
+            if (!ready || packageName in tasks) return
+            task(packageName, active.repositoryId, ExtensionStep.Checking) { recheck(it, active) }
+        }.start()
     }
 
     override fun cancel(packageName: String) {

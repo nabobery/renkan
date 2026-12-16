@@ -219,6 +219,10 @@ class ExtensionControlsTest {
         assertShown("Version code 21 stays installed, but failed the check. Its sources aren't the ones the repository lists: 1 source missing, 2 sources not listed.")
         extensions.show(ExtensionStatus("app.Alpha", active = version(20), problem = ExtensionProblem.TrialFailed(21, TrialOutcome.RuntimeFailed(TrialOutcome.TimedOut))))
         assertShown("Version code 21 wasn't installed. The Keiyoushi Runtime it uses failed first. It didn't respond in time.")
+        for (standing in listOf(Standing.Damaged, Standing.Revoked)) {
+            extensions.show(ExtensionStatus("app.Alpha", active = version(21), standing = standing, problem = ExtensionProblem.TrialFailed(21, TrialOutcome.Died)))
+            assertShown("Version code 21 wasn't installed. It ended unexpectedly.")
+        }
         extensions.show(ExtensionStatus("app.Alpha", active = version(21), standing = Standing.TurnedOff))
         waitForIdle()
         assertAbsent("Check now")
@@ -232,7 +236,7 @@ class ExtensionControlsTest {
             extensions.show(ExtensionStatus("app.Alpha", active = version(21), sources = sources))
             assertShown("Sources: Alpha (en), Alpha (es), Alpha (all), Alpha (de), Alpha (fr) and 2 more")
             repositories.state.value = repositories.state.value.copy(choices = ContentChoices(languages = setOf("en", "es")))
-            assertShown("Sources in your languages: Alpha (en), Alpha (es)")
+            onNodeWithText("Sources in your languages: Alpha (en), Alpha (es)").performScrollTo().assertIsDisplayed()
             extensions.show(ExtensionStatus("app.Alpha", active = version(21), sources = sources.drop(2)))
             assertShown("None of its 5 sources is in a language you chose.")
         }

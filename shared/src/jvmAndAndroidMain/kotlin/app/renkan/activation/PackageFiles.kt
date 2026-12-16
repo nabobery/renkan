@@ -51,7 +51,7 @@ class PackageFiles(private val directory: Path, val maxBytes: Int) {
                 }
                 if (stored == null) {
                     val file = fileFor(digest)
-                    delete(file)
+                    allowReplacing(file)
                     Files.move(copy, file, ATOMIC_MOVE)
                 }
                 // Also for a file that was there, because an earlier call may have failed right here.
@@ -88,10 +88,14 @@ class PackageFiles(private val directory: Path, val maxBytes: Int) {
 
     private fun fileFor(digest: Sha256): Path = directory.resolve("${digest.hex}.apk")
 
-    /** Windows refuses to delete a read-only file. */
     private fun delete(file: Path) {
-        if (Files.isRegularFile(file, NOFOLLOW_LINKS)) file.toFile().setWritable(true)
+        allowReplacing(file)
         Files.deleteIfExists(file)
+    }
+
+    /** Windows refuses to delete or replace a read-only file. */
+    private fun allowReplacing(file: Path) {
+        if (Files.isRegularFile(file, NOFOLLOW_LINKS)) file.toFile().setWritable(true)
     }
 
     /** Makes the new name survive power loss. Windows refuses to open a directory, so there it is skipped. */
