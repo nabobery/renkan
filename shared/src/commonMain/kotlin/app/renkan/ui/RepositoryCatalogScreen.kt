@@ -100,7 +100,7 @@ internal fun RepositoryCatalogScreen(
                 expanded,
                 controls = { extension ->
                     if (extensions != null && installed != null && installed.unreadyExplanation() == null) {
-                        ExtensionControls(installed.of(extension.packageName), extensions, extension.packageName, offer = id to extension)
+                        ExtensionControls(installed.of(extension.packageName), extensions, extension.packageName, state.choices, offer = id to extension)
                     }
                 },
             ) { expanded = expanded.toggled(it) }

@@ -1,10 +1,13 @@
 package app.renkan.activation
 
+import app.renkan.catalog.CatalogPackage
 import app.renkan.catalog.HttpCatalogTransport
 import app.renkan.catalog.RepositoriesState
 import app.renkan.catalog.RepositoryFetcher
 import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.LibraryReader
 import app.renkan.library.storage.LibraryStaleStateException
+import app.renkan.library.storage.LibraryWriter
 import app.renkan.library.storage.RefreshProblem
 import app.renkan.library.storage.RepositoryId
 import app.renkan.library.storage.RepositoryRecord
@@ -31,10 +34,16 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
+/** The code of a checked package: its [file] and the classes to start it with. */
+data class PackageCode(val file: Path, val entryClasses: List<String>)
+
 /** Runs a package's code where it can reach nothing of Renkan's. */
 fun interface PackageTrial {
-    /** Starts [entryClasses] of [file] once. Returning or being cancelled ends whatever still runs of it. */
-    suspend fun run(file: Path, entryClasses: List<String>): TrialOutcome
+    /**
+     * Starts [tried] once and creates its sources, after starting [runtime] in the same place when
+     * there is one. Returning or being cancelled ends whatever still runs of both.
+     */
+    suspend fun run(tried: PackageCode, runtime: PackageCode?): TrialReport
 }
 
 /**
@@ -46,7 +55,9 @@ fun interface PackageTrial {
  *
  * Each package has at most one task. Its trial is recorded before any of its code runs and judged in
  * another transaction afterwards, which checks that the repository still allows it. Turning off or
- * removing a repository stops its tasks. Questions and problems live only as long as this controller.
+ * removing a repository stops its tasks. An extension that uses the Runtime runs together with the
+ * active one. A trial is recorded for both, so whatever ends the use of either ends what runs. Questions, problems and what the code was seen
+ * to do live only as long as this controller.
  *
  * [database] returns the library's one open database. Close this controller before the library.
  */
@@ -56,7 +67,7 @@ class ExtensionController internal constructor(
     private val scope: CoroutineScope,
     private val files: PackageFiles,
     fetcher: RepositoryFetcher,
-    inspector: PackageInspector,
+    private val inspector: PackageInspector,
     private val trial: PackageTrial,
 ) : Extensions {
 
@@ -98,6 +109,14 @@ class ExtensionController internal constructor(
     private val tasks = HashMap<String, Task>()
     private val asked = HashMap<String, Asked>()
     private val problems = HashMap<String, ExtensionProblem>()
+    private var runtimeOffers = emptyList<RuntimeOffer>()
+    private val usingRuntime = HashSet<Sha256>()
+
+    /** What the last run of the stored versions showed, by the digest of their file. */
+    private val runs = HashMap<Sha256, Run>()
+
+    /** The version of each package that was tried last and did not become active. */
+    private val failed = HashMap<String, Sha256>()
     private var ready = false
 
     /** Held from reading the versions until showing them, so what is shown never goes back to an earlier read. */
@@ -106,9 +125,17 @@ class ExtensionController internal constructor(
     private class Task(val packageName: String, val repositoryId: RepositoryId?, var step: ExtensionStep) {
         lateinit var job: Job
 
-        /** What its code runs under, from when that is stored until the code ended. */
-        var probing: PackageApproval? = null
+        /** What runs, from when that is stored until it ended: the version, and the Runtime beside it. */
+        var probing = emptyList<PackageApproval>()
     }
+
+    private class Run(val report: TrialReport, val runtime: Sha256?)
+
+    /** The active Runtime, its code and the number of the catalog its repository had published then. */
+    private class UsableRuntime(val version: PackageApproval, val code: PackageCode, val snapshot: Long)
+
+    /** What was read of the library at one moment. */
+    private class Stored(val records: Map<String, ActivationRecord>, val repositories: List<RepositoryRecord>, val runtimeOffers: List<RuntimeOffer>)
 
     /** [question] is about the catalog published as [snapshot]. [checked] is what an approval would try. */
     private class Asked(val question: ExtensionQuestion, val snapshot: Long, val checked: CandidateLoad.Checked? = null)
@@ -148,11 +175,19 @@ class ExtensionController internal constructor(
         }
     }
 
+    override fun check(packageName: String) {
+        synchronized(lock) {
+            val active = records[packageName]?.active?.takeIf { it.standing(enabled, damaged) == Standing.Usable } ?: return
+            if (!ready || packageName in tasks) return
+            task(packageName, active.repositoryId, ExtensionStep.Checking) { recheck(it, active) }
+        }.start()
+    }
+
     override fun cancel(packageName: String) {
         synchronized(lock) {
             tasks[packageName]?.takeIf { it.step != ExtensionStep.Removing }?.job?.cancel()
             asked -= packageName
-            problems -= packageName
+            forgetProblem(packageName)
             render()
         }
     }
@@ -183,25 +218,37 @@ class ExtensionController internal constructor(
         try {
             val db = database()
             val stored = db.read { it.activation.records() }.values.flatMap { it.digests }.toSet()
-            val broken = stored.filterTo(HashSet()) { files.find(it) == null }
-            val (found, repositories) = db.write { it.activation.recover(broken) to it.catalog.repositories() }
+            val unreadable = HashSet<Sha256>()
+            val broken = stored.filterTo(HashSet()) {
+                try {
+                    files.find(it) == null
+                } catch (_: IOException) {
+                    // It may be whole, so its version is kept and only not used until the next start.
+                    unreadable += it
+                    false
+                }
+            }
+            val (found, afterwards) = db.write { it.activation.recover(broken, unreadable) to it.stored() }
             try {
                 files.keepOnly(found.values.flatMapTo(HashSet()) { it.record.digests })
             } catch (_: IOException) {
                 // What could not be deleted only takes up space. The next start tries again.
             }
+            val active = found.values.mapNotNull { it.record.active?.digest }.filter { it !in broken && it !in unreadable && usesRuntime(it) }
             synchronized(lock) {
-                damaged = broken
+                damaged = broken + unreadable
+                usingRuntime += active
                 for ((packageName, recovery) in found) {
                     val outcome = recovery.outcome
                     if (outcome is RecoveryOutcome.Restored) {
                         problems[packageName] = ExtensionProblem.Restored(outcome.damaged.versionCode)
-                    } else if (recovery.interrupted != null) {
+                    } else if (recovery.interrupted != null && !(packageName == RuntimePackage.NAME && recovery.interrupted == recovery.record.active)) {
+                        // The active Runtime mostly runs beside an extension, whose trial it was then.
                         problems[packageName] = ExtensionProblem.Interrupted(recovery.interrupted.versionCode)
                     }
                 }
                 ready = true
-                show(found.mapValues { it.value.record }, repositories)
+                show(afterwards)
             }
             return true
         } catch (failure: CancellationException) {
@@ -225,7 +272,7 @@ class ExtensionController internal constructor(
         task.job = scope.launch(work, start = CoroutineStart.LAZY) { perform(task, run) }
         tasks[packageName] = task
         asked -= packageName
-        problems -= packageName
+        forgetProblem(packageName)
         render()
         task.job.invokeOnCompletion {
             synchronized(lock) {
@@ -271,38 +318,140 @@ class ExtensionController internal constructor(
         }
     }
 
-    /** Tries [checked] under [approval] and makes it active when it started. One package is tried at a time. */
+    /** Tries [checked] under [approval] and makes it active when it started with the sources its repository lists. */
     private suspend fun attempt(task: Task, checked: CandidateLoad.Checked, approval: PackageApproval) {
         update(task) { task.step = ExtensionStep.Trying }
         val caller = currentCoroutineContext()
         trying.withLock {
             val file = files.find(approval.digest) ?: return report(task, ExtensionProblem.NotDownloaded(RefreshProblem.NotStored))
             synchronized(lock) { damaged = damaged - approval.digest }
-            val db = database()
-            try {
-                db.write { writer ->
-                    // No other trial runs now, so one that is still recorded could not be cleared when it ended.
-                    writer.activation.record(task.packageName).probing?.let(writer.activation::abandonProbe)
-                    writer.activation.startProbe(approval, checked.snapshot)
-                }
-                synchronized(lock) { task.probing = approval }
-                val outcome = trial.run(file, checked.candidate.inspected.entryClasses)
-                synchronized(lock) { task.probing = null }
-                if (outcome != TrialOutcome.Started) return report(task, ExtensionProblem.TrialFailed(approval.versionCode, outcome))
-                db.write {
-                    it.activation.activate(approval)
-                    caller.ensureActive()
-                }
-            } finally {
-                // Does nothing once the version is active.
-                withContext(NonCancellable) { db.write { it.activation.abandonProbe(approval) } }
+            probe(task, approval, checked.candidate.inspected, file, checked.candidate.listed, checked.snapshot) {
+                it.activation.activate(approval)
+                caller.ensureActive()
             }
         }
     }
 
+    /** Runs [active] again. Only a listing of the same version says which sources it should have. */
+    private suspend fun recheck(task: Task, active: PackageApproval) {
+        trying.withLock {
+            val inspected = inspect(active.digest)
+            val file = files.find(active.digest)
+            if (inspected == null || file == null) return update(task) { damaged = damaged + active.digest }
+            val repositoryId = checkNotNull(active.repositoryId)
+            val (snapshot, catalog) = database().read {
+                // What is shown can be older, when it could not be read again after an update.
+                if (it.activation.record(active.packageName).active != active) throw LibraryStaleStateException("Another version became active meanwhile.")
+                it.catalog.repository(repositoryId)?.snapshot to it.catalog.catalog(repositoryId)
+            }
+            val listed = catalog?.packages?.firstOrNull { it.packageName == active.packageName && it.versionCode == active.versionCode }
+            probe(task, active, inspected, file, listed, snapshot ?: throw LibraryStaleStateException("The repository was removed.")) {}
+        }
+    }
+
+    /**
+     * Runs [version] while that is recorded, judges it, and calls [accept] in the transaction that
+     * follows a success. [listed] is from the catalog its repository published as [snapshot]. One
+     * package runs at a time, so this is called while holding [trying].
+     */
+    private suspend fun probe(
+        task: Task,
+        version: PackageApproval,
+        inspected: InspectedPackage,
+        file: Path,
+        listed: CatalogPackage?,
+        snapshot: Long,
+        accept: (LibraryWriter) -> Unit,
+    ) {
+        if (inspected.usesRuntime) synchronized(lock) { usingRuntime += version.digest }
+        val runtime = if (inspected.usesRuntime) usableRuntime() else null
+        val running = listOfNotNull(version, runtime?.version)
+        val db = database()
+        try {
+            db.write { writer ->
+                // No other trial runs now, so one that is still recorded could not be cleared when it ended.
+                running.forEach { code -> writer.activation.record(code.packageName).probing?.let(writer.activation::abandonProbe) }
+                writer.activation.startProbe(version, snapshot)
+                if (runtime != null) {
+                    if (writer.activation.record(RuntimePackage.NAME).active != runtime.version) throw LibraryStaleStateException("The Runtime changed meanwhile.")
+                    writer.activation.startProbe(runtime.version, runtime.snapshot)
+                }
+            }
+            synchronized(lock) { task.probing = running }
+            // Whatever ended a trial before this was noted would not stop the task.
+            db.read { it.requireRecorded(running) }
+            val report = trial.run(PackageCode(file, inspected.entryClasses), runtime?.code)
+            synchronized(lock) { task.probing = emptyList() }
+            val problem = problemOf(version, report, listed)
+            db.write { writer ->
+                writer.requireRecorded(running)
+                if (problem == null) accept(writer)
+                // Together with the result, so ending here leaves no trial that counts as interrupted.
+                running.forEach(writer.activation::abandonProbe)
+            }
+            val run = Run(report, runtime?.version?.digest)
+            if (problem == null) {
+                synchronized(lock) { runs[version.digest] = run }
+            } else {
+                update(task) {
+                    problems[task.packageName] = problem
+                    failed[task.packageName] = version.digest
+                    runs[version.digest] = run
+                }
+            }
+        } finally {
+            // Does nothing once the trial was judged.
+            withContext(NonCancellable) { db.write { writer -> running.forEach(writer.activation::abandonProbe) } }
+        }
+    }
+
+    /** Turning off or removing the repository of one of [running] ends its trial for good, also when the repository is on again. */
+    private fun LibraryReader.requireRecorded(running: List<PackageApproval>) {
+        if (running.any { activation.record(it.packageName).probing != it }) throw LibraryStaleStateException("The trial has ended.")
+    }
+
+    private fun problemOf(version: PackageApproval, report: TrialReport, listed: CatalogPackage?): ExtensionProblem? {
+        val outcome = report.outcome
+        if (outcome !is TrialOutcome.Started) return ExtensionProblem.TrialFailed(version.versionCode, outcome)
+        if (version.packageName == RuntimePackage.NAME) return if (report.modules.isEmpty()) ExtensionProblem.NoModules(version.versionCode) else null
+        val differences = listed?.differencesFrom(outcome.sources).orEmpty()
+        return if (differences.isEmpty()) null else ExtensionProblem.SourcesDiffer(version.versionCode, differences)
+    }
+
+    /** The active Runtime, or null when there is none that may be used. */
+    private suspend fun usableRuntime(): UsableRuntime? {
+        val (active, repositories) = database().read { it.activation.record(RuntimePackage.NAME).active to it.catalog.repositories() }
+        val enabled = repositories.filter { it.enabled }.associateBy { it.id }
+        if (active == null || active.standing(enabled.keys, synchronized(lock) { damaged }) != Standing.Usable) return null
+        val file = files.find(active.digest)
+        val inspected = inspect(active.digest)
+        if (file == null || inspected == null) {
+            synchronized(lock) { damaged = damaged + active.digest }
+            return null
+        }
+        return UsableRuntime(active, PackageCode(file, inspected.entryClasses), enabled.getValue(checkNotNull(active.repositoryId)).snapshot)
+    }
+
+    /** Whether the stored version uses the Runtime. One that cannot be read says so when it runs. */
+    private suspend fun usesRuntime(digest: Sha256): Boolean = try {
+        inspect(digest)?.usesRuntime == true
+    } catch (failure: CancellationException) {
+        throw failure
+    } catch (_: Exception) {
+        false
+    }
+
+    private suspend fun inspect(digest: Sha256): InspectedPackage? = files.find(digest)?.let { inspector.inspect(it) }
+
     private fun ask(task: Task, question: Asked) = update(task) { asked[task.packageName] = question }
 
     private fun report(task: Task, problem: ExtensionProblem) = update(task) { problems[task.packageName] = problem }
+
+    /** Called under [lock]. */
+    private fun forgetProblem(packageName: String) {
+        problems -= packageName
+        failed -= packageName
+    }
 
     /** Applies [change] unless [task] was cancelled or replaced. */
     private fun update(task: Task, change: () -> Unit) {
@@ -320,9 +469,9 @@ class ExtensionController internal constructor(
      */
     private suspend fun publish() {
         listing.withLock {
-            val before = synchronized(lock) { Before(tasks.values.toList(), tasks.values.filter { it.probing != null }, asked.values.toSet()) }
-            val (stored, repositories) = try {
-                database().read { it.activation.records() to it.catalog.repositories() }
+            val before = synchronized(lock) { Before(tasks.values.toList(), tasks.values.filter { it.probing.isNotEmpty() }, asked.values.toSet()) }
+            val stored = try {
+                database().read { it.stored() }
             } catch (failure: CancellationException) {
                 throw failure
             } catch (_: Exception) {
@@ -330,19 +479,26 @@ class ExtensionController internal constructor(
             }
             synchronized(lock) {
                 // Turning a repository off deletes its trials' records, also when it is on again by now.
-                before.trials.filter { it.probing != null && stored[it.packageName]?.probing != it.probing }.forEach { it.job.cancel() }
-                val current = repositories.filter { it.enabled }.associateBy { it.id }
+                before.trials.filter { task -> task.probing.any { stored.records[it.packageName]?.probing != it } }.forEach { it.job.cancel() }
+                val current = stored.repositories.filter { it.enabled }.associateBy { it.id }
                 before.tasks.filter { it.repositoryId != null && it.repositoryId !in current }.forEach { it.job.cancel() }
                 asked.values.removeAll { it in before.asked && it.snapshot != current[it.question.repositoryId]?.snapshot }
-                show(stored, repositories)
+                show(stored)
             }
         }
     }
 
+    private fun LibraryReader.stored() = Stored(
+        activation.records(),
+        catalog.repositories(),
+        catalog.repositoriesListing(RuntimePackage.NAME).map { RuntimeOffer(it.id, it.published?.name.orEmpty()) },
+    )
+
     /** Takes over what was read. Called under [lock]. */
-    private fun show(stored: Map<String, ActivationRecord>, repositories: List<RepositoryRecord>) {
-        records = stored
-        enabled = repositories.filter { it.enabled }.mapTo(HashSet()) { it.id }
+    private fun show(stored: Stored) {
+        records = stored.records
+        runtimeOffers = stored.runtimeOffers
+        enabled = stored.repositories.filter { it.enabled }.mapTo(HashSet()) { it.id }
         render()
     }
 
@@ -354,6 +510,7 @@ class ExtensionController internal constructor(
             loaded = true,
             extensions = names.sorted().map { name ->
                 val active = records[name]?.active
+                val run = runs[active?.digest]
                 ExtensionStatus(
                     packageName = name,
                     active = active,
@@ -362,9 +519,22 @@ class ExtensionController internal constructor(
                     // A task that asks is still running for a moment, and could not be started again.
                     question = asked[name]?.question.takeIf { name !in tasks },
                     problem = problems[name],
+                    sources = (run?.report?.outcome as? TrialOutcome.Started)?.sources,
+                    modules = if (name == RuntimePackage.NAME) run?.report?.modules.orEmpty() else emptyList(),
+                    runtime = (failed[name] ?: active?.digest)?.takeIf { it in usingRuntime && name != RuntimePackage.NAME }?.let(::runtimeFor)
+                        // Only the active version can be checked again.
+                        ?.takeUnless { it == RuntimeStatus.NotTried && failed[name] != null && failed[name] != active?.digest },
                 )
             },
         )
+    }
+
+    /** Called under [lock]. */
+    private fun runtimeFor(digest: Sha256): RuntimeStatus {
+        val active = records[RuntimePackage.NAME]?.active
+        // A run that failed before it asked for anything shows nothing of the Runtime.
+        val run = runs[digest]?.takeIf { it.report.outcome is TrialOutcome.Started || it.report.lookups.isNotEmpty() }
+        return runtimeStatus(active, active?.standing(enabled, damaged) ?: Standing.Usable, runtimeOffers, run?.report, run?.runtime)
     }
 
     private companion object {

@@ -1,15 +1,18 @@
 package app.renkan.activation
 
 import app.renkan.library.access.ArchiveStaging
+import java.io.IOException
 import java.io.InputStream
 import java.nio.channels.FileChannel
 import java.nio.file.AccessDeniedException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
+import java.nio.file.attribute.BasicFileAttributes
 import java.security.DigestInputStream
 import java.security.MessageDigest
 import java.util.Locale
@@ -41,9 +44,14 @@ class PackageFiles(private val directory: Path, val maxBytes: Int) {
             FileChannel.open(copy, WRITE).use { it.force(true) }
             val digest = digestOf(copy)
             replacing.withLock {
-                if (find(digest) == null) {
+                val stored = try {
+                    find(digest)
+                } catch (_: IOException) {
+                    null
+                }
+                if (stored == null) {
                     val file = fileFor(digest)
-                    delete(file)
+                    allowReplacing(file)
                     Files.move(copy, file, ATOMIC_MOVE)
                 }
                 // Also for a file that was there, because an earlier call may have failed right here.
@@ -53,11 +61,22 @@ class PackageFiles(private val directory: Path, val maxBytes: Int) {
         }
     }
 
-    /** The read-only file with this [digest], or null when it is missing or its bytes have changed. Call just before each use. */
+    /**
+     * The read-only file with this [digest], or null when it is missing or its bytes have changed. Call just before each use.
+     *
+     * @throws IOException when the file cannot be read now, which says nothing about its bytes.
+     */
     suspend fun find(digest: Sha256): Path? = withContext(Dispatchers.IO) {
         val file = fileFor(digest)
+        val attributes = try {
+            Files.readAttributes(file, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return@withContext null
+        }
+        if (!attributes.isRegularFile) return@withContext null
         // Read-only first, so the bytes that are checked are the bytes that get used.
-        file.takeIf { Files.isRegularFile(it, NOFOLLOW_LINKS) && it.toFile().setReadOnly() && digestOf(it) == digest }
+        if (!file.toFile().setReadOnly()) throw IOException("The file cannot be protected.")
+        file.takeIf { digestOf(it) == digest }
     }
 
     /** Deletes every file but those in [digests]. Only for startup, before anything is added or in use. */
@@ -69,10 +88,14 @@ class PackageFiles(private val directory: Path, val maxBytes: Int) {
 
     private fun fileFor(digest: Sha256): Path = directory.resolve("${digest.hex}.apk")
 
-    /** Windows refuses to delete a read-only file. */
     private fun delete(file: Path) {
-        if (Files.isRegularFile(file, NOFOLLOW_LINKS)) file.toFile().setWritable(true)
+        allowReplacing(file)
         Files.deleteIfExists(file)
+    }
+
+    /** Windows refuses to delete or replace a read-only file. */
+    private fun allowReplacing(file: Path) {
+        if (Files.isRegularFile(file, NOFOLLOW_LINKS)) file.toFile().setWritable(true)
     }
 
     /** Makes the new name survive power loss. Windows refuses to open a directory, so there it is skipped. */

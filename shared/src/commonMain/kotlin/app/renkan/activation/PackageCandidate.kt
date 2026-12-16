@@ -32,6 +32,8 @@ data class InspectedPackage(
     val contentWarning: ContentWarning,
     /** The full names of the classes to start it with. */
     val entryClasses: List<String>,
+    /** Whether its code looks for the modules of a Runtime. */
+    val usesRuntime: Boolean = false,
 )
 
 /**

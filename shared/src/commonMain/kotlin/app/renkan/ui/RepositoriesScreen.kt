@@ -55,6 +55,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.renkan.activation.Extensions
 import app.renkan.activation.ExtensionsState
+import app.renkan.catalog.ContentChoices
 import app.renkan.catalog.OriginUse
 import app.renkan.catalog.RepositoryQuestion
 import app.renkan.catalog.SourceRepositories
@@ -111,7 +112,7 @@ internal fun RepositoriesScreen(
             items(state.repositories, key = { it.id.value }) { repository ->
                 RepositoryCard(repository, repositories, onOpen = { onOpen(repository.id) }, modifier = Modifier.repositoryContent())
             }
-            if (extensions != null && installed != null) yourExtensions(installed, extensions)
+            if (extensions != null && installed != null) yourExtensions(installed, extensions, state.choices)
         }
     }
     if (adding) {
@@ -126,13 +127,13 @@ internal fun RepositoriesScreen(
 }
 
 /** Every extension the person installed or is installing, also those no repository lists any more. */
-private fun LazyListScope.yourExtensions(state: ExtensionsState, extensions: Extensions) {
+private fun LazyListScope.yourExtensions(state: ExtensionsState, extensions: Extensions, choices: ContentChoices) {
     state.unreadyExplanation()?.let { item { Explanation(it) } }
     if (state.extensions.isEmpty()) return
     item {
         Text("Your extensions", Modifier.repositoryContent().semantics { heading() }, style = MaterialTheme.typography.titleLarge)
     }
-    items(state.extensions, key = { "extension:${it.packageName}" }) { ExtensionCard(it, extensions, Modifier.repositoryContent()) }
+    items(state.extensions, key = { "extension:${it.packageName}" }) { ExtensionCard(it, extensions, choices, Modifier.repositoryContent()) }
 }
 
 /** Why nothing can be installed yet, or null when it can. */

@@ -18,6 +18,9 @@ internal object PackageArchive {
     private val SIGNING_BLOCK_MAGIC = "APK Sig Block 42".encodeToByteArray()
     private const val MAX_CONTENT_BYTES = 32 * 1024 * 1024
 
+    /** Android's names for a package's code files: `classes.dex`, `classes2.dex` and so on. */
+    val CODE_FILE = Regex("""classes(\d{0,3})\.dex""")
+
     /**
      * Whether [file] has a signature of scheme 2 and expands to at most [maxContentBytes].
      *
@@ -33,6 +36,18 @@ internal object PackageArchive {
     } catch (_: IllegalArgumentException) {
         // Some versions report malformed entry names this way.
         false
+    }
+
+    /**
+     * Whether the code of [file] contains [text], which must be ASCII. [file] must have passed
+     * [mayBeParsed], which limits what this reads. Code that builds the text as it runs is not found.
+     */
+    fun codeContains(file: Path, text: String): Boolean = ZipFile(file.toFile()).use { zip ->
+        val sought = text.encodeToByteArray()
+        zip.entries().asSequence().filter { CODE_FILE.matches(it.name) }.any { entry ->
+            val code = zip.getInputStream(entry).use { it.readBytes() }
+            (0..code.size - sought.size).any { start -> sought.indices.all { code[start + it] == sought[it] } }
+        }
     }
 
     /**
