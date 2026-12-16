@@ -104,7 +104,7 @@ class RepositoryFetcherTest {
 
     @Test
     fun unusableTargetsAndEndlessRedirectsAreRefused() {
-        for (target in listOf(null, "", "http://one.example/index.pb", "https://user@one.example/", "ftp://one.example/", "::")) {
+        for (target in listOf(null, "", "http://one.example/index.pb", "https://user@one.example/", "ftp://one.example/", "https://[fe80::1%25nowhere]/", "::")) {
             assertEquals(RefreshProblem.UnusableAddress, problem(ScriptedTransport(mapOf(home to redirect(target)))), "$target")
         }
         assertEquals(RefreshProblem.UnusableAddress, problem(ScriptedTransport(mapOf(home to indexNaming("http://one.example/list.pb")))))
@@ -137,6 +137,10 @@ class RepositoryFetcherTest {
         assertEquals(RefreshProblem.InvalidIndex, problemOf(ByteArray(0)))
         assertEquals(RefreshProblem.InvalidIndex, problemOf(whole.copyOf(whole.size - 1)))
         assertEquals(RefreshProblem.TooLarge, problemOf(gzip(ByteArray(CatalogLimits().maxInflatedBytes + 1))))
+        val text = "a".repeat(CatalogLimits().maxTextBytes)
+        assertEquals(RefreshProblem.TooLarge, problemOf(gzip(CatalogFixtures.store(packages, name = text + "a"))))
+        val large = extension("app.large", (1L..CatalogLimits().maxPackageBytes / text.length).map { source(it, homeUrl = text) })
+        assertEquals(RefreshProblem.TooLarge, problemOf(gzip(CatalogFixtures.store(listOf(large)))))
         assertEquals(RefreshProblem.InvalidIndex, problem(ScriptedTransport(mapOf(home to indexNaming("list.pb"), "https://one.example/list.pb" to CatalogResponse.Body(byteArrayOf(1))))))
     }
 

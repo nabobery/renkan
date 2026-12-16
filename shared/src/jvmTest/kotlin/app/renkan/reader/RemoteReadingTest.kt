@@ -23,6 +23,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.security.MessageDigest
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -51,6 +52,10 @@ class RemoteReadingTest {
         PageReference(PageId("p$index"), index, "key-$index", index, digest, null)
     }
     private val saves = CopyOnWriteArrayList<ReadingPositionUpdate>()
+    private val marks = AtomicInteger()
+
+    /** The positions of the pages asked for, in order. */
+    private val asked = CopyOnWriteArrayList<Int>()
     private val digests = PageDigests { page, _, _ -> page.contentSha256!! }
 
     /** Pages the source refuses, by position. */
@@ -72,6 +77,7 @@ class RemoteReadingTest {
             val remote = RemotePages(
                 ChapterIndexLimits(),
                 { page ->
+                    asked += page.ordinal
                     if (page.ordinal in denied) throw IOException("The source refused the page.")
                     // Even pages state their length, so pages are kept both in memory and in files.
                     val bytes = images[page.ordinal]
@@ -81,10 +87,11 @@ class RemoteReadingTest {
             )
             LoadedChapter(
                 ChapterId("c"), 0, ManifestRevision(ManifestRevisionId("r"), ChapterId("c"), 1, pages, null), start, remote,
-                mode = ReadingMode.SinglePage, direction = ReadingDirection.RightToLeft,
+                mode = ReadingMode.SinglePage, direction = ReadingDirection.RightToLeft, fromSource = true,
             )
         },
         save = { saves += it },
+        mark = { _, _, _ -> marks.incrementAndGet() },
     ).also { it.setViewport(400, 600) }
 
     /** Waits until page [number] is the one on show, drawn or failed. */
@@ -137,25 +144,26 @@ class RemoteReadingTest {
     }
 
     @Test
-    fun chapterReopensAtItsPlaceAndDoesNotCompleteWhileAnotherPageIsRefused() = runBlocking {
-        denied = setOf(2)
+    fun chapterReopensAtItsPlaceAndLeavesPagesOfAnEarlierVisitAloneAtItsEnd() = runBlocking {
         val session = open(start = PageAnchor(PageId("p12"), 0.0))
         assertDraws(12, session.shows(13))
         assertTrue(saves.isEmpty(), "Opening saved a place.")
+        // Turning sooner could end the work of the page before this one before it asks for anything.
+        withTimeout(20_000) { while (11 !in asked) delay(5) }
 
         session.turn(forward = true)
         assertDraws(13, session.shows(14))
-        withTimeout(20_000) {
-            while ((session.view.value as ReaderView.Showing).problem == null) {
-                session.drawn((session.view.value as ReaderView.Showing).frame)
-                delay(5)
-            }
+        withTimeout(20_000) { session.view.first { it is ReaderView.Showing && it.offersReadMark } }
+        repeat(50) {
+            session.drawn((session.view.value as ReaderView.Showing).frame)
+            delay(5)
         }
-        assertTrue(saves.none { it.completed }, "The chapter completed without its refused page.")
+        assertEquals(setOf(11, 12, 13), asked.toSet())
+        assertTrue(saves.none { it.completed }, "The chapter completed without its earlier pages.")
+        assertEquals(0, marks.get())
 
-        denied = emptySet()
-        session.retry()
-        session.drawUntilCompleted()
+        session.markRead()
         session.closeAndCheckNothingIsKept()
+        assertEquals(1, marks.get())
     }
 }

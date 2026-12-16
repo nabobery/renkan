@@ -102,7 +102,12 @@ internal fun SourcesScreen(state: SourcesState, sources: Sources, onBack: () -> 
         item {
             Text("Set up a source", Modifier.repositoryContent().semantics { heading() }, style = MaterialTheme.typography.titleLarge)
         }
-        if (state.offers.isEmpty()) {
+        if (state.needingUpdate.isNotEmpty()) {
+            item {
+                val names = state.needingUpdate.joinToString(" and ")
+                Explanation("Update $names to set up its sources. The repository lists a newer version than the one you installed. Sources you already set up keep working.")
+            }
+        } else if (state.offers.isEmpty()) {
             item {
                 Explanation("Renkan can set up sources of the Komga extension. Install it from an extension repository first. Other extensions can't be used for reading yet.")
             }
@@ -218,6 +223,9 @@ private fun SignInDialog(title: String, asksAddress: Boolean, confirm: String, o
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Create an API key for Renkan in your server's account settings. Renkan keeps it on this device and adds it to requests itself, without giving it to the extension.")
+                if (!asksAddress) {
+                    Text("Use a key of the same account. What you added and read belongs to it, so set up another of the extension's sources for another account.")
+                }
                 if (asksAddress) {
                     OutlinedTextField(
                         value = address,

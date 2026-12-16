@@ -218,6 +218,20 @@ class SourcesScreenTest {
     }
 
     @Test
+    fun outdatedExtensionAsksForItsUpdateInsteadOfAnInstall() = test(SourcesState(loaded = true, needingUpdate = listOf("Komga"))) {
+        onNodeWithText("Update Komga", substring = true).assertIsDisplayed()
+        onAllNodesWithText("Install it from an extension repository first", substring = true).assertCountEquals(0)
+    }
+
+    @Test
+    fun changingAKeySaysThatAnotherAccountNeedsItsOwnSource() = test(SourcesState(loaded = true, sources = listOf(ready))) {
+        onNodeWithText("Change key").performClick()
+        onNodeWithText("another account", substring = true).assertIsDisplayed()
+        onNodeWithText("Cancel").performClick()
+        onAllNodesWithText("another account", substring = true).assertCountEquals(0)
+    }
+
+    @Test
     fun sourceThatCannotBeUsedSaysWhyAndAnotherExtensionIsUsedOnlyOnceConfirmed() {
         val other = SourceStanding.OtherExtension(origin, "https://new.example/index.pb", "https://old.example/index.pb")
         test(SourcesState(loaded = true, sources = listOf(ready.copy(standing = other)))) { sources ->

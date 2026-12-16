@@ -106,6 +106,8 @@ data class SourcesState(
     val loaded: Boolean = false,
     val sources: List<ConfiguredSource> = emptyList(),
     val offers: List<SourceOffer> = emptyList(),
+    /** Installed extensions, by name, whose repository lists a newer version. They offer nothing until updated. */
+    val needingUpdate: List<String> = emptyList(),
     val browsing: Browsing? = null,
     val notice: String? = null,
 )

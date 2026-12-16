@@ -82,6 +82,7 @@ class CatalogDecoderTest {
         assertEquals("007", catalog.packages.single().packageName)
         assertEquals("007", catalog.packages.single().versionName)
         assertEquals("007", source.name)
+        assertEquals("pt-BR", source.language)
         assertEquals(" 日本語 😀 ", source.message)
         assertEquals("7", source.id.toString())
     }

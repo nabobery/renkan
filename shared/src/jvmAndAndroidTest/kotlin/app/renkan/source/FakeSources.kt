@@ -18,6 +18,9 @@ internal class ScriptedServer {
     @Volatile var image: suspend (SourcePage) -> ByteArray = { ByteArray(0) }
     @Volatile var abilities: suspend () -> SourceAbilities = { SourceAbilities(latest = true, filters = emptyList()) }
     @Volatile var cover: suspend (String) -> ByteArray = { ByteArray(0) }
+
+    /** Runs while a source ends, when it answers nothing more. */
+    @Volatile var ending: suspend () -> Unit = {}
 }
 
 /** Runs scripted sources in place of isolated ones and fails when two run at once. */
@@ -64,6 +67,7 @@ internal class FakeRunner(private val server: (SourceStart) -> ScriptedServer = 
             } finally {
                 ending.complete(Unit)
             }
+            server.ending()
         }
     }
 }

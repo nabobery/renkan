@@ -20,9 +20,18 @@ class PackageManifest(
         return InspectedPackage(packageName, versionCode, extensionLibrary(), signers, digest, contentWarning(), entryClasses)
     }
 
-    /** One entry names every class, and leaves out the package name of those that start with a dot. */
-    private fun entryClasses(): List<String> =
-        (metadata[SOURCE_CLASS] as? String).orEmpty().split(';').map { it.trim() }.filter { it.isNotEmpty() }.map { if (it.startsWith('.')) packageName + it else it }
+    /**
+     * One entry names every class, and leaves out the package name of those that start with a dot.
+     * Empty when the full names together are longer than [MAX_ENTRY_CLASS_CHARACTERS].
+     */
+    private fun entryClasses(): List<String> {
+        val declared = metadata[SOURCE_CLASS] as? String ?: return emptyList()
+        if (declared.length > MAX_ENTRY_CLASS_CHARACTERS) return emptyList()
+        val names = declared.split(';').map { it.trim() }.filter { it.isNotEmpty() }
+        val characters = names.sumOf { it.length.toLong() + if (it.startsWith('.')) packageName.length else 0 }
+        if (characters > MAX_ENTRY_CLASS_CHARACTERS) return emptyList()
+        return names.map { if (it.startsWith('.')) packageName + it else it }
+    }
 
     /** Older packages name their library only as the start of their version name. */
     private fun extensionLibrary(): String? = when {
@@ -46,5 +55,8 @@ class PackageManifest(
         const val LIBRARY = "tachiyomix.extensionLib"
         const val WARNING = "tachiyomix.contentWarning"
         const val OLDER_WARNING = "tachiyomi.extension.nsfw"
+
+        /** Far above what published extensions declare, and small enough to hand to another process. */
+        const val MAX_ENTRY_CLASS_CHARACTERS = 64 * 1024
     }
 }
