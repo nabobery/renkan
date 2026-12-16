@@ -179,7 +179,7 @@ private fun ExtensionQuestionCard(question: ExtensionQuestion, packageName: Stri
 }
 
 private fun ExtensionQuestion.text(): String = when (this) {
-    is ExtensionQuestion.ContactOrigin -> originQuestion("The repository", use, origin)
+    is ExtensionQuestion.ContactOrigin -> originQuestion(repositoryName.ifBlank { "The repository" }, use, origin)
     is ExtensionQuestion.Approve -> buildString {
         append("Approve ${listed.name.ifBlank { listed.packageName }} ${listed.versionName} from ${repositoryName.ifBlank { "this repository" }}?\n\n")
         reasons.forEach { append(it.explanation()).append('\n') }

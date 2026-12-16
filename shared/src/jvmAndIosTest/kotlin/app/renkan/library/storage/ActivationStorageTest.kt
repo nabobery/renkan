@@ -103,6 +103,29 @@ class ActivationStorageTest {
     }
 
     @Test
+    fun staleWriteRollsBackEvenWhenItsBlockGoesOn() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val id = db.write { it.addRepository() }
+            db.write { it.activation.startProbe(version(id, 20), snapshot = 1) }
+            val writes = mapOf<String, (ActivationWriter) -> Unit>(
+                "start against another catalog" to { it.startProbe(version(id, 5, "app.example.two"), snapshot = 2) },
+                "start a second trial" to { it.startProbe(version(id, 21), snapshot = 1) },
+                "activate for a missing repository" to { it.activate(version(null, 20)) },
+                "activate what is not tried" to { it.activate(version(id, 21)) },
+            )
+            for ((case, write) in writes) {
+                assertFailsWith<LibraryStaleStateException>(case) {
+                    db.write { writer ->
+                        writer.activation.startProbe(version(id, 1, "app.example.three"), snapshot = 1)
+                        runCatching { write(writer.activation) }
+                    }
+                }
+                assertEquals(mapOf(name to ActivationRecord(probing = version(id, 20))), db.read { it.activation.records() }, case)
+            }
+        }
+    }
+
+    @Test
     fun onePackageIsProbedAtATime() = libraryTest { path ->
         withLibrary(path) { db ->
             val id = db.write { it.addRepository() }
