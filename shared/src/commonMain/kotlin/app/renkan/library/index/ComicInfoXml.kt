@@ -17,7 +17,7 @@ internal object ComicInfoXml {
 
     fun publicationDate(document: ByteArray): PublicationDate? {
         val text = try {
-            document.decodeToString(throwOnInvalidSequence = true).removePrefix("﻿")
+            document.decodeToString(throwOnInvalidSequence = true).removePrefix("\uFEFF")
         } catch (_: CharacterCodingException) {
             return null
         }

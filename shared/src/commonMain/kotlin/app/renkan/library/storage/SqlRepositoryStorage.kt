@@ -140,7 +140,7 @@ internal open class SqlRepositoryReader(
     }
 }
 
-/** [poisonOnFailure] runs a write of several statements and keeps the transaction from committing when it fails. */
+/** [poisonOnFailure] runs what it is given and keeps the transaction from committing when that fails. */
 internal class SqlRepositoryWriter(connection: SQLiteConnection, requireActive: () -> Unit, private val poisonOnFailure: (() -> Unit) -> Unit) :
     SqlRepositoryReader(connection, requireActive), RepositoryWriter {
 
@@ -229,7 +229,11 @@ internal class SqlRepositoryWriter(connection: SQLiteConnection, requireActive: 
 
     private fun endedTicket(): Nothing = stale("The repository was refreshed again, disabled or removed meanwhile.")
 
-    private fun stale(message: String): Nothing = throw LibraryStaleStateException(message)
+    private fun stale(message: String): Nothing {
+        val failure = LibraryStaleStateException(message)
+        poisonOnFailure { throw failure }
+        throw failure
+    }
 
     private companion object {
         const val TICKET_HOLDS = "id = ? AND enabled = 1 AND request = ? AND snapshot = ?"

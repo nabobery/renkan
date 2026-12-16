@@ -142,6 +142,28 @@ class RepositoryStorageTest {
     }
 
     @Test
+    fun staleWriteRollsBackEvenWhenItsBlockGoesOn() = libraryTest { path ->
+        val missing = RepositoryId("missing")
+        val writes = mapOf<String, (RepositoryWriter) -> Unit>(
+            "begin" to { it.beginRefresh(missing) },
+            "fail" to { it.recordRefreshFailure(RefreshTicket(missing, 1, 0), RefreshProblem.Refused, monday) },
+            "enable" to { it.setRepositoryEnabled(missing, true) },
+            "approve" to { it.approveOrigin(missing, "https://other.example") },
+        )
+        withLibrary(path) { db ->
+            for ((case, write) in writes) {
+                assertFailsWith<LibraryStaleStateException>(case) {
+                    db.write { writer ->
+                        writer.catalog.addRepository(address)
+                        runCatching { write(writer.catalog) }
+                    }
+                }
+                assertEquals(emptyList(), db.read { it.catalog.repositories() }, case)
+            }
+        }
+    }
+
+    @Test
     fun catalogThatCannotBeStoredLeavesTheEarlierOneWhole() = libraryTest { path ->
         withLibrary(path) { db ->
             val id = db.write { it.catalog.addRepository(address) }
@@ -211,6 +233,9 @@ class RepositoryStorageTest {
             assertEquals(ContentChoices(), db.read { it.catalog.contentChoices() })
             db.write { it.catalog.setContentChoices(ContentChoices(setOf("ja"), setOf(ContentKind.Nsfw))) }
             db.write { it.catalog.setContentChoices(choices) }
+            val id = db.write { it.catalog.addRepository(address) }
+            db.activate(id, first)
+            db.write { it.catalog.removeRepository(id) }
         }
         assertEquals(choices, withLibrary(path) { db -> db.read { it.catalog.contentChoices() } })
     }
