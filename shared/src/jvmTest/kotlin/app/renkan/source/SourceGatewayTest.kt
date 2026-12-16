@@ -358,7 +358,7 @@ class SourceGatewayTest {
                     answered.complete(Unit)
                     released.await()
                 }
-                listed(listing).let { it.copy(chapters = it.chapters + ListedChapter("/b/3", "3", 3f, null)) }
+                listed(listing).let { it.copy(chapters = it.chapters + ListedChapter("/b/3", "3", 3f)) }
             }
             val refreshing = scopeAsync { runCatching { gateway.refresh(edition) } }
             withTimeout(10_000) { answered.await() }
