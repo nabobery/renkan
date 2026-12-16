@@ -121,7 +121,7 @@ class LibraryMigrationTest {
             assertEquals(ReadingProgress(ChapterId("c1"), 0, null, null, null), db.read { it.readingProgress(ChapterId("c1")) })
         }
         withRawConnection(path) { connection ->
-            assertEquals(9, connection.long("PRAGMA user_version"))
+            assertEquals(10, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM reading_progress"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -175,7 +175,7 @@ class LibraryMigrationTest {
 
         withLibrary(path) { db -> assertEquals(expected, db.read { it.readingProgress(chapterId) }) }
         withRawConnection(path) { connection ->
-            assertEquals(9, connection.long("PRAGMA user_version"))
+            assertEquals(10, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM chapter_completion"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -261,7 +261,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version5Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(9, connection.long("PRAGMA user_version"))
+            assertEquals(10, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM reading_history"))
             assertEquals(0, connection.long("SELECT count(*) FROM chapter_bookmark"))
             assertEquals(0, connection.long("SELECT count(*) FROM edition_category"))
@@ -342,7 +342,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version6Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(9, connection.long("PRAGMA user_version"))
+            assertEquals(10, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM page WHERE orientation IS NOT NULL"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -376,7 +376,7 @@ class LibraryMigrationTest {
         }
 
         assertEquals(before, version7Columns(path))
-        withRawConnection(path) { connection -> assertEquals(9, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(10, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
     }
 
@@ -517,7 +517,7 @@ class LibraryMigrationTest {
         withLibrary(path) { db -> assertEquals(emptyMap(), db.read { it.activation.records() }) }
 
         assertEquals(before, version8Columns(path))
-        withRawConnection(path) { connection -> assertEquals(9, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(10, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
     }
 
@@ -535,6 +535,78 @@ class LibraryMigrationTest {
             assertEquals(8, connection.long("PRAGMA user_version"))
             assertEquals(listOf("kept"), connection.texts("SELECT kept FROM extension_probe"))
             assertEquals(0, connection.long("SELECT count(*) FROM sqlite_schema WHERE name = 'extension_version'"))
+        }
+    }
+
+    /** What version 9 of the app added to version 8. Kept verbatim so upgrades can be tested. */
+    private val version9 = version8.dropLast(1) + listOf(
+        """
+        CREATE TABLE extension_version (
+            package_name TEXT NOT NULL CHECK (package_name <> ''),
+            role TEXT NOT NULL CHECK (role IN ('active', 'last_good')),
+            repository_id TEXT REFERENCES source_repository (id) ON DELETE SET NULL,
+            signer TEXT NOT NULL CHECK (length(signer) = 64 AND signer NOT GLOB '*[^0-9a-f]*'),
+            version_code INTEGER NOT NULL,
+            digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+            PRIMARY KEY (package_name, role)
+        ) STRICT
+        """,
+        """
+        CREATE TABLE extension_probe (
+            package_name TEXT NOT NULL PRIMARY KEY CHECK (package_name <> ''),
+            repository_id TEXT NOT NULL REFERENCES source_repository (id) ON DELETE CASCADE,
+            signer TEXT NOT NULL CHECK (length(signer) = 64 AND signer NOT GLOB '*[^0-9a-f]*'),
+            version_code INTEGER NOT NULL,
+            digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*')
+        ) STRICT
+        """,
+        "PRAGMA user_version = 9",
+    )
+
+    private val version9Rows = version8Rows + listOf(
+        "INSERT INTO extension_version VALUES ('app.one', 'active', 'r1', '${"a".repeat(64)}', 20, '${"b".repeat(64)}')",
+        "INSERT INTO extension_version VALUES ('app.one', 'last_good', NULL, '${"a".repeat(64)}', 19, '${"c".repeat(64)}')",
+        "INSERT INTO extension_probe VALUES ('app.one', 'r1', '${"a".repeat(64)}', 21, '${"d".repeat(64)}')",
+    )
+
+    /** Every column version 9 had, row by row, in a stable order. */
+    private fun version9Columns(path: String): List<String> = version8Columns(path) + withRawConnection(path) { connection ->
+        connection.rows("SELECT package_name, role, repository_id, signer, version_code, digest FROM extension_version ORDER BY role") +
+            connection.rows("SELECT package_name, repository_id, signer, version_code, digest FROM extension_probe")
+    }
+
+    @Test
+    fun version9LibraryIsUpgradedKeepingEveryRowWithoutInventingSources() = libraryTest { path ->
+        rawExecute(path, *(version9 + version9Rows).toTypedArray())
+        val before = version9Columns(path)
+
+        withLibrary(path) { db ->
+            db.read { reader ->
+                assertEquals(emptyList(), reader.remote.sources())
+                assertEquals(null, reader.remote.remoteEdition(EditionId("e1")))
+                assertEquals(emptyList(), reader.remote.remoteChapters(EditionId("e1")))
+                assertEquals(SourceReference("007", "key"), reader.series().single().source)
+            }
+        }
+
+        assertEquals(before, version9Columns(path))
+        withRawConnection(path) { connection -> assertEquals(10, connection.long("PRAGMA user_version")) }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun failedUpgradeLeavesTheVersion9FileUnchanged() = libraryTest { path ->
+        rawExecute(path, *(version9 + version9Rows).toTypedArray())
+        // The last object the upgrade creates, so the upgrade fails after creating every table.
+        rawExecute(path, "CREATE INDEX remote_chapter_order ON chapter (number)")
+        val before = version9Columns(path)
+
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+
+        assertEquals(before, version9Columns(path))
+        withRawConnection(path) { connection ->
+            assertEquals(9, connection.long("PRAGMA user_version"))
+            assertEquals(0, connection.long("SELECT count(*) FROM sqlite_schema WHERE name IN ('source_instance', 'remote_edition', 'remote_chapter')"))
         }
     }
 
@@ -598,7 +670,7 @@ class LibraryMigrationTest {
 
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
 
-        withRawConnection(path) { connection -> assertEquals(9, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(10, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
     }

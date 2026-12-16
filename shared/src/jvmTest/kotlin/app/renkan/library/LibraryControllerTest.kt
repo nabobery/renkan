@@ -1,8 +1,10 @@
 package app.renkan.library
 
+import androidx.sqlite.execSQL
 import app.renkan.library.ChapterAvailability.Changed
 import app.renkan.library.ChapterAvailability.Ready
 import app.renkan.library.ChapterAvailability.Unavailable
+import app.renkan.library.ChapterAvailability.Unresolved
 import app.renkan.library.ChapterAvailability.Unverified
 import app.renkan.library.LibraryActivity.Adding
 import app.renkan.library.access.ChapterPicker
@@ -1339,6 +1341,62 @@ class LibraryControllerTest {
         assertEquals("“notes.cbz” isn't a chapter Renkan can open.", state.notice)
         assertEquals(emptySet(), grants.held)
         assertNotEquals(emptyList(), grants.released)
+    }
+
+    /** Adds an edition of two chapters without pages, as adding it from a source does. */
+    private suspend fun Library.remoteEdition(title: String) = withLibrary(databasePath) {}.also {
+        withRawConnection(databasePath) { connection ->
+            listOf(
+                "INSERT INTO source_instance (id, package_name, source_id, profile_id, repository_address, signer, language) " +
+                    "VALUES ('i1', 'app.example', 7, 'default', 'https://one.example/index.pb', '${"ab".repeat(32)}', '')",
+                "INSERT INTO series (id, title) VALUES ('rs', '$title')",
+                "INSERT INTO edition (id, series_id) VALUES ('re', 'rs')",
+                "INSERT INTO remote_edition VALUES ('re', 'i1', '/series', NULL, 0, 0, 1)",
+                "INSERT INTO chapter (id, edition_id, number) VALUES ('rc1', 're', '1'), ('rc2', 're', '2')",
+                "INSERT INTO remote_chapter VALUES ('rc1', 're', '/1', 'First light', 0, 1), ('rc2', 're', '/2', NULL, 1, 1)",
+            ).forEach(connection::execSQL)
+        }
+    }
+
+    @Test
+    fun chaptersWithoutPagesAreListedBesideLocalOnesAndOnlyTakeBookmarks() = library {
+        remoteEdition("Remote")
+        picker.choose(archive("Local/Chapter 1.cbz", "a"))
+        val controller = open()
+        controller.run { addFile() }
+
+        val listed = controller.run { rescan() }
+        val unresolved = listed.edition("Remote").chapters
+        assertEquals(listOf("First light", "Chapter 2"), unresolved.map { it.title })
+        assertEquals(listOf(Unresolved, Unresolved), unresolved.map { it.availability })
+        assertEquals(listOf(null, null), unresolved.map { it.revision })
+        assertEquals(Ready, listed.editions.single { it.seriesTitle != "Remote" }.chapters.single().availability)
+
+        val notice = listed.notice
+        controller.markRead(unresolved[0])
+        controller.markUnread(unresolved[0])
+        controller.setBookmark(unresolved[0].id, true)
+        val marked = controller.state.first { it.edition("Remote").chapters[0].bookmarked }
+        assertEquals(unresolved[0].copy(bookmarked = true), marked.edition("Remote").chapters[0])
+        assertEquals(notice, marked.notice)
+        controller.close()
+    }
+
+    @Test
+    fun removingAnEditionFromASourcePromisesNoFilesAndNoChangeAtTheSource() = library {
+        remoteEdition("Remote")
+        val controller = open()
+        val remote = controller.idle().edition("Remote")
+        assertTrue(remote.fromSource)
+
+        controller.removeEdition(remote.id)
+        val removed = controller.state.first { it.undoableRemoval != null && !it.savingEditionChange }
+
+        assertEquals("Removed “Remote” from your library. Renkan keeps its reading data so you can restore it. Nothing changed at its source.", removed.notice)
+        assertTrue(removed.removed.single().fromSource)
+        controller.restoreEdition(remote.id)
+        assertEquals("Restored “Remote” to your library.", controller.state.first { it.removed.isEmpty() && !it.savingEditionChange }.notice)
+        controller.close()
     }
 
     /** The synthetic seed as two real folders of CBZ files, each page labelled with its chapter and edition. */

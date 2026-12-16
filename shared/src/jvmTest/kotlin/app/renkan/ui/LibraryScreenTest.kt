@@ -67,7 +67,8 @@ import kotlin.time.Duration.Companion.seconds
 @OptIn(ExperimentalTestApi::class)
 class LibraryScreenTest {
 
-    private class FakeLibrary(state: LibraryState) : LocalLibrary {
+    /** [unlisted] is an edition the library has and does not list, as one read from a source and never added. */
+    private class FakeLibrary(state: LibraryState, private val unlisted: LibraryEdition? = null) : LocalLibrary {
         override val state = MutableStateFlow(state)
         val calls = mutableListOf<String>()
 
@@ -95,7 +96,8 @@ class LibraryScreenTest {
 
         override fun openChapter(chapterId: ChapterId) {
             calls += "open ${chapterId.value}"
-            reader.value = FakeReader(state.value.editions.flatMap { it.chapters }.single { it.id == chapterId }.title, chapterId = chapterId)
+            if (unlisted != null) state.value = state.value.copy(unlisted = unlisted)
+            reader.value = FakeReader((state.value.editions + listOfNotNull(unlisted)).flatMap { it.chapters }.single { it.id == chapterId }.title, chapterId = chapterId)
         }
 
         override fun closeChapter() {
@@ -255,6 +257,22 @@ class LibraryScreenTest {
     }
 
     @Test
+    fun chapterWithoutPagesOffersABookmarkAndNoReading() {
+        val unresolved = standard.chapters[0].copy(pageCount = 0, availability = ChapterAvailability.Unresolved, revision = null)
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard.copy(chapters = listOf(unresolved), fromSource = true))))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+
+            onNode(hasText("Ch. 41") and hasText("Pages not loaded")).assertIsDisplayed()
+            onAllNodes(hasText("Ch. 41") and hasClickAction()).assertCountEquals(0)
+            onNodeWithContentDescription("More actions for Ch. 41 in Standard").performClick()
+            onAllNodesWithText("Mark as read").assertCountEquals(0)
+            onNodeWithText("Bookmark").performClick()
+        }
+        assertEquals(listOf("bookmark c1 true"), library.calls)
+    }
+
+    @Test
     fun editionMenuOpensFromTheKeyboard() {
         val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard)))
         runComposeUiTest {
@@ -292,6 +310,30 @@ class LibraryScreenTest {
             onNode(hasText("Ch. 42") and hasText("Standard · Just now")).performClick()
         }
         assertEquals(listOf("open c2"), library.calls)
+    }
+
+    @Test
+    fun emptyLibraryStillOpensAndLeavesChaptersReadWithoutAddingTheirTitle() {
+        val unadded = standard.copy(fromSource = true)
+        for ((width, tabs) in listOf(400.dp to true, 1000.dp to false)) {
+            val library = FakeLibrary(LibraryState(loaded = true, history = listOf(entry("c2", unadded, "Ch. 42", minutesAgo = 5))), unlisted = unadded)
+            runComposeUiTest {
+                setContent { Box(Modifier.size(width, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
+
+                onNode(isHeading() and hasText("Your library is empty")).assertIsDisplayed()
+                onNodeWithText("Add CBZ file").assertIsDisplayed()
+                onAllNodes(isHeading() and hasText("Standard")).assertCountEquals(0)
+                onAllNodesWithText("Every edition is in a hidden category", substring = true).assertCountEquals(0)
+                onAllNodesWithText("Favorites").assertCountEquals(0)
+                if (tabs) onNodeWithText("Recently read").performClick()
+                onNode(hasText("Ch. 42") and hasText("Standard · 5 minutes ago")).performClick()
+                waitForIdle()
+                onNodeWithContentDescription("Next chapter").performClick()
+                waitForIdle()
+                assertEquals(ChapterId("c3"), library.reader.value?.chapterId)
+            }
+            assertEquals(listOf("open c2", "next c2"), library.calls)
+        }
     }
 
     @Test
@@ -440,6 +482,25 @@ class LibraryScreenTest {
             onNodeWithText("Undo").performClick()
         }
         assertEquals(listOf("restore s1"), library.calls)
+    }
+
+    @Test
+    fun removedListPromisesFilesOnlyForEditionsThatHaveThem() {
+        val remote = collector.copy(fromSource = true)
+        val local = "Files stay on this device. Renkan keeps access to them and their reading data, so you can restore these editions."
+        val expected = mapOf(
+            listOf(standard) to local,
+            listOf(remote) to "Renkan keeps their reading data, so you can restore these editions. Nothing changes at their sources.",
+            listOf(standard, remote) to "Files you added stay on this device, and Renkan keeps access to them. Nothing changes at the source of " +
+                "other editions. Renkan keeps the reading data of all of them, so you can restore these editions.",
+        )
+        for ((removed, text) in expected) {
+            runComposeUiTest {
+                setContent { RenkanApp(library = FakeLibrary(LibraryState(loaded = true, removed = removed)), darkTheme = false) }
+                onNodeWithText("Removed (${removed.size})").performClick()
+                onNodeWithText(text).assertIsDisplayed()
+            }
+        }
     }
 
     @Test

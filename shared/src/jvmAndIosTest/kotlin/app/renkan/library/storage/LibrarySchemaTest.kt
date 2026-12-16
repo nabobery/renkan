@@ -17,13 +17,14 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(9, connection.long("PRAGMA user_version"))
+            assertEquals(10, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf(
                     "catalog_choice", "catalog_package", "catalog_source", "catalog_source_mirror", "category", "chapter", "chapter_bookmark",
                     "chapter_completion", "edition", "edition_category", "extension_probe", "extension_version", "local_file_binding",
-                    "manifest_revision", "page", "reading_history", "reading_progress", "repository_approved_origin", "series", "source_repository",
+                    "manifest_revision", "page", "reading_history", "reading_progress", "remote_chapter", "remote_edition", "repository_approved_origin",
+                    "series", "source_instance", "source_repository",
                 ),
                 connection.texts("SELECT name FROM pragma_table_list WHERE schema = 'main' AND strict = 1 ORDER BY name"),
             )
@@ -214,6 +215,106 @@ class LibrarySchemaTest {
         assertEquals(emptyList(), integrityProblems(path))
     }
 
+    @Test
+    fun schemaRejectsRemoteRowsThatBreakIdentityRules() = libraryTest { path ->
+        withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
+        val smallest = "(-9223372036854775807 - 1)"
+        fun source(
+            id: String = "x", packageName: String = "app.one", sourceId: Any = 7, server: String = "NULL", profile: String = "default",
+            repository: String = "'r1'", address: String = "https://one.example/index.pb", signer: String = "ab".repeat(32),
+            name: String = "NULL", profileName: String = "NULL", enabled: Int = 1, connection: Int = 1,
+        ) = "INSERT INTO source_instance (id, package_name, source_id, server, profile_id, repository_id, repository_address, signer, " +
+            "name, language, profile_name, enabled, connection) VALUES ('$id', '$packageName', $sourceId, $server, '$profile', $repository, " +
+            "'$address', '$signer', $name, '', $profileName, $enabled, $connection)"
+        fun edition(id: String = "e3", source: String = "i1", series: String = "/x", key: String = "NULL", request: Int = 0, added: Any = 1) =
+            "INSERT INTO remote_edition VALUES ('$id', '$source', '$series', $key, $request, 0, $added)"
+        fun chapter(id: String = "c4", edition: String = "e1", key: String = "/x", name: String = "NULL", position: Int = 9, listed: Int = 1) =
+            "INSERT INTO remote_chapter VALUES ('$id', '$edition', '$key', $name, $position, $listed)"
+        val validRows = listOf(
+            "INSERT INTO source_repository (id, address) VALUES ('r1', 'https://one.example/index.pb'), ('r2', 'https://two.example/index.pb')",
+            "INSERT INTO series (id, title) VALUES ('s1', 'Remote')",
+            "INSERT INTO edition (id, series_id) VALUES ('e1', 's1'), ('e2', 's1'), ('e3', 's1')",
+            "INSERT INTO chapter (id, edition_id) VALUES ('c1', 'e1'), ('c2', 'e1'), ('c3', 'e1'), ('c4', 'e1'), ('c5', 'e2'), ('c6', 'e3')",
+            source("i1", sourceId = smallest),
+            // Each differs from the first in one part of its configuration or origin.
+            source("i2", sourceId = Long.MAX_VALUE),
+            source("i3", sourceId = smallest, server = "'http://library.example/a'"),
+            source("i4", sourceId = smallest, profile = "second"),
+            source("i5", sourceId = smallest, repository = "'r2'"),
+            source("i6", sourceId = smallest, signer = "cd".repeat(32)),
+            source("i7", sourceId = smallest, packageName = "app.two"),
+            // Sources that lost their repository may repeat a configuration.
+            source("i8", sourceId = smallest, repository = "NULL"),
+            source("i9", sourceId = smallest, repository = "NULL"),
+            edition("e1", series = "/one"),
+            edition("e2", series = "/one", key = "'color'", added = 0),
+            chapter("c1", key = "/1", position = 0),
+            chapter("c2", key = "/2", position = 0, listed = 0),
+            chapter("c3", key = "/3", position = 0, listed = 0),
+            // Another edition may use the same keys and places.
+            chapter("c5", edition = "e2", key = "/1", position = 0),
+        )
+        val invalidRows = mapOf(
+            "second source with one configuration" to source(sourceId = smallest),
+            "second source with one server" to source(sourceId = smallest, server = "'http://library.example/a'"),
+            "source without a package" to source(packageName = ""),
+            "reserved source ID" to source(sourceId = 0),
+            "source ID that is text" to source(sourceId = "'x'"),
+            "empty server" to source(server = "''"),
+            "server with a credential" to source(server = "'https://reader:secret@library.example'"),
+            "server with a query" to source(server = "'https://library.example?token=1'"),
+            "server with a fragment" to source(server = "'https://library.example#token'"),
+            "source without a profile" to source(profile = ""),
+            "source of a missing repository" to source(repository = "'none'"),
+            "source without an origin address" to source(address = ""),
+            "source with a short signer" to source(signer = "ab"),
+            "source with an uppercase signer" to source(signer = "AB".repeat(32)),
+            "source with an empty name" to source(name = "''"),
+            "profile with an empty name" to source(profileName = "''"),
+            "enabled that is neither 0 nor 1" to source(enabled = 2),
+            "source never connected" to source(connection = 0),
+            "source named twice" to source("i1"),
+            "source with a short extension digest" to "UPDATE source_instance SET extension = 'ab' WHERE id = 'i1'",
+            "source with an extension digest that is not hexadecimal" to "UPDATE source_instance SET extension = '${"zz".repeat(32)}' WHERE id = 'i1'",
+            "source with a short Runtime digest" to "UPDATE source_instance SET runtime = 'ab' WHERE id = 'i1'",
+            "source deleted below its edition" to "DELETE FROM source_instance WHERE id = 'i1'",
+            "second edition with the same keys" to edition(series = "/one"),
+            "second edition with the same edition key" to edition(series = "/one", key = "'color'"),
+            "edition mapped twice" to edition("e1"),
+            "mapping of a missing edition" to edition("none"),
+            "edition of a missing source" to edition(source = "none"),
+            "edition without a series key" to edition(series = ""),
+            "edition with an empty key" to edition(key = "''"),
+            "negative request" to edition(request = -1),
+            "added that is neither 0 nor 1" to edition(added = 2),
+            "edition that does not say whether it was added" to edition(added = "NULL"),
+            "chapter key twice in one edition" to chapter(key = "/1"),
+            "chapter mapped twice" to chapter("c1"),
+            "two listed chapters at one position" to chapter(position = 0),
+            "mapping of a missing chapter" to chapter("none"),
+            "chapter of a local edition" to chapter("c6", edition = "e3"),
+            "chapter mapped to another edition than its own" to chapter(edition = "e2"),
+            "chapter without a key" to chapter(key = ""),
+            "chapter with an empty name" to chapter(name = "''"),
+            "negative chapter position" to chapter(position = -1),
+            "listed that is neither 0 nor 1" to chapter(listed = 2),
+        )
+
+        withRawConnection(path) { connection ->
+            connection.execSQL("PRAGMA foreign_keys = ON")
+            validRows.forEach(connection::execSQL)
+            for ((case, sql) in invalidRows) {
+                val failure = assertFailsWith<SQLiteException>(case) { connection.execSQL(sql) }
+                assertTrue("constraint failed" in failure.message.orEmpty() || "cannot store" in failure.message.orEmpty(), "$case: ${failure.message}")
+            }
+            // The rows each case changes one part of are themselves valid.
+            listOf(source(), edition(), chapter()).forEach(connection::execSQL)
+            connection.execSQL("DELETE FROM source_repository WHERE id = 'r1'")
+            assertEquals(0, connection.long("SELECT count(*) FROM source_instance WHERE repository_id = 'r1'"))
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
     private fun packageRow(repository: String, position: Int, name: String) =
         "INSERT INTO catalog_package VALUES ('$repository', $position, '$name', '', '', '', '', '1.6', 1, '1', 0)"
 
@@ -223,16 +324,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 10")
+        rawExecute(path, "PRAGMA user_version = 11")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 10. This build supports version 9.", failure.message)
+        assertEquals("The library uses schema version 11. This build supports version 10.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(10, connection.long("PRAGMA user_version"))
+            assertEquals(11, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 9")
+        rawExecute(path, "PRAGMA user_version = 10")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 

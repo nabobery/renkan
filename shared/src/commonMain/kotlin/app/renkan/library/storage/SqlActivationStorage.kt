@@ -56,8 +56,11 @@ internal open class SqlActivationReader(private val connection: SQLiteConnection
     }
 }
 
-/** [poisonOnFailure] runs what it is given and keeps the transaction from committing when that fails. */
-internal class SqlActivationWriter(connection: SQLiteConnection, requireActive: () -> Unit, private val poisonOnFailure: (() -> Unit) -> Unit) :
+/**
+ * [settling] runs a change, ends the requests of sources that can no longer use what they did, and
+ * keeps the transaction from committing when either fails.
+ */
+internal class SqlActivationWriter(connection: SQLiteConnection, requireActive: () -> Unit, private val settling: (() -> Unit) -> Unit) :
     SqlActivationReader(connection, requireActive), ActivationWriter {
 
     override fun startProbe(candidate: PackageApproval, snapshot: Long) {
@@ -93,7 +96,7 @@ internal class SqlActivationWriter(connection: SQLiteConnection, requireActive: 
 
     override fun remove(packageName: String) = store(packageName, ActivationRecord())
 
-    private fun store(packageName: String, record: ActivationRecord) = poisonOnFailure {
+    private fun store(packageName: String, record: ActivationRecord) = settling {
         execute("DELETE FROM extension_version WHERE package_name = ?", packageName)
         execute("DELETE FROM extension_probe WHERE package_name = ?", packageName)
         record.active?.let { execute("INSERT INTO extension_version VALUES (?, '$ACTIVE', ?, ?, ?, ?)", *it.columns()) }
@@ -109,7 +112,7 @@ internal class SqlActivationWriter(connection: SQLiteConnection, requireActive: 
 
     private fun stale(message: String): Nothing {
         val failure = LibraryStaleStateException(message)
-        poisonOnFailure { throw failure }
+        settling { throw failure }
         throw failure
     }
 }

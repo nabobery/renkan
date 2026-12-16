@@ -36,7 +36,7 @@ Tests of the extension catalog decoder and source ID text live in `shared/src/co
 ./gradlew :shared:jvmTest :shared:testAndroidHostTest -Prenkan.catalogIndex=/path/to/index.pb -Prenkan.catalogSourceIds=/path/to/ids.json
 ```
 
-Tests of repository addresses, redirects and the HTTP client live in `shared/src/jvmAndAndroidTest`. The HTTP tests talk to a small server on the test machine itself. Tests of repository storage live in `shared/src/jvmAndIosTest`. Tests of refreshing live in `shared/src/jvmTest`, including some that stop a child JVM just before and just after it commits a catalog. No test contacts the internet. Tests of approving, trying and recovering extensions use a scripted trial. Running extension code in an isolated process needs a device and has no automated test.
+Tests of repository addresses, redirects and the HTTP client live in `shared/src/jvmAndAndroidTest`. The HTTP tests talk to a small server on the test machine itself. Tests of repository storage and of sources and the editions added from them live in `shared/src/jvmAndIosTest`. Tests of refreshing live in `shared/src/jvmTest`, including some that stop a child JVM just before and just after it commits a catalog. No test contacts the internet. Tests of approving, trying and recovering extensions use a scripted trial. Running extension code in an isolated process needs a device and has no automated test.
 
 Run each task once with network access to cache its dependencies. Then repeat the same tasks with `--offline`.
 

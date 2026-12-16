@@ -16,9 +16,13 @@ interface LibraryReader {
 
     val activation: ActivationReader
 
+    /** Configured sources and what the library has from them. */
+    val remote: RemoteLibraryReader
+
     /** All series in the order they were added. */
     fun series(): List<SeriesRecord>
     fun editions(seriesId: SeriesId): List<EditionRecord>
+    fun edition(editionId: EditionId): EditionRecord?
     fun chapters(editionId: EditionId): List<ChapterRecord>
 
     /** Every manifest revision of the chapter, oldest first. The last one is current. */
@@ -52,6 +56,8 @@ interface LibraryWriter : LibraryReader {
     override val catalog: RepositoryWriter
 
     override val activation: ActivationWriter
+
+    override val remote: RemoteLibraryWriter
 
     /**
      * Adds an edition or updates one imported before. Existing chapters are found only through
@@ -137,8 +143,8 @@ interface LibraryWriter : LibraryReader {
 
     /**
      * Takes [editionId] out of the library at [removedAt]. Its chapters, files, bindings, grants,
-     * reading state and history stay, so [restoreEdition] or importing its files again brings it
-     * back with the same identities.
+     * reading state and history stay, so [restoreEdition], importing its files again or adding it
+     * again from its source brings it back with the same identities. A refresh in progress ends.
      *
      * @throws LibraryStaleStateException when the edition does not exist or is already removed.
      */
@@ -208,7 +214,7 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
         connection.inTransaction(begin) {
             val transactionView = view(connection)
             try {
-                block(transactionView).also { transactionView.checkCommittable() }
+                block(transactionView).also { transactionView.prepareCommit() }
             } finally {
                 transactionView.end()
             }
