@@ -1,5 +1,6 @@
 package app.renkan.source
 
+import app.renkan.library.storage.MAX_SITES
 import app.renkan.library.storage.SiteOrigin
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -44,5 +45,24 @@ class SiteRequestsTest {
         assertEquals(listOf(site("images"), site("scripts")), requests.refused.value)
         requests.approved(site("images"))
         assertEquals(listOf(site("scripts")), requests.refused.value)
+    }
+
+    @Test
+    fun addressRefusedDuringACallIsKnownToItAlsoOnceApprovedAndNotToALaterCall() {
+        requests.refused(site("images"))
+        val before = requests.mark()
+        assertEquals(emptySet(), requests.refusedSince(before))
+        requests.refused(site("images"))
+        requests.refused(site("scripts"))
+        requests.approved(site("images"))
+        assertEquals(setOf(site("images"), site("scripts")), requests.refusedSince(before))
+        assertEquals(emptySet(), requests.refusedSince(requests.mark()))
+    }
+
+    @Test
+    fun ofManyAddressesRefusedDuringACallTheLastOnesAreKnown() {
+        val before = requests.mark()
+        repeat(1_000) { requests.refused(site("host$it")) }
+        assertEquals(List(MAX_SITES) { site("host${1_000 - MAX_SITES + it}") }.toSet(), requests.refusedSince(before))
     }
 }

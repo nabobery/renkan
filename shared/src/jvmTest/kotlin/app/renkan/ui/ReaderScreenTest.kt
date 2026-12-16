@@ -4,6 +4,7 @@ import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.pressKey
@@ -462,6 +463,55 @@ class ReaderScreenTest {
         }
         assertEquals(1, reader.retries)
         assertEquals(listOf(true), reader.turns)
+    }
+
+    @Test
+    fun readMarkIsOfferedWithoutHoldingUpReadingAndGivesTheKeyboardBackToThePages() {
+        val reader = FakeReader("Ch. 7", paged(ReadingDirection.RightToLeft))
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+            onAllNodesWithText("Mark as read").assertCountEquals(0)
+
+            reader.view.value = paged(ReadingDirection.RightToLeft).copy(offersReadMark = true, frame = 1)
+            onNodeWithText("Mark as read").assertIsDisplayed()
+            onRoot().performKeyInput { pressKey(Key.PageDown) }
+            waitForIdle()
+            assertEquals(listOf(true), reader.turns)
+            assertEquals(0, reader.readMarks)
+
+            onNodeWithText("Mark as read").performClick()
+            waitForIdle()
+            onRoot().performKeyInput { pressKey(Key.PageDown) }
+            waitForIdle()
+        }
+        assertEquals(1, reader.readMarks)
+        assertEquals(listOf(true, true), reader.turns)
+    }
+
+    @Test
+    fun readMarkOfferIsReachedByKeyboardAndUncoversThePageOnceDismissedUntilTheNextOne() {
+        val offered = paged(ReadingDirection.TopToBottom).copy(offersReadMark = true)
+        val reader = FakeReader("Ch. 7", offered)
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+            waitForIdle()
+            onRoot().performKeyInput { pressKey(Key.Tab) }
+            onNodeWithText("Mark as read").assertIsFocused()
+
+            onNodeWithText("Not now").performClick()
+            onAllNodesWithText("Mark as read").assertCountEquals(0)
+            reader.view.value = offered.copy(frame = 1)
+            onAllNodesWithText("Mark as read").assertCountEquals(0)
+            onRoot().performKeyInput { pressKey(Key.PageDown) }
+            waitForIdle()
+            assertEquals(listOf(true), reader.turns)
+
+            reader.view.value = offered.copy(offersReadMark = false, frame = 2)
+            waitForIdle()
+            reader.view.value = offered.copy(frame = 3)
+            onNodeWithText("Mark as read").assertIsDisplayed()
+        }
+        assertEquals(0, reader.readMarks)
     }
 
     @Test

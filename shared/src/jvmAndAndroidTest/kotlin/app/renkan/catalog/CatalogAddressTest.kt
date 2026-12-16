@@ -26,7 +26,7 @@ class CatalogAddressTest {
             "", "repo.example/index.pb", "http://repo.example/index.pb", "http://127.0.0.1/index.pb", "ftp://repo.example/a", "file:///etc/hosts",
             "content://media/1", "javascript:alert(1)", "https:///index.pb", "https://user@repo.example/a", "https://repo.example:pw@evil.example/a",
             "https://repo.example/a#part", "https://repo.example/a b", "https://repo.example:0/a", "https://repo.example:65536/a", "https://2130706433/a",
-            "https://127.1/a", "https://1.2.3.256/a", "https://010.0.0.1/a", "https://a.0x7f000001/a", "https://[::g]/a", "https://0x7f.0.0.1/a", "https://répo.example/a", "https://" + "a".repeat(CatalogAddress.MAX_LENGTH),
+            "https://127.1/a", "https://1.2.3.256/a", "https://010.0.0.1/a", "https://a.0x7f000001/a", "https://[::g]/a", "https://[fe80::1%25eth0]/a", "https://[fe80::1%1]/a", "https://0x7f.0.0.1/a", "https://répo.example/a", "https://" + "a".repeat(CatalogAddress.MAX_LENGTH),
         )
         for (text in refused) assertNull(parse(text), text)
     }

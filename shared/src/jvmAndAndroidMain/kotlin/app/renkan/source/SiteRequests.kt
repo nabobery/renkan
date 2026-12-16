@@ -1,5 +1,6 @@
 package app.renkan.source
 
+import app.renkan.library.storage.MAX_SITES
 import app.renkan.library.storage.SiteOrigin
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -20,6 +21,9 @@ internal class SiteRequests {
     private var refusals = 0L
     private var signInsAsked = 0L
 
+    /** Which of the refusals was the last of each site, from the one refused longest ago on. At most [MAX_SITES]. Guarded by this. */
+    private val lastRefusals = LinkedHashMap<SiteOrigin, Long>()
+
     /** A moment between requests, to be compared with a later one. */
     class Mark internal constructor(internal val refusals: Long, internal val signInsAsked: Long)
 
@@ -29,6 +33,9 @@ internal class SiteRequests {
     @Synchronized
     fun refused(site: SiteOrigin) {
         refusals++
+        lastRefusals.remove(site)
+        lastRefusals[site] = refusals
+        if (lastRefusals.size > MAX_SITES) lastRefusals.remove(lastRefusals.keys.first())
         mutableRefused.update { if (site in it || it.size == MAX_REFUSED) it else it + site }
     }
 
@@ -47,6 +54,10 @@ internal class SiteRequests {
         signInsAsked > mark.signInsAsked -> SourceProblem.SignInNeeded
         else -> null
     }
+
+    /** The sites refused since [mark], also those approved by now. */
+    @Synchronized
+    fun refusedSince(mark: Mark): Set<SiteOrigin> = lastRefusals.filterValues { it > mark.refusals }.keys.toSet()
 
     companion object {
         const val MAX_REFUSED = 8

@@ -520,12 +520,14 @@ class LibraryController internal constructor(
         val reading = reading ?: return
         val edition = state.value.editions.firstOrNull { edition -> edition.chapters.any { it.id == chapterId } }
         val chapter = edition?.chapters?.first { it.id == chapterId }
-        if (chapter != null && !state.value.canOpen(edition, chapter)) return
         val request = Any()
         synchronized(sessions) {
             if (shutdown != null || attached != null) return
             opening = request
-            if (chapter != null) attach(chapter, reading)
+            if (chapter != null) {
+                if (!state.value.canOpen(edition, chapter)) return
+                attach(chapter, reading)
+            }
         }
         if (chapter != null) publishSession() else scope.launch { lookUpAndOpen(chapterId, request, reading) }
     }
@@ -620,6 +622,7 @@ class LibraryController internal constructor(
                 loadChapter(chapter.id, carried, replacing)
             },
             save = { update -> database.await().write { it.saveReadingPosition(update) } },
+            mark = { id, revision, generation -> database.await().write { it.markRead(id, revision, generation) } },
             carriedLayout = carried?.layout,
         )
     }

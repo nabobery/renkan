@@ -1152,10 +1152,12 @@ class ChapterReadingTest {
             closed.complete(Unit)
         }
         reopened.openChapter(edition.chapters.single().id)
-        withTimeout(10_000) { closed.await() }
-        delay(200)
+        withTimeout(10_000) {
+            closed.await()
+            // Taken back once the library knows that the chapter may not open.
+            reopened.state.first { it.unlisted == null }
+        }
         assertNull(reopened.reader.value)
-        assertNull(reopened.state.value.unlisted)
         watching.join()
         reopened.close()
     }
@@ -1167,7 +1169,15 @@ class ChapterReadingTest {
         add(archive("Local.cbz", 1))
         val local = idle().editions.single { it.id != edition.id }
         library.close()
-        readFromASource(edition)
+        val source = readFromASource(edition)
+        val unresolved = ChapterId("unresolved")
+        withRawConnection(databasePath) { connection ->
+            connection.execSQL("INSERT INTO series (id, title) VALUES ('other', 'Other')")
+            connection.execSQL("INSERT INTO edition (id, series_id) VALUES ('other', 'other')")
+            connection.execSQL("INSERT INTO chapter (id, edition_id) VALUES ('${unresolved.value}', 'other')")
+            connection.execSQL("INSERT INTO remote_edition VALUES ('other', '${source.value}', '/other', NULL, 0, 0, 1)")
+            connection.execSQL("INSERT INTO remote_chapter VALUES ('${unresolved.value}', 'other', '/1', 'Ch. 1', 0, 1)")
+        }
 
         val reopened = restarted()
         // The library looks an unlisted title up before opening it, and the person goes on meanwhile.
@@ -1198,6 +1208,12 @@ class ChapterReadingTest {
         reopened.closeChapter()
         delay(200)
         assertNull(reopened.reader.value)
+
+        assertNull(reopened.state.value.editions.single { it.seriesTitle == "Other" }.chapters.single().revision)
+        reopened.openChapter(one.id)
+        reopened.openChapter(unresolved)
+        delay(200)
+        assertNull(reopened.reader.value, "A chapter asked for before one whose pages aren't known opened.")
 
         reopened.removeEdition(local.id)
         withTimeout(10_000) { reopened.state.first { it.removed.isNotEmpty() && !it.savingEditionChange } }

@@ -111,7 +111,12 @@ internal fun SourcesScreen(state: SourcesState, sources: Sources, onBack: () -> 
         item {
             Text("Set up a source", Modifier.repositoryContent().semantics { heading() }, style = MaterialTheme.typography.titleLarge)
         }
-        if (state.offers.isEmpty()) {
+        if (state.needingUpdate.isNotEmpty()) {
+            item {
+                val names = state.needingUpdate.joinToString(" and ")
+                Explanation("Update $names to set up its sources. The repository lists a newer version than the one you installed. Sources you already set up stay as they are.")
+            }
+        } else if (state.offers.isEmpty()) {
             item {
                 Explanation("A source needs an extension. Install it from an extension repository first. Some extensions need something Renkan doesn't support yet, so they aren't offered here.")
             }
@@ -260,6 +265,9 @@ private fun SignInDialog(title: String, asksAddress: Boolean, confirm: String, o
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                 Text("Create an API key for Renkan in your server's account settings. Renkan keeps it on this device and adds it to requests itself, without giving it to the extension.")
+                if (!asksAddress) {
+                    Text("Use a key of the same account. What you added and read belongs to it, so set up another of the extension's sources for another account.")
+                }
                 if (asksAddress) {
                     OutlinedTextField(
                         value = address,
@@ -329,7 +337,10 @@ internal fun SourceBrowseScreen(
                     if (browsing.offers?.filters?.isNotEmpty() == true || browsing.filters.isNotEmpty()) {
                         TextButton(onClick = { filtering = true }) { Text(if (browsing.filters.isEmpty()) "Filters" else "Filters (${browsing.filters.size})") }
                     }
-                    if (browsing.offersProblem != null) TextButton(onClick = sources::loadFilters) { Text("Load the filters again") }
+                }
+                browsing.offersProblem?.let {
+                    Text("The filters couldn't be loaded. ${it.explanation()}", color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    TextButton(onClick = sources::loadFilters) { Text("Load the filters again") }
                 }
                 SavedSearches(browsing, shown, sources, onSave = { naming = true }) {
                     search = it.text
@@ -338,7 +349,7 @@ internal fun SourceBrowseScreen(
             }
         }
         // A source may list a title more than once, so its key cannot name the row.
-        itemsIndexed(browsing.titles) { _, title -> TitleRow(browsing.source, title, sources) }
+        itemsIndexed(browsing.titles) { _, title -> TitleRow(browsing, title, sources) }
         item(key = "end") {
             ListEnd(browsing.loading, browsing.problem, source, sources) {
                 if (browsing.hasMore) {
@@ -394,13 +405,13 @@ private fun SaveSearchDialog(text: String, saved: List<SavedSearch>, onDismiss: 
 private const val MAX_NAME = 200
 
 @Composable
-private fun TitleRow(source: SourceInstanceId, title: ListedTitle, sources: Sources) {
+private fun TitleRow(browsing: Browsing, title: ListedTitle, sources: Sources) {
     Row(
         Modifier.repositoryContent().clickable(onClickLabel = "Show chapters") { sources.open(title) }.heightIn(min = 48.dp).padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        title.cover?.let { Cover(source, it, sources, Modifier.size(48.dp, 72.dp)) }
+        title.cover?.let { Cover(browsing.source, it, sources, Modifier.size(48.dp, 72.dp), browsing.connection) }
         Text(title.title.ifBlank { title.key }, style = MaterialTheme.typography.bodyLarge)
     }
 }
@@ -465,7 +476,8 @@ private val TitleStatus.label: String
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources: Sources, onBack: () -> Unit, modifier: Modifier = Modifier) {
-    SourceList(opened.title.title, if (state.browsing?.titleOnly == true) "Back to the search" else "Back to the list", onBack, state, sources, modifier) {
+    val name = opened.title.title.ifBlank { opened.title.key }
+    SourceList(name, if (state.browsing?.titleOnly == true) "Back to the search" else "Back to the list", onBack, state, sources, modifier) {
         val chapters = opened.chapters
         val cover = opened.details.cover ?: opened.title.cover
         val source = state.sources.firstOrNull { it.id == state.browsing?.source }
@@ -486,7 +498,7 @@ internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources
     if (opened.asksSameTitle) {
         AlertDialog(
             onDismissRequest = sources::declineSameTitle,
-            title = { Text("Add another “${opened.title.title}”?") },
+            title = { Text("Add another “$name”?") },
             text = { Text("Your library already has an edition with this title. This one is kept apart, with its own chapters and reading progress.") },
             confirmButton = { TextButton(onClick = { sources.add(allowSameTitle = true) }) { Text("Add anyway") } },
             dismissButton = { TextButton(onClick = sources::declineSameTitle) { Text("Cancel") } },

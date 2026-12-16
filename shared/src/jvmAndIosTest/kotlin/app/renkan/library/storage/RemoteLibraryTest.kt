@@ -413,7 +413,9 @@ class RemoteLibraryTest {
             assertEquals(edition to Added, added.editionId to added.outcome)
             assertTrue(db.onlyEdition().added)
             assertEquals(listOf(edition), db.read { it.remote.editionsTitled("Renamed") })
-            assertEquals(chapters, db.read { it.remote.remoteChapters(edition) }.filter { it.key != "/seed/43" }.associate { it.key to it.chapterId })
+            val stored = db.read { it.remote.remoteChapters(edition) }
+            assertEquals(listOf("Ch. 43" to true), stored.filter { it.key == "/seed/43" }.map { it.name to it.listed })
+            assertEquals(chapters, stored.filter { it.key != "/seed/43" }.associate { it.key to it.chapterId })
             assertEquals(progress, db.read { it.readingProgress(read) })
             assertTrue(db.read { it.isBookmarked(bookmarked) })
             assertEquals(listOf(ReadingHistoryEntry(read, t1)), db.read { it.readingHistory(10) })
@@ -577,11 +579,14 @@ class RemoteLibraryTest {
     fun localEditionWithTheSameTitleIsReportedAndStaysSeparate() = libraryTest { path ->
         withLibrary(path) { db ->
             val local = db.write { it.importEdition(singleChapterEdition("Seed", "local/Seed")) }
+            val spaced = db.write { it.importEdition(singleChapterEdition("Moon\u3000\u00a0Sky", "local/Moon")) }
             val bindings = db.read { it.localFileBindings() }
             val source = db.addSource()
 
             assertEquals(listOf(local.editionId), db.read { it.remote.editionsTitled("  SEED ") })
             assertEquals(emptyList(), db.read { it.remote.editionsTitled("Seed 2") })
+            assertEquals(listOf(spaced.editionId), db.read { it.remote.editionsTitled("moon sky") })
+            assertEquals(listOf(spaced.editionId), db.read { it.remote.editionsTitled("\u3000Moon \t Sky") })
             val remote = db.add(source)
 
             assertNotEquals(local.seriesId, remote.seriesId)
@@ -669,7 +674,8 @@ class RemoteLibraryTest {
                 { writer, origin -> writer.approve(origin.repositoryId, versionCode = 1) },
             ),
         )
-        for ((case, change) in aways) {
+        for ((away, change) in aways) for (together in listOf(false, true)) {
+            val case = if (together) "$away in one write" else away
             libraryTest { path ->
                 withLibrary(path) { db ->
                     db.write { it.runtime() }
@@ -678,10 +684,13 @@ class RemoteLibraryTest {
                     val origin = checkNotNull(db.read { it.remote.source(source) }).let { SourceOrigin(checkNotNull(it.repositoryId), it.signer) }
                     val adding = db.read { it.remote.sourceTicket(source) }
                     val refreshing = db.write { it.remote.beginRefresh(edition) }
-                    db.write { change.first(it, origin) }
-                    assertNotEquals(adding, runCatching { db.read { it.remote.sourceTicket(source) } }.getOrNull(), case)
+                    if (!together) {
+                        db.write { change.first(it, origin) }
+                        assertNotEquals(adding, runCatching { db.read { it.remote.sourceTicket(source) } }.getOrNull(), case)
+                    }
                     // A request asked for in the transaction that brings the source back is a new one.
                     val begun = db.write { writer ->
+                        if (together) change.first(writer, origin)
                         change.second(writer, origin)
                         writer.remote.beginRefresh(edition)
                     }

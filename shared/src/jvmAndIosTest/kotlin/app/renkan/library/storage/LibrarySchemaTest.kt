@@ -126,6 +126,7 @@ class LibrarySchemaTest {
             "INSERT INTO catalog_choice VALUES ('language', ''), ('content', 'nsfw')",
         )
         val invalidRows = mapOf(
+            "two repositories with one ID" to "INSERT INTO source_repository (id, address) VALUES ('r0', 'https://three.example/index.pb')",
             "two repositories at one address" to "INSERT INTO source_repository (id, address) VALUES ('r3', 'https://one.example/index.pb')",
             "empty address" to "INSERT INTO source_repository (id, address) VALUES ('r4', '')",
             "enabled that is neither 0 nor 1" to "UPDATE source_repository SET enabled = 2 WHERE id = 'r0'",
@@ -134,6 +135,7 @@ class LibrarySchemaTest {
             "catalog without a refresh time" to "UPDATE source_repository SET refreshed_at = NULL WHERE id = 'r1'",
             "refresh time without a catalog" to "UPDATE source_repository SET refreshed_at = 1 WHERE id = 'r0'",
             "catalog without a signing key" to "UPDATE source_repository SET signing_key = NULL WHERE id = 'r1'",
+            "empty signing key" to "UPDATE source_repository SET signing_key = '' WHERE id = 'r1'",
             "failure without a time" to "UPDATE source_repository SET failure = 'unreachable' WHERE id = 'r1'",
             "empty failure" to "UPDATE source_repository SET failure = '', failed_at = 1 WHERE id = 'r1'",
             "package of a missing repository" to packageRow("no-repository", 0, "app.two"),
@@ -148,6 +150,7 @@ class LibrarySchemaTest {
             "source ID that is text" to sourceRow("r1", "'x'", 0, 1),
             "mirror of a missing source" to "INSERT INTO catalog_source_mirror VALUES ('r1', 99, 0, 'https://mirror.example')",
             "two mirrors at one position" to "INSERT INTO catalog_source_mirror VALUES ('r1', (-9223372036854775807 - 1), 0, 'https://again.example')",
+            "negative mirror position" to "INSERT INTO catalog_source_mirror VALUES ('r1', (-9223372036854775807 - 1), -1, 'https://again.example')",
             "approval for a missing repository" to "INSERT INTO repository_approved_origin VALUES ('no-repository', 'https://other.example')",
             "approval recorded twice" to "INSERT INTO repository_approved_origin VALUES ('r1', 'https://other.example')",
             "approval of nothing" to "INSERT INTO repository_approved_origin VALUES ('r1', '')",
@@ -237,7 +240,7 @@ class LibrarySchemaTest {
             "INSERT INTO source_repository (id, address) VALUES ('r1', 'https://one.example/index.pb'), ('r2', 'https://two.example/index.pb')",
             "INSERT INTO series (id, title) VALUES ('s1', 'Remote')",
             "INSERT INTO edition (id, series_id) VALUES ('e1', 's1'), ('e2', 's1'), ('e3', 's1')",
-            "INSERT INTO chapter (id, edition_id) VALUES ('c1', 'e1'), ('c2', 'e1'), ('c3', 'e1'), ('c4', 'e1'), ('c5', 'e2')",
+            "INSERT INTO chapter (id, edition_id) VALUES ('c1', 'e1'), ('c2', 'e1'), ('c3', 'e1'), ('c4', 'e1'), ('c5', 'e2'), ('c6', 'e3')",
             source("i1", sourceId = smallest),
             // Each differs from the first in one part of its configuration or origin.
             source("i2", sourceId = Long.MAX_VALUE),
@@ -301,7 +304,7 @@ class LibrarySchemaTest {
             "chapter mapped twice" to chapter("c1"),
             "two listed chapters at one position" to chapter(position = 0),
             "mapping of a missing chapter" to chapter("none"),
-            "chapter of a local edition" to chapter(edition = "e3"),
+            "chapter of a local edition" to chapter("c6", edition = "e3"),
             "chapter mapped to another edition than its own" to chapter(edition = "e2"),
             "chapter without a key" to chapter(key = ""),
             "chapter with an empty name" to chapter(name = "''"),

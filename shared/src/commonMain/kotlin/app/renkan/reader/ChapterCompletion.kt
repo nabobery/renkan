@@ -26,7 +26,8 @@ internal data class FrameFacts(val terminalDrawn: Boolean, val atFinalEdge: Bool
  * The chapter completes on a frame that drew its terminal band with the view at the end, brought
  * there by the person, once every page is confirmed. Results carry the attempt they started in, and
  * [onRetry] starts a new attempt, so results of a superseded attempt are ignored. A failure after
- * completion is recorded but does not undo it, and a chapter loaded as [completed] stays so.
+ * completion is recorded but does not undo it, and a chapter loaded as [completed], or marked by
+ * the person, stays so.
  */
 internal class ChapterCompletion(private val pageCount: Int, completed: Boolean = false) {
 
@@ -96,6 +97,11 @@ internal class ChapterCompletion(private val pageCount: Int, completed: Boolean 
         if ((0 until pageCount).any { !isConfirmed(it) }) return false
         completed = true
         return true
+    }
+
+    /** The person marked the chapter read, whatever evidence its pages have. */
+    fun onMarkedRead() {
+        completed = true
     }
 
     private fun SourceRows.without(other: SourceRows): List<SourceRows> {

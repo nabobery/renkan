@@ -301,6 +301,7 @@ class AndroidWebpTest {
             )
         },
         save = { saves += it },
+        mark = { _, _, _ -> error("Nothing was marked read.") },
     )
 
     private suspend fun ReaderSession.shows(number: Int): VisiblePage = withTimeout(30_000) {
@@ -347,17 +348,21 @@ class AndroidWebpTest {
     }
 
     @Test
-    fun skippedPageWhoseDataEndsEarlyKeepsTheChapterUnreadUntilItsNewImageIsAccepted() = runBlocking {
+    fun pageWhoseDataEndsEarlyKeepsTheChapterUnreadUntilItsNewImageIsAccepted() = runBlocking {
         val whole = List(4) { striped(400, 600, band = 60, first = it * 10, noise = true) }
         var files = whole.mapIndexed { index, file -> if (index == 1) shortened(file, "VP8 ", 0.9) else file }
         val resources = resources()
-        fun open(digests: PageDigests) = session(List(4, ::reference), resources, ReadingMode.SinglePage, PageAnchor(PageId("p2"), 0.0)) {
+        fun open(digests: PageDigests) = session(List(4, ::reference), resources, ReadingMode.SinglePage) {
             RemotePages(ChapterIndexLimits(), { page -> files[page.ordinal].let { RemotePageImage(ByteArrayInputStream(it), it.size.toLong()) } }, digests)
         }.apply { setViewport(400, 600) }
         val session = open(firstDigests())
-        session.shows(3)
+        session.shows(1)
         session.turn(forward = true)
-        session.shows(4)
+        session.drawUntil { (session.view.value as? ReaderView.Showing)?.pages?.any { it.number == 2 && it.failure != null } == true }
+        for (number in 3..4) {
+            session.turn(forward = true)
+            session.shows(number)
+        }
 
         session.drawUntil { (session.view.value as? ReaderView.Showing)?.problem != null }
         assertEquals("Page 2: This page can't be decoded.", (session.view.value as ReaderView.Showing).problem!!.message)
@@ -370,8 +375,11 @@ class AndroidWebpTest {
 
         // Accepting the new pages opens them as a revision without digests.
         val accepted = open(firstDigests())
-        accepted.shows(3)
-        accepted.turn(forward = true)
+        accepted.shows(1)
+        for (number in 2..4) {
+            accepted.turn(forward = true)
+            accepted.shows(number)
+        }
         accepted.drawUntil { saves.any { it.completed } }
         accepted.closeAndCheckNothingIsKept(resources)
     }

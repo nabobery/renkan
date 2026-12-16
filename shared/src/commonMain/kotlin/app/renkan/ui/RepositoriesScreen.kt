@@ -311,8 +311,8 @@ private fun Question(repository: SourceRepository, question: RepositoryQuestion,
 
 internal fun originQuestion(subject: String, use: OriginUse, origin: String): String = when (use) {
     OriginUse.Redirect -> "$subject sends Renkan to another server, $origin."
-    OriginUse.PackageList -> "This repository keeps its list of extensions on another server, $origin."
-    OriginUse.Package -> "This repository keeps its extensions on another server, $origin."
+    OriginUse.PackageList -> "$subject keeps its list of extensions on another server, $origin."
+    OriginUse.Package -> "$subject keeps its extensions on another server, $origin."
 } + " Allow this repository to use it from now on?"
 
 internal fun SourceRepository.title(): String = published?.name?.ifBlank { null } ?: origin

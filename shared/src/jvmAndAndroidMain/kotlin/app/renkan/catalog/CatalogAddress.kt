@@ -68,10 +68,11 @@ internal class CatalogAddress private constructor(private val uri: URI) {
 
         /**
          * Refuses hosts such as `2130706433`, `127.1` or `0x7f.0.0.1`, which systems may read as an IP
-         * address although they look like a name.
+         * address although they look like a name, and IPv6 addresses with a zone, which names a network
+         * interface of one device.
          */
         private fun isUnambiguous(host: String): Boolean =
-            host.startsWith("[") || host.substringAfterLast('.').first() !in '0'..'9' || dottedQuad.matches(host)
+            if (host.startsWith("[")) '%' !in host else host.substringAfterLast('.').first() !in '0'..'9' || dottedQuad.matches(host)
 
         private val dottedQuad = Regex("""((25[0-5]|2[0-4]\d|1\d\d|[1-9]?\d)(\.(?!$)|$)){4}""")
 

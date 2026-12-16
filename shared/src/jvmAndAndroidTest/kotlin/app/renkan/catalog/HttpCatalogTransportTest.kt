@@ -37,6 +37,7 @@ class HttpCatalogTransportTest {
         private val listener = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
         val heads = ConcurrentLinkedQueue<List<String>>()
         private val sockets = ConcurrentLinkedQueue<Socket>()
+        val accepted: Int get() = sockets.size
 
         init {
             thread(isDaemon = true) {
@@ -152,7 +153,9 @@ class HttpCatalogTransportTest {
     fun aHostThatLeadsToThisDeviceIsNotContactedForAPublicOne() {
         Server { _, socket -> socket.send("HTTP/1.1 200 OK\nContent-Length: 0") }.use { server ->
             assertEquals(RefreshProblem.LocalAddress, problem(server.address("/"), publicOnly = true))
-            assertEquals(0, server.heads.size)
+            // Connections are accepted in order, so one made before this request would be counted by now.
+            runBlocking { transport.get(server.address("/"), 100, publicOnly = false) }
+            assertEquals(1, server.accepted)
         }
     }
 
@@ -165,6 +168,18 @@ class HttpCatalogTransportTest {
             server.address("/")
         }
         assertEquals(RefreshProblem.Unreachable, problem(closed))
+    }
+
+    @Test
+    fun aBodyThatStopsArrivingTimesOut() {
+        val release = CountDownLatch(1)
+        Server { _, socket ->
+            socket.send("HTTP/1.1 200 OK\nContent-Length: 50", ByteArray(10))
+            release.await(60, SECONDS)
+        }.use { server ->
+            assertEquals(RefreshProblem.TimedOut, problem(server.address("/"), HttpCatalogTransport(timeout = 200.milliseconds)))
+            release.countDown()
+        }
     }
 
     /** Cancels a fetch the server leaves waiting in [stage], and waits until the server sees the connection close. */

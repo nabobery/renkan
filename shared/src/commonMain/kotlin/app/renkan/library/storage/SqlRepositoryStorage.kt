@@ -149,8 +149,11 @@ internal open class SqlRepositoryReader(
     }
 }
 
-/** [poisonOnFailure] runs a write of several statements and keeps the transaction from committing when it fails. */
-internal class SqlRepositoryWriter(connection: SQLiteConnection, requireActive: () -> Unit, private val poisonOnFailure: (() -> Unit) -> Unit) :
+/**
+ * [settling] runs a change, ends the requests of sources that can no longer use what they did, and
+ * keeps the transaction from committing when either fails.
+ */
+internal class SqlRepositoryWriter(connection: SQLiteConnection, requireActive: () -> Unit, private val settling: (() -> Unit) -> Unit) :
     SqlRepositoryReader(connection, requireActive), RepositoryWriter {
 
     override fun addRepository(address: String): RepositoryId {
@@ -166,7 +169,7 @@ internal class SqlRepositoryWriter(connection: SQLiteConnection, requireActive: 
             id.value,
         ) { RefreshTicket(id, it.getLong(0), it.getLong(1)) }.singleOrNull() ?: stale("The repository was removed or is disabled.")
 
-    override fun activateCatalog(ticket: RefreshTicket, catalog: SourceCatalog, at: Instant) = poisonOnFailure {
+    override fun activateCatalog(ticket: RefreshTicket, catalog: SourceCatalog, at: Instant) = settling {
         val id = ticket.repositoryId.value
         val published = catalog.repository
         val replaced = list(
@@ -211,7 +214,7 @@ internal class SqlRepositoryWriter(connection: SQLiteConnection, requireActive: 
         if (recorded.isEmpty()) endedTicket()
     }
 
-    override fun setRepositoryEnabled(id: RepositoryId, enabled: Boolean) = poisonOnFailure {
+    override fun setRepositoryEnabled(id: RepositoryId, enabled: Boolean) = settling {
         val changed = list(
             """
             UPDATE source_repository SET enabled = ?1, request = request + 1, snapshot = snapshot + (?1 = 0 AND snapshot > 0)
@@ -223,14 +226,14 @@ internal class SqlRepositoryWriter(connection: SQLiteConnection, requireActive: 
         if (!enabled) execute("DELETE FROM extension_probe WHERE repository_id = ?", id.value)
     }
 
-    override fun removeRepository(id: RepositoryId) = execute("DELETE FROM source_repository WHERE id = ?", id.value)
+    override fun removeRepository(id: RepositoryId) = settling { execute("DELETE FROM source_repository WHERE id = ?", id.value) }
 
     override fun approveOrigin(id: RepositoryId, origin: String) {
         if (repository(id) == null) stale("The repository was removed.")
         execute("INSERT INTO repository_approved_origin VALUES (?, ?) ON CONFLICT DO NOTHING", id.value, origin)
     }
 
-    override fun setContentChoices(choices: ContentChoices) = poisonOnFailure {
+    override fun setContentChoices(choices: ContentChoices) = settling {
         execute("DELETE FROM catalog_choice")
         choices.languages.forEach { execute("INSERT INTO catalog_choice VALUES (?, ?)", LANGUAGE, it) }
         choices.content.forEach { execute("INSERT INTO catalog_choice VALUES (?, ?)", CONTENT, it.code) }
@@ -238,7 +241,11 @@ internal class SqlRepositoryWriter(connection: SQLiteConnection, requireActive: 
 
     private fun endedTicket(): Nothing = stale("The repository was refreshed again, disabled or removed meanwhile.")
 
-    private fun stale(message: String): Nothing = throw LibraryStaleStateException(message)
+    private fun stale(message: String): Nothing {
+        val failure = LibraryStaleStateException(message)
+        settling { throw failure }
+        throw failure
+    }
 
     private companion object {
         const val TICKET_HOLDS = "id = ? AND enabled = 1 AND request = ? AND snapshot = ?"

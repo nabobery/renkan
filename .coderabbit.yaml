@@ -1,0 +1,99 @@
+# yaml-language-server: $schema=https://docs.coderabbit.ai/schema/schema.v3.json
+version: 3
+language: "en-US"
+inheritance: false
+
+reviews:
+  behavior:
+    profile: "chill"
+    auto_approvals:
+      enabled: false
+      allow_author_approval: false
+      override_requested_reviewers_only: true
+    status:
+      progress_updates: true
+      fail_on_error: false
+    merge_risk_instructions: >-
+      Renkan is an offline-first reader whose library exists only on the
+      person's device, so a bad upgrade cannot be repaired from a server.
+      Critical risk: demonstrated loss or corruption of library rows, reading
+      progress or the person's files. High risk: LibrarySchema.kt and its
+      upgrade path, transactions in library/storage/, reading generations and
+      automatic completion, Android grant release, archive validation, and
+      resource reservations around decoding. Moderate risk: other runtime
+      behavior, packaging and dependency upgrades. Low risk: tests, docs and
+      comments that keep coverage and documented procedures intact. Minimal
+      risk: mechanical edits without behavior changes. Raise the rating when
+      the change affects a target that hosted CI does not exercise, such as
+      Android region decoding on a device.
+    security_risk_instructions: >-
+      Renkan has no server and no accounts. Untrusted input is the content the
+      person opens or downloads: archives, entry names, ComicInfo.xml, image
+      bytes, and folders listed by third-party document providers. The checks
+      that contain it are ZipPreflight, ChapterSources.kt, ReadBudget,
+      EntryNames, ComicInfoXml, PageImageCheck, PngStreamCheck, ArchiveStaging and ResourceBudget.
+      High risk: weakening one of these checks, reading or writing outside
+      the selected files and Renkan's private directories, running code that
+      Renkan did not ship, adding an Android permission, exported component,
+      cleartext traffic or network destination, allowing Android backup of the
+      library, or exposing a CI secret to pull request code. Critical risk:
+      demonstrated code execution or access to files the person did not
+      select. Low risk: a local race that ADR 0004 already accepts.
+    code_guidelines:
+      enabled: true
+      filePatterns:
+        - files: "docs/adr/0001-kmp-shared-core-and-thin-launchers.md"
+          applyTo: "shared/**,androidApp/**,desktopApp/**,iosApp/**,**/*.gradle.kts,gradle/**"
+        - files: "docs/adr/0002-sqlite-identity-and-forward-only-schema.md"
+          applyTo: "shared/src/*/kotlin/app/renkan/library/storage/**,androidApp/src/main/**"
+        - files: "docs/adr/0003-bounded-local-archive-and-folder-indexing.md"
+          applyTo: "shared/src/*/kotlin/app/renkan/library/index/**,shared/src/*/kotlin/app/renkan/library/NaturalPageOrder*.kt"
+        - files: "docs/adr/0004-device-local-file-access-and-relink.md"
+          applyTo: "shared/src/*/kotlin/app/renkan/library/**,androidApp/src/main/**,desktopApp/src/main/**"
+        - files: "docs/adr/0005-bounded-band-decoding-and-resource-budgets.md"
+          applyTo: "shared/src/*/kotlin/app/renkan/reader/**,shared/src/*/kotlin/app/renkan/library/index/PageImageCheck*.kt,androidApp/src/main/**,desktopApp/src/main/**"
+        - files: "docs/adr/0006-reading-progress-generations-and-completion.md"
+          applyTo: "shared/src/*/kotlin/app/renkan/reader/**,shared/src/*/kotlin/app/renkan/library/**,shared/src/*/kotlin/app/renkan/ui/**"
+        - files: "docs/building.md"
+          applyTo: "shared/**,androidApp/**,desktopApp/**,iosApp/**,gradle/**,**/*.gradle.kts,.github/workflows/**"
+  auto_review:
+    enabled: true
+    incremental_review: true
+    pause_after_reviewed_commits: 5
+    drafts: false
+    # Pull requests here are often stacked on another feature branch.
+    base_branches: [".*"]
+  output:
+    review_info: true
+    review_details: false
+    summary:
+      placement: "off"
+    walkthrough:
+      collapse: true
+      review_status: true
+      changed_files_summary: false
+      related_issues: false
+      related_prs: false
+    chat:
+      allow_non_org_members: false
+    metadata:
+      labels:
+        mode: "off"
+      reviewers:
+        mode: "off"
+  tools:
+    # Without a detekt config in this repository, detekt reports mostly line length and magic numbers.
+    detekt:
+      enabled: false
+    languagetool:
+      enabled: false
+    markdownlint:
+      enabled: false
+
+fun:
+  tone_instructions: >-
+    Be direct and skip pleasantries. Report concrete defects with file, trigger
+    and impact. Skip formatting, import order and missing KDoc. Read the matching
+    ADR before questioning a limit, since many are accepted decisions.
+  in_progress_fortune: false
+  art: false

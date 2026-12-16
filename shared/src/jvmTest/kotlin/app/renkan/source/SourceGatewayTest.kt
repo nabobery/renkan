@@ -17,6 +17,7 @@ import app.renkan.source.SourceFixture.KOMGA
 import app.renkan.source.SourceFixture.addSource
 import app.renkan.source.SourceFixture.approveExtension
 import app.renkan.source.SourceFixture.sourceIds
+import java.io.IOException
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -38,6 +39,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Asks scripted sources through the real library database and session sharing. */
 class SourceGatewayTest {
@@ -59,7 +61,10 @@ class SourceGatewayTest {
         val sessions = SourceSessions(runner, scope)
         /** How often the gateway turned to the library. */
         val lookups = MutableStateFlow(0)
-        val gateway = SourceGateway({ lookups.update { it + 1 }; db }, sessions, { ActivePackages { _, _ -> code } }, secrets)
+
+        /** Runs each time before the gateway gets the library. */
+        @Volatile var turning: suspend () -> Unit = {}
+        val gateway = SourceGateway({ lookups.update { it + 1 }; turning(); db }, sessions, { ActivePackages { _, _ -> code } }, secrets)
 
         suspend fun source(id: Int = 0, packageName: String = KOMGA): SourceInstanceId =
             db.addSource(sourceIds[id], packageName).also { secrets.kept[it] = "key-$id" }
@@ -336,6 +341,53 @@ class SourceGatewayTest {
         gateway.changeSecret(source, "another")
         gateway.titles(source, SourceQuery.Popular, 1)
         assertEquals(listOf("key-0", "another"), runner.started.map { it.start.access.secret })
+    }
+
+    @Test
+    fun whatTheKeyBeforeListedIsNotStoredOnceAnotherIsOrMayBe() {
+        for (saved in listOf(true, false)) gatewayTest {
+            val source = source()
+            val opened = gateway.chapters(source, title)
+            val edition = gateway.add(opened, allowSameTitle = false).editionId
+            val stored = db.read { it.remote.remoteChapters(edition) }
+            val listed = server.chapters
+            val answered = CompletableDeferred<Unit>()
+            val released = CompletableDeferred<Unit>()
+            server.chapters = { listing ->
+                turning = {
+                    answered.complete(Unit)
+                    released.await()
+                }
+                listed(listing).let { it.copy(chapters = it.chapters + ListedChapter("/b/3", "3", 3f)) }
+            }
+            val refreshing = scopeAsync { runCatching { gateway.refresh(edition) } }
+            withTimeout(10_000) { answered.await() }
+
+            val ending = CompletableDeferred<Unit>()
+            val ended = CompletableDeferred<Unit>()
+            server.ending = {
+                ending.complete(Unit)
+                ended.await()
+            }
+            if (!saved) secrets.keeping = { throw IOException("No space left") }
+            val changing = scopeAsync { runCatching { gateway.changeSecret(source, "another") } }
+            withTimeout(10_000) { ending.await() }
+            assertEquals(if (saved) "another" else "key-0", secrets.kept[source])
+            // The source still ends while the earlier answer is ready to be stored.
+            released.complete(Unit)
+            val early = withTimeoutOrNull(200) { refreshing.await() }
+            ended.complete(Unit)
+
+            assertNull(early)
+            assertEquals(saved, withTimeout(10_000) { changing.await() }.isSuccess)
+            assertEquals(SourceProblem.Unavailable, (withTimeout(10_000) { refreshing.await() }.exceptionOrNull() as? SourceFailure)?.problem)
+            assertProblem(SourceProblem.Unavailable) { gateway.add(opened, allowSameTitle = true) }
+            assertProblem(SourceProblem.Unavailable) { gateway.keepForReading(opened, "/b/1") }
+            assertEquals(stored, db.read { it.remote.remoteChapters(edition) })
+
+            assertEquals(1, gateway.refresh(edition))
+            assertEquals(if (saved) "another" else "key-0", runner.started.last().start.access.secret)
+        }
     }
 
     @Test

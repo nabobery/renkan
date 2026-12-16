@@ -33,6 +33,7 @@ import app.renkan.library.index.TestWebps
 import app.renkan.source.SourceFixture.KOMGA
 import app.renkan.source.SourceFixture.addSource
 import app.renkan.source.SourceFixture.approveExtension
+import app.renkan.source.SourceFixture.listExtension
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
@@ -58,6 +59,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Sets up and browses scripted sources with the real gateway, library and database. */
 class SourceControllerTest {
@@ -625,6 +627,33 @@ class SourceControllerTest {
     }
 
     @Test
+    fun listIsNeitherContinuedNorOpenedOverAnotherConnectionUntilItsSourceIsBrowsedAgain() = sourcesTest {
+        val source = setUp()
+        browsing { it.offers != null }
+        val asked = CopyOnWriteArrayList<String>()
+        server.titles = { _, page -> asked += "titles $page"; ListedTitles(listOf(ListedTitle("/$page", "Title $page")), hasMore = true) }
+        server.chapters = { asked += "chapters"; ListedChapters(it.title, emptyList()) }
+        server.abilities = { asked += "abilities"; SourceAbilities(latest = true, filters = emptyList()) }
+        library.openDatabase().write { it.remote.setSourceEnabled(source.id, false); it.remote.setSourceEnabled(source.id, true) }
+        extensionsChanged()
+        until { it.sources.single().connection != source.connection }
+
+        sources.more()
+        val listed = browsing { it.problem != null }
+        assertEquals(SourceProblem.Unavailable, listed.problem)
+        sources.open(listed.titles.single())
+        assertEquals(SourceProblem.Unavailable, browsing { it.opened?.loading == false }.opened!!.problem)
+        sources.open(null)
+        sources.loadFilters()
+        assertEquals(SourceProblem.Unavailable, browsing { it.offersProblem != null }.offersProblem)
+        assertEquals(emptyList(), asked)
+
+        sources.browse(null)
+        sources.browse(source.id)
+        assertEquals(listOf("Title 1"), browsing { it.titles.isNotEmpty() }.titles.map { it.title })
+    }
+
+    @Test
     fun partThatOnlyRepeatsTitlesEndsTheList() = sourcesTest {
         server.titles = { _, _ -> ListedTitles(listOf(ListedTitle("/1", "Title 1")), hasMore = true) }
         setUp()
@@ -1008,5 +1037,91 @@ class SourceControllerTest {
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
         assertEquals("new-key", runner.started.last().start.access.secret)
+    }
+
+    @Test
+    fun checkAnsweredForTheKeyBeforeStoresNothingWhileThatKeyIsChanged() = sourcesTest {
+        val source = setUp()
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.chapters != null }
+        sources.add()
+        val edition = library { it.editions.isNotEmpty() }.editions.single().id
+        val before = server.chapters
+        val answered = CompletableDeferred<Unit>()
+        val released = CompletableDeferred<Unit>()
+        server.chapters = { title ->
+            beforeLibrary = {
+                answered.complete(Unit)
+                released.await()
+            }
+            before(title).let { it.copy(chapters = it.chapters + ListedChapter("/b/3", "Three", 3f)) }
+        }
+        sources.refresh(edition)
+        withTimeout(20_000) { answered.await() }
+
+        val ending = CompletableDeferred<Unit>()
+        val ended = CompletableDeferred<Unit>()
+        server.ending = {
+            ending.complete(Unit)
+            ended.await()
+        }
+        sources.changeKey(source.id, "new-key")
+        withTimeout(20_000) { ending.await() }
+        released.complete(Unit)
+        val early = withTimeoutOrNull(200) { library.state.first { "Checking" !in it.notice.orEmpty() }.notice }
+        ended.complete(Unit)
+
+        assertNull(early)
+        library { "wasn't checked" in it.notice.orEmpty() }
+        assertEquals(2, library.openDatabase().read { it.remote.remoteChapters(edition) }.size)
+        assertEquals("new-key", secrets.kept[source.id])
+    }
+
+    @Test
+    fun sourceWhoseKeyCannotBeKeptSaysItWasAddedAndTakesItsKeyLater() = sourcesTest {
+        approve()
+        val offer = until { it.offers.size == 2 }.offers[0]
+        secrets.keeping = { throw IOException("The device's key storage failed.") }
+        sources.setUp(offer, "https://library.example", "the-key")
+        val shown = until { it.notice != null && it.sources.singleOrNull()?.standing == SourceStanding.KeyMissing }
+        assertTrue("was added" in shown.notice!! && "Change key" in shown.notice, shown.notice)
+        assertNull(shown.browsing)
+
+        secrets.keeping = {}
+        sources.changeKey(shown.sources.single().id, "the-key")
+        until { it.notice == null && it.sources.single().standing == SourceStanding.Ready }
+    }
+
+    @Test
+    fun extensionWhoseRepositoryListsANewerVersionAsksForItsUpdateAndLeavesItsSourcesReady() = sourcesTest {
+        val source = setUp()
+        library.openDatabase().write { it.listExtension(versionCode = 2) }
+        extensionsChanged()
+        val outdated = until { it.offers.isEmpty() }
+        assertEquals(1, outdated.needingUpdate.size)
+        assertEquals(SourceStanding.Ready, outdated.sources.single { it.id == source.id }.standing)
+
+        approve(versionCode = 2)
+        assertEquals(emptyList(), until { it.offers.size == 2 }.needingUpdate)
+    }
+
+    @Test
+    fun reconnectingToAnOutdatedExtensionSaysToUpdateIt() = sourcesTest {
+        val source = setUp()
+        val repository = library.openDatabase().read { it.catalog.repositories().single().id }
+        library.openDatabase().write { it.catalog.removeRepository(repository) }
+        val address = "https://other.example/index.pb"
+        approve(versionCode = 2, address = address)
+        val offered = until { it.sources.single().standing is SourceStanding.OtherExtension }.sources.single()
+        library.openDatabase().write { it.listExtension(versionCode = 3, address = address) }
+
+        sources.reconnect(offered)
+        val refused = until { it.notice != null }
+        assertTrue("newer version" in refused.notice!!, refused.notice)
+        assertIs<SourceStanding.OtherExtension>(refused.sources.single().standing)
+
+        approve(versionCode = 3, address = address)
+        sources.reconnect(offered)
+        assertEquals(source.id, until { it.sources.single().standing == SourceStanding.Ready }.sources.single().id)
     }
 }

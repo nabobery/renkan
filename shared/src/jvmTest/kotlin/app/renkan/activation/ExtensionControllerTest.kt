@@ -1,5 +1,9 @@
 package app.renkan.activation
 
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteDriver
+import androidx.sqlite.SQLiteStatement
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import app.renkan.catalog.CatalogAddress
 import app.renkan.catalog.CatalogFixtures
 import app.renkan.catalog.CatalogFixtures.extension
@@ -15,7 +19,9 @@ import app.renkan.catalog.SourceId
 import app.renkan.catalog.gzip
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.RepositoryId
+import app.renkan.library.storage.SqlActivationReader
 import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.useThenClose
 import app.renkan.library.storage.withLibrary
 import java.io.IOException
 import java.nio.file.Files
@@ -46,7 +52,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
-import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
@@ -202,7 +207,13 @@ class ExtensionControllerTest {
     }
 
     /** Runs [body] with production controllers over [path] as one run of the app would, and closes them. */
-    private suspend fun app(path: String, network: Network = Network(), trial: Trial = Trial(), body: suspend App.() -> Unit) = withLibrary(path) { db ->
+    private suspend fun app(
+        path: String,
+        network: Network = Network(),
+        trial: Trial = Trial(),
+        driver: SQLiteDriver = BundledSQLiteDriver(),
+        body: suspend App.() -> Unit,
+    ) = LibraryDatabase.open(path, driver).useThenClose { db ->
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val fetcher = RepositoryFetcher(network)
         val repositories = RepositoryController({ db }, scope, fetcher)
@@ -243,7 +254,7 @@ class ExtensionControllerTest {
             extensions.answer(name, question, allow = true)
 
             assertEquals(ExtensionStatus(name, active = version(id, 20), sources = listOf(sourceOf())), status(name) { it.active != null && it.step == null })
-            assertEquals(ActivationRecord(probing = version(id, 20)), recorded.await())
+            assertEquals(ActivationRecord(probing = version(id, 20)), withTimeout(30.seconds) { recorded.await() })
             assertEquals(listOf("$name 20 $name.Main"), trial.runs.toList())
             assertEquals(ActivationRecord(active = version(id, 20)), record(name))
         }
@@ -308,7 +319,7 @@ class ExtensionControllerTest {
             val id = addRepository(index)
             extensions.install(id, name)
             val question = status(name) { it.question != null && it.step == null }.question!!
-            assertEquals(ExtensionQuestion.ContactOrigin(id, OriginUse.Package, "https://files.example"), question)
+            assertEquals(ExtensionQuestion.ContactOrigin(id, "Example", OriginUse.Package, "https://files.example"), question)
             assertEquals(listOf(index), network.requests.toList())
 
             extensions.answer(name, question, allow = true)
@@ -356,7 +367,7 @@ class ExtensionControllerTest {
                 }
                 extensions.install(id, name)
                 extensions.answer(name, status(name) { it.question != null && it.step == null }.question!!, allow = true)
-                started.await()
+                withTimeout(30.seconds) { started.await() }
 
                 end(id)
 
@@ -387,7 +398,7 @@ class ExtensionControllerTest {
             status(other) { it.question != null && it.step == null }
             extensions.install(id, name)
             extensions.answer(name, status(name) { it.question != null && it.step == null }.question!!, allow = true)
-            started.await()
+            withTimeout(30.seconds) { started.await() }
 
             // One transaction, so nobody sees the repository turned off.
             db.write {
@@ -414,7 +425,7 @@ class ExtensionControllerTest {
             }
             extensions.install(id, name)
             extensions.answer(name, status(name) { it.question != null && it.step == null }.question!!, allow = true)
-            started.await()
+            withTimeout(30.seconds) { started.await() }
             extensions.install(id, other)
             status(other) { it.question != null && it.step == null }
             refresh(id)
@@ -487,7 +498,7 @@ class ExtensionControllerTest {
                 withContext(NonCancellable) { answer.await() }
             }
             extensions.install(id, name)
-            started.await()
+            withTimeout(30.seconds) { started.await() }
             extensions.cancel(name)
             answer.complete(started())
 
@@ -606,7 +617,7 @@ class ExtensionControllerTest {
                 awaitCancellation()
             }
             extensions.install(id, name)
-            started.await()
+            withTimeout(30.seconds) { started.await() }
 
             extensions.remove(name)
 
@@ -968,7 +979,7 @@ class ExtensionControllerTest {
                 working(ran)
             }
             install(id, dependent)
-            assertEquals(version(runtimeId, 1, RuntimePackage.NAME), recorded.await())
+            assertEquals(version(runtimeId, 1, RuntimePackage.NAME), withTimeout(30.seconds) { recorded.await() })
             assertEquals(ActivationRecord(active = version(runtimeId, 1, RuntimePackage.NAME)), record(RuntimePackage.NAME))
             db.write {
                 it.activation.startProbe(version(id, 20, dependent), snapshot = 1)
@@ -983,26 +994,63 @@ class ExtensionControllerTest {
 
     @Test
     fun anActivationEndsTheTrialOfTheRuntimeInTheSameTransaction() = libraryTest { path ->
-        app(path) {
+        val driver = CommitWatchingDriver()
+        app(path, driver = driver) {
             val runtimeId = addRepository(runtimeIndex)
             val id = addRepository(index)
             install(runtimeId, RuntimePackage.NAME)
-            val working = trial.answer
-            coroutineScope {
-                val seen = CompletableDeferred<ActivationRecord>()
-                trial.answer = { ran ->
-                    // Transactions take turns, so one of these reads waits for its turn right after the activation.
-                    repeat(4) {
-                        launch(Dispatchers.Default) {
-                            while (!seen.isCompleted) {
-                                db.read { if (it.activation.record(dependent).active != null) seen.complete(it.activation.record(RuntimePackage.NAME)) }
-                            }
-                        }
+            val activated = ConcurrentLinkedQueue<ActivationRecord>()
+            driver.committed = { connection ->
+                val stored = SqlActivationReader(connection) {}
+                if (stored.record(dependent).active != null) activated += stored.record(RuntimePackage.NAME)
+            }
+            install(id, dependent)
+            assertEquals(ActivationRecord(active = version(runtimeId, 1, RuntimePackage.NAME)), activated.first())
+        }
+    }
+
+    @Test
+    fun aCheckNeverRunsAVersionThatWasReplacedUnseen() = libraryTest { path ->
+        val driver = CommitWatchingDriver()
+        app(path, driver = driver) {
+            val id = addRepository(index)
+            install(id, name)
+            network.listed = 21
+            refresh(id)
+            driver.committed = { connection -> if (SqlActivationReader(connection) {}.record(name).active == version(id, 21)) driver.refusesReads = true }
+            extensions.install(id, name)
+            val runs = listOf("$name 20 $name.Main", "$name 21 $name.Main")
+            withTimeout(30.seconds) { extensions.state.first { trial.runs.toList() == runs && it.of(name)?.step == null } }
+            assertEquals(version(id, 20), extensions.state.value.of(name)?.active)
+
+            driver.committed = {}
+            driver.refusesReads = false
+            extensions.check(name)
+
+            status(name) { it.active == version(id, 21) && it.step == null }
+            assertEquals(runs, trial.runs.toList())
+        }
+    }
+
+    /** Calls [committed] right after each commit, before anything else can use the library. */
+    private class CommitWatchingDriver : SQLiteDriver {
+        @Volatile
+        var committed: (SQLiteConnection) -> Unit = {}
+
+        @Volatile
+        var refusesReads = false
+
+        override fun open(fileName: String): SQLiteConnection {
+            val connection = BundledSQLiteDriver().open(fileName)
+            return object : SQLiteConnection by connection {
+                override fun prepare(sql: String): SQLiteStatement {
+                    if (refusesReads && sql == "BEGIN DEFERRED") throw IOException("refused")
+                    val statement = connection.prepare(sql)
+                    if (sql != "COMMIT") return statement
+                    return object : SQLiteStatement by statement {
+                        override fun step(): Boolean = statement.step().also { committed(connection) }
                     }
-                    working(ran)
                 }
-                install(id, dependent)
-                assertEquals(ActivationRecord(active = version(runtimeId, 1, RuntimePackage.NAME)), withTimeout(30.seconds) { seen.await() })
             }
         }
     }
