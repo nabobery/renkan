@@ -70,6 +70,22 @@ class SourceSessionsTest {
     }
 
     @Test
+    fun cancelledRequestDoesNotJoinASourceThatRuns() = runBlocking {
+        val sessions = sessions(idle = 20.milliseconds)
+        val lease = sessions.source("a")
+        var joined = false
+        launch {
+            cancel()
+            sessions.source("a")
+            joined = true
+        }.join()
+        assertFalse(joined)
+        // Nor does it count as one that uses it.
+        lease.close()
+        withTimeout(10_000) { runner.started.single().ending.await() }
+    }
+
+    @Test
     fun trialRunsAloneAndHoldsUpSources() = runBlocking {
         val sessions = sessions()
         sessions.source("a").close()

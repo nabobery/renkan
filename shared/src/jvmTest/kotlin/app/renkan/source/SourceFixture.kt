@@ -57,9 +57,15 @@ internal object SourceFixture {
 internal class FakeSecrets : SourceSecrets {
     val kept = ConcurrentHashMap<SourceInstanceId, String>()
 
+    /** Run before and after a secret is kept. One that throws fails the write. */
+    @Volatile var keeping: suspend () -> Unit = {}
+    @Volatile var keptOne: suspend () -> Unit = {}
+
     override suspend fun read(id: SourceInstanceId): String? = kept[id]
 
     override suspend fun write(id: SourceInstanceId, secret: String) {
+        keeping()
         kept[id] = secret
+        keptOne()
     }
 }

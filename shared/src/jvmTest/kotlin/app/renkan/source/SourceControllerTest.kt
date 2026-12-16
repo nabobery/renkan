@@ -21,8 +21,11 @@ import app.renkan.library.index.EncodedPngs
 import app.renkan.library.index.TestImages
 import app.renkan.source.SourceFixture.KOMGA
 import app.renkan.source.SourceFixture.approveExtension
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -250,13 +253,14 @@ class SourceControllerTest {
 
     @Test
     fun titleFoundIsOpenedInItsOwnSourceAndTheSearchWaitsMeanwhile() = sourcesTest {
-        val first = setUp()
-        val second = setUp(1)
+        setUp()
+        setUp(1)
         sources.browse(null)
-        val ids = sources.state.value.offers.map { it.sourceId }
         val asked = CompletableDeferred<Unit>()
+        // Either source can have the first turn.
+        val turns = AtomicInteger()
         server.titles = { _, _ ->
-            if (runner.started.last().start.sourceId == ids[1]) {
+            if (turns.incrementAndGet() == 2) {
                 asked.complete(Unit)
                 kotlinx.coroutines.awaitCancellation()
             }
@@ -264,19 +268,19 @@ class SourceControllerTest {
         }
         sources.search("seed")
         withTimeout(20_000) { asked.await() }
-        val found = found { it.sources[0].status == PageStatus.Complete }.sources[0]
+        val (done, waiting) = sources.found.value.sources.partition { it.status == PageStatus.Complete }
+        val found = done.single()
 
         sources.openFound(found.source, found.entries.single())
         val opened = browsing { it.opened?.chapters != null }
-        assertEquals(first.id, opened.source)
+        assertEquals(found.source.id, opened.source)
         assertTrue(opened.titleOnly)
-        assertEquals(PageStatus.Stopped, sources.found.value.sources[1].status)
-        assertEquals(second.id, sources.found.value.sources[1].source.id)
+        assertEquals(PageStatus.Stopped, sources.found.value.of(waiting.single().source)?.status)
 
         server.titles = { _, _ -> ListedTitles(emptyList(), hasMore = false) }
         sources.open(null)
         assertNull(sources.state.value.browsing)
-        assertEquals(listOf("Seed"), found { it.sources[1].status == PageStatus.Complete }.sources[0].entries.map { it.title })
+        assertEquals(listOf("Seed"), found { it.of(waiting.single().source)?.status == PageStatus.Complete }.of(found.source)?.entries?.map { it.title })
     }
 
     @Test
@@ -456,6 +460,119 @@ class SourceControllerTest {
         // A click on what the screen still shows for a moment.
         sources.openFound(before.source, before.entries.first())
         assertNull(sources.state.value.browsing)
+    }
+
+    @Test
+    fun nothingAnEarlierKeyFoundIsAskedForOnceAnotherIsBeingKept() {
+        // Held before the new key is stored, then stored or refused, and held once stored while the source still runs with the one before.
+        for ((stored, fails) in listOf(false to false, false to true, true to false)) sourcesTest {
+            val source = setUp()
+            val asked = CopyOnWriteArrayList<String>()
+            server.titles = { query, page ->
+                asked += "${(query as SourceQuery.Search).text} $page"
+                ListedTitles(listOf(ListedTitle("/${query.text}", query.text)), hasMore = true)
+            }
+            server.chapters = { asked += it.key; ListedChapters(it.title, emptyList()) }
+            server.cover = { asked += it; TestImages.png(30, 40) }
+            sources.browse(null)
+            sources.search("before")
+            val before = found { it.sources.singleOrNull()?.status == PageStatus.More }.sources.single()
+            asked.clear()
+            val changing = CompletableDeferred<Unit>()
+            val go = CompletableDeferred<Unit>()
+            val barrier: suspend () -> Unit = { changing.complete(Unit); go.await(); if (fails) throw IOException("full") }
+            if (stored) secrets.keptOne = barrier else secrets.keeping = barrier
+
+            sources.changeKey(source.id, "another-key")
+            withTimeout(20_000) { changing.await() }
+            sources.openFound(before.source, before.entries.single())
+            sources.searchMore(before.source)
+            sources.retrySearch(before.source)
+            assertNull(sources.cover(source.id, "/cover"))
+            assertNull(sources.state.value.browsing)
+            assertEquals("", sources.found.value.query)
+
+            // What the person asks for meanwhile waits for the key.
+            sources.search("after")
+            kotlinx.coroutines.delay(300)
+            assertEquals(emptyList(), asked)
+            assertIs<PageStatus.Loading>(sources.found.value.sources.single().status)
+            go.complete(Unit)
+            val after = found { it.sources.singleOrNull()?.status == PageStatus.More }.sources.single()
+            assertEquals(listOf("after"), after.entries.map { it.title })
+            assertEquals(if (fails) "the-key" else "another-key", runner.started.last().start.access.secret)
+            sources.openFound(before.source, before.entries.single())
+            assertNull(sources.state.value.browsing)
+            sources.openFound(after.source, after.entries.single())
+            browsing { it.opened?.loading == false }
+            assertEquals(listOf("after 1", "/after"), asked)
+            assertEquals(source.connection, sources.state.value.sources.single().connection)
+        }
+    }
+
+    @Test
+    fun workThatWaitsItsTurnIsDroppedWithTheKeyItWasAskedUnder() = sourcesTest {
+        val source = setUp()
+        val asked = CopyOnWriteArrayList<String>()
+        val both = CompletableDeferred<Unit>()
+        val go = CompletableDeferred<Unit>()
+        server.cover = {
+            asked += it
+            if (asked.size == 2) both.complete(Unit)
+            withContext(NonCancellable) { go.await() }
+            TestImages.png(30, 40)
+        }
+        val first = List(2) { scope.async { sources.cover(source.id, "/$it") } }
+        withTimeout(20_000) { both.await() }
+        val waiting = scope.async { sources.cover(source.id, "/waiting") }
+        kotlinx.coroutines.delay(300)
+        sources.changeKey(source.id, "another-key")
+        go.complete(Unit)
+        withTimeout(20_000) { (first + waiting).forEach { assertNull(it.await()) } }
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() && !it.loading }
+        assertEquals(setOf("/0", "/1"), asked.toSet())
+        assertEquals("another-key", runner.started.last().start.access.secret)
+    }
+
+    @Test
+    fun requestHeldUpBeforeItReachedTheSourceIsNotMadeUnderTheNewKey() = sourcesTest {
+        val source = setUp()
+        val asked = CopyOnWriteArrayList<String>()
+        server.chapters = { asked += it.key; ListedChapters(it.title, emptyList()) }
+        val heldUp = CompletableDeferred<Unit>()
+        val go = CompletableDeferred<Unit>()
+        val reached = CompletableDeferred<Unit>()
+        beforeLibrary = {
+            if (heldUp.complete(Unit)) withContext(NonCancellable) { go.await(); reached.complete(Unit) }
+        }
+        sources.open(ListedTitle("/old", "Old"))
+        withTimeout(20_000) { heldUp.await() }
+        sources.changeKey(source.id, "another-key")
+        withTimeout(20_000) { while (secrets.kept[source.id] != "another-key") kotlinx.coroutines.yield() }
+        go.complete(Unit)
+        withTimeout(20_000) { reached.await() }
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() && !it.loading }
+        assertEquals(emptyList(), asked)
+    }
+
+    @Test
+    fun keyThatCannotBeKeptLeavesTheOneBeforeAndASearchThatWorks() = sourcesTest {
+        val source = setUp()
+        sources.browse(null)
+        secrets.keeping = { throw IOException("full") }
+        sources.changeKey(source.id, "another-key")
+        sources.search("title")
+        assertEquals("Title 1", found { it.sources.singleOrNull()?.status == PageStatus.More }.sources.single().entries.single().title)
+        assertEquals("The change couldn't be saved. Try again.", until { it.notice != null }.notice)
+        assertEquals("the-key", runner.started.last().start.access.secret)
+        assertEquals(source, until { !it.loaded || it.sources.isNotEmpty() }.sources.single())
+        secrets.keeping = {}
+        sources.changeKey(source.id, "another-key")
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() && !it.loading }
+        assertEquals("another-key", runner.started.last().start.access.secret)
     }
 
     @Test

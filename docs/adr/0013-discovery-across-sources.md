@@ -15,7 +15,7 @@ Only one source runs at a time, and each runs code that may fail, stall or answe
 ### Searching
 
 - Ask each usable source in turn, and show what each one found under its own name. One that fails says why and can be asked again. It neither hides nor delays what another found beyond its turn. Equal titles are never joined, because their keys mean something only within one source.
-- Bind a search to each source's connection at the time. Results of a source that was turned off or connected anew leave the list. Further pages, links and opened results are asked only of the connection they came from. A chapter chosen for reading is stored first, and from then on opens like any other under the permission its source has then. Another key for a source ends the search, since it may belong to another account. Reading and adding still need the permission that ADR 0011 describes.
+- Bind a search to each source's connection at the time. Results of a source that was turned off or connected anew leave the list. Further pages, links and opened results are asked only of the connection they came from. A chapter chosen for reading is stored first, and from then on opens like any other under the permission its source has then. Another key for a source ends the search before it is stored, since it may belong to another account. What is asked of the source meanwhile waits until the key is stored or refused. Reading and adding still need the permission that ADR 0011 describes.
 - Stop the rest of a search while the person has a title from it open, since the title's source needs the one place there is, and continue it afterwards. Nothing is searched while its screen is closed, and nothing is tried again unasked.
 
 ### Links

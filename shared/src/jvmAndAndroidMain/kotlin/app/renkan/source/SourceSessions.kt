@@ -9,7 +9,9 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
@@ -90,8 +92,11 @@ class SourceSessions internal constructor(private val runner: SourceRunner, priv
      * @throws SourceFailure when it cannot start.
      */
     internal suspend fun acquire(key: Any, start: suspend () -> SourceStart): Lease = gate.withLock {
+        val asking = currentCoroutineContext()
         val shared = synchronized(lock) {
             running?.takeIf { it.key == key && it.usable }?.also { session ->
+                // It may have been cancelled so that it does not ask the one that runs now.
+                asking.ensureActive()
                 session.idling?.cancel()
                 session.users.update { it + 1 }
             }

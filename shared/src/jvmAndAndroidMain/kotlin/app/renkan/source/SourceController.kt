@@ -29,12 +29,16 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -80,6 +84,12 @@ class SourceController(
     private var searching = false
     private val covers = SourceCovers(reading)
 
+    /** What asks for the covers of the source browsed. */
+    private var covering = SupervisorJob(work)
+
+    /** The sources whose key is being changed, once for each change. What is asked for them meanwhile waits. */
+    private val changingKeys = MutableStateFlow(emptyList<SourceInstanceId>())
+
     /** Asks one source at a time, since only one can run. */
     private val search = SourceSearch(CoroutineScope(scope.coroutineContext + work), ListedTitle::key, concurrency = 1, fetch = ::searched)
     override val found: StateFlow<SearchState<SearchedSource, ListedTitle>> = search.state
@@ -115,12 +125,18 @@ class SourceController(
 
     override fun changeKey(source: SourceInstanceId, key: String) {
         val secret = usableKey(key) ?: return
+        // It may be another account's, which need not have what the one before found. Everything
+        // asked for that ends before the new key is stored, so none of it is asked with that one.
+        synchronized(lock) {
+            changingKeys.update { it + source }
+            search.search("", emptyList())
+            if (mutableState.value.browsing?.source == source) browse(null)
+        }
         change {
-            gateway.changeSecret(source, secret)
-            // It may be another account's, which need not have what the one before found.
-            synchronized(lock) {
-                search.search("", emptyList())
-                if (mutableState.value.browsing?.source == source) browse(null)
+            try {
+                gateway.changeSecret(source, secret)
+            } finally {
+                changingKeys.update { it - source }
             }
             null
         }
@@ -147,6 +163,8 @@ class SourceController(
         if (source != null) search.stop()
         forget()
         describing?.cancel()
+        covering.cancel()
+        covering = SupervisorJob(work)
         covers.forget()
         mutableState.update { it.copy(browsing = source?.let(::Browsing)) }
         if (source != null) {
@@ -163,7 +181,7 @@ class SourceController(
             show { it.copy(offersProblem = null) }
             scope.launch(work, start = CoroutineStart.LAZY) {
                 val job = coroutineContext[Job]
-                val answer = answerOf { gateway.abilities(source) }
+                val answer = answerOf { withKey(source) { gateway.abilities(source) } }
                 synchronized(lock) {
                     if (describing === job) show { if (it.source == source) it.copy(offers = answer.getOrNull() ?: it.offers, offersProblem = answer.exceptionOrNull()?.sourceProblem()) else it }
                 }
@@ -199,9 +217,24 @@ class SourceController(
     }
 
     override suspend fun cover(source: SourceInstanceId, address: String, from: Long?): ImageBitmap? {
-        val connection = mutableState.value.sources.firstOrNull { it.id == source && it.standing == SourceStanding.Ready }?.connection ?: return null
-        if (from != null && from != connection) return null
-        return answerOf { covers.cover(Triple(source, connection, address)) { gateway.cover(source, address, connection) } }.getOrNull()
+        val asking = synchronized(lock) {
+            val state = mutableState.value
+            if (state.browsing?.source != source) return null
+            val connection = state.sources.firstOrNull { it.id == source && it.standing == SourceStanding.Ready }?.connection ?: return null
+            if (from != null && from != connection) return null
+            scope.async(covering) {
+                answerOf { withKey(source) { covers.cover(Triple(source, connection, address)) { gateway.cover(source, address, connection) } } }.getOrNull()
+            }
+        }
+        return try {
+            asking.await()
+        } catch (_: CancellationException) {
+            // The person left the list, or whoever asked is gone.
+            currentCoroutineContext().ensureActive()
+            null
+        } finally {
+            asking.cancel()
+        }
     }
 
     override fun list(query: SourceQuery) {
@@ -232,7 +265,7 @@ class SourceController(
             val page = listed + 1
             scope.launch(work, start = CoroutineStart.LAZY) {
                 val job = coroutineContext[Job]
-                val answer = answerOf { gateway.titles(browsing.source, browsing.query, page) }
+                val answer = answerOf { withKey(browsing.source) { gateway.titles(browsing.source, browsing.query, page) } }
                 synchronized(lock) {
                     if (listing !== job) return@synchronized
                     answer.onSuccess { listed = page }
@@ -266,7 +299,7 @@ class SourceController(
             if (title == null) return
             scope.launch(work, start = CoroutineStart.LAZY) {
                 val job = coroutineContext[Job]
-                val answer = answerOf { gateway.chapters(browsing.source, title, browsing.connection) }
+                val answer = answerOf { withKey(browsing.source) { gateway.chapters(browsing.source, title, browsing.connection) } }
                 synchronized(lock) {
                     if (opening !== job) return@synchronized
                     opened = answer.getOrNull()
@@ -333,6 +366,7 @@ class SourceController(
 
     private suspend fun searched(source: SearchedSource, text: String, page: Int): SearchReply<ListedTitle> {
         val link = linkIn(text)
+        changingKeys.first { source.id !in it }
         return try {
             if (link == null) {
                 gateway.titles(source.id, SourceQuery.Search(text), page, source.connection).let { SearchReply.Page(it.titles, it.hasMore) }
@@ -366,6 +400,12 @@ class SourceController(
         val server = mutableState.value.sources.firstOrNull { it.id == source }?.server.orEmpty()
         val address = page?.takeIf { it.all { character -> character in '!'..'~' } }?.let { SourceServer.parse(it.substringBefore('#').substringBefore('?'))?.address }
         return if (server.isNotEmpty() && address != null && (address == server || address.startsWith("$server/"))) this else copy(page = null)
+    }
+
+    /** Runs [request] once no change of the key of [source] is on its way. */
+    private suspend fun <T> withKey(source: SourceInstanceId, request: suspend () -> T): T {
+        changingKeys.first { source !in it }
+        return request()
     }
 
     private fun SourcesState.mayAsk(source: SearchedSource) =
