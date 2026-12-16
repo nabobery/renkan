@@ -74,5 +74,8 @@ internal class FakeRunner(private val server: (SourceStart) -> ScriptedServer = 
 
 internal fun sourceStart(id: Long = 1) = SourceStart(
     PackageCode(Path.of("extension.apk"), listOf("app.example.Source")), SourceId(id), emptyMap(),
-    SourceAccess(SourceServer.parse("https://library.example")!!, "X-API-Key", "secret"),
+    SourceAccess.Server(SourceServer.parse("https://library.example")!!, "X-API-Key", "secret"),
 )
+
+/** The key of a source on the person's server. */
+internal val SourceAccess.secret: String get() = (this as SourceAccess.Server).secret

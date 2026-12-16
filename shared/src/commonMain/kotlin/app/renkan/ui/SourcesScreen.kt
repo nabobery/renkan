@@ -40,6 +40,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
@@ -80,6 +81,7 @@ import app.renkan.source.Sources
 import app.renkan.source.SourcesState
 import app.renkan.source.TitleDetails
 import app.renkan.source.TitleStatus
+import app.renkan.source.WebsiteAccess
 import app.renkan.source.explanation
 import app.renkan.source.linkIn
 import app.renkan.source.sourceProblem
@@ -93,7 +95,7 @@ internal fun SourcesScreen(state: SourcesState, sources: Sources, onBack: () -> 
     SourceList("Sources", "Back to library", onBack, state, sources, modifier) {
         if (!state.loaded) return@SourceList
         item {
-            Explanation("A source is your own server, read through an extension you installed. Renkan asks it only when you browse it, open a chapter or check for new ones.")
+            Explanation("A source is a website or your own server, read through an extension you installed. Renkan asks it only when you browse it, open a chapter or check for new ones.")
         }
         if (state.sources.any { it.standing == SourceStanding.Ready }) {
             item { Button(onClick = onSearch, modifier = Modifier.repositoryContent()) { Text("Search all sources") } }
@@ -109,20 +111,27 @@ internal fun SourcesScreen(state: SourcesState, sources: Sources, onBack: () -> 
             }
         } else if (state.offers.isEmpty()) {
             item {
-                Explanation("Renkan can set up sources of the Komga extension. Install it from an extension repository first. Other extensions can't be used for reading yet.")
+                Explanation("A source needs an extension. Install it from an extension repository first. Some extensions need something Renkan doesn't support yet, so they aren't offered here.")
             }
         }
         items(state.offers, key = { "offer:${it.packageName}:${it.sourceId}" }) { offer ->
             Row(Modifier.repositoryContent(), verticalAlignment = Alignment.CenterVertically) {
-                Text(offer.name.ifBlank { offer.sourceId.toString() }, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-                TextButton(onClick = { settingUp = offer }) { Text("Set up ${offer.name}") }
+                Text(if (offer.sites == null) offer.name.ifBlank { offer.sourceId.toString() } else offer.label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
+                TextButton(onClick = { settingUp = offer }) { Text("Set up ${offer.label}") }
             }
         }
     }
     settingUp?.let { offer ->
-        SignInDialog("Set up ${offer.name}", asksAddress = true, confirm = "Set up", onDismiss = { settingUp = null }) { address, key ->
-            settingUp = null
-            sources.setUp(offer, address, key)
+        if (offer.sites != null) {
+            WebsiteSetUpDialog(offer, offer.sites, onDismiss = { settingUp = null }) { sites ->
+                settingUp = null
+                sources.setUpWebsite(offer, sites)
+            }
+        } else {
+            SignInDialog("Set up ${offer.name}", asksAddress = true, confirm = "Set up", onDismiss = { settingUp = null }) { address, key ->
+                settingUp = null
+                sources.setUp(offer, address, key)
+            }
         }
     }
     changingKey?.let { source ->
@@ -167,12 +176,19 @@ private fun SourceCard(source: ConfiguredSource, sources: Sources, onChangeKey: 
     Surface(Modifier.repositoryContent(), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(source.name, style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
-            Text(source.server, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            Text(source.website?.run { sites.joinToString { it.address }.ifEmpty { "No sites allowed" } } ?: source.server, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             standing.explanation()?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+            source.website?.let(::refusedSites)?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (standing == SourceStanding.Ready) Button(onClick = { sources.browse(source.id) }) { Text("Browse ${source.name}") }
                 if (standing is SourceStanding.OtherExtension) TextButton(onClick = { reconnecting = true }) { Text("Use the installed extension…") }
-                if (standing == SourceStanding.Ready || standing == SourceStanding.KeyMissing) TextButton(onClick = onChangeKey) { Text("Change key") }
+                if (source.website != null) {
+                    SitesButton(source, sources)
+                    if (standing == SourceStanding.Ready) WebsiteSignInButton(source, sources)
+                    if (source.website.signedIn) TextButton(onClick = { sources.signOut(source.id) }) { Text("Sign out") }
+                } else if (standing == SourceStanding.Ready || standing == SourceStanding.KeyMissing) {
+                    TextButton(onClick = onChangeKey) { Text("Change key") }
+                }
                 if (standing == SourceStanding.Off) {
                     TextButton(onClick = { sources.setEnabled(source.id, true) }) { Text("Turn on") }
                 } else if (standing !is SourceStanding.OtherExtension) {
@@ -188,7 +204,7 @@ private fun SourceCard(source: ConfiguredSource, sources: Sources, onChangeKey: 
             text = {
                 Text(
                     "You set this source up with an extension from ${standing.before}. The installed one is from ${standing.address}, signed with ${standing.origin.signer}. " +
-                        "It will be able to ask ${source.server} for anything your key allows. What you added and read from this source stays.",
+                        "It will be able to ask ${if (source.website == null) "${source.server} for anything your key allows" else "the sites you allowed for anything your sign-in allows"}. What you added and read from this source stays.",
                     Modifier.verticalScroll(rememberScrollState()),
                 )
             },
@@ -306,7 +322,7 @@ internal fun SourceBrowseScreen(
         // A source may list a title more than once, so its key cannot name the row.
         itemsIndexed(browsing.titles) { _, title -> TitleRow(browsing, title, sources) }
         item(key = "end") {
-            ListEnd(browsing.loading, browsing.problem, sources) {
+            ListEnd(browsing.loading, browsing.problem, source, sources) {
                 if (browsing.hasMore) {
                     TextButton(onClick = sources::more) { Text("Show more") }
                 } else if (browsing.titles.isEmpty()) {
@@ -371,10 +387,14 @@ private fun TitleRow(browsing: Browsing, title: ListedTitle, sources: Sources) {
     }
 }
 
-/** The cover at [address], or an empty place while it is asked for and when it cannot be shown. */
+/**
+ * The cover at [address], or an empty place while it is asked for and when it cannot be shown.
+ */
 @Composable
 private fun Cover(source: SourceInstanceId, address: String, sources: Sources, modifier: Modifier, from: Long? = null) {
-    val cover by produceState<ImageBitmap?>(null, sources, source, address, from) { value = sources.cover(source, address, from) }
+    val cover by key(sources, source, address, from) {
+        produceState<ImageBitmap?>(null) { value = sources.cover(source, address, from) }
+    }
     Box(modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.shapes.small)) {
         cover?.let { Image(it, contentDescription = null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
     }
@@ -382,7 +402,7 @@ private fun Cover(source: SourceInstanceId, address: String, sources: Sources, m
 
 /** What the source says about a title beside its chapters. */
 @Composable
-private fun Details(source: SourceInstanceId?, from: Long?, cover: String?, details: TitleDetails, sources: Sources) {
+private fun Details(source: SourceInstanceId?, from: Long?, cover: String?, details: TitleDetails, website: WebsiteAccess?, sources: Sources) {
     val pages = LocalUriHandler.current
     var whole by rememberSaveable { mutableStateOf(false) }
     var clipped by rememberSaveable { mutableStateOf(false) }
@@ -407,7 +427,7 @@ private fun Details(source: SourceInstanceId?, from: Long?, cover: String?, deta
                 TextButton(onClick = { whole = !whole }) { Text(if (whole) "Show less" else "Show the whole description") }
             }
         }
-        details.page?.let { page -> TextButton(onClick = { runCatching { pages.openUri(page) } }) { Text("Open its page on your server") } }
+        details.page?.let { page -> TextButton(onClick = { runCatching { pages.openUri(page) } }) { Text(if (website == null) "Open its page on your server" else "Open its page on the website") } }
     }
 }
 
@@ -431,8 +451,9 @@ internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources
     SourceList(name, if (state.browsing?.titleOnly == true) "Back to the search" else "Back to the list", onBack, state, sources, modifier) {
         val chapters = opened.chapters
         val cover = opened.details.cover ?: opened.title.cover
+        val source = state.sources.firstOrNull { it.id == state.browsing?.source }
         if (cover != null || opened.details != TitleDetails()) {
-            item(key = "details") { Details(state.browsing?.source, state.browsing?.connection, cover, opened.details, sources) }
+            item(key = "details") { Details(state.browsing?.source, state.browsing?.connection, cover, opened.details, source?.website, sources) }
         }
         if (chapters != null) {
             item(key = "add") {
@@ -443,7 +464,7 @@ internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources
             }
             items(chapters, key = { "chapter:${it.key}" }) { chapter -> Choice(chapter.label(), "Read") { sources.read(chapter.key) } }
         }
-        item(key = "end") { ListEnd(opened.loading, opened.problem, sources) {} }
+        item(key = "end") { ListEnd(opened.loading, opened.problem, source, sources) {} }
     }
     if (opened.asksSameTitle) {
         AlertDialog(
@@ -557,17 +578,22 @@ private fun Choice(text: String, action: String, onClick: () -> Unit) {
     Text(text, Modifier.repositoryContent().clickable(onClickLabel = action, onClick = onClick).heightIn(min = 48.dp).padding(vertical = 12.dp), style = MaterialTheme.typography.bodyLarge)
 }
 
-/** That more is on its way, why it is not, or [otherwise]. */
+/** That more is on its way, why it is not, or [otherwise]. Sites [source] asked for in vain can be allowed here, even when only covers needed them. */
 @Composable
-private fun ListEnd(loading: Boolean, problem: SourceProblem?, sources: Sources, otherwise: @Composable ColumnScope.() -> Unit) {
+private fun ListEnd(loading: Boolean, problem: SourceProblem?, source: ConfiguredSource?, sources: Sources, otherwise: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.repositoryContent()) {
         when {
             loading -> Asking()
             problem != null -> {
                 Text(problem.explanation(), color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                if (problem == SourceProblem.SignInNeeded && source != null) WebsiteSignInButton(source, sources)
                 TextButton(onClick = sources::retry) { Text("Try again") }
             }
             else -> otherwise()
+        }
+        source?.website?.let(::refusedSites)?.let { refused ->
+            Text(refused, style = MaterialTheme.typography.bodyMedium)
+            SitesButton(source, sources)
         }
     }
 }

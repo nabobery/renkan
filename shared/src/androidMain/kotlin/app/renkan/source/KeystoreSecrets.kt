@@ -55,6 +55,12 @@ class KeystoreSecrets(private val directory: File) : SourceSecrets {
         Unit
     }
 
+    override suspend fun delete(id: SourceInstanceId) = access {
+        Files.deleteIfExists(File(directory, "${id.value}.new").toPath())
+        Files.deleteIfExists(fileOf(id).toPath())
+        Unit
+    }
+
     private fun fileOf(id: SourceInstanceId) = File(directory, id.value)
 
     private inline fun cipher(id: SourceInstanceId, init: Cipher.() -> Unit): Cipher = Cipher.getInstance("AES/GCM/NoPadding").apply {

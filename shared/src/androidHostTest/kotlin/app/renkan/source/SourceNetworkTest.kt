@@ -62,7 +62,7 @@ class SourceNetworkTest {
     }
 
     private fun broker(base: String = address, loopback: Boolean = true, maxBody: Long = 1_000_000, deadline: Duration = 20.seconds, secret: String = "the real key") =
-        SourceBroker(SourceAccess(SourceServer.parse(base)!!, "X-API-Key", secret), loopback, maxBodyBytes = maxBody, deadline = deadline)
+        SourceBroker(SourceAccess.Server(SourceServer.parse(base)!!, "X-API-Key", secret), loopback, maxBodyBytes = maxBody, deadline = deadline)
 
     private fun client(broker: SourceBroker = broker()) = NetworkHelper(FetchPort { request ->
         val exchange = broker.Exchange(FetchRequest.read(request.toBytes())!!)

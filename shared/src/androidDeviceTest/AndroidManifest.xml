@@ -4,7 +4,15 @@
     <uses-permission android:name="android.permission.INTERNET" />
 
     <!-- The servers these tests talk to are on the device itself. -->
-    <application android:usesCleartextTraffic="true">
+    <application
+        android:name="app.renkan.source.SignInTestApplication"
+        android:usesCleartextTraffic="true">
+        <activity
+            android:name="app.renkan.source.SignInActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|layoutDirection|locale"
+            android:exported="false"
+            android:theme="@android:style/Theme.Material.Light.NoActionBar"
+            android:windowSoftInputMode="adjustResize" />
         <service
             android:name="app.renkan.activation.TrialService"
             android:exported="false"

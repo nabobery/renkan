@@ -4,6 +4,7 @@ import app.renkan.discovery.SearchState
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.RemoteChapterListing
 import app.renkan.library.storage.SavedSearch
+import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceOrigin
 import androidx.compose.ui.graphics.ImageBitmap
@@ -23,6 +24,21 @@ interface Sources {
 
     /** Sets up [offer] for the server at [address], signing in with [key], and lists what it has. */
     fun setUp(offer: SourceOffer, address: String, key: String)
+
+    /** Sets up [offer], which reads websites, lets it use [sites] and lists what it has. */
+    fun setUpWebsite(offer: SourceOffer, sites: Set<SiteOrigin>)
+
+    /** Lets a website source use [site] as well. Nothing that failed before is asked again by itself. */
+    fun approveSite(source: SourceInstanceId, site: SiteOrigin)
+
+    /** Takes that back, which ends what the source still does. */
+    fun removeSite(source: SourceInstanceId, site: SiteOrigin)
+
+    /** Shows the pages of [source]'s sites, where the person can sign in. Nothing changes when they leave without. */
+    fun signIn(source: SourceInstanceId)
+
+    /** Forgets how the person signed in to [source]'s sites, which ends what it still does. */
+    fun signOut(source: SourceInstanceId)
 
     fun changeKey(source: SourceInstanceId, key: String)
 
@@ -52,7 +68,8 @@ interface Sources {
 
     /**
      * The image at [address], which [source] gave as a cover, at a size for lists, or null when there
-     * is none to show. With [from], only that connection of the source is asked.
+     * is none to show. With [from], only that connection of the source is asked. While a site it needs
+     * is not allowed, this waits until one that was refused is, and then asks again.
      */
     suspend fun cover(source: SourceInstanceId, address: String, from: Long? = null): ImageBitmap?
 
@@ -112,19 +129,33 @@ data class SourcesState(
     val notice: String? = null,
 )
 
-/** A source that [origin]'s version of [packageName] provides. */
-data class SourceOffer(val packageName: String, val origin: SourceOrigin, val sourceId: SourceId, val name: String, val language: String)
+/**
+ * A source that [origin]'s version of [packageName] provides. [sites] are the websites its repository
+ * names for it, or null when it needs the person's own server.
+ */
+data class SourceOffer(
+    val packageName: String,
+    val origin: SourceOrigin,
+    val sourceId: SourceId,
+    val name: String,
+    val language: String,
+    val sites: List<SiteOrigin>? = null,
+)
 
 data class ConfiguredSource(
     val id: SourceInstanceId,
     val name: String,
-    /** The address of the person's server. */
+    /** The address of the person's server, or empty for a source that reads [website]. */
     val server: String,
     val standing: SourceStanding,
     /** Which connection the person sees, so a choice about it is refused once it changed. */
     val connection: Long,
     val packageName: String,
+    val website: WebsiteAccess? = null,
 )
+
+/** What a website source may use. [asked] are sites it asked for that the person did not allow, since the app started. */
+data class WebsiteAccess(val sites: List<SiteOrigin>, val asked: List<SiteOrigin> = emptyList(), val signedIn: Boolean = false)
 
 /** Whether a configured source can be asked. */
 sealed interface SourceStanding {

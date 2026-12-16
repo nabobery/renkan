@@ -30,6 +30,13 @@
             </intent-filter>
         </activity>
 
+        <!-- Shows a website's own pages to sign in on. What is typed there is lost when the page is made anew, so it handles these changes itself. -->
+        <activity
+            android:name="app.renkan.source.SignInActivity"
+            android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|layoutDirection|locale"
+            android:exported="false"
+            android:windowSoftInputMode="adjustResize" />
+
         <!-- Runs extension code, which must reach nothing of the app's. Renkan refuses to run it in any other process. -->
         <service
             android:name="app.renkan.activation.TrialService"

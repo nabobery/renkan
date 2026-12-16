@@ -3,6 +3,7 @@ package app.renkan.source
 import androidx.compose.ui.graphics.ImageBitmap
 import app.renkan.activation.ExtensionsState
 import app.renkan.activation.PackageApproval
+import app.renkan.activation.RuntimePackage
 import app.renkan.catalog.CatalogPackage
 import app.renkan.catalog.RepositoriesState
 import app.renkan.discovery.SearchReply
@@ -15,6 +16,8 @@ import app.renkan.library.storage.LibraryReader
 import app.renkan.library.storage.LibraryStaleStateException
 import app.renkan.library.storage.RemoteAddOutcome
 import app.renkan.library.storage.SavedSearch
+import app.renkan.library.storage.MAX_SITES
+import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceConfiguration
 import app.renkan.library.storage.SourceInstance
 import app.renkan.library.storage.SourceInstanceExistsException
@@ -39,7 +42,9 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -64,6 +69,7 @@ class SourceController(
     private val scope: CoroutineScope,
     /** Accepts plain HTTP to this device, only for builds that replay fixtures. */
     private val allowLoopbackHttp: Boolean = false,
+    private val siteSignIn: SiteSignIn = SiteSignIn { _, _ -> null },
 ) : Sources {
     private val mutableState = MutableStateFlow(SourcesState())
     override val state: StateFlow<SourcesState> = mutableState.asStateFlow()
@@ -91,6 +97,9 @@ class SourceController(
     /** The sources whose key is being changed, once for each change. What is asked for them meanwhile waits. */
     private val changingKeys = MutableStateFlow(emptyList<SourceInstanceId>())
 
+    /** The sources whose page to sign in on was asked for, once for each time. Guarded by [lock]. */
+    private val signingIn = mutableListOf<SourceInstanceId>()
+
     /** Asks one source at a time, since only one can run. */
     private val search = SourceSearch(CoroutineScope(scope.coroutineContext + work), ListedTitle::key, concurrency = 1, fetch = ::searched)
     override val found: StateFlow<SearchState<SearchedSource, ListedTitle>> = search.state
@@ -101,6 +110,7 @@ class SourceController(
                 known.repositories.map { Triple(it.id, it.enabled, it.snapshot) } to installed.extensions.map { it.active to it.standing }
             }.distinctUntilChanged().collect { settle() }
         }
+        for (changes in listOf(gateway.refusals, gateway.endedSignIns)) scope.launch(work) { changes.drop(1).collect { publish() } }
     }
 
     override fun setUp(offer: SourceOffer, address: String, key: String) {
@@ -128,10 +138,66 @@ class SourceController(
         }
     }
 
+    override fun setUpWebsite(offer: SourceOffer, sites: Set<SiteOrigin>) {
+        if (offer.sites == null) return
+        change {
+            val active = database().read { it.activation.record(offer.packageName).active }
+            if (active != null && gateway.needsRuntime(offer.packageName, active.digest)) {
+                return@change "${offer.name} uses the Keiyoushi Runtime, which Renkan can't run for reading yet."
+            }
+            val id = try {
+                database().write {
+                    it.remote.addSource(SourceConfiguration(offer.packageName, offer.sourceId), offer.origin, SourceLabels(offer.name.ifBlank { null }, offer.language), sites)
+                }
+            } catch (_: SourceInstanceExistsException) {
+                return@change "${offer.name} is already set up."
+            }
+            publish()
+            // Whatever the person opened while this was stored stays.
+            synchronized(lock) { if (mutableState.value.browsing == null && !searching) browse(id) }
+            null
+        }
+    }
+
+    override fun approveSite(source: SourceInstanceId, site: SiteOrigin) = change {
+        if (database().read { it.remote.siteOrigins(source) }.size >= MAX_SITES) return@change "A source can use $MAX_SITES sites. Remove one first."
+        gateway.approveSite(source, site)
+        null
+    }
+
+    override fun removeSite(source: SourceInstanceId, site: SiteOrigin) = change {
+        gateway.removeSite(source, site)
+        null
+    }
+
+    override fun signIn(source: SourceInstanceId) {
+        val shown = mutableState.value.sources.firstOrNull { it.id == source && it.standing == SourceStanding.Ready } ?: return
+        val sites = shown.website?.sites.orEmpty().ifEmpty { return say("Allow one of its sites first.") }
+        synchronized(lock) {
+            if (signingIn.any { it != source }) return say("Another sign-in is open. Finish or cancel it first.")
+            signingIn += source
+        }
+        scope.launch(work) {
+            val cookies = try {
+                siteSignIn.ask(source, sites)
+            } finally {
+                synchronized(lock) { signingIn -= source }
+            } ?: return@launch
+            if (cookies.isEmpty) return@launch say("The site kept nothing that signs you in. Try again, and choose Done once you are signed in.")
+            replaceSignIn(source) { gateway.signIn(source, shown.connection, cookies) }
+        }
+    }
+
+    override fun signOut(source: SourceInstanceId) = replaceSignIn(source) { gateway.signOut(source) }
+
     override fun changeKey(source: SourceInstanceId, key: String) {
         val secret = usableKey(key) ?: return
+        replaceSignIn(source) { gateway.changeSecret(source, secret) }
+    }
+
+    private fun replaceSignIn(source: SourceInstanceId, replace: suspend () -> Unit) {
         // It may be another account's, which need not have what the one before found. Everything
-        // asked for that ends before the new key is stored, so none of it is asked with that one.
+        // asked for that ends before the new one is stored, so none of it is asked with that one.
         synchronized(lock) {
             changingKeys.update { it + source }
             search.search("", emptyList())
@@ -139,7 +205,7 @@ class SourceController(
         }
         change {
             try {
-                gateway.changeSecret(source, secret)
+                replace()
             } finally {
                 changingKeys.update { it - source }
             }
@@ -234,7 +300,17 @@ class SourceController(
             val connection = state.sources.firstOrNull { it.id == source && it.standing == SourceStanding.Ready }?.connection ?: return null
             if (from != null && from != connection) return null
             scope.async(covering) {
-                answerOf { withKey(source) { covers.cover(Triple(source, connection, address)) { gateway.cover(source, address, connection) } } }.getOrNull()
+                var answer = askForCover(source, address, connection)
+                // Each site is worth one more request, so this ends.
+                val allowed = HashSet<SiteOrigin>()
+                while (true) {
+                    // What Renkan refused, since the extension may name another site or none.
+                    val refused = (answer.exceptionOrNull() as? SourceFailure)?.refused.orEmpty() - allowed
+                    if (refused.isEmpty()) break
+                    allowed += allowedOf(refused, source, connection) ?: break
+                    answer = askForCover(source, address, connection)
+                }
+                answer.getOrNull()
             }
         }
         return try {
@@ -247,6 +323,14 @@ class SourceController(
             asking.cancel()
         }
     }
+
+    /** Those of [sites] that the person lets [source] use, once there are any, or null when it cannot be asked over [connection] any more. */
+    private suspend fun allowedOf(sites: Set<SiteOrigin>, source: SourceInstanceId, connection: Long): Set<SiteOrigin>? = state.map { shown ->
+        shown.sources.firstOrNull { it.id == source && it.connection == connection && it.standing == SourceStanding.Ready }?.let { sites.intersect(it.website?.sites.orEmpty().toSet()) }
+    }.first { it == null || it.isNotEmpty() }
+
+    private suspend fun askForCover(source: SourceInstanceId, address: String, connection: Long): Result<ImageBitmap> =
+        answerOf { withKey(source) { covers.cover(Triple(source, connection, address)) { gateway.cover(source, address, connection) } } }
 
     override fun list(query: SourceQuery) {
         synchronized(lock) {
@@ -314,7 +398,8 @@ class SourceController(
                 synchronized(lock) {
                     if (opening !== job) return@synchronized
                     opened = answer.getOrNull()
-                    showTitle { it.copy(chapters = answer.getOrNull()?.listing?.chapters, details = answer.getOrNull()?.details?.on(browsing.source) ?: it.details, added = answer.getOrNull()?.inLibrary == true, loading = false, problem = answer.exceptionOrNull()?.sourceProblem()) }
+                    val source = mutableState.value.sources.firstOrNull { it.id == browsing.source }
+                    showTitle { it.copy(chapters = answer.getOrNull()?.listing?.chapters, details = answer.getOrNull()?.details?.on(source) ?: it.details, added = answer.getOrNull()?.inLibrary == true, loading = false, problem = answer.exceptionOrNull()?.sourceProblem()) }
                 }
             }.also { opening = it }
         }.start()
@@ -406,9 +491,10 @@ class SourceController(
         }
     }
 
-    /** Without a web page outside the person's server, which the extension alone would have chosen. */
-    private fun TitleDetails.on(source: SourceInstanceId): TitleDetails {
-        val server = mutableState.value.sources.firstOrNull { it.id == source }?.server.orEmpty()
+    /** Without a web page outside the person's server or the sites they allowed, which the extension alone would have chosen. */
+    private fun TitleDetails.on(source: ConfiguredSource?): TitleDetails {
+        source?.website?.let { website -> return if (page?.let { SiteOrigin.of(it, allowLoopbackHttp) } in website.sites) this else copy(page = null) }
+        val server = source?.server.orEmpty()
         val address = page?.takeIf { it.all { character -> character in '!'..'~' } }?.let { SourceServer.parse(it.substringBefore('#').substringBefore('?'))?.address }
         return if (server.isNotEmpty() && address != null && (address == server || address.startsWith("$server/"))) this else copy(page = null)
     }
@@ -518,8 +604,9 @@ class SourceController(
     }
 
     private suspend fun publish() = publishing.withLock {
-        val stored = try {
+        val (stored, sites) = try {
             database().read { reader -> Stored(reader.remote.sources(), reader.installed(), reader.offers(), reader.outdated().map { it.name.ifBlank { it.packageName } }) }
+                .let { stored -> stored to stored.sources.filter { it.configuration.server == null }.associate { it.id to gateway.sites(it.id).toList() } }
         } catch (failure: CancellationException) {
             throw failure
         } catch (_: Exception) {
@@ -527,19 +614,25 @@ class SourceController(
         }
         val keys = stored.sources.filterTo(HashSet()) { source ->
             try {
-                secrets.read(source.id) != null
+                if (source.configuration.server == null) gateway.isSignedIn(source.id) else secrets.read(source.id) != null
             } catch (_: IOException) {
                 false
             }
         }
         val sources = stored.sources.map { source ->
+            val server = source.configuration.server
             ConfiguredSource(
-                source.id, source.displayName, source.configuration.server?.address.orEmpty(), stored.standing(source, hasKey = source in keys),
+                source.id, source.displayName, server?.address.orEmpty(), stored.standing(source, hasKey = server == null || source in keys),
                 source.connection, source.configuration.packageName,
+                if (server == null) WebsiteAccess(sites.getValue(source.id), gateway.asked(source.id), signedIn = source in keys) else null,
             )
         }
         synchronized(lock) {
-            mutableState.update { it.copy(loaded = true, sources = sources, offers = stored.offers, needingUpdate = stored.needingUpdate) }
+            mutableState.update { state ->
+                // At once, so no title is shown with the web page of a site that is no longer allowed.
+                val browsing = state.browsing?.run { copy(opened = opened?.run { copy(details = details.on(sources.firstOrNull { it.id == source })) }) }
+                state.copy(loaded = true, sources = sources, offers = stored.offers, needingUpdate = stored.needingUpdate, browsing = browsing)
+            }
             search.retain { mutableState.value.mayAsk(it) }
         }
     }
@@ -569,15 +662,26 @@ class SourceController(
             .mapNotNull { active -> repositories[active.repositoryId]?.let { active.packageName to (active to it.address) } }.toMap()
     }
 
-    /** What the repositories list for the active versions of extensions Renkan can sign in for. */
-    private fun LibraryReader.offers(): List<SourceOffer> = installed().values.map { it.first }.filter { ServerSignIn.of(it.packageName) != null }.flatMap { active ->
-        val listed = catalog.catalog(active.repositoryId!!)?.packages?.firstOrNull { it.packageName == active.packageName && it.versionCode == active.versionCode }
-        listed?.sources.orEmpty().map { SourceOffer(active.packageName, SourceOrigin(active.repositoryId, active.signer), it.id, it.name, it.language) }
+    /** What the repositories list for the active versions of extensions that read a server Renkan can sign in to, or websites. */
+    private fun LibraryReader.offers(): List<SourceOffer> = installed().values.flatMap { (active, _) ->
+        listed(active).firstOrNull { it.versionCode == active.versionCode }?.let { offered(active, it) }.orEmpty()
     }
 
-    /** The newer versions listed for installed extensions Renkan can sign in for. A repository vouches only for the sources of the version it lists. */
-    private fun LibraryReader.outdated(): List<CatalogPackage> = installed().values.map { it.first }.filter { ServerSignIn.of(it.packageName) != null }.mapNotNull { active ->
-        catalog.catalog(active.repositoryId!!)?.packages?.firstOrNull { it.packageName == active.packageName && it.versionCode > active.versionCode }
+    /** The newer versions listed for installed extensions with sources to set up. A repository vouches only for the sources of the version it lists. */
+    private fun LibraryReader.outdated(): List<CatalogPackage> = installed().values.mapNotNull { (active, _) ->
+        listed(active).firstOrNull { it.versionCode > active.versionCode && offered(active, it).isNotEmpty() }
+    }
+
+    private fun LibraryReader.listed(active: PackageApproval): List<CatalogPackage> =
+        catalog.catalog(active.repositoryId!!)?.packages.orEmpty().filter { it.packageName == active.packageName }
+
+    private fun offered(active: PackageApproval, listed: CatalogPackage): List<SourceOffer> {
+        if (active.packageName == RuntimePackage.NAME) return emptyList()
+        val needsServer = ServerSignIn.of(active.packageName) != null
+        return listed.sources.mapNotNull { source ->
+            val sites = if (needsServer) null else (listOf(source.homeUrl) + source.mirrorUrls).mapNotNull { SiteOrigin.of(it, allowLoopbackHttp) }.distinct().take(MAX_SITES)
+            if (sites?.isEmpty() == true) null else SourceOffer(active.packageName, SourceOrigin(active.repositoryId!!, active.signer), source.id, source.name, source.language, sites)
+        }
     }
 
     private fun LibraryReader.isOutdated(source: SourceInstanceId): Boolean {

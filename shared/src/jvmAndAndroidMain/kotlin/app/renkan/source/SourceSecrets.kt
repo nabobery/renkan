@@ -11,4 +11,8 @@ interface SourceSecrets {
 
     @Throws(IOException::class)
     suspend fun write(id: SourceInstanceId, secret: String)
+
+    /** Does nothing when there is none. */
+    @Throws(IOException::class)
+    suspend fun delete(id: SourceInstanceId)
 }

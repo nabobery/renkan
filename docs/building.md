@@ -38,7 +38,7 @@ Tests of the extension catalog decoder and source ID text live in `shared/src/co
 
 Tests of repository addresses, redirects and the HTTP client live in `shared/src/jvmAndAndroidTest`. The HTTP tests talk to a small server on the test machine itself. Tests of repository storage and of sources and the editions added from them live in `shared/src/jvmAndIosTest`. Tests of refreshing live in `shared/src/jvmTest`, including some that stop a child JVM just before and just after it commits a catalog. No test contacts the internet. Tests of approving, trying and recovering extensions use a scripted trial, and tests of browsing and reading sources use a scripted source. What crosses the process boundary and the requests Renkan makes for a source are tested in `shared/src/jvmAndAndroidTest` and `shared/src/androidHostTest`.
 
-Tests in `shared/src/androidDeviceTest` need a connected device or emulator. They start code from the test's own package in the real isolated process, as a trial and as a source, and use the device's key storage. `AndroidWebpTest` decodes pages with the device's own WebP decoder, which changes with the Android version, so run it on an old and a current one:
+Tests in `shared/src/androidDeviceTest` need a connected device or emulator. They start code from the test's own package in the real isolated process, as a trial and as a source, use the device's key storage, and open the sign-in page on sites served by the test itself. Deleting what that page stored depends on the web view the device has, so say which version you tested: `adb shell dumpsys webviewupdate` names it. The tests passed with Android System WebView 133. `AndroidWebpTest` decodes pages with the device's own WebP decoder, which changes with the Android version, so run it on an old and a current one:
 
 ```sh
 ./gradlew :shared:connectedAndroidDeviceTest
@@ -58,6 +58,20 @@ adb shell am instrument -w -e class app.renkan.source.PublishedExtensionTest \
 ```
 
 `renkan.komgaPages` holds the SHA-256 of every page in reading order, taken from the files the server was given. Use a server and accounts made for testing.
+
+`PublishedWebsiteTest` replays a published extension of a website in the same way, against one HTTPS server on the development machine that stands in for all its sites. It never contacts a real one. Every name the extension asks for leads to that server, which needs a certificate for each, issued by a test authority:
+
+```sh
+adb push extension.apk ca.pem /data/local/tmp/
+adb reverse tcp:8443 tcp:8443
+adb shell am instrument -w -e class app.renkan.source.PublishedWebsiteTest \
+  -e renkan.website /data/local/tmp/extension.apk -e renkan.websiteSource <SOURCE_ID> \
+  -e renkan.websiteSites https://<FIRST_SITE> -e renkan.websitePort 8443 \
+  -e renkan.websiteCertificate /data/local/tmp/ca.pem -e renkan.websitePages <PAGE_COUNT> \
+  app.renkan.shared.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+It allows each further site the source asks for, and logs every step it reached under `RenkanWebsite`. Reading the first chapter of the first title must give `renkan.websitePages` pages.
 
 Run each task once with network access to cache its dependencies. Then repeat the same tasks with `--offline`.
 
@@ -194,22 +208,41 @@ A version of an extension becomes active only if it creates exactly the sources 
 
 ## Sources
 
-On Android, **Sources** in the library's top bar sets up your own Komga server, read through its extension. Other extensions can be installed but not set up yet. Renkan asks a source only when you browse it, open a chapter from it or check it for new ones.
+On Android, **Sources** in the library's top bar sets up your own Komga server, or a website, read through its extension. Some extensions cannot be set up or fail while reading, as [below](#what-website-sources-cannot-do). Renkan asks a source only when you browse it, open a chapter from it or check it for new ones.
 
-- **Set up** takes the server's `https://` address and an API key, which you create in your account settings on the server. Renkan keeps the key on the device, encrypted, and adds it to requests itself, without giving it to the extension. The extension reaches no address but that server. **Change key** replaces it with another key of the same account. If the key can't be saved during setup, the source stays and asks for it again.
+- For a Komga server, **Set up** takes the server's `https://` address and an API key, which you create in your account settings on the server. Renkan keeps the key on the device, encrypted, and adds it to requests itself, without giving it to the extension. The extension reaches no address but that server. **Change key** replaces it with another key of the same account. If the key can't be saved during setup, the source stays and asks for it again.
 - The extension offers several sources. Use another one for a second account. Each has its own library entries and reading progress, even for the same title.
 - Renkan sets up sources only of the version its repository lists. When the repository lists a newer one, **Sources** asks you to update the extension first. Sources you set up before keep working.
-- **Search all sources** asks each source in turn and lists what it found under its name. One that fails says why and can be asked again. Enter or share a link to a series on a server you set up to open that title. Renkan asks no source about other links.
+- **Search all sources** asks each source in turn and lists what it found under its name. One that fails says why and can be asked again. Enter or share a link to a series on a Komga server you set up to open that title. Renkan asks no source about other links.
 - **Browse** lists titles by popularity or date, or those your search finds. **Filters** narrows the search with what the extension offers. **Save this search…** keeps its text and filters for that source. If an extension no longer has a filter you chose, the search says so instead of leaving it out. Choosing a title lists its chapters, and choosing a chapter opens it. Reading a title does not add it to the library, but its chapters appear under **Recently read**. **Add to library** keeps the progress you already have. If the library has an edition with that title, Renkan asks before adding another.
 - A title shows its cover and the details its source gives. Renkan stores neither.
 - **Check for new chapters** in an edition's **More actions** menu asks its source. Nothing is checked in the background.
-- Renkan keeps each chapter's number of pages and your place, but not its images, so reading needs the server. Without it, a chapter you opened before still opens, says why its pages cannot be shown, and offers **Retry**.
+- Renkan keeps each chapter's number of pages and your place, but not its images, so reading needs the server or website. Without it, a chapter you opened before still opens, says why its pages cannot be shown, and offers **Retry**.
 - If a chapter's images differ from those you read before, Renkan does not show them until you choose **Use new pages**. The chapter then starts again from its first page.
 - **Turn off** stops Renkan asking a source. What you added from it stays. A source cannot be deleted yet. If its extension or repository was removed, **Sources** says what to install, or asks before it connects the source to the extension installed now.
 
 Filters that an extension loads from its server may be missing, because extensions have no place to keep files. With the Komga extension, these are its libraries, genres, writers and publishers.
 
-Offline reading is not available yet, and neither are sources that need a web page to sign in or the Keiyoushi Runtime.
+Offline reading is not available yet.
+
+### Websites
+
+- For a website, **Set up** names the sites that the repository lists for the source. Only its first address is chosen beforehand. The extension reaches no other site until you allow it. Each approval is for one address, with its scheme, host and port, and not for a whole domain.
+- When a source asks for another site, such as the one that has its images, Renkan refuses the request and says so. Allow the site there or under **Sites…** in **Sources**, then try again. Setting up one website can take several approvals. Removing a site closes what you have open from that source. Renkan then sends that site nothing, but keeps its sign-in cookies, encrypted, until you choose **Sign out** or sign in again.
+- Renkan offers no site that is given as an IP address or a local name, or that uses plain `http://`. It also refuses a name that leads to your device or local network, unless the device uses a proxy, which then looks the name up.
+- **Sign in…** shows the website's own page. It shows only sites you allowed, and the window names the one on show. Choose **Done** when you are signed in. Renkan then keeps the site's cookies on the device, encrypted, and adds them to requests itself, without giving them to the extension. If you leave the page without **Done**, Renkan stores no sign-in. What you already sent to the site stays with the site.
+- Allowing sites limits what the extension asks for, not what a website does on its own sign-in page. A site can send what you enter there on to another site before Android lets Renkan stop it. Renkan then hides that page and goes back. The sign-in window says so above the page, so check the site it names before you enter anything.
+- If a website sends you to another site to sign in, that site must be allowed too. Renkan offers to allow it only when the source itself asks for it, so you cannot sign in to some websites.
+- Renkan deletes everything the sign-in page stored on the device before and after each use. A web view that is too old for that shows no page: update Android System WebView or Chrome in your app store, then try again. You can go on reading without signing in.
+- If the app ends while the sign-in page is open, Renkan stores no sign-in and removes what the page kept the next time it starts.
+- A website that no longer accepts how you are signed in offers **Sign in again…**. **Sign out** deletes the cookies. Each source has its own.
+- A website you allowed can learn what you search for and read there, and can tell the extension who is signed in.
+
+### What website sources cannot do
+
+- A source that shows pages in a web view of its own, solves a website's automated check, or needs the QuickJs library fails with a message. So does one that keeps data of its own with a chapter.
+- Extensions that use the Keiyoushi Runtime can be installed but not set up. A source whose extension starts to use it with an update stops working, and says why.
+- The settings of an extension are not shown and keep their defaults.
 
 To try a source without a public server, use the `fixture` build described above. It accepts `http://` addresses on the device itself for sources too. Forward the server's port with `adb reverse`.
 
@@ -217,7 +250,7 @@ To try a source without a public server, use the `fixture` build described above
 
 | Platform | Library location | File access |
 | --- | --- | --- |
-| Android | `library.db` in the app's no-backup directory | Renkan uses the network permission only for extension repositories, the extensions you install and the sources you set up. Extension packages are in `extensions`, and the encrypted keys of sources in `source-keys`. The system picker grants read access to selected documents and folders. Renkan releases a grant when no chapter needs it. Archives that cannot be read in place use a temporary copy in `staging`. Reading such a chapter copies it when the first page is read and reuses the copy for the pages that follow. If reading a page is interrupted, the copy is deleted and the next page read copies the archive again. Pages kept in files while reading go to `pages`. |
+| Android | `library.db` in the app's no-backup directory | Renkan uses the network permission only for extension repositories, the extensions you install, the sources you set up and the pages you sign in on. Extension packages are in `extensions`, and the encrypted keys and sign-in cookies of sources in `source-keys`. The system picker grants read access to selected documents and folders. Renkan releases a grant when no chapter needs it. Archives that cannot be read in place use a temporary copy in `staging`. Reading such a chapter copies it when the first page is read and reuses the copy for the pages that follow. If reading a page is interrupted, the copy is deleted and the next page read copies the archive again. Pages kept in files while reading go to `pages`. |
 | macOS | `~/Library/Application Support/Renkan/library.db` | The unsandboxed app reads selected paths directly. It checks the folder identity before and after opening each page. |
 | Windows | `%LOCALAPPDATA%\Renkan\library.db` | The Swing chooser selects folders. If Java provides no file identity, the app cannot distinguish a replacement directory at the same path. |
 | Linux | `$XDG_DATA_HOME/renkan/library.db` or `~/.local/share/renkan/library.db` | Where supported, the app opens pages relative to the directory handle it used for listing. |

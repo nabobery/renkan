@@ -58,7 +58,7 @@ enum class SourceProblem {
     InsecureConnection,
     TimedOut,
 
-    /** The source asked for an address outside the server it was set up for. */
+    /** The source asked for an address outside its server, or one no website may have. */
     AddressRefused,
     TooLarge,
 
@@ -73,6 +73,12 @@ enum class SourceProblem {
 
     /** The source no longer has a filter the search was narrowed with. */
     FiltersChanged,
+
+    /** The source asked for a site the person has not let it use. */
+    OriginNotApproved,
+
+    /** The source's extension uses the Keiyoushi Runtime, beside which no source runs yet. */
+    RuntimeUnsupported,
 }
 
 /** A failure that says why a source did not answer. */
@@ -84,7 +90,7 @@ fun Throwable.sourceProblem(): SourceProblem = (this as? HasSourceProblem)?.prob
 
 /** What to tell the person, who can usually try again. */
 fun SourceProblem.explanation(): String = when (this) {
-    SourceProblem.SignInNeeded -> "The server didn't accept the key for this source. Change the key under Sources."
+    SourceProblem.SignInNeeded -> "The source didn't accept how you're signed in to it. Change its key or sign in again under Sources."
     SourceProblem.NotPermitted -> "The account for this source may not open this."
     SourceProblem.NotFound -> "The source no longer has this."
     SourceProblem.TooManyRequests -> "The server has had too many requests. Wait a moment and try again."
@@ -92,10 +98,12 @@ fun SourceProblem.explanation(): String = when (this) {
     SourceProblem.Unreachable -> "Renkan couldn't reach the server. Check the connection and that the server is running."
     SourceProblem.InsecureConnection -> "Renkan needs a secure connection, and the server's couldn't be verified."
     SourceProblem.TimedOut -> "The source took too long to answer."
-    SourceProblem.AddressRefused -> "The extension asked for an address outside this source's server, which Renkan doesn't allow."
+    SourceProblem.AddressRefused -> "The extension asked for an address that Renkan doesn't let this source use."
     SourceProblem.TooLarge -> "The source sent more than Renkan accepts."
     SourceProblem.Unsupported -> "This source needs something Renkan doesn't support yet."
     SourceProblem.Unavailable -> "This source can't be used now. It or its extension was turned off, changed or removed."
     SourceProblem.Failed -> "The extension couldn't read what the source sent."
     SourceProblem.FiltersChanged -> "The source no longer offers a filter this search uses. Choose the filters again."
+    SourceProblem.OriginNotApproved -> "The source needs a site you haven't allowed. Choose which sites it may use under Sources, then try again."
+    SourceProblem.RuntimeUnsupported -> "This source's extension uses the Keiyoushi Runtime, which Renkan can't run for reading yet."
 }

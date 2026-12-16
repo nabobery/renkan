@@ -115,7 +115,7 @@ class SourceGatewayTest {
         code = null
         assertProblem(SourceProblem.Unavailable) { gateway.titles(source, SourceQuery.Popular, 1) }
         code = SourceFixture.code(usesRuntime = true)
-        assertProblem(SourceProblem.Unsupported) { gateway.titles(source, SourceQuery.Popular, 1) }
+        assertProblem(SourceProblem.RuntimeUnsupported) { gateway.titles(source, SourceQuery.Popular, 1) }
         code = SourceFixture.code()
         secrets.kept.clear()
         assertProblem(SourceProblem.SignInNeeded) { gateway.titles(source, SourceQuery.Popular, 1) }
@@ -416,7 +416,7 @@ class SourceGatewayTest {
     }
 
     @Test
-    fun openingFromBeforeTheKeyChangedReadsAndEstablishesNothingMore() = gatewayTest {
+    fun openChapterReadsOnWithAnotherKeyAndEstablishesNothingTheKeyBeforeWasSent() = gatewayTest {
         val source = source()
         val chapter = opened(source)
         val first = gateway.open(chapter)
@@ -431,18 +431,42 @@ class SourceGatewayTest {
         assertProblem(SourceProblem.Unavailable) { first.read(revision(chapter)!!.pages[0], changing) }
         assertNull(revision(chapter)!!.pages[0].contentSha256)
 
-        val asked = AtomicInteger()
-        val image = server.image
-        server.image = { page -> image(page).also { asked.incrementAndGet() } }
-        assertProblem(SourceProblem.Unavailable) { first.bytes(chapter, 1) }
-        assertEquals(0, asked.get())
-        // Also when it was opened with pages stored before.
-        val known = gateway.open(chapter)
+        val listed = server.pages
+        val listing = AtomicInteger()
+        server.pages = { listed(it).also { listing.incrementAndGet() } }
+        assertContentEquals(images[1], first.bytes(chapter, 1))
+        assertContentEquals(images[0], first.bytes(chapter, 0))
+        // It was listed again for the other key, and only once.
+        assertEquals(1, listing.get())
+        assertEquals("another", runner.started.last().start.access.secret)
+        // What it shows is still held to the pages stored before.
+        server.pages = { listed(it).take(1) }
         gateway.changeSecret(source, "a third")
-        assertProblem(SourceProblem.Unavailable) { known.bytes(chapter, 1) }
-        assertNull(revision(chapter)!!.pages[1].contentSha256)
+        assertFailsWith<ChapterChangedException> { first.bytes(chapter, 2) }
+        assertNull(revision(chapter)!!.pages[2].contentSha256)
 
-        assertContentEquals(images[1], gateway.open(chapter).bytes(chapter, 1))
+        // Another permission still needs another opening, also when the key changed as well.
+        turnOffAndOn(source)
+        gateway.changeSecret(source, "a fourth")
+        server.pages = listed
+        assertProblem(SourceProblem.Unavailable) { first.bytes(chapter, 2) }
+        assertContentEquals(images[2], gateway.open(chapter).bytes(chapter, 2))
+    }
+
+    @Test
+    fun closedChapterReadsNothingMoreAlsoWithAnotherKey() = gatewayTest {
+        val source = source()
+        val chapter = opened(source)
+        val (closed, open) = List(2) { gateway.open(chapter) }
+        assertContentEquals(images[0], closed.bytes(chapter, 0))
+        closed.close()
+        assertTrue(runCatching { closed.bytes(chapter, 1) }.isFailure)
+        gateway.changeSecret(source, "another")
+        val started = runner.started.size
+        assertTrue(runCatching { closed.bytes(chapter, 1) }.isFailure)
+        assertEquals(started, runner.started.size)
+        // The permission is still the one it had.
+        assertContentEquals(images[1], open.bytes(chapter, 1))
     }
 
     @Test

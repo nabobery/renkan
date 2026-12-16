@@ -188,7 +188,11 @@ data class SourceInstance(
     /** Grows whenever the source is turned off or on, connected again or loses its repository, and when the extension or Runtime it can use changes, ends or returns. */
     val connection: Long,
 ) {
-    val displayName: String get() = labels.name ?: configuration.sourceId.toString()
+    /** With the language for a website, since an extension may offer one website in several, each as a source of its own. */
+    val displayName: String get() {
+        val name = labels.name ?: configuration.sourceId.toString()
+        return if (configuration.server != null || labels.language.isBlank()) name else "$name (${labels.language})"
+    }
 }
 
 /**

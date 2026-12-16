@@ -30,6 +30,9 @@ internal open class SqlRemoteLibraryReader(private val connection: SQLiteConnect
             id.value,
         ) { SourceTicket(id, it.getLong(0), Sha256(it.getText(1))) }.singleOrNull() ?: stale("The source is off or no longer connected.")
 
+    override fun siteOrigins(id: SourceInstanceId): Set<SiteOrigin> =
+        list("SELECT origin FROM source_origin WHERE source_instance_id = ? ORDER BY rowid", id.value) { SiteOrigin.stored(it.getText(0)) }.toSet()
+
     override fun remoteEdition(editionId: EditionId): RemoteEdition? =
         list("SELECT source_instance_id, series_key, edition_key, refreshed_at FROM remote_edition WHERE edition_id = ?", editionId.value) {
             RemoteEdition(
@@ -202,7 +205,8 @@ internal class SqlRemoteLibraryWriter(connection: SQLiteConnection, requireActiv
         return super.sourceTicket(id)
     }
 
-    override fun addSource(configuration: SourceConfiguration, origin: SourceOrigin, labels: SourceLabels): SourceInstanceId = guard.run {
+    override fun addSource(configuration: SourceConfiguration, origin: SourceOrigin, labels: SourceLabels, sites: Set<SiteOrigin>): SourceInstanceId = guard.run {
+        require(configuration.server == null || sites.isEmpty()) { "A source on a server uses no other sites." }
         val address = approvedAddress(configuration, origin)
         requireUnused(configuration, origin, except = null)
         val id = SourceInstanceId(newId())
@@ -215,8 +219,28 @@ internal class SqlRemoteLibraryWriter(connection: SQLiteConnection, requireActiv
             id.value, configuration.packageName, configuration.sourceId.value, configuration.server?.address, configuration.profile.value,
             origin.repositoryId.value, address, origin.signer.hex, labels.name, labels.language, labels.profileName,
         )
+        sites.forEach { approveSite(id, it) }
         settleConnections()
         id
+    }
+
+    override fun approveSite(id: SourceInstanceId, site: SiteOrigin) = guard.run {
+        require(requireSource(id).configuration.server == null) { "A source on a server uses no other sites." }
+        val known = siteOrigins(id)
+        if (site in known) return@run
+        require(known.size < MAX_SITES) { "A source may use $MAX_SITES sites." }
+        execute("INSERT INTO source_origin (source_instance_id, origin) VALUES (?, ?)", id.value, site.address)
+    }
+
+    override fun removeSite(id: SourceInstanceId, site: SiteOrigin) = guard.run {
+        if (site !in siteOrigins(id)) return@run
+        execute("DELETE FROM source_origin WHERE source_instance_id = ? AND origin = ?", id.value, site.address)
+        endPermission(id)
+    }
+
+    override fun endPermission(id: SourceInstanceId) = guard.run {
+        requireSource(id)
+        execute("UPDATE source_instance SET connection = connection + 1 WHERE id = ?", id.value)
     }
 
     override fun saveSearch(source: SourceInstanceId, name: String, query: SourceQuery.Search): SavedSearchId = guard.run {
