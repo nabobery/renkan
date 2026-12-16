@@ -793,20 +793,17 @@ class SourceControllerTest {
 
     @Test
     fun setUpSaysThatTheFileCouldNotBeReadWhenRenkanStarted() = sourcesTest {
-        approve()
-        val offer = until { it.offers.isNotEmpty() }.offers[0]
+        val source = setUp()
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         code = null
-        // Refused either way, and said once this standing arrived.
         installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Unreadable)))
-        withTimeout(20_000) {
-            while ("Restart Renkan" !in sources.state.value.notice.orEmpty()) {
-                sources.setUp(offer, "https://library.example", "the-key")
-                until { it.notice != null }
-            }
-        }
-        assertFalse("damaged" in sources.state.value.notice!!)
-        assertEquals(emptyList(), library.openDatabase().read { it.remote.sources() })
+        until { it.sources.single().standing == SourceStanding.ExtensionUnreadable }
+
+        sources.setUp(sources.state.value.offers[1], "https://library.example", "the-key")
+        val refusal = until { it.notice != null || it.sources.size > 1 }.notice.orEmpty()
+        assertTrue("Restart Renkan" in refusal && "damaged" !in refusal, refusal)
+        assertEquals(listOf(source.id), library.openDatabase().read { reader -> reader.remote.sources().map { it.id } })
+        assertEquals(setOf(source.id), secrets.kept.keys.toSet())
     }
 
     @Test
