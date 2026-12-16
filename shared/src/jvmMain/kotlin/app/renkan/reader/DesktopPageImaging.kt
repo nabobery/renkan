@@ -9,13 +9,18 @@ import java.awt.Rectangle
 import java.awt.image.BufferedImage
 import java.awt.image.DataBuffer
 import java.io.IOException
+import java.nio.file.Files
 import javax.imageio.ImageIO
 import javax.imageio.ImageReader
 import javax.imageio.stream.FileImageInputStream
 import javax.imageio.stream.ImageInputStream
 import javax.imageio.stream.ImageInputStreamImpl
 import org.jetbrains.skia.Bitmap
+import org.jetbrains.skia.Codec
 import org.jetbrains.skia.ColorAlphaType
+import org.jetbrains.skia.ColorSpace
+import org.jetbrains.skia.ColorType
+import org.jetbrains.skia.Data
 import org.jetbrains.skia.ImageInfo
 
 /**
@@ -28,6 +33,8 @@ import org.jetbrains.skia.ImageInfo
  * that is drawn. The reader decodes the stored pixels that hold the band, and the conversion
  * writes them into the array where the page's orientation shows them, so orienting a band takes no
  * more memory.
+ *
+ * The Java runtime has no WebP reader. [WebpDecoder] uses the one of the bundled Skia library.
  */
 class DesktopPageImaging : PageImaging {
 
@@ -35,6 +42,7 @@ class DesktopPageImaging : PageImaging {
         val format = when (image.format) {
             ImageFormat.Png -> "png"
             ImageFormat.Jpeg -> "jpeg"
+            ImageFormat.WebP -> return WebpDecoder(bytes, image)
         }
         val reader = ImageIO.getImageReadersByFormatName(format).asSequence().firstOrNull()
             ?: throw IOException("This runtime has no $format decoder.")
@@ -91,7 +99,57 @@ class DesktopPageImaging : PageImaging {
         }
     }
 
+    /**
+     * Decodes a WebP page whole for each band, because Skia's decoder offers no part of it alone,
+     * and keeps only the band. It fails when the page's data ends early.
+     */
+    private class WebpDecoder(private val bytes: PageBytes, private val image: CheckedImage) : PageDecoder {
+        private val orientation = image.orientation
+        override val width: Int = orientation.displayedWidth(image.width, image.height)
+        override val height: Int = orientation.displayedHeight(image.width, image.height)
+
+        // The stored pixels of the band, then the array they are converted through.
+        override val extraBytesPerPixel: Int = DECODED_BYTES_PER_PIXEL + CONVERTED_BYTES_PER_PIXEL
+
+        // Every pixel of the page, the decoder's copy of its file, and the array a file is read into for it.
+        override val extraBytesPerDecode: Long =
+            image.width.toLong() * image.height * DECODED_BYTES_PER_PIXEL + bytes.size * (if (bytes is PageBytes.InFile) 2 else 1)
+
+        override fun decode(top: Int, bottom: Int, sample: Int): DecodedTile {
+            val file = when (bytes) {
+                is PageBytes.InMemory -> bytes.bytes
+                is PageBytes.InFile -> Files.readAllBytes(bytes.path)
+            }
+            val region = orientation.storedRegion(top, bottom, image.width, image.height)
+            val stored = BufferedImage((region.width + sample - 1) / sample, (region.height + sample - 1) / sample, BufferedImage.TYPE_INT_ARGB)
+            Data.makeFromBytes(file).use { data ->
+                Codec.makeFromData(data).use { codec ->
+                    if (codec.width != image.width || codec.height != image.height) throw IOException("The page decodes to another size than it records.")
+                    Bitmap().use { page ->
+                        if (!page.allocPixels(ImageInfo(image.width, image.height, ColorType.BGRA_8888, ColorAlphaType.UNPREMUL, ColorSpace.sRGB))) {
+                            throw IOException("There is no memory for the page.")
+                        }
+                        codec.readPixels(page)
+                        val row = ImageInfo(region.width, 1, ColorType.BGRA_8888, ColorAlphaType.UNPREMUL, ColorSpace.sRGB)
+                        for (y in 0 until stored.height) {
+                            val pixels = page.readPixels(row, row.minRowBytes, region.x, region.y + y * sample) ?: throw IOException("The page cannot be decoded.")
+                            for (x in 0 until stored.width) stored.setRGB(x, y, pixels.argb(x * sample * DECODED_BYTES_PER_PIXEL))
+                        }
+                    }
+                }
+            }
+            return DecodedTile(stored.toOrientedBitmap(orientation))
+        }
+
+        private fun ByteArray.argb(at: Int): Int =
+            (this[at].toInt() and 0xFF) or (this[at + 1].toInt() and 0xFF shl 8) or (this[at + 2].toInt() and 0xFF shl 16) or (this[at + 3].toInt() shl 24)
+
+        override fun close() = Unit
+    }
+
     private companion object {
+        const val DECODED_BYTES_PER_PIXEL = 4
+
         /** The array of four-byte pixels a band is converted through on its way to the bitmap. */
         const val CONVERTED_BYTES_PER_PIXEL = 4
     }

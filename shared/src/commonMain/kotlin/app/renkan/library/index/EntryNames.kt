@@ -8,7 +8,7 @@ internal enum class EntryRole { Page, Metadata, Ignored }
  */
 internal object EntryNames {
 
-    private val pageExtensions = setOf("png", "jpg", "jpeg")
+    private val pageExtensions = setOf("png", "jpg", "jpeg", "webp")
 
     /** False for names that would leave a root if extracted: absolute, drive, control or `..` names. */
     fun isSafe(name: String): Boolean {
@@ -24,7 +24,7 @@ internal object EntryNames {
     fun isFileName(name: String): Boolean = isSafe(name) && '/' !in name && '\\' !in name
 
     /**
-     * PNG and JPEG names in any folder are pages, judged by extension. `ComicInfo.xml` at the root
+     * PNG, JPEG and WebP names in any folder are pages, judged by extension. `ComicInfo.xml` at the root
      * is metadata. Folders and the AppleDouble files that macOS adds are ignored.
      */
     fun role(name: String): EntryRole {

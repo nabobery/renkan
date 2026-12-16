@@ -31,7 +31,8 @@ reviews:
       person opens or downloads: archives, entry names, ComicInfo.xml, image
       bytes, and folders listed by third-party document providers. The checks
       that contain it are ZipPreflight, ChapterSources.kt, ReadBudget,
-      EntryNames, ComicInfoXml, PageImageCheck, PngStreamCheck, ArchiveStaging and ResourceBudget.
+      EntryNames, ComicInfoXml, PageImageCheck, PngStreamCheck, WebpCheck,
+      ArchiveStaging and ResourceBudget.
       High risk: weakening one of these checks, reading or writing outside
       the selected files and Renkan's private directories, running code that
       Renkan did not ship, adding an Android permission, exported component,

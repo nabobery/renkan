@@ -1013,7 +1013,7 @@ class ReaderSession internal constructor(
             withDecoder(page, reference) { decoder ->
                 for (band in wanted) {
                     val rows = SourceRows(bands.top(band), bands.bottom(band))
-                    val working = bands.pixels(band) * decoder.extraBytesPerPixel + page.image.wholeImageBytes
+                    val working = decoder.workingBytes(page.image, bands.pixels(band))
                     val total = bands.bytes(band) + working
                     val reservation = reserveBesideTheView(total) { fitsBesideTheView(total) } ?: throw CancellationException("The session closed.")
                     // Kept outside the decoding call, whose result cancellation would otherwise discard.
@@ -1420,7 +1420,7 @@ class ReaderSession internal constructor(
         private suspend fun decodeBand(decoder: PageDecoder, page: VerifiedPage, band: Wanted) {
             val bands = synchronized(lock) { bands?.takeIf { it.sample == band.key.sample } } ?: return
             val bytes = bands.bytes(band.key.band)
-            val working = bands.pixels(band.key.band) * decoder.extraBytesPerPixel + page.image.wholeImageBytes
+            val working = decoder.workingBytes(page.image, bands.pixels(band.key.band))
             val total = bytes + working
             val reservation = if (band.visible) {
                 admitVisible(band.key, total, working) ?: return

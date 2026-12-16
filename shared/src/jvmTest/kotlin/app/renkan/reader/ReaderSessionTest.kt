@@ -157,6 +157,7 @@ class ReaderSessionTest {
     private class FakeImaging(
         private val gate: CountDownLatch? = null,
         private val extraBytes: Int = 0,
+        private val extraBytesPerDecode: Long = 0,
         private val pageGates: Map<String, CountDownLatch> = emptyMap(),
         private val during: (Decode) -> Unit = {},
     ) : PageImaging {
@@ -187,6 +188,7 @@ class ReaderSessionTest {
                 override val width = image.shownWidth
                 override val height = image.shownHeight
                 override val extraBytesPerPixel = extraBytes
+                override val extraBytesPerDecode = this@FakeImaging.extraBytesPerDecode
 
                 override fun decode(top: Int, bottom: Int, sample: Int): DecodedTile {
                     val decode = Decode(name, top, bottom, sample, width)
@@ -664,6 +666,32 @@ class ReaderSessionTest {
 
         assertTrue(resources.tileBytes.peak <= resources.tileBytes.capacity)
         assertReleased(resources)
+    }
+
+    @Test
+    fun decoderThatNeedsAllThatIsLeftForEachBandIsUsedAndOneByteMoreIsTooMuch() = runBlocking {
+        // One band of 100 × 100 pixels, four bytes drawn and two worked with for each.
+        val band = 100L * 100 * 4
+        val wholeImage = 5_000L
+        val perDecode = (1L shl 20) - band - 100 * 100 * 2 - wholeImage
+        for (more in 0L..1L) {
+            val resources = resources(tileBytes = 1L shl 20, tileBytesTarget = band)
+            val imaging = FakeImaging(extraBytes = 2, extraBytesPerDecode = perDecode + more)
+            val session = session(listOf(page(0, 100, 100)), chapterPages = FakePages(wholeImageBytes = wholeImage), imaging = imaging, resources = resources)
+            session.setViewport(100, 100)
+
+            val shown = session.coveredOrFailed(100).pages.single()
+            session.close()
+
+            if (more == 0L) {
+                assertNull(shown.failure)
+                assertEquals(resources.tileBytes.capacity, resources.tileBytes.peak)
+            } else {
+                assertEquals("This page is too large to show on this device.", shown.failure)
+                assertEquals(0, imaging.decodes.size, "Nothing is decoded without room for it.")
+            }
+            assertReleased(resources)
+        }
     }
 
     @Test

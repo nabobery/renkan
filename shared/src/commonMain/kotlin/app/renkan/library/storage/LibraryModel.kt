@@ -207,7 +207,7 @@ enum class PageFailure(internal val code: String) {
     /** The bytes could not be read completely, or their length differs from the recorded size. */
     UnreadableData("unreadable_data"),
 
-    /** The content is not a PNG or JPEG image. */
+    /** The content is not a PNG, JPEG or still WebP image. */
     UnsupportedFormat("unsupported_format"),
 
     /** The image structure is incomplete or damaged. */

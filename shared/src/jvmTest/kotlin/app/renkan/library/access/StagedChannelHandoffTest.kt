@@ -1,5 +1,6 @@
 package app.renkan.library.access
 
+import app.renkan.library.cause
 import com.sun.management.UnixOperatingSystemMXBean
 import java.io.ByteArrayInputStream
 import java.lang.management.ManagementFactory
@@ -56,7 +57,6 @@ class StagedChannelHandoffTest {
             staging.stagedChannel { ByteArrayInputStream(ByteArray(100)) }.close()
             val before = openDescriptors()
             val callerSuspended = CountDownLatch(1)
-            var failure: Throwable? = null
             val job = launch(caller) {
                 staging.stagedChannel {
                     check(callerSuspended.await(10, SECONDS))
@@ -67,14 +67,14 @@ class StagedChannelHandoffTest {
             // On this single-thread executor the next task runs only after the caller suspends.
             // Otherwise a fast copy can return inline without dispatching the handoff.
             executor.execute { callerSuspended.countDown() }
-            job.invokeOnCompletion { failure = it }
+            val cause = job.cause()
             val handBack = caller.held.get(10, SECONDS)
             job.cancel()
             executor.execute(handBack)
             withTimeout(10_000) { job.join() }
 
             assertEquals(before, openDescriptors(), "The staged channel was left open.")
-            assertIs<CancellationException>(failure)
+            assertIs<CancellationException>(withTimeout(5_000) { cause.await() })
             assertEquals(emptyList(), directory.listDirectoryEntries())
         } finally {
             executor.shutdown()

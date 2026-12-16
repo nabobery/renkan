@@ -14,6 +14,7 @@ import app.renkan.library.index.RemotePageImage
 import app.renkan.library.index.RemotePageSource
 import app.renkan.library.index.RemotePages
 import app.renkan.library.index.TestImages
+import app.renkan.library.index.TestWebps
 import app.renkan.library.storage.PageFailure
 import app.renkan.library.storage.PageId
 import app.renkan.library.storage.PageOrientation
@@ -139,6 +140,30 @@ class RemotePagesTest {
             assertEquals(mapOf(page.id to sha256(bytes)), digests.kept.toMap())
             assertTrue(response.closed)
             read.bytes.close()
+            assertNothingKept()
+        }
+    }
+
+    @Test
+    fun webpResponsesAreEstablishedOnlyWhenWholeAndStill() = runBlocking {
+        val turned = TestWebps.withExif(TestWebps.tiff(TestImages.exif(6)))
+        for ((bytes, orientation) in listOf(TestWebps.lossy to PageOrientation.Normal, turned to PageOrientation.Rotate90)) {
+            val digests = FirstDigests()
+            val read = resources.readPage(remote(digests) { RemotePageImage(Response(bytes), null) }, page)
+            assertEquals(listOf(ImageFormat.WebP, TestWebps.WIDTH, TestWebps.HEIGHT, orientation), read.image.run { listOf(format, width, height, this.orientation) })
+            assertContentEquals(bytes, read.content())
+            assertEquals(mapOf(page.id to sha256(bytes)), digests.kept.toMap())
+            read.bytes.close()
+        }
+        val refused = listOf(
+            TestWebps.lossy.copyOf(TestWebps.lossy.size - 1) to PageFailure.DamagedImage,
+            TestWebps.riff(TestWebps.vp8x(TestWebps.ANIMATION), TestWebps.chunk("ANIM", ByteArray(6))) to PageFailure.UnsupportedFormat,
+        )
+        for ((bytes, expected) in refused) {
+            val digests = FirstDigests()
+            val failure = assertFailsWith<PageReadException> { resources.readPage(remote(digests) { RemotePageImage(Response(bytes), null) }, page) }
+            assertEquals(expected, failure.failure)
+            assertTrue(digests.kept.isEmpty())
             assertNothingKept()
         }
     }

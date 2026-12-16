@@ -49,6 +49,9 @@ import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ReaderResources
 import app.renkan.reader.ReaderView
 import app.renkan.reader.RealImages
+import app.renkan.reader.RealImages.bandColor
+import app.renkan.reader.RealImages.close as similar
+import app.renkan.reader.RealImages.colorAt
 import java.nio.ByteBuffer
 import java.nio.channels.ClosedChannelException
 import java.nio.channels.SeekableByteChannel
@@ -69,6 +72,8 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -403,6 +408,46 @@ class ChapterReadingTest {
         assertEquals(-300f, carried.pages.first().top)
         assertEquals(1, dropped.pages.first().number)
         assertEquals(0f, dropped.pages.first().top)
+    }
+
+    @Test
+    fun chapterAddedBeforeWebpCountedKeepsItsPagesUntilItsUpdateIsAccepted() = fixture {
+        // An ignored name stands for a WebP page in an archive that an earlier version added.
+        fun chapter(second: String) = files.resolve("Chapter.cbz").also { file ->
+            val entries = listOf(1, 3, 4).map { TestZip.Entry("$it.png", RealImages.stripedPng(800, 1200, band = 1200, first = it), TestZip.DEFLATED) }
+            Files.write(file, TestZip.archive(listOf(entries[0], TestZip.Entry(second, RealImages.stripedWebp(800, 1200, band = 1200, first = 2), TestZip.DEFLATED)) + entries.drop(1)))
+        }
+        add(chapter("2.ignored"))
+        open().apply {
+            drawn()
+            scrollBy(900f)
+            settle()
+        }
+        close()
+        chapter("2.webp")
+
+        idle()
+        library.rescan()
+        library.state.mapNotNull { it.question }.first().answer(false)
+        val declined = idle()
+        val kept = open().drawn()
+        close()
+        rescanAccepting()
+        val reader = open()
+        val carried = reader.drawn()
+        reader.scrollBy(-600f)
+        val added = reader.view.first { view -> view is ReaderView.Showing && view.pages.any { it.number == 2 && it.tiles.isNotEmpty() } } as ReaderView.Showing
+        close()
+
+        assertEquals("1 chapter has changed pages.", declined.notice)
+        assertEquals(2, kept.pages.first().number)
+        assertEquals(-300f, kept.pages.first().top)
+        assertNull(kept.problem)
+        assertTrue(similar(bandColor(3), kept.pages.first().tiles.first().image.colorAt(10, 10)))
+        assertEquals(3, carried.pages.first().number, "The page added before it moves the saved image, not the place in it.")
+        assertEquals(-300f, carried.pages.first().top)
+        assertTrue(similar(bandColor(3), carried.pages.first().tiles.first().image.colorAt(10, 10)))
+        assertTrue(similar(bandColor(2), added.pages.first { it.number == 2 }.tiles.first().image.colorAt(10, 10)))
     }
 
     @Test
@@ -961,6 +1006,24 @@ class ChapterReadingTest {
     private suspend fun LibraryController.reading(): ChapterReader =
         withTimeout(10_000) { reader.filterNotNull().first() }.also { it.setViewport(400, 600) }
 
+    /**
+     * Asks [library] for [chapterId], which it does not list, and does [next] before the library can
+     * look that chapter up. Returns once the lookup ended.
+     */
+    private suspend fun Fixture.openBeforeLookup(library: LibraryController, chapterId: ChapterId, next: () -> Unit = {}) {
+        val jobs = scope.coroutineContext.job
+        // The lookup reads the database, which runs one transaction at a time.
+        val lookup = library.openDatabase().read {
+            val running = jobs.children.toSet()
+            library.openChapter(chapterId)
+            val started = jobs.children.toSet() - running
+            next()
+            started
+        }
+        assertTrue(lookup.isNotEmpty(), "The library did not look the chapter up.")
+        withTimeout(10_000) { lookup.joinAll() }
+    }
+
     private suspend fun ChapterReader.moveAndSettle() {
         drawn()
         scrollBy(900f)
@@ -1137,45 +1200,27 @@ class ChapterReadingTest {
         }
 
         val reopened = restarted()
-        // The library looks an unlisted title up before opening it, and the person goes on meanwhile.
-        val busy = CompletableDeferred<Unit>()
-        val release = CompletableDeferred<Unit>()
-        val writing = scope.launch {
-            reopened.openDatabase().write {
-                busy.complete(Unit)
-                runBlocking { release.await() }
-            }
-        }
-        busy.await()
-        reopened.openChapter(one.id)
-        reopened.openChapter(two.id)
-        release.complete(Unit)
-        writing.join()
+        openBeforeLookup(reopened, one.id) { reopened.openChapter(two.id) }
         assertEquals(two.id, reopened.reading().chapterId)
         reopened.closeChapter()
 
-        reopened.openChapter(one.id)
-        reopened.openChapter(local.chapters.single().id)
-        assertEquals(local.chapters.single().id, reopened.reader.value?.chapterId)
-        delay(200)
+        openBeforeLookup(reopened, one.id) {
+            reopened.openChapter(local.chapters.single().id)
+            assertEquals(local.chapters.single().id, reopened.reader.value?.chapterId)
+        }
         assertEquals(local.chapters.single().id, reopened.reader.value?.chapterId)
         reopened.closeChapter()
 
-        reopened.openChapter(one.id)
-        reopened.closeChapter()
-        delay(200)
-        assertNull(reopened.reader.value)
+        openBeforeLookup(reopened, one.id) { reopened.closeChapter() }
+        assertNull(reopened.reader.value, "A chapter asked for before going back to the library opened.")
 
         assertNull(reopened.state.value.editions.single { it.seriesTitle == "Other" }.chapters.single().revision)
-        reopened.openChapter(one.id)
-        reopened.openChapter(unresolved)
-        delay(200)
+        openBeforeLookup(reopened, one.id) { reopened.openChapter(unresolved) }
         assertNull(reopened.reader.value, "A chapter asked for before one whose pages aren't known opened.")
 
         reopened.removeEdition(local.id)
         withTimeout(10_000) { reopened.state.first { it.removed.isNotEmpty() && !it.savingEditionChange } }
-        reopened.openChapter(local.chapters.single().id)
-        delay(200)
+        openBeforeLookup(reopened, local.chapters.single().id)
         assertNull(reopened.reader.value, "A removed local title opened.")
         reopened.close()
     }
