@@ -76,6 +76,7 @@ class DesktopReadingTest {
             scope = scope,
             load = { LoadedChapter(ChapterId("c"), 0, ManifestRevision(ManifestRevisionId("r"), ChapterId("c"), 1, pages, null), start, chapterPages) },
             save = {},
+            mark = { _, _, _ -> },
         )
 
     /** The colour drawn at view row [y], found in the band of the visible page that covers it. */

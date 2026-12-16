@@ -39,6 +39,19 @@ class PackageManifestTest {
     }
 
     @Test
+    fun theFullNamesOfTheEntryClassesAreLimitedTogether() {
+        fun named(declared: String) = describe("tachiyomi.extension.class" to declared)?.entryClasses?.size
+        val limit = 64 * 1024
+        assertEquals(1, named("x".repeat(limit)))
+        assertNull(named("x".repeat(limit + 1)))
+        assertNull(named(";".repeat(limit) + "x"))
+
+        // The package name counts for every class that leaves it out, so 16 characters are declared as 1.
+        assertEquals(limit / 16, named(".;".repeat(limit / 16)))
+        assertNull(named(".;".repeat(limit / 16 + 1)))
+    }
+
+    @Test
     fun theLibraryIsReadExactlyAndOnlyFallsBackToTheVersionNameWhenNotDeclared() {
         fun library(declared: Any?) = describe(sourceClass, "tachiyomix.extensionLib" to declared)?.extensionLibrary
         assertEquals("1.6", library(1.6f))

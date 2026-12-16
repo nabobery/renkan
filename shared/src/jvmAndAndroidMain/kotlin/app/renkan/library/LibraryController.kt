@@ -619,6 +619,7 @@ class LibraryController internal constructor(
                 loadChapter(chapter.id, carried, replacing)
             },
             save = { update -> database.await().write { it.saveReadingPosition(update) } },
+            mark = { id, revision, generation -> database.await().write { it.markRead(id, revision, generation) } },
             carriedLayout = carried?.layout,
         )
     }

@@ -35,6 +35,7 @@ class CatalogProcessDeathTest {
             // The interrupted refresh holds nothing back.
             db.write { it.catalog.activateCatalog(it.catalog.beginRefresh(id), kept, Instant.fromEpochSeconds(3)) }
             assertEquals(kept, db.read { it.catalog.catalog(id) })
+            assertEquals(Instant.fromEpochSeconds(3), db.read { it.catalog.repository(id) }?.refreshedAt)
         }
         assertEquals(emptyList(), integrityProblems(path))
     }

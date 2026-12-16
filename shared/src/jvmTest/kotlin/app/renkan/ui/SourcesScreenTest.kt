@@ -115,10 +115,12 @@ class SourcesScreenTest {
 
         override suspend fun cover(source: SourceInstanceId, address: String, from: Long?): ImageBitmap? {
             covers += address
+            coversFrom += from
             return ImageBitmap(2, 3)
         }
 
         val covers = mutableListOf<String>()
+        val coversFrom = mutableListOf<Long?>()
 
         override fun more() {
             calls += "more"
@@ -213,6 +215,20 @@ class SourcesScreenTest {
     @Test
     fun withoutAnExtensionItSaysWhatToInstall() = test(SourcesState(loaded = true)) {
         onNodeWithText("Install it from an extension repository first", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun outdatedExtensionAsksForItsUpdateInsteadOfAnInstall() = test(SourcesState(loaded = true, needingUpdate = listOf("Komga"))) {
+        onNodeWithText("Update Komga", substring = true).assertIsDisplayed()
+        onAllNodesWithText("Install it from an extension repository first", substring = true).assertCountEquals(0)
+    }
+
+    @Test
+    fun changingAKeySaysThatAnotherAccountNeedsItsOwnSource() = test(SourcesState(loaded = true, sources = listOf(ready))) {
+        onNodeWithText("Change key").performClick()
+        onNodeWithText("another account", substring = true).assertIsDisplayed()
+        onNodeWithText("Cancel").performClick()
+        onAllNodesWithText("another account", substring = true).assertCountEquals(0)
     }
 
     @Test
@@ -323,7 +339,7 @@ class SourcesScreenTest {
     }
 
     @Test
-    fun titleShowsItsCoverAndDetails() = test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, titles = listOf(seed.copy(cover = "/cover"))))) { sources ->
+    fun titleShowsItsCoverAndDetails() = test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, titles = listOf(seed.copy(cover = "/cover")), connection = ready.connection))) { sources ->
         waitForIdle()
         assertEquals(listOf("/cover"), sources.covers)
         onNodeWithText("Seed").performClick()
@@ -332,6 +348,7 @@ class SourcesScreenTest {
         for (text in listOf("Author: Ann", "Artist: Ben", "On hiatus", "Drama, Space", "Show the whole description")) onNodeWithText(text).assertIsDisplayed()
         onAllNodesWithText("Open its page on your server").assertCountEquals(0)
         assertEquals("/large", sources.covers.last())
+        assertEquals(setOf<Long?>(ready.connection), sources.coversFrom.toSet())
     }
 
     @Test
@@ -416,6 +433,42 @@ class SourcesScreenTest {
         onNodeWithText("Show the whole description").performClick()
         onNodeWithText("Show less").performClick()
         onNodeWithText("Show the whole description").assertIsDisplayed()
+    }
+
+    @Test
+    fun searchTextAndOpenFiltersStayWithATitleAndEndWithTheBrowsingOfTheirSource() = test(SourcesState(loaded = true, sources = listOf(ready))) { sources ->
+        fun text() = onNode(hasSetTextAction()).fetchSemanticsNode().config[SemanticsProperties.EditableText].text
+        onNodeWithText("Browse Home").performClick()
+        sources.state.update { it.copy(browsing = it.browsing!!.copy(titles = listOf(seed), offers = SourceAbilities(true, listOf(SourceFilter.Toggle("Unread", false))))) }
+        onNode(hasSetTextAction()).performTextInput("se")
+        onNodeWithText("Seed").performClick()
+        onNodeWithContentDescription("Back to the list").performClick()
+        assertEquals("se", text())
+        onNodeWithText("Filters").performClick()
+        onNodeWithText("Search with these").assertIsDisplayed()
+
+        // As another app's text or another key for the source does, whatever is on screen.
+        sources.browse(null)
+        onNodeWithText("Browse Home").performClick()
+        onAllNodesWithText("Search with these").assertCountEquals(0)
+        assertEquals("", text())
+    }
+
+    @Test
+    fun filtersThatFailedToLoadSayWhyAndCanBeAskedForAgain() = test(
+        SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, titles = listOf(seed), offersProblem = SourceProblem.TimedOut)),
+    ) { sources ->
+        onNodeWithText(SourceProblem.TimedOut.explanation(), substring = true).assertIsDisplayed()
+        onNodeWithText("Load the filters again").performClick()
+        assertEquals(listOf("load filters"), sources.calls)
+    }
+
+    @Test
+    fun titleWithoutANameIsShownByItsKey() = test(
+        SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = OpenedTitle(ListedTitle("/unnamed", " "), emptyList(), asksSameTitle = true))),
+    ) {
+        onNodeWithText("/unnamed").assertExists()
+        onNodeWithText("Add another “/unnamed”?").assertIsDisplayed()
     }
 
     @Test

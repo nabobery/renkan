@@ -169,6 +169,7 @@ class RepositoryControllerTest {
             val stalled = (1..8).map { add("https://stalled$it.example/index.pb") }
             repositories.add(one)
             val waiting = until { state -> state.repositories.any { it.address == one && it.refreshing } }.repositories.first { it.address == one }.id
+            assertNull(withTimeoutOrNull(200.milliseconds) { transport.next(one) }, "All places are taken")
 
             repositories.cancelRefresh(stalled[3].first)
             transport.next(one).reply(catalog("app.one"))
@@ -271,16 +272,22 @@ class RepositoryControllerTest {
     }
 
     @Test
-    fun cancellingKeepsTheCatalogAndReportsNoFailure() = libraryTest { path ->
-        app(path) {
-            val id = addWith(one, catalog("app.kept"))
-            refresh(id)
-            repositories.cancelRefresh(id)
-            idle(id)
-            refresh(id).reply(catalog("app.new"))
-            until { state -> state.of(id)?.refreshing == false }
-            assertEquals(listOf("app.new"), packages(id))
-            assertNull(state.of(id)?.failure)
+    fun cancellingKeepsTheCatalogAndReportsNoFailure() {
+        for (again in listOf(false, true)) libraryTest { path ->
+            app(path) {
+                val id = addWith(one, catalog("app.kept"))
+                refresh(id)
+                repositories.cancelRefresh(id)
+                idle(id)
+                if (again) {
+                    refresh(id).reply(catalog("app.new"))
+                    idle(id)
+                }
+                // Closing waits for the cancelled refresh to be done with the database.
+                withTimeout(30.seconds) { repositories.close() }
+                assertEquals(listOf(if (again) "app.new" else "app.kept"), packages(id))
+                assertNull(library.openDatabase().read { it.catalog.repository(id) }?.failure)
+            }
         }
     }
 

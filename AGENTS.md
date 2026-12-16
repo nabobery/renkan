@@ -29,7 +29,7 @@ Use a vendor JDK 21 (such as Eclipse Temurin) because Compose desktop packaging 
 ./gradlew :shared:jvmTest
 ./gradlew :shared:testAndroidHostTest
 ./gradlew :shared:iosSimulatorArm64Test -Prenkan.iosSimulator=<UDID>
-./gradlew :androidApp:assembleDebug :androidApp:lintDebug
+./gradlew :androidApp:assembleDebug :shared:lintAndroidMain :androidApp:lintDebug
 ./gradlew :desktopApp:jar :desktopApp:createDistributable
 ```
 
@@ -42,7 +42,7 @@ Run a focused test class during iteration:
 ## Rules
 
 1. **Write the failing test first.** For storage, indexing, layout, completion, and session state changes, reproduce the defect in a test, watch it fail for the right reason, then implement the smallest fix.
-2. **Wait on explicit signals in tests.** Synchronize on `StateFlow` states, barriers, or returned jobs instead of `delay(...)`. Reserve bounded `delay(...)` waits for negative assertions proving an unwanted write or callback did not occur. When a test captures scripted outcomes before a barrier, capture the outcome before publishing the barrier.
+2. **Wait on explicit signals in tests.** Synchronize on `StateFlow` states, barriers, or returned jobs instead of `delay(...)`. When the object under test exposes no signal, poll the condition until a deadline, as `awaitAttempts` in `ReaderSessionTest.kt` does. Reserve other bounded `delay(...)` waits for negative assertions proving an unwanted write or callback did not occur. When a test captures scripted outcomes before a barrier, capture the outcome before publishing the barrier.
 3. **Keep SQLite migrations forward-only.** Never edit a released schema step in `LibrarySchema.kt`. Bump `LibrarySchema.VERSION`, append the migration so fresh creation (`v1` plus `migrate(from = 1)`) and upgraded databases stay identical, add a frozen upgrade fixture in `LibraryMigrationTest`, and add negative constraint rows in `LibrarySchemaTest`. Keep `PRAGMA foreign_keys = ON` and keep archive or network I/O outside database transactions.
 4. **Enforce bounds before allocating.** Reserve decoder slots, input bytes, and decoded pixel budgets in `ResourceBudget` before opening or decoding. Validate archive headers, entry names, and inflated byte counts while streaming. Close streams, decoders, and file leases in `finally` paths on failure and cancellation.
 5. **Preserve reader progress and completion invariants.** Store resume position separately from furthest progress. Leave progress untouched on open, restore, and resize. Require a user-driven final edge, a drawn terminal screen, and current-attempt validation plus decode evidence for every page before automatic completion. Reject late events from superseded revisions or older unread generations, and never save unsettled movement on close.
@@ -63,6 +63,8 @@ Load these repo-local skills under `.agents/skills/` when your task hits their a
 
 ## Verification and reviews
 
-Run focused tests for every changed behavior before review, then run the applicable target tasks (`:shared:jvmTest`, `:shared:testAndroidHostTest`, `:androidApp:assembleDebug`, `:androidApp:lintDebug`, `:desktopApp:jar`, and `:shared:iosSimulatorArm64Test` when `commonMain`, `iosMain`, or `jvmAndIosTest` changed). Distinguish local checks, hosted CI, and unverified targets (such as Windows MSI launch or on-device Android region decoding) in every summary.
+Run focused tests for every changed behavior before review, then run the applicable target tasks (`:shared:jvmTest`, `:shared:testAndroidHostTest`, `:androidApp:assembleDebug`, `:shared:lintAndroidMain`, `:androidApp:lintDebug`, `:desktopApp:jar`, and `:shared:iosSimulatorArm64Test` when `commonMain`, `iosMain`, or `jvmAndIosTest` changed). Distinguish local checks, hosted CI, and unverified targets (such as Windows MSI launch or on-device Android region decoding) in every summary.
 
 Review substantial changes adversarially against the exact diff, affected callers, and test assertions. Verify every candidate finding against current source before editing, separate real defects from intentional choices recorded in [docs/adr/](docs/adr/README.md), and re-verify after consequential fixes.
+
+CodeRabbit reviews pull requests with `.coderabbit.yaml` and the documents in `.coderabbit/`. When you move or rename a file or symbol that one of them names, update it in the same change. `python3 .github/scripts/check_coderabbit_references.py` reports names and paths that no longer exist, and CI runs it.
