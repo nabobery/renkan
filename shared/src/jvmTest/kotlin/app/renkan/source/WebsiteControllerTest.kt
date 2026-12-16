@@ -404,11 +404,10 @@ class WebsiteControllerTest {
         sources.open(ListedTitle("/s/1", "Title"))
         assertEquals("https://manga.example/s/1", until { it.browsing?.opened?.chapters != null }.browsing!!.opened!!.details.page)
         sources.removeSite(source.id, mirror)
-        source { mirror !in it.website!!.sites }
-        assertEquals("https://manga.example/s/1", sources.state.value.browsing!!.opened!!.details.page)
+        suspend fun pageOnceShown(sites: List<SiteOrigin>) = until { it.sources.single().website!!.sites == sites }.browsing!!.opened!!.details.page
+        assertEquals("https://manga.example/s/1", pageOnceShown(listOf(site)))
         sources.removeSite(source.id, site)
-        source { it.website!!.sites.isEmpty() }
-        assertNull(sources.state.value.browsing!!.opened!!.details.page)
+        assertNull(pageOnceShown(emptyList()))
     }
 
     @Test
