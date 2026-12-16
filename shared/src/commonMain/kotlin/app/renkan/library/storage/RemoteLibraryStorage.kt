@@ -1,6 +1,8 @@
 package app.renkan.library.storage
 
 import app.renkan.activation.Sha256
+import app.renkan.source.SourceQuery
+import kotlin.jvm.JvmInline
 import kotlin.time.Instant
 
 /**
@@ -34,7 +36,15 @@ data class RemoteChapter(
     val position: Int,
     /** Whether the last listing still had it. A chapter the source dropped keeps its reading state. */
     val listed: Boolean,
+    val number: String? = null,
+    val groups: List<String> = emptyList(),
 )
+
+@JvmInline
+value class SavedSearchId(val value: String)
+
+/** A search of one source the person kept under [name]. */
+data class SavedSearch(val id: SavedSearchId, val name: String, val query: SourceQuery.Search)
 
 enum class RemoteAddOutcome {
     /** The edition is new to the library, with any reading done before it was added. */
@@ -82,6 +92,12 @@ interface RemoteLibraryReader {
      * ignoring case and spacing. Use it to ask before adding, never to join entries.
      */
     fun editionsTitled(title: String): List<EditionId>
+
+    /** Whether the edition [source] lists with these keys is in the library, and not only read before or removed. */
+    fun isInLibrary(source: SourceInstanceId, seriesKey: String, editionKey: String?): Boolean
+
+    /** The searches kept for [source], in the order they were first saved. */
+    fun savedSearches(source: SourceInstanceId): List<SavedSearch>
 }
 
 /** A write that fails rolls back, even when its block catches the exception. */
@@ -96,6 +112,11 @@ interface RemoteLibraryWriter : RemoteLibraryReader {
      *   catalog does not list the source for the active version.
      */
     fun addSource(configuration: SourceConfiguration, origin: SourceOrigin, labels: SourceLabels): SourceInstanceId
+
+    /** Keeps [query] for [source] under [name], in place of one saved under the same name before. */
+    fun saveSearch(source: SourceInstanceId, name: String, query: SourceQuery.Search): SavedSearchId
+
+    fun deleteSavedSearch(id: SavedSearchId)
 
     fun setSourceLabels(id: SourceInstanceId, labels: SourceLabels)
 

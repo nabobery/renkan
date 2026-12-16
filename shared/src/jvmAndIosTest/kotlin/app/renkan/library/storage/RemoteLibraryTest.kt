@@ -13,6 +13,11 @@ import app.renkan.catalog.CatalogFixtures
 import app.renkan.catalog.CatalogFixtures.extension
 import app.renkan.catalog.CatalogFixtures.source
 import app.renkan.catalog.SourceId
+import app.renkan.source.FilterChoice
+import app.renkan.source.FilterStep
+import app.renkan.source.FilterValue
+import app.renkan.source.IncludeRule
+import app.renkan.source.SourceQuery
 import app.renkan.library.storage.RemoteAddOutcome.Added
 import app.renkan.library.storage.RemoteAddOutcome.AlreadyInLibrary
 import app.renkan.library.storage.RemoteAddOutcome.Restored
@@ -186,6 +191,65 @@ class RemoteLibraryTest {
                 assertEquals("/seed/series", reader.remote.remoteEdition(edition)?.seriesKey)
             }
         }
+    }
+
+    @Test
+    fun groupsOfAChapterAreKeptOneByOneWithoutNamingIt() = libraryTest { path ->
+        val two = chapter42A.copy(translation = "A, Inc, B", groups = listOf("A, Inc", "B"))
+        val edition = withLibrary(path) { db -> db.add(db.addSource(), listing(two, chapter42B, chapter42Extra)).editionId }
+        val id = withLibrary(path) { db ->
+            db.read { reader ->
+                val chapters = reader.remote.remoteChapters(edition)
+                assertEquals(listOf(listOf("A, Inc", "B"), listOf("B"), emptyList()), chapters.map { it.groups })
+                assertEquals(listOf("42", "42", "42.5"), chapters.map { it.number })
+                chapters[0].chapterId
+            }
+        }
+        withLibrary(path) { db ->
+            db.refresh(edition, listing(two.copy(translation = "C", groups = listOf("C")), chapter42B, chapter42Extra))
+            assertEquals(id to listOf("C"), db.read { it.remote.remoteChapters(edition) }.first().let { it.chapterId to it.groups })
+        }
+        assertFailsWith<IllegalArgumentException> { chapter42A.copy(groups = listOf(" ")) }
+        assertFailsWith<RepeatedChapterKeyException> { listing(chapter42A, chapter42A.copy(groups = listOf("C"))) }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun savedSearchesBelongToOneSourceAndComeBackAsChosen() = libraryTest { path ->
+        val query = SourceQuery.Search(
+            " seed, 連環 ",
+            listOf(
+                FilterChoice(listOf(FilterStep("Type")), FilterValue.Option(FilterStep("Books"))),
+                FilterChoice(listOf(FilterStep("Genres"), FilterStep("Drama", 2, 3)), FilterValue.Toggle(false)),
+                FilterChoice(listOf(FilterStep("Year")), FilterValue.Text("")),
+                FilterChoice(listOf(FilterStep("Genres"), FilterStep("More"), FilterStep("")), FilterValue.Include(IncludeRule.Exclude)),
+                FilterChoice(listOf(FilterStep("Order")), FilterValue.Sort(FilterStep("Name"), ascending = false)),
+            ),
+        )
+        val (first, second) = withLibrary(path) { db ->
+            db.write { writer ->
+                val origin = writer.origin()
+                val sources = listOf(configuration(), configuration(profile = SourceProfileId.random())).map { writer.remote.addSource(it, origin, SourceLabels()) }
+                writer.remote.saveSearch(sources[0], "Mine", query)
+                writer.remote.saveSearch(sources[0], "Other", SourceQuery.Search("x"))
+                writer.remote.saveSearch(sources[1], "Mine", SourceQuery.Search("second"))
+                sources[0] to sources[1]
+            }
+        }
+        withLibrary(path) { db ->
+            val saved = db.read { it.remote.savedSearches(first) }
+            assertEquals(listOf("Mine" to query, "Other" to SourceQuery.Search("x")), saved.map { it.name to it.query })
+            assertEquals(listOf(SourceQuery.Search("second")), db.read { it.remote.savedSearches(second) }.map { it.query })
+
+            val changed = SourceQuery.Search("new", query.filters.take(1))
+            assertEquals(saved[0].id, db.write { it.remote.saveSearch(first, "Mine", changed) })
+            assertEquals(listOf(changed, SourceQuery.Search("x")), db.read { it.remote.savedSearches(first) }.map { it.query })
+            db.write { it.remote.deleteSavedSearch(saved[0].id) }
+            assertEquals(listOf("Other"), db.read { it.remote.savedSearches(first) }.map { it.name })
+            assertEquals(1, db.read { it.remote.savedSearches(second) }.size)
+        }
+        withRawConnection(path) { connection -> assertEquals(0, connection.long("SELECT count(*) FROM saved_search_filter_step")) }
+        assertEquals(emptyList(), integrityProblems(path))
     }
 
     @Test

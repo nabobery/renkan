@@ -15,6 +15,8 @@ internal class ScriptedServer {
     @Volatile var chapters: suspend (ListedTitle) -> ListedChapters = { ListedChapters(it.title, emptyList()) }
     @Volatile var pages: suspend (ListedChapter) -> List<SourcePage> = { emptyList() }
     @Volatile var image: suspend (SourcePage) -> ByteArray = { ByteArray(0) }
+    @Volatile var abilities: suspend () -> SourceAbilities = { SourceAbilities(latest = true, filters = emptyList()) }
+    @Volatile var cover: suspend (String) -> ByteArray = { ByteArray(0) }
 }
 
 /** Runs scripted sources in place of isolated ones and fails when two run at once. */
@@ -43,6 +45,8 @@ internal class FakeRunner(private val server: (SourceStart) -> ScriptedServer = 
             return block().also { if (ended) throw SourceFailure(SourceProblem.Failed) }
         }
 
+        override suspend fun abilities() = answer { server.abilities() }
+        override suspend fun cover(address: String) = answer { RemotePageImage(ByteArrayInputStream(server.cover(address))) }
         override suspend fun titles(query: SourceQuery, page: Int) = answer { server.titles(query, page) }
         override suspend fun chapters(title: ListedTitle) = answer { server.chapters(title) }
         override suspend fun pages(chapter: ListedChapter) = answer { server.pages(chapter) }

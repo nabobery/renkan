@@ -202,19 +202,25 @@ private class IsolatedSource(
         }
     }
 
+    override suspend fun abilities(): SourceAbilities = call(Kind.Abilities, ByteArray(0), SourceWire::abilities)
+
     override suspend fun titles(query: SourceQuery, page: Int): ListedTitles = when (query) {
         SourceQuery.Popular -> call(Kind.Popular, SourceWire.bytes { writeInt(page) }, SourceWire::titles)
         SourceQuery.Latest -> call(Kind.Latest, SourceWire.bytes { writeInt(page) }, SourceWire::titles)
-        is SourceQuery.Search -> call(Kind.Search, SourceWire.bytes { writeInt(page); text(query.text) }, SourceWire::titles)
+        is SourceQuery.Search -> call(Kind.Search, SourceWire.write(query, page), SourceWire::titles)
     }
 
     override suspend fun chapters(title: ListedTitle): ListedChapters = call(Kind.Chapters, SourceWire.bytes { text(title.key); text(title.title) }, SourceWire::chapters)
 
-    override suspend fun pages(chapter: ListedChapter): List<SourcePage> = call(Kind.Pages, SourceWire.bytes { text(chapter.key); text(chapter.name) }, SourceWire::pages)
+    override suspend fun pages(chapter: ListedChapter): List<SourcePage> = call(Kind.Pages, SourceWire.write(chapter), SourceWire::pages)
 
-    override suspend fun image(page: SourcePage): RemotePageImage {
+    override suspend fun image(page: SourcePage): RemotePageImage = image(Kind.Image, SourceWire.write(listOf(page)))
+
+    override suspend fun cover(address: String): RemotePageImage = image(Kind.Cover, SourceWire.bytes { text(address) })
+
+    private suspend fun image(kind: Kind, argument: ByteArray): RemotePageImage {
         val started = TimeSource.Monotonic.markNow()
-        return exchange(Kind.Image, SourceWire.write(listOf(page))) { number, line ->
+        return exchange(kind, argument) { number, line ->
             val length = DataInputStream(FramedInput(line.input).readAtMost(Long.SIZE_BYTES).inputStream()).readLong()
             RemotePageImage(ImageBody(number, line, callTimeout - started.elapsedNow()), length.takeIf { it >= 0 })
         }

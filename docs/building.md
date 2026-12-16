@@ -123,6 +123,7 @@ Reading uses fixed limits for the whole app, whichever chapter is open:
 | Pages open for decoding at once | 2 | 3 |
 | Page files kept in memory | 48 MB in total, at most 32 MB per page | 96 MB in total, at most 64 MB per page |
 | Decoded pixels, including work in progress | 64 MB | 128 MB |
+| Recent covers of sources, kept small | 12 MB | Not used |
 
 On a very large window, pages may be decoded at half the window's width or less, so that the visible part fits the decoded-pixel limit. Two pages side by side share the limit for what is visible, and each is decoded for its own width. With a page at a time, Renkan reads and decodes the pages on screen first, and starts on the screens before and after them only once they are drawn. A page whose decoding needs more memory than that limit, such as a very large interlaced PNG or progressive JPEG, shows a message instead.
 
@@ -150,7 +151,7 @@ Renkan usually skips unreadable chapters. If skipping a chapter would split a se
 
 On desktop, Renkan can detect a missing chapter by its saved path directly inside the selected folder. A missing chapter in the same series does not block adding the others. Android document IDs do not reliably identify the parent of a missing file, so Android checks only entries the provider lists.
 
-If the library database cannot be opened, the add buttons stay disabled. This can happen when a newer version of Renkan wrote the database. Opening the library upgrades its database in place, keeping every chapter and its reading progress. A database upgraded this way, including one upgraded to record read chapters, to organize the library, to record page orientations and reading layouts, to keep extension repositories, to keep extensions, or to keep sources, cannot be opened by an earlier version of Renkan.
+If the library database cannot be opened, the add buttons stay disabled. This can happen when a newer version of Renkan wrote the database. Opening the library upgrades its database in place, keeping every chapter and its reading progress. A database upgraded this way, including one upgraded to record read chapters, to organize the library, to record page orientations and reading layouts, to keep extension repositories, to keep extensions, to keep sources, or to keep saved searches, cannot be opened by an earlier version of Renkan.
 
 ## Extension repositories
 
@@ -193,13 +194,17 @@ On Android, **Sources** in the library's top bar sets up your own Komga server, 
 
 - **Set up** takes the server's `https://` address and an API key, which you create in your account settings on the server. Renkan keeps the key on the device, encrypted, and adds it to requests itself, without giving it to the extension. The extension reaches no address but that server. **Change key** replaces it.
 - The extension offers several sources. Use another one for a second account. Each has its own library entries and reading progress, even for the same title.
-- **Browse** lists titles by popularity or date, or those your search finds. Choosing a title lists its chapters, and choosing a chapter opens it. Reading a title does not add it to the library, but its chapters appear under **Recently read**. **Add to library** keeps the progress you already have. If the library has an edition with that title, Renkan asks before adding another.
+- **Search all sources** asks each source in turn and lists what it found under its name. One that fails says why and can be asked again. Enter or share a link to a series on a server you set up to open that title. Renkan asks no source about other links.
+- **Browse** lists titles by popularity or date, or those your search finds. **Filters** narrows the search with what the extension offers. **Save this search…** keeps its text and filters for that source. If an extension no longer has a filter you chose, the search says so instead of leaving it out. Choosing a title lists its chapters, and choosing a chapter opens it. Reading a title does not add it to the library, but its chapters appear under **Recently read**. **Add to library** keeps the progress you already have. If the library has an edition with that title, Renkan asks before adding another.
+- A title shows its cover and the details its source gives. Renkan stores neither.
 - **Check for new chapters** in an edition's **More actions** menu asks its source. Nothing is checked in the background.
 - Renkan keeps each chapter's number of pages and your place, but not its images, so reading needs the server. Without it, a chapter you opened before still opens, says why its pages cannot be shown, and offers **Retry**.
 - If a chapter's images differ from those you read before, Renkan does not show them until you choose **Use new pages**. The chapter then starts again from its first page.
 - **Turn off** stops Renkan asking a source. What you added from it stays. A source cannot be deleted yet. If its extension or repository was removed, **Sources** says what to install, or asks before it connects the source to the extension installed now.
 
-Covers, filters and offline reading are not available yet, and neither are sources that need a web page to sign in or the Keiyoushi Runtime.
+Filters that an extension loads from its server may be missing, because extensions have no place to keep files. With the Komga extension, these are its libraries, genres, writers and publishers.
+
+Offline reading is not available yet, and neither are sources that need a web page to sign in or the Keiyoushi Runtime.
 
 To try a source without a public server, use the `fixture` build described above. It accepts `http://` addresses on the device itself for sources too. Forward the server's port with `adb reverse`.
 

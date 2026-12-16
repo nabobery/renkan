@@ -5,6 +5,11 @@ import androidx.sqlite.SQLiteStatement
 import app.renkan.activation.RuntimePackage
 import app.renkan.activation.Sha256
 import app.renkan.catalog.SourceId
+import app.renkan.source.FilterChoice
+import app.renkan.source.FilterStep
+import app.renkan.source.FilterValue
+import app.renkan.source.IncludeRule
+import app.renkan.source.SourceQuery
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
 
@@ -35,11 +40,54 @@ internal open class SqlRemoteLibraryReader(private val connection: SQLiteConnect
     override fun remoteEditionOf(chapterId: ChapterId): EditionId? =
         list("SELECT edition_id FROM remote_chapter WHERE chapter_id = ?", chapterId.value) { EditionId(it.getText(0)) }.singleOrNull()
 
-    override fun remoteChapters(editionId: EditionId): List<RemoteChapter> =
-        list(
-            "SELECT chapter_id, chapter_key, name, position, listed FROM remote_chapter WHERE edition_id = ? ORDER BY position, listed DESC, rowid",
+    override fun remoteChapters(editionId: EditionId): List<RemoteChapter> {
+        val groups = list(
+            "SELECT g.chapter_id, g.name FROM remote_chapter_group g JOIN remote_chapter r ON r.chapter_id = g.chapter_id WHERE r.edition_id = ? ORDER BY g.position",
             editionId.value,
-        ) { RemoteChapter(ChapterId(it.getText(0)), it.getText(1), it.textOrNull(2), it.getLong(3).toInt(), it.getLong(4) == 1L) }
+        ) { it.getText(0) to it.getText(1) }.groupBy({ it.first }, { it.second })
+        return list(
+            """
+            SELECT r.chapter_id, r.chapter_key, r.name, r.position, r.listed, c.number FROM remote_chapter r JOIN chapter c ON c.id = r.chapter_id
+            WHERE r.edition_id = ? ORDER BY r.position, r.listed DESC, r.rowid
+            """,
+            editionId.value,
+        ) {
+            RemoteChapter(
+                ChapterId(it.getText(0)), it.getText(1), it.textOrNull(2), it.getLong(3).toInt(), it.getLong(4) == 1L,
+                it.textOrNull(5), groups[it.getText(0)].orEmpty(),
+            )
+        }
+    }
+
+    override fun savedSearches(source: SourceInstanceId): List<SavedSearch> {
+        val steps = list(
+            """
+            SELECT t.search_id, t.position, t.name, t.earlier, t.among FROM saved_search_filter_step t JOIN saved_search s ON s.id = t.search_id
+            WHERE s.source_instance_id = ? ORDER BY t.depth
+            """,
+            source.value,
+        ) { (it.getText(0) to it.getLong(1)) to FilterStep(it.getText(2), it.getLong(3).toInt(), it.getLong(4).toInt()) }.groupBy({ it.first }, { it.second })
+        val filters = list(
+            """
+            SELECT f.search_id, f.position, f.kind, f.label, f.number, f.among, f.ascending FROM saved_search_filter f JOIN saved_search s ON s.id = f.search_id
+            WHERE s.source_instance_id = ? ORDER BY f.position
+            """,
+            source.value,
+        ) {
+            val value = when (val kind = it.getText(2)) {
+                "option" -> FilterValue.Option(FilterStep(it.getText(3), it.getLong(4).toInt(), it.getLong(5).toInt()))
+                "text" -> FilterValue.Text(it.getText(3))
+                "toggle" -> FilterValue.Toggle(it.getLong(4) == 1L)
+                "include" -> FilterValue.Include(IncludeRule.entries[it.getLong(4).toInt()])
+                "sort" -> FilterValue.Sort(FilterStep(it.getText(3), it.getLong(4).toInt(), it.getLong(5).toInt()), it.getLong(6) == 1L)
+                else -> error("No filter is of kind $kind.")
+            }
+            it.getText(0) to FilterChoice(steps[it.getText(0) to it.getLong(1)].orEmpty(), value)
+        }.groupBy({ it.first }, { it.second })
+        return list("SELECT id, name, query FROM saved_search WHERE source_instance_id = ? ORDER BY rowid", source.value) {
+            SavedSearch(SavedSearchId(it.getText(0)), it.getText(1), SourceQuery.Search(it.getText(2), filters[it.getText(0)].orEmpty()))
+        }
+    }
 
     override fun editionsTitled(title: String): List<EditionId> {
         val wanted = title.comparable()
@@ -50,6 +98,14 @@ internal open class SqlRemoteLibraryReader(private val connection: SQLiteConnect
             """,
         ) { EditionId(it.getText(0)) to it.getText(1) }.filter { it.second.comparable() == wanted }.map { it.first }
     }
+
+    override fun isInLibrary(source: SourceInstanceId, seriesKey: String, editionKey: String?): Boolean = list(
+        """
+        SELECT 1 FROM remote_edition m JOIN edition e ON e.id = m.edition_id
+        WHERE m.source_instance_id = ? AND m.series_key = ? AND m.edition_key IS ? AND m.added = 1 AND e.removed_at IS NULL
+        """,
+        source.value, seriesKey, editionKey,
+    ) {}.isNotEmpty()
 
     private fun String.comparable(): String = split(whitespace).filter { it.isNotEmpty() }.joinToString(" ").lowercase()
 
@@ -161,6 +217,40 @@ internal class SqlRemoteLibraryWriter(connection: SQLiteConnection, requireActiv
         settleConnections()
         id
     }
+
+    override fun saveSearch(source: SourceInstanceId, name: String, query: SourceQuery.Search): SavedSearchId = guard.run {
+        requireSource(source)
+        val known = list("SELECT id FROM saved_search WHERE source_instance_id = ? AND name = ?", source.value, name) { it.getText(0) }.singleOrNull()
+        val id = known ?: newId()
+        if (known == null) {
+            execute("INSERT INTO saved_search (id, source_instance_id, name, query) VALUES (?, ?, ?, ?)", id, source.value, name, query.text)
+        } else {
+            execute("UPDATE saved_search SET query = ? WHERE id = ?", query.text, id)
+            execute("DELETE FROM saved_search_filter WHERE search_id = ?", id)
+        }
+        query.filters.forEachIndexed { position, choice ->
+            val (kind, label, number, among, ascending) = when (val value = choice.value) {
+                is FilterValue.Option -> listOf("option", value.option.name, value.option.earlier, value.option.among, null)
+                is FilterValue.Text -> listOf("text", value.text, null, null, null)
+                is FilterValue.Toggle -> listOf("toggle", null, if (value.on) 1 else 0, null, null)
+                is FilterValue.Include -> listOf("include", null, value.rule.ordinal, null, null)
+                is FilterValue.Sort -> listOf("sort", value.option.name, value.option.earlier, value.option.among, if (value.ascending) 1 else 0)
+            }
+            execute(
+                "INSERT INTO saved_search_filter (search_id, position, kind, label, number, among, ascending) VALUES (?, ?, ?, ?, ?, ?, ?)",
+                id, position, kind, label, number, among, ascending,
+            )
+            choice.path.forEachIndexed { depth, step ->
+                execute(
+                    "INSERT INTO saved_search_filter_step (search_id, position, depth, name, earlier, among) VALUES (?, ?, ?, ?, ?, ?)",
+                    id, position, depth, step.name, step.earlier, step.among,
+                )
+            }
+        }
+        SavedSearchId(id)
+    }
+
+    override fun deleteSavedSearch(id: SavedSearchId) = guard.run { execute("DELETE FROM saved_search WHERE id = ?", id.value) }
 
     override fun setSourceLabels(id: SourceInstanceId, labels: SourceLabels) = guard.run {
         requireSource(id)
@@ -302,20 +392,23 @@ internal class SqlRemoteLibraryWriter(connection: SQLiteConnection, requireActiv
         // Positions are unique among listed chapters, so all leave the order before any takes a new place.
         execute("UPDATE remote_chapter SET listed = 0 WHERE edition_id = ?", editionId.value)
         listing.chapters.forEachIndexed { position, chapter ->
-            val chapterId = known[chapter.key]
-            if (chapterId != null) {
-                execute("UPDATE chapter SET number = ?, translation = ? WHERE id = ?", chapter.number, chapter.translation, chapterId.value)
-                execute("UPDATE remote_chapter SET name = ?, position = ?, listed = 1 WHERE chapter_id = ?", chapter.name, position, chapterId.value)
+            val chapterId = known[chapter.key]?.value ?: newId()
+            if (chapter.key in known) {
+                execute("UPDATE chapter SET number = ?, translation = ? WHERE id = ?", chapter.number, chapter.translation, chapterId)
+                execute("UPDATE remote_chapter SET name = ?, position = ?, listed = 1 WHERE chapter_id = ?", chapter.name, position, chapterId)
+                execute("DELETE FROM remote_chapter_group WHERE chapter_id = ?", chapterId)
             } else {
-                val id = newId()
                 execute(
                     "INSERT INTO chapter (id, edition_id, number, translation) VALUES (?, ?, ?, ?)",
-                    id, editionId.value, chapter.number, chapter.translation,
+                    chapterId, editionId.value, chapter.number, chapter.translation,
                 )
                 execute(
                     "INSERT INTO remote_chapter (chapter_id, edition_id, chapter_key, name, position, listed) VALUES (?, ?, ?, ?, ?, 1)",
-                    id, editionId.value, chapter.key, chapter.name, position,
+                    chapterId, editionId.value, chapter.key, chapter.name, position,
                 )
+            }
+            chapter.groups.forEachIndexed { index, group ->
+                execute("INSERT INTO remote_chapter_group (chapter_id, position, name) VALUES (?, ?, ?)", chapterId, index, group)
             }
         }
     }

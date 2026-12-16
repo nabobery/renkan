@@ -1,9 +1,12 @@
 package app.renkan.source
 
+import app.renkan.discovery.SearchState
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.RemoteChapterListing
+import app.renkan.library.storage.SavedSearch
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceOrigin
+import androidx.compose.ui.graphics.ImageBitmap
 import app.renkan.catalog.SourceId
 import kotlinx.coroutines.flow.StateFlow
 
@@ -14,6 +17,9 @@ import kotlinx.coroutines.flow.StateFlow
  */
 interface Sources {
     val state: StateFlow<SourcesState>
+
+    /** What each source has for the last [search]. A source that can no longer be asked is left out. */
+    val found: StateFlow<SearchState<SearchedSource, ListedTitle>>
 
     /** Sets up [offer] for the server at [address], signing in with [key], and lists what it has. */
     fun setUp(offer: SourceOffer, address: String, key: String)
@@ -30,6 +36,23 @@ interface Sources {
 
     fun list(query: SourceQuery)
 
+    /** Keeps [filters] for the next search of the source browsed. */
+    fun choose(filters: List<FilterChoice>)
+
+    /** Asks again what the source browsed offers. */
+    fun loadFilters()
+
+    /** Keeps the search shown for its source under [name], in place of one of that name. */
+    fun saveSearch(name: String)
+
+    fun deleteSearch(search: SavedSearch)
+
+    /**
+     * The image at [address], which [source] gave as a cover, at a size for lists, or null when there
+     * is none to show. With [from], only that connection of the source is asked.
+     */
+    suspend fun cover(source: SourceInstanceId, address: String, from: Long? = null): ImageBitmap?
+
     /** Lists the next part. Does nothing while something is listed or when there is none. */
     fun more()
 
@@ -38,6 +61,27 @@ interface Sources {
 
     /** Asks again for what failed last. */
     fun retry()
+
+    /**
+     * Searches every source that can be asked for [text], or forgets the last search when it is
+     * blank. A link to a title is looked up only in the sources set up for its server.
+     */
+    fun search(text: String)
+
+    /** Lists the next part of what [source] found. */
+    fun searchMore(source: SearchedSource)
+
+    /** Asks [source] again for the part that failed. */
+    fun retrySearch(source: SearchedSource)
+
+    /** Ends what the search still asks for and keeps what was found, once the person leaves it. */
+    fun pauseSearch()
+
+    /** Asks for what [pauseSearch] ended, once the person sees the search again. */
+    fun resumeSearch()
+
+    /** Shows the chapters of [title], which [source] found. Going back from it ends browsing [source]. */
+    fun openFound(source: SearchedSource, title: ListedTitle)
 
     /** Adds the title shown to the library. With another one of the same name there, asks first unless [allowSameTitle]. */
     fun add(allowSameTitle: Boolean = false)
@@ -74,6 +118,7 @@ data class ConfiguredSource(
     val standing: SourceStanding,
     /** Which connection the person sees, so a choice about it is refused once it changed. */
     val connection: Long,
+    val packageName: String,
 )
 
 /** Whether a configured source can be asked. */
@@ -91,6 +136,9 @@ sealed interface SourceStanding {
     data class OtherExtension(val origin: SourceOrigin, val address: String, val before: String) : SourceStanding
 }
 
+/** A configured source as it was when searched. What it found is not offered once it is connected to another extension. */
+data class SearchedSource(val id: SourceInstanceId, val connection: Long)
+
 /** What [source] lists for [query] so far. [problem] is why the last part is missing. */
 data class Browsing(
     val source: SourceInstanceId,
@@ -100,15 +148,26 @@ data class Browsing(
     val loading: Boolean = false,
     val problem: SourceProblem? = null,
     val opened: OpenedTitle? = null,
+    /** Whether only [opened] is shown, because it came from a search of all sources or a link. */
+    val titleOnly: Boolean = false,
+    /** The only connection of the source [opened] may come from, or null for the one it has. */
+    val connection: Long? = null,
+    /** What the source offers, once it said so, or [offersProblem] why it did not. */
+    val offers: SourceAbilities? = null,
+    val offersProblem: SourceProblem? = null,
+    /** What the next search is narrowed with. */
+    val filters: List<FilterChoice> = emptyList(),
+    val saved: List<SavedSearch> = emptyList(),
 )
 
 /** One title with its [chapters] in reading order once they are known. */
 data class OpenedTitle(
     val title: ListedTitle,
     val chapters: List<RemoteChapterListing>? = null,
+    val details: TitleDetails = TitleDetails(),
     val loading: Boolean = false,
     val problem: SourceProblem? = null,
-    /** Whether it was added to the library from here. */
+    /** Whether it is in the library. */
     val added: Boolean = false,
     /** Whether adding it waits for the person, since the library has another edition of this name. */
     val asksSameTitle: Boolean = false,

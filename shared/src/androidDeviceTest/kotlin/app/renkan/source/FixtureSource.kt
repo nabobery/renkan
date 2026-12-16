@@ -2,6 +2,7 @@ package app.renkan.source
 
 import android.app.Application
 import android.os.Process
+import eu.kanade.tachiyomi.source.model.Filter
 import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
@@ -32,9 +33,15 @@ class FixtureSource : HttpSource() {
         "die" -> { Process.killProcess(Process.myPid()); error("unreachable") }
         "spin" -> { while (true) Thread.yield(); error("unreachable") }
         "hoard" -> said("${List(HOARDED) { client.newCall(okhttp3.Request.Builder().url("$baseUrl/large").build()).execute() }.also { unread = it }.size}")
+        "filters" -> said(filters.joinToString { filter -> (filter as? Filter.Group<*>)?.state?.joinToString { "${(it as Filter<*>).name}=${it.state}" } ?: "${filter.name}=${filter.state}" })
         "throw" -> throw IllegalStateException("as asked")
         else -> said(client.newCall(okhttp3.Request.Builder().url(baseUrl + query).build()).execute().use { it.body.string() })
     }
+
+    override fun getFilterList() = FilterList(Choice(), Nested())
+    private class Choice : Filter.Select<String>("In", arrayOf("All", "Seen"))
+    private class Ended : Filter.TriState("Ended")
+    private class Nested : Filter.Group<Ended>("Status", listOf(Ended()))
 
     private fun port() = baseUrl.substringAfterLast(':').toInt()
     private fun said(text: String) = MangasPage(listOf(SManga.create().apply { url = "/said"; title = text }), hasNextPage = false)
@@ -42,7 +49,7 @@ class FixtureSource : HttpSource() {
     override suspend fun getMangaUpdate(manga: SManga, chapters: List<SChapter>, fetchDetails: Boolean, fetchChapters: Boolean) =
         SMangaUpdate(manga, listOf("2", "1").map { SChapter.create().apply { url = "/$it"; name = it } })
 
-    override suspend fun getPageList(chapter: SChapter) = listOf(Page(0, "", baseUrl + chapter.url))
+    override suspend fun getPageList(chapter: SChapter) = listOf(Page(0, "${chapter.chapter_number}/${chapter.scanlator}", baseUrl + chapter.url))
     override fun getMangaUrl(manga: SManga) = baseUrl
     override fun getChapterUrl(chapter: SChapter) = baseUrl
 

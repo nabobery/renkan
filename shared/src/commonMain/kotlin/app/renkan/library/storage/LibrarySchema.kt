@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 10
+    const val VERSION = 11
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -346,6 +346,59 @@ internal object LibrarySchema {
             ) STRICT
             """,
             "CREATE UNIQUE INDEX remote_chapter_order ON remote_chapter (edition_id, position) WHERE listed = 1",
+        ),
+        // The groups behind a chapter one by one, since a source may need them to find its pages and
+        // a name may hold a comma. Earlier versions only kept the text shown for them.
+        // Saved searches belong to one source instance. A filter is named by the steps that lead to
+        // it, and its value is kept as chosen, so one the source no longer has is told apart.
+        listOf(
+            """
+            CREATE TABLE remote_chapter_group (
+                chapter_id TEXT NOT NULL REFERENCES remote_chapter (chapter_id),
+                position INTEGER NOT NULL CHECK (position >= 0),
+                name TEXT NOT NULL CHECK (name <> ''),
+                PRIMARY KEY (chapter_id, position)
+            ) STRICT
+            """,
+            """
+            INSERT INTO remote_chapter_group (chapter_id, position, name)
+            SELECT c.id, 0, c.translation FROM chapter c JOIN remote_chapter r ON r.chapter_id = c.id WHERE c.translation <> ''
+            """,
+            """
+            CREATE TABLE saved_search (
+                id TEXT NOT NULL PRIMARY KEY,
+                source_instance_id TEXT NOT NULL REFERENCES source_instance (id),
+                name TEXT NOT NULL CHECK (name <> '' AND name = trim(name)),
+                query TEXT NOT NULL,
+                UNIQUE (source_instance_id, name)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE saved_search_filter (
+                search_id TEXT NOT NULL REFERENCES saved_search (id) ON DELETE CASCADE,
+                position INTEGER NOT NULL CHECK (position >= 0),
+                kind TEXT NOT NULL CHECK (kind IN ('option', 'text', 'toggle', 'include', 'sort')),
+                label TEXT CHECK ((label IS NOT NULL) = (kind IN ('option', 'text', 'sort'))),
+                number INTEGER CHECK ((number IS NULL) = (kind = 'text') AND (number >= 0 OR number IS NULL)),
+                among INTEGER CHECK ((among IS NOT NULL) = (kind IN ('option', 'sort')) AND (among > number OR among IS NULL)),
+                ascending INTEGER CHECK ((ascending IS NOT NULL) = (kind = 'sort') AND (ascending IN (0, 1) OR ascending IS NULL)),
+                PRIMARY KEY (search_id, position),
+                CHECK (kind <> 'toggle' OR number <= 1),
+                CHECK (kind <> 'include' OR number <= 2)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE saved_search_filter_step (
+                search_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                depth INTEGER NOT NULL CHECK (depth >= 0),
+                name TEXT NOT NULL,
+                earlier INTEGER NOT NULL CHECK (earlier >= 0),
+                among INTEGER NOT NULL CHECK (among > earlier),
+                PRIMARY KEY (search_id, position, depth),
+                FOREIGN KEY (search_id, position) REFERENCES saved_search_filter (search_id, position) ON DELETE CASCADE
+            ) STRICT
+            """,
         ),
     )
 

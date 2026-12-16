@@ -101,6 +101,20 @@ class IsolatedSourcesTest {
     }
 
     @Test
+    fun filtersAndChapterDetailsReachTheSourceAsTheyWereGiven() = running { source ->
+        val status = SourceFilter.Group("Status", listOf(SourceFilter.Include("Ended", IncludeRule.Ignore)))
+        assertEquals(SourceAbilities(latest = false, listOf(SourceFilter.Select("In", listOf("All", "Seen"), 0), status)), source.abilities())
+        val seen = FilterChoice(listOf(FilterStep("In")), FilterValue.Option(FilterStep("Seen")))
+        val ended = FilterChoice(listOf(FilterStep("Status"), FilterStep("Ended")), FilterValue.Include(IncludeRule.Exclude))
+        suspend fun narrowed(vararg choices: FilterChoice) = source.titles(SourceQuery.Search("filters", choices.toList()), 1).titles.single().title
+        assertEquals("In=1, Ended=2", narrowed(seen, ended))
+        assertEquals("In=0, Ended=0", narrowed())
+        val gone = FilterChoice(listOf(FilterStep("Gone")), FilterValue.Toggle(true))
+        assertEquals(SourceProblem.FiltersChanged, assertFailsWith<SourceFailure> { narrowed(gone) }.problem)
+        assertEquals("1.5/A, B", source.pages(ListedChapter("/1", "One", 1.5f, listOf("A", "B"))).single().url)
+    }
+
+    @Test
     fun codeRunsInAnIsolatedProcessWithoutANetwork() = running { source ->
         assertTrue(source.say("uid").toInt() % 100_000 in 90_000..99_999)
         assertNotEquals("connected", source.say("connect"))
@@ -122,6 +136,8 @@ class IsolatedSourcesTest {
         val image = source.image(page)
         assertEquals(large.size.toLong(), image.byteCount)
         assertContentEquals(large, withContext(Dispatchers.IO) { image.bytes.use { it.readBytes() } })
+        val cover = source.cover(page.imageUrl!!)
+        assertContentEquals(large, withContext(Dispatchers.IO) { cover.bytes.use { it.readBytes() } })
         val refused = assertFailsWith<SourceFailure> { source.image(page.copy(imageUrl = "http://127.0.0.1:${server.localPort}/denied")) }
         assertEquals(SourceProblem.NotPermitted, refused.problem)
     }

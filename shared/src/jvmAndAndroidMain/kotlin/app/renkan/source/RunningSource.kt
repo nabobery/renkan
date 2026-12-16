@@ -21,10 +21,14 @@ internal class SourceStart(val code: PackageCode, val sourceId: SourceId, val se
  * the source does not answer, and cancelling one returns at once, also while its server stalls.
  */
 internal interface RunningSource {
+    suspend fun abilities(): SourceAbilities
     suspend fun titles(query: SourceQuery, page: Int): ListedTitles
     suspend fun chapters(title: ListedTitle): ListedChapters
     suspend fun pages(chapter: ListedChapter): List<SourcePage>
     suspend fun image(page: SourcePage): RemotePageImage
+
+    /** The image at [address], which the source named as a title's cover. */
+    suspend fun cover(address: String): RemotePageImage
 
     /** Whether it ended by itself, so nothing it is asked will be answered. */
     val ended: Boolean

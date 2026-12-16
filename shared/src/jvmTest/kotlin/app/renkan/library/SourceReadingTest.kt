@@ -90,7 +90,7 @@ class SourceReadingTest {
         /** The colour of each page the server has, per chapter key. */
         @Volatile var colours = mapOf("/1" to listOf(1, 2, 3), "/2" to listOf(4), "/3" to listOf(5, 6))
         val server = ScriptedServer().apply {
-            chapters = { ListedChapters("Seed", colours.keys.map { ListedChapter(it, "Ch. ${it.drop(1)}", it.drop(1).toFloat(), null) }) }
+            chapters = { ListedChapters("Seed", colours.keys.map { ListedChapter(it, "Ch. ${it.drop(1)}", it.drop(1).toFloat()) }) }
             pages = { chapter -> colours.getValue(chapter.key).mapIndexed { index, label -> SourcePage(index, label.toString(), null) } }
             image = { image(it.url.toInt()) }
         }

@@ -33,7 +33,7 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
 /** A title's chapters as [ticket]'s source listed them, ready to be stored while that permission lasts. */
-class TitleListing internal constructor(val ticket: SourceTicket, val listing: RemoteEditionListing)
+class TitleListing internal constructor(val ticket: SourceTicket, val listing: RemoteEditionListing, val details: TitleDetails = TitleDetails(), val inLibrary: Boolean = false)
 
 /** The library has another edition titled [title], which may be the same one from elsewhere. */
 class SameTitleException(val title: String) : Exception("The library has another edition with this title.")
@@ -45,7 +45,8 @@ class SameTitleException(val title: String) : Exception("The library has another
  * another extension is dropped.
  *
  * Every call throws [SourceFailure] when the source does not answer or may not be asked, and
- * cancelling one returns at once. [database] returns the library's one open database.
+ * cancelling one returns at once. One given a connection asks the source only while it still has
+ * that one. [database] returns the library's one open database.
  */
 class SourceGateway(
     private val database: suspend () -> LibraryDatabase,
@@ -59,22 +60,57 @@ class SourceGateway(
      * Part [page] of what [source] lists for [query], counted from 1. Stores nothing. A source that
      * cannot answer such a query fails with [SourceProblem.Unsupported].
      */
-    suspend fun titles(source: SourceInstanceId, query: SourceQuery, page: Int): ListedTitles {
+    suspend fun titles(source: SourceInstanceId, query: SourceQuery, page: Int, connection: Long? = null): ListedTitles {
         require(page >= 1) { "Parts are counted from 1." }
-        return ask(source) { it.titles(query, page) }.value
+        return ask(source, connection = connection) { it.titles(query, page) }.value
+    }
+
+    /** What [source] offers beside its popular titles. */
+    suspend fun abilities(source: SourceInstanceId): SourceAbilities = ask(source) { it.abilities() }.value
+
+    /**
+     * The one page that is the cover at [address], requested by [source] and checked like a page of
+     * a chapter. Nothing is kept to compare it with.
+     */
+    internal fun cover(source: SourceInstanceId, address: String, connection: Long): ChapterPages {
+        var permission: SourceTicket? = null
+        return RemotePages(
+            limits.copy(maxEntryBytes = MAX_COVER_BYTES, maxImagePixels = MAX_COVER_PIXELS),
+            source = {
+                val (lease, ticket) = use(source, permission, connection)
+                permission = ticket
+                try {
+                    val image = lease.source.cover(address)
+                    RemotePageImage(ReleasingStream(image.bytes, lease), image.byteCount)
+                } catch (failure: Throwable) {
+                    lease.close()
+                    throw failure
+                }
+            },
+            digests = { _, sha256, _ ->
+                if (load { it.remote.sourceTicket(source) } != permission) throw SourceFailure(SourceProblem.Unavailable)
+                sha256
+            },
+        )
     }
 
     /** The chapters of [title]. Stores nothing. */
-    suspend fun chapters(source: SourceInstanceId, title: ListedTitle): TitleListing = listing(source, title, permission = null)
+    suspend fun chapters(source: SourceInstanceId, title: ListedTitle, connection: Long? = null): TitleListing = listing(source, title, permission = null, connection).let { found ->
+        TitleListing(found.ticket, found.listing, found.details, load { it.remote.isInLibrary(source, found.listing.seriesKey, found.listing.editionKey) })
+    }
 
     /**
      * Stores [title] so [chapterKey] of it can be opened, without adding it to the library, and
      * returns that chapter. Does nothing to an edition stored before, unless it lacks the chapter.
      */
     suspend fun keepForReading(title: TitleListing, chapterKey: String): ChapterId {
-        val editionId = store { it.remote.keepForReading(title.ticket, title.listing, Clock.System.now()) }
-        load { it.chapter(editionId, chapterKey) }?.let { return it }
-        val opening = store { it.remote.beginOpening(editionId) }
+        // Together, so a missing chapter is asked for under the permission the title was listed with.
+        val (editionId, opening) = store { writer ->
+            val kept = writer.remote.keepForReading(title.ticket, title.listing, Clock.System.now())
+            writer.chapter(kept, chapterKey)?.let { return@store kept to null }
+            kept to writer.remote.beginOpening(kept)
+        }
+        if (opening == null) return load { it.chapter(editionId, chapterKey) } ?: throw SourceFailure(SourceProblem.NotFound)
         val fresh = listing(opening.source.sourceId, ListedTitle(title.listing.seriesKey, title.listing.seriesTitle), opening.source)
         store { it.remote.refreshEdition(opening, fresh.listing, Clock.System.now()) }
         return load { it.chapter(editionId, chapterKey) } ?: throw SourceFailure(SourceProblem.NotFound)
@@ -111,7 +147,7 @@ class SourceGateway(
         val (source, chapter, known) = load { reader ->
             val edition = reader.remote.remoteEditionOf(chapterId)?.let(reader.remote::remoteEdition) ?: return@load null
             val stored = reader.remote.remoteChapters(edition.editionId).first { it.chapterId == chapterId }
-            Triple(edition.sourceId, ListedChapter(stored.key, stored.name.orEmpty(), null, null), reader.manifestRevisions(chapterId).lastOrNull())
+            Triple(edition.sourceId, ListedChapter(stored.key, stored.name.orEmpty(), stored.number?.toFloatOrNull(), stored.groups), reader.manifestRevisions(chapterId).lastOrNull())
         } ?: throw SourceFailure(SourceProblem.NotFound)
         // Pages replaced by an earlier try of the same choice are not replaced again.
         val opened = if (known != null && known.id != replacing) {
@@ -194,33 +230,38 @@ class SourceGateway(
 
     private class Answer<T>(val ticket: SourceTicket, val value: T)
 
-    private suspend fun listing(source: SourceInstanceId, title: ListedTitle, permission: SourceTicket?): TitleListing {
-        val answer = ask(source, permission) { it.chapters(title) }
+    private suspend fun listing(source: SourceInstanceId, title: ListedTitle, permission: SourceTicket?, connection: Long? = null): TitleListing {
+        val answer = ask(source, permission, connection) { it.chapters(title) }
         val listing = try {
             RemoteEditionListing(
                 title.key,
                 answer.value.title.ifBlank { title.title },
                 answer.value.chapters.map {
-                    RemoteChapterListing(it.key, it.name.ifBlank { null }, it.number?.asText(), it.translation?.ifBlank { null })
+                    RemoteChapterListing(it.key, it.name.ifBlank { null }, it.number?.asText(), it.groups.filter(String::isNotBlank).joinToString(", ").ifEmpty { null }, it.groups.filter(String::isNotBlank))
                 },
             )
         } catch (failure: IllegalArgumentException) {
             throw SourceFailure(SourceProblem.Failed, failure.message, failure)
         }
-        return TitleListing(answer.ticket, listing)
+        return TitleListing(answer.ticket, listing, answer.value.details)
     }
 
     /** Asks [source] once, under [permission] if given, and returns the answer unless that ended meanwhile. */
-    private suspend fun <T> ask(source: SourceInstanceId, permission: SourceTicket? = null, request: suspend (RunningSource) -> T): Answer<T> {
-        val (lease, ticket) = use(source, permission)
+    private suspend fun <T> ask(
+        source: SourceInstanceId,
+        permission: SourceTicket? = null,
+        connection: Long? = null,
+        request: suspend (RunningSource) -> T,
+    ): Answer<T> {
+        val (lease, ticket) = use(source, permission, connection)
         val value = lease.use { request(it.source) }
         if (load { it.remote.sourceTicket(source) } != ticket) throw SourceFailure(SourceProblem.Unavailable)
         return Answer(ticket, value)
     }
 
-    private suspend fun use(source: SourceInstanceId, permission: SourceTicket?): Pair<SourceSessions.Lease, SourceTicket> {
+    private suspend fun use(source: SourceInstanceId, permission: SourceTicket?, connection: Long? = null): Pair<SourceSessions.Lease, SourceTicket> {
         val (ticket, instance) = load { it.remote.sourceTicket(source) to it.remote.source(source)!! }
-        if (permission != null && permission != ticket) throw SourceFailure(SourceProblem.Unavailable)
+        if ((permission != null && permission != ticket) || (connection != null && connection != ticket.connection)) throw SourceFailure(SourceProblem.Unavailable)
         return sessions.acquire(ticket) { start(instance, ticket) } to ticket
     }
 
@@ -256,6 +297,9 @@ class SourceGateway(
     }
 
     private companion object {
+        const val MAX_COVER_BYTES = 8 * 1024 * 1024
+        const val MAX_COVER_PIXELS = 40_000_000L
+
         fun LibraryReader.chapter(editionId: EditionId, key: String): ChapterId? =
             remote.remoteChapters(editionId).firstOrNull { it.key == key }?.chapterId
 

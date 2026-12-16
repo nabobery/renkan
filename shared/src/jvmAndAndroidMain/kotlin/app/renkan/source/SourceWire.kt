@@ -22,32 +22,157 @@ internal object SourceWire {
     const val MAX_KEY = 4_096
     private const val MAX_TITLES = 1_000
     private const val MAX_CHAPTERS = 20_000
-    private const val MAX_TEXT = 2_000
-    private const val MAX_ADDRESS = 16_384
+    const val MAX_TEXT = 2_000
+    const val MAX_ADDRESS = 16_384
+    const val MAX_DESCRIPTION = 20_000
+    const val MAX_GENRES = 500
+    const val MAX_GROUPS = 100
+    private const val MAX_OPTIONS = 20_000
+    private const val MAX_FILTERS_AND_OPTIONS = 20_000
+
+    /** Filters beside each other, and how deep groups of them may go. */
+    const val MAX_FILTERS = 5_000
+    const val MAX_DEPTH = 8
 
     fun write(answer: ListedTitles): ByteArray = bytes {
         each(answer.titles) {
-            text(it.key)
-            text(it.title)
+            title(it)
         }
         writeBoolean(answer.hasMore)
     }
 
-    fun titles(bytes: ByteArray): ListedTitles? = whole(bytes) { it.run { ListedTitles(each(MAX_TITLES) { ListedTitle(text(MAX_KEY), text(MAX_TEXT)) }, flag()) } }
+    fun titles(bytes: ByteArray): ListedTitles? = whole(bytes) { it.run { ListedTitles(each(MAX_TITLES) { title() }, flag()) } }
+
+    private fun DataOutputStream.title(title: ListedTitle) {
+        text(title.key)
+        text(title.title)
+        optional(title.cover) { text(it) }
+    }
+
+    private fun DataInputStream.title() = ListedTitle(text(MAX_KEY), text(MAX_TEXT), optional { text(MAX_ADDRESS) })
 
     fun write(answer: ListedChapters): ByteArray = bytes {
         text(answer.title)
         each(answer.chapters) {
-            text(it.key)
-            text(it.name)
-            optional(it.number) { number -> writeFloat(number) }
-            optional(it.translation) { translation -> text(translation) }
+            chapter(it)
+        }
+        answer.details.run {
+            for (value in listOf(author, artist, description, cover, page)) optional(value) { text(it) }
+            each(genres) { text(it) }
+            optional(status) { writeByte(it.ordinal) }
         }
     }
 
     fun chapters(bytes: ByteArray): ListedChapters? = whole(bytes) { input ->
         input.run {
-            ListedChapters(text(MAX_TEXT), each(MAX_CHAPTERS) { ListedChapter(text(MAX_KEY), text(MAX_TEXT), optional { readFloat() }, optional { text(MAX_TEXT) }) })
+            ListedChapters(text(MAX_TEXT), each(MAX_CHAPTERS) { chapter() }, details())
+        }
+    }
+
+    private fun DataOutputStream.chapter(chapter: ListedChapter) {
+        text(chapter.key)
+        text(chapter.name)
+        optional(chapter.number) { writeFloat(it) }
+        each(chapter.groups) { text(it) }
+    }
+
+    private fun DataInputStream.chapter() = ListedChapter(text(MAX_KEY), text(MAX_TEXT), optional { readFloat() }, each(MAX_GROUPS) { text(MAX_TEXT) })
+
+    fun write(chapter: ListedChapter): ByteArray = bytes { chapter(chapter) }
+
+    fun chapter(bytes: ByteArray): ListedChapter? = whole(bytes) { it.chapter() }
+
+    private fun DataInputStream.details(): TitleDetails {
+        val (author, artist) = List(2) { optional { text(MAX_TEXT) } }
+        val description = optional { text(MAX_DESCRIPTION) }
+        val (cover, page) = List(2) { optional { text(MAX_ADDRESS) } }
+        return TitleDetails(author, artist, description, each(MAX_GENRES) { text(MAX_TEXT) }, optional { one<TitleStatus>() }, cover, page)
+    }
+
+    fun write(answer: SourceAbilities): ByteArray = bytes {
+        writeBoolean(answer.latest)
+        filters(answer.filters)
+    }
+
+    fun abilities(bytes: ByteArray): SourceAbilities? = whole(bytes) { it.run { SourceAbilities(flag(), filters(MAX_DEPTH)) } }
+
+    private fun DataOutputStream.filters(filters: List<SourceFilter>): Unit = each(filters) { filter ->
+        when (filter) {
+            is SourceFilter.Heading -> { writeByte(0); text(filter.name) }
+            is SourceFilter.Select -> { writeByte(1); text(filter.name); each(filter.options) { text(it) }; writeInt(filter.chosen) }
+            is SourceFilter.Text -> { writeByte(2); text(filter.name); text(filter.text) }
+            is SourceFilter.Toggle -> { writeByte(3); text(filter.name); writeBoolean(filter.on) }
+            is SourceFilter.Include -> { writeByte(4); text(filter.name); writeByte(filter.rule.ordinal) }
+            is SourceFilter.Sort -> {
+                writeByte(5)
+                text(filter.name)
+                each(filter.options) { text(it) }
+                optional(filter.chosen) { writeInt(it.index); writeBoolean(it.ascending) }
+            }
+            is SourceFilter.Group -> { writeByte(6); text(filter.name); filters(filter.filters) }
+        }
+    }
+
+    /** How many more filters and options an answer may have, over all of its groups. */
+    private class FilterAllowance(private var left: Int = MAX_FILTERS_AND_OPTIONS) {
+        fun take() {
+            left--
+            if (left < 0) throw IOException("There are too many filters.")
+        }
+    }
+
+    private fun DataInputStream.filters(depth: Int, allowance: FilterAllowance = FilterAllowance()): List<SourceFilter> {
+        if (depth == 0) throw IOException("Filters go too deep.")
+        fun options() = each(MAX_OPTIONS) { allowance.take(); text(MAX_TEXT) }
+        return each(MAX_FILTERS) {
+            allowance.take()
+            val kind = readByte().toInt()
+            val name = text(MAX_TEXT)
+            when (kind) {
+                0 -> SourceFilter.Heading(name)
+                1 -> SourceFilter.Select(name, options(), readInt())
+                2 -> SourceFilter.Text(name, text(MAX_TEXT))
+                3 -> SourceFilter.Toggle(name, flag())
+                4 -> SourceFilter.Include(name, one())
+                5 -> SourceFilter.Sort(name, options(), optional { SortOrder(readInt(), flag()) })
+                6 -> SourceFilter.Group(name, filters(depth - 1, allowance))
+                else -> throw IOException("No filter is of kind $kind.")
+            }
+        }
+    }
+
+    private fun DataOutputStream.step(step: FilterStep) { text(step.name); writeInt(step.earlier); writeInt(step.among) }
+    private fun DataInputStream.step() = FilterStep(text(MAX_TEXT), readInt(), readInt())
+
+    fun write(query: SourceQuery.Search, page: Int): ByteArray = bytes {
+        writeInt(page)
+        text(query.text)
+        each(query.filters) { choice ->
+            each(choice.path) { step(it) }
+            when (val value = choice.value) {
+                is FilterValue.Option -> { writeByte(1); step(value.option) }
+                is FilterValue.Text -> { writeByte(2); text(value.text) }
+                is FilterValue.Toggle -> { writeByte(3); writeBoolean(value.on) }
+                is FilterValue.Include -> { writeByte(4); writeByte(value.rule.ordinal) }
+                is FilterValue.Sort -> { writeByte(5); step(value.option); writeBoolean(value.ascending) }
+            }
+        }
+    }
+
+    fun search(bytes: ByteArray): Pair<SourceQuery.Search, Int>? = whole(bytes) { input ->
+        input.run {
+            val page = readInt()
+            val text = text(MAX_SEARCH_TEXT)
+            SourceQuery.Search(text, each(MAX_FILTERS) {
+                FilterChoice(each(MAX_DEPTH) { step() }, when (val kind = readByte().toInt()) {
+                    1 -> FilterValue.Option(step())
+                    2 -> FilterValue.Text(text(MAX_TEXT))
+                    3 -> FilterValue.Toggle(flag())
+                    4 -> FilterValue.Include(one())
+                    5 -> FilterValue.Sort(step(), flag())
+                    else -> throw IOException("No value is of kind $kind.")
+                })
+            }) to page
         }
     }
 
@@ -101,6 +226,8 @@ internal object SourceWire {
     }
 
     private fun <T : Any> DataInputStream.optional(item: DataInputStream.() -> T): T? = if (flag()) item() else null
+
+    private inline fun <reified T : Enum<T>> DataInputStream.one(): T = enumValues<T>().getOrNull(readByte().toInt()) ?: throw IOException("Nothing known.")
 
     private fun DataInputStream.flag(): Boolean = when (readByte().toInt()) {
         0 -> false

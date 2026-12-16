@@ -4,6 +4,8 @@ import app.renkan.activation.ActivePackages
 import app.renkan.activation.ExtensionStatus
 import app.renkan.activation.ExtensionsState
 import app.renkan.catalog.RepositoriesState
+import app.renkan.discovery.PageStatus
+import app.renkan.discovery.SearchState
 import app.renkan.library.LibraryController
 import app.renkan.library.LibraryState
 import app.renkan.library.access.ArchiveStaging
@@ -15,6 +17,7 @@ import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ReaderResources
+import app.renkan.library.index.EncodedPngs
 import app.renkan.library.index.TestImages
 import app.renkan.source.SourceFixture.KOMGA
 import app.renkan.source.SourceFixture.approveExtension
@@ -32,6 +35,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
@@ -51,7 +55,7 @@ class SourceControllerTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val server = ScriptedServer().apply {
             titles = { _, page -> ListedTitles(listOf(ListedTitle("/s/$page", "Title $page")), hasMore = page < 2) }
-            chapters = { ListedChapters(it.title, listOf(ListedChapter("/b/1", "One", 1f, null), ListedChapter("/b/2", "Two", 2f, null))) }
+            chapters = { ListedChapters(it.title, listOf(ListedChapter("/b/1", "One", 1f), ListedChapter("/b/2", "Two", 2f))) }
             pages = { listOf(SourcePage(0, "/p", null)) }
             image = { TestImages.png(30, 40) }
         }
@@ -60,12 +64,14 @@ class SourceControllerTest {
         /** Runs whenever the gateway turns to the library. */
         @Volatile var beforeLibrary: suspend () -> Unit = {}
         val gateway: SourceGateway = SourceGateway({ beforeLibrary(); library.openDatabase() }, SourceSessions(runner, scope), { ActivePackages { _, _ -> SourceFixture.code() } }, secrets)
+        val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
+        private val reading = PageReading(resources, DesktopPageImaging())
         val library: LibraryController = LibraryController(
             root.resolve("library.db").toString(), PathDocuments(), NoPicker, NoGrants, scope,
-            PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE)), DesktopPageImaging()), gateway,
+            reading, gateway,
         )
         val installed = MutableStateFlow(ExtensionsState())
-        val sources = SourceController(library::openDatabase, gateway, secrets, library, MutableStateFlow(RepositoriesState()), installed, scope)
+        val sources = SourceController(library::openDatabase, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), installed, scope)
 
         /** Says that the extensions changed, as their controller does. */
         fun extensionsChanged() {
@@ -79,6 +85,7 @@ class SourceControllerTest {
 
         suspend fun until(condition: (SourcesState) -> Boolean): SourcesState = withTimeout(20_000) { sources.state.first(condition) }
         suspend fun browsing(condition: (Browsing) -> Boolean): Browsing = until { it.browsing?.let(condition) == true }.browsing!!
+        suspend fun found(condition: (SearchState<SearchedSource, ListedTitle>) -> Boolean) = withTimeout(20_000) { sources.found.first(condition) }
         suspend fun library(condition: (LibraryState) -> Boolean): LibraryState = withTimeout(20_000) { library.state.first { it.loaded && condition(it) } }
 
         /** Sets up the source number [index] and waits for what it lists. */
@@ -214,6 +221,287 @@ class SourceControllerTest {
     }
 
     @Test
+    fun searchAsksEachSourceInTurnAndOneThatFailsHidesNoOther() = sourcesTest {
+        val first = setUp()
+        val second = setUp(1)
+        val asked = sources.state.value.offers[1].sourceId
+        var failing = true
+        server.titles = { query, page ->
+            if (failing && runner.started.last().start.sourceId == asked) throw SourceFailure(SourceProblem.ServerFailed)
+            ListedTitles(listOf(ListedTitle("/f/$page", "${(query as SourceQuery.Search).text} $page")), hasMore = page < 2)
+        }
+        sources.search("  seed ")
+        val state = found { state -> state.sources.size == 2 && state.sources.none { it.status is PageStatus.Loading } }
+        assertEquals("seed", state.query)
+        assertEquals(listOf("seed 1"), state.sources[0].entries.map { it.title })
+        assertEquals(PageStatus.More, state.sources[0].status)
+        assertEquals(SourceProblem.ServerFailed, assertIs<PageStatus.Failed>(state.sources[1].status).cause.sourceProblem())
+
+        sources.searchMore(state.sources[0].source)
+        assertEquals(listOf("seed 1", "seed 2"), found { it.sources[0].status == PageStatus.Complete }.sources[0].entries.map { it.title })
+        failing = false
+        sources.retrySearch(state.sources[1].source)
+        assertEquals(second.id, found { it.sources[1].status == PageStatus.More }.sources[1].source.id)
+        assertEquals(first.id, state.sources[0].source.id)
+        assertEquals(emptyList(), library.openDatabase().read { it.series() })
+        sources.search(" ")
+        assertEquals("", sources.found.value.query)
+    }
+
+    @Test
+    fun titleFoundIsOpenedInItsOwnSourceAndTheSearchWaitsMeanwhile() = sourcesTest {
+        val first = setUp()
+        val second = setUp(1)
+        sources.browse(null)
+        val ids = sources.state.value.offers.map { it.sourceId }
+        val asked = CompletableDeferred<Unit>()
+        server.titles = { _, _ ->
+            if (runner.started.last().start.sourceId == ids[1]) {
+                asked.complete(Unit)
+                kotlinx.coroutines.awaitCancellation()
+            }
+            ListedTitles(listOf(ListedTitle("/s/1", "Seed")), hasMore = false)
+        }
+        sources.search("seed")
+        withTimeout(20_000) { asked.await() }
+        val found = found { it.sources[0].status == PageStatus.Complete }.sources[0]
+
+        sources.openFound(found.source, found.entries.single())
+        val opened = browsing { it.opened?.chapters != null }
+        assertEquals(first.id, opened.source)
+        assertTrue(opened.titleOnly)
+        assertEquals(PageStatus.Stopped, sources.found.value.sources[1].status)
+        assertEquals(second.id, sources.found.value.sources[1].source.id)
+
+        server.titles = { _, _ -> ListedTitles(emptyList(), hasMore = false) }
+        sources.open(null)
+        assertNull(sources.state.value.browsing)
+        assertEquals(listOf("Seed"), found { it.sources[1].status == PageStatus.Complete }.sources[0].entries.map { it.title })
+    }
+
+    @Test
+    fun resultsLeaveWithTheirSourceAndAnOldOneIsNotOpened() = sourcesTest {
+        val source = setUp()
+        sources.browse(null)
+        sources.search("seed")
+        val found = found { it.sources.singleOrNull()?.status == PageStatus.More }.sources.single()
+        sources.setEnabled(source.id, false)
+        assertEquals(emptyList(), found { it.sources.isEmpty() }.sources)
+        sources.openFound(found.source, found.entries.single())
+        assertNull(sources.state.value.browsing)
+        assertNotNull(sources.state.value.notice)
+
+        sources.search("seed")
+        assertEquals(emptyList(), sources.found.value.sources)
+    }
+
+    @Test
+    fun linkIsLookedUpOnlyInTheSourcesOfItsServer() = sourcesTest {
+        setUp()
+        setUp(1)
+        sources.setUp(sources.state.value.offers[0], "https://other.example", "other")
+        until { it.sources.size == 3 && it.browsing?.loading == false }
+        server.titles = { _, _ -> error("A link is no search.") }
+        server.chapters = { title ->
+            if (title.key != "https://library.example/api/v1/series/0AB1") throw SourceFailure(SourceProblem.NotFound)
+            ListedChapters("Linked", emptyList())
+        }
+        sources.search("Look: https://library.example/series/0AB1?page=2#top")
+        val found = found { state -> state.sources.size == 2 && state.sources.all { it.status == PageStatus.Complete } }
+        assertEquals(setOf(ListedTitle("https://library.example/api/v1/series/0AB1", "Linked")), found.sources.flatMap { it.entries }.toSet())
+
+        sources.search("https://library.example/series/0GONE")
+        assertEquals(SourceProblem.NotFound, assertIs<PageStatus.Failed>(found { state -> state.sources.size == 2 && state.sources.all { it.status is PageStatus.Failed } }.sources[0].status).cause.sourceProblem())
+        for (elsewhere in listOf("https://nowhere.example/series/0AB1", "https://library.example/book/0AB1", "https://library.example.evil.example/series/0AB1")) {
+            sources.search(elsewhere)
+            assertEquals(SearchState(elsewhere), sources.found.value)
+        }
+    }
+
+    @Test
+    fun filtersAreSentWithTheSearchAndASavedSearchBringsThemBack() = sourcesTest {
+        val offered = SourceAbilities(latest = false, listOf(SourceFilter.Toggle("Read", false)))
+        server.abilities = { offered }
+        val first = setUp()
+        assertEquals(offered, browsing { it.offers != null }.offers)
+        val asked = java.util.concurrent.LinkedBlockingQueue<SourceQuery>()
+        server.titles = { query, _ -> asked += query; ListedTitles(listOf(ListedTitle("/1", "Title 1")), false) }
+        val narrowed = SourceQuery.Search("seed", listOf(FilterChoice(listOf(FilterStep("Read")), FilterValue.Toggle(true))))
+        sources.choose(narrowed.filters)
+        sources.list(SourceQuery.Search("seed", sources.state.value.browsing!!.filters))
+        browsing { !it.loading }
+        assertEquals(listOf<SourceQuery>(narrowed), asked.toList())
+        assertEquals(offered, sources.state.value.browsing!!.offers)
+        sources.saveSearch(" Mine ")
+        val saved = browsing { it.saved.isNotEmpty() }.saved.single()
+        assertEquals("Mine" to narrowed, saved.name to saved.query)
+
+        setUp(1)
+        assertEquals(emptyList(), browsing { it.offers != null }.saved)
+        assertEquals(emptyList(), sources.state.value.browsing!!.filters)
+        sources.browse(first.id)
+        assertEquals(listOf(saved), browsing { it.saved.isNotEmpty() && !it.loading }.saved)
+        sources.list(saved.query)
+        assertEquals(narrowed.filters, browsing { !it.loading && it.query == narrowed }.filters)
+        sources.deleteSearch(saved)
+        browsing { it.saved.isEmpty() }
+        assertEquals(emptyList(), library.openDatabase().read { it.remote.savedSearches(first.id) })
+    }
+
+    @Test
+    fun filtersThatFailedToLoadCanBeAskedForAgainWhileTitlesAreListed() = sourcesTest {
+        server.abilities = { throw SourceFailure(SourceProblem.Unsupported) }
+        setUp()
+        assertEquals(listOf("Title 1"), browsing { it.offersProblem == SourceProblem.Unsupported }.titles.map { it.title })
+        server.abilities = { SourceAbilities(true, emptyList()) }
+        sources.loadFilters()
+        assertNull(browsing { it.offers != null }.offersProblem)
+    }
+
+    @Test
+    fun detailsAreShownWithoutALinkOutsideTheServer() = sourcesTest {
+        setUp()
+        suspend fun shown(page: String): TitleDetails {
+            server.chapters = { ListedChapters("T", emptyList(), TitleDetails(author = "Writer", page = page)) }
+            sources.open(ListedTitle(page, "T"))
+            return browsing { it.opened?.chapters != null && it.opened?.title?.key == page }.opened!!.details
+        }
+        assertEquals(TitleDetails(author = "Writer", page = "https://library.example/series/1?x=1"), shown("https://library.example/series/1?x=1"))
+        for (outside in listOf("https://library.example.evil.example/1", "https://evil.example", "javascript:alert(1)", "http://library.example/1", "https://library.example@evil.example/", "https://library.example\\@evil.example/", " https://library.example/1", "https://library.example/a/../1", "https://library.example/1?a\nb")) {
+            assertEquals(TitleDetails(author = "Writer"), shown(outside), outside)
+        }
+    }
+
+    @Test
+    fun openedTitleSaysWhetherThisSourcesEditionIsInTheLibrary() = sourcesTest {
+        val first = setUp()
+        suspend fun inLibrary(): Boolean {
+            sources.open(null)
+            sources.open(sources.state.value.browsing!!.titles.single())
+            return browsing { it.opened?.chapters != null }.opened!!.added
+        }
+        assertFalse(inLibrary())
+        sources.read(browsing { it.opened?.chapters != null }.opened!!.chapters!!.first().key)
+        withTimeout(20_000) { library.reader.filterNotNull().first() }
+        library.closeChapter()
+        assertFalse(inLibrary())
+        sources.add()
+        browsing { it.opened?.added == true }
+        assertTrue(inLibrary())
+        setUp(1)
+        assertFalse(inLibrary())
+        val edition = library { it.editions.isNotEmpty() }.editions.single().id
+        library.openDatabase().write { it.removeEdition(edition, kotlin.time.Clock.System.now()) }
+        sources.browse(first.id)
+        browsing { it.titles.isNotEmpty() && !it.loading }
+        assertFalse(inLibrary())
+    }
+
+    @Test
+    fun coverIsCheckedDecodedSmallAndKeptWithoutHoldingTheReadersBudgets() = sourcesTest {
+        val source = setUp()
+        val asked = java.util.concurrent.atomic.AtomicInteger()
+        server.cover = { address -> asked.incrementAndGet();
+            when (address) {
+                "/broken" -> ByteArray(50) { 1 }
+                // Decoding this one holds all of it, which is more than the reader allows itself.
+                "/interlaced" -> EncodedPngs.png(6000, 6000, EncodedPngs.zlib(EncodedPngs.interlacedRows(6000, 6000, 8)), depth = 8, colorType = 0, interlace = 1)
+                else -> TestImages.png(1000, 1500)
+            }
+        }
+        val cover = assertNotNull(sources.cover(source.id, "/1"))
+        assertEquals(250 to 375, cover.width to cover.height)
+        assertTrue(cover === sources.cover(source.id, "/1"))
+        assertEquals(1, asked.get())
+        assertNull(sources.cover(source.id, "/broken"))
+        assertNull(sources.cover(source.id, "/interlaced"))
+        assertEquals(listOf(0L, 0L, 0L), listOf(resources.decoders, resources.inputBytes, resources.tileBytes).map { it.inUse })
+        assertEquals(emptyList(), Files.list(root.resolve("pages")).use { it.toList() })
+
+        sources.setEnabled(source.id, false)
+        until { it.sources.single().standing == SourceStanding.Off }
+        assertNull(sources.cover(source.id, "/1"))
+    }
+
+    @Test
+    fun settingUpASourceLeavesTheOneOpenedMeanwhileOnScreen() = sourcesTest {
+        val first = setUp()
+        val other = sources.state.value.offers[1]
+        sources.setUp(other, "https://library.example", "the-key")
+        until { it.sources.size == 2 }
+        kotlinx.coroutines.delay(300)
+        assertEquals(first.id, sources.state.value.browsing?.source)
+    }
+
+    @Test
+    fun settingUpASourceLeavesTheSearchOnScreen() = sourcesTest {
+        setUp()
+        sources.browse(null)
+        sources.resumeSearch()
+        sources.setUp(sources.state.value.offers[1], "https://library.example", "the-key")
+        until { it.sources.size == 2 }
+        kotlinx.coroutines.delay(300)
+        assertNull(sources.state.value.browsing)
+    }
+
+    @Test
+    fun anotherKeyLeavesNothingTheOneBeforeFound() = sourcesTest {
+        val source = setUp()
+        sources.browse(null)
+        sources.search("title")
+        val before = found { it.sources.singleOrNull()?.entries?.isNotEmpty() == true }.sources.single()
+        sources.changeKey(source.id, "another-key")
+        found { it.sources.isEmpty() && it.query.isEmpty() }
+        assertNull(sources.state.value.browsing)
+        // A click on what the screen still shows for a moment.
+        sources.openFound(before.source, before.entries.first())
+        assertNull(sources.state.value.browsing)
+    }
+
+    @Test
+    fun resultIsNeitherOpenedNorContinuedOverAnotherConnection() = sourcesTest {
+        val source = setUp()
+        server.titles = { _, page -> ListedTitles(listOf(ListedTitle("/$page", "Title $page")), hasMore = true) }
+        sources.browse(null)
+        sources.search("title")
+        val found = found { it.sources.singleOrNull()?.status == PageStatus.More }.sources.single()
+        // Nothing tells the controller, as in the moment before it hears of the change.
+        library.openDatabase().write { it.remote.setSourceEnabled(source.id, false); it.remote.setSourceEnabled(source.id, true) }
+        sources.searchMore(found.source)
+        val failed = found { it.sources.single().status is PageStatus.Failed }.sources.single()
+        assertEquals(SourceProblem.Unavailable, (failed.status as PageStatus.Failed).cause.sourceProblem())
+        sources.openFound(found.source, found.entries.single())
+        assertEquals(SourceProblem.Unavailable, browsing { it.opened?.loading == false }.opened!!.problem)
+        server.cover = { TestImages.png(30, 40) }
+        assertNull(sources.cover(source.id, "/1"))
+        extensionsChanged()
+        until { it.sources.single().connection != found.source.connection }
+        assertNotNull(sources.cover(source.id, "/1"))
+        assertNull(sources.cover(source.id, "/1", from = found.source.connection))
+    }
+
+    @Test
+    fun partThatOnlyRepeatsTitlesEndsTheList() = sourcesTest {
+        server.titles = { _, _ -> ListedTitles(listOf(ListedTitle("/1", "Title 1")), hasMore = true) }
+        setUp()
+        sources.more()
+        assertEquals(1, browsing { !it.hasMore && !it.loading }.titles.size)
+    }
+
+    @Test
+    fun coverThatComesAfterItsSourceWasTurnedOffIsDropped() = sourcesTest {
+        val source = setUp()
+        val asked = CompletableDeferred<Unit>()
+        val answer = CompletableDeferred<Unit>()
+        server.cover = { asked.complete(Unit); withContext(NonCancellable) { answer.await() }; TestImages.png(30, 40) }
+        val cover = scope.async { sources.cover(source.id, "/1") }
+        withTimeout(20_000) { asked.await() }
+        library.openDatabase().write { it.remote.setSourceEnabled(source.id, false) }
+        answer.complete(Unit)
+        assertNull(withTimeout(20_000) { cover.await() })
+    }
+
+    @Test
     fun titleLeftWhileItIsAddedStillAppearsInTheLibrary() = sourcesTest {
         setUp()
         sources.open(ListedTitle("/s/1", "Title 1"))
@@ -240,7 +528,7 @@ class SourceControllerTest {
         sources.add()
         val edition = library { it.editions.isNotEmpty() }.editions.single().id
         val before = server.chapters
-        server.chapters = { title -> before(title).let { it.copy(chapters = it.chapters + ListedChapter("/b/3", "Three", 3f, null)) } }
+        server.chapters = { title -> before(title).let { it.copy(chapters = it.chapters + ListedChapter("/b/3", "Three", 3f)) } }
         sources.refresh(edition)
         assertEquals(3, library { it.notice == "“Title 1” has 1 new chapter." }.editions.single().chapters.size)
         server.chapters = { throw SourceFailure(SourceProblem.Unreachable) }

@@ -1,22 +1,43 @@
 package app.renkan.source
 
-/** A title as its source lists it. [key] finds it again in that source and says nothing elsewhere. */
-data class ListedTitle(val key: String, val title: String)
+/**
+ * A title as its source lists it. [key] finds it again in that source and says nothing elsewhere.
+ * [cover] is an address only the source can be asked for.
+ */
+data class ListedTitle(val key: String, val title: String, val cover: String? = null)
 
 /** One part of what a source lists. [hasMore] says whether asking for the next part makes sense. */
 data class ListedTitles(val titles: List<ListedTitle>, val hasMore: Boolean)
 
-/** A chapter as its source lists it. [number] is null when the source gives none. */
-data class ListedChapter(val key: String, val name: String, val number: Float?, val translation: String?)
+/** A chapter as its source lists it. [number] is null when the source gives none. [groups] are who translated it. */
+data class ListedChapter(val key: String, val name: String, val number: Float? = null, val groups: List<String> = emptyList())
 
 /** A title's chapters from the first to the last. */
-data class ListedChapters(val title: String, val chapters: List<ListedChapter>)
+data class ListedChapters(val title: String, val chapters: List<ListedChapter>, val details: TitleDetails = TitleDetails())
+
+/** What a source says about a title. [page] is its web page. */
+data class TitleDetails(
+    val author: String? = null,
+    val artist: String? = null,
+    val description: String? = null,
+    val genres: List<String> = emptyList(),
+    val status: TitleStatus? = null,
+    val cover: String? = null,
+    val page: String? = null,
+)
+
+enum class TitleStatus { Ongoing, Completed, Licensed, PublishingFinished, Cancelled, OnHiatus }
+
+/** The longest text to search for, or link to open, in characters. */
+const val MAX_SEARCH_TEXT = 4_096
 
 /** What to list of a source. */
 sealed interface SourceQuery {
     data object Popular : SourceQuery
     data object Latest : SourceQuery
-    data class Search(val text: String) : SourceQuery
+
+    /** [filters] holds only what the person changed. */
+    data class Search(val text: String, val filters: List<FilterChoice> = emptyList()) : SourceQuery
 }
 
 /** Why a source did not answer, as far as that decides what the person can do about it. */
@@ -49,7 +70,17 @@ enum class SourceProblem {
 
     /** The extension failed in its own way, or answered something Renkan cannot read. */
     Failed,
+
+    /** The source no longer has a filter the search was narrowed with. */
+    FiltersChanged,
 }
+
+/** A failure that says why a source did not answer. */
+interface HasSourceProblem {
+    val problem: SourceProblem
+}
+
+fun Throwable.sourceProblem(): SourceProblem = (this as? HasSourceProblem)?.problem ?: SourceProblem.Failed
 
 /** What to tell the person, who can usually try again. */
 fun SourceProblem.explanation(): String = when (this) {
@@ -66,4 +97,5 @@ fun SourceProblem.explanation(): String = when (this) {
     SourceProblem.Unsupported -> "This source needs something Renkan doesn't support yet."
     SourceProblem.Unavailable -> "This source can't be used now. It or its extension was turned off, changed or removed."
     SourceProblem.Failed -> "The extension couldn't read what the source sent."
+    SourceProblem.FiltersChanged -> "The source no longer offers a filter this search uses. Choose the filters again."
 }
