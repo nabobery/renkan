@@ -3,6 +3,7 @@ package app.renkan.reader
 import android.graphics.Bitmap
 import android.graphics.Canvas
 import android.graphics.Color
+import android.graphics.ColorSpace
 import android.graphics.Paint
 import android.os.Debug
 import android.util.Base64
@@ -29,6 +30,8 @@ import app.renkan.library.storage.ReadingPositionUpdate
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
+import java.lang.ref.PhantomReference
+import java.lang.ref.ReferenceQueue
 import java.nio.channels.FileChannel
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
@@ -48,9 +51,11 @@ import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -235,6 +240,29 @@ class AndroidWebpTest {
     }
 
     @Test
+    fun profileIsAppliedWhenAPageIsDrawnAndOneThatMeansNothingIsIgnored() {
+        val wide = ColorSpace.get(ColorSpace.Named.DISPLAY_P3)
+        val profile = Bitmap.createBitmap(8, 8, Bitmap.Config.ARGB_8888, true, wide).let { bitmap ->
+            @Suppress("DEPRECATION")
+            chunks(ByteArrayOutputStream().also { check(bitmap.compress(Bitmap.CompressFormat.WEBP, 90, it)) }.toByteArray()).single { it.first == "ICCP" }.second
+        }
+        fun withProfile(data: ByteArray) = webp(listOf("VP8X" to le(0x20) + le(WIDTH - 1).copyOf(3) + le(HEIGHT - 1).copyOf(3), "ICCP" to data) + chunks(rows))
+        fun shown(file: ByteArray): Int = decoding(file) { decoder, _ ->
+            val drawn = Bitmap.createBitmap(WIDTH, 100, Bitmap.Config.ARGB_8888)
+            Canvas(drawn).drawBitmap(decoder.pixels(1001, 1101), 0f, 0f, null)
+            drawn.getPixel(40, 50)
+        }
+        val stored = rowsAt(40, 1051)
+        val converted = ColorSpace.connect(wide, ColorSpace.get(ColorSpace.Named.SRGB)).transform(Color.red(stored) / 255f, Color.green(stored) / 255f, Color.blue(stored) / 255f)
+            .map { (it * 255 + 0.5f).toInt().coerceIn(0, 255) }.let { (red, green, blue) -> Color.rgb(red, green, blue) }
+        assertTrue((0..16 step 8).any { abs((stored shr it and 0xFF) - (converted shr it and 0xFF)) > 10 }, "The profile changes nothing here.")
+
+        assertEquals(stored, shown(rows))
+        assertEquals(stored, shown(withProfile(ByteArray(300))))
+        assertClose(converted, shown(withProfile(profile)), 3, "The page with a profile")
+    }
+
+    @Test
     fun dataThatEndsEarlyFailsEveryBandEvenBeforeTheGap() {
         val kinds = mapOf(
             "lossy" to (striped(400, 600, noise = true) to "VP8 "),
@@ -262,8 +290,7 @@ class AndroidWebpTest {
         val manyChunks = webp(listOf("VP8X" to ByteArray(4) + le(WIDTH - 1).copyOf(3) + le(HEIGHT - 1).copyOf(3)) + chunks(rows) + List(400_000) { "NOTE" to ByteArray(0) })
         val files = mapOf("lossy" to striped(2000, 3000), "lossy with alpha" to striped(2000, 3000, alpha = true), "lossless" to solid, "many chunks" to manyChunks)
         for ((kind, file) in files) for (inFile in listOf(false, true)) decoding(file, inFile) { decoder, image ->
-            Runtime.getRuntime().gc()
-            Thread.sleep(200)
+            collectGarbage()
             val before = Debug.getNativeHeapAllocatedSize()
             var peak = before
             val watching = AtomicBoolean(true)
@@ -283,16 +310,51 @@ class AndroidWebpTest {
             }
             assertFalse(watcher.isAlive, "Measuring did not end.")
             val pixels = band.width.toLong() * band.height
+            band.recycle()
             val reserved = pixels * 4 + decoder.workingBytes(image, pixels)
             assertTrue(peak - before <= reserved + UNRELATED, "$kind took ${peak - before} of $reserved bytes")
         }
     }
 
-    private fun session(references: List<PageReference>, resources: ReaderResources, mode: ReadingMode, start: PageAnchor? = null, fromSource: Boolean = true, pages: () -> ChapterPages) = ReaderSession(
+    /** Returns once a collection that began after this call is done and what it found was released, so none of it is released later. */
+    private fun collectGarbage() {
+        val found = ReferenceQueue<Any>()
+        fun unreachable() = PhantomReference(Any(), found)
+        val sign = unreachable()
+        val end = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        do {
+            check(System.nanoTime() < end) { "Nothing was collected." }
+            Runtime.getRuntime().gc()
+        } while (found.remove(100) !== sign)
+        // Waits for what the collection handed over for release.
+        System.runFinalization()
+    }
+
+    /** Keeps the decoder that [imaging] opens from starting to decode until [release]. */
+    private class HeldImaging(private val imaging: PageImaging) : PageImaging {
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+
+        override fun open(bytes: PageBytes, image: CheckedImage): PageDecoder {
+            val decoder = imaging.open(bytes, image)
+            return object : PageDecoder by decoder {
+                override fun decode(top: Int, bottom: Int, sample: Int): DecodedTile {
+                    entered.complete(Unit)
+                    check(release.await(30, TimeUnit.SECONDS)) { "Decoding was never let go." }
+                    return decoder.decode(top, bottom, sample)
+                }
+            }
+        }
+    }
+
+    private fun session(
+        references: List<PageReference>, resources: ReaderResources, mode: ReadingMode, start: PageAnchor? = null, fromSource: Boolean = true,
+        imaging: PageImaging = AndroidPageImaging(), pages: () -> ChapterPages,
+    ) = ReaderSession(
         title = "WebP",
         chapterId = ChapterId("c"),
         resources = resources,
-        imaging = AndroidPageImaging(),
+        imaging = imaging,
         scope = scope,
         load = {
             LoadedChapter(
@@ -387,12 +449,18 @@ class AndroidWebpTest {
     @Test
     fun closingWhileATallPageDecodesReleasesEverything() = runBlocking {
         val tall = striped(800, 16_000, noise = true)
-        repeat(5) { round ->
+        repeat(5) {
             val resources = resources()
-            val session = session(listOf(reference(0)), resources, ReadingMode.Continuous) { RemotePages(ChapterIndexLimits(), { RemotePageImage(ByteArrayInputStream(tall), tall.size.toLong()) }, firstDigests()) }
+            val imaging = HeldImaging(AndroidPageImaging())
+            val session = session(listOf(reference(0)), resources, ReadingMode.Continuous, imaging = imaging) { RemotePages(ChapterIndexLimits(), { RemotePageImage(ByteArrayInputStream(tall), tall.size.toLong()) }, firstDigests()) }
             session.setViewport(400, 500)
-            withTimeout(30_000) { while (resources.tileBytes.inUse == 0L) delay(1) }
-            delay(round * 10L)
+            withTimeout(30_000) { imaging.entered.await() }
+            val closing = async(Dispatchers.Default) { session.close() }
+            delay(100)
+            assertFalse(closing.isCompleted, "Closing did not wait for the decoder.")
+            assertTrue(resources.tileBytes.inUse > 0)
+            imaging.release.countDown()
+            withTimeout(30_000) { closing.await() }
             session.closeAndCheckNothingIsKept(resources)
         }
     }
