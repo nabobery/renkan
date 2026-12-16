@@ -345,6 +345,7 @@ class ExtensionController internal constructor(
             is CandidateLoad.NotDownloaded -> report(task, ExtensionProblem.NotDownloaded(loaded.problem))
             is CandidateLoad.Unsupported -> report(task, ExtensionProblem.Unsupported(loaded.reasons))
             CandidateLoad.NotAnExtension -> report(task, ExtensionProblem.NotAnExtension)
+            CandidateLoad.NotRead -> report(task, ExtensionProblem.NotRead(task.packageName))
             CandidateLoad.NotOffered -> report(task, ExtensionProblem.NotOffered)
         }
     }

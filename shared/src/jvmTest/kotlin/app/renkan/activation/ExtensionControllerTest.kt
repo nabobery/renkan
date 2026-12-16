@@ -1180,6 +1180,24 @@ class ExtensionControllerTest {
     }
 
     @Test
+    fun anInstallationThatCannotReadTheStoredFileDoesNotSayThatTheLibraryFailed() = libraryTest { path ->
+        app(path) {
+            val id = addRepository(index)
+            install(id, name)
+            unreadable = name
+            extensions.install(id, name)
+            val status = status(name) { it.step == null && it.problem != null }
+            assertEquals(ExtensionProblem.NotRead(name), status.problem)
+            assertEquals(Standing.Usable, status.standing)
+            assertEquals(version(id, 20), status.active)
+
+            unreadable = null
+            extensions.install(id, name)
+            assertNull(status(name) { it.step == null && it.problem == null }.problem)
+        }
+    }
+
+    @Test
     fun turningTheRepositoryOffAndEndingDuringATrialBlamesNoRuntime() = libraryTest { path ->
         var runtimeId = RepositoryId("none")
         val ended = "$path-ended"

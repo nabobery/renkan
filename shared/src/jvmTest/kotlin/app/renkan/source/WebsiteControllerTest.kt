@@ -74,7 +74,10 @@ class WebsiteControllerTest {
         val secrets = FakeSecrets()
         @Volatile var code: ActiveCode? = SourceFixture.code()
         @Volatile var readable = true
-        val gateway: SourceGateway = SourceGateway({ library.openDatabase() }, SourceSessions(runner, scope), { ActivePackages { _, _ -> if (readable) code else throw IOException("unreadable") } }, secrets)
+
+        /** Runs once the file of the active version was checked. */
+        @Volatile var whenChecked: suspend () -> Unit = {}
+        val gateway: SourceGateway = SourceGateway({ library.openDatabase() }, SourceSessions(runner, scope), { ActivePackages { _, _ -> if (readable) code.also { whenChecked() } else throw IOException("unreadable") } }, secrets)
         private val reading = PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE)), DesktopPageImaging())
         val library: LibraryController = LibraryController(root.resolve("library.db").toString(), PathDocuments(), NoPicker, NoGrants, scope, reading, gateway)
         @Volatile var signIn: suspend (List<SiteOrigin>) -> SiteCookies? = { null }
@@ -191,6 +194,19 @@ class WebsiteControllerTest {
         code = SourceFixture.code()
         assertNull(refusal())
         assertEquals(WebsiteAccess(listOf(site)), source { it.standing == SourceStanding.Ready }.website)
+    }
+
+    @Test
+    fun websiteIsNotSetUpWithAnotherVersionThanTheOneChecked() = websiteTest {
+        approve()
+        whenChecked = {
+            whenChecked = {}
+            library.openDatabase().write { it.approveSite(versionCode = 2) }
+            code = SourceFixture.code(versionCode = 2, usesRuntime = true)
+        }
+        val refusal = refusal()
+        assertEquals(emptyList(), library.openDatabase().read { it.remote.sources() })
+        assertTrue("changed meanwhile" in refusal.orEmpty(), refusal)
     }
 
     @Test

@@ -16,6 +16,7 @@ import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.storage.LibraryWriter
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.RealImages
 import app.renkan.reader.RealImages.bandColor
@@ -76,7 +77,10 @@ class SourceControllerTest {
         @Volatile var beforeLibrary: suspend () -> Unit = {}
         @Volatile var code: ActiveCode? = SourceFixture.code()
         @Volatile var readable = true
-        val gateway: SourceGateway = SourceGateway({ beforeLibrary(); library.openDatabase() }, SourceSessions(runner, scope), { ActivePackages { _, _ -> if (readable) code else throw IOException("unreadable") } }, secrets)
+
+        /** Runs once the file of the active version was checked. */
+        @Volatile var whenChecked: suspend () -> Unit = {}
+        val gateway: SourceGateway = SourceGateway({ beforeLibrary(); library.openDatabase() }, SourceSessions(runner, scope), { ActivePackages { _, _ -> if (readable) code.also { whenChecked() } else throw IOException("unreadable") } }, secrets)
         val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
         private val reading = PageReading(resources, DesktopPageImaging())
         val library: LibraryController = LibraryController(
@@ -742,6 +746,67 @@ class SourceControllerTest {
 
         sources.setEnabled(source.id, true)
         until { it.sources.single().standing == SourceStanding.ExtensionMissing }
+    }
+
+    @Test
+    fun sourceThatIsOffCanBeTurnedOnOnceItsRepositoryIsOnAgain() = sourcesTest {
+        val source = setUp()
+        val repository = library.openDatabase().read { it.catalog.repositories().single().id }
+        sources.setEnabled(source.id, false)
+        until { it.sources.single().standing == SourceStanding.Off }
+        library.openDatabase().write { it.catalog.setRepositoryEnabled(repository, false) }
+        extensionsChanged()
+        until { it.sources.single().standing == SourceStanding.OffWithoutExtension }
+
+        library.openDatabase().write { it.catalog.setRepositoryEnabled(repository, true) }
+        extensionsChanged()
+        until { it.sources.single().standing == SourceStanding.Off }
+        sources.setEnabled(source.id, true)
+        until { it.sources.single().standing == SourceStanding.Ready }
+    }
+
+    @Test
+    fun serverIsNotSetUpWithAnotherVersionThanTheOneChecked() = setUpWhileTheExtensionChanges { it.approveExtension(versionCode = 2) }
+
+    @Test
+    fun serverIsNotSetUpWithAnotherFileOfTheVersionChecked() = setUpWhileTheExtensionChanges {
+        val active = it.activation.record(KOMGA).active!!
+        val rebuilt = active.copy(digest = SourceFixture.digest(9))
+        it.activation.startProbe(rebuilt, it.catalog.repository(active.repositoryId!!)!!.snapshot)
+        it.activation.activate(rebuilt)
+    }
+
+    private fun setUpWhileTheExtensionChanges(change: (LibraryWriter) -> Unit) = sourcesTest {
+        approve()
+        val offer = until { it.offers.isNotEmpty() }.offers[0]
+        whenChecked = {
+            whenChecked = {}
+            library.openDatabase().write(change)
+            code = SourceFixture.code(usesRuntime = true)
+        }
+        sources.setUp(offer, "https://library.example", "the-key")
+        val refusal = until { it.notice != null || it.sources.isNotEmpty() }.notice
+        assertEquals(emptyList(), library.openDatabase().read { it.remote.sources() })
+        assertEquals(emptyMap(), secrets.kept.toMap())
+        assertTrue("changed meanwhile" in refusal.orEmpty(), refusal)
+    }
+
+    @Test
+    fun setUpSaysThatTheFileCouldNotBeReadWhenRenkanStarted() = sourcesTest {
+        approve()
+        val offer = until { it.offers.isNotEmpty() }.offers[0]
+        val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
+        code = null
+        // Refused either way, and said once this standing arrived.
+        installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Unreadable)))
+        withTimeout(20_000) {
+            while ("Restart Renkan" !in sources.state.value.notice.orEmpty()) {
+                sources.setUp(offer, "https://library.example", "the-key")
+                until { it.notice != null }
+            }
+        }
+        assertFalse("damaged" in sources.state.value.notice!!)
+        assertEquals(emptyList(), library.openDatabase().read { it.remote.sources() })
     }
 
     @Test

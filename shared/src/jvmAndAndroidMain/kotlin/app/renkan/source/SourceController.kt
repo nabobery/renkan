@@ -120,9 +120,11 @@ class SourceController(
         if (!server.mayBeContacted()) return say("Renkan only connects to servers over https://.")
         val secret = usableKey(key) ?: return
         change {
-            refusalToSetUp(offer)?.let { return@change it }
+            val checked = activeVersion(offer)
+            refusalToSetUp(offer, checked)?.let { return@change it }
             val id = try {
                 database().write {
+                    it.requireActive(checked)
                     it.remote.addSource(SourceConfiguration(offer.packageName, offer.sourceId, server), offer.origin, SourceLabels(offer.name.ifBlank { null }, offer.language))
                 }
             } catch (_: SourceInstanceExistsException) {
@@ -140,9 +142,11 @@ class SourceController(
     override fun setUpWebsite(offer: SourceOffer, sites: Set<SiteOrigin>) {
         if (offer.sites == null) return
         change {
-            refusalToSetUp(offer)?.let { return@change it }
+            val checked = activeVersion(offer)
+            refusalToSetUp(offer, checked)?.let { return@change it }
             val id = try {
                 database().write {
+                    it.requireActive(checked)
                     it.remote.addSource(SourceConfiguration(offer.packageName, offer.sourceId), offer.origin, SourceLabels(offer.name.ifBlank { null }, offer.language), sites)
                 }
             } catch (_: SourceInstanceExistsException) {
@@ -155,19 +159,27 @@ class SourceController(
         }
     }
 
-    /** Why a source of [offer] could not start, so that none is stored, or null when nothing speaks against it. */
-    private suspend fun refusalToSetUp(offer: SourceOffer): String? {
-        // Without one, storing the source fails and says that its extension changed.
-        val active = database().read { it.activation.record(offer.packageName).active } ?: return null
+    private suspend fun activeVersion(offer: SourceOffer): PackageApproval =
+        database().read { it.activation.record(offer.packageName).active } ?: throw LibraryStaleStateException("The extension was removed meanwhile.")
+
+    /** Another version, or another file of the same one, may not start, and nobody checked it. */
+    private fun LibraryReader.requireActive(checked: PackageApproval) {
+        if (activation.record(checked.packageName).active != checked) throw LibraryStaleStateException("The extension changed meanwhile.")
+    }
+
+    /** Why a source of [offer] could not start with its [active] version, so that none is stored, or null when nothing speaks against it. */
+    private suspend fun refusalToSetUp(offer: SourceOffer, active: PackageApproval): String? {
         val needsRuntime = try {
             gateway.needsRuntime(offer.packageName, active.digest)
         } catch (_: IOException) {
             return "Renkan couldn't read the extension for ${offer.name} just now. Try again."
         }
-        return when (needsRuntime) {
-            null -> "Renkan can't use the extension for ${offer.name} now. Its file may be damaged or missing. Look for it under Extension repositories."
-            true -> "${offer.name} uses the Keiyoushi Runtime, which Renkan can't run for reading yet."
-            false -> null
+        return when {
+            needsRuntime == true -> "${offer.name} uses the Keiyoushi Runtime, which Renkan can't run for reading yet."
+            needsRuntime == false -> null
+            standings[active] == Standing.Unreadable ->
+                "Renkan couldn't read the extension for ${offer.name} when it started. Restart Renkan, or install the extension again under Extension repositories."
+            else -> "Renkan can't use the extension for ${offer.name} now. Its file may be damaged or missing. Look for it under Extension repositories."
         }
     }
 

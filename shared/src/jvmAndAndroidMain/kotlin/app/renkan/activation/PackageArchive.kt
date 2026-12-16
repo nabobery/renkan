@@ -1,10 +1,12 @@
 package app.renkan.activation
 
+import java.io.EOFException
 import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.zip.ZipException
 import java.util.zip.ZipFile
 
 /** Decides from an untrusted package's bytes whether Android's parser may read it. */
@@ -28,10 +30,14 @@ internal object PackageArchive {
      * whole file. Without it, Android falls back to scheme 1, which covers only the entries Android
      * finds, so another reader of the same file could find unsigned code. Whether the signature holds
      * is left to Android, which expands entries before it knows who signed them, hence the limit.
+     *
+     * @throws IOException when [file] cannot be read now, which says nothing about its bytes.
      */
     fun mayBeParsed(file: Path, maxContentBytes: Int = MAX_CONTENT_BYTES): Boolean = try {
         hasScheme2Signature(ByteBuffer.wrap(Files.readAllBytes(file)).order(ByteOrder.LITTLE_ENDIAN)) && expandsWithin(file, maxContentBytes)
-    } catch (_: IOException) {
+    } catch (_: ZipException) {
+        false
+    } catch (_: EOFException) {
         false
     } catch (_: IllegalArgumentException) {
         // Some versions report malformed entry names this way.

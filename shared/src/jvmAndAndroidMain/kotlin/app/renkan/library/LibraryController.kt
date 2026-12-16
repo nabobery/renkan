@@ -45,6 +45,7 @@ import app.renkan.library.storage.ReadingMode
 import app.renkan.library.storage.ReadingHistoryEntry
 import app.renkan.library.storage.EditionRecord
 import app.renkan.library.storage.SeriesRecord
+import app.renkan.library.storage.SourceInstance
 import app.renkan.library.storage.UnsupportedLibraryDatabaseException
 import app.renkan.library.storage.carry
 import app.renkan.library.storage.hasContentOf
@@ -1137,7 +1138,11 @@ class LibraryController internal constructor(
      * source's order instead. Chapters are never merged, so each translation of a chapter keeps its
      * own entry.
      */
-    private fun LibraryReader.libraryEdition(series: SeriesRecord, edition: EditionRecord) = LibraryEdition(
+    private fun LibraryReader.libraryEdition(
+        series: SeriesRecord,
+        edition: EditionRecord,
+        source: SourceInstance? = remote.remoteEdition(edition.id)?.let { remote.source(it.sourceId)!! },
+    ) = LibraryEdition(
         id = edition.id,
         seriesTitle = series.title,
         editionName = edition.name,
@@ -1161,8 +1166,8 @@ class LibraryController internal constructor(
         favorite = edition.favorite,
         categories = categoriesOf(edition.id).toSet(),
         removedAt = edition.removedAt,
-        sourceName = remote.remoteEdition(edition.id)?.let { remote.source(it.sourceId)!!.displayName },
-        sourceId = remote.remoteEdition(edition.id)?.sourceId,
+        sourceName = source?.displayName,
+        sourceId = source?.id,
     )
 
     /** The chapters of [editionId] with their titles, in the order the library lists them. */

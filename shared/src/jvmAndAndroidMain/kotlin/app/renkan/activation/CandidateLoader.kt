@@ -21,7 +21,11 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** Reads a package file without running any of its code. */
 fun interface PackageInspector {
-    /** Describes [file], or returns null when it is damaged, has no valid signature over the whole file or it is not an extension. */
+    /**
+     * Describes [file], or returns null when it is damaged, has no valid signature over the whole file or it is not an extension.
+     *
+     * @throws IOException when [file] cannot be read now.
+     */
     suspend fun inspect(file: Path): InspectedPackage?
 }
 
@@ -58,8 +62,12 @@ internal class CandidateLoader(
         } catch (_: IOException) {
             return CandidateLoad.NotDownloaded(RefreshProblem.NotStored)
         }
-        val file = files.find(digest) ?: return CandidateLoad.NotDownloaded(RefreshProblem.NotStored)
-        val inspected = inspector.inspect(file) ?: return CandidateLoad.NotAnExtension
+        val inspected = try {
+            val file = files.find(digest) ?: return CandidateLoad.NotDownloaded(RefreshProblem.NotStored)
+            inspector.inspect(file) ?: return CandidateLoad.NotAnExtension
+        } catch (_: IOException) {
+            return CandidateLoad.NotRead
+        }
         val candidate = PackageCandidate(repositoryId, offer.repository, offer.listed, digest, inspected)
         val record = database().read { reader ->
             if (reader.catalog.repository(repositoryId)?.takeIf { it.enabled }?.snapshot != offer.snapshot) return@read null
@@ -104,6 +112,9 @@ internal sealed interface CandidateLoad {
 
     /** What arrived is no extension with a signature that holds. */
     data object NotAnExtension : CandidateLoad
+
+    /** The package is stored, but its file cannot be read now. */
+    data object NotRead : CandidateLoad
 
     /** The repository does not offer the package, or was turned off, removed or refreshed meanwhile. */
     data object NotOffered : CandidateLoad

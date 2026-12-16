@@ -221,8 +221,8 @@ private fun SourceStanding.explanation(): String? = when (this) {
     SourceStanding.Ready -> null
     SourceStanding.Off -> "Off. Renkan doesn't ask it for anything. What you added from it stays."
     SourceStanding.KeyMissing -> "Enter its key again. Renkan can't read the one it kept on this device."
-    SourceStanding.ExtensionMissing -> "Its extension isn't installed, or the repository it came from is off or removed."
-    SourceStanding.OffWithoutExtension -> "Off, and its extension isn't installed, or the repository it came from is off or removed. What you added from it stays."
+    SourceStanding.ExtensionMissing -> "Its extension isn't installed, or the repository it came from is off or removed. Under Extension repositories, turn its repository on or install the extension again."
+    SourceStanding.OffWithoutExtension -> "Off, and its extension isn't installed, or the repository it came from is off or removed. Under Extension repositories, turn its repository on or install the extension again. What you added from it stays."
     SourceStanding.ExtensionDamaged -> "The file of its extension is damaged or missing. Install the extension again under Extension repositories."
     SourceStanding.ExtensionUnreadable -> "Renkan couldn't read the file of its extension when it started. Restart Renkan, or install the extension again under Extension repositories."
     is SourceStanding.OtherExtension -> "An extension from another repository or signer is installed. Renkan doesn't use it for this source until you say so."

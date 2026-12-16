@@ -257,10 +257,10 @@ class SourcesScreenTest {
     @Test
     fun sourceWhoseExtensionCannotBeUsedSaysWhatToDoAndOffersNoBrowsing() {
         val said = mapOf(
-            SourceStanding.ExtensionMissing to listOf("isn't installed"),
+            SourceStanding.ExtensionMissing to listOf("isn't installed", "turn its repository on"),
             SourceStanding.ExtensionDamaged to listOf("damaged or missing", "Install the extension again"),
             SourceStanding.ExtensionUnreadable to listOf("couldn't read", "Restart Renkan"),
-            SourceStanding.OffWithoutExtension to listOf("Off", "isn't installed"),
+            SourceStanding.OffWithoutExtension to listOf("Off", "isn't installed", "turn its repository on"),
         )
         for ((standing, texts) in said) {
             test(SourcesState(loaded = true, sources = listOf(ready.copy(standing = standing)))) { sources ->

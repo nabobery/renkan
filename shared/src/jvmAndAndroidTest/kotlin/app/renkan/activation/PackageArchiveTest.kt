@@ -1,6 +1,7 @@
 package app.renkan.activation
 
 import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.Files
@@ -9,6 +10,7 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.test.AfterTest
 import kotlin.test.Test
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -101,6 +103,15 @@ class PackageArchiveTest {
         val record = bytes.getInt(expanding.size - 6)
         bytes.putInt(record + 24, 1)
         assertFalse(accepts(expanding, maxContentBytes = 999))
+    }
+
+    @Test
+    fun aFileThatCannotBeReadIsNotTakenForADamagedOne() {
+        assertFailsWith<IOException> { PackageArchive.mayBeParsed(file.resolveSibling("${file.fileName}.missing")) }
+
+        val damaged = signed(zip("classes.dex" to ByteArray(1_000) { (it * 31).toByte() }), signingBlock(v2))
+        damaged.fill(-1, fromIndex = 45, toIndex = 60)
+        assertFalse(accepts(damaged, maxContentBytes = 2_000))
     }
 
     @Test
