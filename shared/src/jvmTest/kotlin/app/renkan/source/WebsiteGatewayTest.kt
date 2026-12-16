@@ -36,6 +36,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -105,7 +106,7 @@ class WebsiteGatewayTest {
     private fun websiteTest(body: suspend Fixture.() -> Unit) = libraryTest { path ->
         withLibrary(path) { db ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-            try { Fixture(db, scope).body() } finally { scope.cancel() }
+            try { withTimeout(60.seconds) { Fixture(db, scope).body() } } finally { scope.cancel() }
         }
     }
 
@@ -172,9 +173,33 @@ class WebsiteGatewayTest {
     @Test
     fun refusalOfAnotherCallDoesNotHideWhyThisOneFailed() = websiteTest {
         val source = source()
-        server.titles = { _, _ -> access.requests.refused(images); access.requests.signInAsked(); throw SourceFailure(SourceProblem.TimedOut) }
-        assertProblem(SourceProblem.TimedOut) { gateway.titles(source, SourceQuery.Popular, 1) }
+        val asked = CompletableDeferred<Unit>()
+        val answer = CompletableDeferred<Unit>()
+        server.titles = { query, _ ->
+            if (query == SourceQuery.Latest) request(images)
+            asked.complete(Unit)
+            answer.await()
+            throw SourceFailure(SourceProblem.TimedOut)
+        }
+        val slow = CoroutineScope(Dispatchers.Default).async { runCatching { gateway.titles(source, SourceQuery.Popular, 1) } }
+        asked.await()
+        assertProblem(SourceProblem.OriginNotApproved) { gateway.titles(source, SourceQuery.Latest, 1) }
+        answer.complete(Unit)
+        assertProblem(SourceProblem.TimedOut) { slow.await().getOrThrow() }
         assertEquals(listOf(images), gateway.asked(source))
+    }
+
+    @Test
+    fun siteAllowedBeforeItsRefusalIsRecordedIsNotAskedFor() = websiteTest {
+        val source = source()
+        server.titles = { _, _ ->
+            gateway.approveSite(source, images)
+            access.requests.refused(images)
+            throw SourceFailure(SourceProblem.Failed)
+        }
+        assertProblem(SourceProblem.OriginNotApproved) { gateway.titles(source, SourceQuery.Popular, 1) }
+        assertEquals(emptyList(), gateway.asked(source))
+        assertEquals(setOf(site, images), gateway.sites(source))
     }
 
     @Test
@@ -325,6 +350,61 @@ class WebsiteGatewayTest {
         assertProblem(SourceProblem.SignInNeeded) { gateway.titles(source, SourceQuery.Popular, 1) }
         deleted.await()
         assertEquals(emptyMap(), secrets.kept.toMap())
+    }
+
+    @Test
+    fun cookieThatCouldNotBeForgottenIsOverAndForgottenWithTheNextRequest() = websiteTest {
+        val source = source()
+        gateway.signIn(source, connection(source), cookies("one"))
+        assertTrue(gateway.isSignedIn(source))
+        secrets.deleting = { throw IOException("broken") }
+        server.titles = { _, _ -> access.renew(site, "session", null); ListedTitles(listOf(title), false) }
+        gateway.titles(source, SourceQuery.Popular, 1)
+        withTimeout(10.seconds) { gateway.endedSignIns.first { it == 1L } }
+        assertFalse(gateway.isSignedIn(source))
+        assertEquals(cookies("one").encode(), secrets.kept.getValue(source))
+
+        val deleted = CompletableDeferred<Unit>()
+        secrets.deletedOne = { deleted.complete(Unit) }
+        secrets.deleting = {}
+        gateway.titles(source, SourceQuery.Popular, 1)
+        withTimeout(10.seconds) { deleted.await() }
+        assertEquals(emptyMap(), secrets.kept.toMap())
+        assertEquals(1, runner.started.size)
+    }
+
+    @Test
+    fun forgettingAgainNeverTakesALaterSignIn() = websiteTest {
+        val source = source()
+        gateway.signIn(source, connection(source), cookies("one"))
+        secrets.deleting = { throw IOException("broken") }
+        server.titles = { _, _ -> access.renew(site, "session", null); ListedTitles(listOf(title), false) }
+        gateway.titles(source, SourceQuery.Popular, 1)
+        withTimeout(10.seconds) { gateway.endedSignIns.first { it == 1L } }
+        gateway.signIn(source, connection(source), cookies("two"))
+        secrets.deleting = {}
+        server.titles = { _, _ -> ListedTitles(listOf(title), false) }
+        repeat(2) { gateway.titles(source, SourceQuery.Popular, 1) }
+        assertTrue(gateway.isSignedIn(source))
+        assertEquals("session=two", access.session.header(site))
+        assertEquals(cookies("two").encode(), secrets.kept.getValue(source))
+    }
+
+    @Test
+    fun chapterOpenedBeforeASignOutReadsOnlyWhenNothingOfItWasListed() = websiteTest {
+        val source = source(sites = setOf(site, images))
+        gateway.signIn(source, connection(source), cookies("one"))
+        val chapter = opened(source)
+        read(chapter)(0)
+        val (unlisted, listed) = List(2) { read(chapter) }
+        assertTrue(listed(0) > 0)
+        val sent = mutableListOf<String?>()
+        val image = server.image
+        server.image = { sent += access.session.header(site); image(it) }
+        gateway.signOut(source)
+        assertProblem(SourceProblem.Unavailable) { listed(1) }
+        assertTrue(unlisted(1) > 0)
+        assertEquals(listOf(null), sent.toList())
     }
 
     @Test

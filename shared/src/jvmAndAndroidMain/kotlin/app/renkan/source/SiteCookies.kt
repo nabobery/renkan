@@ -72,7 +72,7 @@ class SiteCookies private constructor(private val bySite: Map<SiteOrigin, Map<St
         /** Reads what [encode] wrote, or returns null for any other text. */
         fun decode(text: String): SiteCookies? {
             val lines = text.split('\n')
-            if (lines.size < 3 || lines.first() != FORMAT || lines.last() != END) return null
+            if (lines.size < 2 || lines.first() != FORMAT || lines.last() != END) return null
             val bySite = LinkedHashMap<SiteOrigin, LinkedHashMap<String, String>>()
             for (line in lines.subList(1, lines.lastIndex)) {
                 val (address, name, value) = line.split('\t').takeIf { it.size == 3 } ?: return null

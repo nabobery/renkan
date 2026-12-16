@@ -64,6 +64,16 @@ class SignInRequestsTest {
     }
 
     @Test
+    fun pageNobodyWaitsForIsTakenAwayBeforeAnotherCanBeShown() = runBlocking {
+        val openMeanwhile = mutableListOf<Boolean>()
+        lateinit var requests: SignInRequests
+        requests = SignInRequests(show = { true }, dismiss = { openMeanwhile += requests.isOpen })
+        async(start = CoroutineStart.UNDISPATCHED) { requests.ask(SourceInstanceId("first"), listOf(site)) }.cancelAndJoin()
+        assertEquals(listOf(true), openMeanwhile)
+        assertFalse(requests.isOpen)
+    }
+
+    @Test
     fun requestWithoutAWindowIsNoSignInAndHoldsUpNoOther() = runBlocking {
         val hidden = SignInRequests(show = { false }, dismiss = {})
         repeat(2) { assertNull(hidden.ask(SourceInstanceId("first"), listOf(site))) }

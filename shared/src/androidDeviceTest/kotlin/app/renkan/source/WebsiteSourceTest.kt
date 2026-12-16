@@ -23,9 +23,11 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** The real isolated process with a source that reads a website. The website and its image site are two names of this device. */
 class WebsiteSourceTest {
@@ -140,6 +142,9 @@ class WebsiteSourceTest {
     fun imageThatExhaustsTheExtensionsMemoryEndsOnlyItsSource() {
         running(sites = setOf(site, images)) { source, _ ->
             assertFailsWith<SourceFailure> { source.read(source.pages(chapter)[13]) }
+            // Android tells of the end of a process some time after it.
+            assertTrue(withTimeoutOrNull(15.seconds) { while (!source.ended) delay(50); true } == true, "It never ended.")
+            assertFailsWith<SourceFailure> { source.say("asset") }
         }
         running(sites = setOf(site, images)) { source, _ -> assertTrue(source.read(source.pages(chapter).first()).isNotEmpty()) }
     }

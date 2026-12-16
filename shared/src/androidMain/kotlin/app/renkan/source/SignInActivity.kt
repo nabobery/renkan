@@ -71,11 +71,16 @@ class SignInActivity : Activity() {
         }
         if (WebView.getCurrentWebViewPackage() == null) return tell("This device has no web view to show the page with.")
         if (pages.cleared == request.id) return open(request)
-        pages.clear { isClear ->
+        pages.clear { deletion ->
             if (ended || isDestroyed) return@clear
-            if (!isClear) return@clear tell("Renkan couldn't remove what an earlier sign-in left, so it doesn't open the page.")
-            pages.cleared = request.id
-            open(request)
+            when (deletion) {
+                Deletion.Complete -> {
+                    pages.cleared = request.id
+                    open(request)
+                }
+                Deletion.Incomplete -> tell("Renkan couldn't remove what an earlier sign-in left, so it doesn't open the page.")
+                Deletion.Unsupported -> tell("This device's web view is too old for Renkan to remove everything a sign-in leaves, so it doesn't open the page. Update Android System WebView or Chrome in your app store, then try again.")
+            }
         }
     }
 
@@ -132,7 +137,6 @@ class SignInActivity : Activity() {
         ServiceWorkerController.getInstance().serviceWorkerWebSettings.blockNetworkLoads = true
         val view = WebView(this)
         web = view
-        view.clearCache(true)
         view.restrict()
         view.webViewClient = Pages(request.sites.toSet())
         (done.parent.parent as LinearLayout).addView(view, LinearLayout.LayoutParams(LinearLayout.LayoutParams.MATCH_PARENT, 0, 1f))
@@ -151,7 +155,6 @@ class SignInActivity : Activity() {
             allowContentAccess = false
             setGeolocationEnabled(false)
             setSupportMultipleWindows(false)
-            // All web views of the app share one cache, which tells nobody when it was cleared.
             cacheMode = WebSettings.LOAD_NO_CACHE
             mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
         }
@@ -226,11 +229,11 @@ class SignInActivity : Activity() {
         if (ended) return
         ended = true
         val request = request ?: return
-        web?.run { stopLoading(); clearCache(true); destroy() }
+        web?.run { stopLoading(); destroy() }
         web = null
-        if (WebView.getCurrentWebViewPackage() == null) pages.answer(request.id, null)
-        // Nobody can ask for another page until this one is answered, so this removes nothing of the next.
-        else pages.clear { pages.answer(request.id, cookies) }
+        if (pages.cleared == request.id) pages.clear { pages.answer(request.id, cookies) }
+        // No page was opened for it, so there is nothing to remove.
+        else pages.answer(request.id, cookies)
         finish()
     }
 

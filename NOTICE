@@ -10,6 +10,10 @@ Renkan's Android app includes this library, which extensions share:
 
 - jsoup 1.22.2 (https://jsoup.org). MIT License. Copyright (c) 2009-2026 Jonathan Hedley <https://jsoup.org/>.
 
+It also includes:
+
+- AndroidX Webkit 1.18.0 (https://developer.android.com/jetpack/androidx/releases/webkit). Apache License 2.0. Copyright The Android Open Source Project.
+
 The license of jsoup:
 
 The MIT License

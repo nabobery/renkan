@@ -1,6 +1,7 @@
 package app.renkan.source
 
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.annotation.SuppressLint
 import android.app.Activity
 import android.app.Instrumentation
 import android.content.Intent
@@ -12,6 +13,8 @@ import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.accessibility.AccessibilityNodeInfo
 import android.webkit.CookieManager
+import android.webkit.WebView
+import android.webkit.WebViewClient
 import androidx.test.platform.app.InstrumentationRegistry
 import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
@@ -46,7 +49,8 @@ import kotlinx.coroutines.withTimeout
 /** The real web view against servers on this device. Both names lead to the same servers but are different sites. */
 class SignInActivityTest {
     private val instrumentation = InstrumentationRegistry.getInstrumentation()
-    private val pages = (instrumentation.targetContext.applicationContext as HasSignInPages).signInPages
+    private val app = instrumentation.targetContext.applicationContext as SignInTestApplication
+    private val pages = app.signInPages
 
     private class Site(private val answer: (path: String) -> String) {
         val reached = CopyOnWriteArrayList<String>()
@@ -77,7 +81,11 @@ class SignInActivityTest {
     private fun redirect(to: String, status: String = "302 Found") = "HTTP/1.1 $status\r\nLocation: $to\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
 
     private val account = "recognizable".reversed() + SystemClock.elapsedRealtimeNanos()
-    private val other = Site { html("<title>other</title>", "Set-Cookie: other=1; Path=/") }
+    private val other = Site { path ->
+        val code = mapOf("/keep" to KEEP, "/look" to LOOK)[path]
+        if (code != null) html("<script>$code.then(v => parent.postMessage('yes ' + v, '*'), e => parent.postMessage('no ' + e, '*'))</script>")
+        else html("<title>other</title>", "Set-Cookie: other=1; Path=/")
+    }
     private val site = Site { path ->
         when (path) {
             "/login" -> html("<title>in</title>", "Set-Cookie: session=secret; Path=/; HttpOnly", "Set-Cookie: deep=1; Path=/account")
@@ -91,6 +99,7 @@ class SignInActivityTest {
 
     @AfterTest
     fun stop() {
+        app.websiteData = InstalledWebsiteData
         site.close()
         other.close()
     }
@@ -130,9 +139,12 @@ class SignInActivityTest {
     private suspend fun SignInActivity.awaitTitle(title: String) = await("title $title") { onPage { web?.title } == title }
     private suspend fun Activity.awaitEnd() = await("the page ends") { isDestroyed }
 
-    private suspend fun SignInActivity.script(code: String): String {
+    private suspend fun SignInActivity.script(code: String): String = onPage { web!! }.script(code)
+    private suspend fun SignInActivity.outcome(code: String): String = onPage { web!! }.outcome(code)
+
+    private suspend fun WebView.script(code: String): String {
         val result = CompletableDeferred<String>()
-        onPage { web!!.evaluateJavascript(code) { result.complete(it) } }
+        onPage { evaluateJavascript(code) { result.complete(it) } }
         return result.await()
     }
 
@@ -148,10 +160,72 @@ class SignInActivityTest {
     }
 
     /** What the promise [code] becomes, as text. */
-    private suspend fun SignInActivity.outcome(code: String): String {
+    private suspend fun WebView.outcome(code: String): String {
         script("window.outcome = null; ($code).then(v => window.outcome = 'yes ' + v, e => window.outcome = 'no')")
         await("an outcome of $code") { script("window.outcome") != "null" }
         return script("window.outcome").trim('"')
+    }
+
+    /** Runs [code] in the page of a site, and in a frame there of another that was never allowed. */
+    private suspend fun WebView.everywhere(code: String): List<String> {
+        val path = if (code == KEEP) "/keep" else "/look"
+        val framed = "new Promise(done => { addEventListener('message', e => done(e.data), {once: true}); const f = document.createElement('iframe'); f.src = '${other.named}$path'; document.body.append(f) })"
+        return listOf(outcome(code), outcome(framed).removePrefix("yes "))
+    }
+
+    /** A page outside the sign-in window, which removes nothing before or after. */
+    private suspend fun <T> plainly(body: suspend (WebView) -> T): T {
+        val view = onPage {
+            WebView(instrumentation.targetContext).apply {
+                @SuppressLint("SetJavaScriptEnabled")
+                settings.javaScriptEnabled = true
+                settings.domStorageEnabled = true
+                webViewClient = WebViewClient()
+                loadUrl("${site.origin}/")
+            }
+        }
+        try {
+            await("a page outside the window") { onPage { view.title } == "start" }
+            return body(view)
+        } finally {
+            onPage { view.destroy() }
+        }
+    }
+
+    private suspend fun assertNothingIsKept(after: String) {
+        assertEquals(listOf("yes ", "yes "), plainly { it.everywhere(LOOK) }, after)
+        assertFalse(onPage { CookieManager.getInstance().hasCookies() }, after)
+        assertFalse(mark.exists(), after)
+    }
+
+    @Test
+    fun nothingThatAPageOrAFrameInItKeptIsLeftHoweverItEnds() {
+        val ways = mapOf<String, suspend (SignInActivity, Deferred<SiteCookies?>) -> Unit>(
+            "done" to { page, _ -> onPage { page.done.performClick() } },
+            "back" to { _, _ -> withContext(Dispatchers.IO) { instrumentation.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK) } },
+            "nobody waits" to { _, asked -> asked.cancelAndJoin() },
+            "its process ends" to { page, _ -> onPage { page.web!!.loadUrl("chrome://crash") } },
+            "made anew" to { page, _ ->
+                onPage { page.recreate() }
+                page.awaitEnd()
+                await("a new page") { onPage { pages.page.let { it != null && it !== page } } }
+                val again = onPage { pages.page!! }
+                again.awaitTitle("start")
+                assertEquals(KEPT, again.web!!.everywhere(LOOK))
+                onPage { again.finish() }
+            },
+        )
+        for ((name, leave) in ways) {
+            signingIn(site.origin) { page, asked ->
+                page.web!!.everywhere(KEEP)
+                assertEquals(KEPT, page.web!!.everywhere(LOOK), name)
+                leave(page, asked)
+                page.awaitEnd()
+                runCatching { asked.await() }
+                await("$name is cleared") { !mark.exists() }
+            }
+            runBlocking { assertNothingIsKept(name) }
+        }
     }
 
     @Test
@@ -378,9 +452,14 @@ class SignInActivityTest {
         CookieManager.getInstance().setCookie("${site.origin}/", "kept=$value; max-age=99999")
         CookieManager.getInstance().flush()
         assertTrue(filesWith(value).isNotEmpty())
+        plainly {
+            it.everywhere(KEEP)
+            assertEquals(KEPT, it.everywhere(LOOK))
+        }
         mark.writeText("lost")
-        onPage { SignInPages(instrumentation.targetContext).clearLeftOver() }
-        await("nothing is left") { onPage { !CookieManager.getInstance().hasCookies() } && !mark.exists() }
+        onPage { pages.clearLeftOver() }
+        await("it is cleared") { !mark.exists() }
+        assertNothingIsKept("the next start")
         assertEquals(emptyList(), filesWith(value))
     }
 
@@ -404,6 +483,107 @@ class SignInActivityTest {
         await("the earlier is cleared") { onPage { !CookieManager.getInstance().hasCookies() } }
         assertEquals("newer", mark.readText())
         assertTrue(mark.delete())
+    }
+
+    /** Deletes what there is and says so when [finish] is called, as slow as a web view may be. */
+    private class HeldDeletion : WebsiteData {
+        val held = CopyOnWriteArrayList<() -> Unit>()
+
+        @Volatile var started = 0
+            private set
+
+        override fun delete(then: (Deletion) -> Unit) {
+            started++
+            InstalledWebsiteData.delete { deletion -> held += { then(deletion) } }
+        }
+
+        fun finish() = held.removeAt(0)()
+    }
+
+    private suspend fun CoroutineScope.asking(source: String): Pair<SignInActivity, Deferred<SiteCookies?>> =
+        opening { async(Dispatchers.Default, CoroutineStart.UNDISPATCHED) { pages.ask(SourceInstanceId(source), listOf(site.origin)) } }
+
+    @Test
+    fun noPageOpensWhileThatOfAnEarlierRequestIsStillBeingCleared() = runBlocking {
+        val held = HeldDeletion()
+        val (first, gone) = asking("first")
+        first.awaitTitle("start")
+        first.script("document.cookie = 'kept=one; max-age=99999'")
+        app.websiteData = held
+        gone.cancelAndJoin()
+        first.awaitEnd()
+        val (second, asked) = asking("second")
+        await("the first is cleared") { held.held.size == 1 }
+        await("the second asks for its own") { onPage { pages.page } === second }
+        assertEquals(1, held.started)
+        assertNull(onPage { second.web })
+        assertTrue(mark.exists())
+
+        onPage { held.finish() }
+        await("what there is for the second is cleared") { held.held.size == 1 }
+        assertNull(onPage { second.web })
+        onPage { held.finish() }
+        second.awaitTitle("start")
+        second.script("document.cookie = 'kept=two; max-age=99999'")
+        assertEquals(2, held.started)
+        app.websiteData = InstalledWebsiteData
+        onPage { second.done.performClick() }
+        assertEquals("kept=two", assertNotNull(asked.await()).header(site.origin))
+        second.awaitEnd()
+    }
+
+    @Test
+    fun pageThatNeverOpenedEndsWithoutWaitingForTheWebView() = runBlocking {
+        val held = HeldDeletion()
+        app.websiteData = held
+        val (page, asked) = asking("first")
+        await("it waits") { held.held.size == 1 }
+        onPage { page.finish() }
+        assertNull(withTimeout(15.seconds) { asked.await() })
+        page.awaitEnd()
+        onPage { held.finish() }
+        assertEquals(0, held.held.size)
+    }
+
+    @Test
+    fun webViewThatCannotDeleteEverythingShowsNoPageAndKeepsWhatIsLeftToDo() = stayingClosed(Deletion.Unsupported, "Update Android System WebView")
+
+    @Test
+    fun failedDeletionShowsNoPageAndKeepsWhatIsLeftToDo() = stayingClosed(Deletion.Incomplete, "couldn't remove")
+
+    private fun stayingClosed(deletion: Deletion, told: String): Unit = runBlocking {
+        mark.writeText("lost")
+        app.websiteData = WebsiteData { it(deletion) }
+        onPage { pages.clearLeftOver() }
+        assertEquals("lost", mark.readText())
+
+        val (page, asked) = asking("first")
+        await("it says why") { onPage { page.notice.isShown } }
+        assertTrue(told in onPage { page.notice.text })
+        assertNull(onPage { page.web })
+        assertFalse(onPage { page.done.isEnabled })
+        onPage { page.finish() }
+        assertNull(asked.await())
+        page.awaitEnd()
+        assertEquals("lost", mark.readText())
+        assertEquals(emptyList(), site.reached.toList())
+
+        app.websiteData = InstalledWebsiteData
+        onPage { pages.clearLeftOver() }
+        await("it is cleared") { !mark.exists() }
+    }
+
+    @Test
+    fun signInIsKeptWhenWhatItsPageLeftCannotBeRemoved() = signingIn(site.origin) { page, asked ->
+        page.script("location.href = '/login'")
+        page.awaitTitle("in")
+        app.websiteData = WebsiteData { it(Deletion.Incomplete) }
+        onPage { page.done.performClick() }
+        assertEquals("session=secret", assertNotNull(asked.await()).header(site.origin))
+        assertTrue(mark.exists())
+        app.websiteData = InstalledWebsiteData
+        onPage { pages.clearLeftOver() }
+        await("it is cleared") { !mark.exists() }
     }
 
     @Test
@@ -432,5 +612,29 @@ class SignInActivityTest {
 
     private companion object {
         const val OPENS_WITHIN = 20_000L
+
+        /** Uses every kind of storage a page has. A bucket has storage of its own. */
+        const val KEEP = """(async () => {
+            localStorage.setItem('kept', 'x');
+            document.cookie = 'kept=x; max-age=99999';
+            await new Promise((done, failed) => { const o = indexedDB.open('kept'); o.onerror = failed; o.onsuccess = () => { o.result.close(); done() } });
+            await (await caches.open('kept')).put('/kept', new Response('x'));
+            const bucket = await navigator.storageBuckets.open('kept');
+            await (await bucket.caches.open('kept')).put('/kept', new Response('x'));
+            await (await navigator.storage.getDirectory()).getFileHandle('kept', {create: true});
+        })()"""
+        const val LOOK = """(async () => {
+            const kept = [];
+            if (localStorage.length) kept.push('local');
+            if (document.cookie) kept.push('cookie');
+            if ((await indexedDB.databases()).length) kept.push('database');
+            if ((await caches.keys()).length) kept.push('cache');
+            if ((await navigator.storageBuckets.keys()).length) kept.push('bucket');
+            for await (const name of (await navigator.storage.getDirectory()).keys()) kept.push('file');
+            return kept.join(' ');
+        })()"""
+
+        /** What [LOOK] finds after [KEEP] in a page and in a frame of another site, whose cookies are refused. */
+        val KEPT = listOf("yes local cookie database cache bucket file", "yes local database cache bucket file")
     }
 }

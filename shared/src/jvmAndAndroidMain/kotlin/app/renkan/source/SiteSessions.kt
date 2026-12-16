@@ -12,8 +12,12 @@ class SiteSession(cookies: SiteCookies) {
     var cookies: SiteCookies = cookies
         private set
 
-    /** What is kept of it on the device. Only [SiteSessions] uses it, one at a time. */
+    /** What is kept of it on the device. Only [SiteSessions] changes it, one at a time. */
+    @Volatile
     internal var stored: SiteCookies = cookies
+
+    /** Whether answers changed what is not stored yet. */
+    val isUnsaved: Boolean get() = cookies != stored
 
     fun header(site: SiteOrigin): String? = cookies.header(site)
 
@@ -34,9 +38,13 @@ class SiteSessions(private val secrets: SourceSecrets) {
 
     /** The session of [id], which is empty when nobody signed in. */
     @Throws(IOException::class)
-    suspend fun open(id: SourceInstanceId): SiteSession = gate.withLock {
-        current[id] ?: SiteSession(secrets.read(id)?.let(SiteCookies::decode) ?: SiteCookies.None).also { current[id] = it }
-    }
+    suspend fun open(id: SourceInstanceId): SiteSession = gate.withLock { current[id] ?: stored(id).also { current[id] = it } }
+
+    /** Whether [id] is signed in now, also when that is not stored yet. */
+    @Throws(IOException::class)
+    suspend fun isSignedIn(id: SourceInstanceId): Boolean = gate.withLock { !(current[id] ?: stored(id)).cookies.isEmpty }
+
+    private suspend fun stored(id: SourceInstanceId) = SiteSession(secrets.read(id)?.let(SiteCookies::decode) ?: SiteCookies.None)
 
     /** Starts a session of [id] with [cookies] in place of the one before, unless [check] throws. No session ends between the two. */
     @Throws(IOException::class)

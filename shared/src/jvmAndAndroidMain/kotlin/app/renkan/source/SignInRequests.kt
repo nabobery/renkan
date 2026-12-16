@@ -40,8 +40,9 @@ class SignInRequests(private val show: (SignInRequest) -> Boolean, private val d
         try {
             return if (show(asked.request)) asked.answer.await() else null
         } finally {
-            synchronized(this) { open = null }
+            // Before another page can be shown, which then finds this one gone.
             if (!asked.answer.isCompleted) dismiss(asked.request)
+            synchronized(this) { open = null }
         }
     }
 

@@ -397,6 +397,21 @@ class WebsiteControllerTest {
     }
 
     @Test
+    fun webPageOfTheOpenTitleIsOfferedNoLongerThanItsSiteIsAllowed() = websiteTest {
+        val source = setUp()
+        sources.approveSite(source.id, mirror)
+        source { mirror in it.website!!.sites }
+        sources.open(ListedTitle("/s/1", "Title"))
+        assertEquals("https://manga.example/s/1", until { it.browsing?.opened?.chapters != null }.browsing!!.opened!!.details.page)
+        sources.removeSite(source.id, mirror)
+        source { mirror !in it.website!!.sites }
+        assertEquals("https://manga.example/s/1", sources.state.value.browsing!!.opened!!.details.page)
+        sources.removeSite(source.id, site)
+        source { it.website!!.sites.isEmpty() }
+        assertNull(sources.state.value.browsing!!.opened!!.details.page)
+    }
+
+    @Test
     fun websiteExtensionWhoseRepositoryListsANewerVersionAsksForItsUpdate() = websiteTest {
         val source = setUp()
         library.openDatabase().write { it.listSite(versionCode = 2) }
@@ -539,6 +554,21 @@ class WebsiteControllerTest {
         sources.list(SourceQuery.Latest)
         source { !it.website!!.signedIn }
         assertEquals(emptyMap(), secrets.kept.toMap())
+    }
+
+    @Test
+    fun signInThatAnAnswerEndedIsNoLongerShownAlsoWhenItCannotBeForgotten() = websiteTest {
+        val source = setUp()
+        signIn = { cookies }
+        sources.signIn(source.id)
+        source { it.website!!.signedIn }
+        sources.browse(source.id)
+        listed()
+        secrets.deleting = { throw IOException("broken") }
+        server.titles = { _, _ -> access.renew(site, "session", null); ListedTitles(listOf(ListedTitle("/s/2", "Second")), hasMore = false) }
+        sources.list(SourceQuery.Latest)
+        source { !it.website!!.signedIn }
+        assertEquals(setOf(source.id), secrets.kept.keys.toSet())
     }
 
     @Test

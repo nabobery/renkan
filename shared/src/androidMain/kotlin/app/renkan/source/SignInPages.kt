@@ -4,9 +4,6 @@ import android.content.Context
 import android.content.Intent
 import android.os.Handler
 import android.os.Looper
-import android.webkit.CookieManager
-import android.webkit.WebStorage
-import android.webkit.WebView
 import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
 import java.io.File
@@ -18,7 +15,9 @@ interface HasSignInPages {
 }
 
 /** Opens [SignInActivity] for one source at a time. */
-class SignInPages(private val context: Context) : SiteSignIn {
+class SignInPages internal constructor(private val context: Context, private val data: WebsiteData) : SiteSignIn {
+    constructor(context: Context) : this(context, InstalledWebsiteData)
+
     private val main = Handler(Looper.getMainLooper())
     private val requests = SignInRequests(::show, ::dismiss)
 
@@ -28,6 +27,9 @@ class SignInPages(private val context: Context) : SiteSignIn {
     /** The request whose page found nothing of an earlier one, so it is not cleared again when Android makes its page anew. */
     internal var cleared: String? = null
 
+    /** Who waits for a deletion, the first for the one that runs. Only used on the main thread. */
+    private val clearing = ArrayDeque<(Deletion) -> Unit>()
+
     /** Names the last request whose page may have kept something that is not removed yet. A later process finds it too. */
     private val mark by lazy { File(context.noBackupFilesDir, "sign-in-page") }
 
@@ -36,9 +38,7 @@ class SignInPages(private val context: Context) : SiteSignIn {
      * is open, whose page does so itself. Call on the main thread when the app starts.
      */
     fun clearLeftOver() {
-        if (requests.isOpen || !mark.exists() || WebView.getCurrentWebViewPackage() == null) return
-        WebView(context).apply { clearCache(true) }.destroy()
-        clear {}
+        if (!requests.isOpen && mark.exists()) clear {}
     }
 
     /** Notes that the page of [request] is about to keep something. Returns false when that cannot be noted. */
@@ -49,17 +49,23 @@ class SignInPages(private val context: Context) : SiteSignIn {
         false
     }
 
-    /** Removes what any page left and tells [then] whether no cookie remains. */
-    internal fun clear(then: (Boolean) -> Unit) {
+    /**
+     * Removes what any page left, then tells [then] how that went. Deleting may also take what a page
+     * keeps meanwhile, so one deletion follows another, and a page opens only once its own is over.
+     */
+    internal fun clear(then: (Deletion) -> Unit) {
+        clearing += then
+        if (clearing.size == 1) clearNext()
+    }
+
+    private fun clearNext() {
         val marked = marked()
-        WebStorage.getInstance().deleteAllData()
-        val cookies = CookieManager.getInstance()
-        cookies.removeAllCookies {
-            cookies.flush()
-            val isClear = !cookies.hasCookies()
+        data.delete { deletion ->
             // A page that opened meanwhile has a mark of its own.
-            if (isClear && marked == marked()) mark.delete()
-            then(isClear)
+            if (deletion == Deletion.Complete && marked == marked()) mark.delete()
+            clearing.first()(deletion)
+            clearing.removeFirst()
+            if (clearing.isNotEmpty()) clearNext()
         }
     }
 
