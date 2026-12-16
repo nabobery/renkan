@@ -93,7 +93,10 @@ internal fun SourcesScreen(state: SourcesState, sources: Sources, onBack: () -> 
     var settingUp by remember { mutableStateOf<SourceOffer?>(null) }
     var changingKey by remember { mutableStateOf<ConfiguredSource?>(null) }
     SourceList("Sources", "Back to library", onBack, state, sources, modifier) {
-        if (!state.loaded) return@SourceList
+        if (!state.loaded) {
+            item { Explanation(CHECKING_EXTENSIONS) }
+            return@SourceList
+        }
         item {
             Explanation("A source is a website or your own server, read through an extension you installed. Renkan asks it only when you browse it, open a chapter or check for new ones.")
         }
@@ -224,6 +227,8 @@ private fun SourceStanding.explanation(): String? = when (this) {
     SourceStanding.OffWithoutExtension -> "Off, and its extension isn't installed, or the repository it came from is off or removed. Under Extension repositories, turn its repository on or install the extension again. What you added from it stays."
     SourceStanding.ExtensionDamaged -> "The file of its extension is damaged or missing. Install the extension again under Extension repositories."
     SourceStanding.ExtensionUnreadable -> "Renkan couldn't read the file of its extension when it started. Restart Renkan, or install the extension again under Extension repositories."
+    SourceStanding.RuntimeUnsupported -> "Its extension uses the Keiyoushi Runtime, which Renkan can't run for reading yet. What you added from it stays."
+    SourceStanding.ExtensionsUnavailable -> "Renkan couldn't check its extensions when it started, so it uses none. Restart Renkan."
     is SourceStanding.OtherExtension -> "An extension from another repository or signer is installed. Renkan doesn't use it for this source until you say so."
 }
 
@@ -236,6 +241,8 @@ internal fun SourceStanding.noteInLibrary(name: String): String? = when (this) {
     SourceStanding.ExtensionMissing -> "The extension for $name isn't installed, or its repository is off or removed. See what to do under Sources."
     SourceStanding.ExtensionDamaged -> "The extension for $name is damaged or missing. See what to do under Sources."
     SourceStanding.ExtensionUnreadable -> "Renkan couldn't read the extension for $name. See what to do under Sources."
+    SourceStanding.RuntimeUnsupported -> "The extension for $name uses the Keiyoushi Runtime, which Renkan can't run for reading yet."
+    SourceStanding.ExtensionsUnavailable -> "Renkan couldn't check its extensions when it started, so it can't ask $name. Restart Renkan."
     is SourceStanding.OtherExtension -> "The installed extension isn't the one $name was set up with. Choose whether to use it under Sources."
 }
 
@@ -494,7 +501,7 @@ internal fun SourceSearchScreen(
     onPrefilledTaken: () -> Unit,
 ) {
     var text by rememberSaveable { mutableStateOf(found.query) }
-    val search = searching { sources.search(text) }
+    val search = searching { if (state.loaded) sources.search(text) }
     LaunchedEffect(prefilled) {
         if (prefilled != null) {
             text = prefilled
@@ -514,7 +521,8 @@ internal fun SourceSearchScreen(
                 keyboardActions = KeyboardActions(onSearch = { search() }),
             )
         }
-        item(key = "search") { Button(onClick = search, modifier = Modifier.repositoryContent(), enabled = text.isNotBlank()) { Text("Search") } }
+        item(key = "search") { Button(onClick = search, modifier = Modifier.repositoryContent(), enabled = state.loaded && text.isNotBlank()) { Text("Search") } }
+        if (!state.loaded) item(key = "checking") { Explanation(CHECKING_EXTENSIONS) }
         if (found.query.isNotEmpty() && found.sources.isEmpty()) {
             item(key = "none") {
                 Explanation(

@@ -260,18 +260,36 @@ class SourcesScreenTest {
             SourceStanding.ExtensionMissing to listOf("isn't installed", "turn its repository on"),
             SourceStanding.ExtensionDamaged to listOf("damaged or missing", "Install the extension again"),
             SourceStanding.ExtensionUnreadable to listOf("couldn't read", "Restart Renkan"),
+            SourceStanding.RuntimeUnsupported to listOf("uses the Keiyoushi Runtime, which Renkan can't run for reading yet"),
+            SourceStanding.ExtensionsUnavailable to listOf("couldn't check its extensions", "Restart Renkan"),
             SourceStanding.OffWithoutExtension to listOf("Off", "isn't installed", "turn its repository on"),
         )
         for ((standing, texts) in said) {
             test(SourcesState(loaded = true, sources = listOf(ready.copy(standing = standing)))) { sources ->
                 texts.forEach { onNodeWithText(it, substring = true).assertIsDisplayed() }
                 for (absent in listOf("Browse Home", "Search all sources", "Change key")) onAllNodesWithText(absent).assertCountEquals(0)
+                // Installing anything would not make reading with the Runtime work.
+                if (standing == SourceStanding.RuntimeUnsupported) for (word in listOf("nstall", "pdate", "epair")) onAllNodes(hasText("Runtime", substring = true) and hasText(word, substring = true)).assertCountEquals(0)
                 val off = standing == SourceStanding.OffWithoutExtension
                 onAllNodesWithText(if (off) "Turn off" else "Turn on").assertCountEquals(0)
                 onNodeWithText(if (off) "Turn on" else "Turn off").performClick()
                 assertEquals(listOf("enable s $off"), sources.calls)
             }
         }
+    }
+
+    @Test
+    fun nothingIsOfferedUntilTheExtensionsWereChecked() = test(SourcesState()) { sources ->
+        onNodeWithText("Checking the extensions on this device…").assertIsDisplayed()
+        onAllNodesWithText("Set up a source").assertCountEquals(0)
+        sources.state.value = SourcesState(loaded = true, sources = listOf(ready))
+        onAllNodesWithText("Checking the extensions on this device…").assertCountEquals(0)
+        onNodeWithText("Search all sources").performClick()
+        sources.state.value = SourcesState()
+        onNode(hasSetTextAction()).performTextInput("seed")
+        onNode(hasText("Search") and hasClickAction()).assertIsNotEnabled()
+        onNode(hasSetTextAction()).performImeAction()
+        assertFalse(sources.calls.any { "seed" in it }, sources.calls.toString())
     }
 
     @Test

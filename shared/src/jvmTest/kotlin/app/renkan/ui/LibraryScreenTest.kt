@@ -318,6 +318,13 @@ class LibraryScreenTest {
                 onNode(hasText("Ch. 42") and hasText("Pages not loaded")).assertIsDisplayed()
                 onAllNodes(hasText("Can't open the file", substring = true)).assertCountEquals(1)
             }
+            // Nothing under Sources would help with these.
+            for ((standing, text) in mapOf(SourceStanding.RuntimeUnsupported to "The extension for Komga uses the Keiyoushi Runtime", SourceStanding.ExtensionsUnavailable to "couldn't check its extensions")) {
+                sources.state.value = SourcesState(loaded = true, sources = listOf(ready.copy(standing = standing), ready.copy(id = work.sourceId!!)))
+                onNodeWithText(text, substring = true).assertIsDisplayed()
+                for (word in listOf("Sources.", "nstall", "pdate")) onAllNodes(hasText("for Komga uses", substring = true) and hasText(word, substring = true)).assertCountEquals(0)
+                onNode(hasText("Ch. 41") and hasText("3 pages", substring = true)).assertIsDisplayed()
+            }
             onNode(hasText("Ch. 41") and hasClickAction()).performClick()
             sources.state.value = SourcesState(loaded = true, sources = listOf(ready, ready.copy(id = work.sourceId!!)))
             onAllNodesWithText("Sources.", substring = true).assertCountEquals(0)

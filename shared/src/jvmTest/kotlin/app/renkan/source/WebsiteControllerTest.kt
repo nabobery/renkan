@@ -2,8 +2,10 @@ package app.renkan.source
 
 import app.renkan.activation.ActiveCode
 import app.renkan.activation.ActivePackages
+import app.renkan.activation.ExtensionStatus
 import app.renkan.activation.ExtensionsState
 import app.renkan.activation.PackageApproval
+import app.renkan.activation.Standing
 import app.renkan.catalog.CatalogDecoder
 import app.renkan.catalog.CatalogDecoding
 import app.renkan.catalog.CatalogFixtures
@@ -85,8 +87,9 @@ class WebsiteControllerTest {
         private val reading = PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE)), DesktopPageImaging())
         val library: LibraryController = LibraryController(root.resolve("library.db").toString(), PathDocuments(), NoPicker, NoGrants, scope, reading, gateway)
         @Volatile var signIn: suspend (List<SiteOrigin>) -> SiteCookies? = { null }
+        val installed = MutableStateFlow(ExtensionsState(loaded = true))
         val sources = SourceController(
-            library::openDatabase, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), MutableStateFlow(ExtensionsState()), scope,
+            library::openDatabase, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), installed, scope,
             siteSignIn = { _, sites -> signIn(sites) },
         )
 
@@ -103,6 +106,12 @@ class WebsiteControllerTest {
             // Says so itself to nobody, so any change publishes it.
             sources.setEnabled(SourceInstanceId("none"), true)
             notice()
+        }
+
+        /** Says what its controller found of the active version. */
+        suspend fun found(status: (ExtensionStatus) -> ExtensionStatus) {
+            val active = library.openDatabase().read { it.activation.record(packageName).active }
+            installed.value = ExtensionsState(loaded = true, extensions = listOf(status(ExtensionStatus(packageName, active = active))))
         }
 
         /** Asks for the website to be set up and returns why it was not, or null when it was. */
@@ -228,11 +237,26 @@ class WebsiteControllerTest {
     }
 
     @Test
+    fun setUpSaysThatTheFileCouldNotBeReadWhenRenkanStarted() = websiteTest {
+        setUp()
+        code = null
+        found { it.copy(standing = Standing.Unreadable) }
+        source { it.standing == SourceStanding.ExtensionUnreadable }
+        sources.setUpWebsite(sources.state.value.offers.first { it.sites != null }, setOf(site))
+        val refusal = notice()
+        assertTrue("Restart Renkan" in refusal && "damaged" !in refusal, refusal)
+    }
+
+    @Test
     fun sourceWhoseUpdateNeedsTheRuntimeSaysSoInsteadOfAskingForAnInstallation() = websiteTest {
         setUp()
         val started = runner.started.size
         code = SourceFixture.code(versionCode = 2, usesRuntime = true)
         library.openDatabase().write { it.approveSite(versionCode = 2) }
+        found { it.copy(activeUsesRuntime = true) }
+        source { it.standing == SourceStanding.RuntimeUnsupported }
+        assertEquals(started, runner.started.size)
+        // A request that comes anyway is still refused.
         sources.browse(source().id)
         val problem = until { it.browsing?.problem != null }.browsing!!.problem!!
         assertEquals(SourceProblem.RuntimeUnsupported, problem)

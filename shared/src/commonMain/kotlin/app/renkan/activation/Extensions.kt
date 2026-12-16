@@ -58,6 +58,8 @@ data class ExtensionStatus(
     val modules: List<RuntimeModule> = emptyList(),
     /** What the version tried last, or else [active], can expect of the Runtime, or null when it does not use one. */
     val runtime: RuntimeStatus? = null,
+    /** Whether [active] itself uses the Runtime, whatever was tried last. False for the Runtime. */
+    val activeUsesRuntime: Boolean = false,
 )
 
 enum class ExtensionStep { Downloading, Trying, Checking, Removing }

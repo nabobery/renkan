@@ -5,6 +5,7 @@ import app.renkan.activation.ActivePackages
 import app.renkan.activation.ExtensionStatus
 import app.renkan.activation.ExtensionsState
 import app.renkan.activation.PackageApproval
+import app.renkan.activation.RuntimeStatus
 import app.renkan.activation.Standing
 import app.renkan.catalog.RepositoriesState
 import app.renkan.discovery.PageStatus
@@ -17,6 +18,7 @@ import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
 import app.renkan.library.storage.LibraryWriter
+import app.renkan.library.storage.SourceInstanceId
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.RealImages
 import app.renkan.reader.RealImages.bandColor
@@ -29,6 +31,7 @@ import app.renkan.library.index.EncodedPngs
 import app.renkan.library.index.TestImages
 import app.renkan.library.index.TestWebps
 import app.renkan.source.SourceFixture.KOMGA
+import app.renkan.source.SourceFixture.addSource
 import app.renkan.source.SourceFixture.approveExtension
 import java.io.IOException
 import java.nio.file.Files
@@ -63,7 +66,7 @@ class SourceControllerTest {
         override suspend fun pickFolder(): LocalDocument? = null
     }
 
-    private class Fixture(val root: Path) {
+    private class Fixture(val root: Path, extensions: ExtensionsState) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val server = ScriptedServer().apply {
             titles = { _, page -> ListedTitles(listOf(ListedTitle("/s/$page", "Title $page")), hasMore = page < 2) }
@@ -77,6 +80,7 @@ class SourceControllerTest {
         @Volatile var beforeLibrary: suspend () -> Unit = {}
         @Volatile var code: ActiveCode? = SourceFixture.code()
         @Volatile var readable = true
+        @Volatile var libraryFails = false
 
         /** Runs once the file of the active version was checked. */
         @Volatile var whenChecked: suspend () -> Unit = {}
@@ -87,8 +91,8 @@ class SourceControllerTest {
             root.resolve("library.db").toString(), PathDocuments(), NoPicker, NoGrants, scope,
             reading, gateway,
         )
-        val installed = MutableStateFlow(ExtensionsState())
-        val sources = SourceController(library::openDatabase, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), installed, scope)
+        val installed = MutableStateFlow(extensions)
+        val sources = SourceController({ if (libraryFails) error("closed") else library.openDatabase() }, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), installed, scope)
 
         /** Says that the extensions changed, as their controller does. */
         fun extensionsChanged() {
@@ -116,12 +120,12 @@ class SourceControllerTest {
         }
     }
 
-    private fun sourcesTest(test: suspend Fixture.() -> Unit) {
+    private fun sourcesTest(extensions: ExtensionsState = ExtensionsState(loaded = true), test: suspend Fixture.() -> Unit) {
         val root = Files.createTempDirectory("renkan-sources").toRealPath()
         try {
             runBlocking {
                 withTimeout(60_000) {
-                    val fixture = Fixture(root)
+                    val fixture = Fixture(root, extensions)
                     try {
                         fixture.test()
                     } finally {
@@ -731,6 +735,98 @@ class SourceControllerTest {
         sources.search("again")
         assertEquals(emptyList(), found { it.query == "again" }.sources)
         stands(Standing.Usable, active, SourceStanding.Ready)
+    }
+
+    @Test
+    fun sourceWhoseActiveVersionNeedsTheRuntimeSaysSoBeforeItIsAsked() = sourcesTest {
+        server.cover = { TestImages.png(30, 40) }
+        val source = setUp()
+        assertNotNull(sources.cover(source.id, "/1"))
+        val started = runner.started.size
+        val status = ExtensionStatus(KOMGA, active = library.openDatabase().read { it.activation.record(KOMGA).active }!!)
+        suspend fun stands(status: ExtensionStatus, expected: SourceStanding) {
+            installed.value = ExtensionsState(loaded = true, extensions = listOf(status))
+            until { it.sources.single().standing == expected }
+        }
+
+        // What already runs may finish with a damaged file, so its covers still show.
+        stands(status.copy(standing = Standing.Damaged), SourceStanding.ExtensionDamaged)
+        assertNotNull(sources.cover(source.id, "/1"))
+
+        stands(status.copy(activeUsesRuntime = true), SourceStanding.RuntimeUnsupported)
+        assertNull(sources.cover(source.id, "/1"))
+        sources.browse(null)
+        sources.search("again")
+        assertEquals(emptyList(), found { it.query == "again" }.sources)
+        assertEquals(started, runner.started.size)
+
+        // A file that cannot be used comes first, and a key would not help.
+        stands(status.copy(activeUsesRuntime = true, standing = Standing.Damaged), SourceStanding.ExtensionDamaged)
+        secrets.kept.clear()
+        stands(status.copy(activeUsesRuntime = true), SourceStanding.RuntimeUnsupported)
+        sources.setEnabled(source.id, false)
+        until { it.sources.single().standing == SourceStanding.Off }
+        sources.setEnabled(source.id, true)
+        until { it.sources.single().standing == SourceStanding.RuntimeUnsupported }
+        secrets.kept[source.id] = "the-key"
+
+        // Only a rejected update needs it, or another version than the active one.
+        stands(status.copy(runtime = RuntimeStatus.Missing(emptyList())), SourceStanding.Ready)
+        stands(status.copy(activeUsesRuntime = true), SourceStanding.RuntimeUnsupported)
+        stands(status.copy(active = status.active!!.copy(digest = SourceFixture.digest(9)), activeUsesRuntime = true), SourceStanding.Ready)
+    }
+
+    @Test
+    fun sourcesAreShownOnlyOnceTheExtensionsWereChecked() = sourcesTest(ExtensionsState()) {
+        val source = library.openDatabase().addSource()
+        secrets.kept[source] = "key"
+        sources.setEnabled(SourceInstanceId("none"), true)
+        until { it.notice != null }
+        kotlinx.coroutines.delay(300)
+        assertEquals(false to emptyList<ConfiguredSource>(), sources.state.value.let { it.loaded to it.sources })
+        library { true }
+
+        installed.value = ExtensionsState(loaded = true)
+        assertEquals(SourceStanding.Ready, until { it.loaded }.sources.single().standing)
+    }
+
+    @Test
+    fun sourcesSayThatTheExtensionsCouldNotBeChecked() = sourcesTest(ExtensionsState()) {
+        val source = library.openDatabase().addSource()
+        secrets.kept[source] = "key"
+        code = null
+        installed.value = ExtensionsState(loaded = true, available = false)
+        val state = until { it.loaded }
+        assertEquals(SourceStanding.ExtensionsUnavailable, state.sources.single().standing)
+
+        sources.setUp(state.offers[1], "https://library.example", "the-key")
+        val refusal = until { it.notice != null || it.sources.size > 1 }.notice.orEmpty()
+        assertTrue("Restart Renkan" in refusal && "damaged" !in refusal, refusal)
+        assertEquals(setOf(source), secrets.kept.keys.toSet())
+    }
+
+    @Test
+    fun sourcesThatCannotBeReadSayWhatToDoInsteadOfLoadingForever() = sourcesTest(ExtensionsState()) {
+        libraryFails = true
+        installed.value = ExtensionsState(loaded = true, available = false)
+        assertTrue("Restart Renkan" in until { it.loaded }.notice.orEmpty())
+    }
+
+    @Test
+    fun setUpDoesNotBlameTheFileOfAnExtensionThatWasRemovedOrTurnedOffMeanwhile() = sourcesTest {
+        approve()
+        val offer = until { it.offers.isNotEmpty() }.offers[0]
+        code = null
+        for (change in listOf<(LibraryWriter) -> Unit>({ it.catalog.setRepositoryEnabled(it.catalog.repositories().single().id, false) }, { it.activation.remove(KOMGA) })) {
+            whenChecked = {
+                whenChecked = {}
+                library.openDatabase().write(change)
+            }
+            sources.setUp(offer, "https://library.example", "the-key")
+            val refusal = until { it.notice != null }.notice!!
+            assertTrue("changed meanwhile" in refusal, refusal)
+            library.openDatabase().write { it.catalog.setRepositoryEnabled(it.catalog.repositories().single().id, true) }
+        }
     }
 
     @Test

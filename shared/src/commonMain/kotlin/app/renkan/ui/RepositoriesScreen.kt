@@ -136,9 +136,11 @@ private fun LazyListScope.yourExtensions(state: ExtensionsState, extensions: Ext
     items(state.extensions, key = { "extension:${it.packageName}" }) { ExtensionCard(it, extensions, choices, Modifier.repositoryContent()) }
 }
 
+internal const val CHECKING_EXTENSIONS = "Checking the extensions on this device…"
+
 /** Why nothing can be installed yet, or null when it can. */
 internal fun ExtensionsState.unreadyExplanation(): String? = when {
-    !loaded -> "Checking the extensions on this device…"
+    !loaded -> CHECKING_EXTENSIONS
     !available -> "Renkan can't check the extensions on this device, so none can be installed or used until it restarts."
     else -> null
 }

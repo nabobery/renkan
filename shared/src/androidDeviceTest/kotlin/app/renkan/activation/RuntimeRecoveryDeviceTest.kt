@@ -12,8 +12,18 @@ import app.renkan.catalog.RepositoriesState
 import app.renkan.catalog.RepositoryFetcher
 import app.renkan.catalog.SourceCatalog
 import app.renkan.catalog.SourceId
+import app.renkan.library.LibraryController
+import app.renkan.library.access.ArchiveStaging
+import app.renkan.library.access.ChapterPicker
+import app.renkan.library.access.FolderChildren
+import app.renkan.library.access.GrantStore
+import app.renkan.library.access.LocalDocument
+import app.renkan.library.access.LocalDocuments
+import app.renkan.library.index.ChapterIndex
+import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.LibraryStaleStateException
+import app.renkan.library.storage.LibraryWriter
 import app.renkan.library.storage.RemoteAddOutcome
 import app.renkan.library.storage.RemoteChapterListing
 import app.renkan.library.storage.RemoteEditionListing
@@ -22,12 +32,25 @@ import app.renkan.library.storage.SourceConfiguration
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceLabels
 import app.renkan.library.storage.SourceOrigin
+import app.renkan.reader.AndroidPageImaging
+import app.renkan.reader.PageReading
+import app.renkan.reader.ReaderLimits
+import app.renkan.reader.ReaderResources
 import app.renkan.source.FixtureSource
+import app.renkan.source.SourceController
+import app.renkan.source.SourceFailure
+import app.renkan.source.SourceGateway
+import app.renkan.source.SourceProblem
+import app.renkan.source.SourceSecrets
+import app.renkan.source.SourceSessions
+import app.renkan.source.SourceStanding
+import app.renkan.source.SourcesState
 import eu.kanade.tachiyomi.source.Source
 import eu.kanade.tachiyomi.source.SourceFactory
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.security.MessageDigest
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.zip.ZipEntry
 import java.util.zip.ZipFile
 import java.util.zip.ZipOutputStream
@@ -53,7 +76,8 @@ import kotlinx.coroutines.withTimeout
  * Recovers the Runtime with the device's own database, files and isolated process.
  *
  * Its packages hold this test's code and no signature, so what an inspection would find of them is
- * scripted. Each version of the Runtime registers another module version, which says whose code ran.
+ * scripted, and so is what downloading them returns. Each version of the Runtime registers another
+ * module version, which says whose code ran.
  */
 class RuntimeRecoveryDeviceTest {
     private val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -65,10 +89,13 @@ class RuntimeRecoveryDeviceTest {
     private val key = Sha256("ab".repeat(32))
     private val runtime = RuntimePackage.NAME
     private val extension = "app.example.fixture"
+
+    /** An extension whose second version is the first one to use the Runtime. */
+    private val updated = "app.example.updated"
     private val code: Map<String, ByteArray> = ZipFile(context.packageCodePath).use { zip ->
         zip.entries().asSequence().filter { Regex("""classes\d*\.dex""").matches(it.name) }.associate { entry -> entry.name to zip.getInputStream(entry).use { it.readBytes() } }
     }
-    private val contents = listOf(runtime to 1L, runtime to 2L, extension to 1L).associateWith { (name, version) -> packed("$name $version") }
+    private val contents = listOf(runtime to 1L, runtime to 2L, extension to 1L, updated to 1L, updated to 2L).associateWith { (name, version) -> packed("$name $version") }
     private val digests = contents.mapValues { (_, bytes) -> MessageDigest.getInstance("SHA-256").apply { update(bytes) }.result() }
     private val listing = RemoteEditionListing("/series/1", "Seed", listOf(RemoteChapterListing("/1", "One", "1")))
     private val now = Instant.fromEpochSeconds(1)
@@ -96,11 +123,11 @@ class RuntimeRecoveryDeviceTest {
         val digest = digestOf(file)
         digests.entries.firstOrNull { it.value == digest }?.key?.let { (name, version) ->
             val entry = when {
-                name == extension -> FixtureSource::class.java
+                name != runtime -> FixtureSource::class.java
                 version == 1L -> FixtureRuntime::class.java
                 else -> NewerFixtureRuntime::class.java
             }
-            InspectedPackage(name, version, "1.6", setOf(key), digest, ContentWarning.Safe, listOf(entry.name), usesRuntime = name == extension)
+            InspectedPackage(name, version, "1.6", setOf(key), digest, ContentWarning.Safe, listOf(entry.name), usesRuntime = name == extension || name == updated && version == 2L)
         }
     }
 
@@ -132,7 +159,7 @@ class RuntimeRecoveryDeviceTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val transport = object : CatalogTransport {
             override suspend fun get(address: CatalogAddress, maxBytes: Int, publicOnly: Boolean): CatalogResponse =
-                CatalogResponse.Body(contents.getValue(runtime to address.text.substringAfterLast('/').toLong()))
+                address.text.split('/').takeLast(2).let { (name, version) -> CatalogResponse.Body(contents.getValue(name to version.toLong())) }
         }
         val isolated = IsolatedTrial(context)
         val extensions = ExtensionController(
@@ -176,14 +203,14 @@ class RuntimeRecoveryDeviceTest {
     }
 
     private fun listed(name: String, code: Long, source: Long) = CatalogPackage(
-        name = name, packageName = name, apkUrl = "https://fixture.example/$code", iconUrl = "", jarUrl = "", extensionLibrary = "1.6", versionCode = code,
+        name = name, packageName = name, apkUrl = "https://fixture.example/$name/$code", iconUrl = "", jarUrl = "", extensionLibrary = "1.6", versionCode = code,
         versionName = "1.6.$code", contentWarning = ContentWarning.Safe,
         sources = listOf(CatalogSource(SourceId(source), "Fixture", "en", "https://fixture.example", emptyList(), null)),
     )
 
-    private fun fileOf(code: Long) = File(packages, "${digests.getValue(runtime to code).hex}.apk")
+    private fun fileOf(code: Long, name: String = runtime) = File(packages, "${digests.getValue(name to code).hex}.apk")
 
-    private fun damage(code: Long) = fileOf(code).run {
+    private fun damage(code: Long, name: String = runtime) = fileOf(code, name).run {
         assertTrue(setWritable(true))
         writeText("damaged")
     }
@@ -260,6 +287,105 @@ class RuntimeRecoveryDeviceTest {
             assertEquals(kept, record())
             assertEquals(before, ticket(source))
             assertEquals(4, moduleBesideTheExtension())
+        }
+    }
+
+    /** The sources as the app shows them, over the database and extensions of one run. [starts] counts how often one was about to start. */
+    private inner class Shown(val sources: SourceController, val starts: AtomicInteger) {
+        suspend fun until(condition: (SourcesState) -> Boolean): SourcesState = withTimeout(60.seconds) { sources.state.first(condition) }
+        suspend fun standing(expected: SourceStanding) = until { it.sources.singleOrNull()?.standing == expected }.sources.single()
+
+        /** Why browsing [source] lists nothing, since no source gets to run here. */
+        suspend fun problem(source: SourceInstanceId): SourceProblem? {
+            sources.browse(source)
+            return until { it.browsing?.problem != null }.browsing?.problem.also { sources.browse(null) }
+        }
+    }
+
+    private suspend fun App.shown(body: suspend Shown.() -> Unit) {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val starts = AtomicInteger()
+        val secrets = object : SourceSecrets {
+            override suspend fun read(id: SourceInstanceId): String? = null
+            override suspend fun write(id: SourceInstanceId, secret: String) = Unit
+            override suspend fun delete(id: SourceInstanceId) = Unit
+        }
+        val sessions = SourceSessions({ starts.incrementAndGet(); throw SourceFailure(SourceProblem.Unreachable) }, scope)
+        val gateway = SourceGateway({ db }, sessions, { extensions }, secrets)
+        val reading = PageReading(ReaderResources(ReaderLimits.Android, ArchiveStaging(File(root, "pages").toPath(), 1)), AndroidPageImaging())
+        // Opens chapters and refreshes editions, which nothing here does, so it has a database of its own.
+        val library = LibraryController(File(root, "unused.db").path, NoDocuments, NoDocuments, NoDocuments, scope)
+        val sources = SourceController({ db }, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), extensions.state, scope)
+        try {
+            Shown(sources, starts).body()
+        } finally {
+            sources.close()
+            library.close()
+            scope.cancel()
+        }
+    }
+
+    private object NoDocuments : LocalDocuments, ChapterPicker, GrantStore {
+        override suspend fun children(folder: LocalDocument, limit: Int): FolderChildren = error("unused")
+        override suspend fun index(document: LocalDocument, indexer: LocalChapterIndexer): ChapterIndex = error("unused")
+        override suspend fun locate(reference: String, grant: String?, isFolder: Boolean): LocalDocument? = null
+        override suspend fun pickArchive(): LocalDocument? = null
+        override suspend fun pickFolder(): LocalDocument? = null
+        override fun held(): Set<String> = emptySet()
+        override fun release(grant: String) = Unit
+    }
+
+    private fun LibraryWriter.publish(repository: RepositoryId, code: Long) =
+        catalog.activateCatalog(catalog.beginRefresh(repository), SourceCatalog(CatalogRepository("Fixture", "", key.hex, "", null, null), listOf(listed(updated, code, FixtureSource.ID)), null), now)
+
+    @Test
+    fun aSourceSaysThatItsUpdatedExtensionNeedsTheRuntimeUntilTheVersionBeforeIsBack() {
+        val (repository, source) = runBlocking {
+            contents.filterKeys { it.first == updated }.values.forEach { bytes -> files().add { bytes.inputStream() } }
+            withDatabase { db ->
+                db.write { writer ->
+                    val repository = writer.catalog.addRepository("https://fixture.example/index.pb")
+                    writer.publish(repository, 1)
+                    writer.activation.startProbe(version(repository, updated, 1), snapshot = 1)
+                    writer.activation.activate(version(repository, updated, 1))
+                    repository to writer.remote.addSource(SourceConfiguration(updated, SourceId(FixtureSource.ID)), SourceOrigin(repository, key), SourceLabels("Fixture", "en"))
+                }
+            }
+        }
+        app {
+            shown {
+                standing(SourceStanding.Ready)
+                assertEquals(SourceProblem.Unreachable, problem(source))
+                assertEquals(1, starts.get())
+
+                db.write { it.publish(repository, 2) }
+                extensions.install(repository, updated)
+                assertEquals(null, status(updated) { it.step == null && (it.active?.versionCode == 2L || it.problem != null) }.problem)
+                assertEquals(1, ran)
+                assertEquals(source, standing(SourceStanding.RuntimeUnsupported).id)
+                assertEquals(1, starts.get())
+                assertEquals(SourceProblem.RuntimeUnsupported, problem(source))
+                assertEquals(1, starts.get())
+            }
+        }
+        ran = 0
+        app {
+            shown {
+                assertEquals(listOf(source to SourceStanding.RuntimeUnsupported), until { it.loaded }.sources.map { it.id to it.standing })
+                assertEquals(0, starts.get())
+                assertEquals(0, ran)
+            }
+        }
+        damage(2, updated)
+        app {
+            val status = status(updated) { true }
+            assertEquals(version(repository, updated, 1), status.active)
+            assertEquals(ExtensionProblem.Restored(2), status.problem)
+            shown {
+                assertEquals(listOf(source to SourceStanding.Ready), until { it.loaded }.sources.map { it.id to it.standing })
+                assertEquals(SourceProblem.Unreachable, problem(source))
+                assertEquals(1, starts.get())
+            }
         }
     }
 

@@ -154,7 +154,7 @@ class ExtensionControlsTest {
             click("Install again")
             // An older version than the damaged one would be refused.
             extensions.show(ExtensionStatus("app.Alpha", active = version(22), standing = Standing.Damaged))
-            waitForIdle()
+            assertShown("lists only an older version. To use that one, remove this extension first")
             assertAbsent("Install again")
             extensions.show(ExtensionStatus("app.Alpha", active = version(21), standing = Standing.Unreadable))
             assertShown("Restart Renkan, or install it again")

@@ -115,7 +115,11 @@ interface Sources {
     fun dismissNotice()
 }
 
-/** [offers] are the sources of installed extensions that Renkan knows how to set up. [notice] says why the last change failed. */
+/**
+ * [loaded] is false until the extensions were checked, since nothing says before whether a source can
+ * be asked. [offers] are the sources of installed extensions that Renkan knows how to set up. [notice]
+ * says why the last change failed.
+ */
 data class SourcesState(
     val loaded: Boolean = false,
     val sources: List<ConfiguredSource> = emptyList(),
@@ -171,6 +175,12 @@ sealed interface SourceStanding {
 
     /** The file of its extension could not be read when Renkan started, and is looked at again when it next starts. */
     data object ExtensionUnreadable : SourceStanding
+
+    /** Its extension uses the Keiyoushi Runtime, beside which no source runs yet. */
+    data object RuntimeUnsupported : SourceStanding
+
+    /** Renkan could not check the extensions when it started, so it uses none. */
+    data object ExtensionsUnavailable : SourceStanding
 
     /** An extension of the same name is installed from [origin] at [address], not from [before]. */
     data class OtherExtension(val origin: SourceOrigin, val address: String, val before: String) : SourceStanding

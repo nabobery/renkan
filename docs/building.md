@@ -241,7 +241,7 @@ Offline reading is not available yet.
 ### What website sources cannot do
 
 - A source that shows pages in a web view of its own, solves a website's automated check, or needs the QuickJs library fails with a message. So does one that keeps data of its own with a chapter.
-- Extensions that use the Keiyoushi Runtime can be installed but not set up. A source whose extension starts to use it with an update stops working, and says why.
+- Extensions that use the Keiyoushi Runtime can be installed but not set up. A source whose extension starts to use it with an update stops working. **Sources** and the library say why, before anything is asked of it.
 - The settings of an extension are not shown and keep their defaults.
 
 To try a source without a public server, use the `fixture` build described above. It accepts `http://` addresses on the device itself for sources too. Forward the server's port with `adb reverse`.

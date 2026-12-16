@@ -122,6 +122,9 @@ class ExtensionController internal constructor(
 
     /** What could not be read at the start. Only another start or installation looks again. */
     private var unreadable = emptySet<Sha256>()
+
+    /** How often a file was installed or tried again, so a failed read that began before does not count against it. */
+    private var repairs = 0
     private val tasks = HashMap<String, Task>()
     private val asked = HashMap<String, Asked>()
     private val problems = HashMap<String, ExtensionProblem>()
@@ -221,16 +224,21 @@ class ExtensionController internal constructor(
     override suspend fun code(packageName: String, digest: Sha256): ActiveCode? {
         state.first { it.loaded }
         fun isUsable() = synchronized(lock) { ready && records[packageName]?.active?.let { it.digest == digest && it.standing() == Standing.Usable } == true }
+        val repairsBefore = synchronized(lock) { repairs }
         if (!isUsable()) return null
         val file = files.find(digest)
         val inspected = file?.let { inspector.inspect(it) }
         if (file == null || inspected == null) {
             synchronized(lock) {
-                damaged = damaged + digest
-                render()
+                if (repairs == repairsBefore) {
+                    damaged = damaged + digest
+                    render()
+                }
             }
             return null
         }
+        // Known already, unless the file could not be inspected when Renkan started.
+        if (inspected.usesRuntime) synchronized(lock) { if (usingRuntime.add(digest)) render() }
         return ActiveCode(PackageCode(file, inspected.entryClasses), inspected.usesRuntime).takeIf { isUsable() }
     }
 
@@ -359,6 +367,7 @@ class ExtensionController internal constructor(
             synchronized(lock) {
                 damaged = damaged - approval.digest
                 unreadable = unreadable - approval.digest
+                repairs++
             }
             probe(task, approval, checked.candidate.inspected, file, checked.candidate.listed, checked.snapshot) {
                 it.activation.activate(approval)
@@ -561,6 +570,7 @@ class ExtensionController internal constructor(
                     runtime = (failed[name] ?: active?.digest)?.takeIf { it in usingRuntime && name != RuntimePackage.NAME }?.let(::runtimeFor)
                         // Only the active version can be checked again.
                         ?.takeUnless { it == RuntimeStatus.NotTried && failed[name] != null && failed[name] != active?.digest },
+                    activeUsesRuntime = active != null && active.digest in usingRuntime && name != RuntimePackage.NAME,
                 )
             },
         )

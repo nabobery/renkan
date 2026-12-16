@@ -78,6 +78,9 @@ internal fun ExtensionControls(
     status?.active?.let { active ->
         Text("Installed: version code ${active.versionCode}", style = MaterialTheme.typography.bodyMedium)
         status.standing.explanation()?.let { ErrorText(it) }
+        if ((status.standing == Standing.Damaged || status.standing == Standing.Unreadable) && offer != null && offer.second.versionCode < active.versionCode) {
+            Text("This repository lists only an older version. To use that one, remove this extension first and then install it.", style = MaterialTheme.typography.bodyMedium)
+        }
         if (packageName == RuntimePackage.NAME) {
             if (status.modules.isNotEmpty()) Text("Modules: ${status.modules.joinToString { "${it.name} ${it.api}" }}", style = MaterialTheme.typography.bodyMedium)
         } else {
