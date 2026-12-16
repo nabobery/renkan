@@ -36,6 +36,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -270,7 +271,8 @@ class SourceControllerTest {
         }
         sources.search("seed")
         withTimeout(20_000) { asked.await() }
-        val (done, waiting) = sources.found.value.sources.partition { it.status == PageStatus.Complete }
+        // The other source can be asked before what the first one found is shown.
+        val (done, waiting) = found { state -> state.sources.any { it.status == PageStatus.Complete } }.sources.partition { it.status == PageStatus.Complete }
         val found = done.single()
 
         sources.openFound(found.source, found.entries.single())
@@ -526,8 +528,9 @@ class SourceControllerTest {
         }
         val first = List(2) { scope.async { sources.cover(source.id, "/$it") } }
         withTimeout(20_000) { both.await() }
-        val waiting = scope.async { sources.cover(source.id, "/waiting") }
-        kotlinx.coroutines.delay(300)
+        // Accepted once this returns, with no turn left for it.
+        val waiting = scope.async(start = CoroutineStart.UNDISPATCHED) { sources.cover(source.id, "/waiting") }
+        assertFalse(waiting.isCompleted)
         sources.changeKey(source.id, "another-key")
         go.complete(Unit)
         withTimeout(20_000) { (first + waiting).forEach { assertNull(it.await()) } }

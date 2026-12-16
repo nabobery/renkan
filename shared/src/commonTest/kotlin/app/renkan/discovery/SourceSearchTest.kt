@@ -404,6 +404,7 @@ class SourceSearchTest {
             val state = search.state.first { state -> state.sources.all { it.status == PageStatus.Complete } }
 
             assertEquals("last", state.query)
+            assertEquals(listOf(HOME, WORK), state.sources.map { it.source })
             state.sources.forEach { results ->
                 assertEquals((1..3).map { "${results.source.id} last $it" }, results.entries.map { it.key })
             }

@@ -44,7 +44,7 @@ Tests in `shared/src/androidDeviceTest` need a connected device or emulator. The
 ./gradlew :shared:connectedAndroidDeviceTest
 ```
 
-`PublishedExtensionTest` there also reads from a real server through a published Komga extension, and does nothing without its arguments. The server must have exactly one title, with `Standard` in its name and five chapters, for each of two accounts. Copy the package to the device, forward the port, build and install the tests, and start them with the instrumentation runner:
+`PublishedExtensionTest` there also reads from a real server through a published Komga extension, and does nothing without its arguments. The server must have exactly one title for each of two accounts, with `Standard` in its name, the status ongoing and five chapters. Copy the package to the device, forward the port, build and install the tests, and start them with the instrumentation runner:
 
 ```sh
 adb push komga.apk /data/local/tmp/komga.apk
