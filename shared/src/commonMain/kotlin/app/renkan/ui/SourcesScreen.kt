@@ -296,10 +296,7 @@ internal fun SourceBrowseScreen(
                         TextButton(onClick = { filtering = true }) { Text(if (browsing.filters.isEmpty()) "Filters" else "Filters (${browsing.filters.size})") }
                     }
                 }
-                browsing.offersProblem?.let {
-                    Text("The filters couldn't be loaded. ${it.explanation()}", color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                    TextButton(onClick = sources::loadFilters) { Text("Load the filters again") }
-                }
+                browsing.offersProblem?.let { FiltersProblem(it, sources) }
                 SavedSearches(browsing, shown, sources, onSave = { naming = true }) {
                     search = it.text
                     sources.list(it)
@@ -539,7 +536,13 @@ private fun FoundEnd(results: SourceResults<SearchedSource, ListedTitle>, name: 
 }
 
 @Composable
-private fun Asking() {
+internal fun FiltersProblem(problem: SourceProblem, sources: Sources) {
+    Text("The filters couldn't be loaded. ${problem.explanation()}", color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+    TextButton(onClick = sources::loadFilters) { Text("Load the filters again") }
+}
+
+@Composable
+internal fun Asking() {
     Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
         CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
         Spacer(Modifier.size(12.dp))
