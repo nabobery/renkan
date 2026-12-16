@@ -840,6 +840,20 @@ class SourceControllerTest {
         libraryFails = true
         installed.value = ExtensionsState(loaded = true, available = false)
         assertTrue("Restart Renkan" in until { it.loaded }.notice.orEmpty())
+        sources.dismissNotice()
+        assertEquals(SourcesState(loaded = true, available = false), sources.state.value)
+    }
+
+    @Test
+    fun sourcesThatCannotBeReadLeaveTheExtensionsThatWereCheckedAvailable() = sourcesTest(ExtensionsState()) {
+        libraryFails = true
+        installed.value = ExtensionsState(loaded = true)
+        assertTrue("Restart Renkan" in until { it.loaded }.notice.orEmpty())
+        sources.dismissNotice()
+        assertEquals(SourcesState(loaded = true), sources.state.value)
+        libraryFails = false
+        approve()
+        assertEquals(setOf(KOMGA), until { it.offers.isNotEmpty() }.offers.map { it.packageName }.toSet())
     }
 
     @Test

@@ -655,7 +655,7 @@ class SourceController(
         } catch (_: Exception) {
             synchronized(lock) {
                 // What is shown stays. Before anything is, waiting longer would not help.
-                mutableState.update { if (it.loaded) it else it.copy(loaded = true, notice = "Renkan couldn't read its sources. Restart Renkan.") }
+                mutableState.update { if (it.loaded) it else it.copy(loaded = true, available = known.available, notice = "Renkan couldn't read its sources. Restart Renkan.") }
             }
             return@withLock
         }
