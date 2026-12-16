@@ -174,7 +174,7 @@ Each pull request and each push to `main` run these workflows:
 
 | Workflow | Runner | Checks | Runs when these change |
 | --- | --- | --- | --- |
-| CI | Linux | Shared tests on the JVM and the Android host, the Android debug APK and the desktop JAR | Anything |
+| CI | Linux | Shared tests on the JVM and the Android host, Android lint for `shared` and `androidApp`, the Android debug APK, the desktop JAR, and the paths and names used in the CodeRabbit documents | Anything |
 | Apple | macOS | Shared tests on an iOS simulator, a simulator build of the iOS app and a launch check | `shared`, `iosApp`, Gradle files or the workflow |
 | Windows | Windows | Shared JVM tests, the MSI package, installation and a launch check of the installed app | `shared`, `desktopApp`, Gradle files or the workflow |
 
