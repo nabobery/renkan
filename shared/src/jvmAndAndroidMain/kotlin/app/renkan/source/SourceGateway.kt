@@ -29,11 +29,16 @@ import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import kotlin.time.Clock
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 
-/** A title's chapters as [ticket]'s source listed them, ready to be stored while that permission lasts. */
-class TitleListing internal constructor(val ticket: SourceTicket, val listing: RemoteEditionListing)
+/**
+ * A title's chapters as [ticket]'s source listed them, ready to be stored while that permission lasts
+ * and the source keeps its [account].
+ */
+class TitleListing internal constructor(val ticket: SourceTicket, val listing: RemoteEditionListing, internal val account: Int)
 
 /** The library has another edition titled [title], which may be the same one from elsewhere. */
 class SameTitleException(val title: String) : Exception("The library has another edition with this title.")
@@ -54,6 +59,14 @@ class SourceGateway(
     private val secrets: SourceSecrets,
     private val limits: ChapterIndexLimits = ChapterIndexLimits(),
 ) : RemoteChapters {
+    /**
+     * Held while a source gets another account, until the one before can answer nothing more, and while
+     * storing what an account listed. So that is stored before such a change begins, or not at all.
+     */
+    private val accounts = Mutex()
+
+    /** How often each source got another account, or may have. Guarded by [accounts]. */
+    private val accountChanges = HashMap<SourceInstanceId, Int>()
 
     /**
      * Part [page] of what [source] lists for [query], counted from 1. Stores nothing. A source that
@@ -72,11 +85,11 @@ class SourceGateway(
      * returns that chapter. Does nothing to an edition stored before, unless it lacks the chapter.
      */
     suspend fun keepForReading(title: TitleListing, chapterKey: String): ChapterId {
-        val editionId = store { it.remote.keepForReading(title.ticket, title.listing, Clock.System.now()) }
+        val editionId = storeListed(title) { it.remote.keepForReading(title.ticket, title.listing, Clock.System.now()) }
         load { it.chapter(editionId, chapterKey) }?.let { return it }
         val opening = store { it.remote.beginOpening(editionId) }
         val fresh = listing(opening.source.sourceId, ListedTitle(title.listing.seriesKey, title.listing.seriesTitle), opening.source)
-        store { it.remote.refreshEdition(opening, fresh.listing, Clock.System.now()) }
+        storeListed(fresh) { it.remote.refreshEdition(opening, fresh.listing, Clock.System.now()) }
         return load { it.chapter(editionId, chapterKey) } ?: throw SourceFailure(SourceProblem.NotFound)
     }
 
@@ -85,7 +98,7 @@ class SourceGateway(
      *
      * @throws SameTitleException unless [allowSameTitle], when another edition there has its title.
      */
-    suspend fun add(title: TitleListing, allowSameTitle: Boolean): RemoteAddResult = store { writer ->
+    suspend fun add(title: TitleListing, allowSameTitle: Boolean): RemoteAddResult = storeListed(title) { writer ->
         val others = writer.remote.editionsTitled(title.listing.seriesTitle)
         val added = writer.remote.addEdition(title.ticket, title.listing, Clock.System.now())
         if (!allowSameTitle && others.any { it != added.editionId }) throw SameTitleException(title.listing.seriesTitle)
@@ -100,7 +113,7 @@ class SourceGateway(
             ListedTitle(key, reader.seriesTitle(editionId))
         }
         val fresh = listing(ticket.source.sourceId, title, ticket.source)
-        return store { writer ->
+        return storeListed(fresh) { writer ->
             val known = writer.remote.remoteChapters(editionId).size
             writer.remote.refreshEdition(ticket, fresh.listing, Clock.System.now())
             writer.remote.remoteChapters(editionId).size - known
@@ -135,11 +148,24 @@ class SourceGateway(
         }
     }
 
-    /** Keeps [secret] for [source] and lets no running source go on with the one before. */
-    suspend fun changeSecret(source: SourceInstanceId, secret: String) {
-        secrets.write(source, secret)
-        sessions.end { (it as SourceTicket).sourceId == source }
+    /** Keeps [secret] for [source] and lets nothing go on with the one before. */
+    suspend fun changeSecret(source: SourceInstanceId, secret: String) = changingAccount(source) { secrets.write(source, secret) }
+
+    /**
+     * Runs [change], then ends [source], so nothing the account before listed is stored any more. Also
+     * when [change] fails, because part of it may have been stored.
+     */
+    private suspend fun changingAccount(source: SourceInstanceId, change: suspend () -> Unit) = accounts.withLock {
+        accountChanges[source] = accountOf(source) + 1
+        try {
+            change()
+        } finally {
+            withContext(NonCancellable) { sessions.end { (it as SourceTicket).sourceId == source } }
+        }
     }
+
+    /** Called while holding [accounts]. */
+    private fun accountOf(source: SourceInstanceId): Int = accountChanges[source] ?: 0
 
     /**
      * The pages of one opening of a chapter. The source is asked where they are once, when the first
@@ -195,6 +221,7 @@ class SourceGateway(
     private class Answer<T>(val ticket: SourceTicket, val value: T)
 
     private suspend fun listing(source: SourceInstanceId, title: ListedTitle, permission: SourceTicket?): TitleListing {
+        val account = accounts.withLock { accountOf(source) }
         val answer = ask(source, permission) { it.chapters(title) }
         val listing = try {
             RemoteEditionListing(
@@ -207,7 +234,7 @@ class SourceGateway(
         } catch (failure: IllegalArgumentException) {
             throw SourceFailure(SourceProblem.Failed, failure.message, failure)
         }
-        return TitleListing(answer.ticket, listing)
+        return TitleListing(answer.ticket, listing, account)
     }
 
     /** Asks [source] once, under [permission] if given, and returns the answer unless that ended meanwhile. */
@@ -248,6 +275,12 @@ class SourceGateway(
     private suspend fun <T> load(read: (LibraryReader) -> T): T = permitted { database().read(read) }
 
     private suspend fun <T> store(write: (LibraryWriter) -> T): T = permitted { database().write(write) }
+
+    /** Stores [listed] with [write], unless its source got another account since it was asked. */
+    private suspend fun <T> storeListed(listed: TitleListing, write: (LibraryWriter) -> T): T = accounts.withLock {
+        if (accountOf(listed.ticket.sourceId) != listed.account) throw SourceFailure(SourceProblem.Unavailable)
+        store(write)
+    }
 
     private inline fun <T> permitted(block: () -> T): T = try {
         block()
