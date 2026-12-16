@@ -19,6 +19,9 @@ import java.net.ServerSocket
 import java.net.Socket
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -32,7 +35,9 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -253,6 +258,41 @@ class IsolatedSourcesTest {
             }
             deadlines.pass(GIVEN_UP)
             assertEquals("ok", source.say("/plain"))
+        }
+    }
+
+    @Test
+    fun imageWhoseCallerIsCancelledBeforeItIsHandedOverEndsWithIt() {
+        val deadlines = Deadlines()
+        val caller = Executors.newSingleThreadExecutor()
+        try {
+            running(IsolatedSources(context, allowLoopbackHttp = true, imageDeadline = { deadlines.await() })) { source ->
+                val handedOver = AtomicBoolean()
+                val arrived = CountDownLatch(1)
+                val waiting = CompletableDeferred<Unit>()
+                val asking = launch(caller.asCoroutineDispatcher()) {
+                    launch(start = CoroutineStart.UNDISPATCHED) {
+                        source.image(SourcePage(0, "", "http://127.0.0.1:${server.localPort}/large"))
+                        handedOver.set(true)
+                    }
+                    // Holds the thread that the image would be handed over on.
+                    waiting.complete(Unit)
+                    arrived.await()
+                }
+                try {
+                    waiting.await()
+                    deadlines.set.receive()
+                    asking.cancel()
+                } finally {
+                    arrived.countDown()
+                }
+                asking.join()
+                assertFalse(handedOver.get())
+                deadlines.pass(1)
+                assertEquals("ok", source.say("/plain"))
+            }
+        } finally {
+            caller.shutdown()
         }
     }
 
