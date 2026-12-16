@@ -32,6 +32,15 @@ internal object SourceFixture {
     /** Adds a repository that lists [packageName] with [sourceIds], and approves its version [versionCode]. */
     fun LibraryWriter.approveExtension(packageName: String = KOMGA, versionCode: Long = 1, address: String = "https://$packageName.example/index.pb"): SourceOrigin {
         activation.record(packageName).active?.takeIf { it.versionCode == versionCode }?.let { return SourceOrigin(it.repositoryId!!, it.signer) }
+        val id = listExtension(packageName, versionCode, address)
+        val version = PackageApproval(id, packageName, signer, versionCode, digest(versionCode))
+        activation.startProbe(version, checkNotNull(catalog.repository(id)).snapshot)
+        activation.activate(version)
+        return SourceOrigin(id, signer)
+    }
+
+    /** Adds the repository at [address] if needed, and makes version [versionCode] of [packageName] the one it lists. */
+    fun LibraryWriter.listExtension(packageName: String = KOMGA, versionCode: Long, address: String = "https://$packageName.example/index.pb"): RepositoryId {
         val id: RepositoryId = catalog.repositories().firstOrNull { it.address == address }?.id ?: catalog.addRepository(address)
         val listed = CatalogFixtures.extension(
             packageName,
@@ -40,10 +49,7 @@ internal object SourceFixture {
         )
         val index = CatalogFixtures.store(listOf(listed), signingKey = signer.hex)
         catalog.activateCatalog(catalog.beginRefresh(id), assertIs<CatalogDecoding.Decoded>(CatalogDecoder.decode(index)).catalog, Instant.fromEpochSeconds(1))
-        val version = PackageApproval(id, packageName, signer, versionCode, digest(versionCode))
-        activation.startProbe(version, checkNotNull(catalog.repository(id)).snapshot)
-        activation.activate(version)
-        return SourceOrigin(id, signer)
+        return id
     }
 
     suspend fun LibraryDatabase.addSource(source: SourceId = sourceIds[0], packageName: String = KOMGA): SourceInstanceId = write { writer ->
@@ -57,9 +63,13 @@ internal object SourceFixture {
 internal class FakeSecrets : SourceSecrets {
     val kept = ConcurrentHashMap<SourceInstanceId, String>()
 
+    /** Runs before a secret is kept. One that throws fails the write. */
+    @Volatile var keeping: suspend () -> Unit = {}
+
     override suspend fun read(id: SourceInstanceId): String? = kept[id]
 
     override suspend fun write(id: SourceInstanceId, secret: String) {
+        keeping()
         kept[id] = secret
     }
 }

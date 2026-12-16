@@ -125,8 +125,9 @@ class ReaderLibraryActions(
  * on the outer thirds, a swipe, a notch of the mouse wheel, Page Up, Page Down, Space, and the arrow
  * keys the way the pages are read; turning past either end opens the neighbouring chapter. The
  * back button or Escape returns to the library. Problems with the chapter, wherever its pages are,
- * offer what can be done about them, with [library] for the actions the library takes. The pages
- * keep the keyboard after every button, menu and dialog.
+ * offer what can be done about them, with [library] for the actions the library takes. The end of a
+ * chapter that does not count as read by itself offers **Mark as read** over the pages until the
+ * person dismisses it or leaves the end. The pages keep the keyboard after every button, menu and dialog.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -188,6 +189,22 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
                 verticalArrangement = Arrangement.spacedBy(8.dp),
             ) {
                 shown?.problem?.let { Problem(it, retry, library) }
+                if (shown?.offersReadMark == true) {
+                    // Forgotten with the offer, so the next one is shown again.
+                    var dismissed by remember { mutableStateOf(false) }
+                    if (!dismissed) {
+                        ReadMarkOffer(
+                            onMarkRead = {
+                                reader.markRead()
+                                focus.requestFocus()
+                            },
+                            onDismiss = {
+                                dismissed = true
+                                focus.requestFocus()
+                            },
+                        )
+                    }
+                }
                 shown?.notice?.let { Bar { Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }
                 library?.activity?.let { activity ->
                     Bar {
@@ -227,6 +244,24 @@ private fun Actions(actions: Set<ReaderAction>, retry: () -> Unit, library: Read
         }
         if (library != null && ReaderAction.Relink in actions) {
             TextButton(onClick = library.onRelink, enabled = library.enabled) { Text("Relink", color = if (library.enabled) color else color.copy(alpha = 0.5f)) }
+        }
+    }
+}
+
+/** Says why a chapter read to its end still counts as unread, with a button that marks it read and one that uncovers the page. */
+@Composable
+private fun ReadMarkOffer(onMarkRead: () -> Unit, onDismiss: () -> Unit) {
+    Bar {
+        Column {
+            Text(
+                "Not every page was read in this visit, so this chapter stays unread.",
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = onMarkRead) { Text("Mark as read", color = MaterialTheme.colorScheme.inversePrimary) }
+                TextButton(onClick = onDismiss) { Text("Not now", color = MaterialTheme.colorScheme.inversePrimary) }
+            }
         }
     }
 }

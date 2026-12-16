@@ -15,6 +15,9 @@ internal class ScriptedServer {
     @Volatile var chapters: suspend (ListedTitle) -> ListedChapters = { ListedChapters(it.title, emptyList()) }
     @Volatile var pages: suspend (ListedChapter) -> List<SourcePage> = { emptyList() }
     @Volatile var image: suspend (SourcePage) -> ByteArray = { ByteArray(0) }
+
+    /** Runs while a source ends, when it answers nothing more. */
+    @Volatile var ending: suspend () -> Unit = {}
 }
 
 /** Runs scripted sources in place of isolated ones and fails when two run at once. */
@@ -50,6 +53,7 @@ internal class FakeRunner(private val server: (SourceStart) -> ScriptedServer = 
 
         override suspend fun end() {
             check(ending.complete(Unit)) { "The source was ended twice." }
+            server.ending()
         }
     }
 }

@@ -43,6 +43,7 @@ Android reuses one process for an isolated service, so two sources, or a source 
 - Compare every later image with that digest. The first digest is a point of comparison. It does not prove that the server sent the right page, or that this device can draw it: as with an archive, an image can pass the checks and still fail to decode. Should the server replace such an image, **Use new pages** accepts the new one.
 - When an image or the number of pages differs, show nothing of it and say so. Only the person can choose **Use new pages**, which appends a revision and starts the chapter again from its first page.
 - Open a known chapter without asking the source, so its place, marks and number of pages are there offline. Images are not kept, so each page then says why it cannot be shown and can be tried again.
+- Ask for the pages around the view and for those the person retries, and for no others. [ADR 0006](0006-reading-progress-generations-and-completion.md) says how such a chapter is completed or marked read.
 - Use one permission, as ADR 0011 describes it, for all of one opening. Turning the source off or replacing its extension ends it, and the chapter must be opened again.
 
 ## Consequences
