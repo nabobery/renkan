@@ -339,7 +339,11 @@ class ExtensionController internal constructor(
             val file = files.find(active.digest)
             if (inspected == null || file == null) return update(task) { damaged = damaged + active.digest }
             val repositoryId = checkNotNull(active.repositoryId)
-            val (snapshot, catalog) = database().read { it.catalog.repository(repositoryId)?.snapshot to it.catalog.catalog(repositoryId) }
+            val (snapshot, catalog) = database().read {
+                // What is shown can be older, when it could not be read again after an update.
+                if (it.activation.record(active.packageName).active != active) throw LibraryStaleStateException("Another version became active meanwhile.")
+                it.catalog.repository(repositoryId)?.snapshot to it.catalog.catalog(repositoryId)
+            }
             val listed = catalog?.packages?.firstOrNull { it.packageName == active.packageName && it.versionCode == active.versionCode }
             probe(task, active, inspected, file, listed, snapshot ?: throw LibraryStaleStateException("The repository was removed.")) {}
         }

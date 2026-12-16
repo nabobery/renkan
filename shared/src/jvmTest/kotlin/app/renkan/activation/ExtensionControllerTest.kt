@@ -963,15 +963,42 @@ class ExtensionControllerTest {
         }
     }
 
+    @Test
+    fun aCheckNeverRunsAVersionThatWasReplacedUnseen() = libraryTest { path ->
+        val driver = CommitWatchingDriver()
+        app(path, driver = driver) {
+            val id = addRepository(index)
+            install(id, name)
+            network.listed = 21
+            refresh(id)
+            driver.committed = { connection -> if (SqlActivationReader(connection) {}.record(name).active == version(id, 21)) driver.refusesReads = true }
+            extensions.install(id, name)
+            val runs = listOf("$name 20 $name.Main", "$name 21 $name.Main")
+            withTimeout(30.seconds) { extensions.state.first { trial.runs.toList() == runs && it.of(name)?.step == null } }
+            assertEquals(version(id, 20), extensions.state.value.of(name)?.active)
+
+            driver.committed = {}
+            driver.refusesReads = false
+            extensions.check(name)
+
+            status(name) { it.active == version(id, 21) && it.step == null }
+            assertEquals(runs, trial.runs.toList())
+        }
+    }
+
     /** Calls [committed] right after each commit, before anything else can use the library. */
     private class CommitWatchingDriver : SQLiteDriver {
         @Volatile
         var committed: (SQLiteConnection) -> Unit = {}
 
+        @Volatile
+        var refusesReads = false
+
         override fun open(fileName: String): SQLiteConnection {
             val connection = BundledSQLiteDriver().open(fileName)
             return object : SQLiteConnection by connection {
                 override fun prepare(sql: String): SQLiteStatement {
+                    if (refusesReads && sql == "BEGIN DEFERRED") throw IOException("refused")
                     val statement = connection.prepare(sql)
                     if (sql != "COMMIT") return statement
                     return object : SQLiteStatement by statement {
