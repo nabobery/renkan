@@ -239,7 +239,7 @@ class LibrarySchemaTest {
             "INSERT INTO source_repository (id, address) VALUES ('r1', 'https://one.example/index.pb'), ('r2', 'https://two.example/index.pb')",
             "INSERT INTO series (id, title) VALUES ('s1', 'Remote')",
             "INSERT INTO edition (id, series_id) VALUES ('e1', 's1'), ('e2', 's1'), ('e3', 's1')",
-            "INSERT INTO chapter (id, edition_id) VALUES ('c1', 'e1'), ('c2', 'e1'), ('c3', 'e1'), ('c4', 'e1'), ('c5', 'e2')",
+            "INSERT INTO chapter (id, edition_id) VALUES ('c1', 'e1'), ('c2', 'e1'), ('c3', 'e1'), ('c4', 'e1'), ('c5', 'e2'), ('c6', 'e3')",
             source("i1", sourceId = smallest),
             // Each differs from the first in one part of its configuration or origin.
             source("i2", sourceId = Long.MAX_VALUE),
@@ -302,7 +302,7 @@ class LibrarySchemaTest {
             "chapter mapped twice" to chapter("c1"),
             "two listed chapters at one position" to chapter(position = 0),
             "mapping of a missing chapter" to chapter("none"),
-            "chapter of a local edition" to chapter(edition = "e3"),
+            "chapter of a local edition" to chapter("c6", edition = "e3"),
             "chapter mapped to another edition than its own" to chapter(edition = "e2"),
             "chapter without a key" to chapter(key = ""),
             "chapter with an empty name" to chapter(name = "''"),

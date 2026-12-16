@@ -107,7 +107,9 @@ internal open class SqlRemoteLibraryReader(private val connection: SQLiteConnect
         source.value, seriesKey, editionKey,
     ) {}.isNotEmpty()
 
-    private fun String.comparable(): String = split(whitespace).filter { it.isNotEmpty() }.joinToString(" ").lowercase()
+    /** Without differences in case or in the white space between words, whichever characters that is made of. */
+    private fun String.comparable(): String =
+        map { if (it.isWhitespace()) ' ' else it }.joinToString("").split(' ').filter { it.isNotEmpty() }.joinToString(" ").lowercase()
 
     protected fun <T> list(sql: String, vararg arguments: Any?, row: (SQLiteStatement) -> T): List<T> {
         requireActive()
@@ -133,8 +135,6 @@ internal open class SqlRemoteLibraryReader(private val connection: SQLiteConnect
     )
 
     protected companion object {
-        private val whitespace = Regex("\\s+")
-
         /** The digest of the version that source `i` can use now, or null. */
         const val USABLE_EXTENSION =
             """
@@ -170,9 +170,10 @@ internal class SqlRemoteLibraryWriter(connection: SQLiteConnection, requireActiv
      * Ends the requests of every source whose repository is gone or whose usable extension differs
      * from when this last ran, and of all sources when the usable Runtime does. The library does not
      * know which extensions use the Runtime, and a request that is ended needlessly only has to be
-     * made again. Running this before each commit makes going away and coming back two changes, so a
-     * request from before both stays ended although the source looks the same again. A catalog
-     * refresh, a check of the active version, and a trial of another one that fails change nothing here.
+     * made again. Running this after each change of a repository or an active version, and before each
+     * commit, makes going away and coming back two changes, so a request from before both stays ended
+     * although the source looks the same again. A catalog refresh, a check of the active version, and
+     * a trial of another one that fails change nothing here.
      */
     fun settleConnections() = guard.run {
         execute(

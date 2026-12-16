@@ -216,9 +216,9 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
 
 internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader(connection), LibraryWriter {
 
-    override val catalog: RepositoryWriter = SqlRepositoryWriter(connection, ::requireActive) { poisonOnFailure(it) }
+    override val catalog: RepositoryWriter = SqlRepositoryWriter(connection, ::requireActive, ::settling)
 
-    override val activation: ActivationWriter = SqlActivationWriter(connection, ::requireActive) { poisonOnFailure(it) }
+    override val activation: ActivationWriter = SqlActivationWriter(connection, ::requireActive, ::settling)
 
     override val remote: SqlRemoteLibraryWriter = SqlRemoteLibraryWriter(
         connection,
@@ -229,6 +229,12 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
     )
 
     private var importFailure: Throwable? = null
+
+    /** Runs [change] of what sources can use, and ends the requests it leaves without that, whatever the same write does next. */
+    private fun settling(change: () -> Unit) = poisonOnFailure {
+        change()
+        remote.settleConnections()
+    }
 
     override fun checkCommittable() {
         importFailure?.let { throw it }
