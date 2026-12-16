@@ -101,7 +101,7 @@ fun SourceProblem.explanation(): String = when (this) {
     SourceProblem.AddressRefused -> "The extension asked for an address that Renkan doesn't let this source use."
     SourceProblem.TooLarge -> "The source sent more than Renkan accepts."
     SourceProblem.Unsupported -> "This source needs something Renkan doesn't support yet."
-    SourceProblem.Unavailable -> "This source can't be used now. It or its extension was turned off, changed or removed."
+    SourceProblem.Unavailable -> "This source can't be used now. It or its extension was turned off, changed or removed, or the extension's file can't be used."
     SourceProblem.Failed -> "The extension couldn't read what the source sent."
     SourceProblem.FiltersChanged -> "The source no longer offers a filter this search uses. Choose the filters again."
     SourceProblem.OriginNotApproved -> "The source needs a site you haven't allowed. Choose which sites it may use under Sources, then try again."

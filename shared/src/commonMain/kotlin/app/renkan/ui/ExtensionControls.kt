@@ -78,6 +78,9 @@ internal fun ExtensionControls(
     status?.active?.let { active ->
         Text("Installed: version code ${active.versionCode}", style = MaterialTheme.typography.bodyMedium)
         status.standing.explanation()?.let { ErrorText(it) }
+        if ((status.standing == Standing.Damaged || status.standing == Standing.Unreadable) && offer != null && offer.second.versionCode < active.versionCode) {
+            Text("This repository lists only an older version. To use that one, remove this extension first and then install it.", style = MaterialTheme.typography.bodyMedium)
+        }
         if (packageName == RuntimePackage.NAME) {
             if (status.modules.isNotEmpty()) Text("Modules: ${status.modules.joinToString { "${it.name} ${it.api}" }}", style = MaterialTheme.typography.bodyMedium)
         } else {
@@ -132,7 +135,7 @@ private fun ExtensionStatus?.installLabel(listed: CatalogPackage): String? {
         listed.support != PackageSupport.Supported -> null
         active == null -> "Install"
         listed.versionCode < active.versionCode -> null
-        standing == Standing.Damaged || standing == Standing.Revoked -> "Install again"
+        standing == Standing.Damaged || standing == Standing.Unreadable || standing == Standing.Revoked -> "Install again"
         listed.versionCode > active.versionCode -> "Update"
         else -> null
     }
@@ -209,6 +212,7 @@ private fun ApprovalReason.explanation(): String = when (this) {
 private fun Standing.explanation(): String? = when (this) {
     Standing.Usable -> null
     Standing.Damaged -> "Its file is damaged or missing, so Renkan can't use it. Install it again."
+    Standing.Unreadable -> "Renkan couldn't read its file when it started, so it isn't used now. Restart Renkan, or install it again."
     Standing.TurnedOff -> "Its repository is turned off, so Renkan doesn't use it."
     Standing.Revoked -> "Its repository was removed, so Renkan doesn't use it any more."
 }
@@ -233,6 +237,7 @@ private fun RuntimeStatus.explanation(): String = when (this) {
         if (offers.isEmpty()) "Add a repository that lists ${RuntimePackage.NAME} to install it." else "Renkan asks for your approval under Your extensions."
     is RuntimeStatus.Unusable -> "Parts of this extension need the Keiyoushi Runtime. " + when (standing) {
         Standing.TurnedOff -> "Turn its repository on to use it."
+        Standing.Unreadable -> "Renkan couldn't read the Runtime's file when it started. Restart Renkan, or install the Runtime again."
         Standing.Damaged, Standing.Revoked, Standing.Usable -> "Install it again to use it."
     }
     RuntimeStatus.NotTried -> "This extension uses the Keiyoushi Runtime. Check it to see whether the installed version has what it needs."
@@ -264,6 +269,8 @@ private fun ExtensionProblem.explanation(active: PackageApproval?): String = whe
     is ExtensionProblem.NoModules -> "${notAccepted(versionCode, active)} It offers no modules to other extensions."
     is ExtensionProblem.Interrupted -> "Renkan stopped while it tried version code $versionCode. ${notAccepted(versionCode, active)} Renkan tries it again only if you ask."
     is ExtensionProblem.Restored -> "The file of version code $damaged was damaged, so Renkan went back to the version before it."
+    is ExtensionProblem.NotRead ->
+        "Renkan couldn't read ${if (packageName == RuntimePackage.NAME) "the file of the Keiyoushi Runtime" else "the extension's file"} just now, so nothing was tried. Try again."
     ExtensionProblem.NotSaved -> "Renkan couldn't save that change. Try again."
 }
 

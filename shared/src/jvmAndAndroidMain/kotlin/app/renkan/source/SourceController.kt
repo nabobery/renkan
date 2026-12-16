@@ -4,6 +4,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import app.renkan.activation.ExtensionsState
 import app.renkan.activation.PackageApproval
 import app.renkan.activation.RuntimePackage
+import app.renkan.activation.Standing
 import app.renkan.catalog.CatalogPackage
 import app.renkan.catalog.RepositoriesState
 import app.renkan.discovery.SearchReply
@@ -71,6 +72,9 @@ class SourceController(
     private val allowLoopbackHttp: Boolean = false,
     private val siteSignIn: SiteSignIn = SiteSignIn { _, _ -> null },
 ) : Sources {
+    /** What is known of the active versions, which the library does not say. */
+    @Volatile
+    private var known = KnownVersions()
     private val mutableState = MutableStateFlow(SourcesState())
     override val state: StateFlow<SourcesState> = mutableState.asStateFlow()
     private val work = SupervisorJob(scope.coroutineContext[Job])
@@ -107,8 +111,12 @@ class SourceController(
     init {
         scope.launch(work) {
             combine(repositories, extensions) { known, installed ->
-                known.repositories.map { Triple(it.id, it.enabled, it.snapshot) } to installed.extensions.map { it.active to it.standing }
-            }.distinctUntilChanged().collect { settle() }
+                known.repositories.map { Triple(it.id, it.enabled, it.snapshot) } to
+                    KnownVersions(installed.loaded, installed.available, installed.extensions.map { KnownVersion(it.active, it.standing, it.activeUsesRuntime) })
+            }.distinctUntilChanged().collect { (_, versions) ->
+                known = versions
+                settle()
+            }
         }
         for (changes in listOf(gateway.refusals, gateway.endedSignIns)) scope.launch(work) { changes.drop(1).collect { publish() } }
     }
@@ -118,8 +126,11 @@ class SourceController(
         if (!server.mayBeContacted()) return say("Renkan only connects to servers over https://.")
         val secret = usableKey(key) ?: return
         change {
+            val checked = activeVersion(offer)
+            refusalToSetUp(offer, checked)?.let { return@change it }
             val id = try {
                 database().write {
+                    it.requireActive(checked)
                     it.remote.addSource(SourceConfiguration(offer.packageName, offer.sourceId, server), offer.origin, SourceLabels(offer.name.ifBlank { null }, offer.language))
                 }
             } catch (_: SourceInstanceExistsException) {
@@ -141,12 +152,11 @@ class SourceController(
     override fun setUpWebsite(offer: SourceOffer, sites: Set<SiteOrigin>) {
         if (offer.sites == null) return
         change {
-            val active = database().read { it.activation.record(offer.packageName).active }
-            if (active != null && gateway.needsRuntime(offer.packageName, active.digest)) {
-                return@change "${offer.name} uses the Keiyoushi Runtime, which Renkan can't run for reading yet."
-            }
+            val checked = activeVersion(offer)
+            refusalToSetUp(offer, checked)?.let { return@change it }
             val id = try {
                 database().write {
+                    it.requireActive(checked)
                     it.remote.addSource(SourceConfiguration(offer.packageName, offer.sourceId), offer.origin, SourceLabels(offer.name.ifBlank { null }, offer.language), sites)
                 }
             } catch (_: SourceInstanceExistsException) {
@@ -157,6 +167,40 @@ class SourceController(
             synchronized(lock) { if (mutableState.value.browsing == null && !searching) browse(id) }
             null
         }
+    }
+
+    private suspend fun activeVersion(offer: SourceOffer): PackageApproval =
+        database().read { it.installed()[offer.packageName]?.first }?.takeIf { SourceOrigin(it.repositoryId!!, it.signer) == offer.origin }
+            ?: throw LibraryStaleStateException("The extension changed meanwhile.")
+
+    /** Another version, or another file of the same one, may not start, and nobody checked it. */
+    private fun LibraryReader.requireActive(checked: PackageApproval) {
+        if (installed()[checked.packageName]?.first != checked) throw LibraryStaleStateException("The extension changed meanwhile.")
+    }
+
+    /** Why a source of [offer] could not start with its [active] version, so that none is stored, or null when nothing speaks against it. */
+    private suspend fun refusalToSetUp(offer: SourceOffer, active: PackageApproval): String? {
+        // From before the file is asked for, since what is known may catch up meanwhile.
+        val known = known
+        val refusal = try {
+            when (gateway.needsRuntime(offer.packageName, active.digest)) {
+                false -> return null
+                true -> "${offer.name} uses the Keiyoushi Runtime, which Renkan can't run for reading yet."
+                null -> when {
+                    !known.available -> "Renkan couldn't check its extensions when it started, so no source can be set up. Restart Renkan."
+                    known.of(active)?.standing == Standing.Unreadable ->
+                        "Renkan couldn't read the extension for ${offer.name} when it started. Restart Renkan, or install the extension again under Extension repositories."
+                    // The library has its repository on, which what checks the files learns a moment later.
+                    known.of(active)?.standing == Standing.TurnedOff -> "The extension for ${offer.name} is still being turned on. Try again."
+                    else -> "Renkan can't use the extension for ${offer.name} now. Its file may be damaged or missing. Look for it under Extension repositories."
+                }
+            }
+        } catch (_: IOException) {
+            "Renkan couldn't read the extension for ${offer.name} just now. Try again."
+        }
+        // What was turned off, removed or updated meanwhile has no file to speak of.
+        database().read { it.requireActive(active) }
+        return refusal
     }
 
     override fun approveSite(source: SourceInstanceId, site: SiteOrigin) = change {
@@ -297,7 +341,7 @@ class SourceController(
         val asking = synchronized(lock) {
             val state = mutableState.value
             if (state.browsing?.source != source) return null
-            val connection = state.sources.firstOrNull { it.id == source && it.standing == SourceStanding.Ready }?.connection ?: return null
+            val connection = state.sources.firstOrNull { it.id == source && it.standing.mayGoOn }?.connection ?: return null
             if (from != null && from != connection) return null
             scope.async(covering) {
                 var answer = askForCover(source, address, connection)
@@ -326,7 +370,7 @@ class SourceController(
 
     /** Those of [sites] that the person lets [source] use, once there are any, or null when it cannot be asked over [connection] any more. */
     private suspend fun allowedOf(sites: Set<SiteOrigin>, source: SourceInstanceId, connection: Long): Set<SiteOrigin>? = state.map { shown ->
-        shown.sources.firstOrNull { it.id == source && it.connection == connection && it.standing == SourceStanding.Ready }?.let { sites.intersect(it.website?.sites.orEmpty().toSet()) }
+        shown.sources.firstOrNull { it.id == source && it.connection == connection && it.standing.mayGoOn }?.let { sites.intersect(it.website?.sites.orEmpty().toSet()) }
     }.first { it == null || it.isNotEmpty() }
 
     private suspend fun askForCover(source: SourceInstanceId, address: String, connection: Long): Result<ImageBitmap> =
@@ -505,8 +549,9 @@ class SourceController(
         return request()
     }
 
+    /** Whether [source] is still the one that was searched and may go on. */
     private fun SourcesState.mayAsk(source: SearchedSource) =
-        sources.any { it.id == source.id && it.connection == source.connection && it.standing == SourceStanding.Ready }
+        sources.any { it.id == source.id && it.connection == source.connection && it.standing.mayGoOn }
 
     /** Runs [action] with the listing shown, until the person leaves it, and says why it failed. */
     private fun withOpened(action: suspend (TitleListing) -> Unit) {
@@ -604,12 +649,18 @@ class SourceController(
     }
 
     private suspend fun publish() = publishing.withLock {
+        val known = this.known
+        if (!known.loaded) return@withLock
         val (stored, sites) = try {
             database().read { reader -> Stored(reader.remote.sources(), reader.installed(), reader.offers(), reader.outdated().map { it.name.ifBlank { it.packageName } }) }
                 .let { stored -> stored to stored.sources.filter { it.configuration.server == null }.associate { it.id to gateway.sites(it.id).toList() } }
         } catch (failure: CancellationException) {
             throw failure
         } catch (_: Exception) {
+            synchronized(lock) {
+                // What is shown stays. Before anything is, waiting longer would not help.
+                mutableState.update { if (it.loaded && !it.unread) it else it.copy(loaded = true, available = known.available, unread = true) }
+            }
             return@withLock
         }
         val keys = stored.sources.filterTo(HashSet()) { source ->
@@ -622,7 +673,7 @@ class SourceController(
         val sources = stored.sources.map { source ->
             val server = source.configuration.server
             ConfiguredSource(
-                source.id, source.displayName, server?.address.orEmpty(), stored.standing(source, hasKey = server == null || source in keys),
+                source.id, source.displayName, server?.address.orEmpty(), stored.standing(source, hasKey = server == null || source in keys, known),
                 source.connection, source.configuration.packageName,
                 if (server == null) WebsiteAccess(sites.getValue(source.id), gateway.asked(source.id), signedIn = source in keys) else null,
             )
@@ -631,10 +682,17 @@ class SourceController(
             mutableState.update { state ->
                 // At once, so no title is shown with the web page of a site that is no longer allowed.
                 val browsing = state.browsing?.run { copy(opened = opened?.run { copy(details = details.on(sources.firstOrNull { it.id == source })) }) }
-                state.copy(loaded = true, sources = sources, offers = stored.offers, needingUpdate = stored.needingUpdate, browsing = browsing)
+                state.copy(loaded = true, available = known.available, unread = false, sources = sources, offers = stored.offers, needingUpdate = stored.needingUpdate, browsing = browsing)
             }
             search.retain { mutableState.value.mayAsk(it) }
         }
+    }
+
+    private data class KnownVersion(val active: PackageApproval?, val standing: Standing, val usesRuntime: Boolean)
+
+    /** [loaded] and [available] are those of the extensions. */
+    private data class KnownVersions(val loaded: Boolean = false, val available: Boolean = true, val versions: List<KnownVersion> = emptyList()) {
+        fun of(active: PackageApproval): KnownVersion? = versions.firstOrNull { it.active == active }
     }
 
     /** The active versions that may be used by name, each with its repository's address. */
@@ -644,12 +702,17 @@ class SourceController(
         val offers: List<SourceOffer>,
         val needingUpdate: List<String>,
     ) {
-        fun standing(source: SourceInstance, hasKey: Boolean): SourceStanding {
-            val (active, address) = installed[source.configuration.packageName] ?: return if (source.enabled) SourceStanding.ExtensionMissing else SourceStanding.Off
+        fun standing(source: SourceInstance, hasKey: Boolean, known: KnownVersions): SourceStanding {
+            val (active, address) = installed[source.configuration.packageName] ?: return if (source.enabled) SourceStanding.ExtensionMissing else SourceStanding.OffWithoutExtension
             val origin = SourceOrigin(active.repositoryId!!, active.signer)
+            val version = known.of(active)
             return when {
                 origin != source.repositoryId?.let { SourceOrigin(it, source.signer) } -> SourceStanding.OtherExtension(origin, address, source.repositoryAddress)
                 !source.enabled -> SourceStanding.Off
+                !known.available -> SourceStanding.ExtensionsUnavailable
+                version?.standing == Standing.Damaged -> SourceStanding.ExtensionDamaged
+                version?.standing == Standing.Unreadable -> SourceStanding.ExtensionUnreadable
+                version?.usesRuntime == true -> SourceStanding.RuntimeUnsupported
                 !hasKey -> SourceStanding.KeyMissing
                 else -> SourceStanding.Ready
             }

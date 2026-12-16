@@ -189,7 +189,8 @@ On Android, **Extension repositories** in the library's top bar lists the reposi
 - An extension must be signed with APK signature scheme 2, alone or with later schemes, so that the signature covers the whole file. It may expand to at most 32 MiB.
 - Renkan provides version 1.6 of the library extensions are built against. One that needs a part Renkan does not have is reported as incompatible.
 - **Update** appears when the repository lists a newer version. If the update fails, the installed version stays as it was.
-- If Renkan stops during a trial, it says so on the next start and does not try that version again unless you ask. It doesn't report an interrupted check of the installed Keiyoushi Runtime, because the Runtime may only have run beside an extension. If the file of the active version is damaged, Renkan goes back to the version before it, if it has one it can still use. Otherwise it asks you to install the extension again.
+- If Renkan stops during a trial, it says so on the next start and does not try that version again unless you ask. It doesn't report an interrupted check of the installed Keiyoushi Runtime, because the Runtime may only have run beside an extension. If the file of the active version is damaged, Renkan goes back to the version before it, if it has one it can still use. Otherwise it asks you to install the extension again. **Install again** repairs a damaged file with the same version, and tries that version like any other.
+- If Renkan can't read an extension's file when it starts, it keeps every version and does not use the extension until you restart Renkan or install the extension again. If the file can't be read during **Check now**, Renkan says so and you can check again.
 - **Your extensions**, below the repositories, also lists extensions no repository offers any more. **Remove extension** stops Renkan using one. Renkan deletes the files of every version it kept on its next start.
 
 Extensions are Renkan's own copies. They do not appear among the apps in Android's settings.
@@ -212,14 +213,17 @@ On Android, **Sources** in the library's top bar sets up your own Komga server, 
 
 - For a Komga server, **Set up** takes the server's `https://` address and an API key, which you create in your account settings on the server. Renkan keeps the key on the device, encrypted, and adds it to requests itself, without giving it to the extension. The extension reaches no address but that server. **Change key** replaces it with another key of the same account. If the key can't be saved during setup, the source stays and asks for it again.
 - The extension offers several sources. Use another one for a second account. Each has its own library entries and reading progress, even for the same title.
-- Renkan sets up sources only of the version its repository lists. When the repository lists a newer one, **Sources** asks you to update the extension first. Sources you set up before keep working.
+- Renkan sets up sources only of the version its repository lists. When the repository lists a newer one, **Sources** asks you to update the extension first. Sources you set up before stay as they are.
 - **Search all sources** asks each source in turn and lists what it found under its name. One that fails says why and can be asked again. Enter or share a link to a series on a Komga server you set up to open that title. Renkan asks no source about other links.
 - **Browse** lists titles by popularity or date, or those your search finds. **Filters** narrows the search with what the extension offers. **Save this search…** keeps its text and filters for that source. If an extension no longer has a filter you chose, the search says so instead of leaving it out. Choosing a title lists its chapters, and choosing a chapter opens it. Reading a title does not add it to the library, but its chapters appear under **Recently read**. **Add to library** keeps the progress you already have. If the library has an edition with that title, Renkan asks before adding another.
 - A title shows its cover and the details its source gives. Renkan stores neither.
 - **Check for new chapters** in an edition's **More actions** menu asks its source. Nothing is checked in the background.
 - Renkan keeps each chapter's number of pages and your place, but not its images, so reading needs the server or website. Without it, a chapter you opened before still opens, says why its pages cannot be shown, and offers **Retry**.
 - If a chapter's images differ from those you read before, Renkan does not show them until you choose **Use new pages**. The chapter then starts again from its first page.
-- **Turn off** stops Renkan asking a source. What you added from it stays. A source cannot be deleted yet. If its extension or repository was removed, **Sources** says what to install, or asks before it connects the source to the extension installed now.
+- **Turn off** stops Renkan asking a source. What you added from it stays. A source cannot be deleted yet.
+- **Sources** says when a source's extension is not installed, its repository is off or removed, or the extension's file is damaged or could not be read. If its repository is off, turn it on again. If its file could not be read, restarting Renkan may be enough. Otherwise install the extension again from a repository that lists it. If that is another repository or one you added again, or the extension has another signer, Renkan asks before it connects the source to it, and connecting also turns the source on. Otherwise a source that is off still needs **Turn on**. A source can't be set up while its extension can't be used.
+- The library says under an edition's name when its source can't be used, and why. Its chapters, bookmarks and reading progress stay as they are.
+- If the file of an extension is found damaged while a source already runs, what it is doing goes on. Renkan checks the file again before it next starts the extension.
 
 Filters that an extension loads from its server may be missing, because extensions have no place to keep files. With the Komga extension, these are its libraries, genres, writers and publishers.
 
@@ -241,7 +245,7 @@ Offline reading is not available yet.
 ### What website sources cannot do
 
 - A source that shows pages in a web view of its own, solves a website's automated check, or needs the QuickJs library fails with a message. So does one that keeps data of its own with a chapter.
-- Extensions that use the Keiyoushi Runtime can be installed but not set up. A source whose extension starts to use it with an update stops working, and says why.
+- Extensions that use the Keiyoushi Runtime can be installed but not set up. A source whose extension starts to use it with an update stops working. **Sources** and the library say why, before anything is asked of it.
 - The settings of an extension are not shown and keep their defaults.
 
 To try a source without a public server, use the `fixture` build described above. It accepts `http://` addresses on the device itself for sources too. Forward the server's port with `adb reverse`.

@@ -93,7 +93,14 @@ internal fun SourcesScreen(state: SourcesState, sources: Sources, onBack: () -> 
     var settingUp by remember { mutableStateOf<SourceOffer?>(null) }
     var changingKey by remember { mutableStateOf<ConfiguredSource?>(null) }
     SourceList("Sources", "Back to library", onBack, state, sources, modifier) {
-        if (!state.loaded) return@SourceList
+        if (!state.loaded) {
+            item { Explanation(CHECKING_EXTENSIONS) }
+            return@SourceList
+        }
+        if (state.unread) {
+            item { Explanation("Renkan couldn't read its sources. Restart Renkan.") }
+            return@SourceList
+        }
         item {
             Explanation("A source is a website or your own server, read through an extension you installed. Renkan asks it only when you browse it, open a chapter or check for new ones.")
         }
@@ -101,13 +108,17 @@ internal fun SourcesScreen(state: SourcesState, sources: Sources, onBack: () -> 
             item { Button(onClick = onSearch, modifier = Modifier.repositoryContent()) { Text("Search all sources") } }
         }
         items(state.sources, key = { it.id.value }) { source -> SourceCard(source, sources, onChangeKey = { changingKey = source }) }
+        if (!state.available) {
+            item { Explanation("Renkan couldn't check its extensions when it started, so no source can be used or set up. Restart Renkan.") }
+            return@SourceList
+        }
         item {
             Text("Set up a source", Modifier.repositoryContent().semantics { heading() }, style = MaterialTheme.typography.titleLarge)
         }
         if (state.needingUpdate.isNotEmpty()) {
             item {
                 val names = state.needingUpdate.joinToString(" and ")
-                Explanation("Update $names to set up its sources. The repository lists a newer version than the one you installed. Sources you already set up keep working.")
+                Explanation("Update $names to set up its sources. The repository lists a newer version than the one you installed. Sources you already set up stay as they are.")
             }
         } else if (state.offers.isEmpty()) {
             item {
@@ -189,7 +200,7 @@ private fun SourceCard(source: ConfiguredSource, sources: Sources, onChangeKey: 
                 } else if (standing == SourceStanding.Ready || standing == SourceStanding.KeyMissing) {
                     TextButton(onClick = onChangeKey) { Text("Change key") }
                 }
-                if (standing == SourceStanding.Off) {
+                if (standing == SourceStanding.Off || standing == SourceStanding.OffWithoutExtension) {
                     TextButton(onClick = { sources.setEnabled(source.id, true) }) { Text("Turn on") }
                 } else if (standing !is SourceStanding.OtherExtension) {
                     TextButton(onClick = { sources.setEnabled(source.id, false) }) { Text("Turn off") }
@@ -225,8 +236,27 @@ private fun SourceStanding.explanation(): String? = when (this) {
     SourceStanding.Ready -> null
     SourceStanding.Off -> "Off. Renkan doesn't ask it for anything. What you added from it stays."
     SourceStanding.KeyMissing -> "Enter its key again. Renkan can't read the one it kept on this device."
-    SourceStanding.ExtensionMissing -> "Its extension isn't installed, or the repository it came from is off or removed."
+    SourceStanding.ExtensionMissing -> "Its extension isn't installed, or the repository it came from is off or removed. Under Extension repositories, turn its repository on or install the extension again."
+    SourceStanding.OffWithoutExtension -> "Off, and its extension isn't installed, or the repository it came from is off or removed. Under Extension repositories, turn its repository on or install the extension again. What you added from it stays."
+    SourceStanding.ExtensionDamaged -> "The file of its extension is damaged or missing. Install the extension again under Extension repositories."
+    SourceStanding.ExtensionUnreadable -> "Renkan couldn't read the file of its extension when it started. Restart Renkan, or install the extension again under Extension repositories."
+    SourceStanding.RuntimeUnsupported -> "Its extension uses the Keiyoushi Runtime, which Renkan can't run for reading yet. What you added from it stays."
+    SourceStanding.ExtensionsUnavailable -> "Renkan couldn't check its extensions when it started, so it uses none. Restart Renkan."
     is SourceStanding.OtherExtension -> "An extension from another repository or signer is installed. Renkan doesn't use it for this source until you say so."
+}
+
+/** Why the library can't ask the source [name] for an edition's pages now, or null when it can. */
+internal fun SourceStanding.noteInLibrary(name: String): String? = when (this) {
+    SourceStanding.Ready -> null
+    SourceStanding.Off -> "$name is off. Turn it on under Sources."
+    SourceStanding.OffWithoutExtension -> "$name is off, and its extension isn't installed or its repository is off or removed. See what to do under Sources."
+    SourceStanding.KeyMissing -> "Renkan can't read the key for $name. Enter it again under Sources."
+    SourceStanding.ExtensionMissing -> "The extension for $name isn't installed, or its repository is off or removed. See what to do under Sources."
+    SourceStanding.ExtensionDamaged -> "The extension for $name is damaged or missing. See what to do under Sources."
+    SourceStanding.ExtensionUnreadable -> "Renkan couldn't read the extension for $name. See what to do under Sources."
+    SourceStanding.RuntimeUnsupported -> "The extension for $name uses the Keiyoushi Runtime, which Renkan can't run for reading yet."
+    SourceStanding.ExtensionsUnavailable -> "Renkan couldn't check its extensions when it started, so it can't ask $name. Restart Renkan."
+    is SourceStanding.OtherExtension -> "The installed extension isn't the one $name was set up with. Choose whether to use it under Sources."
 }
 
 @Composable
@@ -488,7 +518,7 @@ internal fun SourceSearchScreen(
     onPrefilledTaken: () -> Unit,
 ) {
     var text by rememberSaveable { mutableStateOf(found.query) }
-    val search = searching { sources.search(text) }
+    val search = searching { if (state.loaded) sources.search(text) }
     LaunchedEffect(prefilled) {
         if (prefilled != null) {
             text = prefilled
@@ -508,7 +538,8 @@ internal fun SourceSearchScreen(
                 keyboardActions = KeyboardActions(onSearch = { search() }),
             )
         }
-        item(key = "search") { Button(onClick = search, modifier = Modifier.repositoryContent(), enabled = text.isNotBlank()) { Text("Search") } }
+        item(key = "search") { Button(onClick = search, modifier = Modifier.repositoryContent(), enabled = state.loaded && text.isNotBlank()) { Text("Search") } }
+        if (!state.loaded) item(key = "checking") { Explanation(CHECKING_EXTENSIONS) }
         if (found.query.isNotEmpty() && found.sources.isEmpty()) {
             item(key = "none") {
                 Explanation(
