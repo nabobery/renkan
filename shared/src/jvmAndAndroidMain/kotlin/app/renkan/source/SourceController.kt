@@ -4,6 +4,7 @@ import androidx.compose.ui.graphics.ImageBitmap
 import app.renkan.activation.ExtensionsState
 import app.renkan.activation.PackageApproval
 import app.renkan.activation.RuntimePackage
+import app.renkan.activation.Standing
 import app.renkan.catalog.RepositoriesState
 import app.renkan.discovery.SearchReply
 import app.renkan.discovery.SearchState
@@ -69,6 +70,9 @@ class SourceController(
     private val allowLoopbackHttp: Boolean = false,
     private val siteSignIn: SiteSignIn = SiteSignIn { _, _ -> null },
 ) : Sources {
+    /** What is known of the files of the active versions, which the library does not say. */
+    @Volatile
+    private var standings = emptyMap<PackageApproval, Standing>()
     private val mutableState = MutableStateFlow(SourcesState())
     override val state: StateFlow<SourcesState> = mutableState.asStateFlow()
     private val work = SupervisorJob(scope.coroutineContext[Job])
@@ -103,7 +107,10 @@ class SourceController(
         scope.launch(work) {
             combine(repositories, extensions) { known, installed ->
                 known.repositories.map { Triple(it.id, it.enabled, it.snapshot) } to installed.extensions.map { it.active to it.standing }
-            }.distinctUntilChanged().collect { settle() }
+            }.distinctUntilChanged().collect { (_, versions) ->
+                standings = versions.mapNotNull { (active, standing) -> active?.let { it to standing } }.toMap()
+                settle()
+            }
         }
         scope.launch(work) { gateway.refusals.drop(1).collect { publish() } }
     }
@@ -113,6 +120,7 @@ class SourceController(
         if (!server.mayBeContacted()) return say("Renkan only connects to servers over https://.")
         val secret = usableKey(key) ?: return
         change {
+            refusalToSetUp(offer)?.let { return@change it }
             val id = try {
                 database().write {
                     it.remote.addSource(SourceConfiguration(offer.packageName, offer.sourceId, server), offer.origin, SourceLabels(offer.name.ifBlank { null }, offer.language))
@@ -132,10 +140,7 @@ class SourceController(
     override fun setUpWebsite(offer: SourceOffer, sites: Set<SiteOrigin>) {
         if (offer.sites == null) return
         change {
-            val active = database().read { it.activation.record(offer.packageName).active }
-            if (active != null && gateway.needsRuntime(offer.packageName, active.digest)) {
-                return@change "${offer.name} uses the Keiyoushi Runtime, which Renkan can't run for reading yet."
-            }
+            refusalToSetUp(offer)?.let { return@change it }
             val id = try {
                 database().write {
                     it.remote.addSource(SourceConfiguration(offer.packageName, offer.sourceId), offer.origin, SourceLabels(offer.name.ifBlank { null }, offer.language), sites)
@@ -147,6 +152,22 @@ class SourceController(
             // Whatever the person opened while this was stored stays.
             synchronized(lock) { if (mutableState.value.browsing == null && !searching) browse(id) }
             null
+        }
+    }
+
+    /** Why a source of [offer] could not start, so that none is stored, or null when nothing speaks against it. */
+    private suspend fun refusalToSetUp(offer: SourceOffer): String? {
+        // Without one, storing the source fails and says that its extension changed.
+        val active = database().read { it.activation.record(offer.packageName).active } ?: return null
+        val needsRuntime = try {
+            gateway.needsRuntime(offer.packageName, active.digest)
+        } catch (_: IOException) {
+            return "Renkan couldn't read the extension for ${offer.name} just now. Try again."
+        }
+        return when (needsRuntime) {
+            null -> "Renkan can't use the extension for ${offer.name} now. Its file may be damaged or missing. Look for it under Extension repositories."
+            true -> "${offer.name} uses the Keiyoushi Runtime, which Renkan can't run for reading yet."
+            false -> null
         }
     }
 
@@ -274,7 +295,7 @@ class SourceController(
         val asking = synchronized(lock) {
             val state = mutableState.value
             if (state.browsing?.source != source) return null
-            val connection = state.sources.firstOrNull { it.id == source && it.standing == SourceStanding.Ready }?.connection ?: return null
+            val connection = state.sources.firstOrNull { it.id == source && it.standing.mayGoOn }?.connection ?: return null
             if (from != null && from != connection) return null
             scope.async(covering) {
                 answerOf { withKey(source) { covers.cover(Triple(source, connection, address)) { gateway.cover(source, address, connection) } } }.getOrNull()
@@ -464,8 +485,9 @@ class SourceController(
         return request()
     }
 
+    /** Whether [source] is still the one that was searched and may go on. */
     private fun SourcesState.mayAsk(source: SearchedSource) =
-        sources.any { it.id == source.id && it.connection == source.connection && it.standing == SourceStanding.Ready }
+        sources.any { it.id == source.id && it.connection == source.connection && it.standing.mayGoOn }
 
     /** Runs [action] with the listing shown, until the person leaves it, and says why it failed. */
     private fun withOpened(action: suspend (TitleListing) -> Unit) {
@@ -580,7 +602,7 @@ class SourceController(
         val sources = stored.sources.map { source ->
             val server = source.configuration.server
             ConfiguredSource(
-                source.id, source.displayName, server?.address.orEmpty(), stored.standing(source, hasKey = server == null || source in keys),
+                source.id, source.displayName, server?.address.orEmpty(), stored.standing(source, hasKey = server == null || source in keys, standings),
                 source.connection, source.configuration.packageName,
                 if (server == null) WebsiteAccess(stored.sites.getValue(source.id), gateway.asked(source.id), signedIn = source in keys) else null,
             )
@@ -593,12 +615,14 @@ class SourceController(
 
     /** The active versions that may be used by name, each with its repository's address. */
     private class Stored(val sources: List<SourceInstance>, val installed: Map<String, Pair<PackageApproval, String>>, val offers: List<SourceOffer>, val sites: Map<SourceInstanceId, List<SiteOrigin>>) {
-        fun standing(source: SourceInstance, hasKey: Boolean): SourceStanding {
-            val (active, address) = installed[source.configuration.packageName] ?: return if (source.enabled) SourceStanding.ExtensionMissing else SourceStanding.Off
+        fun standing(source: SourceInstance, hasKey: Boolean, files: Map<PackageApproval, Standing>): SourceStanding {
+            val (active, address) = installed[source.configuration.packageName] ?: return if (source.enabled) SourceStanding.ExtensionMissing else SourceStanding.OffWithoutExtension
             val origin = SourceOrigin(active.repositoryId!!, active.signer)
             return when {
                 origin != source.repositoryId?.let { SourceOrigin(it, source.signer) } -> SourceStanding.OtherExtension(origin, address, source.repositoryAddress)
                 !source.enabled -> SourceStanding.Off
+                files[active] == Standing.Damaged -> SourceStanding.ExtensionDamaged
+                files[active] == Standing.Unreadable -> SourceStanding.ExtensionUnreadable
                 !hasKey -> SourceStanding.KeyMissing
                 else -> SourceStanding.Ready
             }

@@ -4,6 +4,7 @@ import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ManifestRevisionId
+import app.renkan.library.storage.SourceInstanceId
 import app.renkan.reader.ChapterReader
 import kotlinx.coroutines.flow.StateFlow
 import kotlin.time.Instant
@@ -174,7 +175,8 @@ data class LibraryState(
 /**
  * [categories] are those the edition belongs to. [removedAt] is set for an edition in
  * [LibraryState.removed]. [chapters] are in the order they are read in. [sourceName] is the source
- * it was added from, or null for one made from files on this device.
+ * it was added from, or null for one made from files on this device, and [sourceId] tells it from others
+ * of that name.
  */
 data class LibraryEdition(
     val id: EditionId,
@@ -185,6 +187,7 @@ data class LibraryEdition(
     val categories: Set<CategoryId> = emptySet(),
     val removedAt: Instant? = null,
     val sourceName: String? = null,
+    val sourceId: SourceInstanceId? = null,
 ) {
     val fromSource: Boolean get() = sourceName != null
 }

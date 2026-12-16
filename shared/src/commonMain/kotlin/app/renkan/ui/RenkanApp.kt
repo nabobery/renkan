@@ -88,6 +88,7 @@ fun RenkanApp(
                     onRepositories = if (repositories == null) null else ({ showingRepositories = true }),
                     onSources = if (sources == null) null else ({ showingSources = true }),
                     onRefresh = sources?.let { it::refresh },
+                    sources = sources?.state?.collectAsState()?.value?.sources.orEmpty().associate { it.id to it.standing },
                 )
             }
         }

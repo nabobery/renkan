@@ -1162,6 +1162,7 @@ class LibraryController internal constructor(
         categories = categoriesOf(edition.id).toSet(),
         removedAt = edition.removedAt,
         sourceName = remote.remoteEdition(edition.id)?.let { remote.source(it.sourceId)!!.displayName },
+        sourceId = remote.remoteEdition(edition.id)?.sourceId,
     )
 
     /** The chapters of [editionId] with their titles, in the order the library lists them. */

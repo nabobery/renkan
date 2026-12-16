@@ -102,6 +102,8 @@ import app.renkan.library.historyFor
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.SourceInstanceId
+import app.renkan.source.SourceStanding
 import kotlinx.coroutines.delay
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.days
@@ -142,6 +144,7 @@ private sealed interface LibraryDialog {
  *
  * [onRepositories] shows the extension repositories and [onSources] the sources set up with their
  * extensions, on a platform that has them. [onRefresh] asks an edition's source for new chapters.
+ * An edition says so when its source is one of [sources] and can't be asked now.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -151,6 +154,7 @@ fun LibraryScreen(
     onRepositories: (() -> Unit)? = null,
     onSources: (() -> Unit)? = null,
     onRefresh: ((EditionId) -> Unit)? = null,
+    sources: Map<SourceInstanceId, SourceStanding> = emptyMap(),
 ) {
     val state = library?.state?.collectAsState()?.value ?: LibraryState(loaded = true)
     var dialog by remember { mutableStateOf<LibraryDialog?>(null) }
@@ -214,6 +218,7 @@ fun LibraryScreen(
                 onShowHidden = { showHidden = it },
                 onDialog = { dialog = it },
                 onRefresh = onRefresh,
+                sources = sources,
                 modifier = contentModifier,
             )
         }
@@ -387,6 +392,7 @@ private fun LibraryContent(
     onShowHidden: (Boolean) -> Unit,
     onDialog: (LibraryDialog) -> Unit,
     onRefresh: ((EditionId) -> Unit)?,
+    sources: Map<SourceInstanceId, SourceStanding>,
     modifier: Modifier = Modifier,
 ) {
     val history = state.historyFor(includeHidden = showHidden)
@@ -406,7 +412,7 @@ private fun LibraryContent(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 4.dp),
             )
-            Panes(state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, Modifier.weight(1f))
+            Panes(state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, Modifier.weight(1f))
         }
     }
 }
@@ -423,12 +429,13 @@ private fun Panes(
     onShowHidden: (Boolean) -> Unit,
     onDialog: (LibraryDialog) -> Unit,
     onRefresh: ((EditionId) -> Unit)?,
+    sources: Map<SourceInstanceId, SourceStanding>,
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(modifier.fillMaxWidth()) {
         if (maxWidth >= TwoPaneWidth) {
             Row(Modifier.fillMaxSize()) {
-                Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, Modifier.weight(1f).fillMaxHeight())
+                Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, Modifier.weight(1f).fillMaxHeight())
                 VerticalDivider()
                 History(history, heading = true, onOpen = library::openChapter, modifier = Modifier.width(HistoryWidth).fillMaxHeight())
             }
@@ -441,7 +448,7 @@ private fun Panes(
                     Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Recently read", maxLines = 1, overflow = TextOverflow.Ellipsis) })
                 }
                 if (tab == 0) {
-                    Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, Modifier.weight(1f))
+                    Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, Modifier.weight(1f))
                 } else {
                     History(history, heading = false, onOpen = library::openChapter, modifier = Modifier.weight(1f))
                 }
@@ -460,6 +467,7 @@ private fun Editions(
     onShowHidden: (Boolean) -> Unit,
     onDialog: (LibraryDialog) -> Unit,
     onRefresh: ((EditionId) -> Unit)?,
+    sources: Map<SourceInstanceId, SourceStanding>,
     modifier: Modifier = Modifier,
 ) {
     if (state.editions.isEmpty()) {
@@ -495,7 +503,7 @@ private fun Editions(
             // A source can list thousands of chapters, so each is an item of its own in the edition's card.
             item(key = "edition:${edition.id.value}", contentType = "edition") {
                 CardPart(first = true, last = edition.chapters.isEmpty(), Modifier.padding(top = 16.dp)) {
-                    EditionHeader(edition, state.categories, state.writable, idle, library, onDialog, onRefresh)
+                    EditionHeader(edition, state.categories, state.writable, idle, library, onDialog, onRefresh, edition.sourceId?.let(sources::get))
                 }
             }
             itemsIndexed(edition.chapters, key = { _, chapter -> "chapter:${chapter.id.value}" }, contentType = { _, _ -> "chapter" }) { index, chapter ->
@@ -570,6 +578,7 @@ private fun EditionHeader(
     library: LocalLibrary,
     onDialog: (LibraryDialog) -> Unit,
     onRefresh: ((EditionId) -> Unit)?,
+    standing: SourceStanding?,
 ) {
     Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)) {
         Column(Modifier.weight(1f)) {
@@ -584,6 +593,7 @@ private fun EditionHeader(
             edition.sourceName?.let {
                 Text("From $it", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+            edition.sourceName?.let { standing?.noteInLibrary(it) }?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
             edition.tags(categories)?.let {
                 Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }

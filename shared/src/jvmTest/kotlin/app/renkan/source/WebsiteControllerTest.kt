@@ -72,8 +72,9 @@ class WebsiteControllerTest {
         }
         val runner = FakeRunner { server }
         val secrets = FakeSecrets()
-        @Volatile var code: ActiveCode = SourceFixture.code()
-        val gateway: SourceGateway = SourceGateway({ library.openDatabase() }, SourceSessions(runner, scope), { ActivePackages { _, _ -> code } }, secrets)
+        @Volatile var code: ActiveCode? = SourceFixture.code()
+        @Volatile var readable = true
+        val gateway: SourceGateway = SourceGateway({ library.openDatabase() }, SourceSessions(runner, scope), { ActivePackages { _, _ -> if (readable) code else throw IOException("unreadable") } }, secrets)
         private val reading = PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE)), DesktopPageImaging())
         val library: LibraryController = LibraryController(root.resolve("library.db").toString(), PathDocuments(), NoPicker, NoGrants, scope, reading, gateway)
         @Volatile var signIn: suspend (List<SiteOrigin>) -> SiteCookies? = { null }
@@ -95,6 +96,12 @@ class WebsiteControllerTest {
             // Says so itself to nobody, so any change publishes it.
             sources.setEnabled(SourceInstanceId("none"), true)
             notice()
+        }
+
+        /** Asks for the website to be set up and returns why it was not, or null when it was. */
+        suspend fun refusal(): String? {
+            sources.setUpWebsite(until { it.offers.isNotEmpty() }.offers.first { it.sites != null }, setOf(site))
+            return until { it.notice != null || it.sources.isNotEmpty() }.notice
         }
 
         suspend fun setUp(): ConfiguredSource {
@@ -170,6 +177,34 @@ class WebsiteControllerTest {
         sources.setUpWebsite(until { it.offers.isNotEmpty() }.offers.first { it.sites != null }, setOf(site))
         assertTrue("Runtime" in notice())
         assertEquals(emptyList(), library.openDatabase().read { it.remote.sources() })
+    }
+
+    @Test
+    fun extensionThatIsDamagedIsSetUpOnlyOnceItIsRepaired() = websiteTest {
+        approve()
+        code = null
+        val refusal = assertNotNull(refusal())
+        assertTrue("damaged" in refusal, refusal)
+        assertEquals(emptyList(), library.openDatabase().read { it.remote.sources() })
+        assertEquals(0, runner.started.size)
+
+        code = SourceFixture.code()
+        assertNull(refusal())
+        assertEquals(WebsiteAccess(listOf(site)), source { it.standing == SourceStanding.Ready }.website)
+    }
+
+    @Test
+    fun extensionThatCannotBeReadForNowIsSetUpOnTheNextTry() = websiteTest {
+        approve()
+        readable = false
+        val refusal = assertNotNull(refusal())
+        assertTrue(listOf("damaged", "saved").none { it in refusal }, refusal)
+        assertEquals(emptyList(), library.openDatabase().read { it.remote.sources() })
+        assertEquals(0, runner.started.size)
+
+        readable = true
+        assertNull(refusal())
+        assertEquals(WebsiteAccess(listOf(site)), source { it.standing == SourceStanding.Ready }.website)
     }
 
     @Test

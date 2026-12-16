@@ -233,8 +233,13 @@ class SourceGateway(
         sessions.end { (it as SourceTicket).sourceId == source }
     }
 
-    /** Whether version [extension] of [packageName] needs the Keiyoushi Runtime, beside which no source runs yet. */
-    suspend fun needsRuntime(packageName: String, extension: Sha256): Boolean = packages().code(packageName, extension)?.usesRuntime == true
+    /**
+     * Whether version [extension] of [packageName] needs the Keiyoushi Runtime, beside which no source
+     * runs yet, or null when that version cannot be used, such as when its file is damaged.
+     *
+     * @throws IOException when its file cannot be read now.
+     */
+    suspend fun needsRuntime(packageName: String, extension: Sha256): Boolean? = packages().code(packageName, extension)?.usesRuntime
 
     /**
      * The pages of one opening of a chapter. The source is asked where they are once, when the first

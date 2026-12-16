@@ -187,7 +187,8 @@ On Android, **Extension repositories** in the library's top bar lists the reposi
 - An extension must be signed with APK signature scheme 2, alone or with later schemes, so that the signature covers the whole file. It may expand to at most 32 MiB.
 - Renkan provides version 1.6 of the library extensions are built against. One that needs a part Renkan does not have is reported as incompatible.
 - **Update** appears when the repository lists a newer version. If the update fails, the installed version stays as it was.
-- If Renkan stops during a trial, it says so on the next start and does not try that version again unless you ask. If the file of the active version is damaged, Renkan goes back to the version before it, if it has one it can still use. Otherwise it asks you to install the extension again.
+- If Renkan stops during a trial, it says so on the next start and does not try that version again unless you ask. If the file of the active version is damaged, Renkan goes back to the version before it, if it has one it can still use. Otherwise it asks you to install the extension again. **Install again** repairs a damaged file with the same version, and tries that version like any other.
+- If Renkan can't read an extension's file when it starts, it keeps every version and does not use the extension until you restart Renkan or install the extension again. If the file can't be read during **Check now**, Renkan says so and you can check again.
 - **Your extensions**, below the repositories, also lists extensions no repository offers any more. **Remove extension** stops Renkan using one. Renkan deletes the files of every version it kept on its next start.
 
 Extensions are Renkan's own copies. They do not appear among the apps in Android's settings.
@@ -216,7 +217,10 @@ On Android, **Sources** in the library's top bar sets up your own Komga server, 
 - **Check for new chapters** in an edition's **More actions** menu asks its source. Nothing is checked in the background.
 - Renkan keeps each chapter's number of pages and your place, but not its images, so reading needs the server or website. Without it, a chapter you opened before still opens, says why its pages cannot be shown, and offers **Retry**.
 - If a chapter's images differ from those you read before, Renkan does not show them until you choose **Use new pages**. The chapter then starts again from its first page.
-- **Turn off** stops Renkan asking a source. What you added from it stays. A source cannot be deleted yet. If its extension or repository was removed, **Sources** says what to install, or asks before it connects the source to the extension installed now.
+- **Turn off** stops Renkan asking a source. What you added from it stays. A source cannot be deleted yet.
+- **Sources** says when a source's extension is not installed, its repository is off or removed, or the extension's file is damaged or could not be read. Install the extension again from a repository that lists it. If that is another repository or one you added again, or the extension has another signer, Renkan asks before it connects the source to it, and connecting also turns the source on. A source can't be set up while its extension can't be used.
+- The library says under an edition's name when its source can't be used, and why. Its chapters, bookmarks and reading progress stay as they are.
+- If the file of an extension is found damaged while a source already runs, what it is doing goes on. Renkan checks the file again before it next starts the extension.
 
 Filters that an extension loads from its server may be missing, because extensions have no place to keep files. With the Komga extension, these are its libraries, genres, writers and publishers.
 

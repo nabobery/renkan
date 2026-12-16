@@ -1,8 +1,11 @@
 package app.renkan.source
 
+import app.renkan.activation.ActiveCode
 import app.renkan.activation.ActivePackages
 import app.renkan.activation.ExtensionStatus
 import app.renkan.activation.ExtensionsState
+import app.renkan.activation.PackageApproval
+import app.renkan.activation.Standing
 import app.renkan.catalog.RepositoriesState
 import app.renkan.discovery.PageStatus
 import app.renkan.discovery.SearchState
@@ -71,7 +74,9 @@ class SourceControllerTest {
         val secrets = FakeSecrets()
         /** Runs whenever the gateway turns to the library. */
         @Volatile var beforeLibrary: suspend () -> Unit = {}
-        val gateway: SourceGateway = SourceGateway({ beforeLibrary(); library.openDatabase() }, SourceSessions(runner, scope), { ActivePackages { _, _ -> SourceFixture.code() } }, secrets)
+        @Volatile var code: ActiveCode? = SourceFixture.code()
+        @Volatile var readable = true
+        val gateway: SourceGateway = SourceGateway({ beforeLibrary(); library.openDatabase() }, SourceSessions(runner, scope), { ActivePackages { _, _ -> if (readable) code else throw IOException("unreadable") } }, secrets)
         val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
         private val reading = PageReading(resources, DesktopPageImaging())
         val library: LibraryController = LibraryController(
@@ -693,6 +698,113 @@ class SourceControllerTest {
         assertTrue("changed meanwhile" in until { it.notice != null }.notice!!)
         sources.reconnect(offered)
         assertEquals(source.id, until { it.sources.single().standing == SourceStanding.Ready }.sources.single().id)
+    }
+
+    @Test
+    fun sourceWhoseExtensionCannotBeUsedSaysSoWhileWhatRunsGoesOn() = sourcesTest {
+        val source = setUp()
+        sources.browse(null)
+        sources.search("seed")
+        val found = found { it.sources.singleOrNull()?.status == PageStatus.More }.sources.single()
+        val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
+        suspend fun stands(standing: Standing, version: PackageApproval, expected: SourceStanding) {
+            installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = version, standing = standing)))
+            assertEquals(source.connection, until { it.sources.single().standing == expected }.sources.single().connection)
+        }
+
+        for ((standing, expected) in listOf(Standing.Damaged to SourceStanding.ExtensionDamaged, Standing.Unreadable to SourceStanding.ExtensionUnreadable)) {
+            stands(standing, active, expected)
+            assertTrue(runner.started.single().alive)
+            assertEquals(listOf(found.source), sources.found.value.sources.map { it.source })
+            sources.openFound(found.source, found.entries.first())
+            browsing { it.opened?.chapters != null }
+            sources.open(null)
+            // What is known of another version says nothing about the active one.
+            stands(standing, active.copy(versionCode = 9, digest = SourceFixture.digest(9)), SourceStanding.Ready)
+        }
+
+        stands(Standing.Damaged, active, SourceStanding.ExtensionDamaged)
+        sources.search("again")
+        assertEquals(emptyList(), found { it.query == "again" }.sources)
+        stands(Standing.Usable, active, SourceStanding.Ready)
+    }
+
+    @Test
+    fun sourceThatIsOffSaysSoDifferentlyOnceItsExtensionIsGone() = sourcesTest {
+        val source = setUp()
+        sources.setEnabled(source.id, false)
+        until { it.sources.single().standing == SourceStanding.Off }
+
+        library.openDatabase().write { it.activation.remove(KOMGA) }
+        extensionsChanged()
+        until { it.sources.single().standing == SourceStanding.OffWithoutExtension }
+        assertFalse(library.openDatabase().read { it.remote.source(source.id) }!!.enabled)
+
+        sources.setEnabled(source.id, true)
+        until { it.sources.single().standing == SourceStanding.ExtensionMissing }
+    }
+
+    @Test
+    fun serverIsSetUpOnlyWithAnExtensionThatCanStart() = sourcesTest {
+        approve()
+        val offer = until { it.offers.isNotEmpty() }.offers[0]
+        suspend fun refusal(): String {
+            sources.setUp(offer, "https://library.example", "the-key")
+            return until { it.notice != null || it.sources.isNotEmpty() }.notice.also {
+                assertEquals(emptyList(), library.openDatabase().read { reader -> reader.remote.sources() })
+                assertEquals(emptyMap(), secrets.kept.toMap())
+                assertEquals(0, runner.started.size)
+            }.orEmpty()
+        }
+
+        code = null
+        assertTrue("damaged" in refusal(), sources.state.value.notice)
+        code = SourceFixture.code(usesRuntime = true)
+        assertTrue("Runtime" in refusal(), sources.state.value.notice)
+        readable = false
+        assertTrue(refusal().let { it.isNotEmpty() && "damaged" !in it && "saved" !in it }, sources.state.value.notice)
+
+        readable = true
+        code = SourceFixture.code()
+        assertEquals(SourceStanding.Ready, setUp().standing)
+    }
+
+    @Test
+    fun editionNamesTheInstanceItCameFromAndKeepsItsStateUntilThePersonReconnectsIt() = sourcesTest {
+        val instances = listOf(setUp(0), setUp(1))
+        for (instance in instances) {
+            sources.browse(instance.id)
+            browsing { it.source == instance.id && it.titles.isNotEmpty() }
+            sources.open(ListedTitle("/s/1", "Title 1"))
+            browsing { it.source == instance.id && it.opened?.chapters != null }
+            sources.add(allowSameTitle = true)
+            library { state -> state.editions.any { it.sourceId == instance.id } }
+        }
+        sources.browse(null)
+        val editions = library { it.editions.size == 2 }.editions
+        val first = editions.single { it.sourceId == instances[0].id }
+        library.setBookmark(first.chapters[0].id, true)
+        library { state -> state.editions.any { edition -> edition.chapters.any { it.bookmarked } } }
+        suspend fun stored() = library.openDatabase().read { reader ->
+            editions.map { edition -> Triple(reader.edition(edition.id), reader.remote.remoteEdition(edition.id), reader.remote.remoteChapters(edition.id).map { it to reader.isBookmarked(it.chapterId) }) }
+        }
+        val before = stored()
+
+        sources.setEnabled(instances[0].id, false)
+        until { state -> state.sources.map { it.standing } == listOf(SourceStanding.Off, SourceStanding.Ready) }
+        library.openDatabase().write { it.activation.remove(KOMGA) }
+        val repository = library.openDatabase().read { it.catalog.repositories().single().id }
+        library.openDatabase().write { it.catalog.removeRepository(repository) }
+        extensionsChanged()
+        until { state -> state.sources.map { it.standing } == listOf(SourceStanding.OffWithoutExtension, SourceStanding.ExtensionMissing) }
+
+        approve(address = "https://again.example/index.pb")
+        val offered = until { state -> state.sources.all { it.standing is SourceStanding.OtherExtension } }.sources
+        sources.reconnect(offered[0])
+        val after = until { it.sources[0].standing == SourceStanding.Ready }.sources
+        assertEquals(instances.map { it.id }, after.map { it.id })
+        assertIs<SourceStanding.OtherExtension>(after[1].standing)
+        assertEquals(before, stored())
     }
 
     @Test

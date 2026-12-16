@@ -255,6 +255,26 @@ class SourcesScreenTest {
     }
 
     @Test
+    fun sourceWhoseExtensionCannotBeUsedSaysWhatToDoAndOffersNoBrowsing() {
+        val said = mapOf(
+            SourceStanding.ExtensionMissing to listOf("isn't installed"),
+            SourceStanding.ExtensionDamaged to listOf("damaged or missing", "Install the extension again"),
+            SourceStanding.ExtensionUnreadable to listOf("couldn't read", "Restart Renkan"),
+            SourceStanding.OffWithoutExtension to listOf("Off", "isn't installed"),
+        )
+        for ((standing, texts) in said) {
+            test(SourcesState(loaded = true, sources = listOf(ready.copy(standing = standing)))) { sources ->
+                texts.forEach { onNodeWithText(it, substring = true).assertIsDisplayed() }
+                for (absent in listOf("Browse Home", "Search all sources", "Change key")) onAllNodesWithText(absent).assertCountEquals(0)
+                val off = standing == SourceStanding.OffWithoutExtension
+                onAllNodesWithText(if (off) "Turn off" else "Turn on").assertCountEquals(0)
+                onNodeWithText(if (off) "Turn on" else "Turn off").performClick()
+                assertEquals(listOf("enable s $off"), sources.calls)
+            }
+        }
+    }
+
+    @Test
     fun sourceIsBrowsedSearchedAndLeftOneStepAtATime() = test(SourcesState(loaded = true, sources = listOf(ready))) { sources ->
         onNodeWithText("Browse Home").performClick()
         sources.state.update { it.copy(browsing = it.browsing!!.copy(titles = listOf(seed, seed), hasMore = true)) }

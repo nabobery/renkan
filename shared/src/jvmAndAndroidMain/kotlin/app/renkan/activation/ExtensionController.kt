@@ -119,6 +119,9 @@ class ExtensionController internal constructor(
     private var records = emptyMap<String, ActivationRecord>()
     private var enabled = emptySet<RepositoryId>()
     private var damaged = emptySet<Sha256>()
+
+    /** What could not be read at the start. Only another start or installation looks again. */
+    private var unreadable = emptySet<Sha256>()
     private val tasks = HashMap<String, Task>()
     private val asked = HashMap<String, Asked>()
     private val problems = HashMap<String, ExtensionProblem>()
@@ -141,6 +144,8 @@ class ExtensionController internal constructor(
         /** What runs, from when that is stored until it ended: the version, and the Runtime beside it. */
         var probing = emptyList<PackageApproval>()
     }
+
+    private class UnreadablePackageException(val packageName: String, cause: IOException) : Exception(cause)
 
     private class Run(val report: TrialReport, val runtime: Sha256?)
 
@@ -186,7 +191,7 @@ class ExtensionController internal constructor(
     }
 
     override fun check(packageName: String) {
-        val active = synchronized(lock) { records[packageName]?.active?.takeIf { it.standing(enabled, damaged) == Standing.Usable } } ?: return
+        val active = synchronized(lock) { records[packageName]?.active?.takeIf { it.standing() == Standing.Usable } } ?: return
         begin(packageName, active.repositoryId ?: return, ExtensionStep.Checking) { recheck(it, active) }
     }
 
@@ -215,7 +220,7 @@ class ExtensionController internal constructor(
 
     override suspend fun code(packageName: String, digest: Sha256): ActiveCode? {
         state.first { it.loaded }
-        fun isUsable() = synchronized(lock) { ready && records[packageName]?.active?.let { it.digest == digest && it.standing(enabled, damaged) == Standing.Usable } == true }
+        fun isUsable() = synchronized(lock) { ready && records[packageName]?.active?.let { it.digest == digest && it.standing() == Standing.Usable } == true }
         if (!isUsable()) return null
         val file = files.find(digest)
         val inspected = file?.let { inspector.inspect(it) }
@@ -241,25 +246,26 @@ class ExtensionController internal constructor(
         try {
             val db = database()
             val stored = db.read { it.activation.records() }.values.flatMap { it.digests }.toSet()
-            val unreadable = HashSet<Sha256>()
+            val unread = HashSet<Sha256>()
             val broken = stored.filterTo(HashSet()) {
                 try {
                     files.find(it) == null
                 } catch (_: IOException) {
                     // It may be whole, so its version is kept and only not used until the next start.
-                    unreadable += it
+                    unread += it
                     false
                 }
             }
-            val (found, afterwards) = db.write { it.activation.recover(broken, unreadable) to it.stored() }
+            val (found, afterwards) = db.write { it.activation.recover(broken, unread) to it.stored() }
             try {
                 files.keepOnly(found.values.flatMapTo(HashSet()) { it.record.digests })
             } catch (_: IOException) {
                 // What could not be deleted only takes up space. The next start tries again.
             }
-            val active = found.values.mapNotNull { it.record.active?.digest }.filter { it !in broken && it !in unreadable && usesRuntime(it) }
+            val active = found.values.mapNotNull { it.record.active?.digest }.filter { it !in broken && it !in unread && usesRuntime(it) }
             synchronized(lock) {
-                damaged = broken + unreadable
+                damaged = broken
+                unreadable = unread
                 usingRuntime += active
                 for ((packageName, recovery) in found) {
                     val outcome = recovery.outcome
@@ -315,6 +321,8 @@ class ExtensionController internal constructor(
             throw failure
         } catch (_: LibraryStaleStateException) {
             report(task, ExtensionProblem.NotOffered)
+        } catch (failure: UnreadablePackageException) {
+            report(task, ExtensionProblem.NotRead(failure.packageName))
         } catch (_: Exception) {
             report(task, ExtensionProblem.NotSaved)
         } finally {
@@ -346,8 +354,11 @@ class ExtensionController internal constructor(
         update(task) { task.step = ExtensionStep.Trying }
         val caller = currentCoroutineContext()
         trying.withLock {
-            val file = files.find(approval.digest) ?: return report(task, ExtensionProblem.NotDownloaded(RefreshProblem.NotStored))
-            synchronized(lock) { damaged = damaged - approval.digest }
+            val file = reading(approval) { files.find(it) } ?: return report(task, ExtensionProblem.NotDownloaded(RefreshProblem.NotStored))
+            synchronized(lock) {
+                damaged = damaged - approval.digest
+                unreadable = unreadable - approval.digest
+            }
             probe(task, approval, checked.candidate.inspected, file, checked.candidate.listed, checked.snapshot) {
                 it.activation.activate(approval)
                 caller.ensureActive()
@@ -358,8 +369,8 @@ class ExtensionController internal constructor(
     /** Runs [active] again. Only a listing of the same version says which sources it should have. */
     private suspend fun recheck(task: Task, active: PackageApproval) {
         trying.withLock {
-            val inspected = inspect(active.digest)
-            val file = files.find(active.digest)
+            val inspected = reading(active, ::inspect)
+            val file = reading(active) { files.find(it) }
             if (inspected == null || file == null) return update(task) { damaged = damaged + active.digest }
             val repositoryId = checkNotNull(active.repositoryId)
             val (snapshot, catalog) = database().read { it.catalog.repository(repositoryId)?.snapshot to it.catalog.catalog(repositoryId) }
@@ -441,9 +452,9 @@ class ExtensionController internal constructor(
     private suspend fun usableRuntime(): UsableRuntime? {
         val (active, repositories) = database().read { it.activation.record(RuntimePackage.NAME).active to it.catalog.repositories() }
         val enabled = repositories.filter { it.enabled }.associateBy { it.id }
-        if (active == null || active.standing(enabled.keys, synchronized(lock) { damaged }) != Standing.Usable) return null
-        val file = files.find(active.digest)
-        val inspected = inspect(active.digest)
+        if (active == null || synchronized(lock) { active.standing(enabled.keys, damaged, unreadable) } != Standing.Usable) return null
+        val file = reading(active) { files.find(it) }
+        val inspected = reading(active, ::inspect)
         if (file == null || inspected == null) {
             synchronized(lock) { damaged = damaged + active.digest }
             return null
@@ -461,6 +472,13 @@ class ExtensionController internal constructor(
     }
 
     private suspend fun inspect(digest: Sha256): InspectedPackage? = files.find(digest)?.let { inspector.inspect(it) }
+
+    /** Runs [read] on the file of [version], so a failure is not taken for one of the library. */
+    private suspend fun <T> reading(version: PackageApproval, read: suspend (Sha256) -> T): T = try {
+        read(version.digest)
+    } catch (failure: IOException) {
+        throw UnreadablePackageException(version.packageName, failure)
+    }
 
     private fun ask(task: Task, question: Asked) = update(task) { asked[task.packageName] = question }
 
@@ -532,7 +550,7 @@ class ExtensionController internal constructor(
                 ExtensionStatus(
                     packageName = name,
                     active = active,
-                    standing = active?.standing(enabled, damaged) ?: Standing.Usable,
+                    standing = active?.standing() ?: Standing.Usable,
                     step = tasks[name]?.step,
                     // A task that asks is still running for a moment, and could not be started again.
                     question = asked[name]?.question.takeIf { name !in tasks },
@@ -548,11 +566,14 @@ class ExtensionController internal constructor(
     }
 
     /** Called under [lock]. */
+    private fun PackageApproval.standing(): Standing = standing(enabled, damaged, unreadable)
+
+    /** Called under [lock]. */
     private fun runtimeFor(digest: Sha256): RuntimeStatus {
         val active = records[RuntimePackage.NAME]?.active
         // A run that failed before it asked for anything shows nothing of the Runtime.
         val run = runs[digest]?.takeIf { it.report.outcome is TrialOutcome.Started || it.report.lookups.isNotEmpty() }
-        return runtimeStatus(active, active?.standing(enabled, damaged) ?: Standing.Usable, runtimeOffers, run?.report, run?.runtime)
+        return runtimeStatus(active, active?.standing() ?: Standing.Usable, runtimeOffers, run?.report, run?.runtime)
     }
 
     private companion object {

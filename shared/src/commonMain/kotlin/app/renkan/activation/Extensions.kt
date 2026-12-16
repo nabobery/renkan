@@ -100,6 +100,9 @@ sealed interface ExtensionProblem {
     /** The file of the version [damaged] was damaged, so the one before it is active again. */
     data class Restored(val damaged: Long) : ExtensionProblem
 
+    /** The file of [packageName], which is the Runtime or the package itself, could not be read just now. */
+    data class NotRead(val packageName: String) : ExtensionProblem
+
     /** The library could not record the change. */
     data object NotSaved : ExtensionProblem
 }

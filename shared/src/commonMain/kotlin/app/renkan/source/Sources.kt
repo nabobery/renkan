@@ -162,9 +162,25 @@ sealed interface SourceStanding {
     /** The extension it was set up with is not installed, or its repository is off. */
     data object ExtensionMissing : SourceStanding
 
+    /** Both of these: the person turned it off, and its extension is missing. */
+    data object OffWithoutExtension : SourceStanding
+
+    /** The file of its extension is damaged or missing. */
+    data object ExtensionDamaged : SourceStanding
+
+    /** The file of its extension could not be read when Renkan started, and is looked at again when it next starts. */
+    data object ExtensionUnreadable : SourceStanding
+
     /** An extension of the same name is installed from [origin] at [address], not from [before]. */
     data class OtherExtension(val origin: SourceOrigin, val address: String, val before: String) : SourceStanding
 }
+
+/**
+ * Whether what the person already sees of the source may go on. A damaged or unreadable file only
+ * keeps its extension from starting, not from finishing what it was started for.
+ */
+internal val SourceStanding.mayGoOn: Boolean
+    get() = this == SourceStanding.Ready || this == SourceStanding.ExtensionDamaged || this == SourceStanding.ExtensionUnreadable
 
 /** A configured source as it was when searched. What it found is not offered once it is connected to another extension. */
 data class SearchedSource(val id: SourceInstanceId, val connection: Long)

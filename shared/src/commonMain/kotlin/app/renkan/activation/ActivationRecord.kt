@@ -38,6 +38,9 @@ enum class Standing {
     /** Its file is missing or no longer has the recorded digest. */
     Damaged,
 
+    /** Its file could not be read when Renkan started, which says nothing about its bytes. The next start looks again. */
+    Unreadable,
+
     /** Its repository is turned off. It may be used again once the repository is turned on. */
     TurnedOff,
 
@@ -45,11 +48,15 @@ enum class Standing {
     Revoked,
 }
 
-/** Whether this version may be used while the repositories [enabled] are on and the files of [damaged] are missing or changed. */
-internal fun PackageApproval.standing(enabled: Set<RepositoryId>, damaged: Set<Sha256>): Standing = when {
+/**
+ * Whether this version may be used while the repositories [enabled] are on, the files of [damaged] are
+ * missing or changed and those of [unreadable] could not be read.
+ */
+internal fun PackageApproval.standing(enabled: Set<RepositoryId>, damaged: Set<Sha256>, unreadable: Set<Sha256> = emptySet()): Standing = when {
     repositoryId == null -> Standing.Revoked
     repositoryId !in enabled -> Standing.TurnedOff
     digest in damaged -> Standing.Damaged
+    digest in unreadable -> Standing.Unreadable
     else -> Standing.Usable
 }
 

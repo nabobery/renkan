@@ -31,6 +31,7 @@ import app.renkan.activation.PackageApproval
 import app.renkan.activation.ProvidedSource
 import app.renkan.activation.RuntimeModule
 import app.renkan.activation.RuntimeOffer
+import app.renkan.activation.RuntimePackage
 import app.renkan.activation.RuntimeStatus
 import app.renkan.activation.Sha256
 import app.renkan.activation.SourceDifference
@@ -155,7 +156,15 @@ class ExtensionControlsTest {
             extensions.show(ExtensionStatus("app.Alpha", active = version(22), standing = Standing.Damaged))
             waitForIdle()
             assertAbsent("Install again")
-            assertEquals(List(3) { "install r1 app.Alpha" }, extensions.calls)
+            extensions.show(ExtensionStatus("app.Alpha", active = version(21), standing = Standing.Unreadable))
+            assertShown("Restart Renkan, or install it again")
+            assertAbsent("Check now")
+            click("Install again")
+            assertEquals(List(4) { "install r1 app.Alpha" }, extensions.calls)
+            extensions.show(ExtensionStatus("app.Alpha", active = version(21), problem = ExtensionProblem.NotRead("app.Alpha")))
+            assertShown("couldn't read the extension's file")
+            extensions.show(ExtensionStatus("app.Alpha", active = version(21), problem = ExtensionProblem.NotRead(RuntimePackage.NAME)))
+            assertShown("couldn't read the file of the Keiyoushi Runtime")
         }
         catalogOf(listed("Alpha", library = "1.7")) {
             extensions.show()

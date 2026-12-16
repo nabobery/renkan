@@ -39,6 +39,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.v2.runComposeUiTest
+import app.renkan.activation.Sha256
 import app.renkan.library.ChapterAvailability
 import app.renkan.library.LibraryActivity
 import app.renkan.library.LibraryCategory
@@ -52,6 +53,9 @@ import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ManifestRevisionId
+import app.renkan.library.storage.RepositoryId
+import app.renkan.library.storage.SourceInstanceId
+import app.renkan.library.storage.SourceOrigin
 import app.renkan.reader.ChapterReader
 import app.renkan.reader.ReaderAction
 import app.renkan.reader.ReaderProblem
@@ -64,6 +68,9 @@ import kotlin.time.Clock
 import kotlin.time.Instant
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
+import app.renkan.source.ConfiguredSource
+import app.renkan.source.SourceStanding
+import app.renkan.source.SourcesState
 
 @OptIn(ExperimentalTestApi::class)
 class LibraryScreenTest {
@@ -276,6 +283,47 @@ class LibraryScreenTest {
             onNodeWithText("Bookmark").performClick()
         }
         assertEquals(listOf("bookmark c1 true"), library.calls)
+    }
+
+    @Test
+    fun editionSaysWhyItsOwnSourceCannotBeUsedAndStaysAsItWas() {
+        val chapters = listOf(standard.chapters[0].copy(availability = ChapterAvailability.Unchecked, bookmarked = true), standard.chapters[1].copy(pageCount = 0, failedPages = 0, availability = ChapterAvailability.Unresolved, revision = null))
+        val home = standard.copy(chapters = chapters, sourceName = "Komga", sourceId = SourceInstanceId("home"))
+        val work = home.copy(id = EditionId("e3"), chapters = emptyList(), sourceId = SourceInstanceId("work"))
+        val local = standard.copy(id = EditionId("e4"), chapters = listOf(standard.chapters[2].copy(id = ChapterId("l3"))))
+        val ready = ConfiguredSource(home.sourceId!!, "Komga", "https://library.example", SourceStanding.Ready, 1, "app.example")
+        val other = SourceStanding.OtherExtension(SourceOrigin(RepositoryId("r"), Sha256("ab".repeat(32))), "https://new.example/index.pb", "https://old.example/index.pb")
+        val said = mapOf(
+            SourceStanding.Off to "Komga is off",
+            SourceStanding.OffWithoutExtension to "Komga is off, and its extension",
+            SourceStanding.ExtensionMissing to "The extension for Komga isn't installed",
+            SourceStanding.ExtensionDamaged to "The extension for Komga is damaged",
+            SourceStanding.ExtensionUnreadable to "couldn't read the extension for Komga",
+            SourceStanding.KeyMissing to "can't read the key for Komga",
+            other to "from another repository or signer",
+        )
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(home, local, work)))
+        val sources = SourcesScreenTest.FakeSources(SourcesState())
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false, sources = sources) }
+
+            // Until the sources are known, nothing is said about them.
+            onAllNodesWithText("Sources.", substring = true).assertCountEquals(0)
+            for ((standing, text) in said) {
+                sources.state.value = SourcesState(loaded = true, sources = listOf(ready.copy(standing = standing), ready.copy(id = work.sourceId!!)))
+                onNode(hasText(text, substring = true) and hasText("under Sources.", substring = true)).assertIsDisplayed()
+                onAllNodesWithText("Sources.", substring = true).assertCountEquals(1)
+                onAllNodes(isHeading() and hasText("Standard")).assertCountEquals(3)
+                onNode(hasText("Ch. 41") and hasText("3 pages", substring = true)).assertIsDisplayed()
+                onNode(hasText("Ch. 42") and hasText("Pages not loaded")).assertIsDisplayed()
+                onAllNodes(hasText("Can't open the file", substring = true)).assertCountEquals(1)
+            }
+            onNode(hasText("Ch. 41") and hasClickAction()).performClick()
+            sources.state.value = SourcesState(loaded = true, sources = listOf(ready, ready.copy(id = work.sourceId!!)))
+            onAllNodesWithText("Sources.", substring = true).assertCountEquals(0)
+        }
+        assertEquals(listOf("open c1"), library.calls)
+        assertEquals(emptyList(), sources.calls)
     }
 
     @Test

@@ -1388,6 +1388,7 @@ class LibraryControllerTest {
         val controller = open()
         val remote = controller.idle().edition("Remote")
         assertEquals("7", remote.sourceName)
+        assertNotNull(remote.sourceId)
 
         controller.removeEdition(remote.id)
         val removed = controller.state.first { it.undoableRemoval != null && !it.savingEditionChange }
