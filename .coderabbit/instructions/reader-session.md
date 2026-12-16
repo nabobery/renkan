@@ -8,6 +8,8 @@ paths:
   - "shared/src/jvmAndIosTest/kotlin/app/renkan/library/storage/ReadingProgressTest.kt"
   - "shared/src/jvmAndAndroidMain/kotlin/app/renkan/library/LibraryController.kt"
   - "shared/src/commonMain/kotlin/app/renkan/library/index/PageImageCheck.kt"
+  - "shared/src/commonMain/kotlin/app/renkan/library/index/WebpCheck.kt"
+  - "shared/src/commonMain/kotlin/app/renkan/library/index/LosslessStart.kt"
   - "shared/src/jvmAndAndroidMain/kotlin/app/renkan/library/index/ChapterPages.kt"
   - "shared/src/jvmAndAndroidMain/kotlin/app/renkan/library/index/PngStreamCheck.kt"
   - "shared/src/jvmAndAndroidMain/kotlin/app/renkan/library/index/LocalChapterIndexer.kt"
@@ -51,6 +53,13 @@ the reservation for images that decode as a whole, so a value that is too small
 or that overflows breaks the limit without an error. Report a reservation that is
 released before the memory or decoder it covers.
 
-ADR 0006 and `docs/building.md` accept that JPEG data is checked by structure and
-by decoding, not as a full stream. A damaged region of a skipped JPEG can
-therefore count as read.
+A lossless or transparent WebP makes a decoder keep the whole image, and a few
+bytes can ask for large decoding tables. `WebpCheck` and `LosslessStart` estimate
+that memory, so look for a file that needs more than they state. Android's
+decoder fills rows it has no data for and reports success. `AndroidPageImaging`
+decodes the last rows first, so a page cut short fails. Report a path where such
+a page can still count.
+
+ADR 0006, ADR 0014 and `docs/building.md` accept that JPEG and WebP data is
+checked by structure and by decoding, not as a full stream. A damaged region of a
+skipped JPEG or WebP can therefore count as read.
