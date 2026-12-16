@@ -489,7 +489,7 @@ class ReaderScreenTest {
     }
 
     @Test
-    fun readMarkOfferIsReachedByKeyboardAndUncoversThePageOnceDismissedUntilTheNextOne() {
+    fun readMarkOfferIsReachedByKeyboardAndDismissingItGivesTheKeyboardBackToThePages() {
         val offered = paged(ReadingDirection.TopToBottom).copy(offersReadMark = true)
         val reader = FakeReader("Ch. 7", offered)
         runComposeUiTest {
@@ -499,17 +499,13 @@ class ReaderScreenTest {
             onNodeWithText("Mark as read").assertIsFocused()
 
             onNodeWithText("Not now").performClick()
-            onAllNodesWithText("Mark as read").assertCountEquals(0)
-            reader.view.value = offered.copy(frame = 1)
+            waitForIdle()
+            assertEquals(1, reader.declinedReadMarks)
+            reader.view.value = offered.copy(offersReadMark = false, frame = 1)
             onAllNodesWithText("Mark as read").assertCountEquals(0)
             onRoot().performKeyInput { pressKey(Key.PageDown) }
             waitForIdle()
             assertEquals(listOf(true), reader.turns)
-
-            reader.view.value = offered.copy(offersReadMark = false, frame = 2)
-            waitForIdle()
-            reader.view.value = offered.copy(frame = 3)
-            onNodeWithText("Mark as read").assertIsDisplayed()
         }
         assertEquals(0, reader.readMarks)
     }

@@ -77,6 +77,9 @@ interface ChapterReader {
      * its reading progress started over, nothing is recorded and places are no longer saved.
      */
     fun markRead()
+
+    /** Takes back the offer of [markRead] until the person leaves the chapter's end and reaches it again. */
+    fun declineReadMark()
 }
 
 /** What turning a page did. */

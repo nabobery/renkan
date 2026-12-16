@@ -87,7 +87,11 @@ internal class SourceHost(context: Context, opened: Parcel) {
                 val line = Line(ParcelFileDescriptor.CREATOR.createFromParcel(data))
                 val call = scope.launch(start = CoroutineStart.LAZY) { answer(line) { out -> run(kind, argument, out) } }
                 calls[number] = call
-                call.invokeOnCompletion { calls -= number }
+                call.invokeOnCompletion {
+                    calls -= number
+                    // A call cancelled before it ran never used its line.
+                    line.close()
+                }
                 call.start()
             }
             SourceProtocol.CANCEL -> calls[data.readInt()]?.cancel()

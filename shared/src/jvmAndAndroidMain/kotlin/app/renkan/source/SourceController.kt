@@ -435,7 +435,7 @@ class SourceController(
 
     override fun declineSameTitle() = synchronized(lock) { showTitle { it.copy(asksSameTitle = false) } }
 
-    override fun read(chapterKey: String) = withOpened { listing -> library.openChapter(gateway.keepForReading(listing, chapterKey)) }
+    override fun read(chapterKey: String) = withOpened { listing -> library.openWhileWanted(gateway.keepForReading(listing, chapterKey)) }
 
     override fun search(text: String) {
         val link = linkIn(text)
