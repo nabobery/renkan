@@ -36,7 +36,7 @@ class SiteCookiesTest {
 
     @Test
     fun storedCookiesReadBackTheSame() {
-        assertEquals(cookies, SiteCookies.decode(cookies.encode()))
+        for (stored in listOf(cookies, SiteCookies.None)) assertEquals(stored, SiteCookies.decode(stored.encode()))
         val renewed = cookies.changed(site, "session", "a b,\"c\"=")
         assertEquals(renewed, SiteCookies.decode(renewed.encode()))
     }

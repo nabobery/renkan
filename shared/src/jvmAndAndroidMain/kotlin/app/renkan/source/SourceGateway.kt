@@ -233,8 +233,16 @@ class SourceGateway(
     /** Counts the sign-ins that an answer of their site ended. */
     val endedSignIns: StateFlow<Long> = mutableEndedSignIns.asStateFlow()
 
+    /** Whether [source] is signed in to any of its sites, as far as its answers said. */
+    @Throws(IOException::class)
+    suspend fun isSignedIn(source: SourceInstanceId): Boolean = siteSessions.isSignedIn(source)
+
     /** The sites [source] asked for that the person has not allowed. */
-    fun asked(source: SourceInstanceId): List<SiteOrigin> = requests[source]?.refused?.value.orEmpty()
+    fun asked(source: SourceInstanceId): List<SiteOrigin> {
+        // A request may be refused just before its site is allowed and say so just after.
+        val allowed = websites[source]?.origins.orEmpty()
+        return requests[source]?.refused?.value.orEmpty().filter { it !in allowed }
+    }
 
     /** The sites [source] may use, also one that already runs. */
     suspend fun sites(source: SourceInstanceId): Set<SiteOrigin> = permitting.withLock { database().read { it.remote.siteOrigins(source) } }
@@ -415,23 +423,27 @@ class SourceGateway(
         }
     }
 
-    /** Keeps renewed cookies, for which nobody waits. Without them the site may ask to sign in again, which the person can do. */
+    /** Keeps renewed cookies, for which nobody waits. */
     private fun keep(session: SiteSession) {
         sessions.scope.launch {
-            try {
-                siteSessions.save(session)
-                if (session.cookies.isEmpty) mutableEndedSignIns.update { it + 1 }
-            } catch (failure: CancellationException) {
-                throw failure
-            } catch (_: Exception) {
-                // The session goes on until the app ends.
-            }
+            save(session)
+            if (session.cookies.isEmpty) mutableEndedSignIns.update { it + 1 }
         }
+    }
+
+    /** Without them the site may ask to sign in again, which the person can do. What fails here is tried again with the next request. */
+    private suspend fun save(session: SiteSession) = try {
+        siteSessions.save(session)
+    } catch (failure: CancellationException) {
+        throw failure
+    } catch (_: Exception) {
+        // The session goes on as it is.
     }
 
     private suspend fun use(source: SourceInstanceId, permission: SourceTicket?, connection: Long? = null): Pair<SourceSessions.Lease, SourceTicket> {
         val (ticket, instance) = load { it.remote.sourceTicket(source) to it.remote.source(source)!! }
         if ((permission != null && permission != ticket) || (connection != null && connection != ticket.connection)) throw SourceFailure(SourceProblem.Unavailable)
+        websites[source]?.session?.takeIf { it.isUnsaved }?.let { sessions.scope.launch { save(it) } }
         return reporting(source) { sessions.acquire(ticket) { start(instance, ticket) } } to ticket
     }
 

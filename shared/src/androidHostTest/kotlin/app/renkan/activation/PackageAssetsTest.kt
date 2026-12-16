@@ -2,6 +2,7 @@ package app.renkan.activation
 
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.FilterInputStream
 import java.io.IOException
 import java.util.zip.CRC32
 import java.util.zip.ZipEntry
@@ -10,8 +11,10 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertSame
+import kotlin.test.assertTrue
 
 /** The files of a package that its own code may read as resources. */
 class PackageAssetsTest {
@@ -66,6 +69,35 @@ class PackageAssetsTest {
             ZipOutputStream(out).use { it.putNextEntry(ZipEntry("assets/zeros")); it.write(ByteArray(1_000_000)); it.closeEntry() }
         }.toByteArray()
         assertFailsWith<IOException> { read(packed, AssetLimits(maxFiles = 1, maxBytes = 1_000)) }
+    }
+
+    @Test
+    fun largeFileIsRefusedLongBeforeItsEnd() {
+        val limit = 100_000
+        val archive = archive("assets/large" to ByteArray(10_000_000))
+        val input = object : FilterInputStream(ByteArrayInputStream(archive)) {
+            var count = 0
+
+            override fun read() = super.read().also { if (it != -1) count++ }
+            override fun read(buffer: ByteArray, offset: Int, length: Int) = super.read(buffer, offset, length).also { if (it > 0) count += it }
+        }
+        assertFailsWith<IOException> { PackageAssets.read(input, AssetLimits(maxFiles = 1, maxBytes = limit)) }
+        assertTrue(input.count < limit * 3, "It read ${input.count} bytes.")
+        assertEquals(limit, read(archive("assets/large" to ByteArray(limit)), AssetLimits(maxFiles = 1, maxBytes = limit)).bytes("assets/large")!!.size)
+    }
+
+    @Test
+    fun archiveStaysOpenWhetherItsAssetsAreReadOrRefused() {
+        for (maxFiles in listOf(1, 0)) {
+            var closed = false
+            val input = object : FilterInputStream(ByteArrayInputStream(archive("assets/a" to text))) {
+                override fun close() {
+                    closed = true
+                }
+            }
+            assertEquals(maxFiles == 1, runCatching { PackageAssets.read(input, AssetLimits(maxFiles = maxFiles)) }.isSuccess)
+            assertFalse(closed)
+        }
     }
 
     @Test

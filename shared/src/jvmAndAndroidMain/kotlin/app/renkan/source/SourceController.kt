@@ -614,7 +614,7 @@ class SourceController(
         }
         val keys = stored.sources.filterTo(HashSet()) { source ->
             try {
-                secrets.read(source.id) != null
+                if (source.configuration.server == null) gateway.isSignedIn(source.id) else secrets.read(source.id) != null
             } catch (_: IOException) {
                 false
             }
@@ -629,6 +629,7 @@ class SourceController(
         }
         synchronized(lock) {
             mutableState.update { it.copy(loaded = true, sources = sources, offers = stored.offers, needingUpdate = stored.needingUpdate) }
+            mutableState.value.browsing?.source?.let { source -> showTitle { it.copy(details = it.details.on(source)) } }
             search.retain { mutableState.value.mayAsk(it) }
         }
     }

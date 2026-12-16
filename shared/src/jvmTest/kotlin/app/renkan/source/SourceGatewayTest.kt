@@ -450,10 +450,23 @@ class SourceGatewayTest {
         gateway.changeSecret(source, "a fourth")
         server.pages = listed
         assertProblem(SourceProblem.Unavailable) { first.bytes(chapter, 2) }
-        first.close()
-        gateway.changeSecret(source, "a fifth")
-        assertTrue(runCatching { first.bytes(chapter, 2) }.isFailure)
         assertContentEquals(images[2], gateway.open(chapter).bytes(chapter, 2))
+    }
+
+    @Test
+    fun closedChapterReadsNothingMoreAlsoWithAnotherKey() = gatewayTest {
+        val source = source()
+        val chapter = opened(source)
+        val (closed, open) = List(2) { gateway.open(chapter) }
+        assertContentEquals(images[0], closed.bytes(chapter, 0))
+        closed.close()
+        assertTrue(runCatching { closed.bytes(chapter, 1) }.isFailure)
+        gateway.changeSecret(source, "another")
+        val started = runner.started.size
+        assertTrue(runCatching { closed.bytes(chapter, 1) }.isFailure)
+        assertEquals(started, runner.started.size)
+        // The permission is still the one it had.
+        assertContentEquals(images[1], open.bytes(chapter, 1))
     }
 
     @Test

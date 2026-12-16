@@ -2,6 +2,7 @@ package app.renkan.activation
 
 import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.net.URL
@@ -32,14 +33,15 @@ internal class PackageAssets private constructor(private val files: Map<String, 
         fun read(archive: InputStream, limits: AssetLimits = AssetLimits()): PackageAssets {
             val files = LinkedHashMap<String, ByteArray>()
             var room = limits.maxBytes
-            val zip = ZipInputStream(archive)
-            while (true) {
-                val name = (zip.nextEntry ?: break).name
-                if (!isAsset(name)) continue
-                if (files.size == limits.maxFiles) throw IOException("The package has too many assets.")
-                val bytes = zip.readAtMost(room)
-                room -= bytes.size
-                if (files.put(name, bytes) != null) throw IOException("The package has two files named $name.")
+            ZipInputStream(LeftOpen(archive)).use { zip ->
+                while (true) {
+                    val name = (zip.nextEntry ?: break).name
+                    if (!isAsset(name)) continue
+                    if (files.size == limits.maxFiles) throw IOException("The package has too many assets.")
+                    val bytes = zip.readAtMost(room)
+                    room -= bytes.size
+                    if (files.put(name, bytes) != null) throw IOException("The package has two files named $name.")
+                }
             }
             return PackageAssets(files)
         }
@@ -50,6 +52,10 @@ internal class PackageAssets private constructor(private val files: Map<String, 
                 name.none { it == '\\' || it.isISOControl() } && !CODE.matches(name)
         }
     }
+}
+
+private class LeftOpen(archive: InputStream) : FilterInputStream(archive) {
+    override fun close() = Unit
 }
 
 /** Reads the current entry, which may say nothing true of its size. */
