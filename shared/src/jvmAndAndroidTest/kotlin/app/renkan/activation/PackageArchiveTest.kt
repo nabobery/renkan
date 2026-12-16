@@ -83,10 +83,15 @@ class PackageArchiveTest {
         assertFalse(accepts(ByteArray(0)))
         assertFalse(accepts("hello".encodeToByteArray()))
 
-        // With a ZIP64 locator before the end record, Android looks for no signing block.
-        val locator = buffer(20).putInt(0x07064b50).array()
-        val end = good.size - 22
-        assertFalse(accepts(good.copyOf(end) + locator + good.copyOfRange(end, good.size)))
+        // With a ZIP64 locator before the end record, Android looks for no signing block. The directory
+        // is said to include the 20 bytes, so that nothing else is wrong with the file.
+        fun withBeforeEnd(inserted: ByteArray): ByteArray {
+            val end = good.size - 22
+            val bytes = ByteBuffer.wrap(good.copyOf(end) + inserted + good.copyOfRange(end, good.size)).order(ByteOrder.LITTLE_ENDIAN)
+            val directorySize = end + inserted.size + 12
+            return bytes.putInt(directorySize, bytes.getInt(directorySize) + inserted.size).array()
+        }
+        assertFalse(accepts(withBeforeEnd(buffer(20).putInt(0x07064b50).array())))
     }
 
     @Test

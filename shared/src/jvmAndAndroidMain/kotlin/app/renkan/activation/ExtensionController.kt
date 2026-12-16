@@ -113,6 +113,9 @@ class ExtensionController internal constructor(
     /** [question] is about the catalog published as [snapshot]. [checked] is what an approval would try. */
     private class Asked(val question: ExtensionQuestion, val snapshot: Long, val checked: CandidateLoad.Checked? = null)
 
+    /** What there was when a read began. Code ran for [trials] already. */
+    private class Before(val tasks: List<Task>, val trials: List<Task>, val asked: Set<Asked>)
+
     init {
         scope.launch(work) {
             if (!recover()) return@launch
@@ -260,7 +263,7 @@ class ExtensionController internal constructor(
                 }
                 is CandidateVerdict.Rejected -> report(task, ExtensionProblem.Rejected(verdict.problems))
             }
-            is CandidateLoad.NeedsApproval -> ask(task, Asked(ExtensionQuestion.ContactOrigin(repositoryId, loaded.use, loaded.origin), loaded.snapshot))
+            is CandidateLoad.NeedsApproval -> ask(task, Asked(ExtensionQuestion.ContactOrigin(repositoryId, loaded.repositoryName, loaded.use, loaded.origin), loaded.snapshot))
             is CandidateLoad.NotDownloaded -> report(task, ExtensionProblem.NotDownloaded(loaded.problem))
             is CandidateLoad.Unsupported -> report(task, ExtensionProblem.Unsupported(loaded.reasons))
             CandidateLoad.NotAnExtension -> report(task, ExtensionProblem.NotAnExtension)
@@ -311,12 +314,13 @@ class ExtensionController internal constructor(
     }
 
     /**
-     * Reads the versions and shows them, and ends what the repositories no longer allow. When they
-     * cannot be read, what is shown stays.
+     * Reads the versions and shows them, and ends what the repositories no longer allow. What began
+     * or was asked meanwhile can rest on a later state, so only what was there before the read is
+     * ended by it. When nothing can be read, what is shown stays.
      */
     private suspend fun publish() {
         listing.withLock {
-            val started = synchronized(lock) { tasks.values.filter { it.probing != null } }
+            val before = synchronized(lock) { Before(tasks.values.toList(), tasks.values.filter { it.probing != null }, asked.values.toSet()) }
             val (stored, repositories) = try {
                 database().read { it.activation.records() to it.catalog.repositories() }
             } catch (failure: CancellationException) {
@@ -326,19 +330,19 @@ class ExtensionController internal constructor(
             }
             synchronized(lock) {
                 // Turning a repository off deletes its trials' records, also when it is on again by now.
-                started.filter { it.probing != null && stored[it.packageName]?.probing != it.probing }.forEach { it.job.cancel() }
+                before.trials.filter { it.probing != null && stored[it.packageName]?.probing != it.probing }.forEach { it.job.cancel() }
+                val current = repositories.filter { it.enabled }.associateBy { it.id }
+                before.tasks.filter { it.repositoryId != null && it.repositoryId !in current }.forEach { it.job.cancel() }
+                asked.values.removeAll { it in before.asked && it.snapshot != current[it.question.repositoryId]?.snapshot }
                 show(stored, repositories)
             }
         }
     }
 
-    /** Takes over what was read, and ends what the repositories no longer allow. Called under [lock]. */
+    /** Takes over what was read. Called under [lock]. */
     private fun show(stored: Map<String, ActivationRecord>, repositories: List<RepositoryRecord>) {
-        val current = repositories.filter { it.enabled }.associateBy { it.id }
         records = stored
-        enabled = current.keys
-        asked.values.retainAll { it.snapshot == current[it.question.repositoryId]?.snapshot }
-        tasks.values.filter { it.repositoryId != null && it.repositoryId !in current }.forEach { it.job.cancel() }
+        enabled = repositories.filter { it.enabled }.mapTo(HashSet()) { it.id }
         render()
     }
 

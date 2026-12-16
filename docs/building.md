@@ -135,7 +135,7 @@ If the library database cannot be opened, the add buttons stay disabled. This ca
 
 On Android, **Extension repositories** in the library's top bar lists the repositories you added. A repository publishes a list of extensions for reading from online sources. Renkan can show these lists and install extensions from them, but cannot read from online sources yet.
 
-- **Add repository** takes the `https://` address of a repository's index file. Renkan contacts a repository only when you add it, choose **Refresh**, or allow something it asked. Renkan keeps up to 100 repositories.
+- **Add repository** takes the `https://` address of a repository's index file. Renkan contacts a repository only when you add it, choose **Refresh**, **Install** or **Update**, or allow something it asked. Renkan keeps up to 100 repositories.
 - Each repository shows where it comes from, when it was last refreshed and how many extensions and sources it lists. If a refresh fails, the repository says why and keeps its last list, which stays available offline and after a restart. **Cancel refresh** stops a refresh.
 - Repositories refresh independently, so a slow one does not hold up the others. Up to eight refresh at once, and each gives up after a minute if it doesn't have the whole list by then.
 - If a repository sends Renkan to another server, or keeps its list on one, Renkan names that server and asks first. It also asks before accepting a list that states a different signing key. Renkan does not follow an address on your device or local network unless the repository itself is there.

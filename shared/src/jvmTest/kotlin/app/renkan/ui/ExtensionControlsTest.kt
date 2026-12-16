@@ -175,8 +175,8 @@ class ExtensionControlsTest {
         assertAbsent("Update")
         click("Don't allow")
         click("Approve and try")
-        extensions.show(ExtensionStatus("app.Alpha", question = ExtensionQuestion.ContactOrigin(id, OriginUse.Package, "https://files.example")))
-        assertShown("keeps its extensions on another server, https://files.example.")
+        extensions.show(ExtensionStatus("app.Alpha", question = ExtensionQuestion.ContactOrigin(id, "One", OriginUse.Package, "https://files.example")))
+        assertShown("One keeps its extensions on another server, https://files.example.")
         click("Allow server")
         assertEquals(listOf("answer app.Alpha false", "answer app.Alpha true", "answer app.Alpha true"), extensions.calls)
     }

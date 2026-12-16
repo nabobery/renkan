@@ -56,7 +56,7 @@ internal open class SqlActivationReader(private val connection: SQLiteConnection
     }
 }
 
-/** [poisonOnFailure] runs a write of several statements and keeps the transaction from committing when it fails. */
+/** [poisonOnFailure] runs what it is given and keeps the transaction from committing when that fails. */
 internal class SqlActivationWriter(connection: SQLiteConnection, requireActive: () -> Unit, private val poisonOnFailure: (() -> Unit) -> Unit) :
     SqlActivationReader(connection, requireActive), ActivationWriter {
 
@@ -107,5 +107,9 @@ internal class SqlActivationWriter(connection: SQLiteConnection, requireActive: 
         list(sql, *arguments) {}
     }
 
-    private fun stale(message: String): Nothing = throw LibraryStaleStateException(message)
+    private fun stale(message: String): Nothing {
+        val failure = LibraryStaleStateException(message)
+        poisonOnFailure { throw failure }
+        throw failure
+    }
 }
