@@ -15,6 +15,8 @@ import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.withLibrary
 import app.renkan.source.SourceFixture.approveExtension
 import app.renkan.source.SourceFixture.sourceIds
+import java.io.IOException
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -24,9 +26,11 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Runnable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
@@ -50,7 +54,8 @@ class WebsiteGatewayTest {
         }
         val runner = FakeRunner { server }
         val secrets = FakeSecrets()
-        val gateway = SourceGateway({ db }, SourceSessions(runner, scope), { ActivePackages { _, _ -> SourceFixture.code() } }, secrets)
+        @Volatile var database: suspend () -> LibraryDatabase = { db }
+        val gateway = SourceGateway({ database() }, SourceSessions(runner, scope), { ActivePackages { _, _ -> SourceFixture.code() } }, secrets)
 
         val access: SourceAccess.Sites get() = runner.started.last().start.access as SourceAccess.Sites
 
@@ -71,6 +76,29 @@ class WebsiteGatewayTest {
             ByteArraySink().also { sink -> pages.read(db.read { it.manifestRevisions(chapter).last() }.pages[index], sink) }.bytes().size
         } }
         fun cookies(value: String) = SiteCookies.signedIn(mapOf(site to "session=$value"))
+    }
+
+    /** Holds what would go on in it until [release]. */
+    private class HeldDispatcher : CoroutineDispatcher() {
+        private val held = mutableListOf<Pair<CoroutineContext, Runnable>>()
+        private var released = false
+        val holds = CompletableDeferred<Unit>()
+
+        override fun dispatch(context: CoroutineContext, block: Runnable) {
+            synchronized(held) {
+                if (!released) {
+                    held += context to block
+                    holds.complete(Unit)
+                    return
+                }
+            }
+            Dispatchers.Default.dispatch(context, block)
+        }
+
+        fun release() = synchronized(held) {
+            released = true
+            held.forEach { (context, block) -> Dispatchers.Default.dispatch(context, block) }
+        }
     }
 
     private fun websiteTest(body: suspend Fixture.() -> Unit) = libraryTest { path ->
@@ -389,5 +417,39 @@ class WebsiteGatewayTest {
         assertProblem(SourceProblem.SignInNeeded) { again(0) }
         server.pages = honest
         assertTrue(again(0) > 0)
+    }
+
+    @Test
+    fun siteRemovedBeforeItsApprovalReachedTheSourceStaysRemovedOnceItStartedAgain() = websiteTest {
+        val source = source()
+        gateway.titles(source, SourceQuery.Popular, 1)
+        val stored = HeldDispatcher()
+        val approving = CoroutineScope(stored).async(start = CoroutineStart.UNDISPATCHED) { gateway.approveSite(source, images) }
+        withTimeout(10.seconds) { stored.holds.await() }
+        assertEquals(setOf(site, images), db.read { it.remote.siteOrigins(source) })
+
+        gateway.removeSite(source, images)
+        gateway.titles(source, SourceQuery.Popular, 1)
+        assertEquals(2, runner.started.size)
+        stored.release()
+        approving.await()
+
+        assertEquals(setOf(site), access.origins)
+    }
+
+    @Test
+    fun signingOutThatTheLibraryCannotStoreStillEndsWhatRunsWithTheSession() = websiteTest {
+        val source = source()
+        gateway.signIn(source, connection(source), cookies("one"))
+        gateway.titles(source, SourceQuery.Popular, 1)
+        assertEquals("session=one", access.session.header(site))
+
+        database = { throw IOException("full") }
+        assertFailsWith<IOException> { gateway.signOut(source) }
+        database = { db }
+
+        gateway.titles(source, SourceQuery.Popular, 1)
+        assertNull(access.session.header(site))
+        assertEquals(emptyMap(), secrets.kept.toMap())
     }
 }

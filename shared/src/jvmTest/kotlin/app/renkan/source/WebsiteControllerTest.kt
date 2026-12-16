@@ -19,6 +19,8 @@ import app.renkan.library.index.TestImages
 import app.renkan.library.storage.LibraryWriter
 import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
+import app.renkan.library.storage.SourceOrigin
+import app.renkan.library.storage.SourceProfileId
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
@@ -40,8 +42,10 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -305,5 +309,99 @@ class WebsiteControllerTest {
         assertEquals("https://manga.example/s/1", page())
         server.chapters = { ListedChapters(it.title, emptyList(), TitleDetails(page = "https://other.example/s/1")) }
         assertNull(page())
+    }
+
+    @Test
+    fun coverIsAskedForAgainOnceTheSiteItLedToIsAllowed() = websiteTest {
+        val source = setUp()
+        var asked = 0
+        server.cover = {
+            asked++
+            for (wanted in listOf(images, mirror)) if (wanted !in access.origins) {
+                access.requests.refused(wanted)
+                throw SourceFailure(SourceProblem.OriginNotApproved, wanted.address)
+            }
+            TestImages.png(30, 40)
+        }
+        val cover = scope.async { sources.cover(source.id, "https://manga.example/1.png") }
+        source { images in it.website!!.asked }
+        sources.approveSite(source.id, SiteOrigin.of("https://unrelated.example")!!)
+        source { it.website!!.sites.size == 2 }
+        assertEquals(1, asked)
+        sources.approveSite(source.id, images)
+        source { mirror in it.website!!.asked }
+        sources.approveSite(source.id, mirror)
+        assertNotNull(cover.await())
+        assertEquals(3, asked)
+    }
+
+    @Test
+    fun coverThatIsMissingForAnotherReasonIsNotAskedForAgain() = websiteTest {
+        val source = setUp()
+        var asked = 0
+        server.cover = { asked++; access.requests.refused(images); throw SourceFailure(SourceProblem.NotFound) }
+        assertNull(sources.cover(source.id, "https://manga.example/1.png"))
+        assertEquals(1, asked)
+    }
+
+    @Test
+    fun sourceOfAWebsiteIsNamedWithItsLanguage() = websiteTest {
+        val source = setUp()
+        val language = library.openDatabase().read { it.remote.source(source.id) }!!.labels.language
+        assertTrue(language.isNotEmpty())
+        assertTrue(source.name.endsWith(" ($language)"), source.name)
+        sources.open(ListedTitle("/s/1", "Title"))
+        until { it.browsing?.opened?.chapters != null }
+        sources.add()
+        val edition = withTimeout(20_000) { library.state.first { it.editions.isNotEmpty() } }.editions.single()
+        assertEquals(source.name, edition.sourceName)
+    }
+
+    @Test
+    fun signInThatAnAnswerEndedIsNoLongerShown() = websiteTest {
+        val source = setUp()
+        signIn = { cookies }
+        sources.signIn(source.id)
+        source { it.website!!.signedIn }
+        sources.browse(source.id)
+        listed()
+        server.titles = { _, _ -> access.renew(site, "session", null); ListedTitles(listOf(ListedTitle("/s/2", "Second")), hasMore = false) }
+        sources.list(SourceQuery.Latest)
+        source { !it.website!!.signedIn }
+        assertEquals(emptyMap(), secrets.kept.toMap())
+    }
+
+    @Test
+    fun signingInToAnotherSourceWhileAPageIsOpenSaysSo() = websiteTest {
+        val first = setUp()
+        val second = library.openDatabase().write {
+            val stored = it.remote.source(first.id)!!
+            it.remote.addSource(stored.configuration.copy(profile = SourceProfileId("second")), it.activation.record(packageName).active!!.let { active -> SourceOrigin(active.repositoryId!!, active.signer) }, stored.labels, setOf(site))
+        }
+        sources.setEnabled(SourceInstanceId("none"), true)
+        notice()
+        until { it.sources.size == 2 }
+        val open = CompletableDeferred<Unit>()
+        val left = CompletableDeferred<Unit>()
+        var pages = 0
+        signIn = { pages++; open.complete(Unit); left.await(); null }
+        sources.signIn(first.id)
+        withTimeout(20_000) { open.await() }
+        sources.signIn(second)
+        assertTrue("sign-in" in notice())
+        assertEquals(1, pages)
+        left.complete(Unit)
+    }
+
+    @Test
+    fun chapterOfAWebsiteOpensInTheReader() = websiteTest {
+        setUp()
+        server.pages = { listOf(SourcePage(0, "/1", null), SourcePage(1, "/2", null)) }
+        server.image = { TestImages.png(30, 40L + it.index) }
+        sources.open(ListedTitle("/s/1", "Title"))
+        until { it.browsing?.opened?.chapters != null }
+        sources.read("/b/1")
+        assertEquals("One", withTimeout(20_000) { library.reader.filterNotNull().first() }.title)
+        library.closeChapter()
     }
 }

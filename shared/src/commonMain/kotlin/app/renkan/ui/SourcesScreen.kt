@@ -66,7 +66,6 @@ import app.renkan.discovery.SearchState
 import app.renkan.discovery.SourceResults
 import app.renkan.library.storage.RemoteChapterListing
 import app.renkan.library.storage.SavedSearch
-import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.source.Browsing
 import app.renkan.source.ConfiguredSource
@@ -313,7 +312,7 @@ internal fun SourceBrowseScreen(
             }
         }
         // A source may list a title more than once, so its key cannot name the row.
-        itemsIndexed(browsing.titles) { _, title -> TitleRow(browsing.source, title, source?.website, sources) }
+        itemsIndexed(browsing.titles) { _, title -> TitleRow(browsing.source, title, sources) }
         item(key = "end") {
             ListEnd(browsing.loading, browsing.problem, source, sources) {
                 if (browsing.hasMore) {
@@ -369,31 +368,24 @@ private fun SaveSearchDialog(text: String, saved: List<SavedSearch>, onDismiss: 
 private const val MAX_NAME = 200
 
 @Composable
-private fun TitleRow(source: SourceInstanceId, title: ListedTitle, website: WebsiteAccess?, sources: Sources) {
+private fun TitleRow(source: SourceInstanceId, title: ListedTitle, sources: Sources) {
     Row(
         Modifier.repositoryContent().clickable(onClickLabel = "Show chapters") { sources.open(title) }.heightIn(min = 48.dp).padding(vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        title.cover?.let { Cover(source, it, website, sources, Modifier.size(48.dp, 72.dp)) }
+        title.cover?.let { Cover(source, it, sources, Modifier.size(48.dp, 72.dp)) }
         Text(title.title.ifBlank { title.key }, style = MaterialTheme.typography.bodyLarge)
     }
 }
 
 /**
- * The cover at [address], or an empty place while it is asked for and when it cannot be shown. One
- * that is missing is asked for again once [website] may use the site it is on.
+ * The cover at [address], or an empty place while it is asked for and when it cannot be shown.
  */
 @Composable
-private fun Cover(source: SourceInstanceId, address: String, website: WebsiteAccess?, sources: Sources, modifier: Modifier, from: Long? = null) {
-    val allowed = website == null || SiteOrigin.of(address, allowLoopback = true) in website.sites
+private fun Cover(source: SourceInstanceId, address: String, sources: Sources, modifier: Modifier, from: Long? = null) {
     val cover by key(sources, source, address, from) {
-        var asked by remember { mutableStateOf(false) }
-        produceState<ImageBitmap?>(null, allowed) {
-            if (value != null || (asked && !allowed)) return@produceState
-            asked = true
-            value = sources.cover(source, address, from)
-        }
+        produceState<ImageBitmap?>(null) { value = sources.cover(source, address, from) }
     }
     Box(modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.shapes.small)) {
         cover?.let { Image(it, contentDescription = null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
@@ -408,7 +400,7 @@ private fun Details(source: SourceInstanceId?, from: Long?, cover: String?, deta
     var clipped by rememberSaveable { mutableStateOf(false) }
     Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            if (source != null && cover != null) Cover(source, cover, website, sources, Modifier.size(112.dp, 168.dp), from)
+            if (source != null && cover != null) Cover(source, cover, sources, Modifier.size(112.dp, 168.dp), from)
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 val people = listOfNotNull(details.author?.let { "Author: $it" }, details.artist?.takeIf { it != details.author }?.let { "Artist: $it" })
                 for (line in people + listOfNotNull(details.status?.label)) Text(line, style = MaterialTheme.typography.bodyMedium)

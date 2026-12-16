@@ -2,6 +2,12 @@ package app.renkan.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.runtime.saveable.SaveableStateRegistry
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -144,30 +150,43 @@ class WebsiteSourcesTest {
     }
 
     @Test
-    fun coverFromASiteAllowedLaterIsAskedForAgain() = test(
+    fun missingCoverIsAskedForOnceHoweverTheSitesChange() = test(
         with(WebsiteAccess(listOf(home), asked = listOf(images)), Browsing(source.id, titles = listOf(seed.copy(cover = "https://images.example/表紙 1.webp")))),
         prepare = { hasCovers = false },
     ) { sources ->
         waitForIdle()
         assertEquals(1, sources.covers.size)
-        sources.state.update { it.copy(notice = "Something else") }
-        waitForIdle()
-        assertEquals(1, sources.covers.size)
-        for (sites in listOf(listOf(home, mirror), listOf(home))) {
-            sources.state.update { it.copy(sources = listOf(source.copy(website = WebsiteAccess(sites, asked = listOf(images))))) }
+        for (sites in listOf(listOf(home, mirror), listOf(home, images), listOf(home))) {
+            sources.state.update { it.copy(sources = listOf(source.copy(website = WebsiteAccess(sites)))) }
             waitForIdle()
-            assertEquals(1, sources.covers.size, "$sites has nothing to do with it.")
+            assertEquals(1, sources.covers.size, "$sites")
         }
-        sources.hasCovers = true
-        sources.state.update { it.copy(sources = listOf(source.copy(website = WebsiteAccess(listOf(home, images))))) }
-        waitForIdle()
-        assertEquals(2, sources.covers.size)
-        sources.state.update { it.copy(sources = listOf(source.copy(website = WebsiteAccess(listOf(home, images, mirror))))) }
-        waitForIdle()
-        assertEquals(2, sources.covers.size)
-        sources.state.update { it.copy(sources = listOf(source.copy(website = WebsiteAccess(listOf(home))))) }
-        waitForIdle()
-        assertEquals(2, sources.covers.size)
+    }
+
+    @Test
+    fun sitesStayOpenWhenTheDeviceTurns() = runComposeUiTest {
+        val sources = SourcesScreenTest.FakeSources(with(WebsiteAccess(listOf(home))))
+        var kept by mutableStateOf<SaveableStateRegistry?>(SaveableStateRegistry(null) { true })
+        setContent {
+            kept?.let { registry ->
+                CompositionLocalProvider(LocalSaveableStateRegistry provides registry) {
+                    Box(Modifier.size(500.dp, 1200.dp)) { RenkanApp(darkTheme = false, sources = sources) }
+                }
+            }
+        }
+        onNodeWithText("Sources").performClick()
+        button("Sites…").performClick()
+        button("Remove https://comics.example").assertIsDisplayed()
+        val saved = runOnIdle { kept!!.performSave().also { kept = null } }
+        runOnIdle { kept = SaveableStateRegistry(saved) { true } }
+        button("Remove https://comics.example").assertIsDisplayed()
+    }
+
+    @Test
+    fun sourceWithoutAnAllowedSiteSaysThatItShowsNothing() = test(with(WebsiteAccess(emptyList()))) {
+        button("Sites…").performClick()
+        onNodeWithText("None, so this source can't show anything.").assertIsDisplayed()
+        onAllNodesWithText("Asked for, not allowed").assertCountEquals(0)
     }
 
     @Test

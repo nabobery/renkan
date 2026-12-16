@@ -17,6 +17,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -71,7 +72,7 @@ internal fun refusedSites(website: WebsiteAccess): String? =
 @Composable
 internal fun SitesButton(source: ConfiguredSource, sources: Sources) {
     val website = source.website ?: return
-    var choosing by remember(source.id) { mutableStateOf(false) }
+    var choosing by rememberSaveable(source.id) { mutableStateOf(false) }
     TextButton(onClick = { choosing = true }) { Text("Sites…") }
     if (choosing) SitesDialog(source, website, sources) { choosing = false }
 }

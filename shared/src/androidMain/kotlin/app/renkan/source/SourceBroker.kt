@@ -17,6 +17,7 @@ import okhttp3.CookieJar
 import okhttp3.Dns
 import okhttp3.Headers
 import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
 import okhttp3.Request
@@ -192,7 +193,10 @@ internal class SourceBroker(
             val url = response.request.url
             val now = System.currentTimeMillis()
             for (cookie in Cookie.parseAll(url, response.headers)) {
-                if (cookie.path == "/") used.renew(cookie.value.takeIf { cookie.expiresAt > now }) { access.renew(origin(url)!!, cookie.name, it) }
+                if (cookie.path != "/") continue
+                used.renew(cookie.value.takeIf { cookie.expiresAt > now }) { value ->
+                    access.renew(origin(url)!!, cookie.name, value) { other -> cookie.matches("${other.address}/".toHttpUrl()) }
+                }
             }
         }
 

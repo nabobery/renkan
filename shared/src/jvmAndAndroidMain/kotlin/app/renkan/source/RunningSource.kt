@@ -36,10 +36,14 @@ internal sealed interface SourceAccess {
             origins = origins - site
         }
 
-        /** Renews the cookie [name] of [site], or removes it when [value] is null, unless the source may no longer use the site or ended. Returns whether it did. */
+        /**
+         * Renews the cookie [name] of [site], or removes it when [value] is null, unless the source may
+         * no longer use the site or ended. So are its copies at other sites the source may use, where
+         * the cookie [covers] them. Returns whether it did.
+         */
         @Synchronized
-        fun renew(site: SiteOrigin, name: String, value: String?): Boolean =
-            (!ended && site in origins && session.changed(site, name, value)).also { if (it) renewed() }
+        fun renew(site: SiteOrigin, name: String, value: String?, covers: (SiteOrigin) -> Boolean = { false }): Boolean =
+            (!ended && site in origins && session.changed(site, name, value, origins.filter(covers))).also { if (it) renewed() }
 
         /** Lets no answer to this start change a cookie from now on. */
         @Synchronized

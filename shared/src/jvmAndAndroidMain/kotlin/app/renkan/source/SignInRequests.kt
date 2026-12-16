@@ -30,6 +30,8 @@ class SignInRequests(private val show: (SignInRequest) -> Boolean, private val d
     @Synchronized
     fun find(id: String?): SignInRequest? = open?.request?.takeIf { it.id == id }
 
+    val isOpen: Boolean @Synchronized get() = open != null
+
     override suspend fun ask(source: SourceInstanceId, sites: List<SiteOrigin>): SiteCookies? {
         val asked = synchronized(this) {
             if (open != null) return null

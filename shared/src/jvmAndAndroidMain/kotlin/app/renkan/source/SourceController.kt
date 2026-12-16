@@ -95,6 +95,9 @@ class SourceController(
     /** The sources whose key is being changed, once for each change. What is asked for them meanwhile waits. */
     private val changingKeys = MutableStateFlow(emptyList<SourceInstanceId>())
 
+    /** The sources whose page to sign in on was asked for, once for each time. Guarded by [lock]. */
+    private val signingIn = mutableListOf<SourceInstanceId>()
+
     /** Asks one source at a time, since only one can run. */
     private val search = SourceSearch(CoroutineScope(scope.coroutineContext + work), ListedTitle::key, concurrency = 1, fetch = ::searched)
     override val found: StateFlow<SearchState<SearchedSource, ListedTitle>> = search.state
@@ -105,7 +108,7 @@ class SourceController(
                 known.repositories.map { Triple(it.id, it.enabled, it.snapshot) } to installed.extensions.map { it.active to it.standing }
             }.distinctUntilChanged().collect { settle() }
         }
-        scope.launch(work) { gateway.refusals.drop(1).collect { publish() } }
+        for (changes in listOf(gateway.refusals, gateway.endedSignIns)) scope.launch(work) { changes.drop(1).collect { publish() } }
     }
 
     override fun setUp(offer: SourceOffer, address: String, key: String) {
@@ -164,8 +167,16 @@ class SourceController(
     override fun signIn(source: SourceInstanceId) {
         val shown = mutableState.value.sources.firstOrNull { it.id == source && it.standing == SourceStanding.Ready } ?: return
         val sites = shown.website?.sites.orEmpty().ifEmpty { return say("Allow one of its sites first.") }
+        synchronized(lock) {
+            if (signingIn.any { it != source }) return say("Another sign-in is open. Finish or cancel it first.")
+            signingIn += source
+        }
         scope.launch(work) {
-            val cookies = siteSignIn.ask(source, sites) ?: return@launch
+            val cookies = try {
+                siteSignIn.ask(source, sites)
+            } finally {
+                synchronized(lock) { signingIn -= source }
+            } ?: return@launch
             if (cookies.isEmpty) return@launch say("The site kept nothing that signs you in. Try again, and choose Done once you are signed in.")
             replaceSignIn(source) { gateway.signIn(source, shown.connection, cookies) }
         }
@@ -277,7 +288,14 @@ class SourceController(
             val connection = state.sources.firstOrNull { it.id == source && it.standing == SourceStanding.Ready }?.connection ?: return null
             if (from != null && from != connection) return null
             scope.async(covering) {
-                answerOf { withKey(source) { covers.cover(Triple(source, connection, address)) { gateway.cover(source, address, connection) } } }.getOrNull()
+                var answer = askForCover(source, address, connection)
+                while (answer.exceptionOrNull()?.sourceProblem() == SourceProblem.OriginNotApproved) {
+                    // What Renkan refused, since the extension may name another site or none.
+                    val refused = gateway.asked(source)
+                    this@SourceController.state.first { shown -> shown.sources.any { it.id == source && it.website?.sites.orEmpty().any(refused::contains) } }
+                    answer = askForCover(source, address, connection)
+                }
+                answer.getOrNull()
             }
         }
         return try {
@@ -290,6 +308,9 @@ class SourceController(
             asking.cancel()
         }
     }
+
+    private suspend fun askForCover(source: SourceInstanceId, address: String, connection: Long): Result<ImageBitmap> =
+        answerOf { withKey(source) { covers.cover(Triple(source, connection, address)) { gateway.cover(source, address, connection) } } }
 
     override fun list(query: SourceQuery) {
         synchronized(lock) {

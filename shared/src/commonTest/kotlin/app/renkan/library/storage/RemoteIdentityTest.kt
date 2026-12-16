@@ -124,4 +124,17 @@ class RemoteIdentityTest {
         assertEquals("-9223372036854775808", source(SourceLabels()).displayName)
         assertEquals("Komga", source(SourceLabels("Komga")).displayName)
     }
+
+    @Test
+    fun sourcesOfOneWebsiteAreToldApartByLanguageAndThoseOnAServerAreNot() {
+        fun name(labels: SourceLabels, server: SourceServer? = null) = SourceInstance(
+            SourceInstanceId("i"), SourceConfiguration("app.example", SourceId(7), server), null, "https://one.example/index.pb",
+            Sha256("ab".repeat(32)), labels, enabled = true, connection = 1,
+        ).displayName
+
+        assertEquals("Comics (en)", name(SourceLabels("Comics", "en")))
+        assertEquals("Comics (es)", name(SourceLabels("Comics", "es")))
+        assertEquals("7 (en)", name(SourceLabels(language = "en")))
+        assertEquals("Komga", name(SourceLabels("Komga", "all"), SourceServer.parse("https://komga.example")))
+    }
 }
