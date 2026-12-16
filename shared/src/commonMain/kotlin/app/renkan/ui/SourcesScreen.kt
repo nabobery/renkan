@@ -1,7 +1,10 @@
 package app.renkan.ui
 
+import androidx.compose.foundation.Image
+import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -35,13 +38,19 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalSoftwareKeyboardController
+import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -49,23 +58,35 @@ import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.renkan.discovery.PageStatus
+import app.renkan.discovery.SearchState
+import app.renkan.discovery.SourceResults
 import app.renkan.library.storage.RemoteChapterListing
+import app.renkan.library.storage.SavedSearch
+import app.renkan.library.storage.SourceInstanceId
 import app.renkan.source.Browsing
 import app.renkan.source.ConfiguredSource
+import app.renkan.source.ListedTitle
 import app.renkan.source.MAX_SEARCH_TEXT
 import app.renkan.source.OpenedTitle
+import app.renkan.source.SearchedSource
 import app.renkan.source.SourceOffer
 import app.renkan.source.SourceProblem
 import app.renkan.source.SourceQuery
 import app.renkan.source.SourceStanding
 import app.renkan.source.Sources
 import app.renkan.source.SourcesState
+import app.renkan.source.TitleDetails
+import app.renkan.source.TitleStatus
 import app.renkan.source.explanation
+import app.renkan.source.linkIn
+import app.renkan.source.sourceProblem
 
 /** The sources the person set up, and the ones installed extensions offer. */
 @Composable
-internal fun SourcesScreen(state: SourcesState, sources: Sources, onBack: () -> Unit, modifier: Modifier = Modifier) {
+internal fun SourcesScreen(state: SourcesState, sources: Sources, onBack: () -> Unit, onSearch: () -> Unit, modifier: Modifier = Modifier) {
     // What is typed is never saved with the screen's state, since it holds a key.
     var settingUp by remember { mutableStateOf<SourceOffer?>(null) }
     var changingKey by remember { mutableStateOf<ConfiguredSource?>(null) }
@@ -73,6 +94,9 @@ internal fun SourcesScreen(state: SourcesState, sources: Sources, onBack: () -> 
         if (!state.loaded) return@SourceList
         item {
             Explanation("A source is your own server, read through an extension you installed. Renkan asks it only when you browse it, open a chapter or check for new ones.")
+        }
+        if (state.sources.any { it.standing == SourceStanding.Ready }) {
+            item { Button(onClick = onSearch, modifier = Modifier.repositoryContent()) { Text("Search all sources") } }
         }
         items(state.sources, key = { it.id.value }) { source -> SourceCard(source, sources, onChangeKey = { changingKey = source }) }
         item {
@@ -111,7 +135,7 @@ internal fun SourcesScreen(state: SourcesState, sources: Sources, onBack: () -> 
 
 /** A screen of one list below its title and the last notice. */
 @Composable
-private fun SourceList(
+internal fun SourceList(
     title: String,
     backLabel: String,
     onBack: () -> Unit,
@@ -229,10 +253,29 @@ private fun SignInDialog(title: String, asksAddress: Boolean, confirm: String, o
 /** What [browsing]'s source lists, with a search. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun SourceBrowseScreen(browsing: Browsing, state: SourcesState, sources: Sources, onBack: () -> Unit, modifier: Modifier = Modifier) {
+internal fun SourceBrowseScreen(
+    browsing: Browsing,
+    state: SourcesState,
+    sources: Sources,
+    onBack: () -> Unit,
+    backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
+) {
     val source = state.sources.firstOrNull { it.id == browsing.source }
-    var search by rememberSaveable { mutableStateOf("") }
-    SourceList(source?.name.orEmpty(), "Back to sources", onBack, state, sources, modifier) {
+    val shown = browsing.query as? SourceQuery.Search
+    var search by rememberSaveable { mutableStateOf(shown?.text.orEmpty()) }
+    var filtering by rememberSaveable { mutableStateOf(false) }
+    var naming by rememberSaveable { mutableStateOf(false) }
+    val find = { sources.list(SourceQuery.Search(search.trim(), browsing.filters)) }
+    val submit = searching(find)
+    backHandler(filtering) { filtering = false }
+    if (filtering) {
+        SourceFiltersScreen(browsing, state, sources, onBack = { filtering = false }) {
+            filtering = false
+            find()
+        }
+        return
+    }
+    SourceList(source?.name.orEmpty(), "Back to sources", onBack, state, sources) {
         item(key = "queries") {
             Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
@@ -241,17 +284,27 @@ internal fun SourceBrowseScreen(browsing: Browsing, state: SourcesState, sources
                     label = { Text("Search this source") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
-                    keyboardActions = KeyboardActions(onSearch = { sources.list(SourceQuery.Search(search.trim())) }),
+                    keyboardActions = KeyboardActions(onSearch = { submit() }),
                 )
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     FilterChip(browsing.query == SourceQuery.Popular, onClick = { sources.list(SourceQuery.Popular) }, label = { Text("Popular") })
-                    FilterChip(browsing.query == SourceQuery.Latest, onClick = { sources.list(SourceQuery.Latest) }, label = { Text("Latest") })
-                    FilterChip(browsing.query is SourceQuery.Search, onClick = { sources.list(SourceQuery.Search(search.trim())) }, label = { Text("Search") })
+                    if (browsing.offers?.latest != false) {
+                        FilterChip(browsing.query == SourceQuery.Latest, onClick = { sources.list(SourceQuery.Latest) }, label = { Text("Latest") })
+                    }
+                    FilterChip(shown != null, onClick = find, label = { Text("Search") })
+                    if (browsing.offers?.filters?.isNotEmpty() == true || browsing.filters.isNotEmpty()) {
+                        TextButton(onClick = { filtering = true }) { Text(if (browsing.filters.isEmpty()) "Filters" else "Filters (${browsing.filters.size})") }
+                    }
+                }
+                browsing.offersProblem?.let { FiltersProblem(it, sources) }
+                SavedSearches(browsing, shown, sources, onSave = { naming = true }) {
+                    search = it.text
+                    sources.list(it)
                 }
             }
         }
         // A source may list a title more than once, so its key cannot name the row.
-        itemsIndexed(browsing.titles) { _, title -> Choice(title.title.ifBlank { title.key }, "Show chapters") { sources.open(title) } }
+        itemsIndexed(browsing.titles) { _, title -> TitleRow(browsing, title, sources) }
         item(key = "end") {
             ListEnd(browsing.loading, browsing.problem, sources) {
                 if (browsing.hasMore) {
@@ -262,14 +315,125 @@ internal fun SourceBrowseScreen(browsing: Browsing, state: SourcesState, sources
             }
         }
     }
+    if (naming && shown != null) {
+        SaveSearchDialog(shown.text, browsing.saved, onDismiss = { naming = false }) {
+            naming = false
+            sources.saveSearch(it)
+        }
+    }
 }
+
+/** The searches kept for the source, and a way to keep or delete the one [shown]. */
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SavedSearches(browsing: Browsing, shown: SourceQuery.Search?, sources: Sources, onSave: () -> Unit, onSearch: (SourceQuery.Search) -> Unit) {
+    val current = browsing.saved.firstOrNull { it.query.text == shown?.text && it.query.filters.toSet() == shown.filters.toSet() }
+    if (browsing.saved.isNotEmpty()) {
+        Text("Saved searches", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (saved in browsing.saved) FilterChip(saved == current, onClick = { onSearch(saved.query) }, label = { Text(saved.name) })
+        }
+    }
+    when {
+        current != null -> TextButton(onClick = { sources.deleteSearch(current) }) { Text("Delete the saved search “${current.name}”") }
+        shown != null -> TextButton(onClick = onSave) { Text("Save this search…") }
+    }
+}
+
+@Composable
+private fun SaveSearchDialog(text: String, saved: List<SavedSearch>, onDismiss: () -> Unit, onSave: (String) -> Unit) {
+    var name by rememberSaveable { mutableStateOf(text) }
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        title = { Text("Save this search") },
+        text = {
+            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(name, onValueChange = { name = it.take(MAX_NAME) }, label = { Text("Name") }, singleLine = true)
+                if (saved.any { it.name == name.trim() }) Text("This replaces the saved search with that name.")
+            }
+        },
+        confirmButton = { TextButton(onClick = { onSave(name) }, enabled = name.isNotBlank()) { Text("Save") } },
+        dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
+    )
+}
+
+private const val MAX_NAME = 200
+
+@Composable
+private fun TitleRow(browsing: Browsing, title: ListedTitle, sources: Sources) {
+    Row(
+        Modifier.repositoryContent().clickable(onClickLabel = "Show chapters") { sources.open(title) }.heightIn(min = 48.dp).padding(vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        title.cover?.let { Cover(browsing.source, it, sources, Modifier.size(48.dp, 72.dp), browsing.connection) }
+        Text(title.title.ifBlank { title.key }, style = MaterialTheme.typography.bodyLarge)
+    }
+}
+
+/** The cover at [address], or an empty place while it is asked for and when it cannot be shown. */
+@Composable
+private fun Cover(source: SourceInstanceId, address: String, sources: Sources, modifier: Modifier, from: Long? = null) {
+    val cover by produceState<ImageBitmap?>(null, sources, source, address, from) { value = sources.cover(source, address, from) }
+    Box(modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.shapes.small)) {
+        cover?.let { Image(it, contentDescription = null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
+    }
+}
+
+/** What the source says about a title beside its chapters. */
+@Composable
+private fun Details(source: SourceInstanceId?, from: Long?, cover: String?, details: TitleDetails, sources: Sources) {
+    val pages = LocalUriHandler.current
+    var whole by rememberSaveable { mutableStateOf(false) }
+    var clipped by rememberSaveable { mutableStateOf(false) }
+    Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
+            if (source != null && cover != null) Cover(source, cover, sources, Modifier.size(112.dp, 168.dp), from)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                val people = listOfNotNull(details.author?.let { "Author: $it" }, details.artist?.takeIf { it != details.author }?.let { "Artist: $it" })
+                for (line in people + listOfNotNull(details.status?.label)) Text(line, style = MaterialTheme.typography.bodyMedium)
+                if (details.genres.isNotEmpty()) Text(details.genres.joinToString(), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        details.description?.let {
+            Text(
+                it,
+                maxLines = if (whole) Int.MAX_VALUE else SHORT_LINES,
+                overflow = TextOverflow.Ellipsis,
+                onTextLayout = { layout -> if (!whole) clipped = layout.hasVisualOverflow },
+                style = MaterialTheme.typography.bodyMedium,
+            )
+            if (clipped) {
+                TextButton(onClick = { whole = !whole }) { Text(if (whole) "Show less" else "Show the whole description") }
+            }
+        }
+        details.page?.let { page -> TextButton(onClick = { runCatching { pages.openUri(page) } }) { Text("Open its page on your server") } }
+    }
+}
+
+private const val SHORT_LINES = 5
+
+private val TitleStatus.label: String
+    get() = when (this) {
+        TitleStatus.Ongoing -> "Ongoing"
+        TitleStatus.Completed -> "Completed"
+        TitleStatus.Licensed -> "Licensed"
+        TitleStatus.PublishingFinished -> "Publishing finished"
+        TitleStatus.Cancelled -> "Cancelled"
+        TitleStatus.OnHiatus -> "On hiatus"
+    }
 
 /** The chapters of [opened], which can be read at once or added to the library. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources: Sources, onBack: () -> Unit, modifier: Modifier = Modifier) {
-    SourceList(opened.title.title, "Back to the list", onBack, state, sources, modifier) {
+    val name = opened.title.title.ifBlank { opened.title.key }
+    SourceList(name, if (state.browsing?.titleOnly == true) "Back to the search" else "Back to the list", onBack, state, sources, modifier) {
         val chapters = opened.chapters
+        val cover = opened.details.cover ?: opened.title.cover
+        if (cover != null || opened.details != TitleDetails()) {
+            item(key = "details") { Details(state.browsing?.source, state.browsing?.connection, cover, opened.details, sources) }
+        }
         if (chapters != null) {
             item(key = "add") {
                 Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -284,11 +448,105 @@ internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources
     if (opened.asksSameTitle) {
         AlertDialog(
             onDismissRequest = sources::declineSameTitle,
-            title = { Text("Add another “${opened.title.title}”?") },
+            title = { Text("Add another “$name”?") },
             text = { Text("Your library already has an edition with this title. This one is kept apart, with its own chapters and reading progress.") },
             confirmButton = { TextButton(onClick = { sources.add(allowSameTitle = true) }) { Text("Add anyway") } },
             dismissButton = { TextButton(onClick = sources::declineSameTitle) { Text("Cancel") } },
         )
+    }
+}
+
+/** What each source has for the last search, and a field for another one or for a link to a title. */
+@Composable
+internal fun SourceSearchScreen(
+    found: SearchState<SearchedSource, ListedTitle>,
+    state: SourcesState,
+    sources: Sources,
+    onBack: () -> Unit,
+    prefilled: String?,
+    onPrefilledTaken: () -> Unit,
+) {
+    var text by rememberSaveable { mutableStateOf(found.query) }
+    val search = searching { sources.search(text) }
+    LaunchedEffect(prefilled) {
+        if (prefilled != null) {
+            text = prefilled
+            onPrefilledTaken()
+        }
+    }
+    LaunchedEffect(sources) { sources.resumeSearch() }
+    SourceList("Search all sources", "Back to sources", onBack, state, sources) {
+        item(key = "text") {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it.take(MAX_SEARCH_TEXT) },
+                modifier = Modifier.repositoryContent(),
+                label = { Text("Title, or a link to one") },
+                singleLine = true,
+                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
+                keyboardActions = KeyboardActions(onSearch = { search() }),
+            )
+        }
+        item(key = "search") { Button(onClick = search, modifier = Modifier.repositoryContent(), enabled = text.isNotBlank()) { Text("Search") } }
+        if (found.query.isNotEmpty() && found.sources.isEmpty()) {
+            item(key = "none") {
+                Explanation(
+                    if (linkIn(found.query) == null) "No source can be searched now. Check them under Sources."
+                    else "Renkan opens links to a series on a server you set up, and this isn't one.",
+                )
+            }
+        }
+        for (results in found.sources) {
+            val name = state.sources.firstOrNull { it.id == results.source.id }?.name.orEmpty()
+            item(key = "source:${results.source.id.value}") { Text(name, Modifier.repositoryContent().semantics { heading() }, style = MaterialTheme.typography.titleLarge) }
+            items(results.entries, key = { "title:${results.source.id.value}:${it.key}" }) { title ->
+                Choice(title.title.ifBlank { title.key }, "Show chapters") { sources.openFound(results.source, title) }
+            }
+            item(key = "end:${results.source.id.value}") { FoundEnd(results, name, sources) }
+        }
+    }
+}
+
+/** Runs [search] and puts the keyboard away, which would cover what it finds. */
+@Composable
+private fun searching(search: () -> Unit): () -> Unit {
+    val keyboard = LocalSoftwareKeyboardController.current
+    return {
+        keyboard?.hide()
+        search()
+    }
+}
+
+/** What is known about the next part of [results]. */
+@Composable
+private fun FoundEnd(results: SourceResults<SearchedSource, ListedTitle>, name: String, sources: Sources) {
+    Column(Modifier.repositoryContent()) {
+        when (val status = results.status) {
+            is PageStatus.Loading -> Asking()
+            PageStatus.More -> TextButton(onClick = { sources.searchMore(results.source) }) { Text("Show more from $name") }
+            PageStatus.Complete -> if (results.entries.isEmpty()) Explanation("Nothing found.")
+            PageStatus.Unsupported -> Explanation("This source can't be searched.")
+            PageStatus.Stopped -> TextButton(onClick = { sources.retrySearch(results.source) }) { Text("Ask $name again") }
+            is PageStatus.Failed -> {
+                Text(status.cause.sourceProblem().explanation(), color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                TextButton(onClick = { sources.retrySearch(results.source) }) { Text("Ask $name again") }
+            }
+        }
+    }
+}
+
+@Composable
+internal fun FiltersProblem(problem: SourceProblem, sources: Sources) {
+    Text("The filters couldn't be loaded. ${problem.explanation()}", color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+    TextButton(onClick = sources::loadFilters) { Text("Load the filters again") }
+}
+
+@Composable
+internal fun Asking() {
+    Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
+        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+        Spacer(Modifier.size(12.dp))
+        Text("Asking the source…", style = MaterialTheme.typography.bodyMedium)
     }
 }
 
@@ -304,11 +562,7 @@ private fun Choice(text: String, action: String, onClick: () -> Unit) {
 private fun ListEnd(loading: Boolean, problem: SourceProblem?, sources: Sources, otherwise: @Composable ColumnScope.() -> Unit) {
     Column(Modifier.repositoryContent()) {
         when {
-            loading -> Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
-                CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
-                Spacer(Modifier.size(12.dp))
-                Text("Asking the source…", style = MaterialTheme.typography.bodyMedium)
-            }
+            loading -> Asking()
             problem != null -> {
                 Text(problem.explanation(), color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 TextButton(onClick = sources::retry) { Text("Try again") }

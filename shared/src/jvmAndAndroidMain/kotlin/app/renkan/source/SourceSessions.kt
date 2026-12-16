@@ -9,7 +9,9 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
@@ -34,7 +36,7 @@ class SourceSessions internal constructor(private val runner: SourceRunner, priv
     private var running: Session? = null
     private var starting: Start? = null
 
-    /** A source on its way. [session] is set once it runs, unless it became [unwanted] before, which cancels [starting]. */
+    /** A source on its way, or one that ran for nobody until it ended. [session] is set once it runs, unless it became [unwanted] before, which cancels [starting]. */
     private class Start(val key: Any) {
         var unwanted = false
         var starting: Job? = null
@@ -59,8 +61,10 @@ class SourceSessions internal constructor(private val runner: SourceRunner, priv
         suspend fun end() = withContext(NonCancellable) {
             closed = true
             ending.withLock {
-                if (!done) source.end()
+                if (done) return@withLock
+                // Told once, also when that fails.
                 done = true
+                source.end()
             }
         }
     }
@@ -90,8 +94,11 @@ class SourceSessions internal constructor(private val runner: SourceRunner, priv
      * @throws SourceFailure when it cannot start.
      */
     internal suspend fun acquire(key: Any, start: suspend () -> SourceStart): Lease = gate.withLock {
+        val asking = currentCoroutineContext()
         val shared = synchronized(lock) {
             running?.takeIf { it.key == key && it.usable }?.also { session ->
+                // It may have been cancelled so that it does not ask the one that runs now.
+                asking.ensureActive()
                 session.idling?.cancel()
                 session.users.update { it + 1 }
             }
@@ -109,31 +116,38 @@ class SourceSessions internal constructor(private val runner: SourceRunner, priv
         val attempt = Start(key)
         synchronized(lock) { starting = attempt }
         try {
-            val prepared = start()
-            coroutineScope {
-                val job = launch(start = CoroutineStart.LAZY) { source = runner.start(prepared) }
-                synchronized(lock) {
-                    attempt.starting = job
-                    if (attempt.unwanted) job.cancel()
+            try {
+                val prepared = start()
+                coroutineScope {
+                    val job = launch(start = CoroutineStart.LAZY) { source = runner.start(prepared) }
+                    synchronized(lock) {
+                        attempt.starting = job
+                        if (attempt.unwanted) job.cancel()
+                    }
+                    job.join()
                 }
-                job.join()
+            } catch (failure: Throwable) {
+                try {
+                    withContext(NonCancellable) { source?.end() }
+                } catch (teardown: Throwable) {
+                    failure.addSuppressed(teardown)
+                }
+                throw failure
             }
-        } catch (failure: Throwable) {
+            val session = synchronized(lock) {
+                source?.takeUnless { attempt.unwanted }?.let { Session(key, it) }?.also {
+                    starting = null
+                    running = it
+                    attempt.session = it
+                }
+            }
+            if (session == null) withContext(NonCancellable) { source?.end() }
+            return session
+        } finally {
+            // Only now, so whoever ends it meanwhile waits until nothing of it is left.
             synchronized(lock) { starting = null }
-            withContext(NonCancellable) { source?.end() }
             attempt.settled.complete(Unit)
-            throw failure
         }
-        val session = synchronized(lock) {
-            starting = null
-            source?.takeUnless { attempt.unwanted }?.let { Session(key, it) }?.also {
-                running = it
-                attempt.session = it
-            }
-        }
-        if (session == null) withContext(NonCancellable) { source?.end() }
-        attempt.settled.complete(Unit)
-        return session
     }
 
     /** Runs [block] while no source runs or starts. */
@@ -166,7 +180,10 @@ class SourceSessions internal constructor(private val runner: SourceRunner, priv
     private suspend fun finish() {
         val session = synchronized(lock) { running } ?: return
         if (session.usable) session.users.first { it == 0 }
-        session.end()
-        synchronized(lock) { running = null }
+        try {
+            session.end()
+        } finally {
+            synchronized(lock) { running = null }
+        }
     }
 }

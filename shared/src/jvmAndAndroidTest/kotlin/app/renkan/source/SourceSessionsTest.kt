@@ -16,6 +16,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -67,6 +68,22 @@ class SourceSessionsTest {
         val restarted = withTimeout(10_000) { late.await() }
         assertNotSame(first.source, restarted.source)
         assertEquals(3, runner.started.size)
+    }
+
+    @Test
+    fun cancelledRequestDoesNotJoinASourceThatRuns() = runBlocking {
+        val sessions = sessions(idle = 20.milliseconds)
+        val lease = sessions.source("a")
+        var joined = false
+        launch {
+            cancel()
+            sessions.source("a")
+            joined = true
+        }.join()
+        assertFalse(joined)
+        // Nor does it count as one that uses it.
+        lease.close()
+        withTimeout(10_000) { runner.started.single().ending.await() }
     }
 
     @Test
@@ -170,6 +187,84 @@ class SourceSessionsTest {
         withTimeout(10_000) { lease.await() }
         assertEquals(listOf(SourceId(2)), runner.started.map { it.start.sourceId })
         assertTrue(runner.started.single().alive)
+    }
+
+    /** Starts "a" for a caller that is cancelled when it already runs, and returns once its teardown is held. */
+    private suspend fun CoroutineScope.cancelledOnceItRan(sessions: SourceSessions, teardown: suspend () -> Unit): Job {
+        val told = CompletableDeferred<Unit>()
+        val caller = Job()
+        runner.starting = { caller.cancel() }
+        runner.ending = {
+            told.complete(Unit)
+            teardown()
+        }
+        val start = launch(caller) { sessions.source("a") }
+        withTimeout(10_000) { told.await() }
+        runner.starting = {}
+        return start
+    }
+
+    @Test
+    fun endWaitsForTheTeardownOfASourceWhoseCallerWasCancelled() = runBlocking {
+        for (fails in listOf(false, true)) {
+            runner.started.clear()
+            val sessions = sessions()
+            val tornDown = CompletableDeferred<Unit>()
+            val start = cancelledOnceItRan(sessions) {
+                tornDown.await()
+                if (fails) throw IllegalStateException("teardown")
+            }
+            val ending = List(2) { async(start = CoroutineStart.UNDISPATCHED) { sessions.end { it == "a" } } }
+            val other = async(start = CoroutineStart.UNDISPATCHED) { sessions.end { it == "b" } }
+            val later = async(start = CoroutineStart.UNDISPATCHED) { sessions.source("b") }
+            assertFalse(ending.any { it.isCompleted }, "Something of the source was left.")
+            assertTrue(other.isCompleted)
+            assertEquals(1, runner.started.size)
+            runner.ending = {}
+            tornDown.complete(Unit)
+            withTimeout(10_000) {
+                ending.forEach { it.await() }
+                start.join()
+                later.await()
+            }
+            assertTrue(start.isCancelled)
+            assertEquals(listOf(false, true), runner.started.map { it.alive })
+        }
+    }
+
+    @Test
+    fun teardownOfAnUnwantedStartThatFailsReleasesWhoeverWaitsForIt() = runBlocking {
+        val sessions = sessions()
+        val starting = CompletableDeferred<Unit>()
+        val ran = CompletableDeferred<Unit>()
+        runner.starting = { withContext(NonCancellable) { starting.complete(Unit); ran.await() } }
+        runner.ending = { throw IllegalStateException("teardown") }
+        val start = async(SupervisorJob()) { sessions.source("a") }
+        withTimeout(10_000) { starting.await() }
+        val ending = async(start = CoroutineStart.UNDISPATCHED) { sessions.end { it == "a" } }
+        assertFalse(ending.isCompleted)
+        ran.complete(Unit)
+        withTimeout(10_000) {
+            ending.await()
+            assertEquals("teardown", assertFailsWith<IllegalStateException> { start.await() }.message)
+        }
+        runner.starting = {}
+        runner.ending = {}
+        withTimeout(10_000) { sessions.source("a") }
+        assertEquals(listOf(false, true), runner.started.map { it.alive })
+    }
+
+    @Test
+    fun runningSourceWhoseTeardownFailsIsToldOnceAndMakesRoomForTheNext() = runBlocking {
+        val sessions = sessions()
+        runner.ending = { throw IllegalStateException("teardown") }
+        sessions.source("a")
+        assertFailsWith<IllegalStateException> { sessions.end { it == "a" } }
+        sessions.source("a").close()
+        assertEquals(2, runner.started.size)
+        assertEquals("teardown", assertFailsWith<IllegalStateException> { sessions.source("b") }.message)
+        withTimeout(10_000) { sessions.source("b") }
+        assertEquals(listOf(false, false, true), runner.started.map { it.alive })
     }
 
     @Test

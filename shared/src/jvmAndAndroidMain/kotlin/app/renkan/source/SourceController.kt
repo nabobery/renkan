@@ -1,15 +1,20 @@
 package app.renkan.source
 
+import androidx.compose.ui.graphics.ImageBitmap
 import app.renkan.activation.ExtensionsState
 import app.renkan.activation.PackageApproval
 import app.renkan.catalog.CatalogPackage
 import app.renkan.catalog.RepositoriesState
+import app.renkan.discovery.SearchReply
+import app.renkan.discovery.SearchState
+import app.renkan.discovery.SourceSearch
 import app.renkan.library.LibraryController
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.LibraryReader
 import app.renkan.library.storage.LibraryStaleStateException
 import app.renkan.library.storage.RemoteAddOutcome
+import app.renkan.library.storage.SavedSearch
 import app.renkan.library.storage.SourceConfiguration
 import app.renkan.library.storage.SourceInstance
 import app.renkan.library.storage.SourceInstanceExistsException
@@ -17,6 +22,7 @@ import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceLabels
 import app.renkan.library.storage.SourceOrigin
 import app.renkan.library.storage.SourceServer
+import app.renkan.reader.PageReading
 import java.io.IOException
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
@@ -24,12 +30,16 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -48,6 +58,7 @@ class SourceController(
     private val gateway: SourceGateway,
     private val secrets: SourceSecrets,
     private val library: LibraryController,
+    reading: PageReading,
     repositories: Flow<RepositoriesState>,
     extensions: Flow<ExtensionsState>,
     private val scope: CoroutineScope,
@@ -68,6 +79,21 @@ class SourceController(
     private var opening: Job? = null
     private var opened: TitleListing? = null
     private val refreshing = HashSet<EditionId>()
+    private var describing: Job? = null
+
+    /** Whether the search of all sources is what the person sees, or goes back to. */
+    private var searching = false
+    private val covers = SourceCovers(reading)
+
+    /** What asks for the covers of the source browsed. */
+    private var covering = SupervisorJob(work)
+
+    /** The sources whose key is being changed, once for each change. What is asked for them meanwhile waits. */
+    private val changingKeys = MutableStateFlow(emptyList<SourceInstanceId>())
+
+    /** Asks one source at a time, since only one can run. */
+    private val search = SourceSearch(CoroutineScope(scope.coroutineContext + work), ListedTitle::key, concurrency = 1, fetch = ::searched)
+    override val found: StateFlow<SearchState<SearchedSource, ListedTitle>> = search.state
 
     init {
         scope.launch(work) {
@@ -96,15 +122,27 @@ class SourceController(
                 return@change "${offer.name} was added, but its key couldn't be saved. Choose Change key to enter it again."
             }
             publish()
-            browse(id)
+            // Whatever the person opened while this was stored stays.
+            synchronized(lock) { if (mutableState.value.browsing == null && !searching) browse(id) }
             null
         }
     }
 
     override fun changeKey(source: SourceInstanceId, key: String) {
         val secret = usableKey(key) ?: return
+        // It may be another account's, which need not have what the one before found. Everything
+        // asked for that ends before the new key is stored, so none of it is asked with that one.
+        synchronized(lock) {
+            changingKeys.update { it + source }
+            search.search("", emptyList())
+            if (mutableState.value.browsing?.source == source) browse(null)
+        }
         change {
-            gateway.changeSecret(source, secret)
+            try {
+                gateway.changeSecret(source, secret)
+            } finally {
+                changingKeys.update { it - source }
+            }
             null
         }
     }
@@ -129,20 +167,98 @@ class SourceController(
         }
     }
 
-    override fun browse(source: SourceInstanceId?) {
-        synchronized(lock) {
-            forget()
-            mutableState.update { it.copy(browsing = source?.let(::Browsing)) }
+    override fun browse(source: SourceInstanceId?): Unit = synchronized(lock) {
+        val known = mutableState.value.sources.firstOrNull { it.id == source }
+        if (source != null && known == null) return
+        if (source != null) search.stop()
+        forget()
+        describing?.cancel()
+        covering.cancel()
+        covering = SupervisorJob(work)
+        covers.forget()
+        mutableState.update { it.copy(browsing = known?.let { source -> Browsing(source.id, connection = source.connection) }) }
+        if (source != null) {
+            list(SourceQuery.Popular)
+            loadFilters()
+            scope.launch(work) { answerOf { showSaved(source) } }
         }
-        if (source != null) list(SourceQuery.Popular)
+    }
+
+    override fun loadFilters() {
+        synchronized(lock) {
+            val browsing = mutableState.value.browsing ?: return
+            val source = browsing.source
+            describing?.cancel()
+            show { it.copy(offersProblem = null) }
+            scope.launch(work, start = CoroutineStart.LAZY) {
+                val job = coroutineContext[Job]
+                val answer = answerOf { withKey(source) { gateway.abilities(source, browsing.connection) } }
+                synchronized(lock) {
+                    if (describing === job) show { if (it.source == source) it.copy(offers = answer.getOrNull() ?: it.offers, offersProblem = answer.exceptionOrNull()?.sourceProblem()) else it }
+                }
+            }.also { describing = it }
+        }.start()
+    }
+
+    override fun choose(filters: List<FilterChoice>) = synchronized(lock) { show { it.copy(filters = filters) } }
+
+    override fun saveSearch(name: String) {
+        val browsing = mutableState.value.browsing ?: return
+        val query = browsing.query as? SourceQuery.Search ?: return
+        if (name.isBlank()) return say("Enter a name for the search.")
+        change {
+            database().write { it.remote.saveSearch(browsing.source, name.trim(), query) }
+            showSaved(browsing.source)
+            null
+        }
+    }
+
+    override fun deleteSearch(search: SavedSearch) {
+        val source = mutableState.value.browsing?.source ?: return
+        change {
+            database().write { it.remote.deleteSavedSearch(search.id) }
+            showSaved(source)
+            null
+        }
+    }
+
+    private suspend fun showSaved(source: SourceInstanceId) = publishing.withLock {
+        val saved = database().read { it.remote.savedSearches(source) }
+        synchronized(lock) { show { if (it.source == source) it.copy(saved = saved) else it } }
+    }
+
+    override suspend fun cover(source: SourceInstanceId, address: String, from: Long?): ImageBitmap? {
+        val asking = synchronized(lock) {
+            val state = mutableState.value
+            if (state.browsing?.source != source) return null
+            val connection = state.sources.firstOrNull { it.id == source && it.standing == SourceStanding.Ready }?.connection ?: return null
+            if (from != null && from != connection) return null
+            scope.async(covering) {
+                answerOf { withKey(source) { covers.cover(Triple(source, connection, address)) { gateway.cover(source, address, connection) } } }.getOrNull()
+            }
+        }
+        return try {
+            asking.await()
+        } catch (_: CancellationException) {
+            // The person left the list, or whoever asked is gone.
+            currentCoroutineContext().ensureActive()
+            null
+        } finally {
+            asking.cancel()
+        }
     }
 
     override fun list(query: SourceQuery) {
         synchronized(lock) {
-            val source = mutableState.value.browsing?.source ?: return
+            if (mutableState.value.browsing == null) return
             forget()
             listed = 0
-            mutableState.update { it.copy(browsing = Browsing(source, query)) }
+            show {
+                it.copy(
+                    query = query, titles = emptyList(), hasMore = false, loading = false, problem = null, opened = null,
+                    filters = (query as? SourceQuery.Search)?.filters ?: it.filters,
+                )
+            }
         }
         next()
     }
@@ -160,14 +276,19 @@ class SourceController(
             val page = listed + 1
             scope.launch(work, start = CoroutineStart.LAZY) {
                 val job = coroutineContext[Job]
-                val answer = answerOf { gateway.titles(browsing.source, browsing.query, page) }
+                val answer = answerOf { withKey(browsing.source) { gateway.titles(browsing.source, browsing.query, page, browsing.connection) } }
                 synchronized(lock) {
                     if (listing !== job) return@synchronized
                     answer.onSuccess { listed = page }
                     show { shown ->
                         answer.fold(
-                            { part -> shown.copy(titles = shown.titles + part.titles, hasMore = part.hasMore && part.titles.isNotEmpty(), loading = false) },
-                            { shown.copy(loading = false, problem = it.problem()) },
+                            { part ->
+                                val known = shown.titles.mapTo(HashSet()) { it.key }
+                                val new = part.titles.filter { known.add(it.key) }
+                                // A source that ignores the page number repeats itself and would never end.
+                                shown.copy(titles = shown.titles + new, hasMore = part.hasMore && new.isNotEmpty(), loading = false)
+                            },
+                            { shown.copy(loading = false, problem = it.sourceProblem()) },
                         )
                     }
                 }
@@ -178,17 +299,22 @@ class SourceController(
     override fun open(title: ListedTitle?) {
         synchronized(lock) {
             val browsing = mutableState.value.browsing ?: return
+            if (title == null && browsing.titleOnly) {
+                forget()
+                mutableState.update { it.copy(browsing = null) }
+                return search.resume()
+            }
             opening?.cancel()
             opened = null
             show { it.copy(opened = title?.let { title -> OpenedTitle(title, loading = true) }) }
             if (title == null) return
             scope.launch(work, start = CoroutineStart.LAZY) {
                 val job = coroutineContext[Job]
-                val answer = answerOf { gateway.chapters(browsing.source, title) }
+                val answer = answerOf { withKey(browsing.source) { gateway.chapters(browsing.source, title, browsing.connection) } }
                 synchronized(lock) {
                     if (opening !== job) return@synchronized
                     opened = answer.getOrNull()
-                    showTitle { it.copy(chapters = answer.getOrNull()?.listing?.chapters, loading = false, problem = answer.exceptionOrNull()?.problem()) }
+                    showTitle { it.copy(chapters = answer.getOrNull()?.listing?.chapters, details = answer.getOrNull()?.details?.on(browsing.source) ?: it.details, added = answer.getOrNull()?.inLibrary == true, loading = false, problem = answer.exceptionOrNull()?.sourceProblem()) }
                 }
             }.also { opening = it }
         }.start()
@@ -227,13 +353,82 @@ class SourceController(
 
     override fun read(chapterKey: String) = withOpened { listing -> library.openWhileWanted(gateway.keepForReading(listing, chapterKey)) }
 
+    override fun search(text: String) {
+        val link = linkIn(text)
+        synchronized(lock) {
+            val asked = mutableState.value.sources.filter { it.standing == SourceStanding.Ready && (link == null || it.titleKey(link) != null) }
+            search.search(link ?: text.trim(), asked.map { SearchedSource(it.id, it.connection) })
+        }
+    }
+
+    override fun searchMore(source: SearchedSource) = search.loadMore(source)
+
+    override fun retrySearch(source: SearchedSource) = search.retry(source)
+
+    override fun pauseSearch() = synchronized(lock) {
+        searching = false
+        search.stop()
+    }
+
+    override fun resumeSearch() = synchronized(lock) {
+        searching = true
+        search.resume()
+    }
+
+    private suspend fun searched(source: SearchedSource, text: String, page: Int): SearchReply<ListedTitle> {
+        val link = linkIn(text)
+        changingKeys.first { source.id !in it }
+        return try {
+            if (link == null) {
+                gateway.titles(source.id, SourceQuery.Search(text), page, source.connection).let { SearchReply.Page(it.titles, it.hasMore) }
+            } else {
+                val key = mutableState.value.sources.firstOrNull { it.id == source.id }?.titleKey(link) ?: throw SourceFailure(SourceProblem.Unavailable)
+                val listing = gateway.chapters(source.id, ListedTitle(key, link), source.connection).listing
+                SearchReply.Page(listOf(ListedTitle(listing.seriesKey, listing.seriesTitle)), hasMore = false)
+            }
+        } catch (failure: SourceFailure) {
+            if (failure.problem == SourceProblem.Unsupported) SearchReply.Unsupported else throw failure
+        }
+    }
+
+    private fun ConfiguredSource.titleKey(link: String): String? = ServerSignIn.of(packageName)?.titleKey(server, link)
+
+    override fun openFound(source: SearchedSource, title: ListedTitle) {
+        synchronized(lock) {
+            if (!mutableState.value.mayAsk(source)) return say(SourceProblem.Unavailable.explanation())
+            // The screen can still show a search that has ended.
+            if (found.value.sources.none { it.source == source && title in it.entries }) return
+            // A source runs alone, so the rest of the search would hold up this title.
+            search.stop()
+            forget()
+            mutableState.update { it.copy(browsing = Browsing(source.id, titleOnly = true, connection = source.connection)) }
+            open(title)
+        }
+    }
+
+    /** Without a web page outside the person's server, which the extension alone would have chosen. */
+    private fun TitleDetails.on(source: SourceInstanceId): TitleDetails {
+        val server = mutableState.value.sources.firstOrNull { it.id == source }?.server.orEmpty()
+        val address = page?.takeIf { it.all { character -> character in '!'..'~' } }?.let { SourceServer.parse(it.substringBefore('#').substringBefore('?'))?.address }
+        return if (server.isNotEmpty() && address != null && (address == server || address.startsWith("$server/"))) this else copy(page = null)
+    }
+
+    /** Runs [request] once no change of the key of [source] is on its way. */
+    private suspend fun <T> withKey(source: SourceInstanceId, request: suspend () -> T): T {
+        changingKeys.first { source !in it }
+        return request()
+    }
+
+    private fun SourcesState.mayAsk(source: SearchedSource) =
+        sources.any { it.id == source.id && it.connection == source.connection && it.standing == SourceStanding.Ready }
+
     /** Runs [action] with the listing shown, until the person leaves it, and says why it failed. */
     private fun withOpened(action: suspend (TitleListing) -> Unit) {
         synchronized(lock) {
             val listing = opened ?: return
             opening?.cancel()
             scope.launch(work, start = CoroutineStart.LAZY) {
-                answerOf { action(listing) }.onFailure { say(it.problem().explanation()) }
+                answerOf { action(listing) }.onFailure { say(it.sourceProblem().explanation()) }
             }.also { opening = it }
         }.start()
     }
@@ -254,7 +449,7 @@ class SourceController(
                                 else -> "“$title” has $count new chapters."
                             }
                         },
-                        { "“$title” wasn't checked. ${it.problem().explanation()}" },
+                        { "“$title” wasn't checked. ${it.sourceProblem().explanation()}" },
                     ),
                 )
             } finally {
@@ -337,15 +532,15 @@ class SourceController(
                 false
             }
         }
-        mutableState.update { current ->
-            current.copy(
-                loaded = true,
-                sources = stored.sources.map { source ->
-                    ConfiguredSource(source.id, source.displayName, source.configuration.server?.address.orEmpty(), stored.standing(source, hasKey = source in keys), source.connection)
-                },
-                offers = stored.offers,
-                needingUpdate = stored.needingUpdate,
+        val sources = stored.sources.map { source ->
+            ConfiguredSource(
+                source.id, source.displayName, source.configuration.server?.address.orEmpty(), stored.standing(source, hasKey = source in keys),
+                source.connection, source.configuration.packageName,
             )
+        }
+        synchronized(lock) {
+            mutableState.update { it.copy(loaded = true, sources = sources, offers = stored.offers, needingUpdate = stored.needingUpdate) }
+            search.retain { mutableState.value.mayAsk(it) }
         }
     }
 
@@ -399,7 +594,5 @@ class SourceController(
         } catch (failure: Exception) {
             Result.failure(failure)
         }
-
-        fun Throwable.problem(): SourceProblem = (this as? SourceFailure)?.problem ?: SourceProblem.Failed
     }
 }

@@ -2,7 +2,15 @@ package app.renkan.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Canvas
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ComposeUiTest
@@ -10,39 +18,59 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
 import app.renkan.activation.Sha256
 import app.renkan.catalog.SourceId
+import app.renkan.discovery.PageStatus
+import app.renkan.discovery.SearchState
+import app.renkan.discovery.SourceResults
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.RemoteChapterListing
 import app.renkan.library.storage.RepositoryId
+import app.renkan.library.storage.SavedSearch
+import app.renkan.library.storage.SavedSearchId
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceOrigin
 import app.renkan.source.Browsing
 import app.renkan.source.ConfiguredSource
+import app.renkan.source.FilterChoice
+import app.renkan.source.FilterStep
+import app.renkan.source.FilterValue
+import app.renkan.source.IncludeRule
 import app.renkan.source.ListedTitle
 import app.renkan.source.MAX_SEARCH_TEXT
 import app.renkan.source.OpenedTitle
+import app.renkan.source.SearchedSource
+import app.renkan.source.SourceAbilities
+import app.renkan.source.SourceFailure
+import app.renkan.source.SourceFilter
 import app.renkan.source.SourceOffer
 import app.renkan.source.SourceProblem
 import app.renkan.source.SourceQuery
 import app.renkan.source.SourceStanding
 import app.renkan.source.Sources
 import app.renkan.source.SourcesState
+import app.renkan.source.TitleDetails
+import app.renkan.source.TitleStatus
 import app.renkan.source.explanation
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
@@ -50,6 +78,7 @@ import kotlinx.coroutines.flow.update
 class SourcesScreenTest {
     private class FakeSources(state: SourcesState) : Sources {
         override val state = MutableStateFlow(state)
+        override val found = MutableStateFlow(SearchState<SearchedSource, ListedTitle>())
         val calls = mutableListOf<String>()
 
         override fun setUp(offer: SourceOffer, address: String, key: String) {
@@ -77,17 +106,69 @@ class SourcesScreenTest {
             calls += "list $query"
         }
 
+        override fun choose(filters: List<FilterChoice>) {
+            calls += "choose ${filters.map { choice -> choice.path.joinToString("/") { it.name } to choice.value }}"
+            state.update { it.copy(browsing = it.browsing?.copy(filters = filters)) }
+        }
+
+        override fun loadFilters() {
+            calls += "load filters"
+        }
+
+        override fun saveSearch(name: String) {
+            calls += "save $name"
+        }
+
+        override fun deleteSearch(search: SavedSearch) {
+            calls += "delete ${search.name}"
+        }
+
+        override suspend fun cover(source: SourceInstanceId, address: String, from: Long?): ImageBitmap? {
+            covers += address
+            coversFrom += from
+            return coverColors[address]?.let { color -> ImageBitmap(2, 3).also { Canvas(it).drawRect(0f, 0f, 2f, 3f, Paint().apply { this.color = color }) } }
+        }
+
+        val coverColors = mutableMapOf<String, Color>()
+        val covers = mutableListOf<String>()
+        val coversFrom = mutableListOf<Long?>()
+
         override fun more() {
             calls += "more"
         }
 
         override fun open(title: ListedTitle?) {
             calls += "open ${title?.key}"
-            state.update { it.copy(browsing = it.browsing?.copy(opened = title?.let(::OpenedTitle))) }
+            state.update { it.copy(browsing = it.browsing?.copy(opened = title?.let(::OpenedTitle))?.takeUnless { browsing -> browsing.titleOnly && title == null }) }
         }
 
         override fun retry() {
             calls += "retry"
+        }
+
+        override fun search(text: String) {
+            calls += "search $text"
+        }
+
+        override fun searchMore(source: SearchedSource) {
+            calls += "more of ${source.id.value}"
+        }
+
+        override fun retrySearch(source: SearchedSource) {
+            calls += "retry ${source.id.value}"
+        }
+
+        override fun pauseSearch() {
+            calls += "pause"
+        }
+
+        override fun resumeSearch() {
+            calls += "resume"
+        }
+
+        override fun openFound(source: SearchedSource, title: ListedTitle) {
+            calls += "open ${title.key} of ${source.id.value}"
+            state.update { it.copy(browsing = Browsing(source.id, opened = OpenedTitle(title), titleOnly = true)) }
         }
 
         override fun add(allowSameTitle: Boolean) {
@@ -111,8 +192,11 @@ class SourcesScreenTest {
 
     private val origin = SourceOrigin(RepositoryId("r"), Sha256("ab".repeat(32)))
     private val offer = SourceOffer("app.example", origin, SourceId(1), "Komga", "all")
-    private val ready = ConfiguredSource(SourceInstanceId("s"), "Home", "https://library.example", SourceStanding.Ready, 3)
+    private val ready = ConfiguredSource(SourceInstanceId("s"), "Home", "https://library.example", SourceStanding.Ready, 3, "app.example")
     private val seed = ListedTitle("/seed", "Seed")
+
+    private val work = ready.copy(id = SourceInstanceId("w"), name = "Work")
+    private fun ConfiguredSource.searched() = SearchedSource(id, connection)
 
     private fun test(state: SourcesState, body: ComposeUiTest.(FakeSources) -> Unit) {
         val sources = FakeSources(state)
@@ -196,9 +280,234 @@ class SourcesScreenTest {
         onNodeWithContentDescription("Back to library").performClick()
         onNodeWithText("Your library is empty").assertIsDisplayed()
         assertEquals(
-            listOf("browse s", "more", "list Search(text=se)", "open /seed", "read /2", "add false", "add true", "open null", "browse null"),
+            listOf("browse s", "more", "list Search(text=se, filters=[])", "open /seed", "read /2", "add false", "add true", "open null", "browse null"),
             sources.calls,
         )
+    }
+
+    @Test
+    fun searchIsNarrowedWithNestedFiltersAndSaved() {
+        val offers = SourceAbilities(
+            latest = false,
+            listOf(
+                SourceFilter.Toggle("Unread", false),
+                SourceFilter.Group("Status", listOf(SourceFilter.Include("Ended", IncludeRule.Ignore), SourceFilter.Text("Writer", ""))),
+                SourceFilter.Sort("Order", listOf("Name"), null),
+            ),
+        )
+        test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, offers = offers))) { sources ->
+            onAllNodesWithText("Latest").assertCountEquals(0)
+            onNode(hasSetTextAction()).performTextInput("seed")
+            onNodeWithText("Filters").performClick()
+            onNodeWithText("may be missing", substring = true).assertIsDisplayed()
+            onNodeWithText("Unread").performClick()
+            onNodeWithText("Ended").performClick()
+            onNodeWithText("Exclude").performClick()
+            onNodeWithText("Order").performClick()
+            onNodeWithText("Name, descending").performClick()
+            onNode(hasSetTextAction()).performTextInput("Ann")
+            val chosen = listOf(
+                FilterChoice(listOf(FilterStep("Unread")), FilterValue.Toggle(true)),
+                FilterChoice(listOf(FilterStep("Status"), FilterStep("Ended")), FilterValue.Include(IncludeRule.Exclude)),
+                FilterChoice(listOf(FilterStep("Order")), FilterValue.Sort(FilterStep("Name"), false)),
+                FilterChoice(listOf(FilterStep("Status"), FilterStep("Writer")), FilterValue.Text("Ann")),
+            )
+            assertEquals(chosen, sources.state.value.browsing!!.filters)
+            sources.calls.clear()
+            onNodeWithText("Search with these").performClick()
+            val query = SourceQuery.Search("seed", chosen)
+            assertEquals(listOf("list $query"), sources.calls)
+
+            sources.state.update { it.copy(browsing = it.browsing!!.copy(query = query)) }
+            onNodeWithText("Save this search…").performClick()
+            onNodeWithText("Save").performClick()
+            assertEquals("save seed", sources.calls.last())
+            val saved = SavedSearch(SavedSearchId("1"), "Mine", query)
+            sources.state.update { it.copy(browsing = it.browsing!!.copy(query = SourceQuery.Popular, saved = listOf(saved))) }
+            onNodeWithText("Mine").performClick()
+            assertEquals("list $query", sources.calls.last())
+            sources.state.update { it.copy(browsing = it.browsing!!.copy(query = query.copy(filters = chosen.reversed()))) }
+            onNodeWithText("Delete the saved search “Mine”").performClick()
+            assertEquals("delete Mine", sources.calls.last())
+
+            onNodeWithText("Filters (4)").performClick()
+            onNodeWithText("Reset").performClick()
+            assertEquals(emptyList(), sources.state.value.browsing!!.filters)
+            onAllNodesWithText("Ann").assertCountEquals(0)
+            onNodeWithContentDescription("Back to the list").performClick()
+            onNodeWithText("Popular").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun filterTheSourceNoLongerOffersIsNamedAndCanBeReset() = test(
+        SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, offers = SourceAbilities(true, emptyList()), filters = listOf(FilterChoice(listOf(FilterStep("Old")), FilterValue.Toggle(true))))),
+    ) { sources ->
+        onNodeWithText("Filters (1)").performClick()
+        onNodeWithText("no longer offers: Old", substring = true).assertIsDisplayed()
+        onNodeWithText("Reset").performClick()
+        assertEquals("choose []", sources.calls.last())
+    }
+
+    @Test
+    fun filtersThatAreNotLoadedYetAreNotCalledGone() = test(
+        SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, filters = listOf(FilterChoice(listOf(FilterStep("Unread")), FilterValue.Toggle(true))))),
+    ) { sources ->
+        fun assertNotCalledGone() = onAllNodesWithText("no longer offers", substring = true).assertCountEquals(0)
+        onNodeWithText("Filters (1)").performClick()
+        onNodeWithText("Asking the source…").assertIsDisplayed()
+        assertNotCalledGone()
+        sources.state.update { it.copy(browsing = it.browsing!!.copy(offersProblem = SourceProblem.ServerFailed)) }
+        onNodeWithText(SourceProblem.ServerFailed.explanation(), substring = true).assertIsDisplayed()
+        assertNotCalledGone()
+        onNodeWithText("Load the filters again").performClick()
+        assertEquals("load filters", sources.calls.last())
+        sources.state.update { it.copy(browsing = it.browsing!!.copy(offersProblem = null, offers = SourceAbilities(true, listOf(SourceFilter.Toggle("Unread", false))))) }
+        onNodeWithText("Unread").assertIsDisplayed()
+        onAllNodesWithText("Asking the source…").assertCountEquals(0)
+        assertNotCalledGone()
+    }
+
+    @Test
+    fun titleShowsItsCoverAndDetails() = test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, titles = listOf(seed.copy(cover = "/cover")), connection = ready.connection))) { sources ->
+        sources.coverColors += mapOf("/cover" to Color.Magenta, "/large" to Color.Cyan)
+        fun shows(color: Color) = onRoot().captureToImage().toPixelMap().let { pixels -> (0 until pixels.width).any { x -> (0 until pixels.height).any { y -> pixels[x, y] == color } } }
+        waitForIdle()
+        assertEquals(listOf("/cover"), sources.covers)
+        assertTrue(shows(Color.Magenta))
+        onNodeWithText("Seed").performClick()
+        val details = TitleDetails(author = "Ann", artist = "Ben", description = "Long. ".repeat(100), genres = listOf("Drama", "Space"), status = TitleStatus.OnHiatus, cover = "/large")
+        sources.state.update { it.copy(browsing = it.browsing!!.copy(opened = OpenedTitle(seed, emptyList(), details))) }
+        for (text in listOf("Author: Ann", "Artist: Ben", "On hiatus", "Drama, Space", "Show the whole description")) onNodeWithText(text).assertIsDisplayed()
+        onAllNodesWithText("Open its page on your server").assertCountEquals(0)
+        assertEquals("/large", sources.covers.last())
+        assertTrue(shows(Color.Cyan))
+        assertFalse(shows(Color.Magenta))
+        assertEquals(setOf<Long?>(ready.connection), sources.coversFrom.toSet())
+    }
+
+    @Test
+    fun searchShowsWhatEachSourceFoundAndWhyOneHasNothing() = test(SourcesState(loaded = true, sources = listOf(ready, work))) { sources ->
+        onNodeWithText("Search all sources").performClick()
+        onNode(hasSetTextAction()).performTextInput("seed")
+        onNode(hasSetTextAction()).performImeAction()
+        sources.found.value = SearchState(
+            "seed",
+            listOf(
+                SourceResults(ready.searched(), PageStatus.More, listOf(seed), pages = 1),
+                SourceResults(work.searched(), PageStatus.Failed(SourceFailure(SourceProblem.ServerFailed))),
+            ),
+        )
+        onNodeWithText("Home").assertIsDisplayed()
+        onNodeWithText("Work").assertIsDisplayed()
+        onNodeWithText(SourceProblem.ServerFailed.explanation()).assertIsDisplayed()
+        onNodeWithText("Ask Work again").performClick()
+        onNodeWithText("Show more from Home").performClick()
+        onNodeWithText("Seed").performClick()
+        onNodeWithContentDescription("Back to the search").performClick()
+        onNodeWithText("Show more from Home").assertIsDisplayed()
+
+        sources.found.value = SearchState("seed", listOf(SourceResults(ready.searched(), PageStatus.Complete), SourceResults(work.searched(), PageStatus.Unsupported)))
+        onNodeWithText("Nothing found.").assertIsDisplayed()
+        onNodeWithText("This source can't be searched.").assertIsDisplayed()
+        onNodeWithContentDescription("Back to sources").performClick()
+        onNodeWithText("Browse Home").assertIsDisplayed()
+        assertEquals(listOf("resume", "resume", "search seed", "retry w", "more of s", "open /seed of s", "open null", "resume", "pause"), sources.calls)
+    }
+
+    @Test
+    fun searchIsEnteredWithTheClickAndNotOnlyOnceItsScreenIsDrawn() = test(SourcesState(loaded = true, sources = listOf(ready))) { sources ->
+        waitForIdle()
+        mainClock.autoAdvance = false
+        onNodeWithText("Search all sources").performClick()
+        assertEquals(listOf("resume"), sources.calls)
+    }
+
+    @Test
+    fun linkNoSourceKnowsSaysWhichOnesOpen() = test(SourcesState(loaded = true, sources = listOf(ready))) { sources ->
+        onNodeWithText("Search all sources").performClick()
+        sources.found.value = SearchState("https://elsewhere.example/series/1")
+        onNodeWithText("to a series on a server you set up", substring = true).assertIsDisplayed()
+        sources.found.value = SearchState("seed")
+        onNodeWithText("No source can be searched now", substring = true).assertIsDisplayed()
+    }
+
+    @Test
+    fun sourcesThatCannotBeAskedOfferNoSearch() = test(SourcesState(loaded = true, sources = listOf(ready.copy(standing = SourceStanding.Off)))) {
+        onAllNodesWithText("Search all sources").assertCountEquals(0)
+    }
+
+    @Test
+    fun sharedTextWaitsInTheSearchFieldUntilThePersonSearches() {
+        val sources = FakeSources(SourcesState(loaded = true, sources = listOf(ready)))
+        runComposeUiTest {
+            var shared by mutableStateOf<String?>("https://library.example/series/1")
+            setContent { Box(Modifier.size(500.dp, 1200.dp)) { RenkanApp(darkTheme = false, sources = sources, shared = shared, onSharedTaken = { shared = null }) } }
+            waitForIdle()
+            assertEquals(null, shared)
+            onNodeWithText("https://library.example/series/1").assertIsDisplayed()
+            // An earlier search ends, so nothing of it is asked again either.
+            assertEquals(listOf("browse null", "search "), sources.calls.filter { it != "resume" })
+            assertEquals(listOf("browse null", "search ", "resume"), sources.calls.take(3))
+            shared = "Another title"
+            waitForIdle()
+            onNodeWithText("Another title").assertIsDisplayed()
+            onNodeWithText("Search").performClick()
+            assertEquals("search Another title", sources.calls.last())
+            onNodeWithContentDescription("Back to sources").performClick()
+            onNodeWithText("Search all sources").performClick()
+            waitForIdle()
+            assertEquals(1, sources.calls.count { it == "search Another title" })
+        }
+    }
+
+    @Test
+    fun descriptionThatDoesNotFitCanBeExpandedHoweverShortItIs() = test(
+        SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = OpenedTitle(seed, emptyList(), TitleDetails(description = "W".repeat(239))))),
+    ) {
+        fun height() = onNodeWithText("W".repeat(239)).getUnclippedBoundsInRoot().height
+        val short = height()
+        onNodeWithText("Show the whole description").performClick()
+        assertTrue(height() > short)
+        onNodeWithText("Show less").performClick()
+        onNodeWithText("Show the whole description").assertIsDisplayed()
+        assertEquals(short, height())
+    }
+
+    @Test
+    fun searchTextAndOpenFiltersStayWithATitleAndEndWithTheBrowsingOfTheirSource() = test(SourcesState(loaded = true, sources = listOf(ready))) { sources ->
+        fun text() = onNode(hasSetTextAction()).fetchSemanticsNode().config[SemanticsProperties.EditableText].text
+        onNodeWithText("Browse Home").performClick()
+        sources.state.update { it.copy(browsing = it.browsing!!.copy(titles = listOf(seed), offers = SourceAbilities(true, listOf(SourceFilter.Toggle("Unread", false))))) }
+        onNode(hasSetTextAction()).performTextInput("se")
+        onNodeWithText("Seed").performClick()
+        onNodeWithContentDescription("Back to the list").performClick()
+        assertEquals("se", text())
+        onNodeWithText("Filters").performClick()
+        onNodeWithText("Search with these").assertIsDisplayed()
+
+        // As another app's text or another key for the source does, whatever is on screen.
+        sources.browse(null)
+        onNodeWithText("Browse Home").performClick()
+        onAllNodesWithText("Search with these").assertCountEquals(0)
+        assertEquals("", text())
+    }
+
+    @Test
+    fun filtersThatFailedToLoadSayWhyAndCanBeAskedForAgain() = test(
+        SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, titles = listOf(seed), offersProblem = SourceProblem.TimedOut)),
+    ) { sources ->
+        onNodeWithText(SourceProblem.TimedOut.explanation(), substring = true).assertIsDisplayed()
+        onNodeWithText("Load the filters again").performClick()
+        assertEquals(listOf("load filters"), sources.calls)
+    }
+
+    @Test
+    fun titleWithoutANameIsShownByItsKey() = test(
+        SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = OpenedTitle(ListedTitle("/unnamed", " "), emptyList(), asksSameTitle = true))),
+    ) {
+        onNodeWithText("/unnamed").assertExists()
+        onNodeWithText("Add another “/unnamed”?").assertIsDisplayed()
     }
 
     @Test
@@ -207,7 +516,7 @@ class SourcesScreenTest {
     ) { sources ->
         onNode(hasSetTextAction()).performTextInput("a".repeat(MAX_SEARCH_TEXT + 1))
         onNode(hasSetTextAction()).performImeAction()
-        assertEquals(listOf("list Search(text=${"a".repeat(MAX_SEARCH_TEXT)})"), sources.calls)
+        assertEquals("list ${SourceQuery.Search("a".repeat(MAX_SEARCH_TEXT))}", sources.calls.last())
     }
 
     @Test

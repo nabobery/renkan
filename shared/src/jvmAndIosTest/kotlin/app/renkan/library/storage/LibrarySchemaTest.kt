@@ -17,14 +17,14 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(10, connection.long("PRAGMA user_version"))
+            assertEquals(11, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf(
                     "catalog_choice", "catalog_package", "catalog_source", "catalog_source_mirror", "category", "chapter", "chapter_bookmark",
                     "chapter_completion", "edition", "edition_category", "extension_probe", "extension_version", "local_file_binding",
-                    "manifest_revision", "page", "reading_history", "reading_progress", "remote_chapter", "remote_edition", "repository_approved_origin",
-                    "series", "source_instance", "source_repository",
+                    "manifest_revision", "page", "reading_history", "reading_progress", "remote_chapter", "remote_chapter_group", "remote_edition", "repository_approved_origin",
+                    "saved_search", "saved_search_filter", "saved_search_filter_step", "series", "source_instance", "source_repository",
                 ),
                 connection.texts("SELECT name FROM pragma_table_list WHERE schema = 'main' AND strict = 1 ORDER BY name"),
             )
@@ -230,6 +230,11 @@ class LibrarySchemaTest {
             "INSERT INTO remote_edition VALUES ('$id', '$source', '$series', $key, $request, 0, $added)"
         fun chapter(id: String = "c4", edition: String = "e1", key: String = "/x", name: String = "NULL", position: Int = 9, listed: Int = 1) =
             "INSERT INTO remote_chapter VALUES ('$id', '$edition', '$key', $name, $position, $listed)"
+        fun group(chapter: String = "c1", position: Int = 9, name: String = "Group") = "INSERT INTO remote_chapter_group VALUES ('$chapter', $position, '$name')"
+        fun search(id: String = "q9", source: String = "i1", name: String = "Other") = "INSERT INTO saved_search VALUES ('$id', '$source', '$name', '')"
+        fun filter(position: Int = 9, kind: String = "toggle", label: String = "NULL", number: Any = 1, ascending: Any = "NULL", search: String = "q1", among: Any = if (kind == "option" || kind == "sort") 4 else "NULL") =
+            "INSERT INTO saved_search_filter VALUES ('$search', $position, '$kind', $label, $number, $among, $ascending)"
+        fun step(position: Int = 0, depth: Int = 9, earlier: Int = 0, among: Int = 1) = "INSERT INTO saved_search_filter_step VALUES ('q1', $position, $depth, 'Type', $earlier, $among)"
         val validRows = listOf(
             "INSERT INTO source_repository (id, address) VALUES ('r1', 'https://one.example/index.pb'), ('r2', 'https://two.example/index.pb')",
             "INSERT INTO series (id, title) VALUES ('s1', 'Remote')",
@@ -253,6 +258,11 @@ class LibrarySchemaTest {
             chapter("c3", key = "/3", position = 0, listed = 0),
             // Another edition may use the same keys and places.
             chapter("c5", edition = "e2", key = "/1", position = 0),
+            group(position = 0), group(position = 1), group("c5", position = 0),
+            search("q1", name = "Mine"), search("q2", source = "i2", name = "Mine"),
+            filter(0, "option", "'Books'", 3), filter(1, "text", "''", "NULL"), filter(2, "toggle", number = 0), filter(3, "include", number = 2),
+            filter(4, "sort", "'Name'", 0, 1),
+            step(depth = 0), step(depth = 1),
         )
         val invalidRows = mapOf(
             "second source with one configuration" to source(sourceId = smallest),
@@ -298,6 +308,40 @@ class LibrarySchemaTest {
             "chapter with an empty name" to chapter(name = "''"),
             "negative chapter position" to chapter(position = -1),
             "listed that is neither 0 nor 1" to chapter(listed = 2),
+            "two groups at one place" to group(position = 0),
+            "negative group position" to group(position = -1),
+            "group without a name" to group(name = ""),
+            "group of a chapter from files" to group("c4"),
+            "chapter deleted below its groups" to "DELETE FROM remote_chapter WHERE chapter_id = 'c1'",
+            "two searches of one name" to search(name = "Mine"),
+            "search without a name" to search(name = ""),
+            "search name with surrounding spaces" to search(name = " Padded "),
+            "search of a missing source" to search(source = "none"),
+            "search named twice" to search("q1"),
+            "filter of a missing search" to filter(search = "none"),
+            "two filters at one place" to filter(0),
+            "negative filter position" to filter(-1),
+            "filter of an unknown kind" to filter(kind = "other"),
+            "option without a label" to filter(kind = "option"),
+            "option without its place" to filter(kind = "option", label = "'Books'", number = "NULL"),
+            "negative option" to filter(kind = "option", label = "'Books'", number = -1),
+            "option without the number of its name" to filter(kind = "option", label = "'Books'", among = "NULL"),
+            "option beyond those of its name" to filter(kind = "option", label = "'Books'", among = 1),
+            "toggle among options" to filter(among = 4),
+            "text without any" to filter(kind = "text", number = "NULL"),
+            "text with a number" to filter(kind = "text", label = "'x'"),
+            "toggle with a label" to filter(label = "'x'"),
+            "toggle without a state" to filter(number = "NULL"),
+            "toggle that is neither 0 nor 1" to filter(number = 2),
+            "toggle with a direction" to filter(ascending = 1),
+            "rule beyond the known ones" to filter(kind = "include", number = 3),
+            "sort without a direction" to filter(kind = "sort", label = "'Name'"),
+            "sort with an unknown direction" to filter(kind = "sort", label = "'Name'", ascending = 2),
+            "step of a missing filter" to step(position = 8),
+            "two steps at one depth" to step(depth = 0),
+            "negative depth" to step(depth = -1),
+            "negative count of earlier filters" to step(earlier = -1),
+            "step beyond the filters of its name" to step(earlier = 1),
         )
 
         withRawConnection(path) { connection ->
@@ -308,7 +352,9 @@ class LibrarySchemaTest {
                 assertTrue("constraint failed" in failure.message.orEmpty() || "cannot store" in failure.message.orEmpty(), "$case: ${failure.message}")
             }
             // The rows each case changes one part of are themselves valid.
-            listOf(source(), edition(), chapter()).forEach(connection::execSQL)
+            listOf(source(), edition(), chapter(), group(), search(), filter(), step()).forEach(connection::execSQL)
+            connection.execSQL("DELETE FROM saved_search WHERE id = 'q1'")
+            assertEquals(0, connection.long("SELECT (SELECT count(*) FROM saved_search_filter) + (SELECT count(*) FROM saved_search_filter_step)"))
             connection.execSQL("DELETE FROM source_repository WHERE id = 'r1'")
             assertEquals(0, connection.long("SELECT count(*) FROM source_instance WHERE repository_id = 'r1'"))
         }
@@ -324,16 +370,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 11")
+        rawExecute(path, "PRAGMA user_version = 12")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 11. This build supports version 10.", failure.message)
+        assertEquals("The library uses schema version 12. This build supports version 11.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(11, connection.long("PRAGMA user_version"))
+            assertEquals(12, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 10")
+        rawExecute(path, "PRAGMA user_version = 11")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 

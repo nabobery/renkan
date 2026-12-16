@@ -225,15 +225,20 @@ data class RemoteEditionListing(
  */
 class RepeatedChapterKeyException(val key: String) : IllegalArgumentException("The source lists more than one chapter as $key.")
 
-/** [number] is verbatim and may repeat, as for two translations of one chapter. */
+/**
+ * [number] is verbatim and may repeat, as for two translations of one chapter. [translation] is
+ * shown, and [groups] are who made it, one by one as the source names them.
+ */
 data class RemoteChapterListing(
     val key: String,
     val name: String? = null,
     val number: String? = null,
     val translation: String? = null,
+    val groups: List<String> = listOfNotNull(translation),
 ) {
     init {
         requireIdentity(key, "A chapter key")
+        require(groups.none { it.isBlank() }) { "A group name cannot be blank." }
         require(name == null || name.isNotBlank()) { "A chapter name cannot be blank." }
     }
 }

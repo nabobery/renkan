@@ -52,16 +52,17 @@ class RenkanApplication : Application() {
         val sessions = isolatedSessions(this, scope, allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES)
         val secrets = KeystoreSecrets(File(data, "source-keys"))
         val gateway = SourceGateway({ library.openDatabase() }, sessions, { extensions }, secrets)
+        val reading = PageReading(
+            ReaderResources(ReaderLimits.Android, ArchiveStaging(File(data, "pages").toPath(), MAX_STAGED_BYTES)),
+            AndroidPageImaging(),
+        )
         library = LibraryController(
             databasePath = File(data, "library.db").path,
             documents = documents,
             picker = picker,
             grants = AndroidGrants(contentResolver),
             scope = scope,
-            reading = PageReading(
-                ReaderResources(ReaderLimits.Android, ArchiveStaging(File(data, "pages").toPath(), MAX_STAGED_BYTES)),
-                AndroidPageImaging(),
-            ),
+            reading = reading,
             remoteChapters = gateway,
         )
         repositories = RepositoryController(library::openDatabase, scope, allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES)
@@ -75,7 +76,7 @@ class RenkanApplication : Application() {
             allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES,
         )
         sources = SourceController(
-            library::openDatabase, gateway, secrets, library, repositories.state, extensions.state, scope,
+            library::openDatabase, gateway, secrets, library, reading, repositories.state, extensions.state, scope,
             allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES,
         )
     }

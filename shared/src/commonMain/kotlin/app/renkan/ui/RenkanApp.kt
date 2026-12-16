@@ -19,7 +19,8 @@ import app.renkan.source.Sources
 /**
  * The shared application root that each platform launcher hosts: the library, the chapter open from
  * it, or with [repositories] the extension repositories. With [extensions] their extensions can be
- * installed, and with [sources] read from.
+ * installed, and with [sources] read from. [shared] is text another app handed over to be searched for
+ * there, until [onSharedTaken].
  *
  * [backHandler] lets a platform with a system Back action run the given action while it is enabled.
  */
@@ -30,6 +31,8 @@ fun RenkanApp(
     repositories: SourceRepositories? = null,
     extensions: Extensions? = null,
     sources: Sources? = null,
+    shared: String? = null,
+    onSharedTaken: () -> Unit = {},
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
 ) {
     RenkanTheme(darkTheme = darkTheme) {
@@ -37,6 +40,21 @@ fun RenkanApp(
         val saved = rememberSaveableStateHolder()
         var showingRepositories by rememberSaveable { mutableStateOf(false) }
         var showingSources by rememberSaveable { mutableStateOf(false) }
+        var searching by rememberSaveable { mutableStateOf(false) }
+        var prefilled by rememberSaveable { mutableStateOf<String?>(null) }
+        LaunchedEffect(sources, shared) {
+            if (sources == null || shared == null) return@LaunchedEffect
+            library?.closeChapter()
+            sources.browse(null)
+            sources.search("")
+            sources.resumeSearch()
+            showingRepositories = false
+            showingSources = true
+            searching = true
+            // Another app sent it, so nothing is asked until the person does.
+            prefilled = shared
+            onSharedTaken()
+        }
         backHandler(reader != null) { library?.closeChapter() }
         if (library != null && reader != null) {
             val state = library.state.collectAsState().value
@@ -62,7 +80,7 @@ fun RenkanApp(
         } else if (repositories != null && showingRepositories) {
             saved.SaveableStateProvider("repositories") { Repositories(repositories, extensions, onBack = { showingRepositories = false }, backHandler) }
         } else if (sources != null && showingSources) {
-            saved.SaveableStateProvider("sources") { Sources(sources, onBack = { showingSources = false }, backHandler) }
+            saved.SaveableStateProvider("sources") { Sources(sources, searching, { searching = it }, prefilled, { prefilled = null }, onBack = { showingSources = false }, backHandler) }
         } else {
             saved.SaveableStateProvider("library") {
                 LibraryScreen(
@@ -76,25 +94,45 @@ fun RenkanApp(
     }
 }
 
-/** The sources, what the one being browsed lists, or the chapters of a title chosen there. */
+/** The sources, a search of all of them, what the one being browsed lists, or the chapters of a title chosen there. */
 @Composable
-private fun Sources(sources: Sources, onBack: () -> Unit, backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit) {
+private fun Sources(
+    sources: Sources,
+    searching: Boolean,
+    onSearching: (Boolean) -> Unit,
+    prefilled: String?,
+    onPrefilledTaken: () -> Unit,
+    onBack: () -> Unit,
+    backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit,
+) {
     val saved = rememberSaveableStateHolder()
     val state = sources.state.collectAsState().value
     val browsing = state.browsing
     val opened = browsing?.opened
+    val source = browsing?.source?.value
+    var browsed by rememberSaveable { mutableStateOf<String?>(null) }
+    LaunchedEffect(source) {
+        // What was typed for a source ends with browsing it, however that ended, but not with opening a title or chapter.
+        if (browsed != source) browsed?.let { saved.removeState("browse:$it") }
+        browsed = source
+    }
     val leave = {
         when {
             opened != null -> sources.open(null)
             browsing != null -> sources.browse(null)
+            searching -> {
+                sources.pauseSearch()
+                onSearching(false)
+            }
             else -> onBack()
         }
     }
     backHandler(true, leave)
     when {
         opened != null -> SourceTitleScreen(opened, state, sources, leave)
-        browsing != null -> saved.SaveableStateProvider("browse:${browsing.source.value}") { SourceBrowseScreen(browsing, state, sources, leave) }
-        else -> saved.SaveableStateProvider("list") { SourcesScreen(state, sources, leave) }
+        browsing != null -> saved.SaveableStateProvider("browse:${browsing.source.value}") { SourceBrowseScreen(browsing, state, sources, leave, backHandler) }
+        searching -> saved.SaveableStateProvider("search") { SourceSearchScreen(sources.found.collectAsState().value, state, sources, leave, prefilled, onPrefilledTaken) }
+        else -> saved.SaveableStateProvider("list") { SourcesScreen(state, sources, leave, onSearch = { sources.resumeSearch(); onSearching(true) }) }
     }
 }
 

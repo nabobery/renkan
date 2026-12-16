@@ -103,7 +103,7 @@ class SourceReadingTest {
         /** The positions of the images the server refuses. */
         @Volatile var refused = emptySet<Int>()
         val server = ScriptedServer().apply {
-            chapters = { ListedChapters("Seed", colours.keys.map { ListedChapter(it, "Ch. ${it.drop(1)}", it.drop(1).toFloat(), null) }) }
+            chapters = { ListedChapters("Seed", colours.keys.map { ListedChapter(it, "Ch. ${it.drop(1)}", it.drop(1).toFloat()) }) }
             pages = { chapter -> colours.getValue(chapter.key).mapIndexed { index, label -> SourcePage(index, label.toString(), null) } }
             image = {
                 asked += it.index

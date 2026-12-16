@@ -48,7 +48,7 @@ class SourceGatewayTest {
     private inner class Fixture(val db: LibraryDatabase, scope: CoroutineScope) {
         val server = ScriptedServer().apply {
             titles = { _, _ -> ListedTitles(listOf(title), hasMore = true) }
-            chapters = { ListedChapters("Seed", listOf(ListedChapter("/b/1", "1 - One", 1f, null), ListedChapter("/b/2", " ", 2.5f, "Group"))) }
+            chapters = { ListedChapters("Seed", listOf(ListedChapter("/b/1", "1 - One", 1f), ListedChapter("/b/2", " ", 2.5f, listOf("Group, Inc", "Other")))) }
             pages = { List(images.size) { SourcePage(it, "https://library.example/p$it?token=${listings.incrementAndGet()}", null) } }
             image = { images[it.index] }
         }
@@ -156,7 +156,7 @@ class SourceGatewayTest {
         val edition = db.read { it.remote.remoteEditionOf(chapter) }!!
         assertTrue(db.read { !it.edition(edition)!!.added })
         assertEquals(listOf("1 - One", null), db.read { reader -> reader.remote.remoteChapters(edition).map { it.name } })
-        assertEquals(listOf("1" to null, "2.5" to "Group"), db.read { reader -> reader.chapters(edition).map { it.number to it.translation } })
+        assertEquals(listOf("1" to null, "2.5" to "Group, Inc, Other"), db.read { reader -> reader.chapters(edition).map { it.number to it.translation } })
 
         val added = gateway.add(listing, allowSameTitle = false)
         assertEquals(edition, added.editionId)
@@ -165,14 +165,43 @@ class SourceGatewayTest {
     }
 
     @Test
+    fun chapterInTheLibraryIsAskedForWithItsNumberAndGroups() = gatewayTest {
+        val source = source()
+        val chapter = gateway.keepForReading(gateway.chapters(source, title), "/b/2")
+        val asked = CompletableDeferred<ListedChapter>()
+        val pages = server.pages
+        server.pages = { asked.complete(it); pages(it) }
+        gateway.open(chapter, replacing = null).close()
+        assertEquals(ListedChapter("/b/2", "", 2.5f, listOf("Group, Inc", "Other")), asked.await())
+    }
+
+    @Test
     fun titleStoredBeforeIsAskedForAgainWhenItLacksTheChapter() = gatewayTest {
         val source = source()
         val before = opened(source)
-        server.chapters = { ListedChapters("Seed", listOf(ListedChapter("/b/1", "1", 1f, null), ListedChapter("/b/3", "3", 3f, null))) }
+        server.chapters = { ListedChapters("Seed", listOf(ListedChapter("/b/1", "1", 1f), ListedChapter("/b/3", "3", 3f))) }
         val fresh = gateway.chapters(source, title)
         val third = gateway.keepForReading(fresh, "/b/3")
         assertEquals(db.read { it.remote.remoteEditionOf(before) }, db.read { it.remote.remoteEditionOf(third) })
         assertProblem(SourceProblem.NotFound) { gateway.keepForReading(fresh, "/b/9") }
+    }
+
+    @Test
+    fun missingChapterIsNotAskedForOverAnotherConnectionThanItsTitleWasListedOver() = gatewayTest {
+        val source = source()
+        val before = opened(source)
+        val edition = db.read { it.remote.remoteEditionOf(before) }!!
+        server.chapters = { ListedChapters("Seed", listOf(ListedChapter("/b/1", "1", 1f), ListedChapter("/b/3", "3", 3f))) }
+        val fresh = gateway.chapters(source, title)
+        val asked = AtomicInteger()
+        server.chapters = { asked.incrementAndGet(); ListedChapters("Seed", listOf(ListedChapter("/b/3", "3", 3f))) }
+        // The first turn finds that the chapter is missing, and the next one is to ask for it.
+        val turns = AtomicInteger()
+        turning = { if (turns.incrementAndGet() == 2) turnOffAndOn(source) }
+        assertProblem(SourceProblem.Unavailable) { gateway.keepForReading(fresh, "/b/3") }
+        assertEquals(2, turns.get())
+        assertEquals(0, asked.get())
+        assertEquals(listOf("/b/1", "/b/2"), db.read { it.remote.remoteChapters(edition) }.map { it.key })
     }
 
     @Test
@@ -192,13 +221,13 @@ class SourceGatewayTest {
         val source = source()
         val edition = gateway.add(gateway.chapters(source, title), allowSameTitle = false).editionId
         val listed = server.chapters
-        server.chapters = { listing -> listed(listing).let { it.copy(chapters = it.chapters + ListedChapter("/b/3", "3", 3f, null)) } }
+        server.chapters = { listing -> listed(listing).let { it.copy(chapters = it.chapters + ListedChapter("/b/3", "3", 3f)) } }
         assertEquals(1, gateway.refresh(edition))
         val stored = db.read { it.remote.remoteChapters(edition) }
         assertEquals(3, stored.size)
 
         for (bad in listOf("/b/1", " ", "a\u0000b")) {
-            server.chapters = { listing -> listed(listing).let { it.copy(chapters = it.chapters + ListedChapter(bad, "x", 9f, null)) } }
+            server.chapters = { listing -> listed(listing).let { it.copy(chapters = it.chapters + ListedChapter(bad, "x", 9f)) } }
             assertProblem(SourceProblem.Failed) { gateway.refresh(edition) }
         }
         assertEquals(stored, db.read { it.remote.remoteChapters(edition) })
@@ -329,7 +358,7 @@ class SourceGatewayTest {
                     answered.complete(Unit)
                     released.await()
                 }
-                listed(listing).let { it.copy(chapters = it.chapters + ListedChapter("/b/3", "3", 3f, null)) }
+                listed(listing).let { it.copy(chapters = it.chapters + ListedChapter("/b/3", "3", 3f)) }
             }
             val refreshing = scopeAsync { runCatching { gateway.refresh(edition) } }
             withTimeout(10_000) { answered.await() }

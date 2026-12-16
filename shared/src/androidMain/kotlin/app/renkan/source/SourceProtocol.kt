@@ -31,7 +31,7 @@ internal object SourceProtocol {
     /** To Renkan: number of a fetch nobody waits for any more. */
     const val ABORT = IBinder.FIRST_CALL_TRANSACTION + 21
 
-    enum class Kind { Popular, Latest, Search, Chapters, Pages, Image }
+    enum class Kind { Popular, Latest, Search, Chapters, Pages, Image, Abilities, Cover }
 }
 
 /**

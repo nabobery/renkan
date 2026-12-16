@@ -12,8 +12,8 @@ import app.renkan.source.SourceProtocol.Kind
 import app.renkan.source.SourceWire.text
 import eu.kanade.tachiyomi.network.CallBody
 import eu.kanade.tachiyomi.network.HttpException
+import eu.kanade.tachiyomi.network.await
 import eu.kanade.tachiyomi.source.Source
-import eu.kanade.tachiyomi.source.model.FilterList
 import eu.kanade.tachiyomi.source.model.MangasPage
 import eu.kanade.tachiyomi.source.model.Page
 import eu.kanade.tachiyomi.source.model.SChapter
@@ -37,6 +37,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import okhttp3.Request
 import okhttp3.Response
 
 /**
@@ -50,6 +51,9 @@ internal class SourceHost(context: Context, opened: Parcel) {
 
     /** Some sources refuse to list the chapters of one title twice at a time. */
     private val listing = Mutex()
+
+    /** A source may offer the same filters each time, which then hold one search's choices at a time. */
+    private val filtering = Mutex()
 
     init {
         val code = OpenedCode(opened)
@@ -120,15 +124,17 @@ internal class SourceHost(context: Context, opened: Parcel) {
                 titles(source.getLatestUpdates(page(argument)))
             }
             Kind.Search -> {
-                val (page, text) = argument(argument) { readInt() to text(MAX_SEARCH_TEXT) }
-                titles(source.getSearchManga(page, text, FilterList()))
+                val (query, page) = SourceWire.search(argument) ?: throw IOException(UNKNOWN)
+                titles(filtering.withLock { SourceFilters.narrowed(source, query.filters) { source.getSearchManga(page, query.text, it) } })
             }
+            Kind.Abilities -> SourceWire.write(SourceAbilities(source.supportsLatest, filtering.withLock { SourceFilters.describe(source.getFilterList()) }))
             Kind.Chapters -> listing.withLock { chapters(source, argument(argument) { ListedTitle(text(SourceWire.MAX_KEY), text(SourceWire.MAX_KEY)) }) }
             Kind.Pages -> {
-                val chapter = SChapter.create().apply { argument(argument) { url = text(SourceWire.MAX_KEY); name = text(SourceWire.MAX_KEY) } }
+                val chapter = (SourceWire.chapter(argument) ?: throw IOException(UNKNOWN)).toSource()
                 SourceWire.write(source.getPageList(chapter).map { SourcePage(it.index, it.url, it.imageUrl) })
             }
             Kind.Image -> return image(source, SourceWire.pages(argument)!!.single(), out)
+            Kind.Cover -> return cover(source, argument(argument) { text(SourceWire.MAX_ADDRESS) }, out)
         }
         FramedOutput(out).run {
             write(bytes)
@@ -138,9 +144,9 @@ internal class SourceHost(context: Context, opened: Parcel) {
 
     private fun page(argument: ByteArray): Int = argument(argument) { readInt() }
 
-    private fun <T : Any> argument(bytes: ByteArray, read: DataInputStream.() -> T): T = SourceWire.whole(bytes) { it.run(read) } ?: throw IOException("Renkan asked for nothing known.")
+    private fun <T : Any> argument(bytes: ByteArray, read: DataInputStream.() -> T): T = SourceWire.whole(bytes) { it.run(read) } ?: throw IOException(UNKNOWN)
 
-    private fun titles(found: MangasPage) = SourceWire.write(ListedTitles(found.mangas.map { ListedTitle(it.url, it.title) }, found.hasNextPage))
+    private fun titles(found: MangasPage) = SourceWire.write(ListedTitles(found.mangas.map { ListedTitle(it.url, it.title, it.thumbnail_url.address()) }, found.hasNextPage))
 
     /** Sources list the newest chapter first, and Renkan the first one. */
     private suspend fun chapters(source: Source, title: ListedTitle): ByteArray {
@@ -150,16 +156,44 @@ internal class SourceHost(context: Context, opened: Parcel) {
         val name = runCatching { update.manga.title }.getOrDefault(title.title)
         return SourceWire.write(
             ListedChapters(name, update.chapters.asReversed().map { chapter ->
-                ListedChapter(chapter.url, chapter.name, chapter.chapter_number.takeIf { it >= 0 }, chapter.scanlator?.ifBlank { null })
-            }),
+                chapter.toListed()
+            }, details(source, update.manga)),
         )
+    }
+
+    private fun details(source: Source, manga: SManga) = TitleDetails(
+        manga.author.said(), manga.artist.said(), manga.description.said(SourceWire.MAX_DESCRIPTION),
+        manga.genres.ifEmpty { manga.genre.orEmpty().split(',') }.mapNotNull { it.said() }.distinct().take(SourceWire.MAX_GENRES),
+        when (manga.status) {
+            SManga.ONGOING -> TitleStatus.Ongoing
+            SManga.COMPLETED -> TitleStatus.Completed
+            SManga.LICENSED -> TitleStatus.Licensed
+            SManga.PUBLISHING_FINISHED -> TitleStatus.PublishingFinished
+            SManga.CANCELLED -> TitleStatus.Cancelled
+            SManga.ON_HIATUS -> TitleStatus.OnHiatus
+            else -> null
+        },
+        manga.thumbnail_url.address(),
+        (source as? HttpSource)?.let { runCatching { it.getMangaUrl(manga) }.getOrNull() }.address(),
+    )
+
+    private fun String?.said(limit: Int = SourceWire.MAX_TEXT): String? = this?.trim()?.take(limit)?.ifEmpty { null }
+    private fun String?.address(): String? = takeUnless { it.isNullOrBlank() || it.length > SourceWire.MAX_ADDRESS }
+
+    private suspend fun cover(source: Source, address: String, out: OutputStream) {
+        if (source !is HttpSource) throw SourceFailure(SourceProblem.Unsupported, "The source does not read over HTTP.")
+        send(source.client.newCall(Request.Builder().url(address).headers(source.headers).build()).await(), out)
     }
 
     private suspend fun image(source: Source, page: SourcePage, out: OutputStream) {
         if (source !is HttpSource) throw SourceFailure(SourceProblem.Unsupported, "The source does not read over HTTP.")
         val wanted = Page(page.index, page.url, page.imageUrl)
         if (wanted.imageUrl.isNullOrEmpty()) wanted.imageUrl = source.getImageUrl(wanted)
-        source.getImage(wanted).use { response ->
+        send(source.getImage(wanted), out)
+    }
+
+    private suspend fun send(image: Response, out: OutputStream) {
+        image.use { response ->
             if (!response.isSuccessful) throw HttpException(response.code)
             FramedOutput(out).run {
                 write(SourceWire.bytes { writeLong(response.body.contentLength()) })
@@ -213,6 +247,7 @@ internal class SourceHost(context: Context, opened: Parcel) {
 
     private companion object {
         const val MAX_CAUSES = 20
+        const val UNKNOWN = "Renkan asked for nothing known."
     }
 }
 
