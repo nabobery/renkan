@@ -27,14 +27,25 @@ internal class SourceCovers(private val reading: PageReading) {
     /** From the one shown longest ago to the last. Guarded by itself. */
     private val kept = LinkedHashMap<Any, ImageBitmap>()
 
-    /** The cover named by [key], asked for with [open] unless it is kept. */
-    suspend fun cover(key: Any, open: () -> ChapterPages): ImageBitmap = find(key) ?: turns.withPermit { find(key) ?: open().use { read(it) }.also { keep(key, it) } }
+    /** How often the covers were forgotten. Guarded by [kept]. */
+    private var forgotten = 0
 
-    fun forget() = synchronized(kept) { kept.clear() }
+    /** The cover named by [key], asked for with [open] unless it is kept. */
+    suspend fun cover(key: Any, open: () -> ChapterPages): ImageBitmap {
+        val before = synchronized(kept) { forgotten }
+        return find(key) ?: turns.withPermit { find(key) ?: open().use { read(it) }.also { keep(key, it, before) } }
+    }
+
+    /** Also keeps none of those asked for until now. */
+    fun forget() = synchronized(kept) {
+        forgotten++
+        kept.clear()
+    }
 
     private fun find(key: Any): ImageBitmap? = synchronized(kept) { kept.remove(key)?.also { kept[key] = it } }
 
-    private fun keep(key: Any, cover: ImageBitmap) = synchronized(kept) {
+    private fun keep(key: Any, cover: ImageBitmap, before: Int) = synchronized(kept) {
+        if (forgotten != before) return@synchronized
         kept[key] = cover
         val oldest = kept.entries.iterator()
         var total = kept.values.sumOf { it.byteCount }

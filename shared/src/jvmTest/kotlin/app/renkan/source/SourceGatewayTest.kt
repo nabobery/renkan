@@ -193,8 +193,14 @@ class SourceGatewayTest {
         val edition = db.read { it.remote.remoteEditionOf(before) }!!
         server.chapters = { ListedChapters("Seed", listOf(ListedChapter("/b/1", "1", 1f), ListedChapter("/b/3", "3", 3f))) }
         val fresh = gateway.chapters(source, title)
-        db.write { it.remote.setSourceEnabled(source, false); it.remote.setSourceEnabled(source, true) }
+        val asked = AtomicInteger()
+        server.chapters = { asked.incrementAndGet(); ListedChapters("Seed", listOf(ListedChapter("/b/3", "3", 3f))) }
+        // The first turn finds that the chapter is missing, and the next one is to ask for it.
+        val turns = AtomicInteger()
+        turning = { if (turns.incrementAndGet() == 2) turnOffAndOn(source) }
         assertProblem(SourceProblem.Unavailable) { gateway.keepForReading(fresh, "/b/3") }
+        assertEquals(2, turns.get())
+        assertEquals(0, asked.get())
         assertEquals(listOf("/b/1", "/b/2"), db.read { it.remote.remoteChapters(edition) }.map { it.key })
     }
 

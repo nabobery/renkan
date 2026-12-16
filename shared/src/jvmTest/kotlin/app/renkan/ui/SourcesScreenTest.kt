@@ -6,7 +6,11 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Canvas
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.Paint
+import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ComposeUiTest
@@ -14,17 +18,21 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.captureToImage
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.height
 import app.renkan.activation.Sha256
 import app.renkan.catalog.SourceId
 import app.renkan.discovery.PageStatus
@@ -63,6 +71,7 @@ import app.renkan.source.explanation
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
@@ -138,10 +147,12 @@ class SourcesScreenTest {
         override suspend fun cover(source: SourceInstanceId, address: String, from: Long?): ImageBitmap? {
             covers += address
             coversFrom += from
-            return if (hasCovers) ImageBitmap(2, 3) else null
+            if (!hasCovers) return null
+            return ImageBitmap(2, 3).also { cover -> coverColors[address]?.let { color -> Canvas(cover).drawRect(0f, 0f, 2f, 3f, Paint().apply { this.color = color }) } }
         }
 
         var hasCovers = true
+        val coverColors = mutableMapOf<String, Color>()
         val covers = mutableListOf<String>()
         val coversFrom = mutableListOf<Long?>()
 
@@ -362,15 +373,39 @@ class SourcesScreenTest {
     }
 
     @Test
+    fun filtersThatAreNotLoadedYetAreNotCalledGone() = test(
+        SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, filters = listOf(FilterChoice(listOf(FilterStep("Unread")), FilterValue.Toggle(true))))),
+    ) { sources ->
+        fun assertNotCalledGone() = onAllNodesWithText("no longer offers", substring = true).assertCountEquals(0)
+        onNodeWithText("Filters (1)").performClick()
+        onNodeWithText("Asking the source…").assertIsDisplayed()
+        assertNotCalledGone()
+        sources.state.update { it.copy(browsing = it.browsing!!.copy(offersProblem = SourceProblem.ServerFailed)) }
+        onNodeWithText(SourceProblem.ServerFailed.explanation(), substring = true).assertIsDisplayed()
+        assertNotCalledGone()
+        onNodeWithText("Load the filters again").performClick()
+        assertEquals("load filters", sources.calls.last())
+        sources.state.update { it.copy(browsing = it.browsing!!.copy(offersProblem = null, offers = SourceAbilities(true, listOf(SourceFilter.Toggle("Unread", false))))) }
+        onNodeWithText("Unread").assertIsDisplayed()
+        onAllNodesWithText("Asking the source…").assertCountEquals(0)
+        assertNotCalledGone()
+    }
+
+    @Test
     fun titleShowsItsCoverAndDetails() = test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, titles = listOf(seed.copy(cover = "/cover")), connection = ready.connection))) { sources ->
+        sources.coverColors += mapOf("/cover" to Color.Magenta, "/large" to Color.Cyan)
+        fun shows(color: Color) = onRoot().captureToImage().toPixelMap().let { pixels -> (0 until pixels.width).any { x -> (0 until pixels.height).any { y -> pixels[x, y] == color } } }
         waitForIdle()
         assertEquals(listOf("/cover"), sources.covers)
+        assertTrue(shows(Color.Magenta))
         onNodeWithText("Seed").performClick()
         val details = TitleDetails(author = "Ann", artist = "Ben", description = "Long. ".repeat(100), genres = listOf("Drama", "Space"), status = TitleStatus.OnHiatus, cover = "/large")
         sources.state.update { it.copy(browsing = it.browsing!!.copy(opened = OpenedTitle(seed, emptyList(), details))) }
         for (text in listOf("Author: Ann", "Artist: Ben", "On hiatus", "Drama, Space", "Show the whole description")) onNodeWithText(text).assertIsDisplayed()
         onAllNodesWithText("Open its page on your server").assertCountEquals(0)
         assertEquals("/large", sources.covers.last())
+        assertTrue(shows(Color.Cyan))
+        assertFalse(shows(Color.Magenta))
         assertEquals(setOf<Long?>(ready.connection), sources.coversFrom.toSet())
     }
 
@@ -453,9 +488,13 @@ class SourcesScreenTest {
     fun descriptionThatDoesNotFitCanBeExpandedHoweverShortItIs() = test(
         SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = OpenedTitle(seed, emptyList(), TitleDetails(description = "W".repeat(239))))),
     ) {
+        fun height() = onNodeWithText("W".repeat(239)).getUnclippedBoundsInRoot().height
+        val short = height()
         onNodeWithText("Show the whole description").performClick()
+        assertTrue(height() > short)
         onNodeWithText("Show less").performClick()
         onNodeWithText("Show the whole description").assertIsDisplayed()
+        assertEquals(short, height())
     }
 
     @Test
