@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 8
+    const val VERSION = 9
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -261,6 +261,31 @@ internal object LibrarySchema {
                 kind TEXT NOT NULL CHECK (kind IN ('language', 'content')),
                 value TEXT NOT NULL CHECK (kind = 'language' OR value IN ('unspecified', 'mixed', 'nsfw', 'unrecognized')),
                 PRIMARY KEY (kind, value)
+            ) STRICT
+            """,
+        ),
+        // The versions of extension packages that may run, each with the approval it runs under, and
+        // the candidate whose code may be running. Removing a repository ends its approvals but
+        // keeps the record of what was active. It deletes its probes, so a late result finds none.
+        listOf(
+            """
+            CREATE TABLE extension_version (
+                package_name TEXT NOT NULL CHECK (package_name <> ''),
+                role TEXT NOT NULL CHECK (role IN ('active', 'last_good')),
+                repository_id TEXT REFERENCES source_repository (id) ON DELETE SET NULL,
+                signer TEXT NOT NULL CHECK (length(signer) = 64 AND signer NOT GLOB '*[^0-9a-f]*'),
+                version_code INTEGER NOT NULL,
+                digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*'),
+                PRIMARY KEY (package_name, role)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE extension_probe (
+                package_name TEXT NOT NULL PRIMARY KEY CHECK (package_name <> ''),
+                repository_id TEXT NOT NULL REFERENCES source_repository (id) ON DELETE CASCADE,
+                signer TEXT NOT NULL CHECK (length(signer) = 64 AND signer NOT GLOB '*[^0-9a-f]*'),
+                version_code INTEGER NOT NULL,
+                digest TEXT NOT NULL CHECK (length(digest) = 64 AND digest NOT GLOB '*[^0-9a-f]*')
             ) STRICT
             """,
         ),

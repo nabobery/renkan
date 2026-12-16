@@ -1,0 +1,98 @@
+package app.renkan.activation
+
+import app.renkan.library.access.ArchiveStaging
+import java.io.InputStream
+import java.nio.channels.FileChannel
+import java.nio.file.AccessDeniedException
+import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardOpenOption.READ
+import java.nio.file.StandardOpenOption.WRITE
+import java.security.DigestInputStream
+import java.security.MessageDigest
+import java.util.Locale
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
+
+/**
+ * Keeps package files in the private [directory], each named by its digest and never changed
+ * afterwards, so adding one cannot disturb another that is in use. A file has at most [maxBytes].
+ */
+class PackageFiles(private val directory: Path, val maxBytes: Int) {
+    private val staging = ArchiveStaging(directory, maxBytes.toLong())
+
+    /** Held while replacing a file, so of several calls with the same bytes only the first one does. */
+    private val replacing = Mutex()
+
+    /**
+     * Copies the stream [open] returns and returns the digest to find it by. The file is on disk when
+     * this returns, so the digest can be recorded. A call that fails or is cancelled adds nothing, or
+     * at most a complete file that the next [keepOnly] deletes.
+     *
+     * @throws app.renkan.library.index.ChapterContainerException when the stream has more than the allowed bytes.
+     */
+    suspend fun add(open: () -> InputStream): Sha256 = staging.withStagedCopy(open) { copy ->
+        withContext(Dispatchers.IO) {
+            FileChannel.open(copy, WRITE).use { it.force(true) }
+            val digest = digestOf(copy)
+            replacing.withLock {
+                if (find(digest) == null) {
+                    val file = fileFor(digest)
+                    delete(file)
+                    Files.move(copy, file, ATOMIC_MOVE)
+                }
+                // Also for a file that was there, because an earlier call may have failed right here.
+                syncDirectory()
+            }
+            digest
+        }
+    }
+
+    /** The read-only file with this [digest], or null when it is missing or its bytes have changed. Call just before each use. */
+    suspend fun find(digest: Sha256): Path? = withContext(Dispatchers.IO) {
+        val file = fileFor(digest)
+        // Read-only first, so the bytes that are checked are the bytes that get used.
+        file.takeIf { Files.isRegularFile(it, NOFOLLOW_LINKS) && it.toFile().setReadOnly() && digestOf(it) == digest }
+    }
+
+    /** Deletes every file but those in [digests]. Only for startup, before anything is added or in use. */
+    suspend fun keepOnly(digests: Set<Sha256>): Unit = withContext(Dispatchers.IO) {
+        if (!Files.isDirectory(directory)) return@withContext
+        val kept = digests.mapTo(mutableSetOf(), ::fileFor)
+        Files.newDirectoryStream(directory).use { files -> files.filterNot(kept::contains).forEach(::delete) }
+    }
+
+    private fun fileFor(digest: Sha256): Path = directory.resolve("${digest.hex}.apk")
+
+    /** Windows refuses to delete a read-only file. */
+    private fun delete(file: Path) {
+        if (Files.isRegularFile(file, NOFOLLOW_LINKS)) file.toFile().setWritable(true)
+        Files.deleteIfExists(file)
+    }
+
+    /** Makes the new name survive power loss. Windows refuses to open a directory, so there it is skipped. */
+    private fun syncDirectory() {
+        try {
+            FileChannel.open(directory, READ).use { it.force(true) }
+        } catch (_: AccessDeniedException) {
+        }
+    }
+}
+
+/** The digest of everything in [file]. */
+internal suspend fun digestOf(file: Path): Sha256 = withContext(Dispatchers.IO) {
+    val sha256 = MessageDigest.getInstance("SHA-256")
+    DigestInputStream(Files.newInputStream(file), sha256).use { input ->
+        val buffer = ByteArray(64 * 1024)
+        while (input.read(buffer) >= 0) ensureActive()
+    }
+    sha256.result()
+}
+
+/** What has been digested so far, after which this starts over. */
+internal fun MessageDigest.result(): Sha256 = Sha256(digest().joinToString("") { "%02x".format(Locale.ROOT, it) })

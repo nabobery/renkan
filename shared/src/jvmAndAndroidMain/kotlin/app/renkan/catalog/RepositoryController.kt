@@ -338,6 +338,7 @@ class RepositoryController internal constructor(
                     address = record.address,
                     origin = fetcher.address(record.address)?.origin ?: record.address,
                     enabled = record.enabled,
+                    snapshot = record.snapshot,
                     published = record.published,
                     separateListUrl = record.separateListUrl,
                     refreshedAt = record.refreshedAt,

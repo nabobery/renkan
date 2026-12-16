@@ -7,6 +7,7 @@ import java.io.ByteArrayOutputStream
 import java.util.zip.GZIPOutputStream
 import kotlinx.coroutines.runBlocking
 import kotlin.test.Test
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
@@ -20,10 +21,12 @@ class RepositoryFetcherTest {
     private class ScriptedTransport(private val answers: Map<String, CatalogResponse>) : CatalogTransport {
         val requests = mutableListOf<String>()
         val publicOnly = mutableListOf<Boolean>()
+        val limits = mutableListOf<Int>()
 
         override suspend fun get(address: CatalogAddress, maxBytes: Int, publicOnly: Boolean): CatalogResponse {
             requests += address.text
             this.publicOnly += publicOnly
+            limits += maxBytes
             return answers[address.text] ?: throw CatalogFetchException(RefreshProblem.Refused)
         }
     }
@@ -139,5 +142,48 @@ class RepositoryFetcherTest {
         val large = extension("app.large", (1L..CatalogLimits().maxPackageBytes / text.length).map { source(it, homeUrl = text) })
         assertEquals(RefreshProblem.TooLarge, problemOf(gzip(CatalogFixtures.store(listOf(large)))))
         assertEquals(RefreshProblem.InvalidIndex, problem(ScriptedTransport(mapOf(home to indexNaming("list.pb"), "https://one.example/list.pb" to CatalogResponse.Body(byteArrayOf(1))))))
+    }
+
+    private fun fetchPackage(transport: ScriptedTransport, url: String, approved: Set<String> = emptySet(), from: String = home): PackageFetch = runBlocking {
+        val fetcher = RepositoryFetcher(transport)
+        fetcher.fetchPackage(assertNotNull(fetcher.address(from)), approved, url, maxBytes = 77)
+    }
+
+    @Test
+    fun aPackageOnOtherServersAsksForEachBeforeContactingIt() {
+        val release = "https://releases.example/one.apk"
+        // Hosts sign such links, so the query must arrive exactly as it was given.
+        val asset = "https://assets.example/a%2Fb?sp=r&sig=${"aB3%2B%2f".repeat(150)}%3D&name=a+b%20c"
+        val transport = ScriptedTransport(mapOf(release to redirect(asset), asset to CatalogResponse.Body(byteArrayOf(1, 2))))
+
+        assertEquals(PackageFetch.NeedsApproval(OriginUse.Package, "https://releases.example"), fetchPackage(transport, release))
+        assertEquals(emptyList(), transport.requests)
+        assertEquals(PackageFetch.NeedsApproval(OriginUse.Redirect, "https://assets.example"), fetchPackage(transport, release, setOf("https://releases.example")))
+        assertEquals(listOf(release), transport.requests)
+
+        val fetched = assertIs<PackageFetch.Fetched>(fetchPackage(transport, release, setOf("https://releases.example", "https://assets.example")))
+
+        assertContentEquals(byteArrayOf(1, 2), fetched.bytes)
+        assertEquals(listOf(release, release, asset), transport.requests)
+        assertEquals(listOf(true, true, true), transport.publicOnly)
+        assertEquals(setOf(77), transport.limits.toSet())
+    }
+
+    @Test
+    fun aPackageFollowsTheRepositorysAddressRules() {
+        val nested = "https://one.example/repo/index.pb"
+        val own = ScriptedTransport(mapOf("https://one.example/repo/apk/one.apk" to CatalogResponse.Body(byteArrayOf(1))))
+        assertIs<PackageFetch.Fetched>(fetchPackage(own, "apk/one.apk", from = nested))
+        assertEquals(listOf(false), own.publicOnly)
+
+        fun problem(url: String, transport: ScriptedTransport = ScriptedTransport(emptyMap()), approved: Set<String> = emptySet()) =
+            assertFailsWith<CatalogFetchException> { fetchPackage(transport, url, approved) }.problem.also { assertEquals(emptyList(), transport.requests.filter { "one.example" !in it }) }
+        for (url in listOf("", "http://one.example/one.apk", "https://user@one.example/one.apk", "file:///one.apk")) assertEquals(RefreshProblem.UnusableAddress, problem(url), url)
+        assertEquals(RefreshProblem.LocalAddress, problem("https://192.168.0.1/one.apk", approved = setOf("https://192.168.0.1")))
+        assertEquals(
+            RefreshProblem.LocalAddress,
+            problem("one.apk", ScriptedTransport(mapOf("https://one.example/one.apk" to redirect("https://nas.local/one.apk"))), setOf("https://nas.local")),
+        )
+        assertEquals(RefreshProblem.UnusableAddress, problem("one.apk", ScriptedTransport(mapOf("https://one.example/one.apk" to redirect("one.apk")))))
     }
 }

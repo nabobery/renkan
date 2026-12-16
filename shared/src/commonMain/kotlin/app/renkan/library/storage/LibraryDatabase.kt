@@ -14,6 +14,8 @@ interface LibraryReader {
     /** The extension repositories the person added and what they published. */
     val catalog: RepositoryReader
 
+    val activation: ActivationReader
+
     /** All series in the order they were added. */
     fun series(): List<SeriesRecord>
     fun editions(seriesId: SeriesId): List<EditionRecord>
@@ -48,6 +50,8 @@ interface LibraryReader {
 
 interface LibraryWriter : LibraryReader {
     override val catalog: RepositoryWriter
+
+    override val activation: ActivationWriter
 
     /**
      * Adds an edition or updates one imported before. Existing chapters are found only through

@@ -7,9 +7,9 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 
 /**
- * Fetches and decodes what a repository publishes, without storing anything.
+ * Fetches what a repository publishes and decodes its catalog, without storing anything.
  *
- * Redirects and the separate package list are followed within the repository's own origin. Another
+ * Redirects, the separate package list and packages are followed within the repository's own origin. Another
  * origin is contacted only once the person approved it, and an origin on this device or its local
  * network only for a repository that is itself there. Each step must be an address [CatalogAddress]
  * accepts. Decoding runs one catalog at a time, so its memory does not add up.
@@ -36,6 +36,22 @@ internal class RepositoryFetcher(
         return when (val step = visit.download(listAddress)) {
             is Step.Asks -> FetchOutcome.NeedsApproval(OriginUse.Redirect, step.origin)
             is Step.Arrived -> FetchOutcome.Fetched(decode { CompressedCatalog.decodeSeparateList(step.bytes, index, limits) })
+        }
+    }
+
+    /**
+     * Fetches the package [repository] lists at [packageUrl], of at most [maxBytes]. A relative address
+     * is read as a link at the repository's own.
+     *
+     * @throws CatalogFetchException when nothing usable arrives.
+     */
+    suspend fun fetchPackage(repository: CatalogAddress, approvedOrigins: Set<String>, packageUrl: String, maxBytes: Int): PackageFetch {
+        val visit = Visit(repository, approvedOrigins)
+        val address = visit.follow(repository, packageUrl)
+        if (!visit.mayContact(address)) return PackageFetch.NeedsApproval(OriginUse.Package, address.origin)
+        return when (val step = visit.download(address, maxBytes)) {
+            is Step.Asks -> PackageFetch.NeedsApproval(OriginUse.Redirect, step.origin)
+            is Step.Arrived -> PackageFetch.Fetched(step.bytes)
         }
     }
 
@@ -71,11 +87,11 @@ internal class RepositoryFetcher(
             return address
         }
 
-        suspend fun download(start: CatalogAddress): Step {
+        suspend fun download(start: CatalogAddress, maxBytes: Int = limits.maxCompressedBytes): Step {
             var address = start
             while (true) {
                 val publicOnly = address.origin != repository.origin && !repository.isLocal
-                when (val response = transport.get(address, limits.maxCompressedBytes, publicOnly)) {
+                when (val response = transport.get(address, maxBytes, publicOnly)) {
                     is CatalogResponse.Body -> return Step.Arrived(address, response.bytes)
                     is CatalogResponse.Redirect -> {
                         if (++redirects > MAX_REDIRECTS) throw CatalogFetchException(RefreshProblem.UnusableAddress)
@@ -97,4 +113,11 @@ internal sealed interface FetchOutcome {
 
     /** The repository leads to [origin], which nobody approved for it. It was not contacted. */
     data class NeedsApproval(val use: OriginUse, val origin: String) : FetchOutcome
+}
+
+internal sealed interface PackageFetch {
+    class Fetched(val bytes: ByteArray) : PackageFetch
+
+    /** The package leads to [origin], which nobody approved for the repository. It was not contacted. */
+    data class NeedsApproval(val use: OriginUse, val origin: String) : PackageFetch
 }

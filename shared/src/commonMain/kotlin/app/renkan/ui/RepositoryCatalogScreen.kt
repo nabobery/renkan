@@ -35,6 +35,8 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.renkan.activation.Extensions
+import app.renkan.catalog.CatalogPackage
 import app.renkan.catalog.CatalogSource
 import app.renkan.catalog.ContentChoices
 import app.renkan.catalog.ContentKind
@@ -53,7 +55,14 @@ import app.renkan.library.storage.RepositoryId
  * in the languages and kinds of content the person chose. Addresses are shown as text and never fetched.
  */
 @Composable
-internal fun RepositoryCatalogScreen(id: RepositoryId, repositories: SourceRepositories, onBack: () -> Unit, modifier: Modifier = Modifier) {
+internal fun RepositoryCatalogScreen(
+    id: RepositoryId,
+    repositories: SourceRepositories,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+    extensions: Extensions? = null,
+) {
+    val installed = extensions?.state?.collectAsState()?.value
     val state = repositories.state.collectAsState().value
     val repository = state.repositories.firstOrNull { it.id == id }
     val catalog = state.opened?.takeIf { it.repositoryId == id && repository?.enabled == true }?.catalog
@@ -85,7 +94,16 @@ internal fun RepositoryCatalogScreen(id: RepositoryId, repositories: SourceRepos
                     ).joinToString(" "),
                 )
             }
-            extensions(listed.packages, expanded) { expanded = expanded.toggled(it) }
+            installed?.unreadyExplanation()?.let { item(key = "extensions") { Explanation(it) } }
+            extensions(
+                listed.packages,
+                expanded,
+                controls = { extension ->
+                    if (extensions != null && installed != null && installed.unreadyExplanation() == null) {
+                        ExtensionControls(installed.of(extension.packageName), extensions, extension.packageName, offer = id to extension)
+                    }
+                },
+            ) { expanded = expanded.toggled(it) }
         }
     }
 }
@@ -161,13 +179,19 @@ private fun LanguagesDialog(catalog: SourceCatalog, choices: ContentChoices, onC
 private fun <T> Set<T>.toggled(value: T): Set<T> = if (value in this) this - value else this + value
 
 /** The [packages], and the sources of those [expanded] names, each as its own item so any number can be shown. */
-private fun LazyListScope.extensions(packages: List<ListedPackage>, expanded: Set<String>, onToggle: (String) -> Unit) {
+private fun LazyListScope.extensions(
+    packages: List<ListedPackage>,
+    expanded: Set<String>,
+    controls: @Composable (CatalogPackage) -> Unit,
+    onToggle: (String) -> Unit,
+) {
     packages.forEachIndexed { index, listed ->
         val name = listed.extension.packageName
         item(key = "package:$name", contentType = "package") {
             Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (index > 0) HorizontalDivider()
                 Extension(listed, name in expanded, onToggle = { onToggle(name) })
+                controls(listed.extension)
             }
         }
         if (name in expanded) items(listed.sources, key = { "source:${it.id}" }, contentType = { "source" }) { Source(it) }
@@ -228,9 +252,9 @@ private fun ContentKind.label(): String = when (this) {
     ContentKind.Unrecognized -> "Unknown warning"
 }
 
-private fun ContentWarning.label(): String = ContentKind.of(this)?.let { "Content: ${it.label()}" } ?: "Content: Declared safe"
+internal fun ContentWarning.label(): String = ContentKind.of(this)?.let { "Content: ${it.label()}" } ?: "Content: Declared safe"
 
-private fun UnsupportedReason.label(): String = when (this) {
+internal fun UnsupportedReason.label(): String = when (this) {
     is UnsupportedReason.ExtensionLibrary -> "extension library ${declared.ifBlank { "not stated" }}"
     UnsupportedReason.NoAndroidPackage -> "no Android package"
     is UnsupportedReason.UnrecognizedContentWarning -> "unknown content warning $code"

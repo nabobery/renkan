@@ -41,6 +41,8 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
 
     override val catalog: RepositoryReader = SqlRepositoryReader(connection, ::requireActive)
 
+    override val activation: ActivationReader = SqlActivationReader(connection, ::requireActive)
+
     override fun series(): List<SeriesRecord> =
         list("SELECT id, title, source_id, source_series_key FROM series ORDER BY rowid") {
             val source = it.textOrNull(2)?.let { sourceId -> SourceReference(sourceId, it.getText(3)) }
@@ -200,6 +202,8 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
 internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader(connection), LibraryWriter {
 
     override val catalog: RepositoryWriter = SqlRepositoryWriter(connection, ::requireActive) { poisonOnFailure(it) }
+
+    override val activation: ActivationWriter = SqlActivationWriter(connection, ::requireActive) { poisonOnFailure(it) }
 
     private var importFailure: Throwable? = null
 

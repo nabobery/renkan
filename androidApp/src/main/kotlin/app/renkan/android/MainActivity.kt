@@ -17,6 +17,7 @@ class MainActivity : ComponentActivity() {
             RenkanApp(
                 library = application.library,
                 repositories = application.repositories,
+                extensions = application.extensions,
                 backHandler = { enabled, onBack -> BackHandler(enabled, onBack) },
             )
         }

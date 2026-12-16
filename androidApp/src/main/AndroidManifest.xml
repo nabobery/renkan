@@ -1,7 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <manifest xmlns:android="http://schemas.android.com/apk/res/android">
 
-    <!-- Fetches the catalogs of extension repositories the person adds. -->
+    <!-- Fetches the catalogs and packages of extension repositories the person adds. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
     <application
@@ -23,5 +23,12 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+
+        <!-- Runs extension code, which must reach nothing of the app's. Renkan refuses to run it in any other process. -->
+        <service
+            android:name="app.renkan.activation.TrialService"
+            android:exported="false"
+            android:isolatedProcess="true"
+            android:process=":extensions" />
     </application>
 </manifest>

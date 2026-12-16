@@ -202,12 +202,16 @@ internal class SqlRepositoryWriter(connection: SQLiteConnection, requireActive: 
         if (recorded.isEmpty()) endedTicket()
     }
 
-    override fun setRepositoryEnabled(id: RepositoryId, enabled: Boolean) {
+    override fun setRepositoryEnabled(id: RepositoryId, enabled: Boolean) = poisonOnFailure {
         val changed = list(
-            "UPDATE source_repository SET enabled = ?, request = request + 1 WHERE id = ? RETURNING 1",
+            """
+            UPDATE source_repository SET enabled = ?1, request = request + 1, snapshot = snapshot + (?1 = 0 AND snapshot > 0)
+            WHERE id = ?2 RETURNING 1
+            """,
             if (enabled) 1 else 0, id.value,
         ) {}
         if (changed.isEmpty()) stale("The repository was removed.")
+        if (!enabled) execute("DELETE FROM extension_probe WHERE repository_id = ?", id.value)
     }
 
     override fun removeRepository(id: RepositoryId) = execute("DELETE FROM source_repository WHERE id = ?", id.value)
