@@ -285,7 +285,7 @@ private fun BackupContents.page(index: Int): TitlePage {
 }
 
 /** The only label the file has for [source], or its exact ID. Null for the other device's own files. */
-private fun BackupContents.label(source: ImportedSourceKey): String? {
+internal fun BackupContents.label(source: ImportedSourceKey): String? {
     if (source is ImportedSourceKey.Numbered && source.isLocalFiles) return null
     val name = sources.nameOf(snapshot, source)
     return (name ?: source.exactText).shortened()
@@ -295,7 +295,7 @@ private fun KeyIndex<ImportedSource, ImportedSourceKey>.nameOf(snapshot: ImportS
     positionsOf(source).singleOrNull()?.let { snapshot.sources[it].name?.takeIf(String::safeName) }
 
 /** Cut between code points, since one text in a file can fill pages. */
-private fun String.shortened(): String {
+internal fun String.shortened(): String {
     if (length <= MAX_SHOWN_CHARACTERS) return this
     val end = if (this[MAX_SHOWN_CHARACTERS - 1].isHighSurrogate()) MAX_SHOWN_CHARACTERS - 1 else MAX_SHOWN_CHARACTERS
     return substring(0, end) + "…"

@@ -7,6 +7,8 @@ import androidx.sqlite.execSQL
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlin.time.Instant
 
@@ -201,6 +203,20 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
      */
     suspend fun <T> write(block: (LibraryWriter) -> T): T =
         transaction("BEGIN IMMEDIATE", ::SqlLibraryWriter, block)
+
+    /**
+     * Like [read], for a comparison within [limits]. Nothing read by [block] may outlive it except what it
+     * returns. Cancelling the caller stops it at the next row, since every save waits for it.
+     *
+     * @throws MergeTooLargeException when it needs more.
+     */
+    internal suspend fun <T> readMerge(limits: MergeLimits, block: (StoredLibrary, MergeBudget) -> T): T {
+        val context = currentCoroutineContext()
+        return transaction("BEGIN DEFERRED", ::SqlLibraryReader) { reader ->
+            val budget = MergeBudget(limits) { context.ensureActive() }
+            reader.merges(budget).use { block(it, budget) }
+        }
+    }
 
     /** Waits for earlier transactions, then closes the file. Later calls fail. */
     suspend fun close() {

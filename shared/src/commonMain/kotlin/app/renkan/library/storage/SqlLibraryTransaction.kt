@@ -52,6 +52,8 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
 
     override val imports: ImportReader = SqlImportReader(connection, ::requireActive)
 
+    fun merges(budget: MergeBudget) = SqlMergeReader(connection, ::requireActive, budget)
+
     override fun series(): List<SeriesRecord> =
         list("SELECT id, title, source_id, source_series_key FROM series ORDER BY rowid") {
             val source = it.textOrNull(2)?.let { sourceId -> SourceReference(sourceId, it.getText(3)) }
