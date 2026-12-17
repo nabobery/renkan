@@ -333,7 +333,7 @@ class BackupControllerTest {
         slow.release.complete(Unit)
         withTimeout(10_000) { endings.joinAll() }
         assertEquals(BackupState.Working(PreviewStep.Choosing), backups.state.value)
-        assertEquals(BackupState.Working(PreviewStep.Choosing), second.state.value)
+        withTimeout(10_000) { second.state.first { it == BackupState.Working(PreviewStep.Choosing) } }
         second.current().end()
         assertEquals(BackupState.Idle(), backups.state.value)
     }
