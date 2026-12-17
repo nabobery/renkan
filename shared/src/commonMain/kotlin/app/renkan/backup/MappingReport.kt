@@ -6,12 +6,6 @@ enum class LossReason {
     /** The layout does not define the field. */
     Unrecognised,
 
-    /**
-     * A record only older formats define, such as their source names or history. What it says is missing
-     * from the snapshot, so don't apply the file until that format is supported.
-     */
-    OlderFormat,
-
     /** Understood and left out on purpose, because it may hold secrets, grant trust or is not portable. */
     NotImported,
 
@@ -20,6 +14,9 @@ enum class LossReason {
     /** Refers to a record the backup does not hold. */
     DanglingReference,
     AmbiguousIdentity,
+
+    /** Related apps give the field different meanings, and nothing in the file tells which one applies. */
+    AmbiguousMeaning,
     OutOfRange,
     UnknownTime,
 }

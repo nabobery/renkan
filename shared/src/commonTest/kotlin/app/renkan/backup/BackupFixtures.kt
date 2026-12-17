@@ -62,6 +62,28 @@ fun ProtoWriter.source(id: Long, name: String?) = message(101) {
     varint(2, id)
 }
 
+/** A source label as early backups write it. */
+fun ProtoWriter.earlySource(id: Long, name: String?, fields: Fields = {}) = message(100) {
+    name?.let { text(0, it) }
+    varint(1, id)
+    fields()
+}
+
+/** A last-read time as early backups write it, inside a series. */
+fun ProtoWriter.earlyHistory(chapterKey: String, lastRead: Long, fields: Fields = {}) = message(102) {
+    text(0, chapterKey)
+    varint(1, lastRead)
+    fields()
+}
+
+/** Backups of series "s" of source 7 with one early record each, before or after everything else. */
+fun earlyFiles(atRoot: Fields = {}, inSeries: Fields = {}): Map<String, Fields> = mapOf<String, Fields>(
+    "label first" to { earlySource(7, "Old"); atRoot(); series(7, "s") { inSeries() } },
+    "label last" to { atRoot(); series(7, "s") { inSeries() }; earlySource(7, "Old") },
+    "history first" to { series(7, "s") { earlyHistory("c", 5); inSeries() }; atRoot() },
+    "history last" to { atRoot(); series(7, "s") { inSeries(); earlyHistory("c", 5) } },
+)
+
 suspend fun decode(
     bytes: ByteArray,
     app: AndroidBackupApp? = null,

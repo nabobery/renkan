@@ -25,7 +25,7 @@ internal class BackupWireReader(private val input: BackupInput, private val limi
     private var records = 0
 
     /** The record being read and those around it, the backup itself first. */
-    private class Frame(val name: String, val end: Long) {
+    private class Frame(val name: String, val end: Long, val allowsFieldZero: Boolean = false) {
         var seen = 0L
         var seenAbove: HashSet<Int>? = null
     }
@@ -46,7 +46,7 @@ internal class BackupWireReader(private val input: BackupInput, private val limi
         if (position == frame.end || frames.size == 1 && !hasByte()) return false
         val key = varint()
         val number = key ushr 3
-        if (number == 0L || number > MAX_FIELD_NUMBER) reject(InvalidFieldNumber(frame.name))
+        if (number == 0L && !frame.allowsFieldZero || number > MAX_FIELD_NUMBER) reject(InvalidFieldNumber(frame.name))
         field = number.toInt()
         wireType = (key and 7).toInt()
         if (wireType != VARINT && wireType != FIXED64 && wireType != LENGTH_DELIMITED && wireType != FIXED32) {
@@ -150,20 +150,24 @@ internal class BackupWireReader(private val input: BackupInput, private val limi
     /** Claims a field that holds one nested record, before [message]. */
     fun single() = single(LENGTH_DELIMITED)
 
-    inline fun <T> message(name: String, maxBytes: Int = Int.MAX_VALUE, body: () -> T): T {
-        enter(name, maxBytes)
+    /**
+     * Protobuf has no field 0, but some apps wrote records with one. [allowsFieldZero] accepts it in this
+     * record only, not in those inside it.
+     */
+    inline fun <T> message(name: String, maxBytes: Int = Int.MAX_VALUE, allowsFieldZero: Boolean = false, body: () -> T): T {
+        enter(name, maxBytes, allowsFieldZero)
         val value = body()
         leave()
         return value
     }
 
-    fun enter(name: String, maxBytes: Int) {
+    fun enter(name: String, maxBytes: Int, allowsFieldZero: Boolean) {
         expect(LENGTH_DELIMITED)
         count()
         if (frames.size == limits.maxDepth) reject(TooDeep(name, limits.maxDepth))
         val length = length()
         if (length > maxBytes) reject(TooLarge(name, maxBytes))
-        frames.add(Frame(name, position + length))
+        frames.add(Frame(name, position + length, allowsFieldZero))
     }
 
     fun leave() {
