@@ -60,6 +60,7 @@ class BackupController internal constructor(
     private val reservedBytes: Long,
     private val scope: CoroutineScope,
     private val decode: BackupDecode,
+    private val limits: BackupLimits,
     private val beforePublish: suspend () -> Unit = {},
 ) : BackupPreviews {
 
@@ -69,13 +70,13 @@ class BackupController internal constructor(
 
     private constructor(files: BackupFiles, directory: Path, library: StateFlow<LibraryState>, availableBytes: Long, limits: PreviewLimits, scope: CoroutineScope) : this(
         files, ArchiveStaging(directory, limits.backup.maxCompressedBytes), library, ResourceBudget(maxOf(1, availableBytes)),
-        limits.reservedBytes, scope, previewDecode(limits.backup),
+        limits.reservedBytes, scope, previewDecode(limits.backup), limits.backup,
     )
 
     /** What one choice asks and is told, until the next choice or closing replaces it. */
     private class Session(val result: Int) {
         val namedApp = CompletableDeferred<AndroidBackupApp>()
-        val selection = MutableStateFlow(PreviewSelection(SupportedGroups))
+        val selection = MutableStateFlow(PreviewSelection(DefaultGroups))
     }
 
     private class Refusal(val problem: PreviewProblem) : Exception()
@@ -131,12 +132,13 @@ class BackupController internal constructor(
         }
     }
 
-    override fun select(group: PreviewGroup, selected: Boolean) = changeSelection { it.copy(groups = if (selected) it.groups + group else it.groups - group) }
+    override fun select(result: Int, group: PreviewGroup, selected: Boolean) {
+        val current = synchronized(lock) { session?.takeIf { it.result == result } } ?: return
+        current.selection.update { it.copy(groups = if (selected) it.groups + group else it.groups - group) }
+    }
 
-    override fun showPage(index: Int) = changeSelection { it.copy(page = index) }
-
-    private fun changeSelection(change: (PreviewSelection) -> PreviewSelection) {
-        synchronized(lock) { session }?.selection?.update(change)
+    override fun showPage(index: Int) {
+        synchronized(lock) { session }?.selection?.update { it.copy(page = index) }
     }
 
     override fun close() {
@@ -211,7 +213,11 @@ class BackupController internal constructor(
             val contents = picked.read { stream, size ->
                 staging.withStagedCopy({ stream }) { copy ->
                     if (size != null && Files.size(copy) != size) throw Refusal(Incomplete)
-                    androidContents(decoded(session, copy), isSizeKnown = size != null)
+                    try {
+                        androidContents(decoded(session, copy), isSizeKnown = size != null, limits = limits)
+                    } catch (failure: BackupRejection) {
+                        throw Refusal(failure.problem.forPreview())
+                    }
                 }
             }
             show(session, contents)

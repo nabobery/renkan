@@ -112,14 +112,14 @@ object ImportFixture {
 
 private val importTables = listOf(
     "import_collection", "imported_source", "imported_edition", "imported_edition_text", "imported_chapter", "imported_category",
-    "imported_edition_category", "import_receipt", "import_receipt_group", "import_receipt_count",
+    "imported_edition_category", "imported_saved_search", "import_receipt", "import_receipt_group", "import_receipt_count",
 )
 
 /** Every row that an import can write or must leave alone, with its ID. */
 fun libraryRows(path: String): List<String> = withRawConnection(path) { connection ->
     val tables = importTables + listOf(
         "series", "edition", "chapter", "category", "edition_category", "chapter_bookmark", "reading_progress", "reading_history", "chapter_completion",
-        "manifest_revision", "page", "local_file_binding", "source_instance", "remote_edition", "remote_chapter", "saved_search", "source_repository",
+        "manifest_revision", "page", "local_file_binding", "source_instance", "remote_edition", "remote_chapter", "saved_search", "saved_search_filter", "saved_search_filter_step", "source_repository",
     )
     tables.flatMap { table -> connection.rows("SELECT * FROM $table ORDER BY rowid").map { "$table|$it" } }
 }

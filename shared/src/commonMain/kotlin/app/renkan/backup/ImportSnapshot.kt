@@ -172,7 +172,9 @@ data class ImportedCustomDetails(
 )
 
 /** A saved search. [filters] is the other app's own text and is never run. */
-data class ImportedSearch(val source: Stated<ImportedSourceKey>, val name: String, val query: Stated<String>, val filters: Stated<String>)
+data class ImportedSearch(val source: Stated<ImportedSourceKey>, val name: String, val query: Stated<String>, val filters: Stated<String>, val hasUnknownFields: Boolean = false) {
+    override fun toString() = "ImportedSearch"
+}
 
 data class ImportedFeed(val source: Stated<ImportedSourceKey>, val isGlobal: Stated<Boolean>, val search: ImportedSearch?)
 

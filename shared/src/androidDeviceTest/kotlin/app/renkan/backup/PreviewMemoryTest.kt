@@ -62,7 +62,7 @@ class PreviewMemoryTest {
         val backups = BackupController(
             { FilePick(file) }, ArchiveStaging(File(directory, "copies").toPath(), limits.backup.maxCompressedBytes),
             MutableStateFlow(LibraryState(loaded = true, categoriesCurrent = true)), ResourceBudget(limits.reservedBytes), limits.reservedBytes,
-            scope, previewDecode(limits.backup),
+            scope, previewDecode(limits.backup), limits.backup,
         )
         var taken: List<ByteArray>? = takeAllBut(free)
         val before = used()

@@ -15,7 +15,8 @@ interface BackupPreviews {
     /** Reads the chosen file as a backup of [app], one of [BackupState.AppNeeded.choices]. Ignored otherwise. */
     fun readAs(app: AndroidBackupApp)
 
-    fun select(group: PreviewGroup, selected: Boolean)
+    /** Only changes the choice that displayed [BackupState.Shown.result], even if the same file is picked again. */
+    fun select(result: Int, group: PreviewGroup, selected: Boolean)
 
     /** Shows the page of titles at [index], or the nearest there is. */
     fun showPage(index: Int)
@@ -102,7 +103,9 @@ enum class Omission {
     /** A category whose name the library can't tell from another one in the file. */
     NeedsChoice,
 
-    /** A title's later reference to a category it already names. */
+    Unstorable,
+
+    /** A later identical search or a repeated category assignment. */
     Repeated,
 }
 
@@ -151,4 +154,12 @@ data class BackupPreview(
     val titles: TitlePage,
     /** Sources the file names that no listed title uses. */
     val unlistedSources: Int,
-)
+) {
+    val hasFreshContent: Boolean get() = hasFreshContent(
+        groups.firstOrNull { it.group == PreviewGroup.Titles }?.count?.included ?: 0,
+        nonmembers.included,
+        groups.firstOrNull { it.group == PreviewGroup.Categories }?.count?.included ?: 0,
+    )
+}
+
+internal fun hasFreshContent(titles: Int, nonmembers: Int, categories: Int) = titles > 0 || nonmembers > 0 || categories > 0

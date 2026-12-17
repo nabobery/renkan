@@ -47,7 +47,7 @@ class BackupWindows(private val backups: BackupPreviews) {
 
         override fun readAs(app: AndroidBackupApp) = ifOwner { backups.readAs(app) }
 
-        override fun select(group: PreviewGroup, selected: Boolean) = ifOwner { backups.select(group, selected) }
+        override fun select(result: Int, group: PreviewGroup, selected: Boolean) = ifOwner { backups.select(result, group, selected) }
 
         override fun showPage(index: Int) = ifOwner { backups.showPage(index) }
 

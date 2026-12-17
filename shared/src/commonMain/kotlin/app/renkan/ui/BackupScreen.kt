@@ -35,6 +35,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -47,6 +48,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
+import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -105,7 +107,7 @@ internal fun BackupScreen(backups: BackupPreviews, onBack: () -> Unit, modifier:
                         Explanation("Renkan reads the file you choose and shows what it holds. It imports nothing, and neither the file nor your library changes.")
                     }
                     item { Choices(state, backups, choose = { if (!isLeaving()) backups.choose() }) }
-                    if (state is BackupState.Shown) preview(state.preview, backups, needsFocus = { focusedResult != state.result }, onFocused = { focusedResult = state.result })
+                    if (state is BackupState.Shown) preview(state, backups, needsFocus = { focusedResult != state.result }, onFocused = { focusedResult = state.result })
                 }
             }
         }
@@ -128,12 +130,17 @@ private fun Choices(state: BackupState, backups: BackupPreviews, choose: () -> U
     }
 }
 
-private fun LazyListScope.preview(preview: BackupPreview, backups: BackupPreviews, needsFocus: () -> Boolean, onFocused: () -> Unit) {
+private fun LazyListScope.preview(shown: BackupState.Shown, backups: BackupPreviews, needsFocus: () -> Boolean, onFocused: () -> Unit) {
+    val preview = shown.preview
     item(key = "file") { ResultHeading("What the file holds", needsFocus, onFocused) }
     preview.fileLines().forEach { line -> item { Line(line) } }
 
     item { Heading("What to include") }
-    items(preview.groups, key = { it.group.name }) { GroupRow(it, it.group in preview.selection.groups) { selected -> backups.select(it.group, selected) } }
+    items(preview.groups, key = { it.group.name }) { row ->
+        key(shown.result, row.group) {
+            GroupRow(row, row.group in preview.selection.groups) { selected -> backups.select(shown.result, row.group, selected) }
+        }
+    }
     if (preview.nonmembers.inFile > 0) {
         item {
             Line(
@@ -224,7 +231,16 @@ private fun Line(text: String) {
 private fun GroupRow(row: GroupCount, isSelected: Boolean, onSelect: (Boolean) -> Unit) {
     val modifier = Modifier.repositoryContent().heightIn(min = 48.dp)
     Row(
-        if (row.isSupported) modifier.toggleable(isSelected, role = Role.Checkbox, onValueChange = onSelect) else modifier.semantics(mergeDescendants = true) {},
+        if (row.isSupported) {
+            modifier.semantics {
+                onClick {
+                    onSelect(!isSelected)
+                    true
+                }
+            }.toggleable(isSelected, role = Role.Checkbox, onValueChange = onSelect)
+        } else {
+            modifier.semantics(mergeDescendants = true) {}
+        },
         verticalAlignment = Alignment.CenterVertically,
     ) {
         if (row.isSupported) {
@@ -233,6 +249,9 @@ private fun GroupRow(row: GroupCount, isSelected: Boolean, onSelect: (Boolean) -
         }
         Column(Modifier.weight(1f)) {
             Text(row.group.label(), style = MaterialTheme.typography.bodyLarge)
+            if (row.group == PreviewGroup.SavedSearches && row.isSupported && row.count.inFile > 0) {
+                Text("These searches may contain private text. They stay inactive and cannot yet be viewed or used.", style = MaterialTheme.typography.bodyMedium)
+            }
             Text(
                 when {
                     row.count.inFile == 0 -> "None in the file"
@@ -271,7 +290,8 @@ private fun BackupState.status(): String = when (this) {
         counted(preview.included(PreviewGroup.Titles) + preview.nonmembers.included, "title"),
         "reading progress of ${counted(preview.included(PreviewGroup.Reading), "chapter")}",
         counted(preview.included(PreviewGroup.History), "last-read time"),
-    ).joinToString() + "."
+        preview.included(PreviewGroup.SavedSearches).let { if (it == 1) "1 saved search" else "$it saved searches" },
+    ).joinToString() + "." + if (preview.hasFreshContent) "" else " A first import needs a title or category."
 }
 
 private fun BackupPreview.included(group: PreviewGroup): Int = groups.firstOrNull { it.group == group }?.count?.included ?: 0
@@ -325,6 +345,7 @@ private fun Omission.explanation(): String = when (this) {
     Omission.MissingRecord -> "of something the file doesn't hold"
     Omission.UnknownTime -> "without a known time"
     Omission.NeedsChoice -> "that need a choice between names"
+    Omission.Unstorable -> "with text that cannot be kept safely"
     Omission.Repeated -> "repeated"
 }
 

@@ -4,11 +4,13 @@ import app.renkan.backup.AndroidBackupApp.Komikku
 import app.renkan.backup.AndroidBackupApp.Mihon
 import java.io.File
 import java.security.MessageDigest
+import java.util.zip.GZIPInputStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.test.fail
+import kotlinx.coroutines.currentCoroutineContext
 
 /**
  * Replays backups made by the pinned apps from generated content, when a local copy is supplied. Pass
@@ -26,7 +28,7 @@ class PinnedBackupsTest {
         "early-on", "early-off", "early-again",
     )
 
-    private fun supplied(): Map<String, ByteArray>? {
+    internal fun supplied(): Map<String, ByteArray>? {
         val directory = System.getProperty("renkan.backupDirectory")
         val list = System.getProperty("renkan.backupList")
         if (directory == null && list == null) {
@@ -151,8 +153,11 @@ class PinnedBackupsTest {
         )
         assertEquals(false, comparison.savedSearchesDiffer)
         val search = after.savedSearches.single()
-        assertEquals("Fixture saved search" to "Renkan Fixture Seed", search.name to search.query.value)
-        assertTrue(search.filters.value.isNotBlank())
+        val fields = searchWireFields(backups.getValue("komikku-seed-again"))
+        assertTrue(search.name == fields[0] && search.name.isNotBlank())
+        assertTrue(search.query.isWritten && search.query.value == fields[1] && search.query.value.isNotBlank())
+        assertTrue(search.filters.isWritten && search.filters.value == fields[2] && search.filters.value.isNotBlank())
+        assertTrue(search.source.isWritten && search.source.value.exactText == fields[3])
 
         val known = before.sourceLabels().associate { it.source to it.text }
         assertTrue(before.sourceLabels().all { it.origin == SourceLabel.Origin.Backup && it.text.isNotBlank() })
@@ -248,5 +253,25 @@ class PinnedBackupsTest {
         assertEquals(collector.chapters[1].key to partlyRead.key, partlyRead.key to history.chapterKey)
         assertEquals(Stated(0L, false), history.durationMilliseconds)
         assertTrue(checkNotNull(history.lastReadAt.epochMilliseconds) - checkNotNull(collector.addedAt.value.epochMilliseconds) in 1..3_600_000)
+    }
+}
+
+/** Read the four fields by number, independently of the Android adapter and the storage mapping. */
+internal suspend fun searchWireFields(bytes: ByteArray): List<String> {
+    val context = currentCoroutineContext()
+    return GZIPInputStream(bytes.inputStream()).use { input ->
+        val wire = BackupWireReader(input::read, BackupLimits(), context)
+        val fields = mutableMapOf<Int, String>()
+        while (wire.next()) {
+            if (wire.field != 600) wire.skip() else wire.message("search") {
+                check(fields.isEmpty())
+                while (wire.next()) {
+                    val field = wire.field
+                    fields[field] = if (field == 4) wire.int64().toString() else wire.text()
+                }
+            }
+        }
+        assertEquals(4, fields.size)
+        (1..4).map { fields.getValue(it) }
     }
 }

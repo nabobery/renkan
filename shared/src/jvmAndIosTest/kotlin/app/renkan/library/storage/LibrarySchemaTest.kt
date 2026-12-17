@@ -17,14 +17,14 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(13, connection.long("PRAGMA user_version"))
+            assertEquals(14, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf(
                     "catalog_choice", "catalog_package", "catalog_source", "catalog_source_mirror", "category", "chapter", "chapter_bookmark",
                     "chapter_completion", "edition", "edition_category", "extension_probe", "extension_version", "import_collection", "import_receipt",
                     "import_receipt_count", "import_receipt_group", "imported_category", "imported_chapter", "imported_edition", "imported_edition_category",
-                    "imported_edition_text", "imported_source", "local_file_binding",
+                    "imported_edition_text", "imported_saved_search", "imported_source", "local_file_binding",
                     "manifest_revision", "page", "reading_history", "reading_progress", "remote_chapter", "remote_chapter_group", "remote_edition", "repository_approved_origin",
                     "saved_search", "saved_search_filter", "saved_search_filter_step", "series", "source_instance", "source_origin", "source_repository",
                 ),
@@ -395,6 +395,9 @@ class LibrarySchemaTest {
         fun group(attempt: String = "t1", name: String = "history") = "INSERT INTO import_receipt_group VALUES ('$attempt', '$name')"
         fun count(attempt: String = "t1", record: String = "history", outcome: String = "unknown_time", count: Int = 1) =
             "INSERT INTO import_receipt_count VALUES ('$attempt', '$record', '$outcome', $count)"
+        fun search(id: String = "'a3'", collection: String = "'x1'", key: String = "'0'", written: String = "0",
+                   name: String = "'Same'", query: String = "NULL", filters: String = "NULL") =
+            "INSERT INTO imported_saved_search VALUES ($id, $collection, $key, $written, $name, $query, $filters)"
         val validRows = listOf(
             "INSERT INTO series (id, title) VALUES ('s1', 'A')",
             "INSERT INTO edition (id, series_id) VALUES ('e1', 's1'), ('e2', 's1'), ('e3', 's1'), ('e4', 's1')",
@@ -402,6 +405,7 @@ class LibrarySchemaTest {
             "INSERT INTO category (id, name, hidden) VALUES ('k1', 'Hidden', 1)",
             "INSERT INTO import_collection VALUES ('x1', 'android'), ('x2', 'android')",
             source(key = "'0'"), source(key = "'-7'", label = "'Site'"), source("x2", "'-7'"),
+            search("'a1'"), search("'a2'", written = "1", query = "''", filters = "'[]'"),
             title("e1", key = "'/a'"),
             // Another collection may use the same source and key.
             title("e2", "x2", key = "'/a'", added = 0),
@@ -417,6 +421,22 @@ class LibrarySchemaTest {
         val missing = "NOT NULL constraint failed"
         val digestCheck = "$check: length(CAST(content_sha256 AS BLOB)) = 64"
         val invalidRows = mapOf(
+            "repeated search ID" to (search("'a1'") to unique),
+            "null search ID" to (search("NULL") to missing),
+            "blank search ID" to (search("''") to check),
+            "NUL search ID" to (search(nul) to check),
+            "null search collection" to (search(collection = "NULL") to missing),
+            "null search source" to (search(key = "NULL") to missing),
+            "another collection's source" to (search(collection = "'x2'") to reference),
+            "missing search source" to (search(key = "'9'", written = "1") to reference),
+            "null search presence" to (search(written = "NULL") to missing),
+            "invalid search presence" to (search(written = "2") to check),
+            "unwritten nonzero source" to (search(key = "'-7'") to check),
+            "null search name" to (search(name = "NULL") to missing),
+            "empty search name" to (search(name = "''") to check),
+            "NUL search name" to (search(name = nul) to check),
+            "NUL query" to (search(query = nul) to check),
+            "NUL filters" to (search(filters = nul) to check),
             "collection without an ID" to ("INSERT INTO import_collection VALUES (NULL, 'android')" to missing),
             "NUL in a collection ID" to ("INSERT INTO import_collection VALUES ($nul, 'android')" to "$check: id"),
             "collection without a format" to ("INSERT INTO import_collection VALUES ('x3', '')" to "$check: format"),
@@ -516,16 +536,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 14")
+        rawExecute(path, "PRAGMA user_version = 15")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 14. This build supports version 13.", failure.message)
+        assertEquals("The library uses schema version 15. This build supports version 14.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(14, connection.long("PRAGMA user_version"))
+            assertEquals(15, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 13")
+        rawExecute(path, "PRAGMA user_version = 14")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 

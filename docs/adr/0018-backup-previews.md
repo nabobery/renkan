@@ -34,6 +34,8 @@ What may be shown and what may be imported are decided in `AndroidExclusions`, b
 
 `RestoreDecisions` says for each record whether an import takes it, or the first reason it does not. The preview adds up its answers, and a writer has to ask it too. It knows nothing about the library, so a writer settles names the library already has. When a title names one category again, only the first reference is taken and the others are counted as repeated. Groups that Renkan can't store keep their counts, have no checkbox and include nothing.
 
+Saved searches start unchecked because they may contain private text. Show only counts and explain that the stored searches cannot yet be viewed or used. Validate root searches once under the preview reservation. Keep exact query text and accept only known inert filter shapes and class mappings. A single unsupported child excludes the entire search because the other app matches filters by position. Exceeding the overall budget ends the preview. A first import needs at least one included title, including one outside the library, or a category.
+
 Compare only category names with the library, since Renkan can't reliably tell which account or file a title came from. `LibraryState.categoriesCurrent` says whether the last listing succeeded. Without it, say that nothing was compared. Never take it as no conflicts.
 
 ## Consequences

@@ -1,6 +1,7 @@
 package app.renkan.library.storage
 
 import app.renkan.activation.Sha256
+import app.renkan.backup.ValidatedSearch
 import kotlin.jvm.JvmInline
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
@@ -41,6 +42,7 @@ enum class ImportGroup(internal val code: String) {
     Categories("categories"),
     Reading("reading"),
     History("history"),
+    SavedSearches("saved_searches"),
 }
 
 /**
@@ -215,6 +217,7 @@ class FreshRestore(
     val categories: List<ImportedCategoryFacts>,
     val titles: Sequence<TitleRestore>,
     val counts: ImportCounts,
+    val searches: List<ValidatedSearch> = emptyList(),
 )
 
 data class ImportedTitle(val editionId: EditionId, val collection: ImportCollectionId, val sourceLabel: String?, val added: Boolean, val facts: ImportedTitleFacts)
@@ -265,4 +268,4 @@ class ImportAttemptMismatchException : Exception("The attempt was made for anoth
 
 class LibraryNotEmptyException : Exception("The library is not empty.")
 
-class NothingToImportException : Exception("The import has nothing to store.")
+class NothingToImportException : Exception("A first import needs a title or category.")
