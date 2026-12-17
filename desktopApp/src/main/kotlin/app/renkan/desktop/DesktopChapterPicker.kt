@@ -1,7 +1,8 @@
 package app.renkan.desktop
 
 import app.renkan.backup.BackupFiles
-import app.renkan.backup.PickedPath
+import app.renkan.backup.FileNameDialog
+import app.renkan.backup.pickWith
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.PathDocuments
@@ -11,7 +12,6 @@ import java.awt.Frame
 import java.nio.file.Path
 import javax.swing.JFileChooser
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 
 /**
@@ -25,7 +25,8 @@ class DesktopChapterPicker : ChapterPicker {
     @Volatile
     var owner: Frame? = null
 
-    val backups = BackupFiles(::chooseBackup)
+    /** Every name can be chosen, because the content decides whether a file is a backup. */
+    val backups = BackupFiles { pickWith(::BackupDialog) }
 
     override suspend fun pickArchive(): LocalDocument? = describe(choose(::chooseArchive))
 
@@ -39,19 +40,16 @@ class DesktopChapterPicker : ChapterPicker {
 
     private suspend fun describe(chosen: Path?): LocalDocument? = chosen?.let { withContext(Dispatchers.IO) { PathDocuments.describe(it) } }
 
-    /** Every name can be chosen, because the content decides whether a file is a backup. Quitting doesn't wait for the dialog. */
-    private suspend fun chooseBackup(): PickedPath? = suspendCancellableCoroutine { waiting ->
-        EventQueue.invokeLater {
-            if (!waiting.isActive) return@invokeLater
-            waiting.resumeWith(
-                runCatching {
-                    val dialog = FileDialog(owner, "Choose a backup", FileDialog.LOAD)
-                    waiting.invokeOnCancellation { EventQueue.invokeLater(dialog::dispose) }
-                    dialog.isVisible = true
-                    PickedPath.of(dialog.directory, dialog.file)
-                },
-            )
+    private inner class BackupDialog : FileNameDialog {
+        private val dialog = FileDialog(owner, "Choose a backup", FileDialog.LOAD)
+        override val folder: String? get() = dialog.directory
+        override val name: String? get() = dialog.file
+
+        override fun show() {
+            dialog.isVisible = true
         }
+
+        override fun dispose() = dialog.dispose()
     }
 
     private fun chooseArchive(): Path? {

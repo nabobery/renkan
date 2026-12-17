@@ -157,7 +157,7 @@ internal suspend fun previewOf(
         blocked = BlockReason.entries.associateWith { reason -> exclusions.blockedSeries.values.count { reason in it } }.filterValues { it > 0 },
         clashesInFile = conflictsOf(exclusions.clashingCategories.map { snapshot.categories[it].name }, hidden = 0),
         assignments = assignments.count(),
-        conflicts = if (PreviewGroup.Categories in selection.groups) library?.let { contents.conflictsWith(it) } else conflictsOf(emptyList(), hidden = 0),
+        conflicts = if (PreviewGroup.Categories in selection.groups) library?.let { decisions.conflictsWith(it) } else conflictsOf(emptyList(), hidden = 0),
         losses = contents.report.losses,
         unusedFields = contents.report.unusedFields,
         titles = contents.page(selection.page),
@@ -184,16 +184,16 @@ private const val MAX_SHOWN_CHARACTERS = 200
 
 private fun conflictsOf(names: List<String>, hidden: Int) = CategoryConflicts(names.take(MAX_NAMES).map { it.trim().shortened() }, names.size, hidden)
 
-/** The categories that can be applied and whose names [library] has. */
-private fun BackupContents.conflictsWith(library: List<LibraryCategory>): CategoryConflicts {
+/** The categories an import would take and whose names [library] has. */
+private fun RestoreDecisions.conflictsWith(library: List<LibraryCategory>): CategoryConflicts {
     val existing = KeyIndex(library, storedNameOrder) { it.name }
     val visible = ArrayList<String>()
     var hidden = 0
-    snapshot.categories.forEachIndexed { position, category ->
-        if (position in exclusions.blockedCategories) return@forEachIndexed
+    contents.snapshot.categories.forEachIndexed { position, category ->
+        if (category(position) != null) return@forEachIndexed
         val same = existing.positionsOf(category.name)
         if (same.isEmpty()) return@forEachIndexed
-        if (position in exclusions.withheldCategories || same.any { library[it].hidden }) hidden++ else visible.add(category.name)
+        if (position in contents.exclusions.withheldCategories || same.any { library[it].hidden }) hidden++ else visible.add(category.name)
     }
     return conflictsOf(visible, hidden)
 }

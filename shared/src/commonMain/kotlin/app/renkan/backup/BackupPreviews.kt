@@ -22,6 +22,17 @@ interface BackupPreviews {
 
     /** Stops reading, and drops the copy of the file and everything read from it. */
     fun close()
+
+    /** What was chosen last, so that something else can wait until nothing of it is left. */
+    fun current(): PreviewWork
+}
+
+fun interface PreviewWork {
+    /**
+     * Closes the preview unless another file was chosen since, and returns once its cleanup is done. It neither
+     * closes a later choice nor waits for it.
+     */
+    suspend fun end()
 }
 
 /** Holds nothing the backup hides, so every part of it may be shown, read aloud or logged without its titles and names. */
@@ -31,7 +42,8 @@ sealed interface BackupState {
 
     /** The file reads differently for each of [choices], so the person says which one made it. */
     data class AppNeeded(val choices: Set<AndroidBackupApp>) : BackupState
-    data class Shown(val preview: BackupPreview) : BackupState
+    /** [result] tells what one choice shows from what the next one does, even when both files hold the same. */
+    data class Shown(val result: Int, val preview: BackupPreview) : BackupState
 }
 
 enum class PreviewStep { Choosing, Copying, Reading, Closing }

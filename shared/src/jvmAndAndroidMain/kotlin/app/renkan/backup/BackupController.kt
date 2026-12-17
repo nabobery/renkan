@@ -73,7 +73,7 @@ class BackupController internal constructor(
     )
 
     /** What one choice asks and is told, until the next choice or closing replaces it. */
-    private class Session {
+    private class Session(val result: Int) {
         val namedApp = CompletableDeferred<AndroidBackupApp>()
         val selection = MutableStateFlow(PreviewSelection(SupportedGroups))
     }
@@ -83,23 +83,29 @@ class BackupController internal constructor(
     private val mutableState = MutableStateFlow<BackupState>(BackupState.Idle())
     override val state: StateFlow<BackupState> = mutableState.asStateFlow()
 
-    /** Guards [session] and [work], and is held while the state changes, so a replaced session can't write it. */
-    private val lock = Any()
-    private var session: Session? = null
-    private var hasEnded = false
+    /** The [session] until it shows nothing any more, and its [job], which first waits for all work before it. */
+    private class Running(val session: Session?, val job: Job)
 
-    /**
-     * The latest work, which first waits for all before it. At the start, copies an ended process left are
-     * deleted, also when a choice that comes at once cancels this.
-     */
+    /** Guards changes of [running], and is held while the state changes, so a replaced session can't write it. */
+    private val lock = Any()
+    private var hasEnded = false
+    private var results = 0
+
+    /** At the start, copies an ended process left are deleted, also when a choice that comes at once cancels this. */
     @OptIn(DelicateCoroutinesApi::class)
-    private var work: Job = scope.launch(Dispatchers.IO, start = CoroutineStart.ATOMIC) {
-        try {
-            staging.clear()
-        } catch (_: IOException) {
-            // Tried again at the next start.
-        }
-    }
+    @Volatile
+    private var running = Running(
+        null,
+        scope.launch(Dispatchers.IO, start = CoroutineStart.ATOMIC) {
+            try {
+                staging.clear()
+            } catch (_: IOException) {
+                // Tried again at the next start.
+            }
+        },
+    )
+
+    private val session get() = running.session
 
     override fun choose() = choose(files)
 
@@ -140,12 +146,33 @@ class BackupController internal constructor(
         }
     }
 
+    /** Takes no lock, so it can be asked for while another one is held. */
+    override fun current(): PreviewWork = Current(running)
+
+    /** Forgets [latest] once its work is done, so whoever keeps this keeps nothing of the backup. */
+    private inner class Current(@Volatile private var latest: Running?) : PreviewWork {
+        init {
+            latest?.job?.invokeOnCompletion { latest = null }
+        }
+
+        override suspend fun end() {
+            val ending = latest ?: return
+            val closing = synchronized(lock) {
+                if (ending.session == null || ending.session !== session) return@synchronized null
+                close()
+                running.job
+            }
+            ending.job.join()
+            closing?.join()
+        }
+    }
+
     /** Closes the preview for good and returns once nothing of it is left. Call before the application quits. */
     suspend fun end() {
         synchronized(lock) {
             close()
             hasEnded = true
-            work
+            running.job
         }.join()
     }
 
@@ -154,17 +181,17 @@ class BackupController internal constructor(
     private fun replace(state: BackupState, block: suspend (Session) -> Unit) {
         synchronized(lock) {
             if (hasEnded) return
-            val earlier = work
-            val next = Session()
-            session = next
-            mutableState.value = state
+            val earlier = running.job
+            val next = Session(++results)
             earlier.cancel()
             // Started even when it is cancelled first, so whatever waits for it also waits for the work before it.
-            work = scope.launch(start = CoroutineStart.ATOMIC) {
+            val job = scope.launch(start = CoroutineStart.ATOMIC) {
                 withContext(NonCancellable) { earlier.join() }
                 currentCoroutineContext().ensureActive()
                 block(next)
             }
+            running = Running(next, job)
+            mutableState.value = state
         }
     }
 
@@ -172,7 +199,7 @@ class BackupController internal constructor(
         synchronized(lock) {
             if (session !== from) return
             mutableState.value = state
-            if (state is BackupState.Idle) session = null
+            if (state is BackupState.Idle) running = Running(null, running.job)
         }
     }
 
@@ -222,7 +249,7 @@ class BackupController internal constructor(
             synchronized(lock) {
                 // Categories that changed meanwhile are counted next, and until then one just hidden must not be named.
                 val isCurrent = library.value.currentCategories == categories
-                publish(session, BackupState.Shown(if (isCurrent) preview else preview.copy(conflicts = null)))
+                publish(session, BackupState.Shown(session.result, if (isCurrent) preview else preview.copy(conflicts = null)))
             }
         }
         error("The library's state never ends.")

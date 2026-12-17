@@ -7,6 +7,7 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -43,6 +44,7 @@ fun RenkanApp(
         var showingRepositories by rememberSaveable { mutableStateOf(false) }
         var showingSources by rememberSaveable { mutableStateOf(false) }
         var checkingBackup by rememberSaveable { mutableStateOf(false) }
+        var leavingBackup by remember { mutableStateOf(false) }
         val leaveBackup = {
             backups?.close()
             checkingBackup = false
@@ -52,10 +54,16 @@ fun RenkanApp(
         LaunchedEffect(sources, shared) {
             if (sources == null || shared == null) return@LaunchedEffect
             library?.closeChapter()
+            leavingBackup = true
+            try {
+                backups?.current()?.end()
+            } finally {
+                leavingBackup = false
+            }
+            checkingBackup = false
             sources.browse(null)
             sources.search("")
             sources.resumeSearch()
-            if (checkingBackup) leaveBackup()
             showingRepositories = false
             showingSources = true
             searching = true
@@ -63,7 +71,7 @@ fun RenkanApp(
             prefilled = shared
             onSharedTaken()
         }
-        // A chapter asked for earlier can open now, and needs the memory the backup takes.
+        // A chapter asked for earlier can open now. It reads nothing until the backup chosen before it is gone.
         LaunchedEffect(reader != null) { if (reader != null && checkingBackup) leaveBackup() }
         backHandler(reader != null) { library?.closeChapter() }
         if (library != null && reader != null) {
@@ -89,7 +97,7 @@ fun RenkanApp(
             state.question?.let { QuestionDialog(it) }
         } else if (backups != null && checkingBackup) {
             backHandler(true, leaveBackup)
-            BackupScreen(backups, leaveBackup)
+            BackupScreen(backups, leaveBackup, isLeaving = { leavingBackup })
         } else if (repositories != null && showingRepositories) {
             saved.SaveableStateProvider("repositories") { Repositories(repositories, extensions, onBack = { showingRepositories = false }, backHandler) }
         } else if (sources != null && showingSources) {

@@ -12,6 +12,8 @@ class PreviewLimitsTest {
         for (available in 1L..2048L step 7) {
             val limits = PreviewLimits.within(available * mib)
             val fits = limits.reservedBytes <= available * mib
+            val needed = limits.backup.run { 8 * mib + 2 * maxInflatedBytes + 512L * maxRecords }
+            assertTrue(limits.reservedBytes >= needed, "$available MiB reserves ${limits.reservedBytes} of $needed")
             assertTrue(fits || limits.backup == PreviewLimits.within(0).backup, "$available MiB")
         }
         assertTrue(PreviewLimits.within(-mib).reservedBytes > 0)

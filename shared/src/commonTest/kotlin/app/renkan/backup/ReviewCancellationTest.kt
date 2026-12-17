@@ -28,4 +28,21 @@ class ReviewCancellationTest {
             assertEquals(stopAt, calls)
         }
     }
+
+    /** Counts the records read in order, which only happens after both lists were sorted. */
+    private class Watched<T>(private val records: List<T>) : AbstractList<T>() {
+        var visited = 0
+        override val size get() = records.size
+        override fun get(index: Int) = records[index]
+        override fun iterator() = iterator { for (record in records) { visited++; yield(record) } }
+    }
+
+    @Test
+    fun readingTheHistoryOfOneLongSeriesStopsAtTheNextRecord() = decoding {
+        val snapshot = snapshot(2_000)
+        val series = snapshot.series.single()
+        val history = Watched(series.history)
+        assertFailsWith<Stopped> { review(snapshot.copy(series = listOf(series.copy(history = history)))) { if (history.visited > 0) throw Stopped() } }
+        assertEquals(1, history.visited)
+    }
 }

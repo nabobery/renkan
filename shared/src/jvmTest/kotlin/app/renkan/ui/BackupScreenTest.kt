@@ -32,6 +32,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -52,6 +53,7 @@ import app.renkan.backup.PreviewGroup
 import app.renkan.backup.PreviewProblem
 import app.renkan.backup.PreviewSelection
 import app.renkan.backup.PreviewStep
+import app.renkan.backup.PreviewWork
 import app.renkan.backup.RecordCount
 import app.renkan.backup.TitlePage
 import app.renkan.backup.TitleRow
@@ -72,6 +74,7 @@ class BackupScreenTest {
         override fun select(group: PreviewGroup, selected: Boolean) { calls += "select $group $selected" }
         override fun showPage(index: Int) { calls += "page $index" }
         override fun close() { calls += "close"; state.value = BackupState.Idle() }
+        override fun current() = PreviewWork { close() }
     }
 
     private val none = RecordCount(0, 0, emptyMap())
@@ -124,7 +127,7 @@ class BackupScreenTest {
 
     @Test
     fun anUnsupportedFileIsAnnouncedWithoutItsWriterOrTheEarlierPreview() = runComposeUiTest {
-        val backups = FakeBackups(BackupState.Shown(shown))
+        val backups = FakeBackups(BackupState.Shown(1, shown))
         open(backups)
         reach("Earlier category").assertExists()
         // Present before its text changes, or a screen reader may not announce the change.
@@ -156,7 +159,7 @@ class BackupScreenTest {
 
     @Test
     fun groupsAreCheckboxesThatSayWhatIsLeftOut() = runComposeUiTest {
-        val backups = FakeBackups(BackupState.Shown(shown))
+        val backups = FakeBackups(BackupState.Shown(1, shown))
         open(backups)
         onAllNodesWithText("Import", substring = false).assertCountEquals(0)
         onNode(polite).assertTextContains("Nothing was imported.", substring = true)
@@ -164,14 +167,14 @@ class BackupScreenTest {
         titles.assertTextContains("3 unclear", substring = true)
         assertEquals(Role.Checkbox, titles.fetchSemanticsNode().config.getOrNull(SemanticsProperties.Role))
         titles.performClick()
-        backups.state.value = BackupState.Shown(shown.copy(selection = PreviewSelection(supported - PreviewGroup.Titles)))
+        backups.state.value = BackupState.Shown(1, shown.copy(selection = PreviewSelection(supported - PreviewGroup.Titles)))
         reach("2 of 5").assertIsOff().performClick()
         assertEquals(listOf("select Titles false", "select Titles true"), backups.calls)
     }
 
     @Test
     fun whatRenkanCannotImportHasACountAndNoCheckbox() = runComposeUiTest {
-        open(FakeBackups(BackupState.Shown(shown)))
+        open(FakeBackups(BackupState.Shown(1, shown)))
         val trackers = reach("Tracker links").fetchSemanticsNode().config
         assertEquals(null, trackers.getOrNull(SemanticsProperties.ToggleableState))
         assertEquals(null, trackers.getOrNull(SemanticsProperties.Role))
@@ -180,7 +183,7 @@ class BackupScreenTest {
 
     @Test
     fun repeatedTitlesStayApartAndPagesHaveNames() = runComposeUiTest {
-        val backups = FakeBackups(BackupState.Shown(shown))
+        val backups = FakeBackups(BackupState.Shown(1, shown))
         open(backups)
         reach("Titles 1–2 of 101").assertExists()
         onNodeWithText("Previous titles").assertIsNotEnabled()
@@ -193,22 +196,22 @@ class BackupScreenTest {
 
     @Test
     fun aFileWithoutAChecksumSaysWhatCannotBeKnown() = runComposeUiTest {
-        val backups = FakeBackups(BackupState.Shown(shown))
+        val backups = FakeBackups(BackupState.Shown(1, shown))
         open(backups)
         onAllNodesWithText("checksum", substring = true).assertCountEquals(0)
-        backups.state.value = BackupState.Shown(shown.copy(evidence = BackupEvidence(BackupEncoding.Protobuf, isSizeKnown = false)))
+        backups.state.value = BackupState.Shown(1, shown.copy(evidence = BackupEvidence(BackupEncoding.Protobuf, isSizeKnown = false)))
         reach("can't tell whether part of it is missing").assertExists()
-        backups.state.value = BackupState.Shown(shown.copy(evidence = BackupEvidence(BackupEncoding.Protobuf, isSizeKnown = true)))
+        backups.state.value = BackupState.Shown(1, shown.copy(evidence = BackupEvidence(BackupEncoding.Protobuf, isSizeKnown = true)))
         reach("was already incomplete").assertExists()
     }
 
     @Test
     fun anUnknownLibraryIsNotAnEmptyOne() = runComposeUiTest {
-        val backups = FakeBackups(BackupState.Shown(shown.copy(conflicts = null)))
+        val backups = FakeBackups(BackupState.Shown(1, shown.copy(conflicts = null)))
         open(backups)
         reach("couldn't compare").assertExists()
         onAllNodesWithText("no category with the same name", substring = true).assertCountEquals(0)
-        backups.state.value = BackupState.Shown(shown.copy(conflicts = CategoryConflicts(emptyList(), 0, 0)))
+        backups.state.value = BackupState.Shown(1, shown.copy(conflicts = CategoryConflicts(emptyList(), 0, 0)))
         reach("no category with the same name").assertExists()
     }
 
@@ -219,13 +222,50 @@ class BackupScreenTest {
         onAllNodesWithText("Choose a file").assertCountEquals(0)
         onNodeWithText("Cancel").performClick()
         assertEquals(listOf("close"), backups.calls)
-        backups.state.value = BackupState.Shown(shown)
+        backups.state.value = BackupState.Shown(1, shown)
         onNodeWithText("What the file holds").assertIsFocused()
     }
 
     @Test
+    fun everyResultTakesTheFocusEvenWhenItEqualsTheOneBefore() = runComposeUiTest {
+        val backups = FakeBackups(BackupState.Shown(1, shown))
+        open(backups)
+        val heading = onNodeWithText("What the file holds").assertIsFocused()
+        onNodeWithContentDescription("Back to library").requestFocus().assertIsFocused()
+        backups.state.value = BackupState.Working(PreviewStep.Choosing)
+        waitForIdle()
+        backups.state.value = BackupState.Shown(2, shown)
+        heading.assertIsFocused()
+
+        // Too fast for the screen to see the work in between.
+        onNodeWithContentDescription("Back to library").requestFocus().assertIsFocused()
+        backups.state.value = BackupState.Shown(3, shown)
+        heading.assertIsFocused()
+
+        // Numbers start again with the app, as after it ended while its screen was saved.
+        onNodeWithContentDescription("Back to library").requestFocus().assertIsFocused()
+        backups.state.value = BackupState.Idle()
+        waitForIdle()
+        backups.state.value = BackupState.Shown(3, shown)
+        heading.assertIsFocused()
+    }
+
+    @Test
+    fun scrollingAndCountingAgainLeaveTheFocusWhereItIs() = runComposeUiTest {
+        val backups = FakeBackups(BackupState.Shown(1, shown))
+        open(backups)
+        onNodeWithText("What the file holds").assertIsFocused()
+        val elsewhere = onNodeWithContentDescription("Back to library").requestFocus().assertIsFocused()
+        reach("Next titles").assertExists()
+        onAllNodesWithText("What the file holds").assertCountEquals(0)
+        backups.state.value = BackupState.Shown(1, shown.copy(selection = PreviewSelection(supported - PreviewGroup.Titles)))
+        reach("What the file holds").assertExists()
+        elsewhere.assertIsFocused()
+    }
+
+    @Test
     fun goingBackClosesTheBackupAndComingBackShowsNothingOfIt() = runComposeUiTest {
-        val backups = FakeBackups(BackupState.Shown(shown))
+        val backups = FakeBackups(BackupState.Shown(1, shown))
         open(backups)
         onNodeWithContentDescription("Back to library").performClick()
         assertEquals(listOf("close"), backups.calls)
@@ -236,7 +276,7 @@ class BackupScreenTest {
 
     @Test
     fun theSystemsBackActionClosesItToo() = runComposeUiTest {
-        val backups = FakeBackups(BackupState.Shown(shown))
+        val backups = FakeBackups(BackupState.Shown(1, shown))
         var back: (() -> Unit)? by mutableStateOf(null)
         setContent { RenkanApp(library = null, darkTheme = false, backups = backups, backHandler = { enabled, onBack -> if (enabled) back = onBack }) }
         onNodeWithText("Check a backup").performClick()
@@ -247,7 +287,7 @@ class BackupScreenTest {
 
     @Test
     fun everythingCanBeReachedInASmallWindowWithLargeText() = runComposeUiTest {
-        val backups = FakeBackups(BackupState.Shown(shown))
+        val backups = FakeBackups(BackupState.Shown(1, shown))
         setContent {
             CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
                 Box(Modifier.size(360.dp, 640.dp)) { RenkanApp(library = null, darkTheme = false, backups = backups) }

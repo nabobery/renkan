@@ -37,6 +37,7 @@ fun main() {
     val data = Files.createDirectories(dataDirectory())
     val picker = DesktopChapterPicker()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    lateinit var backups: BackupController
     val library = LibraryController(
         databasePath = data.resolve("library.db").toString(),
         documents = PathDocuments(),
@@ -47,9 +48,10 @@ fun main() {
             ReaderResources(ReaderLimits.Desktop, ArchiveStaging(data.resolve("pages"), MAX_PAGE_COPY_BYTES)),
             DesktopPageImaging(),
         ),
+        beforeReading = { backups.current()::end },
     )
     val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Desktop.run { inputBytes + tileBytes } - OTHER_HEAP_BYTES
-    val backups = BackupController(picker.backups, data.resolve("backups"), library.state, available, scope)
+    backups = BackupController(picker.backups, data.resolve("backups"), library.state, available, scope)
     application {
         val interfaceScope = rememberCoroutineScope()
         var quitting by remember { mutableStateOf(false) }

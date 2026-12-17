@@ -21,10 +21,12 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 /** A list kept from an earlier read must never pass for the library's categories. */
@@ -40,10 +42,19 @@ class LibraryCategorySignalTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
             val path = root.resolve("library.db").toString()
-            runBlocking { withTimeout(30_000) { test(path, LibraryController(path, PathDocuments(), NoPicker, NoGrants, scope)) } }
+            runBlocking { withTimeout(30_000) { LibraryController(path, PathDocuments(), NoPicker, NoGrants, scope).use { test(path, it) } } }
         } finally {
             scope.cancel()
             root.toFile().deleteRecursively()
+        }
+    }
+
+    /** Cancelling a controller's scope would leave its database open. */
+    private suspend fun LibraryController.use(test: suspend (LibraryController) -> Unit) {
+        try {
+            test(this)
+        } finally {
+            withContext(NonCancellable) { close() }
         }
     }
 
@@ -83,14 +94,15 @@ class LibraryCategorySignalTest {
         change(path, "ALTER TABLE reading_history RENAME TO reading_history_away")
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            val controller = LibraryController(path, PathDocuments(), NoPicker, NoGrants, scope)
-            val failed = controller.state.first { it.loaded && it.writable }
-            assertEquals(emptyList(), failed.categories)
-            assertNull(failed.currentCategories, "an unread list is not an empty one")
+            LibraryController(path, PathDocuments(), NoPicker, NoGrants, scope).use { controller ->
+                val failed = controller.state.first { it.loaded && it.writable }
+                assertEquals(emptyList(), failed.categories)
+                assertNull(failed.currentCategories, "an unread list is not an empty one")
 
-            change(path, "ALTER TABLE reading_history_away RENAME TO reading_history")
-            controller.createCategory("Second")
-            assertEquals(listOf("First", "Second"), controller.state.first { it.categoriesCurrent }.currentCategories?.map { it.name })
+                change(path, "ALTER TABLE reading_history_away RENAME TO reading_history")
+                controller.createCategory("Second")
+                assertEquals(listOf("First", "Second"), controller.state.first { it.categoriesCurrent }.currentCategories?.map { it.name })
+            }
         } finally {
             scope.cancel()
         }
@@ -103,11 +115,12 @@ class LibraryCategorySignalTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
             val reading = PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(Path.of("$path.pages"), maxBytes = 1)), DesktopPageImaging())
-            val controller = LibraryController(path, PathDocuments(), NoPicker, NoGrants, scope, reading = reading)
-            controller.state.first { it.currentCategories?.size == 1 }
-            change(path, "ALTER TABLE remote_chapter RENAME TO remote_chapter_away")
-            controller.openWhileWanted(ChapterId("unlisted"))
-            assertNull(controller.state.value.currentCategories)
+            LibraryController(path, PathDocuments(), NoPicker, NoGrants, scope, reading = reading).use { controller ->
+                controller.state.first { it.currentCategories?.size == 1 }
+                change(path, "ALTER TABLE remote_chapter RENAME TO remote_chapter_away")
+                controller.openWhileWanted(ChapterId("unlisted"))
+                assertNull(controller.state.value.currentCategories)
+            }
         } finally {
             scope.cancel()
         }
@@ -120,8 +133,9 @@ class LibraryCategorySignalTest {
         Files.write(Path.of(broken), "not a database, only text".repeat(100).encodeToByteArray())
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            val state = LibraryController(broken, PathDocuments(), NoPicker, NoGrants, scope).state.first { it.loaded }
-            assertNull(state.currentCategories)
+            LibraryController(broken, PathDocuments(), NoPicker, NoGrants, scope).use { controller ->
+                assertNull(controller.state.first { it.loaded }.currentCategories)
+            }
         } finally {
             scope.cancel()
         }

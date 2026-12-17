@@ -23,6 +23,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -33,10 +34,12 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 class BackupControllerTest {
 
@@ -285,21 +288,74 @@ class BackupControllerTest {
         assertTrue(shown.none { "Open" in it.toString() }, "$shown")
     }
 
-    @Test
-    fun aFileIsPickedFromTheWindowThatAskedForIt() = runBlocking<Unit> {
+    /** Reads until it is cancelled, and then holds up its cleanup until [release]. */
+    private class SlowToEnd : PickedBackup {
         val reading = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
-        val slowToEnd = object : PickedBackup {
-            override suspend fun <T> read(block: suspend (stream: InputStream, size: Long?) -> T): T = try {
-                reading.complete(Unit)
-                awaitCancellation()
-            } finally {
-                withContext(NonCancellable) { release.await() }
-            }
+
+        override suspend fun <T> read(block: suspend (stream: InputStream, size: Long?) -> T): T = try {
+            reading.complete(Unit)
+            awaitCancellation()
+        } finally {
+            withContext(NonCancellable) { release.await() }
         }
+    }
+
+    @Test
+    fun endingWhatIsCurrentWaitsForItsCleanup() = runBlocking<Unit> {
+        val slow = SlowToEnd()
+        val backups = controller(slow)
+        backups.choose()
+        withTimeout(10_000) { slow.reading.await() }
+        val ending = launch(Dispatchers.Default) { backups.current().end() }
+        backups.await<BackupState.Working> { it.step == PreviewStep.Closing }
+        assertTrue(ending.isActive)
+        slow.release.complete(Unit)
+        withTimeout(10_000) { ending.join() }
+        assertEquals(BackupState.Idle(), backups.state.value)
+        assertNothingKept()
+    }
+
+    @Test
+    fun endingAnEarlierChoiceNeitherClosesNorAwaitsALaterOne() = runBlocking<Unit> {
+        val slow = SlowToEnd()
+        val backups = controller()
+        val (first, second) = BackupWindows(backups).run {
+            open(scope) { backups.choose { slow } } to open(scope) { backups.choose { awaitCancellation() } }
+        }
+        first.choose()
+        withTimeout(10_000) { slow.reading.await() }
+        val (chosen, shown) = backups.current() to first.current()
+        second.choose()
+        val endings = listOf(chosen, shown, first.current()).map { launch(Dispatchers.Default) { it.end() } }
+        assertNull(withTimeoutOrNull(200) { endings.first().join() }, "its cleanup is not done")
+        assertTrue(endings.all { it.isActive })
+        slow.release.complete(Unit)
+        withTimeout(10_000) { endings.joinAll() }
+        assertEquals(BackupState.Working(PreviewStep.Choosing), backups.state.value)
+        assertEquals(BackupState.Working(PreviewStep.Choosing), second.state.value)
+        second.current().end()
+        assertEquals(BackupState.Idle(), backups.state.value)
+    }
+
+    @Test
+    fun everyChoiceShowsAResultOfItsOwn() = runBlocking<Unit> {
+        val backups = controller(file(sample), file(sample))
+        backups.choose()
+        val first = backups.await<BackupState.Shown>()
+        backups.select(PreviewGroup.Categories, false)
+        assertEquals(first.result, backups.await<BackupState.Shown> { PreviewGroup.Categories !in it.preview.selection.groups }.result)
+        backups.choose()
+        val second = backups.await<BackupState.Shown> { it.result != first.result }
+        assertEquals(first.preview, second.preview)
+    }
+
+    @Test
+    fun aFileIsPickedFromTheWindowThatAskedForIt() = runBlocking<Unit> {
+        val slow = SlowToEnd()
         val owners = PickOwners<Unit, PickedBackup>()
         val launched = CopyOnWriteArrayList<String>()
-        val picks = ArrayDeque(listOf(slowToEnd, file(sample)))
+        val picks = ArrayDeque(listOf(slow, file(sample)))
         val (first, second) = listOf("first", "second").map { name ->
             owners.open().apply { attach { launched += name; deliver(Unit, picks.removeFirst()); true } }
         }
@@ -307,11 +363,11 @@ class BackupControllerTest {
         val window = BackupWindows(backups).open(scope) { backups.choose { first.pick(Unit) } }
         second.focus()
         window.choose()
-        withTimeout(10_000) { reading.await() }
+        withTimeout(10_000) { slow.reading.await() }
         window.choose()
         first.focus()
         second.focus()
-        release.complete(Unit)
+        slow.release.complete(Unit)
         backups.await<BackupState.Shown>()
         assertEquals(listOf("first", "first"), launched)
     }

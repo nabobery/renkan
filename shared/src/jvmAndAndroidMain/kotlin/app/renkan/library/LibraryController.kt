@@ -102,6 +102,10 @@ import kotlin.time.Clock
  * shown, without waiting for an action either. When an action relinks the open chapter, the reader
  * looks it up again at once, even while an earlier look-up still waits for the previous file.
  *
+ * [beforeReading] is asked when a chapter opens, and must neither wait nor take long. What it
+ * returns then ends work that gives way to reading, such as checking a backup, and the chapter
+ * reads nothing until that returned.
+ *
  * Changes to how the library is organized run one at a time in the order they were asked for, on
  * their own queue, so they neither wait for nor are ignored during an action. Each commits in one
  * transaction and is then shown. What a change made while an action runs says is shown at once and
@@ -124,6 +128,7 @@ class LibraryController internal constructor(
     private val afterCommit: suspend () -> Unit,
     private val reading: PageReading? = null,
     private val remoteChapters: RemoteChapters? = null,
+    private val beforeReading: () -> suspend () -> Unit = { {} },
 ) : LocalLibrary {
 
     constructor(
@@ -134,7 +139,8 @@ class LibraryController internal constructor(
         scope: CoroutineScope,
         reading: PageReading? = null,
         remoteChapters: RemoteChapters? = null,
-    ) : this(databasePath, documents, picker, grants, scope, LocalChapterIndexer(), {}, reading, remoteChapters)
+        beforeReading: () -> suspend () -> Unit = { {} },
+    ) : this(databasePath, documents, picker, grants, scope, LocalChapterIndexer(), {}, reading, remoteChapters, beforeReading)
 
     private val mutableState = MutableStateFlow(LibraryState(readsSources = reading != null && remoteChapters != null))
     override val state: StateFlow<LibraryState> = mutableState.asStateFlow()
@@ -628,6 +634,7 @@ class LibraryController internal constructor(
      */
     private fun attach(chapter: LibraryChapter, reading: PageReading, carried: CarriedLayout? = null, replacing: ManifestRevisionId? = null) {
         val previous = closing
+        val endEarlierWork = beforeReading()
         attached = ReaderSession(
             title = chapter.title,
             chapterId = chapter.id,
@@ -636,6 +643,7 @@ class LibraryController internal constructor(
             scope = scope,
             load = {
                 previous?.join()
+                endEarlierWork()
                 loadChapter(chapter.id, carried, replacing)
             },
             save = { update -> database.await().write { it.saveReadingPosition(update) } },

@@ -1,31 +1,41 @@
 package app.renkan.backup
 
-import app.renkan.library.index.withBlockingCalls
+import java.io.Closeable
 import java.io.File
 import java.io.InputStream
+import java.nio.channels.Channels
+import java.nio.channels.SeekableByteChannel
 import java.nio.file.Files
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 
 /** A file chosen on the desktop, which is read directly by its path. Only regular files are opened, since a pipe could wait forever. */
-class PickedPath(private val path: Path) : PickedBackup {
+class PickedPath internal constructor(private val path: Path, private val pending: PendingOpens, private val open: (Path) -> SeekableByteChannel) : PickedBackup {
+
+    constructor(path: Path) : this(path, PendingOpens.shared, ::openRegularFile)
+
+    /** The size is that of the open file, so replacing the one at [path] meanwhile can't mix the two. */
+    private class Opened(val channel: SeekableByteChannel, val size: Long) : Closeable by channel
 
     override suspend fun <T> read(block: suspend (stream: InputStream, size: Long?) -> T): T {
-        // Kept outside the call, so a stream opened just as the caller is cancelled is still closed.
-        var opened: InputStream? = null
-        try {
-            val size = withBlockingCalls {
-                if (!Files.isRegularFile(path)) throw NoSuchFileException(path.toString())
-                opened = Files.newInputStream(path)
-                Files.size(path)
+        val file = pending.open(path) {
+            val channel = open(path)
+            try {
+                Opened(channel, channel.size())
+            } catch (failure: Throwable) {
+                channel.close()
+                throw failure
             }
-            return block(opened!!, size)
-        } finally {
-            opened?.close()
         }
+        return Channels.newInputStream(file.channel).use { block(it, file.size) }
     }
 
     companion object {
+        private fun openRegularFile(path: Path): SeekableByteChannel {
+            if (!Files.isRegularFile(path)) throw NoSuchFileException(path.toString())
+            return Files.newByteChannel(path)
+        }
+
         /**
          * The file a dialog was closed with: [name] in [folder], or [name] alone when it is a whole path. Null
          * when there is no name, as after cancelling. The dialog's list of files is not used, because some

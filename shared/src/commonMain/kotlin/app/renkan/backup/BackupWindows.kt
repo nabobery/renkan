@@ -28,6 +28,8 @@ class BackupWindows(private val backups: BackupPreviews) {
             combine(owner, backups.state) { _, _ -> shown() }
                 .stateIn(scope, SharingStarted.Eagerly, BackupState.Idle())
 
+        private var chosen: PreviewWork? = null
+
         /** The flows emit apart, so both are read here. An owner that changed meanwhile emits again. */
         private fun shown(): BackupState {
             val before = owner.value
@@ -39,6 +41,7 @@ class BackupWindows(private val backups: BackupPreviews) {
         override fun choose() {
             if (owner.value?.window !== this) owner.value = null
             chooseFile()
+            chosen = backups.current()
             owner.value = Ownership(this)
         }
 
@@ -51,6 +54,16 @@ class BackupWindows(private val backups: BackupPreviews) {
         override fun close() = ifOwner {
             owner.value = null
             backups.close()
+        }
+
+        /** What this window chose last, also when another window chose since. */
+        override fun current(): PreviewWork {
+            val held = owner.value?.takeIf { it.window === this }
+            val work = chosen
+            return PreviewWork {
+                if (held != null) owner.compareAndSet(held, null)
+                work?.end()
+            }
         }
 
         private inline fun ifOwner(action: () -> Unit) {

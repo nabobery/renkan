@@ -218,10 +218,21 @@ class BackupPreviewTest {
     }
 
     @Test
+    fun namesThatNeedAChoiceAreNotAlsoCountedAsInTheLibrary() = decoding {
+        val library = listOf(LibraryCategory(CategoryId("1"), "Reading", hidden = false))
+        val both = preview(library = library, fields = { category("Reading", 1); category("reading ", 2) })
+        assertEquals(CategoryConflicts(emptyList(), 0, 0), both.conflicts)
+        assertEquals(2, both.clashesInFile.visible)
+        assertEquals(mapOf(NeedsChoice to 2), both.count(PreviewGroup.Categories).omitted)
+        assertEquals(CategoryConflicts(listOf("Reading"), 1, 0), preview(library = library, fields = { category("Reading", 1) }).conflicts)
+        assertEquals(CategoryConflicts(emptyList(), 0, hidden = 1), preview(library = library, fields = hidden("Reading", 1)).conflicts)
+    }
+
+    @Test
     fun longTextIsCutBetweenCodePoints() = decoding {
-        val title = preview { series(1, "a") { text(3, "😀".repeat(20_000)) } }.titles.rows.single().title!!
-        assertTrue(title.length < 1_000)
-        assertFalse(title.trimEnd('…').last().isHighSurrogate())
+        // The odd letter puts the limit of 200 inside a pair.
+        val title = preview { series(1, "a") { text(3, "a" + "😀".repeat(20_000)) } }.titles.rows.single().title
+        assertEquals("a" + "😀".repeat(99) + "…", title)
     }
 
     private fun merge(member: String, source: Long = 1): Fields = { message(600) { (1..5).forEach { varint(it, 0) }; text(6, "merged"); text(7, member); varint(8, source) } }

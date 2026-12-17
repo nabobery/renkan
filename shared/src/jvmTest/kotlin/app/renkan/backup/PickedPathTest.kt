@@ -1,10 +1,23 @@
 package app.renkan.backup
 
+import app.renkan.library.LibraryState
+import java.awt.EventQueue
+import java.awt.SecondaryLoop
+import java.awt.Toolkit
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
+import java.nio.channels.SeekableByteChannel
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Semaphore
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.io.path.deleteIfExists
 import kotlin.io.path.writeBytes
 import kotlin.test.AfterTest
@@ -13,7 +26,21 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 class PickedPathTest {
     private val directory: Path = Files.createTempDirectory("picked")
@@ -49,6 +76,153 @@ class PickedPathTest {
         assertEquals(3, PickedPath.of("${File.separator}elsewhere", file.toString())!!.read { _, size -> size })
         assertEquals(3, PickedPath.of(null, file.toString())!!.read { _, size -> size })
         assertFailsWith<IOException> { PickedPath.of(inFolder, "typed.data")!!.read { _, _ -> error("opened") } }
+    }
+
+    /** Counts how often it is closed. */
+    private class Counted(private val file: SeekableByteChannel) : SeekableByteChannel by file {
+        val closed = AtomicInteger()
+        override fun close() { closed.incrementAndGet(); file.close() }
+    }
+
+    /** Opens files that stall until [answer], as on a disk that stopped answering. */
+    private inner class Stalled {
+        val answer = CountDownLatch(1)
+        val entered = Semaphore(0)
+        val opened = CopyOnWriteArrayList<Counted>()
+        val open = { path: Path ->
+            entered.release()
+            answer.await()
+            Counted(Files.newByteChannel(path)).also(opened::add)
+        }
+
+        suspend fun enter() = withContext(Dispatchers.IO) { assertTrue(entered.tryAcquire(10, TimeUnit.SECONDS)) }
+    }
+
+    private suspend fun untilClosed(stalled: Stalled, count: Int) = withTimeout(10_000) {
+        while (stalled.opened.size < count || stalled.opened.any { it.closed.get() == 0 }) delay(5)
+    }
+
+    @Test
+    fun theSizeIsThatOfTheFileThatIsRead() = runBlocking<Unit> {
+        file.writeBytes(byteArrayOf(1, 2, 3))
+        val other = directory.resolve("other").apply { writeBytes(ByteArray(9)) }
+        val replaced = PickedPath(file, PendingOpens(4)) { path -> Files.newByteChannel(path).also { Files.move(other, path, ATOMIC_MOVE, REPLACE_EXISTING) } }
+        replaced.read { stream, size -> assertEquals(3 to 3L, stream.readBytes().size to size) }
+    }
+
+    @Test
+    fun cancellingLeavesAStalledOpeningWhichIsClosedOnceItAnswers() = runBlocking<Unit> {
+        file.writeBytes(byteArrayOf(1, 2, 3))
+        val stalled = Stalled()
+        try {
+            val reading = launch(Dispatchers.Default) { PickedPath(file, PendingOpens(4), stalled.open).read { _, _ -> error("read") } }
+            stalled.enter()
+            withTimeout(5_000) { reading.cancelAndJoin() }
+        } finally {
+            stalled.answer.countDown()
+        }
+        untilClosed(stalled, 1)
+        assertEquals(1, stalled.opened.single().closed.get())
+    }
+
+    @Test
+    fun aStalledFileHoldsUpOnlyItselfAndFewStalledFilesRefuseTheNext() = runBlocking<Unit> {
+        file.writeBytes(byteArrayOf(1, 2, 3))
+        val sibling = directory.resolve("sibling").apply { writeBytes(byteArrayOf(4)) }
+        val pending = PendingOpens(2)
+        val stalled = Stalled()
+        try {
+            repeat(3) { attempt ->
+                val reading = launch(Dispatchers.Default) { PickedPath(file, pending, stalled.open).read { _, _ -> error("read") } }
+                if (attempt == 0) stalled.enter() else assertNull(withTimeoutOrNull(100) { reading.join() }, "the same file is still being opened")
+                withTimeout(5_000) { reading.cancelAndJoin() }
+            }
+            assertEquals(0, stalled.entered.availablePermits(), "one opening for one file")
+            withTimeout(5_000) { PickedPath(sibling, pending) { Files.newByteChannel(it) }.read { _, size -> assertEquals(1, size) } }
+
+            val another = launch(Dispatchers.Default) { PickedPath(directory.resolve("another"), pending, stalled.open).read { _, _ -> error("read") } }
+            stalled.enter()
+            withTimeout(5_000) {
+                another.cancelAndJoin()
+                assertFailsWith<IOException> { PickedPath(sibling, pending) { error("opened") }.read { _, _ -> error("read") } }
+            }
+        } finally {
+            stalled.answer.countDown()
+        }
+        untilClosed(stalled, 1)
+        withTimeout(10_000) {
+            while (true) {
+                try {
+                    return@withTimeout PickedPath(file, pending) { Files.newByteChannel(it) }.read { _, size -> assertEquals(3, size) }
+                } catch (_: IOException) {
+                    delay(5)
+                }
+            }
+        }
+        assertEquals(1, stalled.opened.single().closed.get())
+        sibling.deleteIfExists()
+    }
+
+    @Test
+    fun quittingAndChoosingAgainDoNotWaitForAStalledFile() = runBlocking<Unit> {
+        file.writeBytes(byteArrayOf(1, 2, 3))
+        val stalled = Stalled()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            val picks = ArrayDeque(listOf<PickedBackup?>(PickedPath(file, PendingOpens(4), stalled.open), null))
+            val backups = BackupController({ picks.removeFirst() }, directory.resolve("copies"), MutableStateFlow(LibraryState(loaded = true)), 1L shl 30, scope)
+            backups.choose()
+            stalled.enter()
+            backups.choose()
+            withTimeout(5_000) { backups.state.first { it == BackupState.Idle() } }
+            withTimeout(5_000) { backups.end() }
+        } finally {
+            stalled.answer.countDown()
+            scope.cancel()
+        }
+        untilClosed(stalled, 1)
+        directory.resolve("copies").toFile().deleteRecursively()
+    }
+
+    private class Dialog(override val folder: String?, private val typed: String?, private val onShow: () -> Unit = {}) : FileNameDialog {
+        var disposed = 0
+        override val name get() = typed.also { assertEquals(0, disposed, "read before it is gone") }
+        override fun show() = onShow()
+        override fun dispose() { assertTrue(EventQueue.isDispatchThread()); disposed++ }
+    }
+
+    @Test
+    fun theDialogIsDisposedHoweverItEnds() = runBlocking<Unit> {
+        file.writeBytes(byteArrayOf(1, 2, 3))
+        val chosen = Dialog(directory.toString(), "library.tachibk")
+        assertEquals(3, pickWith { chosen }!!.read { _, size -> size })
+        val left = Dialog(directory.toString(), null)
+        assertNull(pickWith { left })
+        val failing = Dialog(null, null) { error("no display") }
+        assertFailsWith<IllegalStateException> { pickWith { failing } }
+        assertEquals(listOf(1, 1, 1), listOf(chosen, left, failing).map { it.disposed })
+    }
+
+    @Test
+    fun cancellingClosesTheDialogWhileItIsOpen() = runBlocking<Unit> {
+        val shown = CompletableDeferred<Unit>()
+        val loop = AtomicReference<SecondaryLoop>()
+        val dialog = object : FileNameDialog {
+            override val folder = null
+            override val name = null
+            override fun show() {
+                loop.set(Toolkit.getDefaultToolkit().systemEventQueue.createSecondaryLoop())
+                EventQueue.invokeLater { shown.complete(Unit) }
+                loop.get().enter()
+            }
+            override fun dispose() { loop.get().exit() }
+        }
+        val picking = launch(Dispatchers.Default) { pickWith { dialog } }
+        withTimeout(10_000) {
+            shown.await()
+            picking.cancelAndJoin()
+            withContext(Dispatchers.IO) { EventQueue.invokeAndWait { } }
+        }
     }
 
     @Test

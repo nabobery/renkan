@@ -16,12 +16,12 @@ A file reached through a document provider can stall, change or lose its access 
 
 **Check a backup** on Android and desktop reads one file and shows what it holds. It imports nothing. The controller receives no database, grants, sources or network, only the state the library already shows.
 
-- On the desktop, open the file the dialog was closed with, not its list of selected files, which can be out of date.
+- On the desktop, open the file the dialog was closed with, not its list of selected files, which can be out of date. Take the size from the open file. Open it on a thread of its own, since a disk or share that stopped answering can hold up opening without end. Cancelling leaves that thread behind, which closes what it still opens. Open one file only once at a time and at most four in all, and refuse the next one, so that such threads can't pile up.
 - Open the chosen file once and copy it to a private file that only its owner can read, limited in size. Decode only that copy, also after the person names the app, and delete it before the preview is shown. Delete copies of an ended process at the next start.
 - On Android, read a backup with the temporary access that came with the choice. Close the file when reading is cancelled, even if its provider never answers. Take no lasting grant, and release none, even when the library holds one for the same file. Give the backup picker its own launcher, so that its result can't reach a chapter import.
 - Refuse a copy whose size differs from the one the provider gave. Without a size, show the preview. Say so when the file has no checksum, and whether its size was known. A matching size proves only that the copy is as long as the file was.
 - Reserve memory before copying, and hold it until the preview is dropped. Scale the decoder's limits to the heap that is left beside an open chapter's file budget. On Android, decoded pages are outside that heap. Budget two bytes for each inflated byte and 512 for each record: the costliest generated file took 95 of the 112 MiB reserved for it on Android 16. Refuse when even the smallest share does not fit.
-- A new choice, closing, opening a chapter and receiving shared text in the same window end the earlier work and wait for its cleanup. With several windows, only the one that chose last shows and closes the backup, and its picker opens from that window even when another one is in front. Only the latest choice can change what is shown. Keep none of it in saved state.
+- A new choice, closing, opening a chapter and receiving shared text in the same window end the earlier work and wait for its cleanup. With several windows, only the one that chose last shows and closes the backup, and its picker opens from that window even when another one is in front. A chapter reads nothing, and shared text opens nothing, until the cleanup of what was chosen before it is done. Neither waits for a later choice, and shared text does not close one. Only the latest choice can change what is shown. Keep none of it in saved state.
 - Keep Aidoku files out with `readsAidoku = false`, and refuse a decoded one independently. Give unsupported formats one message that names no app, since an Aidoku file and an early Tachiyomi one can start alike.
 - Report every problem in fixed words. Never show or log a failure's own text, which can hold the file's address.
 
@@ -41,5 +41,7 @@ Compare only category names with the library, since Renkan can't reliably tell w
 People can check a backup of any supported app, including what would be left out, without changing their library. Counts still reveal that something hidden exists.
 
 A file replaced by another of the same length while it is copied is not noticed unless its checksum fails. A plain Protobuf file that was already incomplete can't be recognised. Before a writer is added, it has to keep a digest of what was shown and decide whether such files may be imported.
+
+Once a file is open on the desktop, cancelling closes it, but a read that the system itself holds up ends only when the disk answers. Until then closing the preview, quitting and a chapter opened meanwhile wait for it, as they do for a chapter's file.
 
 Large libraries can exceed the limits of a device with a small heap. iOS has no picker or gzip adapter yet, so it doesn't offer the screen.

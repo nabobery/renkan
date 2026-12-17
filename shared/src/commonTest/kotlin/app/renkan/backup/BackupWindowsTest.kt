@@ -19,6 +19,7 @@ class BackupWindowsTest {
         override fun select(group: PreviewGroup, selected: Boolean) { calls += "select" }
         override fun showPage(index: Int) { calls += "page" }
         override fun close() { calls += "close"; state.value = BackupState.Idle() }
+        override fun current() = PreviewWork {}
     }
 
     private val shared = Shared()

@@ -71,8 +71,11 @@ import app.renkan.backup.TitleRow
 
 /** Chooses a backup file and shows what it holds. It offers no way to import it. */
 @Composable
-internal fun BackupScreen(backups: BackupPreviews, onBack: () -> Unit, modifier: Modifier = Modifier) {
-    val state = backups.state.collectAsState().value
+internal fun BackupScreen(backups: BackupPreviews, onBack: () -> Unit, modifier: Modifier = Modifier, isLeaving: () -> Boolean = { false }) {
+    val shown = backups.state.collectAsState().value
+    val state = if (isLeaving()) BackupState.Working(PreviewStep.Closing) else shown
+    var focusedResult by rememberSaveable { mutableStateOf<Int?>(null) }
+    LaunchedEffect(state is BackupState.Shown) { if (state !is BackupState.Shown) focusedResult = null }
     Scaffold(
         modifier = modifier,
         topBar = { RepositoryTopBar("Check a backup", "Back to library", onBack, notice = null, onDismissNotice = {}) },
@@ -101,8 +104,8 @@ internal fun BackupScreen(backups: BackupPreviews, onBack: () -> Unit, modifier:
                     item {
                         Explanation("Renkan reads the file you choose and shows what it holds. It imports nothing, and neither the file nor your library changes.")
                     }
-                    item { Choices(state, backups) }
-                    if (state is BackupState.Shown) preview(state.preview, backups)
+                    item { Choices(state, backups, choose = { if (!isLeaving()) backups.choose() }) }
+                    if (state is BackupState.Shown) preview(state.preview, backups, needsFocus = { focusedResult != state.result }, onFocused = { focusedResult = state.result })
                 }
             }
         }
@@ -111,22 +114,22 @@ internal fun BackupScreen(backups: BackupPreviews, onBack: () -> Unit, modifier:
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Choices(state: BackupState, backups: BackupPreviews) {
+private fun Choices(state: BackupState, backups: BackupPreviews, choose: () -> Unit) {
     FlowRow(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
         when (state) {
-            is BackupState.Idle -> Button(onClick = backups::choose) { Text("Choose a file") }
+            is BackupState.Idle -> Button(onClick = choose) { Text("Choose a file") }
             is BackupState.Working -> if (state.step != PreviewStep.Closing) TextButton(onClick = backups::close) { Text("Cancel") }
             is BackupState.AppNeeded -> {
                 state.choices.sorted().forEach { app -> OutlinedButton(onClick = { backups.readAs(app) }) { Text(app.label()) } }
                 TextButton(onClick = backups::close) { Text("Cancel") }
             }
-            is BackupState.Shown -> OutlinedButton(onClick = backups::choose) { Text("Choose another file") }
+            is BackupState.Shown -> OutlinedButton(onClick = choose) { Text("Choose another file") }
         }
     }
 }
 
-private fun LazyListScope.preview(preview: BackupPreview, backups: BackupPreviews) {
-    item(key = "file") { ResultHeading("What the file holds") }
+private fun LazyListScope.preview(preview: BackupPreview, backups: BackupPreviews, needsFocus: () -> Boolean, onFocused: () -> Unit) {
+    item(key = "file") { ResultHeading("What the file holds", needsFocus, onFocused) }
     preview.fileLines().forEach { line -> item { Line(line) } }
 
     item { Heading("What to include") }
@@ -190,19 +193,20 @@ private fun LazyListScope.titles(preview: BackupPreview, backups: BackupPreviews
     items(page.rows, key = { it.position }) { TitleLine(it) }
 }
 
-/** Takes the focus when the result appears, and not again when it is scrolled back into view. */
+/** Takes the focus once for each result, and not again when it is scrolled back into view. */
 @Composable
-private fun ResultHeading(text: String) {
+private fun ResultHeading(text: String, needsFocus: () -> Boolean, onFocused: () -> Unit) {
     val requester = remember { FocusRequester() }
-    var isFocused by rememberSaveable { mutableStateOf(false) }
+    val isDue = needsFocus()
     Text(
         text,
         Modifier.repositoryContent().padding(top = 8.dp).focusRequester(requester).focusable().semantics { heading() },
         style = MaterialTheme.typography.titleMedium,
     )
-    LaunchedEffect(Unit) {
-        if (!isFocused) requester.requestFocus()
-        isFocused = true
+    LaunchedEffect(isDue) {
+        if (!isDue) return@LaunchedEffect
+        requester.requestFocus()
+        onFocused()
     }
 }
 
