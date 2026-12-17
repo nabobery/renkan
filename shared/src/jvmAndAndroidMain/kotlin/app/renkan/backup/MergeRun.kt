@@ -1,10 +1,17 @@
 package app.renkan.backup
 
 import app.renkan.library.LibraryController
+import app.renkan.library.storage.ImportAttemptId
+import app.renkan.library.storage.ImportCollectionId
 import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.MergeTooLargeException
 import app.renkan.reader.ResourceBudget
 import kotlin.coroutines.cancellation.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -14,7 +21,8 @@ import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
 
 /**
- * Compares one [file] with a library that has content, as the person answers and chooses. It writes nothing. [lock]
+ * Compares one [file] with a library that has content, as the person answers and chooses, and writes what they confirm through
+ * the controller. [lock]
  * guards what it shows. The caller holds it for every call but [run], and passes the frame that the call came from.
  *
  * Each comparison holds its own part of [memory] beside the decoded file's, which stays whole, since nothing proves how
@@ -33,12 +41,29 @@ internal class MergeRun(
     private val checkFile: suspend () -> Unit,
     /** Shows a frame for a version of the listing, or nothing but that the library is read. */
     private val publish: (MergeFrame?, Long?) -> Unit,
+    /** The IDs of a new attempt, and of a new collection for it. */
+    private val ids: () -> Pair<ImportAttemptId, ImportCollectionId>,
+    /**
+     * Writes what was reviewed against a version of the listing. It asks the second function once nothing has to be
+     * waited for, and the third, while it holds [lock], whether the review is still wanted. Returns why it promised nothing,
+     * or null once it did.
+     */
+    private val write: suspend (ReviewedMerge, Long, suspend () -> Unit, () -> Boolean) -> MergeProblem?,
 ) {
     /** One press of Compare. */
     private class Comparison(val scope: MergeScope)
 
     /** One request for a page of collections. Another one for the same page is another request. */
     private class Place(val page: Int = 0, val looks: Int = 0)
+
+    /** One press of Review, which ends with any other choice. */
+    private class Review {
+        @Volatile var step = MergeStep.Checking
+        val confirmed = CompletableDeferred<Unit>()
+    }
+
+    /** What was already shown decides about a refusal of the library. */
+    private class NoRoom : Exception()
 
     private data class Pages(val titles: Int = 0, val categories: Int = 0, val chapters: Pair<Int, Int>? = null)
 
@@ -48,6 +73,7 @@ internal class MergeRun(
         val comparison: Comparison? = null,
         val choices: MergeChoices = MergeChoices(DefaultGroups),
         val pages: Pages = Pages(),
+        val review: Review? = null,
     )
 
     private data class Listing(val version: Long, val isCurrent: Boolean)
@@ -60,6 +86,7 @@ internal class MergeRun(
         names.mapIndexed { at, name -> MergeSource(name, listedSources[at].exactText.shortened().takeIf { name != null && alike.getValue(name) > 1 }) }
     }
 
+    private val isComplete = contents.evidence.run { isSizeKnown || encoding == BackupEncoding.VerifiedGzip }
     private val requests = MutableStateFlow(Request())
     private var listed: Long? = null
     private var found: FoundCollections? = null
@@ -68,6 +95,10 @@ internal class MergeRun(
     private var problem: MergeProblem? = null
     private var preview: MergePreview? = null
     private var chapters: ChapterPage? = null
+
+    /** Set while the controller's lock is held, once the controller promised to write. */
+    @Volatile private var promoted = false
+    private val written = CompletableDeferred<Unit>()
 
     /** The frame of what is above, or null when that changed since. */
     private var latest: MergeFrame? = null
@@ -78,7 +109,7 @@ internal class MergeRun(
             preview == null && problem == null -> MergeStage.Comparing
             else -> MergeStage.Compared
         }
-        MergeFrame(collections, sources, contents.unlistedSources, request.answers, stage, problem, request.choices, preview, chapters).also { latest = it }
+        MergeFrame(collections, sources, contents.unlistedSources, request.answers, stage, problem, request.choices, preview, chapters, request.review?.step ?: MergeStep.Choosing, isComplete).also { latest = it }
     }
 
     private fun shown(request: Request): MergeFrame {
@@ -126,14 +157,36 @@ internal class MergeRun(
             }
         }
         problem = null
-        return shown(request.copy(comparison = Comparison(scope), choices = request.choices.withoutAgreements(), pages = Pages()))
+        return shown(request.copy(comparison = Comparison(scope), choices = request.choices.withoutAgreements(), pages = Pages(), review = null))
     }
 
     fun reconsider(): MergeFrame? {
         val request = requests.value
         if (request.comparison == null) return null
         withhold()
-        return shown(request.copy(comparison = null, choices = request.choices.withoutAgreements(), pages = Pages()))
+        return shown(request.copy(comparison = null, choices = request.choices.withoutAgreements(), pages = Pages(), review = null))
+    }
+
+    fun review(displayed: MergeFrame): MergeFrame? {
+        val request = requests.value
+        if (request.comparison == null || !displayed.canReview) return null
+        problem = null
+        return shown(request.copy(review = Review()))
+    }
+
+    fun confirm(displayed: MergeFrame): MergeFrame? {
+        val request = requests.value
+        val review = request.review
+        if (review == null || displayed.step != MergeStep.Confirm || review.step != MergeStep.Confirm) return null
+        review.step = MergeStep.Preparing
+        review.confirmed.complete(Unit)
+        return shown(request)
+    }
+
+    fun withdraw(): MergeFrame? {
+        val request = requests.value
+        if (request.review == null) return null
+        return shown(request.copy(review = null))
     }
 
     fun change(displayed: MergeFrame, edit: MergeEdit): MergeFrame? {
@@ -146,7 +199,7 @@ internal class MergeRun(
             else -> preview
         }
         problem = null
-        return shown(request.copy(choices = choices))
+        return shown(request.copy(choices = choices, review = null))
     }
 
     fun showTitles(displayed: MergeFrame, page: Int): MergeFrame? = turn(displayed) { it.copy(titles = page, chapters = null) }
@@ -223,8 +276,14 @@ internal class MergeRun(
         problem = null
     }
 
-    /** Ends only when it is cancelled. */
-    suspend fun run(): Nothing {
+    /** Ends once what was reviewed is written, or when it is cancelled. */
+    suspend fun run() = coroutineScope {
+        val collecting = launch { collect() }
+        written.await()
+        collecting.cancelAndJoin()
+    }
+
+    private suspend fun collect(): Nothing {
         val listings = library.state.map { Listing(it.listingVersion, it.loaded && it.categoriesCurrent) }.distinctUntilChanged()
         combine(listings, requests.map { it.place }.distinctUntilChanged(), ::Pair).collectLatest { (listing, place) ->
             if (!begin(listing)) return@collectLatest
@@ -244,12 +303,13 @@ internal class MergeRun(
 
     /** Withholds everything read for another listing, with all that was agreed to. False while the library shows none. */
     private fun begin(listing: Listing): Boolean = synchronized(lock) {
+        if (promoted) return false
         if (listing.isCurrent && listed == listing.version) return true
         withhold()
         found = null
         collections = null
         listed = listing.version.takeIf { listing.isCurrent }
-        requests.value = requests.value.let { it.copy(choices = it.choices.withoutAgreements(), pages = Pages()) }
+        requests.value = requests.value.let { it.copy(choices = it.choices.withoutAgreements(), pages = Pages(), review = null) }
         publish(null, null)
         listing.isCurrent
     }
@@ -291,6 +351,9 @@ internal class MergeRun(
             compared(listing, comparison).also { currentCoroutineContext().ensureActive() }
         } catch (cancelled: CancellationException) {
             throw cancelled
+        } catch (refusal: PreviewRefusal) {
+            // Only a review asks the file's policy here, and it decided already that the refusal holds.
+            throw refusal
         } catch (_: Exception) {
             currentCoroutineContext().ensureActive()
             MergeProblem.Unavailable
@@ -299,14 +362,14 @@ internal class MergeRun(
             if (requests.value.comparison !== comparison || !shows(listing)) return
             withhold()
             problem = refused
-            requests.value = requests.value.copy(comparison = null)
+            requests.value = requests.value.copy(comparison = null, review = null)
         }
     }
 
     /** Null when the policy declines, or names less than what the limits allow a comparison to keep. */
-    private suspend fun admitted(phase: MergePhase): Long? {
+    private suspend fun admitted(phase: MergePhase, effects: Int = 0): Long? {
         val least = policy.leastBytes ?: return null
-        val usage = MergeUsage(phase, checkNotNull(file.usage).beside(library.state.value), policy.limits)
+        val usage = MergeUsage(phase, checkNotNull(file.usage).beside(library.state.value), policy.limits, effects)
         val bytes = policy.capacity.admit(target, usage)
         currentCoroutineContext().ensureActive()
         return bytes?.takeIf { it in least..memory.capacity }
@@ -340,6 +403,19 @@ internal class MergeRun(
             }
             val context = currentCoroutineContext()
             val plan = MergePlan(facts, choices) { context.ensureActive() }
+            coroutineScope {
+                launch {
+                    requests.map { it.review }.distinctUntilChanged { old, new -> old === new }.collectLatest { review ->
+                        if (review != null) decideOn(listing, comparison, plan, review)
+                    }
+                }
+                showPages(listing, comparison, choices, plan)
+            }
+        }
+        awaitCancellation()
+    }
+
+    private suspend fun showPages(listing: Listing, comparison: Comparison, choices: MergeChoices, plan: MergePlan) {
             requests.map { it.pages }.distinctUntilChanged().collectLatest { pages ->
                 val made = mergePreviewOf(plan, pages.titles, pages.categories)
                 val offers = pages.chapters?.takeIf { (title) -> made.page.rows.any { it.title == title && it.hasChapterOffers } }?.let { (title, page) -> chaptersOf(plan, title, page) }
@@ -353,8 +429,99 @@ internal class MergeRun(
                     show(listing)
                 }
             }
+    }
+
+    /** Prepares what [review] is about, and writes it once it is confirmed. A refusal returns to the choices. */
+    private suspend fun decideOn(listing: Listing, comparison: Comparison, plan: MergePlan, review: Review) {
+        val refused = try {
+            reviewed(listing, comparison, plan, review)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (refusal: PreviewRefusal) {
+            currentCoroutineContext().ensureActive()
+            // The file may not stay. A newer review or listing asks again.
+            if (synchronized(lock) { requests.value.review === review && shows(listing) }) throw refusal else return
+        } catch (_: NoRoom) {
+            MergeProblem.NoRoomToImport
+        } catch (_: MergeTooLargeException) {
+            MergeProblem.TooLarge
+        } catch (_: Exception) {
+            currentCoroutineContext().ensureActive()
+            MergeProblem.Unavailable
+        } finally {
+            if (promoted) written.complete(Unit)
         }
-        awaitCancellation()
+        refused ?: return
+        synchronized(lock) {
+            val request = requests.value
+            if (request.review !== review || !shows(listing)) return
+            latest = null
+            problem = refused
+            requests.value = request.copy(review = null)
+            show(listing)
+        }
+    }
+
+    /** Returns why nothing is written, or null once it is, or nothing has to be. */
+    private suspend fun reviewed(listing: Listing, comparison: Comparison, plan: MergePlan, review: Review): MergeProblem? {
+        val effects = plan.effects.size
+        val bytes = admitted(MergePhase.Prepare, effects) ?: throw NoRoom()
+        val second = memory.tryReserve(bytes) ?: throw NoRoom()
+        try {
+            val scope = comparison.scope
+            val (attempt, collection) = ids()
+            val merge = ReviewedMerge.of(
+                plan, file.digest, file.chosen?.storedName, attempt, collection.takeIf { scope.destination == MergeDestination.Separate },
+                policy.limits, JavaDecisionHash(),
+            )
+            if (merge.result != MergeResult.Changes) return checked(listing, comparison, merge, review)
+            if (!step(listing, review, MergeStep.Confirm)) return null
+            review.confirmed.await()
+            return write(
+                merge,
+                listing.version,
+                {
+                    checkFile()
+                    val needed = admitted(MergePhase.Commit, effects)
+                    if (needed == null || needed > second.amount || second.isReleased) throw NoRoom()
+                },
+            ) {
+                val wanted = requests.value.review === review && review.step == MergeStep.Preparing
+                if (wanted) promoted = true
+                wanted
+            }
+        } finally {
+            second.release()
+        }
+    }
+
+    /** Looks at the library again for a review that writes nothing. Compares again when it changed. */
+    private suspend fun checked(listing: Listing, comparison: Comparison, merge: ReviewedMerge, review: Review): MergeProblem? =
+        when (database.checkMerge(merge)) {
+            is MergeCheck.Nothing -> {
+                step(listing, review, MergeStep.Checked)
+                null
+            }
+            MergeCheck.Stale -> {
+                synchronized(lock) {
+                    val request = requests.value
+                    if (request.review === review && shows(listing)) {
+                        withhold()
+                        requests.value = request.copy(comparison = Comparison(comparison.scope), choices = request.choices.withoutAgreements(), pages = Pages(), review = null)
+                        show(listing)
+                    }
+                }
+                null
+            }
+            is MergeCheck.Applied, MergeCheck.Conflict, MergeCheck.Ready -> MergeProblem.Unavailable
+        }
+
+    private fun step(listing: Listing, review: Review, next: MergeStep): Boolean = synchronized(lock) {
+        if (requests.value.review !== review || !shows(listing)) return false
+        review.step = next
+        latest = null
+        show(listing)
+        true
     }
 
     /** The first page when a changed choice left nothing on [page]. */

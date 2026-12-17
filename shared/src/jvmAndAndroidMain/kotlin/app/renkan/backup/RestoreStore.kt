@@ -13,16 +13,18 @@ import kotlin.time.Instant
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
+internal val AndroidBackupApp.storedName: String get() = when (this) {
+    AndroidBackupApp.Mihon -> "mihon"
+    AndroidBackupApp.Komikku -> "komikku"
+}
+
+/** What tells afterwards whether an import was stored. */
 internal class ReviewedImport(val attempt: ImportAttempt, val counts: ImportCounts) {
     constructor(file: StagedBackup, preview: BackupPreview, ids: Pair<ImportAttemptId, ImportCollectionId>) : this(
         ImportAttempt(
             ids.first, ids.second, ImportFormat.Android,
             file.digest, ANDROID_RESTORE_VERSION,
-            when (file.chosen) {
-                AndroidBackupApp.Mihon -> "mihon"
-                AndroidBackupApp.Komikku -> "komikku"
-                null -> null
-            },
+            file.chosen?.storedName,
             preview.importGroups(),
         ),
         preview.importCounts(),
@@ -47,7 +49,11 @@ internal class ReviewedImport(val attempt: ImportAttempt, val counts: ImportCoun
 }
 
 internal fun ImportReceipt.status(discrepancy: Boolean = false) =
-    RestoreStatus.Imported(appliedAt, attempt.groups.toSet(), counts.mapValues { it.value.toMap() }, discrepancy)
+    RestoreStatus.Imported(appliedAt, attempt.groups.toSet(), counts.mapValues { it.value.toMap() }, discrepancy, isMerge = attempt.decisions != null)
+
+/** What the library said of a merge it turned down, once no receipt of it was found. */
+internal fun RestoreStatus.unlessRefused(reason: MergeRefusal?): RestoreStatus =
+    if (this == RestoreStatus.NotApplied && reason != null) RestoreStatus.NotMerged(reason) else this
 
 internal suspend fun LibraryDatabase.recover(pending: ReviewedImport?): RestoreStatus = try {
     read { reader ->

@@ -44,14 +44,16 @@ internal class RestoreFixture(
     merge: MergePolicy? = null,
 ) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    var pickArchive: suspend () -> app.renkan.library.access.LocalDocument? = { error("Unexpected archive") }
     val library = LibraryController(path, PathDocuments(), object : ChapterPicker {
-        override suspend fun pickArchive() = error("Unexpected archive")
+        override suspend fun pickArchive() = pickArchive.invoke()
         override suspend fun pickFolder() = error("Unexpected folder")
     }, NoGrants, scope, app.renkan.library.index.LocalChapterIndexer(), {},
         open = { app.renkan.library.storage.LibraryDatabase.open(it, driver) })
     val directory = Path.of("$path.stages")
     var afterAdmission: () -> Unit = {}
     var scratch = 1024L
+    var largestFile = 16L shl 20
     var probe: suspend (RestoreUsage) -> RestoreSpace? = { RestoreSpace(64L shl 20, scratch) }
     var ids = { app.renkan.library.storage.ImportAttemptId.random() to app.renkan.library.storage.ImportCollectionId.random() }
     var mapping: suspend () -> Unit = {}
@@ -60,7 +62,7 @@ internal class RestoreFixture(
     val controller = RestoreController(library, directory, available, scope, RestoreCapacity { target, request ->
         check(target.database == Path.of(path) && target.staging == directory)
         usage.add(request)
-        if (request.chapters > 50_000 || request.physicalBytes > 16L shl 20) null else probe(request)
+        if (request.chapters > 50_000 || request.physicalBytes > largestFile) null else probe(request)
     }, afterAdmission = { afterAdmission() }, ids = { ids() }, merge = merge) { file, preview, limits ->
         maps++
         mapping()
@@ -1071,6 +1073,26 @@ class RestoreControllerTest {
             assertTrue(starting.status.value == RestoreStatus.Loading)
         }
         closed.close()
+    }
+
+    @Test
+    fun checkingAgainAfterAFailedStartupReadShowsTheLatestReceipt() = fixture {
+        val a = window(bytes)
+        a.choose()
+        a.review().confirm()
+        val latest = controller.status.first { it is RestoreStatus.Imported } as RestoreStatus.Imported
+        driver.beforeReceipt = { throw java.io.IOException() }
+        starting(library) { starting, _ ->
+            assertTrue(starting.status.first { it != RestoreStatus.Loading } == RestoreStatus.Unknown)
+            val w = starting.openWindow { null }
+            w.checkAgain()
+            assertTrue(starting.status.first { it != RestoreStatus.Loading } == RestoreStatus.Unknown)
+            driver.beforeReceipt = {}
+            w.checkAgain()
+            val shown = starting.status.first { it != RestoreStatus.Loading } as RestoreStatus.Imported
+            assertEquals(latest.at, shown.at)
+            assertEquals(latest.counts, shown.counts)
+        }
     }
 
     @Test

@@ -28,6 +28,9 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal class MergeProbe(val limits: MergeLimits = MergeLimits(100_000, 1_000_000, 10_000_000, 1L shl 20, 4L shl 20)) {
     @Volatile var compare: suspend () -> Long? = { 6L shl 20 }
     @Volatile var plan: suspend () -> Long? = { 6L shl 20 }
+    @Volatile var prepare: suspend () -> Long? = { 7L shl 20 }
+    @Volatile var commit: suspend () -> Long? = { 7L shl 20 }
+    val effects = java.util.Collections.synchronizedSet(HashSet<Int>())
     val phases = java.util.Collections.synchronizedList(ArrayList<MergePhase>())
     val policy = MergePolicy(limits) { _, usage ->
         check(usage.limits === limits && usage.file.titles > 0)
@@ -35,6 +38,8 @@ internal class MergeProbe(val limits: MergeLimits = MergeLimits(100_000, 1_000_0
         when (usage.phase) {
             MergePhase.Compare -> compare()
             MergePhase.Plan -> plan()
+            MergePhase.Prepare -> { effects.add(usage.effects); prepare() }
+            MergePhase.Commit -> { effects.add(usage.effects); commit() }
         }
     }
 }

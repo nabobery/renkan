@@ -7,6 +7,11 @@ import app.renkan.library.index.ChapterContainerException
 import app.renkan.library.storage.FreshRestore
 import app.renkan.library.storage.ImportAttemptId
 import app.renkan.library.storage.ImportCollectionId
+import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.MergeStaleException
+import app.renkan.library.storage.MergeTooLargeException
+import kotlin.time.Clock
+import kotlin.time.Instant
 import app.renkan.reader.ResourceBudget
 import java.nio.file.Path
 import java.nio.file.Paths
@@ -63,8 +68,13 @@ internal class RestoreController(
     private var result = 0
     private var session: Session? = null
     private var pending: ReviewedImport? = null
+
+    /** Why the library turned down the merge of [pending], which holds while no receipt of it is found. */
+    private var refusal: MergeRefusal? = null
     private val mutableStatus = MutableStateFlow<RestoreStatus>(RestoreStatus.Loading)
     val status = mutableStatus.asStateFlow()
+    private val mutableLast = MutableStateFlow<RestoreStatus.Imported?>(null)
+    val last = mutableLast.asStateFlow()
     private var recovery: Job? = null
 
     /** Only the running [Work] uses it, and each waits for the one before. */
@@ -83,6 +93,12 @@ internal class RestoreController(
     @Volatile private var work = Work(scope.launch(Dispatchers.IO, start = CoroutineStart.ATOMIC) {
         runCatching { staging.clear() }
     })
+
+    /** Under [lock]. Keeps [last] with every receipt that is read. */
+    private fun settle(result: RestoreStatus) {
+        if (result is RestoreStatus.Imported) mutableLast.value = result
+        mutableStatus.value = result
+    }
 
     init {
         library.bindRestores()
@@ -107,11 +123,12 @@ internal class RestoreController(
         synchronized(lock) {
             if (ended || recovery?.isActive == true || status.value !in listOf(RestoreStatus.Loading, RestoreStatus.Unknown)) return
             val prior = pending
+            val refused = refusal
             val busy = if (prior == null) RestoreStatus.Loading else RestoreStatus.Finishing
             mutableStatus.value = busy
             recovery = scope.launch(Dispatchers.IO) {
                 val recovered = try {
-                    library.openDatabase().recover(prior)
+                    library.openDatabase().recover(prior).unlessRefused(refused)
                 } catch (_: Exception) {
                     ensureActive()
                     if (prior == null) RestoreStatus.Unavailable else RestoreStatus.Unknown
@@ -121,9 +138,12 @@ internal class RestoreController(
                 } finally {
                     synchronized(lock) {
                         if (prior === pending && status.value == busy) {
-                            if (recovered != RestoreStatus.Unknown) pending = null
+                            if (recovered != RestoreStatus.Unknown) {
+                                pending = null
+                                refusal = null
+                            }
                             recovery = null
-                            mutableStatus.value = recovered
+                            settle(recovered)
                         }
                     }
                 }
@@ -157,6 +177,9 @@ internal class RestoreController(
         var version = -1L
         var merge: MergeRun? = null
 
+        /** Why the library turned down what this session confirmed. */
+        var refusal: MergeRefusal? = null
+
         fun publish(frame: RestoreFrame) = synchronized(lock) {
             if (session === this && !window.disposed) window.display(frame)
         }
@@ -170,6 +193,7 @@ internal class RestoreController(
         override val frame = view.asStateFlow()
         override val state = preview.asStateFlow()
         override val status = this@RestoreController.status
+        override val last = this@RestoreController.last
         @Volatile private var attachment = Any()
 
         override fun detachView(replaced: Boolean) {
@@ -295,6 +319,9 @@ internal class RestoreController(
                 override fun showTitles(page: Int) = run { showTitles(it, page) }
                 override fun showCategories(page: Int) = run { showCategories(it, page) }
                 override fun showChapters(title: Int?, page: Int) = run { showChapters(it, title, page) }
+                override fun review() = run { review(it) }
+                override fun confirm() = run { confirm(it) }
+                override fun withdraw() = run { withdraw() }
             }
 
             override fun select(result: Int, group: PreviewGroup, selected: Boolean) = owned { s ->
@@ -408,6 +435,7 @@ internal class RestoreController(
 
     private suspend fun runChoice(s: Session) {
         var outcome: RestoreStatus? = null
+        var read: RestoreStatus? = null
         val problem = try {
             pick(s)?.let { picked ->
                 val leases = RestoreLeases(memory, limits.reservedBytes)
@@ -416,10 +444,18 @@ internal class RestoreController(
                     outcome = process(s, picked, leases, gate)
                 } finally {
                     try {
-                        synchronized(lock) { s.reviewed = null }
+                        synchronized(lock) {
+                            s.reviewed = null
+                            s.merge = null
+                        }
                         leases.release()
                     } finally {
-                        gate.release()
+                        // Closing the library waits for a merge's claim, so its result is read before that ends.
+                        try {
+                            if (s.finishing) read = withContext(NonCancellable) { resolve(s, outcome) }
+                        } finally {
+                            gate.release()
+                        }
                     }
                 }
             }
@@ -434,20 +470,15 @@ internal class RestoreController(
         }
         withContext(NonCancellable) {
             if (s.finishing) {
-                val attempt = checkNotNull(pending)
-                val resolved = outcome ?: try {
-                    library.openDatabase().recover(attempt)
-                } catch (_: Exception) {
-                    RestoreStatus.Unknown
-                }
+                val resolved = read ?: resolve(s, outcome)
                 try {
                     library.showStored(null)
                 } finally {
                     synchronized(lock) {
                         session = null
                         s.window.display(RestoreFrame())
-                        if (resolved != RestoreStatus.Unknown) pending = null
-                        mutableStatus.value = resolved
+                        if (resolved == RestoreStatus.Unknown) refusal = s.refusal else pending = null
+                        settle(resolved)
                     }
                 }
             } else synchronized(lock) {
@@ -458,6 +489,13 @@ internal class RestoreController(
                 }
             }
         }
+    }
+
+    /** What a session that started writing ended with: its own result, or what its receipt says when that is lost. */
+    private suspend fun resolve(s: Session, outcome: RestoreStatus?): RestoreStatus = outcome ?: s.recorded ?: try {
+        library.openDatabase().recover(checkNotNull(pending)).unlessRefused(s.refusal)
+    } catch (_: Exception) {
+        RestoreStatus.Unknown
     }
 
     private suspend fun requireSpace(usage: RestoreUsage): RestoreSpace {
@@ -483,7 +521,7 @@ internal class RestoreController(
         val file = picked.stage(staging, previewDecode(limits.backup), limits.backup, { s.publish(RestoreFrame(it)) }, s.answer::await) {
             leases.checkPreview(requireSpace(it))
         }
-        if (merge != null) mergeInto(s, file, leases, merge)
+        if (merge != null && mergeInto(s, file, leases, merge, gate)) return s.recorded
         val confirmation = awaitConfirmation(s, file, leases)
         val db = library.openDatabase()
         val reviewed = confirmation.reviewedImport
@@ -540,17 +578,87 @@ internal class RestoreController(
         return applied ?: throw PreviewRefusal(PreviewProblem.Unavailable)
     }
 
-    /** Returns at once when the library is empty, and otherwise stays until the file is closed. It never writes. */
-    private suspend fun mergeInto(s: Session, file: StagedBackup, leases: RestoreLeases, policy: MergePolicy) {
+    /**
+     * Returns false at once when the library is empty. Otherwise it stays until the file is closed, or returns true once
+     * what was confirmed is written, and then [Session.recorded] has the result unless it has to be read again.
+     */
+    private suspend fun mergeInto(s: Session, file: StagedBackup, leases: RestoreLeases, policy: MergePolicy, gate: LibraryController.RestoreListing): Boolean {
         val db = library.openDatabase()
-        if (db.read { it.imports.isFresh() }) return
+        if (db.read { it.imports.isFresh() }) return false
         val known = directory ?: CollectionDirectory(db).also { directory = it }
-        val run = MergeRun(file, policy, target, memory, library, db, known, lock, { leases.checkPreview(requireSpace(checkNotNull(file.usage))) }) { merge, version ->
+        fun publish(merge: MergeFrame?, version: Long?) {
             val state = if (merge == null) BackupState.Working(PreviewStep.Reading) else BackupState.Merging
             s.publish(RestoreFrame(state, revision = merge?.choices?.revision ?: 0, listingVersion = version, merge = merge))
         }
+        val run = MergeRun(
+            file, policy, target, memory, library, db, known, lock, { leases.checkPreview(requireSpace(checkNotNull(file.usage))) }, ::publish, ids,
+        ) { merge, version, probe, wanted -> write(s, db, gate, merge, version, probe, wanted) }
         synchronized(lock) { s.merge = run }
         run.run()
+        return true
+    }
+
+    private fun mayMerge() = when (status.value) {
+        RestoreStatus.Empty, RestoreStatus.NotApplied, is RestoreStatus.Imported, is RestoreStatus.NotMerged -> true
+        else -> false
+    }
+
+    /**
+     * Writes [merge] unless the library holds a receipt of it already, and once [wanted] agrees while nothing waits. What
+     * is promised is finished whatever happens to the caller, and only [Session.recorded] or the receipt tells.
+     */
+    private suspend fun write(
+        s: Session,
+        db: LibraryDatabase,
+        gate: LibraryController.RestoreListing,
+        merge: ReviewedMerge,
+        version: Long,
+        probe: suspend () -> Unit,
+        wanted: () -> Boolean,
+    ): MergeProblem? {
+        val known = ReviewedImport(merge.attempt, merge.counts)
+        val context = currentCoroutineContext()
+        var refused: MergeProblem = MergeProblem.LibraryBusy
+        fun promote(): Boolean = synchronized(lock) {
+            if (!context.isActive || session !== s || ended || s.finishing) return false
+            if (!mayMerge()) {
+                refused = MergeProblem.Unavailable
+                return false
+            }
+            wanted().also { promoted ->
+                if (promoted) {
+                    pending = known
+                    s.finishing = true
+                }
+            }
+        }
+        val stored = db.read { it.imports.receipt(known.attempt.id) }
+        try {
+            if (stored != null) {
+                gate.write(version, probe = {}, ::promote) {
+                    s.recorded = known.result(stored)
+                    mutableStatus.value = RestoreStatus.Finishing
+                    s.publish(RestoreFrame())
+                }
+            } else gate.claim(version, probe, ::promote) {
+                mutableStatus.value = RestoreStatus.Finishing
+                s.publish(RestoreFrame())
+                s.recorded = try {
+                    known.result(db.writeMerge(merge, Instant.fromEpochMilliseconds(Clock.System.now().toEpochMilliseconds())))
+                } catch (_: MergeStaleException) {
+                    s.refusal = MergeRefusal.Stale
+                    null
+                } catch (_: MergeTooLargeException) {
+                    s.refusal = MergeRefusal.TooLarge
+                    null
+                } catch (_: Exception) {
+                    null
+                }
+            }
+        } finally {
+            if (!s.finishing) gate.release()
+        }
+        return if (s.finishing) null else refused
     }
 
     private suspend fun awaitConfirmation(s: Session, file: StagedBackup, leases: RestoreLeases): Confirmation = coroutineScope {

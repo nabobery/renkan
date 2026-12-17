@@ -14,8 +14,15 @@ internal sealed interface RestoreStatus {
     object Unavailable : RestoreStatus
     object Conflict : RestoreStatus
     object NotApplied : RestoreStatus
-    class Imported(val at: Instant, val groups: Set<ImportGroup>, val counts: ImportCounts, val discrepancy: Boolean) : RestoreStatus
+
+    /** The library turned a confirmed merge down, and has no receipt of it. */
+    class NotMerged(val reason: MergeRefusal) : RestoreStatus
+
+    /** [isMerge] when the library had content, so that the choices of a person decided. */
+    class Imported(val at: Instant, val groups: Set<ImportGroup>, val counts: ImportCounts, val discrepancy: Boolean, val isMerge: Boolean) : RestoreStatus
 }
+
+internal enum class MergeRefusal { Stale, TooLarge }
 
 internal enum class RestoreStep { Preview, Checking, Confirm, Preparing, Refused }
 
@@ -51,6 +58,9 @@ internal interface RestoreWindow : BackupPreviews {
     fun visit(): RestoreVisit
     val frame: StateFlow<RestoreFrame>
     val status: StateFlow<RestoreStatus>
+
+    /** The last import that the library is known to have a receipt of, whatever [status] says of a later one. */
+    val last: StateFlow<RestoreStatus.Imported?>
     fun detachView(replaced: Boolean)
     fun belongsTo(library: LocalLibrary?): Boolean
     fun actions(displayed: RestoreFrame): RestoreActions

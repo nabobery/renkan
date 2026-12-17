@@ -47,6 +47,7 @@ import app.renkan.backup.MergeProblem
 import app.renkan.backup.MergeResult
 import app.renkan.backup.MergeRow
 import app.renkan.backup.MergeStage
+import app.renkan.backup.MergeStep
 import app.renkan.backup.MergeTarget
 import app.renkan.backup.OfferedClaim
 import app.renkan.backup.PreviewGroup
@@ -54,6 +55,7 @@ import app.renkan.backup.QUESTION_ROWS
 import app.renkan.backup.SupportedGroups
 import app.renkan.backup.TitlePage
 import app.renkan.backup.TitleValue
+import app.renkan.library.storage.ImportOutcome
 import app.renkan.library.storage.ImportRecord
 
 /** [names] holds what is typed for each category until it is used. It belongs in no saved state. */
@@ -61,12 +63,17 @@ internal fun LazyListScope.mergeSections(frame: MergeFrame, actions: MergeAction
     if (frame.stage == MergeStage.Asking) questions(frame, actions) else comparison(frame, actions, names, needsFocus, onFocused)
 }
 
-internal val MergeFrame.isBusy: Boolean get() = stage == MergeStage.Comparing || preview != null && preview.revision != choices.revision
+internal val MergeFrame.isBusy: Boolean get() = stage == MergeStage.Comparing || preview != null && preview.revision != choices.revision ||
+    step == MergeStep.Checking || step == MergeStep.Preparing
 
 internal fun MergeFrame.status(): String = when {
     problem != null -> "${problem.explanation()} Nothing was imported."
     stage == MergeStage.Asking -> "Nothing was imported. Say where the file belongs."
     stage == MergeStage.Comparing -> "Comparing the file with your library…"
+    step == MergeStep.Checking -> "Preparing the import…"
+    step == MergeStep.Confirm -> "Check what would change, then confirm the import. Nothing was imported yet."
+    step == MergeStep.Preparing -> "Importing…"
+    step == MergeStep.Checked -> "Your library was checked again. There is nothing to import."
     isBusy -> "Working out what would change…"
     else -> "This is only a comparison. Nothing was imported."
 }
@@ -75,12 +82,14 @@ private fun MergeProblem.explanation() = when (this) {
     MergeProblem.NotEnoughMemory -> "There isn't enough memory to compare this now."
     MergeProblem.TooLarge -> "The file and your library are too large to compare on this device."
     MergeProblem.Unavailable -> "Renkan couldn't read your library. Try again."
+    MergeProblem.NoRoomToImport -> "There isn't enough memory to import this now."
+    MergeProblem.LibraryBusy -> "Your library was changing. Review the import again."
 }
 
 private fun LazyListScope.questions(frame: MergeFrame, actions: MergeActions) {
     val answers = frame.answers
     item(key = "merge about") {
-        Explanation("Your library has content already. Renkan can compare the file with it and show what would change. It can't import the file yet.")
+        Explanation("Your library has content already. Renkan compares the file with it and shows what would change. Nothing is imported until you confirm it.")
     }
     item { Heading("Where the file belongs") }
     val collections = frame.collections
@@ -172,7 +181,31 @@ private fun LazyListScope.comparison(
     result(preview)
     agreements(frame, preview, actions)
     categories(frame, preview, actions, names)
+    decision(frame, preview, actions)
     titles(frame, preview, actions)
+}
+
+private fun LazyListScope.decision(frame: MergeFrame, preview: MergePreview, actions: MergeActions) {
+    item(key = "merge decision") {
+        Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            when {
+                !frame.isComplete -> Line("The file may be incomplete. Choose a fresh gzip backup to import.")
+                frame.step == MergeStep.Checking -> TextButton(onClick = actions::withdraw) { Text("Go back") }
+                frame.step == MergeStep.Confirm -> {
+                    Line("Only what is chosen above changes, and what is hidden here only as you agreed.")
+                    Line("Keep the file. An import can't be undone.")
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Button(onClick = actions::confirm) { Text("Confirm import") }
+                        TextButton(onClick = actions::withdraw) { Text("Go back") }
+                    }
+                }
+                frame.step == MergeStep.Preparing -> TextButton(onClick = actions::withdraw) { Text("Cancel") }
+                preview.result == MergeResult.NeedsTitleOrCategory -> {}
+                preview.result == MergeResult.Changes -> Button(onClick = actions::review, enabled = frame.canReview) { Text("Review import") }
+                else -> Button(onClick = actions::review, enabled = frame.canReview) { Text("Check again") }
+            }
+        }
+    }
 }
 
 private fun LazyListScope.result(preview: MergePreview) {
@@ -369,6 +402,30 @@ private fun MergeResult.explanation(): String = when (this) {
     MergeResult.Changes -> "Your library would change like this."
 }
 
+/** What happened to records of a merge, after their number. */
+internal fun ImportOutcome.explanation(): String = when (this) {
+    ImportOutcome.Stored -> "stored"
+    ImportOutcome.Changed -> "changed"
+    ImportOutcome.Unchanged -> "unchanged"
+    ImportOutcome.KeptLocal -> "kept as they were here"
+    ImportOutcome.Partial -> "partly taken"
+    ImportOutcome.Linked -> "left alone, since files or a source lead to the title"
+    ImportOutcome.Removed -> "left alone because you removed them here"
+    ImportOutcome.SourceExcluded -> "from sources you left out"
+    ImportOutcome.Unsupported -> "not supported"
+    ImportOutcome.NotSelected -> "not chosen"
+    ImportOutcome.Unclear -> "unclear"
+    ImportOutcome.NoReadingSelected -> "without chosen reading"
+    ImportOutcome.NeedsTitle -> "without their title"
+    ImportOutcome.NeedsCategories -> "without their categories"
+    ImportOutcome.NeedsMember -> "of titles that were left out"
+    ImportOutcome.MissingRecord -> "missing a record"
+    ImportOutcome.UnknownTime -> "without a time"
+    ImportOutcome.NeedsChoice -> "waiting for your choice"
+    ImportOutcome.Repeated -> "in the file more than once"
+    ImportOutcome.Unstorable -> "too long to keep"
+}
+
 private fun TitleValue.offer(fileTitle: String?): String = when (this) {
     TitleValue.Title -> "Use the title in the file: “${fileTitle ?: "Untitled"}”"
     TitleValue.Artist -> "Use the artist in the file"
@@ -379,7 +436,7 @@ private fun TitleValue.offer(fileTitle: String?): String = when (this) {
     TitleValue.Notes -> "Use the notes in the file"
 }
 
-private fun ImportRecord.label(): String = when (this) {
+internal fun ImportRecord.label(): String = when (this) {
     ImportRecord.Title -> "Titles"
     ImportRecord.Nonmember -> "Titles outside the library of the other app"
     ImportRecord.TitleField -> "Details of titles"

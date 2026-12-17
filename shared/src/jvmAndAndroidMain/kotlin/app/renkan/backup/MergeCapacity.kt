@@ -8,12 +8,20 @@ internal enum class MergePhase {
 
     /** Before a plan is made for changed choices, with the facts in memory. */
     Plan,
+
+    /** Before a plan is fixed for confirmation, beside the comparison that stays shown. */
+    Prepare,
+
+    /** Before that plan is written, once nothing has to be waited for. */
+    Commit,
 }
 
-internal data class MergeUsage(val phase: MergePhase, val file: RestoreUsage, val limits: MergeLimits)
+/** [effects] counts what the plan would write, and is 0 until it is known. */
+internal data class MergeUsage(val phase: MergePhase, val file: RestoreUsage, val limits: MergeLimits, val effects: Int = 0)
 
 /**
  * Names the bytes that the facts and one plan of a comparison may take beside the decoded file, or null to decline.
+ * [MergePhase.Prepare] and [MergePhase.Commit] name what a second set takes beside the first, with what writing it needs.
  * It is apart from [RestoreCapacity], since what is measured for a first import says nothing about a merge.
  */
 internal fun interface MergeCapacity {

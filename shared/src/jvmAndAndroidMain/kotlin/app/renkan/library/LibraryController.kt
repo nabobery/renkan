@@ -178,6 +178,16 @@ class LibraryController internal constructor(
      * [LibraryState.savingEditionChange] is true. Guarded by [admission].
      */
     private var admitted = 0
+
+    /** Changes to the library's organization accepted and not yet shown. Guarded by [admission]. */
+    private var unshownEdits = 0
+
+    /** What changes wait for while a merge writes, or null when none does. Guarded by [admission]. */
+    private var claim: CompletableDeferred<Unit>? = null
+
+    /** Set once closing waits for the [claim], after which none is made. Guarded by [admission]. */
+    private var claimsClosed = false
+
     @Volatile
     private var running: Job? = null
 
@@ -492,8 +502,13 @@ class LibraryController internal constructor(
      * it is.
      */
     private fun edit(apply: suspend (LibraryDatabase) -> Outcome?) {
-        // Only a library that is closing refuses edits, and it shows nothing more.
-        edits.trySend(Edit(alone = false, apply))
+        synchronized(admission) { unshownEdits++ }
+        queue(Edit(alone = false, apply))
+    }
+
+    /** Queues an [edit] that is accepted already. Only a library that is closing refuses one, and it shows nothing more. */
+    private fun queue(edit: Edit) {
+        if (edits.trySend(edit).isFailure) finish(edit)
     }
 
     /**
@@ -503,23 +518,28 @@ class LibraryController internal constructor(
     private fun editAlone(refusal: String, apply: suspend (LibraryDatabase) -> Outcome?) {
         val accepted = synchronized(admission) {
             (mutableState.value.activity == null).also { idle ->
-                if (idle && admitted++ == 0) mutableState.update { it.copy(savingEditionChange = true) }
+                if (idle) {
+                    unshownEdits++
+                    if (admitted++ == 0) mutableState.update { it.copy(savingEditionChange = true) }
+                }
             }
         }
         if (!accepted) return show(refusal)
-        if (edits.trySend(Edit(alone = true, apply)).isFailure) finishAlone()
+        queue(Edit(alone = true, apply))
     }
 
-    /** Ends a removal or restore that [editAlone] accepted, once it is shown or could not be queued. */
-    private fun finishAlone() {
+    /** Ends an accepted [edit] once it is shown or could not be queued. */
+    private fun finish(edit: Edit) {
         synchronized(admission) {
-            if (--admitted == 0) mutableState.update { it.copy(savingEditionChange = false) }
+            unshownEdits--
+            if (edit.alone && --admitted == 0) mutableState.update { it.copy(savingEditionChange = false) }
         }
     }
 
     private suspend fun apply(edit: Edit) {
-        val duringAction = mutableState.value.activity != null
         try {
+            synchronized(admission) { claim }?.await()
+            val duringAction = mutableState.value.activity != null
             val outcome = try {
                 val db = database.await()
                 // An edit alone waits only for the start of the library or the settling of the last action.
@@ -534,7 +554,7 @@ class LibraryController internal constructor(
                 checkOpenSession(relinked = null)
             }
         } finally {
-            if (edit.alone) finishAlone()
+            finish(edit)
         }
     }
 
@@ -796,17 +816,40 @@ class LibraryController internal constructor(
             mutableState.startRestoreLifetime { it.staleListing() }
         }
 
-        suspend fun <T> write(
-            version: Long,
-            probe: suspend () -> Unit,
-            promote: () -> Boolean,
-            apply: suspend () -> T,
-        ): T? {
+        private var claimed: CompletableDeferred<Unit>? = null
+
+        /**
+         * Runs [apply] while the library still shows the listing of [version] and no action runs, or
+         * returns null. [probe] runs before that is decided, and [promote] decides with it.
+         */
+        suspend fun <T> write(version: Long, probe: suspend () -> Unit, promote: () -> Boolean, apply: suspend () -> T): T? =
+            writeAdmitted(version, probe, admit = promote, apply)
+
+        /**
+         * Runs [apply] as [write] does, unless a change to the library's organization is accepted and
+         * not shown yet. Until [release], no action starts, and changes asked for wait without a lock.
+         */
+        suspend fun <T> claim(version: Long, probe: suspend () -> Unit, promote: () -> Boolean, apply: suspend () -> T): T? =
+            writeAdmitted(
+                version,
+                probe,
+                admit = {
+                    (!claimsClosed && unshownEdits == 0 && promote()).also { admitted ->
+                        if (admitted) {
+                            claimed = CompletableDeferred<Unit>().also { claim = it }
+                            mutableState.update { it.copy(savingImport = true) }
+                        }
+                    }
+                },
+                apply,
+            )
+
+        private suspend fun <T> writeAdmitted(version: Long, probe: suspend () -> Unit, admit: () -> Boolean, apply: suspend () -> T): T? {
             listing.lock(this)
             probe()
             val accepted = synchronized(admission) {
                 val state = mutableState.value
-                state.loaded && state.categoriesCurrent && state.listingVersion == version && state.canStartAction && promote()
+                state.loaded && state.categoriesCurrent && state.listingVersion == version && state.canStartAction && admit()
             }
             if (!accepted) return null
             return withContext(NonCancellable) {
@@ -816,6 +859,14 @@ class LibraryController internal constructor(
         }
 
         fun release() {
+            claimed?.let { ended ->
+                claimed = null
+                synchronized(admission) {
+                    claim = null
+                    mutableState.update { it.copy(savingImport = false) }
+                }
+                ended.complete(Unit)
+            }
             if (listing.holdsLock(this)) listing.unlock(this)
         }
     }
@@ -830,7 +881,8 @@ class LibraryController internal constructor(
      * Starts closing the library on its own scope, the first time it is called, and returns that
      * closing. From then on no chapter opens. Closing waits for every chapter to close, including
      * one whose closing started just before, so its last settled place is saved before the library
-     * closes, and for every change to the library's organization asked for before it started. Later
+     * closes, for every change to the library's organization asked for before it started, and for a
+     * merge that is being written. No merge starts writing once it waits. Later
      * calls return the same job, so an application can quit once it completes without waiting on
      * its interface thread or closing twice.
      */
@@ -843,6 +895,10 @@ class LibraryController internal constructor(
                 running?.cancelAndJoin()
                 edits.close()
                 editor.join()
+                synchronized(admission) {
+                    claimsClosed = true
+                    claim
+                }?.await()
                 serial.withLock {
                     if (database.isCompleted && !database.isCancelled) runCatching { database.await().close() }
                     database.cancel()

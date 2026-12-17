@@ -1,6 +1,8 @@
 package app.renkan.backup
 
 import app.renkan.activation.Sha256
+import app.renkan.library.storage.ImportAttemptId
+import app.renkan.library.storage.ImportCollectionId
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
@@ -48,7 +50,11 @@ class MergeRefusalTest {
         var compare by probe::compare
         private val run = MergeRun(
             file, probe.policy, RestoreTarget(Path.of(fixture.path), fixture.directory), memory, library, database, CollectionDirectory(database), lock, { checkFile() },
-        ) { frame, version -> shown.value = Shown(frame, version) }
+            { frame, version -> shown.value = Shown(frame, version) }, { ImportAttemptId.random() to ImportCollectionId.random() },
+        ) { _, _, probe, take ->
+            probe()
+            if (synchronized(lock) { take() }) null else MergeProblem.LibraryBusy
+        }
 
         private val job = CoroutineScope(thread + SupervisorJob()).launch {
             try {
