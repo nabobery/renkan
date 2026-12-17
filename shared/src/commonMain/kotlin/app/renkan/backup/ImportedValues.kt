@@ -25,7 +25,12 @@ data class ImportedTime(val raw: Long, val unit: TimeUnit) {
         }
 }
 
-enum class PageBase { Zero }
+enum class PageBase {
+    Zero,
+
+    /** The app has counted from 0 and from 1, and nothing in the file tells which one applies. */
+    Unknown,
+}
 
 /** A page position as stored, which may lie outside the chapter. The last page does not mean read. */
 data class ImportedPage(val index: Long, val base: PageBase)
@@ -41,6 +46,14 @@ sealed interface ImportedSourceKey {
 
         /** The reference Android apps keep ID 0 for files on the device. */
         val isLocalFiles: Boolean get() = id.value == 0L
+    }
+
+    /**
+     * Text that identifies a source within one Aidoku library. It can hold a name the person typed and can
+     * mean another source on another device. It never equals a numbered ID.
+     */
+    data class Scoped(val text: String) : ImportedSourceKey {
+        override val exactText: String get() = text
     }
 }
 
@@ -66,3 +79,9 @@ fun chapterNumberText(number: Float): String? {
     }
     return null
 }
+
+/**
+ * Whether the library can store [text] from a backup as a key. Some databases cut text at a NUL character,
+ * so two keys could become one. The backup decoders already refuse half of a surrogate pair.
+ */
+fun isUsableIdentity(text: String): Boolean = text.isNotBlank() && '\u0000' !in text

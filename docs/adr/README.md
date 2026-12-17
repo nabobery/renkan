@@ -20,5 +20,6 @@ Architecture decision records capture durable technical choices and their conseq
 | [0014](./0014-still-webp-pages.md) | Still WebP pages, checked as a stream and decoded with their memory reserved |
 | [0015](./0015-website-sources.md) | Website sources, with each site approved and signing in on its own page |
 | [0016](./0016-offline-android-backup-decoding.md) | Mihon, Komikku and early Tachiyomi-style backups decoded offline, with losses and repeated identities reported |
+| [0017](./0017-offline-aidoku-backup-decoding.md) | Aidoku backups decoded offline, with everything withheld that a lock may have hidden |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.

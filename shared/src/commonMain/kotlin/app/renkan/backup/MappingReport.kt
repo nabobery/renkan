@@ -1,6 +1,12 @@
 package app.renkan.backup
 
-enum class BackupGroup { Backup, Series, Chapters, History, Trackers, Categories, Sources, SavedSearches, Feeds, MergedSeries, Settings, ExtensionStores }
+enum class BackupGroup {
+    Backup, Series, Chapters, History, Trackers, Categories, Sources, SavedSearches, Feeds, MergedSeries, Settings, ExtensionStores,
+
+    /** Aidoku's details of a title, apart from its [Library] membership. */
+    Manga,
+    Library, ReadingSessions, Updates, Vocabulary, SourceLists,
+}
 
 enum class LossReason {
     /** The layout does not define the field. */
@@ -56,6 +62,28 @@ enum class BlockReason {
 
     /** Filed under a category the backup does not hold, which may have been hidden. */
     MissingCategory,
+
+    /** A key the record needs is none the library can store, as [isUsableIdentity] tells. */
+    InvalidIdentity,
+
+    /** Not a category but a search the person saved, which is only counted. */
+    SavedFilter,
+    SameChapterKey,
+    SameHistoryKey,
+
+    /** Last-read record of a chapter the backup holds more than once. */
+    AmbiguousChapter,
+
+    /** Hidden in Aidoku, or not proved to be visible there. */
+    LibraryLocked,
+
+    /** Aidoku hides a category the backup does not tell apart, so any title may belong to it. */
+    UnmatchedLock,
+
+    /** The backup does not say whether the library was locked. Applies beside the other reasons. */
+    LibraryLockUnknown,
+    HistoryLocked,
+    HistoryLockUnknown,
 }
 
 /**

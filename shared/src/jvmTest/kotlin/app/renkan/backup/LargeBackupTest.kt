@@ -12,33 +12,41 @@ import kotlin.test.assertIs
 import kotlin.test.assertTrue
 import kotlin.time.measureTimedValue
 
+private val heapPools = ManagementFactory.getMemoryPoolMXBeans().filter { it.type == MemoryType.HEAP }
+
+private fun liveHeap(): Long {
+    repeat(3) { System.gc() }
+    return Runtime.getRuntime().run { totalMemory() - freeMemory() }
+}
+
+/** Writes a file, decodes it and prints what that cost. Fails if the result holds [maxHeld] bytes or more. */
+internal suspend fun decodeMeasured(name: String, maxHeld: Long, write: (OutputStream) -> Unit, decode: suspend (File) -> BackupDecoding): BackupDecoding {
+    val file = File.createTempFile("large", ".backup")
+    try {
+        file.outputStream().buffered().use(write)
+        val before = liveHeap()
+        heapPools.forEach { it.resetPeakUsage() }
+        val (result, elapsed) = measureTimedValue { decode(file) }
+        val peak = heapPools.sumOf { it.peakUsage.used } - before
+        val held = liveHeap() - before
+        println("Large backup, $name: ${file.length()} bytes, $elapsed, $held bytes held, at most $peak in use with garbage")
+        assertTrue(held < maxHeld, "$held bytes held")
+        return result
+    } finally {
+        file.delete()
+    }
+}
+
 /** Decodes generated files close to the default limits and prints what they cost. Times are never asserted. */
 class LargeBackupTest {
 
     private val limits = BackupLimits()
-    private val heapPools = ManagementFactory.getMemoryPoolMXBeans().filter { it.type == MemoryType.HEAP }
-
-    private fun liveHeap(): Long {
-        repeat(3) { System.gc() }
-        return Runtime.getRuntime().run { totalMemory() - freeMemory() }
-    }
 
     private suspend fun measured(name: String, maxHeld: Long, write: (OutputStream) -> Unit): ImportSnapshot {
-        val file = File.createTempFile("large", ".tachibk")
-        try {
-            GZIPOutputStream(file.outputStream()).use(write)
-            val before = liveHeap()
-            heapPools.forEach { it.resetPeakUsage() }
-            val (result, elapsed) = measureTimedValue { CompressedBackup().decode { file.inputStream() } }
-            val peak = heapPools.sumOf { it.peakUsage.used } - before
-            val snapshot = assertIs<BackupDecoding.Decoded>(result).snapshot
-            val held = liveHeap() - before
-            println("Large backup, $name: ${file.length()} bytes, ${snapshot.series.size} series, ${snapshot.series.sumOf { it.chapters.size }} chapters, $elapsed, $held bytes held, at most $peak in use with garbage")
-            assertTrue(held < maxHeld, "$held bytes held")
-            return snapshot
-        } finally {
-            file.delete()
-        }
+        val result = decodeMeasured(name, maxHeld, { out -> GZIPOutputStream(out).use(write) }) { file -> CompressedBackup().decode { file.inputStream() } }
+        val snapshot = assertIs<BackupDecoding.Decoded>(result).snapshot
+        println("$name: ${snapshot.series.size} series, ${snapshot.series.sumOf { it.chapters.size }} chapters")
+        return snapshot
     }
 
     @Test

@@ -113,7 +113,7 @@ listOf("renkan.catalogIndex", "renkan.catalogSourceIds").forEach { property ->
 
 // Local copies of backups and the list naming them, replayed by PinnedBackupsTest. Each property is
 // passed on by itself, so the test can refuse one without the other.
-val backupReplay = listOf("renkan.backupDirectory", "renkan.backupList")
+val backupReplay = listOf("renkan.backupDirectory", "renkan.backupList", "renkan.aidokuBackupList")
     .mapNotNull { property -> providers.gradleProperty(property).orNull?.let { property to it } }
 if (backupReplay.isNotEmpty()) {
     tasks.withType<Test>().configureEach {

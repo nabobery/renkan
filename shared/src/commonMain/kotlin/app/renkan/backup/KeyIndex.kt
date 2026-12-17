@@ -38,10 +38,9 @@ internal class KeyIndex<T, K>(private val records: List<T>, private val order: C
     }
 }
 
-internal val sourceKeyOrder: Comparator<ImportedSourceKey> = compareBy {
-    when (it) {
-        is ImportedSourceKey.Numbered -> it.id.value
-    }
-}
+/** Numbered sources by their ID, then scoped ones by their text. */
+internal val sourceKeyOrder: Comparator<ImportedSourceKey> = compareBy<ImportedSourceKey, Long?>(nullsLast()) {
+    (it as? ImportedSourceKey.Numbered)?.id?.value
+}.thenBy { (it as? ImportedSourceKey.Scoped)?.text }
 
 internal val seriesKeyOrder: Comparator<ImportedSeriesKey> = compareBy<ImportedSeriesKey, ImportedSourceKey>(sourceKeyOrder) { it.source }.thenBy { it.key }
