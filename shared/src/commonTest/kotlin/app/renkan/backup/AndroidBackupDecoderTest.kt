@@ -394,27 +394,28 @@ class AndroidBackupDecoderTest {
         assertEquals(decode(bytes), decode(bytes, step = 5))
     }
 
-    /** Their fields start at 0, which is refused everywhere a record is read. */
+    /** Their fields start at 0, which is refused in every other record. */
     @Test
-    fun recordsOfOlderFormatsAreNamedWhateverElseIsUnknown() = decoding {
+    fun earlyRecordsAreReadWhateverElseIsUnknown() = decoding {
         val older: Fields = { key(0, 2); rawVarint(1); raw('x'.code); varint(1, 5) }
-        val losses = decoded {
+        val snapshot = decoded {
             repeat(100) { varint(1_000 + it, 1) }
             repeat(2) { message(100, older) }
             series(1, "s") {
                 repeat(100) { varint(1_000 + it, 1) }
                 repeat(3) { message(102, older) }
             }
-        }.report.losses
-        assertTrue(BackupLoss(BackupGroup.Backup, "100", LossReason.OlderFormat, 2) in losses, "$losses")
-        assertTrue(BackupLoss(BackupGroup.Series, "102", LossReason.OlderFormat, 3) in losses, "$losses")
+        }.snapshot
+        assertTrue(snapshot.hasEarlyRecords)
+        assertEquals(List(2) { ImportedSource(numbered(5), "x") }, snapshot.sources)
+        assertEquals(List(3) { ImportedHistory("x", ImportedTime(5, TimeUnit.EpochMilliseconds), Stated(0, false)) }, snapshot.series.single().history)
         assertEquals(BackupProblem.InvalidFieldNumber("series"), problem(proto { message(1, older) }))
         assertEquals(BackupProblem.InvalidFieldNumber("source"), problem(proto { message(101, older) }))
     }
 
     /** One related app writes a description and a genre under series field 803, so neither can be told. */
     @Test
-    fun numbersWithoutAnOlderRecordOrOneMeaningStayUnrecognised() = decoding {
+    fun numbersWithoutAnEarlyRecordOrOneMeaningAreOnlyCounted() = decoding {
         val result = decoded {
             varint(100, 1)
             series(1, "s") { varint(102, 1); text(803, "one"); text(803, "two") }
@@ -423,7 +424,7 @@ class AndroidBackupDecoderTest {
             listOf(
                 BackupLoss(BackupGroup.Backup, "100", LossReason.Unrecognised, 1),
                 BackupLoss(BackupGroup.Series, "102", LossReason.Unrecognised, 1),
-                BackupLoss(BackupGroup.Series, "803", LossReason.Unrecognised, 2),
+                BackupLoss(BackupGroup.Series, "803", LossReason.AmbiguousMeaning, 2),
             ),
             result.report.losses,
         )

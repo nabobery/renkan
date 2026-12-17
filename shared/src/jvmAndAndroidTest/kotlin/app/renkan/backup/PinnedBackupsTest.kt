@@ -23,6 +23,7 @@ class PinnedBackupsTest {
         "mihon-seed", "mihon-seed-again", "komikku-seed", "komikku-seed-again", "instances", "cut",
         "mihon-clean", "mihon-instances", "mihon-later", "mihon-replay",
         "komikku-clean", "komikku-instances", "komikku-later", "komikku-replay",
+        "early-on", "early-off", "early-again",
     )
 
     private fun supplied(): Map<String, ByteArray>? {
@@ -43,7 +44,7 @@ class PinnedBackupsTest {
             Backup(role, digest, bytes)
         }
         assertEquals(roles.sorted(), backups.map { it.role }.sorted())
-        val digests = backups.filter { it.role != "mihon-seed-again" }.map { it.digest }
+        val digests = backups.filter { it.role !in setOf("mihon-seed-again", "early-again") }.map { it.digest }
         assertEquals(digests.distinct(), digests, "One backup has two roles")
         return backups.associate { it.role to it.bytes }
     }
@@ -54,7 +55,8 @@ class PinnedBackupsTest {
         val result = assertIs<BackupDecoding.Decoded>(read(getValue(role), app), role)
         assertEquals(emptyList(), result.report.ambiguities, role)
         assertEquals(BlockedRecords(emptyMap(), emptyMap(), emptyMap(), emptySet()), result.report.blocked, role)
-        assertTrue(result.report.losses.none { it.reason == LossReason.Unrecognised || it.reason == LossReason.OlderFormat }, "$role: ${result.report.losses}")
+        assertTrue(result.report.losses.none { it.reason == LossReason.Unrecognised || it.reason == LossReason.AmbiguousMeaning }, "$role: ${result.report.losses}")
+        assertEquals(role.startsWith("early"), result.snapshot.hasEarlyRecords, role)
         return result.snapshot
     }
 
@@ -76,8 +78,8 @@ class PinnedBackupsTest {
             val unnamed = read(bytes)
             when (role) {
                 "cut" -> AndroidBackupApp.entries.plus(null).forEach { assertEquals(BackupDecoding.Refused(BackupProblem.CompressedTruncated), read(bytes, it)) }
-                in asks -> assertEquals(BackupDecoding.SourceAppNeeded(setOf(AppEvidence.SyncFields)), unnamed, role)
-                "instances" -> assertEquals(null, assertIs<BackupDecoding.Decoded>(unnamed).snapshot.app)
+                in asks -> assertEquals(BackupDecoding.SourceAppNeeded(setOf(AppEvidence.SyncFields), setOf(Mihon, Komikku)), unnamed, role)
+                "instances", "early-on", "early-off", "early-again" -> assertEquals(null, assertIs<BackupDecoding.Decoded>(unnamed).snapshot.app)
                 else -> assertEquals(if (role.startsWith("mihon")) Mihon else Komikku, assertIs<BackupDecoding.Decoded>(unnamed, role).snapshot.app, role)
             }
             counts[role.substringAfter('-', "")]?.let { (series, chapters) ->
@@ -171,5 +173,55 @@ class PinnedBackupsTest {
         assertEquals(setOf(42f), snapshot.all().map { it.second.number.value }.toSet())
         assertTrue(snapshot.all().all { it.second.isRead.isWritten && it.second.isBookmarked.isWritten })
         assertEquals(3, snapshot.sourceLabels().count { it.origin == SourceLabel.Origin.Backup })
+    }
+
+    /** An early app exported one library with its history, without it, and with it again. */
+    @Test
+    fun earlyExportsKeepLabelsAndReadingStateAndLoseOnlyHistory() = decoding {
+        val backups = supplied() ?: return@decoding
+        assertTrue(backups.getValue("early-on").contentEquals(backups.getValue("early-again")))
+        val on = backups.snapshot("early-on")
+        val off = backups.snapshot("early-off")
+        assertEquals(on, backups.snapshot("early-again"))
+        assertEquals(on.copy(series = on.series.map { it.copy(history = emptyList()) }), off)
+        for (role in listOf("early-on", "early-off")) {
+            val report = assertIs<BackupDecoding.Decoded>(read(backups.getValue(role)), role).report
+            assertEquals(listOf(BackupLoss(BackupGroup.Series, "cover", LossReason.NotImported, 2)), report.losses, role)
+            assertEquals(emptyList(), report.unusedFields, role)
+        }
+
+        assertTrue(on.hasEarlyRecords)
+        assertEquals(null, on.app)
+        assertEquals(listOf(ImportedSource(numbered(0), "Local source")), on.sources)
+        assertEquals(listOf("Fixture Reading" to Stated(0L, false), "Fixture Hidden" to Stated(1L, true)), on.categories.map { it.name to it.order })
+        assertTrue(on.categories.none { it.isHidden.isWritten })
+
+        val (collector, standard) = on.series
+        assertEquals(listOf("Renkan Fixture Seed - Collector Edition", "Renkan Fixture Seed - Standard Edition"), on.series.map { it.title.value })
+        assertEquals(listOf(listOf(1L), listOf(0L)), on.series.map { it.categoryOrders })
+        for (series in on.series) {
+            assertEquals(seriesKey(0, series.title.value), series.key)
+            assertEquals(Stated(true, false), series.isInLibrary)
+            assertEquals(null, series.coverAddress)
+            assertEquals(listOf<String?>("", "", ""), listOf(series.artist, series.author, series.description))
+            assertEquals(listOf(""), series.genres)
+            assertEquals(series.chapters.indices.map { it.toLong() }, series.chapters.map { it.order.value })
+            assertTrue(series.chapters.all { it.key == "${series.key.key}/${it.name}.cbz" && it.translation == "" })
+        }
+        assertEquals(listOf("Ch. 43" to 43f, "Ch. 42" to 42f, "Ch. 41" to 41f), collector.chapters.map { it.name to it.number.value })
+        assertEquals(
+            listOf("Ch. 43" to 43f, "Ch. 42.5 - Extra" to 42.5f, "Ch. 42 - Translation B" to 42f, "Ch. 42 - Translation A" to 42f, "Ch. 41" to 41f),
+            standard.chapters.map { it.name to it.number.value },
+        )
+        assertEquals(listOf("Ch. 42 - Translation A"), on.all().filter { it.second.isRead.value }.map { it.second.name })
+        assertTrue(on.all().none { it.second.isBookmarked.isWritten })
+
+        val partlyRead = on.all().single { it.second.lastPage.isWritten }.second
+        assertEquals(page(1), partlyRead.lastPage)
+        val history = on.series.flatMap { it.history }.single()
+        assertEquals(listOf(history), collector.history)
+        assertEquals(collector.chapters[1].key to partlyRead.key, partlyRead.key to history.chapterKey)
+        assertEquals(Stated(0L, false), history.durationMilliseconds)
+        assertTrue(checkNotNull(history.lastReadAt.epochMilliseconds) - checkNotNull(collector.addedAt.value.epochMilliseconds) in 1..3_600_000)
     }
 }

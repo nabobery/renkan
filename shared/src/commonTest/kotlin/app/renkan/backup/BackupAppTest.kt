@@ -60,10 +60,10 @@ class BackupAppTest {
     @Test
     fun syncFieldsAloneNeedTheAppBecauseOlderMihonVersionsWroteThem() = decoding {
         syncFields.forEach { fields ->
-            assertEquals(BackupDecoding.SourceAppNeeded(setOf(SyncFields)), decode(proto(fields)))
+            assertEquals(BackupDecoding.SourceAppNeeded(setOf(SyncFields), setOf(Mihon, Komikku)), decode(proto(fields)))
             assertEquals(Mihon, app(Mihon, fields))
             assertEquals(Komikku, app(Komikku, fields))
-            assertEquals(BackupDecoding.SourceAppNeeded(setOf(MihonNextUpdate, SyncFields)), decode(proto { both(nextUpdate, fields) }))
+            assertEquals(BackupDecoding.SourceAppNeeded(setOf(MihonNextUpdate, SyncFields), setOf(Mihon, Komikku)), decode(proto { both(nextUpdate, fields) }))
         }
     }
 

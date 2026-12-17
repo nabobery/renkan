@@ -35,8 +35,11 @@ fun interface BackupInput {
 sealed interface BackupDecoding {
     data class Decoded(val snapshot: ImportSnapshot, val report: MappingReport) : BackupDecoding
 
-    /** The known apps read some of the fields differently. Decode again with the app the person names. */
-    data class SourceAppNeeded(val evidence: Set<AppEvidence>) : BackupDecoding
+    /**
+     * The known apps read some of the fields differently. Decode again with the app the person names.
+     * [choices] are the apps this file can be decoded as, so offer no other.
+     */
+    data class SourceAppNeeded(val evidence: Set<AppEvidence>, val choices: Set<AndroidBackupApp>) : BackupDecoding
 
     /** Nothing from a refused backup is usable. */
     data class Refused(val problem: BackupProblem) : BackupDecoding

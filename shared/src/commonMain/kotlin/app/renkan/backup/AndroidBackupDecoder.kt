@@ -19,6 +19,10 @@ import kotlinx.coroutines.ensureActive
  * naming Mihon for such a file is refused. The sync fields older Mihon versions also wrote need the
  * person to name the app.
  *
+ * Also reads the source labels and history of early Tachiyomi backups. Early apps used many of Komikku's
+ * field numbers, so beside such a record those fields name no app. If that file also has sync fields, the
+ * person is asked although Komikku's layout is the only choice.
+ *
  * Cancellation and the input's own read failures are thrown, never reported as a refused backup. The
  * caller reserves memory, closes the input and runs this away from the UI thread.
  */
@@ -35,11 +39,14 @@ class AndroidBackupDecoder(private val limits: BackupLimits = BackupLimits()) {
             val records = AndroidRecords(BackupWireReader(input, limits, context), limits)
             records.read()
             val evidence = records.evidence
+            val hasKomikkuFields = AppEvidence.KomikkuFields in evidence
+            val choices = if (hasKomikkuFields) setOf(Komikku) else AndroidBackupApp.entries.toSet()
+            if (sourceApp != null && sourceApp !in choices) reject(BackupProblem.AppContradicted)
             val app = when {
-                AppEvidence.KomikkuFields in evidence -> if (sourceApp == Mihon) reject(BackupProblem.AppContradicted) else Komikku
                 sourceApp != null -> sourceApp
-                AppEvidence.SyncFields in evidence -> return SourceAppNeeded(evidence)
-                AppEvidence.MihonNextUpdate in evidence -> Mihon
+                hasKomikkuFields && !records.hasEarlyRecords -> Komikku
+                AppEvidence.SyncFields in evidence -> return SourceAppNeeded(evidence, choices)
+                AppEvidence.MihonNextUpdate in evidence && !records.hasEarlyRecords -> Mihon
                 else -> null
             }
             val snapshot = records.snapshot(app)
@@ -61,6 +68,8 @@ private class AndroidRecords(private val reader: BackupWireReader, private val l
     val losses = LossCounter()
     private var hasKnownField = false
     private var hasKomikkuFields = false
+    var hasEarlyRecords = false
+        private set
 
     /** Uses of the fields the two apps treat differently. */
     private var seriesChangedAt = 0
@@ -76,7 +85,7 @@ private class AndroidRecords(private val reader: BackupWireReader, private val l
             if (seriesChangedAt + seriesVersion + chapterChangedAt + chapterVersion > 0) add(AppEvidence.SyncFields)
         }
 
-    fun snapshot(app: AndroidBackupApp?) = ImportSnapshot(app, series, categories, sources, savedSearches, feeds)
+    fun snapshot(app: AndroidBackupApp?) = ImportSnapshot(app, hasEarlyRecords, series, categories, sources, savedSearches, feeds)
 
     /** Kept in the snapshot, but not used by [app]. */
     fun unusedFields(app: AndroidBackupApp?): List<UnusedField> = when (app) {
@@ -101,7 +110,7 @@ private class AndroidRecords(private val reader: BackupWireReader, private val l
                     series.add(series())
                 }
                 2 -> categories.add(category())
-                101 -> sources.add(source())
+                101 -> sources.add(source(isEarly = false))
                 104 -> leaveOut(BackupGroup.Settings, "app")
                 105 -> leaveOut(BackupGroup.Settings, "sources")
                 106 -> leaveOut(BackupGroup.ExtensionStores, "stores")
@@ -115,7 +124,7 @@ private class AndroidRecords(private val reader: BackupWireReader, private val l
                 }
                 else -> {
                     isKnown = false
-                    skipOlderOrUnknown(BackupGroup.Backup, OLDER_SOURCES)
+                    if (isEarlyRecord(EARLY_SOURCES)) sources.add(source(isEarly = true)) else skipUnknown(BackupGroup.Backup)
                 }
             }
             hasKnownField = hasKnownField || isKnown
@@ -134,11 +143,17 @@ private class AndroidRecords(private val reader: BackupWireReader, private val l
         reader.skip()
     }
 
-    /** Names the record [older] of an older format, which a file with many unknown fields can't hide. */
-    private fun skipOlderOrUnknown(group: BackupGroup, older: Int) {
-        if (reader.field != older || !reader.isRecord) return skipUnknown(group)
-        losses.add(group, older.toString(), LossReason.OlderFormat)
-        reader.skip()
+    private fun isEarlyRecord(number: Int): Boolean {
+        val isEarly = reader.field == number && reader.isRecord
+        if (isEarly) hasEarlyRecords = true
+        return isEarly
+    }
+
+    private fun cover(field: String): String? {
+        val address = reader.text()
+        if (isWebAddress(address)) return address
+        if (address.isNotBlank()) losses.add(BackupGroup.Series, field, LossReason.NotImported)
+        return null
     }
 
     private fun <T> stated(value: T, field: Int) = Stated(value, reader.has(field))
@@ -149,17 +164,19 @@ private class AndroidRecords(private val reader: BackupWireReader, private val l
 
     private fun sourceKey(id: Long): ImportedSourceKey = ImportedSourceKey.Numbered(SourceId(id))
 
-    private fun source(): ImportedSource = reader.message("source") {
+    /** Early apps numbered the fields of sources and history from 0. */
+    private fun source(isEarly: Boolean): ImportedSource = reader.message("source", allowsFieldZero = isEarly) {
+        val first = if (isEarly) 0 else 1
         var name = ""
         var id = 0L
         while (reader.next()) {
             when (reader.field) {
-                1 -> name = reader.text()
-                2 -> id = reader.int64()
+                first -> name = reader.text()
+                first + 1 -> id = reader.int64()
                 else -> skipUnknown(BackupGroup.Sources)
             }
         }
-        reader.require(2)
+        reader.require(first + 1)
         if (name.isBlank()) losses.add(BackupGroup.Sources, "name", LossReason.MissingLabel)
         ImportedSource(sourceKey(id), name.takeUnless { it.isBlank() })
     }
@@ -269,7 +286,7 @@ private class AndroidRecords(private val reader: BackupWireReader, private val l
                 6 -> description = reader.text()
                 7 -> reader.addTextTo(genres)
                 8 -> status = reader.int32()
-                9 -> coverAddress = reader.text()
+                9 -> coverAddress = cover("cover")
                 13 -> addedAt = reader.int64()
                 14 -> legacyViewer = reader.int32()
                 16 -> chapters.add(chapter())
@@ -278,7 +295,7 @@ private class AndroidRecords(private val reader: BackupWireReader, private val l
                 100 -> isInLibrary = reader.bool()
                 101 -> chapterFlags = reader.int32()
                 103 -> viewerFlags = reader.int32()
-                104 -> history.add(history())
+                104 -> history.add(history(isEarly = false))
                 105 -> updateStrategy = reader.int32()
                 106 -> {
                     changedAt = reader.int64()
@@ -303,13 +320,17 @@ private class AndroidRecords(private val reader: BackupWireReader, private val l
                     leaveOut(BackupGroup.Series, "galleryMetadata")
                 }
                 602 -> customStatus = reader.int32()
-                603 -> customCoverAddress = reader.text()
+                603 -> customCoverAddress = cover("customCover")
                 800 -> customTitle = reader.text()
                 801 -> customArtist = reader.text()
                 802 -> customAuthor = reader.text()
+                803 -> {
+                    losses.add(BackupGroup.Series, "803", LossReason.AmbiguousMeaning)
+                    reader.skip()
+                }
                 804 -> customDescription = reader.text()
                 805 -> reader.addTextTo(customGenres)
-                else -> skipOlderOrUnknown(BackupGroup.Series, OLDER_HISTORY)
+                else -> if (isEarlyRecord(EARLY_HISTORY)) history.add(history(isEarly = true)) else skipUnknown(BackupGroup.Series)
             }
             if (field in 600..603 || field in 800..805 && field != 803) hasKomikkuFields = true
         }
@@ -412,19 +433,20 @@ private class AndroidRecords(private val reader: BackupWireReader, private val l
         ImportedChapter(key, name, translation, lastPage, fetchedAt, uploadedAt, number, order, changedAt, version, flags, written)
     }
 
-    private fun history(): ImportedHistory = reader.message("history") {
+    private fun history(isEarly: Boolean): ImportedHistory = reader.message("history", allowsFieldZero = isEarly) {
+        val first = if (isEarly) 0 else 1
         var key = ""
         var lastRead = 0L
         var duration = 0L
         while (reader.next()) {
             when (reader.field) {
-                1 -> key = reader.text()
-                2 -> lastRead = reader.int64()
-                3 -> duration = reader.int64()
+                first -> key = reader.text()
+                first + 1 -> lastRead = reader.int64()
+                3 -> if (isEarly) skipUnknown(BackupGroup.History) else duration = reader.int64()
                 else -> skipUnknown(BackupGroup.History)
             }
         }
-        reader.require(1, 2)
+        reader.require(first, first + 1)
         if (lastRead == 0L) losses.add(BackupGroup.History, "lastRead", LossReason.UnknownTime)
         ImportedHistory(key, milliseconds(lastRead), stated(duration, 3))
     }
@@ -495,7 +517,7 @@ private class AndroidRecords(private val reader: BackupWireReader, private val l
     }
 
     private companion object {
-        const val OLDER_SOURCES = 100
-        const val OLDER_HISTORY = 102
+        const val EARLY_SOURCES = 100
+        const val EARLY_HISTORY = 102
     }
 }

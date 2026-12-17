@@ -17,8 +17,16 @@ enum class AndroidBackupApp {
  * refer to these lists. They describe this file only and are no identity.
  */
 data class ImportSnapshot(
-    /** Null when the file holds nothing the known apps read differently. */
+    /**
+     * Null when the file doesn't tell. It may still hold fields only one app uses, so follow
+     * [ImportedCategory.isHidden] and [ImportedSeries.mergedSeries] whatever this is.
+     */
     val app: AndroidBackupApp?,
+    /**
+     * Whether the file has source labels or history in the form that early versions of Tachiyomi and its
+     * forks wrote. It tells the form and not the writer.
+     */
+    val hasEarlyRecords: Boolean,
     val series: List<ImportedSeries>,
     val categories: List<ImportedCategory>,
     val sources: List<ImportedSource>,
@@ -47,6 +55,10 @@ data class ImportedSeries(
     val description: String?,
     val genres: List<String>,
     val status: Stated<Int>,
+    /**
+     * An HTTP or HTTPS address exactly as stored, or null. It can hold a token, so treat it as private:
+     * don't log, show, store or export it. It permits no request.
+     */
     val coverAddress: String?,
     /** Library membership in the other app. It says nothing about Renkan's star. */
     val isInLibrary: Stated<Boolean>,
@@ -155,6 +167,7 @@ data class ImportedCustomDetails(
     val description: String?,
     val genres: List<String>,
     val status: Stated<Int>,
+    /** Like [ImportedSeries.coverAddress]. */
     val coverAddress: String?,
 )
 
