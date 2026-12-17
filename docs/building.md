@@ -36,6 +36,14 @@ Tests of the extension catalog decoder and source ID text live in `shared/src/co
 ./gradlew :shared:jvmTest :shared:testAndroidHostTest -Prenkan.catalogIndex=/path/to/index.pb -Prenkan.catalogSourceIds=/path/to/ids.json
 ```
 
+Tests of the Android backup decoder live in `shared/src/commonTest`, and tests of compressed backup files in `shared/src/jvmAndAndroidTest`. `LargeBackupTest` in `shared/src/jvmTest` decodes generated files close to the default limits and prints their size, time and memory. All of them write their own backups. `PinnedBackupsTest` also replays 14 files that Mihon 0.21.3 and Komikku 1.14.2 exported from generated content, when you have them. They are not published. Pass the directory they are in and a list with one `<SHA-256>  <role>  <path in the directory>` per line, with two spaces between the parts:
+
+```sh
+./gradlew :shared:jvmTest :shared:testAndroidHostTest -Prenkan.backupDirectory=/path/to/backups -Prenkan.backupList=/path/to/list.txt
+```
+
+The roles are `mihon-` and `komikku-` followed by `seed` for an export of the expanded library, `seed-again` for the export after restoring it, `clean` for a small library, `replay` for that library after an older backup was restored over it, `instances` for it with three sources that share a path, and `later` for another export of that. `instances` alone is the backup with the three sources, and `cut` is the start of it. Without both properties the test checks nothing and says so. With one of them, or with a missing or different file, it fails.
+
 Tests of repository addresses, redirects and the HTTP client live in `shared/src/jvmAndAndroidTest`. The HTTP tests talk to a small server on the test machine itself. Tests of repository storage and of sources and the editions added from them live in `shared/src/jvmAndIosTest`. Tests of refreshing live in `shared/src/jvmTest`, including some that stop a child JVM just before and just after it commits a catalog. No test contacts the internet. Tests of approving, trying and recovering extensions use a scripted trial, and tests of browsing and reading sources use a scripted source. What crosses the process boundary and the requests Renkan makes for a source are tested in `shared/src/jvmAndAndroidTest` and `shared/src/androidHostTest`.
 
 Tests in `shared/src/androidDeviceTest` need a connected device or emulator. They start code from the test's own package in the real isolated process, as a trial and as a source, use the device's key storage, and open the sign-in page on sites served by the test itself. Deleting what that page stored depends on the web view the device has, so say which version you tested: `adb shell dumpsys webviewupdate` names it. The tests passed with Android System WebView 133. `AndroidWebpTest` decodes pages with the device's own WebP decoder, which changes with the Android version, so run it on an old and a current one:

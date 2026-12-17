@@ -1,0 +1,85 @@
+package app.renkan.backup
+
+/**
+ * Bounds on one backup. Every length and count is checked against them before anything is allocated
+ * for it. The decoded result stays in memory. Generated files close to the defaults held 148 MB with
+ * 495,000 chapters and 134 MB of plain text on the desktop, and text in other scripts can take twice
+ * as much. The caller reserves memory before decoding and passes lower limits where it has less.
+ */
+data class BackupLimits(
+    val maxCompressedBytes: Long = 64L * 1024 * 1024,
+    val maxInflatedBytes: Long = 128L * 1024 * 1024,
+    /** Records and repeated values together. */
+    val maxRecords: Int = 500_000,
+    /** A decoded series takes far more memory than its shortest encoding. */
+    val maxSeries: Int = 50_000,
+    /** Encoded bytes of one series with everything it holds. */
+    val maxSeriesBytes: Int = 32 * 1024 * 1024,
+    /** UTF-8 bytes of one text. */
+    val maxTextBytes: Int = 256 * 1024,
+    /** Messages inside one another, counting the backup itself. */
+    val maxDepth: Int = 4,
+) {
+    init {
+        require(maxCompressedBytes > 0 && maxInflatedBytes > 0 && maxSeriesBytes > 0 && maxTextBytes > 0 && maxDepth > 0)
+        require(maxRecords >= 0 && maxSeries >= 0)
+    }
+}
+
+/** Inflated backup bytes. Whoever opened the underlying stream closes it. */
+fun interface BackupInput {
+    /** Reads 1 to [count] bytes into [into] from [offset], or returns -1 at the verified end. */
+    fun read(into: ByteArray, offset: Int, count: Int): Int
+}
+
+sealed interface BackupDecoding {
+    data class Decoded(val snapshot: ImportSnapshot, val report: MappingReport) : BackupDecoding
+
+    /** The known apps read some of the fields differently. Decode again with the app the person names. */
+    data class SourceAppNeeded(val evidence: Set<AppEvidence>) : BackupDecoding
+
+    /** Nothing from a refused backup is usable. */
+    data class Refused(val problem: BackupProblem) : BackupDecoding
+}
+
+enum class AppEvidence { KomikkuFields, MihonNextUpdate, SyncFields }
+
+/** Why a backup was refused. A [Record] problem names the kind of record and the field, never a value. */
+sealed interface BackupProblem {
+    data class CompressedTooLarge(val limit: Long) : BackupProblem
+    data object UnsupportedGzip : BackupProblem
+    data object CompressedTruncated : BackupProblem
+    data object CorruptCompressedData : BackupProblem
+    data object ChecksumMismatch : BackupProblem
+    data object SizeMismatch : BackupProblem
+    data object TrailingData : BackupProblem
+    data class InflatedTooLarge(val limit: Long) : BackupProblem
+
+    /** Starts like JSON, as the backups of older apps do. */
+    data object Json : BackupProblem
+
+    /** Empty, or without a single field a backup defines. */
+    data object NotABackup : BackupProblem
+
+    /** The file holds fields the named app would drop, which could show hidden categories. */
+    data object AppContradicted : BackupProblem
+    data class TooManyRecords(val limit: Int) : BackupProblem
+    data class TooManySeries(val limit: Int) : BackupProblem
+
+    sealed interface Record : BackupProblem {
+        val record: String
+    }
+
+    data class Truncated(override val record: String) : Record
+    data class VarintTooLong(override val record: String) : Record
+    data class InvalidFieldNumber(override val record: String) : Record
+    data class UnsupportedWireType(override val record: String, val field: Int, val wireType: Int) : Record
+    data class WrongWireType(override val record: String, val field: Int, val wireType: Int) : Record
+    data class RepeatedField(override val record: String, val field: Int) : Record
+    data class MissingField(override val record: String, val field: Int) : Record
+    data class InvalidText(override val record: String, val field: Int) : Record
+    data class InvalidValue(override val record: String, val field: Int) : Record
+    data class TextTooLong(override val record: String, val field: Int, val limit: Int) : Record
+    data class TooLarge(override val record: String, val limit: Int) : Record
+    data class TooDeep(override val record: String, val limit: Int) : Record
+}

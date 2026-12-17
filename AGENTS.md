@@ -6,8 +6,8 @@ Renkan is an offline-first manga reader built with Kotlin Multiplatform and Comp
 
 | Path | What it is | Rule |
 | --- | --- | --- |
-| `shared/src/commonMain` | Domain models, extension catalog decoding, searching across sources, SQLite storage, natural page ordering, image checks, layout and completion rules, Compose UI screens | Keep pure Kotlin and Compose Multiplatform. Put zero `java.*`, `android.*`, or Apple types here. |
-| `shared/src/jvmAndAndroidMain` | Local file access, ZIP and folder indexing, `LibraryController`, `ReaderSession`, shared resource budgets, extension repository fetching, source sessions and browsing | Shared JVM and Android I/O only. Keep Android `Context` and AWT or Swing out. |
+| `shared/src/commonMain` | Domain models, extension catalog and Android backup decoding, searching across sources, SQLite storage, natural page ordering, image checks, layout and completion rules, Compose UI screens | Keep pure Kotlin and Compose Multiplatform. Put zero `java.*`, `android.*`, or Apple types here. |
+| `shared/src/jvmAndAndroidMain` | Local file access, ZIP and folder indexing, `LibraryController`, `ReaderSession`, shared resource budgets, extension repository fetching, compressed backups, source sessions and browsing | Shared JVM and Android I/O only. Keep Android `Context` and AWT or Swing out. |
 | `shared/src/androidMain` | `AndroidPageImaging` (`BitmapRegionDecoder` + EXIF orientation), extension package inspection, the isolated process that runs extension code, the broker that makes its requests, the page to sign in on a website, source keys and cookies in the Android Keystore, and the library extensions are built against (`eu.kanade.tachiyomi`, `uy.kohesive.injekt`, `androidx.preference`) | Android-specific adapters only. |
 | `shared/src/jvmMain` | `PathDocuments`, `DesktopPageImaging` (ImageIO + Skia) | Desktop JVM adapters only. |
 | `shared/src/iosMain` | `RenkanViewController` (`ComposeUIViewController`) | Thin Apple UI bridge only. |
