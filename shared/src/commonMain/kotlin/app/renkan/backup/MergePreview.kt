@@ -12,6 +12,8 @@ internal data class MergePreview(
     /** Titles whose membership in the other app changed, which a merge leaves alone. */
     val membershipDifferences: Int,
     val detailDifferences: Int,
+    /** Sources that get a name. No record counts for them. */
+    val sourceNames: Int,
     /** Whether another collection shows some of these titles already. */
     val overlaps: Boolean,
     /** One page of the visible categories whose names the library has already. */
@@ -20,20 +22,51 @@ internal data class MergePreview(
     val categoryQuestions: Int,
     val categoryPage: Int,
     val page: MergePage,
+    /** False once the groups change, since what is offered and asked here was for the earlier ones. */
+    val isAnswerable: Boolean = true,
 )
 
-/** [isUnanswered] also when the name that was typed can't be used, whatever the reason. */
-internal data class CategoryQuestion(val category: Int, val name: String, val canReuse: Boolean, val isUnanswered: Boolean)
+/**
+ * [isUnanswered] also when the name that was typed can't be used, whatever the reason. Without [isChecked] it is still that
+ * of an earlier answer. [place] counts from 1 the questions
+ * on all pages that show the same [name], in the order of the file, and is null for a name that shows once.
+ */
+internal data class CategoryQuestion(val category: Int, val name: String, val canReuse: Boolean, val isUnanswered: Boolean, val place: Int? = null, val isChecked: Boolean = true)
 
 internal data class MergePage(val index: Int, val rows: List<MergeRow>, val visible: Int)
 
-/** [title] is the one shown here for a title the library has. [source] is null for the other device's own files. */
-internal data class MergeRow(val title: Int, val name: String?, val source: String?, val isKnown: Boolean, val offered: Set<TitleValue>)
+/**
+ * [name] is the one shown here for a title the library has, and [fileTitle] the file's own while that is [offered]. [source]
+ * is null for the other device's own files.
+ */
+internal data class MergeRow(
+    val title: Int,
+    val name: String?,
+    val source: String?,
+    val isKnown: Boolean,
+    val offered: Set<TitleValue>,
+    val fileTitle: String?,
+    val hasChapterOffers: Boolean,
+)
 
-/** A chapter for which something can be accepted by itself, named only by its number and translation. */
-internal data class ChapterOffer(val chapter: Int, val number: String?, val translation: String?, val claim: Boolean, val bookmark: Boolean, val history: Boolean)
+/**
+ * A chapter for which something can be accepted by itself, named only by its number and translation. [bookmark] is what
+ * the file says, so false takes a bookmark away. [claim] and [bookmark] are null when they aren't offered.
+ */
+internal data class ChapterOffer(
+    val chapter: Int,
+    val number: String?,
+    val translation: String?,
+    val claim: OfferedClaim?,
+    val bookmark: Boolean?,
+    val history: Boolean,
+)
 
-private const val QUESTION_ROWS = 20
+/** What the file says about reading a chapter. Null means that it says nothing, so that part stays. [page] counts from 0. */
+internal data class OfferedClaim(val isRead: Boolean?, val page: Long?)
+
+/** Category questions on one page. */
+internal const val QUESTION_ROWS = 20
 
 /** Titles and category questions turn their pages apart. A page beyond the last is the last one. */
 internal fun mergePreviewOf(plan: MergePlan, page: Int, categoryPage: Int = 0): MergePreview {
@@ -44,15 +77,17 @@ internal fun mergePreviewOf(plan: MergePlan, page: Int, categoryPage: Int = 0): 
     val rows = listed.drop(shown * TitlePage.ROWS).take(TitlePage.ROWS).map { position ->
         val series = contents.snapshot.series[position]
         val match = facts.titles[position] as? TitleMatch.Open
+        val fileTitle = series.title.value.takeUnless { '\u0000' in it }?.trim()?.ifEmpty { null }?.shortened()
+        val offered = TitleValue.entries.filterTo(LinkedHashSet()) { plan.isOffered(MergeItem.Title(position, it)) }
         MergeRow(
-            position, (match?.shownTitle ?: series.title.value.takeUnless { '\u0000' in it }?.trim()?.ifEmpty { null })?.shortened(), facts.sourceName(position),
-            isKnown = match != null, offered = TitleValue.entries.filterTo(LinkedHashSet()) { plan.isOffered(MergeItem.Title(position, it)) },
+            position, if (match == null) fileTitle else match.shownTitle.shortened(), facts.sourceName(position), isKnown = match != null, offered,
+            fileTitle = fileTitle.takeIf { TitleValue.Title in offered }, hasChapterOffers = match != null && offersOf(plan, position, match).any(),
         )
     }
-    val questions = plan.categoryQuestions()
+    val questions = plan.categoryQuestions().withPlaces()
     val asked = categoryPage.coerceIn(0, maxOf(0, (questions.size - 1) / QUESTION_ROWS))
     return MergePreview(
-        plan.choices.revision, plan.result, plan.counts, plan.hidden, plan.membershipDifferences, plan.detailDifferences, facts.overlaps,
+        plan.choices.revision, plan.result, plan.counts, plan.hidden, plan.membershipDifferences, plan.detailDifferences, plan.effects.count { it is MergeEffect.LabelSource }, facts.overlaps,
         questions.drop(asked * QUESTION_ROWS).take(QUESTION_ROWS), questions.size, asked, MergePage(shown, rows, listed.size),
     )
 }
@@ -63,16 +98,37 @@ internal fun chapterOffers(plan: MergePlan, title: Int, page: Int): Pair<List<Ch
     val match = plan.facts.titles.getOrNull(title) as? TitleMatch.Open ?: return emptyList<ChapterOffer>() to false
     val first = page.toLong() * TitlePage.ROWS
     if (first >= match.chapters.size) return emptyList<ChapterOffer>() to false
-    val found = match.chapters.asSequence().withIndex().mapNotNull { (position, chapter) ->
-        chapter ?: return@mapNotNull null
-        ChapterOffer(
-            position, chapter.shownNumber?.shortened(), chapter.shownTranslation?.shortened(),
-            claim = plan.isOffered(MergeItem.Claim(title, position)), bookmark = plan.isOffered(MergeItem.Bookmark(title, position)),
-            history = plan.isOffered(MergeItem.History(title, position)),
-        ).takeIf { it.claim || it.bookmark || it.history }
-    }.drop(first.toInt()).take(TitlePage.ROWS + 1).toList()
+    val found = offersOf(plan, title, match).drop(first.toInt()).take(TitlePage.ROWS + 1).toList()
     return found.take(TitlePage.ROWS) to (found.size > TitlePage.ROWS)
 }
+
+private fun offersOf(plan: MergePlan, title: Int, match: TitleMatch.Open): Sequence<ChapterOffer> =
+    match.chapters.asSequence().withIndex().mapNotNull { (position, chapter) ->
+        chapter ?: return@mapNotNull null
+        val incoming = plan.facts.contents.snapshot.series[title].chapters[position]
+        ChapterOffer(
+            position, chapter.shownNumber?.shortened(), chapter.shownTranslation?.shortened(),
+            claim = if (!plan.isOffered(MergeItem.Claim(title, position))) null else OfferedClaim(
+                incoming.isRead.value.takeIf { incoming.isRead.isWritten }, incoming.rawLastPage.takeIf { incoming.lastPage.isWritten },
+            ),
+            bookmark = incoming.isBookmarked.value.takeIf { plan.isOffered(MergeItem.Bookmark(title, position)) },
+            history = plan.isOffered(MergeItem.History(title, position)),
+        ).takeIf { it.claim != null || it.bookmark != null || it.history }
+    }
+
+private fun List<CategoryQuestion>.withPlaces(): List<CategoryQuestion> {
+    val alike = groupingBy { it.name }.eachCount()
+    val seen = HashMap<String, Int>()
+    return map { question ->
+        if (alike.getValue(question.name) == 1) return@map question
+        val place = (seen[question.name] ?: 0) + 1
+        seen[question.name] = place
+        question.copy(place = place)
+    }
+}
+
+/** What the other device's own files are called in place of a source. */
+internal const val DEVICE_FILES = "Files on the other device"
 
 /** What a screen may call a source. */
 internal sealed interface ShownSource {

@@ -1,5 +1,6 @@
 package app.renkan.backup
 
+import app.renkan.library.LibraryState
 import app.renkan.reader.ResourceBudget
 import java.nio.file.Path
 import kotlinx.coroutines.currentCoroutineContext
@@ -39,6 +40,24 @@ internal data class RestoreUsage(
     val projectedCharacters: Long = 0,
     val largestTitleCharacters: Long = 0,
 )
+
+/** Adds what the library holds in memory. */
+internal suspend fun RestoreUsage.beside(library: LibraryState): RestoreUsage {
+    val context = currentCoroutineContext()
+    var chapters = library.unlisted?.chapters?.size?.toLong() ?: 0L
+    for (list in listOf(library.editions, library.removed)) {
+        for (edition in list) {
+            context.ensureActive()
+            chapters = Math.addExact(chapters, edition.chapters.size.toLong())
+        }
+    }
+    return copy(
+        residentTitles = Math.addExact(Math.addExact(library.editions.size, library.removed.size), if (library.unlisted == null) 0 else 1),
+        residentChapters = chapters,
+        residentCategories = library.categories.size,
+        residentHistory = library.history.size,
+    )
+}
 
 internal data class RestoreSpace(val retained: Long, val scratch: Long) {
     init {

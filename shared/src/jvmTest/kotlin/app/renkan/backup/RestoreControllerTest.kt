@@ -37,7 +37,12 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
-internal class RestoreFixture(val path: String, val driver: RestoreDriver = RestoreDriver()) {
+internal class RestoreFixture(
+    val path: String,
+    val driver: RestoreDriver = RestoreDriver(),
+    val available: Long = 128L shl 20,
+    merge: MergePolicy? = null,
+) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val library = LibraryController(path, PathDocuments(), object : ChapterPicker {
         override suspend fun pickArchive() = error("Unexpected archive")
@@ -52,12 +57,11 @@ internal class RestoreFixture(val path: String, val driver: RestoreDriver = Rest
     var mapping: suspend () -> Unit = {}
     var maps = 0
     val usage = mutableListOf<RestoreUsage>()
-    val available = 128L shl 20
     val controller = RestoreController(library, directory, available, scope, RestoreCapacity { target, request ->
         check(target.database == Path.of(path) && target.staging == directory)
         usage.add(request)
         if (request.chapters > 50_000 || request.physicalBytes > 16L shl 20) null else probe(request)
-    }, afterAdmission = { afterAdmission() }, ids = { ids() }) { file, preview, limits ->
+    }, afterAdmission = { afterAdmission() }, ids = { ids() }, merge = merge) { file, preview, limits ->
         maps++
         mapping()
         check(file.limits === limits)

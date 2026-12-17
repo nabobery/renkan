@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. Extends the writing and recovery rules of [ADR 0019](./0019-imported-titles-without-pages.md) to libraries that have content. No screen offers a merge yet.
+Proposed. Extends the writing and recovery rules of [ADR 0019](./0019-imported-titles-without-pages.md) to libraries that have content. A screen to choose and compare exists, but no build turns it on and nothing can be confirmed there yet.
 
 ## Context
 
@@ -25,6 +25,15 @@ A comparison is made and confirmed before anything is written. Other saves can h
 - Never file a title again under a category that the person took it out of.
 - Fill missing reading claims together only where nothing was ever said about reading the chapter. A stored false, 0 or negative page counts as something said. Only an accepted single item replaces it.
 - When a title is in the right category already but the imported assignment is missing, store only the imported assignment. When the imported one exists and the person unfiled the title, leave both.
+
+**Choosing and comparing**
+
+- Compare only after the person chose where the file belongs. For a collection they also say that the file is from the same library, and whether it is from the same device. Nothing is chosen for them, since no backup names its account or profile.
+- Collections have no name, so show a number, the day of the first import and how many titles show now. The number follows the order of the first receipts. Read receipts in pages with a limit for each visit, and say how many collections weren't found. With more than 1,000 collections only a new one can be chosen.
+- Name a source of the file before the comparison only when a listed title of the file uses it. Give the number of the others.
+- A comparison belongs to one version of the listing. When the library changes, withhold it, the collections and every agreement at once, and compare again. The kinds of records chosen stay.
+- A change of the kinds of records ends the three agreements by number below, because their numbers can change with it. Show no numbers until the new ones are known. Until then accept no answer or single item either, since it would be one for the earlier kinds.
+- Reserve memory for each comparison beside the part that the decoded file holds, from the same budget. Release it when the comparison is refused, replaced or left. The first facts are gone before the next are read.
 
 **Agreeing to what stays hidden**
 
@@ -71,5 +80,7 @@ The names of hidden titles and categories are never shown, so a person agrees to
 A change in an unrelated part of a compared title can refuse a whole merge, also when a chapter is replaced in a title that gets new chapters. The person then has to compare again.
 
 The decoded file and two comparisons are in memory during the write, and other saves wait for it. Neither the memory nor the time has been measured, so merging stays unavailable until limits exist.
+
+The part that a decoded file holds grows with the memory there is. On a small heap it can take all of it, and then every comparison is refused. The shares have to be measured before a build turns merging on.
 
 A crash between the commit and its acknowledgement is safe only if recovery reads the receipt by the attempt's ID. The latest receipt doesn't prove that a certain attempt succeeded.

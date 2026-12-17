@@ -101,4 +101,20 @@ class ResourceBudgetTest {
         assertFalse(shown.release())
         assertEquals(0, budget.inUse)
     }
+
+    @Test
+    fun aSumBeyondTheLargestNumberDoesNotFit() = runBlocking {
+        val budget = ResourceBudget(Long.MAX_VALUE)
+        val held = assertNotNull(budget.tryReserve(5))
+        assertNull(budget.tryReserve(Long.MAX_VALUE))
+        val other = budget.reserve(5)
+        val waiting = async(start = CoroutineStart.UNDISPATCHED) { budget.reserve(Long.MAX_VALUE) }
+        assertTrue(budget.isContended)
+        other.release()
+        assertTrue(budget.isContended)
+        assertEquals(5, budget.inUse)
+        held.release()
+        withTimeout(5_000) { waiting.await() }.release()
+        assertEquals(0, budget.inUse)
+    }
 }

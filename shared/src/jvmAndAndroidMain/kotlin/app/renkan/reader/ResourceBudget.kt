@@ -42,7 +42,7 @@ class ResourceBudget(val capacity: Long) {
     fun tryReserve(amount: Long): Reservation? {
         require(amount >= 0) { "A reservation cannot be negative." }
         synchronized(lock) {
-            return if (waiters.isEmpty() && used + amount <= capacity) grant(amount) else null
+            return if (waiters.isEmpty() && amount <= capacity - used) grant(amount) else null
         }
     }
 
@@ -55,7 +55,7 @@ class ResourceBudget(val capacity: Long) {
         require(amount >= 0) { "A reservation cannot be negative." }
         if (amount > capacity) throw BudgetExceededException(amount, capacity)
         val waiter = synchronized(lock) {
-            if (waiters.isEmpty() && used + amount <= capacity) return grant(amount)
+            if (waiters.isEmpty() && amount <= capacity - used) return grant(amount)
             Waiter(amount, CompletableDeferred()).also(waiters::addLast)
         }
         try {
@@ -91,7 +91,7 @@ class ResourceBudget(val capacity: Long) {
     private fun serveWaiters() {
         while (true) {
             val next = waiters.firstOrNull() ?: return
-            if (used + next.amount > capacity) return
+            if (next.amount > capacity - used) return
             waiters.removeFirst()
             val reservation = grant(next.amount)
             next.reservation = reservation

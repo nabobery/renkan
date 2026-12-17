@@ -26,9 +26,11 @@ internal class RestoreFrame(
     val canReview: Boolean = false,
     val consent: Any? = null,
     val listingVersion: Long? = null,
+    val merge: MergeFrame? = null,
 )
 
 internal interface RestoreActions : BackupPreviews {
+    val merge: MergeActions
     fun review()
     fun confirm()
 }

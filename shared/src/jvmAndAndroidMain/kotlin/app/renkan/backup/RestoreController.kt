@@ -51,6 +51,7 @@ internal class RestoreController(
     private val capacity: RestoreCapacity,
     private val afterAdmission: () -> Unit = {},
     private val ids: () -> Pair<ImportAttemptId, ImportCollectionId> = { ImportAttemptId.random() to ImportCollectionId.random() },
+    private val merge: MergePolicy? = null,
     private val map: suspend (BackupContents, BackupPreview, BackupLimits) -> FreshRestore = ::freshRestoreOf,
 ) {
     private val limits = PreviewLimits.within(available)
@@ -65,6 +66,9 @@ internal class RestoreController(
     private val mutableStatus = MutableStateFlow<RestoreStatus>(RestoreStatus.Loading)
     val status = mutableStatus.asStateFlow()
     private var recovery: Job? = null
+
+    /** Only the running [Work] uses it, and each waits for the one before. */
+    private var directory: CollectionDirectory? = null
 
     private inner class Work(val job: Job) : PreviewWork {
         override suspend fun end() {
@@ -151,6 +155,7 @@ internal class RestoreController(
         var recorded: RestoreStatus? = null
         var finishing = false
         var version = -1L
+        var merge: MergeRun? = null
 
         fun publish(frame: RestoreFrame) = synchronized(lock) {
             if (session === this && !window.disposed) window.display(frame)
@@ -173,7 +178,7 @@ internal class RestoreController(
                 val active = session
                 if (replaced && active?.window === this && !active.finishing) detach(active) else {
                     val old = view.value
-                    display(RestoreFrame(old.state, old.step, old.revision, old.canReview, old.consent, old.listingVersion))
+                    display(RestoreFrame(old.state, old.step, old.revision, old.canReview, old.consent, old.listingVersion, old.merge))
                     null
                 }
             }
@@ -270,6 +275,26 @@ internal class RestoreController(
             override fun readAs(app: AndroidBackupApp) = owned { s ->
                 val asked = displayed.state as? BackupState.AppNeeded ?: return@owned
                 if (app in asked.choices) s.answer.complete(app)
+            }
+
+            override val merge: MergeActions = object : MergeActions {
+                private fun run(change: MergeRun.(MergeFrame) -> MergeFrame?) = owned { s ->
+                    val run = s.merge ?: return@owned
+                    val rows = library.state.value
+                    if (displayed.listingVersion != rows.listingVersion || !rows.loaded || !rows.categoriesCurrent) return@owned
+                    val next = run.change(displayed.merge ?: return@owned) ?: return@owned
+                    display(RestoreFrame(BackupState.Merging, revision = next.choices.revision, listingVersion = displayed.listingVersion, merge = next))
+                }
+
+                override fun answer(answers: MergeAnswers) = run { answer(it, answers) }
+                override fun showCollections(page: Int) = run { showCollections(it, page) }
+                override fun lookFurther() = run { lookFurther(it) }
+                override fun compare() = run { compare(it) }
+                override fun reconsider() = run { reconsider() }
+                override fun change(edit: MergeEdit) = run { change(it, edit) }
+                override fun showTitles(page: Int) = run { showTitles(it, page) }
+                override fun showCategories(page: Int) = run { showCategories(it, page) }
+                override fun showChapters(title: Int?, page: Int) = run { showChapters(it, title, page) }
             }
 
             override fun select(result: Int, group: PreviewGroup, selected: Boolean) = owned { s ->
@@ -438,22 +463,9 @@ internal class RestoreController(
     private suspend fun requireSpace(usage: RestoreUsage): RestoreSpace {
         val state = library.state.value
         if (!state.loaded || !state.categoriesCurrent) throw PreviewRefusal(PreviewProblem.Unavailable)
-        val context = currentCoroutineContext()
-        var chapters = state.unlisted?.chapters?.size?.toLong() ?: 0L
-        for (list in listOf(state.editions, state.removed)) {
-            for (edition in list) {
-                context.ensureActive()
-                chapters = Math.addExact(chapters, edition.chapters.size.toLong())
-            }
-        }
-        val request = usage.copy(
-            residentTitles = Math.addExact(Math.addExact(state.editions.size, state.removed.size), if (state.unlisted == null) 0 else 1),
-            residentChapters = chapters,
-            residentCategories = state.categories.size,
-            residentHistory = state.history.size,
-        )
-        val space = capacity.admit(target, request) ?: throw PreviewRefusal(PreviewProblem.NotEnoughMemory)
+        val space = capacity.admit(target, usage.beside(state))
         currentCoroutineContext().ensureActive()
+        if (space == null) throw PreviewRefusal(PreviewProblem.NotEnoughMemory)
         val latest = library.state.value
         if (state.listingVersion != latest.listingVersion || state.unlisted !== latest.unlisted) {
             throw PreviewRefusal(PreviewProblem.Unavailable)
@@ -471,6 +483,7 @@ internal class RestoreController(
         val file = picked.stage(staging, previewDecode(limits.backup), limits.backup, { s.publish(RestoreFrame(it)) }, s.answer::await) {
             leases.checkPreview(requireSpace(it))
         }
+        if (merge != null) mergeInto(s, file, leases, merge)
         val confirmation = awaitConfirmation(s, file, leases)
         val db = library.openDatabase()
         val reviewed = confirmation.reviewedImport
@@ -525,6 +538,19 @@ internal class RestoreController(
             reviewed.apply(db, rows)
         }
         return applied ?: throw PreviewRefusal(PreviewProblem.Unavailable)
+    }
+
+    /** Returns at once when the library is empty, and otherwise stays until the file is closed. It never writes. */
+    private suspend fun mergeInto(s: Session, file: StagedBackup, leases: RestoreLeases, policy: MergePolicy) {
+        val db = library.openDatabase()
+        if (db.read { it.imports.isFresh() }) return
+        val known = directory ?: CollectionDirectory(db).also { directory = it }
+        val run = MergeRun(file, policy, target, memory, library, db, known, lock, { leases.checkPreview(requireSpace(checkNotNull(file.usage))) }) { merge, version ->
+            val state = if (merge == null) BackupState.Working(PreviewStep.Reading) else BackupState.Merging
+            s.publish(RestoreFrame(state, revision = merge?.choices?.revision ?: 0, listingVersion = version, merge = merge))
+        }
+        synchronized(lock) { s.merge = run }
+        run.run()
     }
 
     private suspend fun awaitConfirmation(s: Session, file: StagedBackup, leases: RestoreLeases): Confirmation = coroutineScope {

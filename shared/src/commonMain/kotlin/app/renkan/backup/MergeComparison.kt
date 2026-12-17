@@ -68,6 +68,9 @@ internal suspend fun compareDestination(contents: BackupContents, scope: MergeSc
     }
 }
 
+/** The source that Android apps give to files on the device. */
+internal const val LOCAL_FILES = "0"
+
 /** The file's side, indexed before the transaction starts. It keeps no callback, so any later read can use it. */
 internal class IncomingRecords(val contents: BackupContents, val scope: MergeScope, ensureActive: () -> Unit) {
     private val series = contents.snapshot.series
@@ -186,10 +189,6 @@ internal class IncomingRecords(val contents: BackupContents, val scope: MergeSco
         val searches: Set<Int>,
         val overlaps: Boolean,
     ) : Outcome
-
-    private companion object {
-        const val LOCAL_FILES = "0"
-    }
 }
 
 private val ValidatedSearch.stored get() = StoredSearch(sourceKey, sourceWritten, name, query, filters)
@@ -607,8 +606,8 @@ internal class MergeFacts(val incoming: IncomingRecords, private val read: Incom
     /** Matched titles that one line on screen tells from every other matched one. */
     val distinctTitles: Set<Int> = run {
         val shown = titles.indices.filter { it !in privateTitles && titles[it] is TitleMatch.Open }
-        val order = compareBy<Pair<String, String?>> { it.first }.thenBy { it.second }
-        fun line(title: Int) = (titles[title] as TitleMatch.Open).shownTitle.shortened() to sourceName(title)
+        val order = compareBy<Pair<String, String>> { it.first }.thenBy { it.second }
+        fun line(title: Int) = (titles[title] as TitleMatch.Open).shownTitle.shortened() to (sourceName(title) ?: DEVICE_FILES)
         val index = KeyIndex(shown, order, ensureActive, ::line)
         shown.filterTo(HashSet()) { index.positionsOf(line(it)).size == 1 }
     }

@@ -114,6 +114,12 @@ internal data class MergeChoices private constructor(
         groups.toSet(), fillsMissingReading, filesExistingTitles, changesHidden, createsHiddenCategories, hidesShownTitles,
         categories.toMap(), items.toSet(), revision + 1,
     )
+
+    /** For another comparison, whose records may be others even when their numbers are the same. */
+    fun withoutAgreements() = change(
+        fillsMissingReading = false, filesExistingTitles = false, changesHidden = false, createsHiddenCategories = false, hidesShownTitles = false,
+        categories = emptyMap(), items = emptySet(),
+    )
 }
 
 /** One proposed write, for a later writer to check again and apply. It may name what the library hides. */
