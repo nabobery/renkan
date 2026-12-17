@@ -32,6 +32,8 @@ A backup from another app names titles and chapters and says what was read, but 
 - Keep selected standalone searches from the modern Komikku layout apart from live searches. Give each a new ID. Compare the exact source, name, query and filter text within the collection, including presence. A missing source means zero with a separate flag. Neither form grants file access. Keep null, empty text and an empty array distinct. Ignore missing, unusable or repeated source labels. A search may need its own imported source row but never makes a source visible.
 - Keep only validated filter arrays with headers, separators, checkboxes, three-state choices, selections, groups and sorts. Keep the exact representation, including option order. Never load a type named by the file or execute the search. A later export must validate the stored values again.
 - Store every other value as the file had it, in the unit it used, and null for one the file left out. An explicit 0 or false stays different from null. Keep chapter numbers as the bits of their 32-bit value, because SQLite turns a NaN into null. The title, chapter number and translation that the library shows are separate copies, which a linked source may change later.
+- Omit each optional text value containing a NUL, including an individual genre or translator, and count it as unstorable. Keep valid empty strings and the order of the remaining values. A fallback title or a display number adds no omission.
+- Count one reading record per chapter with a true read flag, a bookmark or a positive last page. When reading is selected, keep all written reading fields of retained chapters, even when none qualifies for that count. When deselected, count each qualifying record once. On other retained chapters count each written false flag, zero or negative page as a separate omitted field. Count history independently.
 - A read flag and a last page are claims of the other app. They create no completion, position or history of Renkan's. A bookmark also becomes a bookmark here.
 - A claim belongs to the chapter's reading generation. Clearing it starts a new generation and keeps the bookmark and the last-read time. Nothing gives a stored claim a later generation, so neither an old backup nor a link brings it back. Once the chapter has pages, the ordinary reset does this.
 
@@ -43,7 +45,9 @@ A backup from another app names titles and chapters and says what was read, but 
 - Count what is stored while writing. Refuse and roll back when the numbers differ from those that were confirmed, which are copied before the first title is read. The writer never leaves out a record on its own.
 - Refuse a blank key and text with a NUL character before writing. The schema refuses a NUL in a key again.
 
-Receipts name only kinds of records, reasons and numbers. The schema lists the allowed names, so adding one later rebuilds a table.
+The first Android mapping uses adapter version 1. Advance the version when a released change to decoding, selection, conversion or counting could alter facts or outcomes for the same file and choices. Presentation and schema versions are independent. Preserve earlier receipts.
+
+Receipt counts contain only positive totals by record and outcome. Whole-file warnings and unused fields stay in the preview. The schema lists the allowed names, so adding one later rebuilds a table.
 
 ## Consequences
 

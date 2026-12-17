@@ -49,6 +49,7 @@ import app.renkan.backup.BackupPreviews
 import app.renkan.backup.BackupState
 import app.renkan.backup.BlockReason
 import app.renkan.backup.CategoryConflicts
+import app.renkan.backup.DefaultGroups
 import app.renkan.backup.GroupCount
 import app.renkan.backup.LossReason
 import app.renkan.backup.Omission
@@ -60,10 +61,17 @@ import app.renkan.backup.PreviewWork
 import app.renkan.backup.RecordCount
 import app.renkan.backup.TitlePage
 import app.renkan.backup.TitleRow
+import app.renkan.backup.androidContents
+import app.renkan.backup.chapter
+import app.renkan.backup.decoded
+import app.renkan.backup.previewOf
+import app.renkan.backup.series
+import app.renkan.backup.source
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
 
 /** Through [RenkanApp], so entering and leaving the screen are covered too. */
 @OptIn(ExperimentalTestApi::class)
@@ -94,6 +102,7 @@ class BackupScreenTest {
             }
             GroupCount(group, count, group in supported)
         },
+        chapters = none, titleFields = emptyMap(), chapterFields = emptyMap(), unnamedReferences = 0,
         nonmembers = none, blocked = mapOf(BlockReason.SameSeriesKey to 2, BlockReason.SavedFilter to 1), clashesInFile = CategoryConflicts(emptyList(), 0, 0),
         assignments = none, conflicts = CategoryConflicts(listOf("Earlier category"), visible = 1, hidden = 4),
         losses = listOf(BackupLoss(BackupGroup.Settings, "app", LossReason.NotImported, 1)), unusedFields = emptyList(),
@@ -173,6 +182,27 @@ class BackupScreenTest {
         backups.state.value = BackupState.Shown(1, shown.copy(selection = PreviewSelection(supported - PreviewGroup.Titles)))
         reach("2 of 5").assertIsOff().performClick()
         assertEquals(listOf("select 1 Titles false", "select 1 Titles true"), backups.calls)
+    }
+
+    @Test
+    fun selectionLossesAreSeparateFromWarningsAboutRetainedValues() = runComposeUiTest {
+        val preview = runBlocking {
+            val contents = androidContents(decoded(AndroidBackupApp.Komikku) {
+                source(7, "bad\u0000label")
+                series(7, "a") {
+                    varint(109, 0)
+                    chapter("c") { text(3, "bad\u0000translation"); varint(6, -1) }
+                }
+            })
+            previewOf(contents, PreviewSelection(DefaultGroups), emptyList())
+        }
+        open(FakeBackups(BackupState.Shown(1, preview)))
+        reach("Chapters · 1 of 1 included").assertExists()
+        reach("Title fields left out · 1").assertExists()
+        reach("Chapter fields left out · 1").assertExists()
+        reach("A warning can describe a value Renkan keeps").assertExists()
+        reach("1 source reference without a reliable name").assertExists()
+        onNodeWithText("Import").assertDoesNotExist()
     }
 
     private fun searchPreview(): BackupPreview {

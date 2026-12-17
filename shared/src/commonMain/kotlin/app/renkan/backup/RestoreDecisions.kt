@@ -13,9 +13,11 @@ internal val SupportedGroups = DefaultGroups + PreviewGroup.SavedSearches
  */
 internal class RestoreDecisions(
     val contents: BackupContents,
-    private val groups: Set<PreviewGroup>,
-    private val supported: Set<PreviewGroup> = SupportedGroups,
+    groups: Set<PreviewGroup>,
+    supported: Set<PreviewGroup> = SupportedGroups,
 ) {
+    val groups = buildSet { addAll(groups) }
+    val supported = buildSet { addAll(supported) }
     private val series get() = contents.snapshot.series
     private val exclusions get() = contents.exclusions
 
@@ -43,8 +45,10 @@ internal class RestoreDecisions(
 
     fun title(position: Int): Omission? = group(PreviewGroup.Titles) ?: titles[position]
 
+    internal fun chapterParent(title: Int): Omission? = titles[title]
+
     /** Whether the chapter itself is taken. What was read of it is decided by [reading]. */
-    fun chapter(title: Int, position: Int): Omission? = unclearIf(isIn(exclusions.blockedChapters, title, position)) ?: titles[title]
+    fun chapter(title: Int, position: Int): Omission? = unclearIf(isIn(exclusions.blockedChapters, title, position)) ?: chapterParent(title)
 
     /** For a chapter that [hasReadingFacts]. */
     fun reading(title: Int, position: Int): Omission? = group(PreviewGroup.Reading) ?: chapter(title, position)
@@ -78,7 +82,8 @@ internal class RestoreDecisions(
 
     fun savedSearch(position: Int): Omission? = group(PreviewGroup.SavedSearches) ?: contents.searches[position].omission
 
-    fun selectedSearches(): List<ValidatedSearch> = contents.searches.mapIndexedNotNull { position, result ->
+    fun selectedSearches(ensureActive: () -> Unit = {}): List<ValidatedSearch> = contents.searches.mapIndexedNotNull { position, result ->
+        ensureActive()
         if (savedSearch(position) == null) (result as SearchDecision.Accepted).facts else null
     }
 
@@ -96,4 +101,4 @@ internal class RestoreDecisions(
 internal val ImportedChapter.hasReadingFacts: Boolean get() = isRead.value || isBookmarked.value || rawLastPage > 0L
 
 internal val ImportedCustomDetails.hasAny: Boolean
-    get() = title != null || artist != null || author != null || description != null || genres.isNotEmpty() || status.isWritten || coverAddress != null
+    get() = title != null || artist != null || author != null || description != null || genres.isNotEmpty() || status.isWritten || coverWritten

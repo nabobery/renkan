@@ -1,17 +1,19 @@
 package app.renkan.library.storage
 
+import app.renkan.backup.BackupLimits
 import app.renkan.backup.Omission
 import app.renkan.backup.PreviewGroup
 import app.renkan.backup.PreviewSelection
 import app.renkan.backup.RecordCount
-import app.renkan.backup.RestoreDecisions
 import app.renkan.backup.ValidatedSearch
+import app.renkan.backup.admitted
 import app.renkan.backup.androidContents
 import app.renkan.backup.category
 import app.renkan.backup.decoded
-import app.renkan.backup.previewOf
-import app.renkan.backup.admitted
+import app.renkan.backup.freshRestoreOf
 import app.renkan.backup.generatedSearch
+import app.renkan.backup.importGroups
+import app.renkan.backup.previewOf
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -54,19 +56,14 @@ class ImportedSearchTest {
                 generatedSearch(7, name = " ")
             })
             val groups = if (chosen) setOf(PreviewGroup.Categories, PreviewGroup.SavedSearches) else setOf(PreviewGroup.Categories)
-            val decisions = RestoreDecisions(contents, groups)
             val preview = previewOf(contents, PreviewSelection(groups), emptyList())
             val shown = preview.groups.single { it.group == PreviewGroup.SavedSearches }.count
             val expected = if (chosen) {
                 RecordCount(4, 1, mapOf(Omission.Repeated to 1, Omission.Unsupported to 1, Omission.Unstorable to 1))
             } else RecordCount(4, 0, mapOf(Omission.NotSelected to 4))
             assertEquals(expected, shown)
-            val outcomes = contents.searches.indices.groupingBy { i ->
-                ImportOutcome.valueOf(decisions.savedSearch(i)?.name ?: "Stored")
-            }.eachCount()
-            val counts = mapOf(ImportRecord.Category to mapOf(ImportOutcome.Stored to 1), ImportRecord.SavedSearch to outcomes)
-            val restore = FreshRestore(contents.sourceLabels(), listOf(ImportFixture.open), emptySequence(), counts, decisions.selectedSearches())
-            val attempt = ImportFixture.attempt(groups = groups.map { ImportGroup.valueOf(it.name) }.toSet())
+            val restore = freshRestoreOf(contents, preview, BackupLimits())
+            val attempt = ImportFixture.attempt(groups = preview.importGroups())
             withLibrary(path) { db -> db.write { it.imports.restoreFresh(attempt, restore, ImportFixture.at) } }
             withLibrary(path) { db ->
                 val receipt = db.read { it.imports.receipt(attempt.id)!! }

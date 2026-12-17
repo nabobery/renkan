@@ -47,6 +47,22 @@ class RestoreDecisionsTest {
         message(610) { varint(1, 1) }
     }
 
+    @Test
+    fun mixedBlockedAndHiddenRecordsAgreeAcrossEveryFreshSelection() = decoding {
+        val contents = androidContents(decoded(AndroidBackupApp.Komikku, fields = mixed))
+        for (mask in 0 until 32) {
+            val groups = SupportedGroups.filterIndexed { i, _ -> mask and (1 shl i) != 0 }.toSet()
+            val shown = previewOf(contents, PreviewSelection(groups, 7), emptyList())
+            if (!shown.hasFreshContent) continue
+            val restore = freshRestoreOf(contents, shown, BackupLimits())
+            val titles = restore.titles.toList()
+            assertTrue(titles.none { it.facts.seriesKey in setOf("copy", "joined", "lost", "merges hidden", "merges missing", "merges blocked") })
+            assertEquals(PreviewGroup.Titles in groups && PreviewGroup.Categories in groups, titles.any { it.mustStayHidden })
+            assertTrue(titles.filter { it.mustStayHidden }.all { title -> title.categories.any { restore.categories[it].isHidden == true } })
+            assertEquals(shown.chapters.included, titles.sumOf { it.chapters.size })
+        }
+    }
+
     private class Counter {
         private var inFile = 0
         private var included = 0

@@ -177,7 +177,7 @@ private class AndroidRecords(private val reader: BackupWireReader, private val l
             }
         }
         reader.require(first + 1)
-        if (name.isBlank()) losses.add(BackupGroup.Sources, "name", LossReason.MissingLabel)
+        if (!name.safeName()) losses.add(BackupGroup.Sources, "name", LossReason.MissingLabel)
         ImportedSource(sourceKey(id), name.takeUnless { it.isBlank() })
     }
 
@@ -367,7 +367,10 @@ private class AndroidRecords(private val reader: BackupWireReader, private val l
             history = history,
             trackers = trackers,
             mergedSeries = mergedSeries,
-            customDetails = ImportedCustomDetails(customTitle, customArtist, customAuthor, customDescription, customGenres, stated(customStatus, 602), customCoverAddress),
+            customDetails = ImportedCustomDetails(
+                customTitle, customArtist, customAuthor, customDescription, customGenres, stated(customStatus, 602),
+                customCoverAddress, coverWritten = reader.has(603),
+            ),
         )
     }
 

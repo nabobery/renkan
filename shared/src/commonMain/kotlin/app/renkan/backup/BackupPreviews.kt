@@ -140,6 +140,12 @@ data class BackupPreview(
     val groups: List<GroupCount>,
     /** Titles the other app kept only for their reading data. */
     val nonmembers: RecordCount,
+    val chapters: RecordCount,
+    /** Individual fields left out of retained records. */
+    val titleFields: Map<Omission, Int>,
+    val chapterFields: Map<Omission, Int>,
+    /** Title and saved-search references to nonlocal sources without a usable unique name. */
+    val unnamedReferences: Int,
     /** Titles that can't be imported, by reason. One can have several. */
     val blocked: Map<BlockReason, Int>,
     /** Categories of the file whose names the library can't tell apart. */

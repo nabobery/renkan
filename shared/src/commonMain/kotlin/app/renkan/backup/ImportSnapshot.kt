@@ -169,6 +169,8 @@ data class ImportedCustomDetails(
     val status: Stated<Int>,
     /** Like [ImportedSeries.coverAddress]. */
     val coverAddress: String?,
+    /** A blank or rejected address still marks a custom override. */
+    val coverWritten: Boolean = coverAddress != null,
 )
 
 /** A saved search. [filters] is the other app's own text and is never run. */
