@@ -111,6 +111,19 @@ listOf("renkan.catalogIndex", "renkan.catalogSourceIds").forEach { property ->
     }
 }
 
+// Local copies of backups and the list naming them, replayed by PinnedBackupsTest. Each property is
+// passed on by itself, so the test can refuse one without the other.
+val backupReplay = listOf("renkan.backupDirectory", "renkan.backupList")
+    .mapNotNull { property -> providers.gradleProperty(property).orNull?.let { property to it } }
+if (backupReplay.isNotEmpty()) {
+    tasks.withType<Test>().configureEach {
+        backupReplay.forEach { (property, path) -> systemProperty(property, path) }
+        // The files are read by path and checked by the test, so an earlier result never stands in for a replay.
+        outputs.upToDateWhen { false }
+        outputs.cacheIf { false }
+    }
+}
+
 providers.gradleProperty("renkan.iosSimulator").orNull?.let { simulator ->
     tasks.withType<KotlinNativeSimulatorTest>().configureEach {
         device = simulator
