@@ -42,7 +42,7 @@ class RemoteIdentityTest {
         val refused = listOf(
             "", "library.example", "ftp://library.example", "https://", "https:///a", "https://reader:secret@library.example",
             "https://reader@library.example", "https://library.example?token=1", "https://library.example/a?token=1",
-            "https://library.example#token", "https://library.example:0", "https://library.example:65536", "https://library.example:",
+            "https://library.example#token", "https://library.example:0", "https://library.example:65536", "https://library.example:000443", "https://library.example:",
             "https://library.example:+80", "https://library.example/a/../b", "https://library.example/.", "https://library.example\\@evil.example",
             "https://library .example", " https://library.example", "https://library.example\n", "https://bücher.example", "https://a..example",
             "https://.", "https://[::1", "https://[]", "https://[::1]x", "https://[zz::1]", "https://library.example/" + "a".repeat(2048),

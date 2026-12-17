@@ -25,6 +25,8 @@ class BackupCoverTest {
         val addresses = listOf(
             "https://example.org/c", "http://example.org/c.jpg", "HTTPS://Example.org/C", "https://example.org", "http://192.0.2.7:25600/api/c/1?size=2&v=a%20b",
             "http://[2001:db8::1]:8080/c", "http://nas:8080/c", "https://example.org/@reader/c", "https://example.org/c?by=a@b.example",
+            "https://example.org:000443/c", "https://example.org:000443", "http://[2001:db8::1]:0008080/c", "https://example.org:00065535/c?port=000443#000443",
+            "https://example.org:${"0".repeat(5_000)}443/c",
             "https://example.org/漫画/第1巻/表紙.jpg", "https://example.org/c?title=ワンピース&v=1", "https://example.org/обложка/😀.jpg", "https://example.org/第1巻\u3000表紙.jpg", "https://example.org/c#表紙",
             "https://example.org/%E6%BC%AB%e7%94%bb/a%20b.jpg?title=%E6%BC%AB%20%e7%94%bb",
         )
@@ -46,7 +48,10 @@ class BackupCoverTest {
             "content://com.example.files/document/7", "android.resource://com.example/1", "custom://7/cover", "data:image/png;base64,AAAA", "ftp://example.org/c",
             "//example.org/c", "example.org/c", "https:", "https://", "https:///c", "https:example.org/c", "https:/example.org/c", "https://?c", "https://:443/c",
             "https://reader:secret@example.org/c", "https://reader@example.org/c", "https://@example.org/c", "https://example.org\\@other.example/c",
-            "https://example.org:port/c", "https://example.org:65536/c", "http://[2001:db8::1/c", "https://exa mple.org/c", " https://example.org/c", "https://example.org/c\n",
+            "https://example.org:port/c", "https://example.org:65536/c", "https://example.org:00065536/c", "https://example.org:0/c", "https://example.org:${"0".repeat(5_000)}/c",
+            "https://example.org:${"9".repeat(5_000)}/c", "https://example.org:/c", "https://example.org:000443x/c", "https://example.org:+00443/c", "https://example.org:000４43/c",
+            "https://reader:000443@example.org/c", "https://reader@example.org:000443/c", "http://[00001::1]:000443/c", "http://[::1]x:000443/c", "http://[2001:000443/c",
+            "http://2001:db8::000443/c", "http://[2001:db8::1/c", "https://exa mple.org/c", " https://example.org/c", "https://example.org/c\n",
             "https://example.org/\u0000c", "https://example.org/\tc", "https://example.org/\u007Fc", "https://example.org/c?v=\u0085",
             "https://example.org/a b.jpg", "https://example.org/漫画 1.jpg", "https://example.org/c?title=a b", "https://bücher.example/c",
             "https://example.org/%", "https://example.org/%2", "https://example.org/%zz/表紙.jpg", "https://example.org/c?v=%", "https://example.org/c?title=漫画%G1", "https://example.org/c#a b",

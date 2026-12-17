@@ -20,8 +20,8 @@ import kotlinx.coroutines.ensureActive
  * person to name the app.
  *
  * Also reads the source labels and history of early Tachiyomi backups. Early apps used many of Komikku's
- * field numbers, so beside such a record those fields name no app. If that file also has sync fields, the
- * person is asked although Komikku's layout is the only choice.
+ * field numbers, so beside such a record those fields name no app. A file with such a record and sync
+ * fields needs the person to name the app. When it also has Komikku's fields, Komikku is the only choice.
  *
  * Cancellation and the input's own read failures are thrown, never reported as a refused backup. The
  * caller reserves memory, closes the input and runs this away from the UI thread.
