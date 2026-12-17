@@ -3,6 +3,7 @@ package app.renkan.library
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.ImportedOrigin
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.time.Instant
@@ -37,6 +38,15 @@ class LibraryFilterTest {
         assertEquals(listOf(standard, both), state.editionsFor(LibraryFilter.Category(reading.id)))
         assertEquals(listOf(collector, both), state.editionsFor(LibraryFilter.Category(hidden.id)))
         assertEquals(emptyList(), state.editionsFor(LibraryFilter.Category(CategoryId("deleted"))))
+    }
+
+    @Test
+    fun openCategoryShowsMixedLocalAndSourceTitlesButNoMixedImports() {
+        val remote = both.copy(id = EditionId("remote"), sourceName = "Source")
+        val imported = both.copy(id = EditionId("imported"), importedFrom = ImportedOrigin("0", null))
+        val mixed = state.copy(editions = listOf(both, remote, imported))
+        assertEquals(listOf(both, remote), mixed.editionsFor(LibraryFilter.Category(reading.id)))
+        assertEquals(mixed.editions, mixed.editionsFor(LibraryFilter.Category(hidden.id)))
     }
 
     @Test

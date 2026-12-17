@@ -1,0 +1,143 @@
+package app.renkan.ui
+
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.v2.runComposeUiTest
+import app.renkan.library.LibraryController
+import app.renkan.library.LocalLibrary
+import app.renkan.library.storage.CategoryId
+import app.renkan.library.storage.EditionId
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
+import app.renkan.library.access.ChapterPicker
+import app.renkan.library.access.NoGrants
+import app.renkan.library.access.PathDocuments
+import app.renkan.library.storage.ImportFixture
+import app.renkan.library.storage.ImportOutcome
+import app.renkan.library.storage.ImportRecord
+import app.renkan.library.storage.ImportedReadingFacts
+import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.withLibrary
+import kotlin.test.Test
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
+
+@OptIn(ExperimentalTestApi::class)
+class ImportedLibraryScreenTest {
+    @Test
+    fun onlyTheChosenHiddenTitleRevealsItsSourceAfterRestart() = libraryTest { path ->
+        val counts = mapOf(
+            ImportRecord.Nonmember to 1, ImportRecord.Chapter to 1, ImportRecord.Reading to 1,
+            ImportRecord.Category to 2, ImportRecord.Assignment to 2,
+        ).mapValues { mapOf(ImportOutcome.Stored to it.value) }
+        val title = ImportFixture.title(
+            "private", added = false, mustStayHidden = true, categories = setOf(0, 1),
+            chapters = listOf(ImportFixture.chapter("secret", reading = ImportedReadingFacts(isBookmarked = true))),
+        ).copy(shownTitle = "Secret title")
+        withLibrary(path) { db ->
+            val restore = ImportFixture.restore(listOf(title), counts, listOf(ImportFixture.open, ImportFixture.hidden), mapOf("7" to "Secret source"))
+            db.write { it.imports.restoreFresh(ImportFixture.attempt(), restore, ImportFixture.at) }
+        }
+        rawExecute(path, "INSERT INTO imported_source VALUES ('library-1', '8', 'Unused source')")
+        withController(path) { library ->
+            withTimeout(10_000) { library.state.first { it.categoriesCurrent && it.outside.hidden == 1 } }
+            runComposeUiTest {
+                setContent { RenkanApp(library = library, darkTheme = false) }
+                val secret = hasText("Secret", substring = true) or hasContentDescription("Secret", substring = true)
+                onAllNodes(secret, useUnmergedTree = true).assertCountEquals(0)
+                onNodeWithText("Outside the library (0 visible, 1 hidden)").performScrollTo().performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Nothing here.").fetchSemanticsNodes().isNotEmpty() }
+                onAllNodes(secret, useUnmergedTree = true).assertCountEquals(0)
+                onAllNodesWithText("Unused source", substring = true, useUnmergedTree = true).assertCountEquals(0)
+                onNodeWithText("Show hidden categories").performClick()
+                onNodeWithText("Private").performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Secret title").fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithText("Secret title").performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Secret source", substring = true).fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithText("Bookmarked", substring = true).assertIsDisplayed()
+                onAllNodesWithText("Unused source", substring = true, useUnmergedTree = true).assertCountEquals(0)
+                onAllNodes(hasText("Name of secret") and hasClickAction()).assertCountEquals(0)
+                onNodeWithContentDescription("More actions for Name of secret in Secret title").performClick()
+                onAllNodesWithText("Clear imported reading").assertCountEquals(0)
+                onNodeWithText("Remove bookmark").performClick()
+                onNodeWithText("Back").performClick()
+                onNodeWithText("Close").performClick()
+                onAllNodes(secret, useUnmergedTree = true).assertCountEquals(0)
+            }
+        }
+    }
+
+    @Test
+    fun aDetailReadOvertakenByHidingReturnsToTheListWithoutRevealingTheOldReply() = libraryTest { path ->
+        val title = ImportFixture.hiddenNonmember.copy(categories = setOf(0), mustStayHidden = false, shownTitle = "Outside")
+        val counts = mapOf(
+            ImportRecord.Nonmember to 1, ImportRecord.Chapter to 1, ImportRecord.Reading to 1,
+            ImportRecord.Category to 1, ImportRecord.Assignment to 1,
+        ).mapValues { mapOf(ImportOutcome.Stored to it.value) }
+        withLibrary(path) { db ->
+            val restore = ImportFixture.restore(listOf(title), counts, listOf(ImportFixture.open))
+            db.write { it.imports.restoreFresh(ImportFixture.attempt(), restore, ImportFixture.at) }
+        }
+        withController(path) { library ->
+            val category = withTimeout(10_000) { library.state.first { it.categoriesCurrent }.categories.single() }
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val returned = CompletableDeferred<Unit>()
+            val window = object : LocalLibrary by library {
+                override suspend fun outsideDetails(id: EditionId, hiddenCategory: CategoryId?, page: Int) =
+                    library.outsideDetails(id, hiddenCategory, page)?.also {
+                        started.complete(Unit)
+                        withContext(NonCancellable) { release.await() }
+                        returned.complete(Unit)
+                    }
+            }
+            runComposeUiTest {
+                setContent { RenkanApp(library = window, darkTheme = false) }
+                onNodeWithText("Outside the library", substring = true).performScrollTo().performClick()
+                waitUntil(timeoutMillis = 5000) { onAllNodesWithText("Outside").fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithText("Outside").performClick()
+                try {
+                    waitUntil(timeoutMillis = 5000) { started.isCompleted }
+                    library.hideCategory(category.id)
+                    waitUntil(timeoutMillis = 5000) { library.state.value.outside.hidden == 1 }
+                } finally {
+                    release.complete(Unit)
+                }
+                waitUntil(timeoutMillis = 5000) { returned.isCompleted }
+                waitUntil(timeoutMillis = 5000) { onAllNodesWithText("Nothing here.").fetchSemanticsNodes().isNotEmpty() }
+                onAllNodesWithText("Outside", useUnmergedTree = true).assertCountEquals(0)
+                onAllNodesWithText("Bookmarked", substring = true, useUnmergedTree = true).assertCountEquals(0)
+            }
+        }
+    }
+
+    private suspend fun withController(path: String, block: suspend (LibraryController) -> Unit) {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val picker = object : ChapterPicker {
+            override suspend fun pickArchive() = error("Unexpected file request")
+            override suspend fun pickFolder() = error("Unexpected folder request")
+        }
+        val library = LibraryController(path, PathDocuments(), picker, NoGrants, scope)
+        try {
+            block(library)
+        } finally {
+            library.close()
+            scope.cancel()
+        }
+    }
+}

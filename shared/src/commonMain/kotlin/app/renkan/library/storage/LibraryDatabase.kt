@@ -22,6 +22,8 @@ interface LibraryReader {
     /** What was imported from backups of other apps. */
     val imports: ImportReader
 
+    val display: LibraryDisplay
+
     /** All series in the order they were added. */
     fun series(): List<SeriesRecord>
     fun editions(seriesId: SeriesId): List<EditionRecord>

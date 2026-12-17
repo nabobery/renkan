@@ -48,6 +48,8 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
 
     override val remote: RemoteLibraryReader = SqlRemoteLibraryReader(connection, ::requireActive)
 
+    override val display = LibraryDisplay(connection, ::requireActive)
+
     override val imports: ImportReader = SqlImportReader(connection, ::requireActive)
 
     override fun series(): List<SeriesRecord> =

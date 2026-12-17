@@ -1,5 +1,11 @@
 package app.renkan.library
 
+import app.renkan.library.storage.CategoryImpact
+import app.renkan.library.storage.ImportedOrigin
+import app.renkan.library.storage.ListingPage
+import app.renkan.library.storage.OutsideCounts
+import app.renkan.library.storage.OutsideTitle
+import app.renkan.library.storage.ImportedReadingFacts
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
@@ -104,15 +110,23 @@ interface LocalLibrary {
 
     fun renameCategory(categoryId: CategoryId, name: String)
 
-    /**
-     * An edition in a hidden category is left out of [LibraryFilter.All], [LibraryFilter.Favorites]
-     * and the default recent history, and listed when any category it belongs to is chosen. See
-     * [editionsFor] and [historyFor].
-     */
-    fun setCategoryHidden(categoryId: CategoryId, hidden: Boolean)
+    fun hideCategory(categoryId: CategoryId)
 
-    /** Deletes the category. Its editions stay in the library. */
-    fun deleteCategory(categoryId: CategoryId)
+    suspend fun categoryImpact(id: CategoryId): CategoryImpact?
+
+    /** Delete or unhide only if the category and disclosure counts still match the warning. */
+    fun confirmCategoryChange(impact: CategoryImpact, delete: Boolean)
+
+    fun retryListing()
+
+    /** Discard an active claim at the shown generation, preserving the bookmark and reading date. */
+    fun clearImportedReading(chapter: LibraryChapter)
+
+    /** Zero-based pages of nonmembers. Null selects visible titles, an ID selects a live hidden category. */
+    suspend fun outsideTitles(hiddenCategory: CategoryId?, page: Int): ListingPage<OutsideTitle>
+
+    /** Returns null if the title has left the selected set since the list was shown. */
+    suspend fun outsideDetails(id: EditionId, hiddenCategory: CategoryId?, page: Int): ListingPage<LibraryChapter>?
 
     fun setCategoryMember(editionId: EditionId, categoryId: CategoryId, member: Boolean)
 }
@@ -129,11 +143,11 @@ interface LocalLibrary {
  * those taken out of it, the most recently removed first. [unlisted] is the edition from a source
  * whose chapter was opened last, when it was never added or is removed. Its chapters continue into
  * each other and take marks like those of [editions]. [history] lists chapters of [editions], and
- * of editions from a source that were read and never added, by when they were last read, the most
+ * of titles kept outside the library, by when they were last read, the most
  * recent first: at least the [HISTORY_LENGTH] most recent, and the [HISTORY_LENGTH] most recent
  * outside hidden categories. [historyFor] chooses those shown. [readsSources] says whether chapters
  * from a source can be requested here. [categoriesCurrent] is false until the library was first read and
- * after a read that failed, which keeps what is shown. Neither [loaded] nor [writable] tells that.
+ * during privacy changes and after a failed read. Imported rows are withheld until the next successful read. Neither [loaded] nor [writable] tells that.
  */
 data class LibraryState(
     val loaded: Boolean = false,
@@ -150,6 +164,8 @@ data class LibraryState(
     val unlisted: LibraryEdition? = null,
     val readsSources: Boolean = false,
     val categoriesCurrent: Boolean = false,
+    val outside: OutsideCounts = OutsideCounts(),
+    val listingVersion: Long = 0,
 ) {
     /** [categories], or null while they may be out of date. */
     val currentCategories: List<LibraryCategory>? get() = categories.takeIf { categoriesCurrent }
@@ -180,8 +196,7 @@ data class LibraryState(
 /**
  * [categories] are those the edition belongs to. [removedAt] is set for an edition in
  * [LibraryState.removed]. [chapters] are in the order they are read in. [sourceName] is the source
- * it was added from, or null for one made from files on this device, and [sourceId] tells it from others
- * of that name.
+ * it was added from. A disconnected edition has only [importedFrom], which grants no access.
  */
 data class LibraryEdition(
     val id: EditionId,
@@ -193,6 +208,7 @@ data class LibraryEdition(
     val removedAt: Instant? = null,
     val sourceName: String? = null,
     val sourceId: SourceInstanceId? = null,
+    val importedFrom: ImportedOrigin? = null,
 ) {
     val fromSource: Boolean get() = sourceName != null
 }
@@ -215,6 +231,10 @@ data class LibraryChapter(
     val started: Boolean = false,
     val generation: Long = 0,
     val revision: ManifestRevisionId?,
+    val translation: String? = null,
+    val number: String? = null,
+    val claim: ImportedReadingFacts? = null,
+    val importedDate: Instant? = null,
 )
 
 data class LibraryCategory(val id: CategoryId, val name: String, val hidden: Boolean)
@@ -227,6 +247,9 @@ data class LibraryHistoryEntry(
     val seriesTitle: String,
     val editionName: String?,
     val readAt: Instant,
+    val hidden: Boolean = false,
+    val fromBackup: Boolean = false,
+    val disconnected: Boolean = false,
 )
 
 enum class ChapterAvailability {
@@ -250,6 +273,8 @@ enum class ChapterAvailability {
 
     /** Listed by its source, with pages this library does not know until it is opened, so it cannot be marked. */
     Unresolved,
+
+    Disconnected,
 }
 
 enum class LibraryActivity { Adding, Checking, Relinking }

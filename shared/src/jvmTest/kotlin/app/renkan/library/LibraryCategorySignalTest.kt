@@ -42,7 +42,14 @@ class LibraryCategorySignalTest {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
             val path = root.resolve("library.db").toString()
-            runBlocking { withTimeout(30_000) { LibraryController(path, PathDocuments(), NoPicker, NoGrants, scope).use { test(path, it) } } }
+            runBlocking {
+                withTimeout(30_000) {
+                    LibraryController(path, PathDocuments(), NoPicker, NoGrants, scope).use { controller ->
+                        assertTrue(controller.state.first { it.loaded }.categoriesCurrent)
+                        test(path, controller)
+                    }
+                }
+            }
         } finally {
             scope.cancel()
             root.toFile().deleteRecursively()
@@ -116,7 +123,7 @@ class LibraryCategorySignalTest {
         try {
             val reading = PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(Path.of("$path.pages"), maxBytes = 1)), DesktopPageImaging())
             LibraryController(path, PathDocuments(), NoPicker, NoGrants, scope, reading = reading).use { controller ->
-                controller.state.first { it.currentCategories?.size == 1 }
+                assertEquals(1, controller.state.first { it.loaded }.currentCategories?.size)
                 change(path, "ALTER TABLE remote_chapter RENAME TO remote_chapter_away")
                 controller.openWhileWanted(ChapterId("unlisted"))
                 assertNull(controller.state.value.currentCategories)

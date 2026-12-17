@@ -49,6 +49,13 @@ import app.renkan.library.LibraryHistoryEntry
 import app.renkan.library.LibraryQuestion
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
+import app.renkan.library.storage.CategoryImpact
+import app.renkan.library.storage.ImportedOrigin
+import app.renkan.library.storage.ListingPage
+import app.renkan.library.storage.OutsideCounts
+import app.renkan.library.storage.OutsideTitle
+import app.renkan.library.storage.CategoryRecord
+import app.renkan.library.storage.ImportedReadingFacts
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
@@ -60,6 +67,9 @@ import app.renkan.reader.ChapterReader
 import app.renkan.reader.ReaderAction
 import app.renkan.reader.ReaderProblem
 import app.renkan.reader.ReaderView
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -76,7 +86,7 @@ import app.renkan.source.SourcesState
 class LibraryScreenTest {
 
     /** [unlisted] is an edition the library has and does not list, as one read from a source and never added. */
-    private class FakeLibrary(state: LibraryState, private val unlisted: LibraryEdition? = null) : LocalLibrary {
+    private inner class FakeLibrary(state: LibraryState, private val unlisted: LibraryEdition? = null) : LocalLibrary {
         override val state = MutableStateFlow(state)
         val calls = mutableListOf<String>()
 
@@ -160,18 +170,41 @@ class LibraryScreenTest {
             calls += "rename ${categoryId.value} $name"
         }
 
-        override fun setCategoryHidden(categoryId: CategoryId, hidden: Boolean) {
-            calls += "hide ${categoryId.value} $hidden"
+        override fun hideCategory(categoryId: CategoryId) {
+            calls += "hide ${categoryId.value} true"
         }
 
-        override fun deleteCategory(categoryId: CategoryId) {
-            calls += "delete ${categoryId.value}"
+        override suspend fun categoryImpact(id: CategoryId): CategoryImpact {
+            val category = state.value.categories.single { it.id == id }
+            return CategoryImpact(CategoryRecord(id, category.name, category.hidden), 1, 0, 1, 0)
         }
+
+        override fun confirmCategoryChange(impact: CategoryImpact, delete: Boolean) {
+            calls += (if (delete) "delete " else "unhide ") + impact.category.id.value
+        }
+
+        override fun retryListing() = Unit
+
+        override fun clearImportedReading(chapter: LibraryChapter) {
+            calls += "clear ${chapter.id.value} ${chapter.generation}"
+        }
+
+        var outsideCategory: CategoryId? = null
+        var outside: suspend (Int) -> ListingPage<OutsideTitle> = { ListingPage(emptyList(), false) }
+        override suspend fun outsideTitles(hiddenCategory: CategoryId?, page: Int) =
+            if (outsideCategory == hiddenCategory) outside(page) else ListingPage(emptyList(), false)
+        override suspend fun outsideDetails(id: EditionId, hiddenCategory: CategoryId?, page: Int) =
+            ListingPage(listOf(disconnected), false)
 
         override fun setCategoryMember(editionId: EditionId, categoryId: CategoryId, member: Boolean) {
             calls += "member ${editionId.value} ${categoryId.value} $member"
         }
     }
+
+    private val disconnected = LibraryChapter(
+        ChapterId("outside"), "Translated", 0, 0, ChapterAvailability.Disconnected, revision = null,
+        claim = ImportedReadingFacts(true, lastPage = 5), translation = "A",
+    )
 
     private val r1 = ManifestRevisionId("r1")
 
@@ -200,6 +233,219 @@ class LibraryScreenTest {
     private fun entry(chapterId: String, edition: LibraryEdition, title: String, minutesAgo: Int) = LibraryHistoryEntry(
         ChapterId(chapterId), edition.id, title, edition.seriesTitle, edition.editionName, Clock.System.now() - minutesAgo.minutes,
     )
+
+    @Test
+    fun anOutsideTitleWithoutMembersOrHistoryShowsClaimsButNeverOffersReading() {
+        val library = FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true, outside = OutsideCounts(1)))
+        library.outside = { ListingPage(listOf(OutsideTitle(collector.id, "Collector", ImportedOrigin("0", null))), false) }
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Outside the library", substring = true).performScrollTo().performClick()
+            onNodeWithText("Collector").performClick()
+            onNodeWithText("Read in the other app", substring = true).assertIsDisplayed()
+            onNodeWithText("Page 6 in the other app", substring = true).assertIsDisplayed()
+            onAllNodes(hasText("Translated") and hasClickAction()).assertCountEquals(0)
+            onNodeWithContentDescription("More actions for Translated in Collector").performClick()
+            onAllNodesWithText("Mark as read").assertCountEquals(0)
+            onNodeWithText("Clear imported reading").performClick()
+        }
+        assertEquals(listOf("clear outside 0"), library.calls)
+    }
+
+    @Test
+    fun importedMixedTitlesStayPrivateInAnOpenCategoryAndRemoved() {
+        val mixed = collector.copy(categories = setOf(reading.id, hiddenCategory.id), importedFrom = ImportedOrigin("9", "Secret site"))
+        val library = FakeLibrary(LibraryState(
+            loaded = true, categoriesCurrent = true, editions = listOf(mixed), categories = listOf(reading, hiddenCategory),
+            removed = listOf(mixed.copy(id = EditionId("removed"), seriesTitle = "Removed secret")),
+        ))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Fixture Reading").performClick()
+            onAllNodesWithText("Collector", useUnmergedTree = true).assertCountEquals(0)
+            onNodeWithText("Removed (1)").performClick()
+            onAllNodesWithText("Removed secret", useUnmergedTree = true).assertCountEquals(0)
+            onNodeWithText("Show hidden titles").performClick()
+            onNodeWithText("Removed secret").assertIsDisplayed()
+            onNodeWithText("Close").performClick()
+            onNodeWithText("Show hidden categories").performClick()
+            onNodeWithText("Fixture Hidden").performClick()
+            onNodeWithText("Collector").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun hidingTheSelectedOpenCategoryRequiresANewChoiceToRevealMixedImports() {
+        val mixed = collector.copy(categories = setOf(reading.id, hiddenCategory.id), importedFrom = ImportedOrigin("9", "Secret site"))
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(mixed), categories = listOf(reading, hiddenCategory)))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Show hidden categories").performClick()
+            onNodeWithText("Fixture Reading").performClick()
+            onNodeWithText("Fixture Reading").assertIsSelected()
+            library.state.value = library.state.value.copy(categories = listOf(reading.copy(hidden = true), hiddenCategory))
+            onAllNodesWithText("Collector", useUnmergedTree = true).assertCountEquals(0)
+            onNodeWithText("Fixture Reading").performClick()
+            onNodeWithText("Collector").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun unhideAndRehideCannotReviveAnEarlierHiddenSelection() {
+        val protected = reading.copy(hidden = true)
+        val mixed = collector.copy(categories = setOf(reading.id, hiddenCategory.id), importedFrom = ImportedOrigin("9", "Secret site"))
+        val state = LibraryState(loaded = true, categoriesCurrent = true, editions = listOf(mixed), categories = listOf(protected, hiddenCategory))
+        val library = FakeLibrary(state)
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Show hidden categories").performClick()
+            onNodeWithText("Fixture Reading").performClick()
+            onNodeWithText("Collector").assertIsDisplayed()
+            library.state.value = state.copy(categoriesCurrent = false, editions = emptyList())
+            onAllNodesWithText("Collector").assertCountEquals(0)
+            library.state.value = state
+            onNodeWithText("Collector").assertIsDisplayed()
+            library.state.value = state.copy(categories = listOf(reading, hiddenCategory))
+            onAllNodesWithText("Collector", useUnmergedTree = true).assertCountEquals(0)
+            library.state.value = state
+            onAllNodesWithText("Collector", useUnmergedTree = true).assertCountEquals(0)
+            onNodeWithText("Fixture Reading").performClick()
+            onNodeWithText("Collector").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun outsideDetailsCannotReviveAfterUnhidingAndRehidingTheCategory() {
+        val state = LibraryState(loaded = true, categoriesCurrent = true, categories = listOf(hiddenCategory), outside = OutsideCounts(hidden = 1))
+        val library = FakeLibrary(state)
+        library.outsideCategory = hiddenCategory.id
+        library.outside = { ListingPage(listOf(OutsideTitle(collector.id, "Collector", ImportedOrigin("0", null))), false) }
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Outside the library", substring = true).performScrollTo().performClick()
+            onNodeWithText("Show hidden categories").performClick()
+            onNodeWithText("Fixture Hidden").performClick()
+            onNodeWithText("Collector").performClick()
+            onNodeWithText("Translated").assertIsDisplayed()
+            library.state.value = state.copy(categories = listOf(hiddenCategory.copy(hidden = false)), listingVersion = 1)
+            onAllNodesWithText("Translated").assertCountEquals(0)
+            library.state.value = state.copy(listingVersion = 2)
+            onAllNodesWithText("Translated", useUnmergedTree = true).assertCountEquals(0)
+        }
+    }
+
+    @Test
+    fun aTransientPrivacyEditHidesAndRestoresAnEligibleCategoryDialog() {
+        val edition = collector.copy(categories = emptySet(), importedFrom = ImportedOrigin("9", "Site"))
+        val current = LibraryState(loaded = true, categoriesCurrent = true, editions = listOf(edition), categories = listOf(reading))
+        val library = FakeLibrary(current)
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithContentDescription("More actions for Collector").performClick()
+            onNodeWithText("Categories…").performClick()
+            onNodeWithText("Categories for Collector").assertIsDisplayed()
+            library.state.value = current.copy(categoriesCurrent = false, editions = emptyList(), listingVersion = 1)
+            onAllNodesWithText("Categories for Collector").assertCountEquals(0)
+            library.state.value = current.copy(editions = listOf(edition.copy(categories = setOf(reading.id))), listingVersion = 2)
+            onNodeWithText("Categories for Collector").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun anInvalidLastPageReturnsToTheFirstOutsidePage() {
+        val library = FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true, outside = OutsideCounts(51)))
+        val first = OutsideTitle(collector.id, "First", ImportedOrigin("0", null))
+        library.outside = { page ->
+            when {
+                page == 0 -> ListingPage(listOf(first), library.state.value.outside.visible > 50)
+                library.state.value.outside.visible > 50 -> ListingPage(listOf(first.copy(seriesTitle = "Last")), false)
+                else -> ListingPage(emptyList(), false)
+            }
+        }
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Outside the library", substring = true).performScrollTo().performClick()
+            onNodeWithText("Next page").performClick()
+            onNodeWithText("Last").assertIsDisplayed()
+            library.state.value = library.state.value.copy(listingVersion = 1, outside = OutsideCounts(50, 1))
+            onNodeWithText("First").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun futureDateIncludesTheStoredUtcDayOnBothSurfaces() {
+        val future = Instant.parse("2999-02-03T04:05:06Z")
+        val item = entry("outside", collector, "Translated", 5).copy(readAt = future, fromBackup = true, disconnected = true)
+        val imported = collector.copy(
+            categories = emptySet(), importedFrom = ImportedOrigin("0", null),
+            chapters = listOf(disconnected.copy(importedDate = future)),
+        )
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(imported), history = listOf(item)))
+        runComposeUiTest {
+            setContent { Box(Modifier.size(1000.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
+            onAllNodesWithText("Future date · 2999-02-03 UTC", substring = true, useUnmergedTree = true).assertCountEquals(2)
+        }
+        assertEquals(future, library.state.value.history.single().readAt)
+    }
+
+    @Test
+    fun staleOutsidePageCannotReturnAfterVisibilityChanged() {
+        val library = FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true, outside = OutsideCounts(1)))
+        val started = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val returned = CompletableDeferred<Unit>()
+        library.outside = {
+            started.complete(Unit)
+            withContext(NonCancellable) { release.await() }
+            returned.complete(Unit)
+            ListingPage(listOf(OutsideTitle(collector.id, "Old private row", ImportedOrigin("1", null))), false)
+        }
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Outside the library", substring = true).performScrollTo().performClick()
+            waitUntil(timeoutMillis = 5000) { started.isCompleted }
+            library.outside = { ListingPage(emptyList(), false) }
+            library.state.value = library.state.value.copy(listingVersion = 1, outside = OutsideCounts(hidden = 1))
+            try {
+                onNodeWithText("Nothing here.").assertIsDisplayed()
+            } finally {
+                release.complete(Unit)
+            }
+            waitUntil(timeoutMillis = 5000) { returned.isCompleted }
+            onAllNodesWithText("Old private row", useUnmergedTree = true).assertCountEquals(0)
+            onNodeWithText("Nothing here.").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun unhideWarnsBeforeMakingOutsideTitlesVisible() {
+        val library = FakeLibrary(LibraryState(loaded = true, categories = listOf(hiddenCategory)))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Categories").performClick()
+            onNodeWithContentDescription("Hide Fixture Hidden").performClick()
+            onNodeWithText("Outside the library · 1", substring = true).assertIsDisplayed()
+            onNodeWithText("Cancel").performClick()
+            assertTrue(library.calls.isEmpty())
+            onNodeWithContentDescription("Hide Fixture Hidden").performClick()
+            onNodeWithText("Unhide").performClick()
+        }
+        assertEquals(listOf("unhide hidden"), library.calls)
+    }
+
+    @Test
+    fun disconnectedHistoryHasAttributionAndNoReadAction() {
+        val item = entry("k2", collector, "Secret chapter", 5).copy(fromBackup = true, disconnected = true, hidden = true)
+        val library = FakeLibrary(LibraryState(loaded = true, categories = listOf(hiddenCategory), history = listOf(item)))
+        runComposeUiTest {
+            setContent { Box(Modifier.size(1000.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
+            onAllNodesWithText("Secret chapter", useUnmergedTree = true).assertCountEquals(0)
+            onNodeWithText("Show hidden categories").performScrollTo().performClick()
+            onNodeWithText("In the other app", substring = true).assertIsDisplayed()
+            onNodeWithText("Secret chapter").assertIsDisplayed()
+            onAllNodes(hasText("Secret chapter") and hasClickAction()).assertCountEquals(0)
+        }
+    }
 
     @Test
     fun editionMenuFavoritesCategorizesAndRemovesAnEditionAndUndoRestoresIt() {
@@ -506,7 +752,7 @@ class LibraryScreenTest {
             onNode(hasSetTextAction()).performTextReplacement("Now reading")
             onNodeWithText("Rename").performClick()
             onNodeWithContentDescription("Delete Fixture Reading").performClick()
-            onNodeWithText("Its editions stay in your library.").assertIsDisplayed()
+            onNodeWithText("Titles stay in or outside your library as before.").assertIsDisplayed()
             onNodeWithText("Delete").performClick()
             onNodeWithText("Done").performClick()
         }

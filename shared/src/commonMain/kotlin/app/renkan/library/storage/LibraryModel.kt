@@ -293,7 +293,7 @@ data class EditionRecord(
 
 /**
  * A named group of editions. The library leaves editions of a [hidden] category out of all editions,
- * favorites and the default recent history, and lists them when any category they belong to is chosen.
+ * favorites and the default recent history, and shows hidden imported editions only through the hidden controls.
  */
 data class CategoryRecord(val id: CategoryId, val name: String, val hidden: Boolean)
 
