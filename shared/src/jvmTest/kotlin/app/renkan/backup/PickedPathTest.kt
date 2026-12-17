@@ -2,7 +2,6 @@ package app.renkan.backup
 
 import app.renkan.library.LibraryState
 import java.awt.EventQueue
-import java.awt.SecondaryLoop
 import java.awt.Toolkit
 import java.io.File
 import java.io.IOException
@@ -15,7 +14,6 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Semaphore
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
-import java.util.concurrent.atomic.AtomicReference
 import kotlin.io.path.deleteIfExists
 import kotlin.io.path.writeBytes
 import kotlin.test.AfterTest
@@ -216,22 +214,33 @@ class PickedPathTest {
     @Test
     fun cancellingClosesTheDialogWhileItIsOpen() = runBlocking<Unit> {
         val shown = CompletableDeferred<Unit>()
-        val loop = AtomicReference<SecondaryLoop>()
+        val disposedWhileOpen = CompletableDeferred<Boolean>()
+        val loop = Toolkit.getDefaultToolkit().systemEventQueue.createSecondaryLoop()
         val dialog = object : FileNameDialog {
             override val folder = null
             override val name = null
+            private var disposed = false
+
             override fun show() {
-                loop.set(Toolkit.getDefaultToolkit().systemEventQueue.createSecondaryLoop())
                 EventQueue.invokeLater { shown.complete(Unit) }
-                loop.get().enter()
+                loop.enter()
+                disposedWhileOpen.complete(disposed)
             }
-            override fun dispose() { loop.get().exit() }
+
+            override fun dispose() {
+                disposed = true
+                loop.exit()
+            }
         }
         val picking = launch(Dispatchers.Default) { pickWith { dialog } }
-        withTimeout(10_000) {
-            shown.await()
-            picking.cancelAndJoin()
-            withContext(Dispatchers.IO) { EventQueue.invokeAndWait { } }
+        try {
+            withTimeout(10_000) {
+                shown.await()
+                picking.cancelAndJoin()
+                assertTrue(disposedWhileOpen.await(), "cancellation must dispose the dialog before show returns")
+            }
+        } finally {
+            EventQueue.invokeLater { loop.exit() }
         }
     }
 
