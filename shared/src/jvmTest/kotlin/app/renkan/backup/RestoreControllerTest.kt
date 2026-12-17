@@ -1,5 +1,6 @@
 package app.renkan.backup
 
+import androidx.sqlite.SQLiteException
 import app.renkan.catalog.proto
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ChapterPicker
@@ -9,6 +10,8 @@ import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportGroup
 import app.renkan.library.storage.ImportOutcome
 import app.renkan.library.storage.ImportRecord
+import app.renkan.library.storage.integrityProblems
+import app.renkan.library.storage.libraryRows
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.withLibrary
 import java.io.InputStream
@@ -49,7 +52,8 @@ internal class RestoreFixture(val path: String, val driver: RestoreDriver = Rest
     var mapping: suspend () -> Unit = {}
     var maps = 0
     val usage = mutableListOf<RestoreUsage>()
-    val controller = RestoreController(library, directory, 128L shl 20, scope, RestoreCapacity { target, request ->
+    val available = 128L shl 20
+    val controller = RestoreController(library, directory, available, scope, RestoreCapacity { target, request ->
         check(target.database == Path.of(path) && target.staging == directory)
         usage.add(request)
         if (request.chapters > 50_000 || request.physicalBytes > 16L shl 20) null else probe(request)
@@ -88,7 +92,9 @@ internal suspend fun RestoreWindow.review(): RestoreActions {
 }
 
 class RestoreControllerTest {
-    private fun fixture(block: suspend RestoreFixture.() -> Unit) = libraryTest { path ->
+    private fun fixture(block: suspend RestoreFixture.() -> Unit) = libraryTest { path -> fixture(path, block) }
+
+    private suspend fun fixture(path: String, block: suspend RestoreFixture.() -> Unit) {
         withTimeout(15_000) {
             val f = RestoreFixture(path)
             try {
@@ -787,7 +793,7 @@ class RestoreControllerTest {
     }
 
     @Test
-    fun rawUnknownLengthAndOverBudgetPreparationNeverWrite() = fixture {
+    fun rawUnknownLengthCannotBeReviewed() = fixture {
         val raw = window(bytes, null)
         raw.choose()
         val shown = raw.shown()
@@ -795,14 +801,127 @@ class RestoreControllerTest {
         raw.actions(shown).review()
         raw.actions(shown).confirm()
         raw.current().end()
-        probe = { RestoreSpace(64L shl 20, if (it.phase == RestorePhase.Prepare) 128L shl 20 else scratch) }
-        val known = window(bytes)
-        known.choose()
-        known.review().confirm()
-        known.frame.first { it.step == RestoreStep.Refused }
-        known.current().end()
         assertEquals(0, maps)
         assertTrue(library.openDatabase().read { it.imports.isFresh() })
+    }
+
+    @Test
+    fun fullPreviewLeaseAdmitsTheRemainingBudgetAndRefusesOneByteMore() = fixture {
+        val limits = PreviewLimits.within(available)
+        val full = limits.reservedBytes
+        assertTrue(limits.backup.maxRecords < BackupLimits().maxRecords)
+        val remaining = available - full
+        fun RestoreUsage.preview() = if (phase == RestorePhase.Stage) RestoreSpace(1, 1) else RestoreSpace(full - 1, 1)
+
+        probe = {
+            if (it.phase == RestorePhase.Prepare) RestoreSpace(full, remaining + 1)
+            else it.preview()
+        }
+        val w = window(bytes)
+        w.choose()
+        val first = w.frame.first { it.step == RestoreStep.Refused || it.state is BackupState.Shown }
+        assertEquals(RestoreStep.Preview, first.step)
+        val confirmation = w.review()
+        assertEquals(full, controller.reservedBytes)
+        confirmation.confirm()
+        val result = w.frame.first { it.state is BackupState.Idle }
+        assertEquals(RestoreStep.Refused, result.step)
+        assertEquals(BackupState.Idle(PreviewProblem.NotEnoughMemory), result.state)
+        assertEquals(RestorePhase.Prepare, usage.last().phase)
+        assertEquals(0, maps)
+        assertEquals(0, driver.writes)
+        assertEquals(0L, controller.reservedBytes)
+        assertTrue(library.openDatabase().read { it.imports.isFresh() && it.imports.receipts().isEmpty() })
+
+        probe = {
+            if (it.phase == RestorePhase.Prepare || it.phase == RestorePhase.Commit) RestoreSpace(full, remaining)
+            else it.preview()
+        }
+        var reservedWhileMapping = 0L
+        mapping = { reservedWhileMapping = controller.reservedBytes }
+        w.choose()
+        val exact = w.review()
+        assertEquals(full, controller.reservedBytes)
+        exact.confirm()
+        assertEquals(RestoreStep.Preview, w.frame.first { it.state is BackupState.Idle }.step)
+        controller.status.first { it is RestoreStatus.Imported }
+        assertEquals(available, reservedWhileMapping)
+        assertEquals(1, maps)
+        assertEquals(1, driver.writes)
+    }
+
+    @Test
+    fun chapterLimitsApplyAtAnalysisAndAgainBeforeCommit() = fixture {
+        val input = proto {
+            series(7, "first") {
+                chapter("a")
+                chapter("b")
+            }
+            series(7, "second") { chapter("c") }
+        }
+        val w = window(input)
+        fun RestoreUsage.admit(total: Long, largest: Int) =
+            if (chapters > total || maxChapters > largest) null else RestoreSpace(64L shl 20, scratch)
+
+        probe = { it.admit(total = 2, largest = 2) }
+        w.choose()
+        val refused = w.frame.first { it.step == RestoreStep.Refused || it.state is BackupState.Shown }
+        assertEquals(RestoreStep.Refused, refused.step)
+        assertEquals(RestorePhase.Analyse, usage.last().phase)
+        assertEquals(3L, usage.last().chapters)
+        assertEquals(2, usage.last().maxChapters)
+        assertEquals(0, maps)
+        assertEquals(0L, controller.reservedBytes)
+
+        probe = { it.admit(total = 3, largest = if (it.phase == RestorePhase.Commit) 1 else 2) }
+        w.choose()
+        w.review().confirm()
+        assertEquals(RestoreStep.Refused, w.frame.first { it.state is BackupState.Idle }.step)
+        assertEquals(RestorePhase.Commit, usage.last().phase)
+        assertEquals(3L, usage.last().chapters)
+        assertEquals(2, usage.last().maxChapters)
+        assertEquals(1, maps)
+        assertEquals(0, driver.writes)
+        assertEquals(0L, controller.reservedBytes)
+
+        probe = { it.admit(total = 3, largest = 2) }
+        w.choose()
+        w.review().confirm()
+        controller.status.first { it is RestoreStatus.Imported }
+        assertEquals(1, driver.writes)
+    }
+
+    @Test
+    fun fullDatabaseRollsBackBeforeAnotherRestoreAfterReopen() = libraryTest { path ->
+        val input = proto { series(7, "s") { text(3, "x".repeat(64 * 1024)) } }
+        fixture(path) {
+            val failure = CompletableDeferred<SQLiteException>()
+            driver.limitSeriesInsert = failure
+            val w = window(input)
+            w.choose()
+            w.review().confirm()
+            val result = controller.status.first { it != RestoreStatus.Empty && it != RestoreStatus.Finishing }
+            assertEquals(RestoreStatus.NotApplied, result)
+            assertTrue(failure.isCompleted)
+            assertTrue("full" in failure.await().message.orEmpty())
+            assertEquals(1, driver.writes)
+        }
+        assertEquals(emptyList(), libraryRows(path))
+        assertEquals(emptyList(), integrityProblems(path))
+        fixture(path) {
+            assertEquals(RestoreStatus.Empty, controller.status.value)
+            assertTrue(library.openDatabase().read { it.imports.isFresh() && it.imports.receipts().isEmpty() })
+            val w = window(input)
+            w.choose()
+            w.review().confirm()
+            controller.status.first { it is RestoreStatus.Imported }
+        }
+        withLibrary(path) { db ->
+            db.read {
+                assertEquals(1, it.imports.receipts().size)
+                assertEquals(1, it.series().size)
+            }
+        }
     }
 
     @Test

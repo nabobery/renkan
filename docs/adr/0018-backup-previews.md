@@ -48,6 +48,10 @@ Compare only category names with the library, since Renkan can't reliably tell w
 
 The platform launchers still offer preview only. An internal confirmation flow needs a capacity policy for the open library and its staging directory. It can decline at any stage. Recheck the resident listing, available memory and database volume before writing. Wire limits bound decoding and mapping independently of this decision.
 
+Keep the full preview reservation until the retained data has a proven upper bound. Refuse a fresh write if the remaining budget cannot cover preparation or if a required capacity check is unavailable. A receipt still permits inspecting another backup.
+
+Before enabling writes for a platform and heap size, measure the limits together in the regular app with its picker. Include native memory, staging and database space, rollback, competing saves, the old and new listings held together during a refresh, rescans and another preview after restart. Test refusal just beyond each limit. A fresh write's limits cannot establish that a merge fits.
+
 Hash the staged bytes through EOF below format detection, including gzip framing. If choosing the source app requires another read, require the same length and SHA-256 on both passes. Discard the copy before displaying the preview. Plain Protobuf with unknown size can only be previewed. A verified gzip stream has its own length and checksum.
 
 Only the window that chose the file can confirm the displayed result. Bind that result to its decoded contents, selected groups, revision and current library listing. Changing groups invalidates consent even when the same groups are selected again. Paging alone preserves it. Keep saved searches off for each new choice. Rotation keeps the choice. Showing another library in its window ends it, also while its picker waits to open, unless the write has started.
