@@ -10,8 +10,6 @@ import java.io.InputStream
 import java.nio.channels.SeekableByteChannel
 import java.nio.file.Files
 import java.nio.file.Path
-import java.nio.file.StandardCopyOption.ATOMIC_MOVE
-import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Semaphore
@@ -104,10 +102,22 @@ class PickedPathTest {
 
     @Test
     fun theSizeIsThatOfTheFileThatIsRead() = runBlocking<Unit> {
-        file.writeBytes(byteArrayOf(1, 2, 3))
-        val other = directory.resolve("other").apply { writeBytes(ByteArray(9)) }
-        val replaced = PickedPath(file, PendingOpens(4)) { path -> Files.newByteChannel(path).also { Files.move(other, path, ATOMIC_MOVE, REPLACE_EXISTING) } }
-        replaced.read { stream, size -> assertEquals(3 to 3L, stream.readBytes().size to size) }
+        val original = directory.resolve("original")
+        val bytes = byteArrayOf(1, 2, 3)
+        file.writeBytes(ByteArray(9))
+        try {
+            original.writeBytes(bytes)
+            val replaced = PickedPath(file, PendingOpens(4)) { path ->
+                assertEquals(file, path)
+                Files.newByteChannel(original)
+            }
+            replaced.read { stream, size ->
+                assertEquals(bytes.size.toLong(), size)
+                assertContentEquals(bytes, stream.readBytes())
+            }
+        } finally {
+            original.deleteIfExists()
+        }
     }
 
     @Test
