@@ -44,11 +44,19 @@ Count one custom-details record per title with any override. A blank or rejected
 
 Compare only category names with the library, since Renkan can't reliably tell which account or file a title came from. `LibraryState.categoriesCurrent` says whether the last listing succeeded. Without it, say that nothing was compared. Never take it as no conflicts.
 
+### Confirmation in an isolated library
+
+The platform launchers still offer preview only. An internal confirmation flow needs a capacity policy for the open library and its staging directory. It can decline at any stage. Recheck the resident listing, available memory and database volume before writing. Wire limits bound decoding and mapping independently of this decision.
+
+Hash the staged bytes through EOF below format detection, including gzip framing. If choosing the source app requires another read, require the same length and SHA-256 on both passes. Discard the copy before displaying the preview. Plain Protobuf with unknown size can only be previewed. A verified gzip stream has its own length and checksum.
+
+Only the window that chose the file can confirm the displayed result. Bind that result to its decoded contents, selected groups, revision and current library listing. Changing groups invalidates consent even when the same groups are selected again. Paging alone preserves it. Keep saved searches off for each new choice.
+
 ## Consequences
 
 People can check a backup of any supported app, including what would be left out, without changing their library. Counts still reveal that something hidden exists.
 
-A file replaced by another of the same length while it is copied is not noticed unless its checksum fails. A plain Protobuf file that was already incomplete can't be recognised. Before a writer is added, it has to keep a digest of what was shown and decide whether such files may be imported.
+A file replaced by another of the same length while it is copied is not noticed unless its checksum fails. A plain Protobuf file that was already incomplete can't be recognised.
 
 Once a file is open on the desktop, cancelling closes it, but a read that the system itself holds up ends only when the disk answers. Until then closing the preview, quitting and a chapter opened meanwhile wait for it, as they do for a chapter's file.
 

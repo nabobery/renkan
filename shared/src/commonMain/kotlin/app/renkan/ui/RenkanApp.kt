@@ -2,21 +2,37 @@ package app.renkan.ui
 
 import androidx.compose.foundation.isSystemInDarkTheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import app.renkan.activation.Extensions
 import app.renkan.backup.BackupPreviews
+import app.renkan.backup.RestoreWindow
 import app.renkan.catalog.SourceRepositories
+import app.renkan.library.LibraryFilter
+import app.renkan.library.LibraryPublications
+import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.RepositoryId
 import app.renkan.source.Sources
+
+internal class RestoreVisibility {
+    val filter = mutableStateOf<LibraryFilter>(LibraryFilter.All)
+    val reveal = mutableStateOf(false)
+}
+
+internal class RestoreDisplay(val rows: LibraryState, val visibility: RestoreVisibility)
+internal val LocalRestoreDisplay = compositionLocalOf<RestoreDisplay?> { null }
 
 /**
  * The shared application root that each platform launcher hosts: the library, the chapter open from
@@ -39,24 +55,43 @@ fun RenkanApp(
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
 ) {
     RenkanTheme(darkTheme = darkTheme) {
-        val reader = library?.reader?.collectAsState()?.value
+        val reader = key(library) { library?.reader?.collectAsState()?.value }
         val saved = rememberSaveableStateHolder()
         var showingRepositories by rememberSaveable { mutableStateOf(false) }
         var showingSources by rememberSaveable { mutableStateOf(false) }
-        var checkingBackup by rememberSaveable { mutableStateOf(false) }
-        var leavingBackup by remember { mutableStateOf(false) }
+        val paired = backups?.takeUnless { it is RestoreWindow && !it.belongsTo(library) }
+        val window = paired as? RestoreWindow
+        val currentWindow by rememberUpdatedState(window)
+        if (window != null) DisposableEffect(window) {
+            onDispose { window.detachView(replaced = currentWindow !== window) }
+        }
+        var checkingBackup by rememberSaveable(library, paired) { mutableStateOf(false) }
+        var leavingBackup by remember(library, paired) { mutableStateOf(false) }
+        val published = key(library) { (library?.state as? LibraryPublications)?.publications?.collectAsState()?.value }
+        val display = published?.restoreLifetime?.let { lifetime ->
+            val visibility = remember(library, window, lifetime) { RestoreVisibility() }
+            RestoreDisplay(published.rows, visibility)
+        }
+        val visit = if (checkingBackup && reader == null && window != null) remember(window) { window.visit() } else null
+        if (visit != null) DisposableEffect(visit) { onDispose { visit.leave() } }
+        val frame = key(visit) { if (visit != null) window?.frame?.collectAsState()?.value else null }
         val leaveBackup = {
-            backups?.close()
-            checkingBackup = false
+            if (window == null) {
+                paired?.close()
+                checkingBackup = false
+            } else if (frame != null && visit?.back(frame) == true) {
+                checkingBackup = false
+            }
         }
         var searching by rememberSaveable { mutableStateOf(false) }
         var prefilled by rememberSaveable { mutableStateOf<String?>(null) }
-        LaunchedEffect(sources, shared) {
+        LaunchedEffect(sources, shared, library, paired) {
             if (sources == null || shared == null) return@LaunchedEffect
-            library?.closeChapter()
+            visit?.leave()
             leavingBackup = true
+            library?.closeChapter()
             try {
-                backups?.current()?.end()
+                paired?.current()?.end()
             } finally {
                 leavingBackup = false
             }
@@ -72,7 +107,11 @@ fun RenkanApp(
             onSharedTaken()
         }
         // A chapter asked for earlier can open now. It reads nothing until the backup chosen before it is gone.
-        LaunchedEffect(reader != null) { if (reader != null && checkingBackup) leaveBackup() }
+        LaunchedEffect(library, paired, reader != null) {
+            if (reader != null && checkingBackup) {
+                if (window == null) leaveBackup() else checkingBackup = false
+            }
+        }
         backHandler(reader != null) { library?.closeChapter() }
         if (library != null && reader != null) {
             val state = library.state.collectAsState().value
@@ -95,23 +134,34 @@ fun RenkanApp(
                 )
             }
             state.question?.let { QuestionDialog(it) }
-        } else if (backups != null && checkingBackup) {
-            backHandler(true, leaveBackup)
-            BackupScreen(backups, leaveBackup, isLeaving = { leavingBackup })
+        } else if (paired != null && checkingBackup) {
+            key(paired, library, visit) {
+                backHandler(true, leaveBackup)
+                BackupScreen(
+                    paired, leaveBackup,
+                    isLeaving = { leavingBackup },
+                    library = if (window == null) null else library,
+                    visit = visit,
+                )
+            }
         } else if (repositories != null && showingRepositories) {
             saved.SaveableStateProvider("repositories") { Repositories(repositories, extensions, onBack = { showingRepositories = false }, backHandler) }
         } else if (sources != null && showingSources) {
             saved.SaveableStateProvider("sources") { Sources(sources, searching, { searching = it }, prefilled, { prefilled = null }, onBack = { showingSources = false }, backHandler) }
         } else {
             saved.SaveableStateProvider("library") {
-                LibraryScreen(
-                    library,
-                    onRepositories = if (repositories == null) null else ({ showingRepositories = true }),
-                    onSources = if (sources == null) null else ({ showingSources = true }),
-                    onRefresh = sources?.let { it::refresh },
-                    onCheckBackup = if (backups == null) null else ({ checkingBackup = true }),
-                    sources = sources?.state?.collectAsState()?.value?.sources.orEmpty().associate { it.id to it.standing },
-                )
+                CompositionLocalProvider(LocalRestoreDisplay provides display) {
+                    key(library, display?.visibility) {
+                        LibraryScreen(
+                            library,
+                            onRepositories = if (repositories == null) null else ({ showingRepositories = true }),
+                            onSources = if (sources == null) null else ({ showingSources = true }),
+                            onRefresh = sources?.let { it::refresh },
+                            onCheckBackup = if (paired == null) null else ({ if (window == null || !leavingBackup) checkingBackup = true }),
+                            sources = sources?.state?.collectAsState()?.value?.sources.orEmpty().associate { it.id to it.standing },
+                        )
+                    }
+                }
             }
         }
     }

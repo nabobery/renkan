@@ -57,9 +57,12 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -101,6 +104,7 @@ import app.renkan.library.editionsFor
 import app.renkan.library.historyFor
 import app.renkan.library.isHidden
 import app.renkan.library.storage.CategoryId
+import app.renkan.library.storage.CategoryImpact
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.SourceInstanceId
@@ -160,10 +164,20 @@ fun LibraryScreen(
     sources: Map<SourceInstanceId, SourceStanding> = emptyMap(),
     onCheckBackup: (() -> Unit)? = null,
 ) {
-    val state = library?.state?.collectAsState()?.value ?: LibraryState(loaded = true)
-    var dialog by remember { mutableStateOf<LibraryDialog?>(null) }
-    var filter by rememberSaveable(stateSaver = LibraryFilterSaver) { mutableStateOf<LibraryFilter>(LibraryFilter.All) }
-    var showHidden by rememberSaveable { mutableStateOf(false) }
+    val display = LocalRestoreDisplay.current
+    val visibility = display?.visibility
+    val listed = display?.rows ?: key(library) { library?.state?.collectAsState()?.value ?: LibraryState(loaded = true) }
+    val stale = !listed.categoriesCurrent && listed.listingVersion > 0
+    val state = if (!stale) listed else listed.copy(
+        categories = emptyList(),
+        editions = listed.editions.filter { it.categories.isEmpty() && it.importedFrom == null },
+        removed = emptyList(),
+        history = emptyList(),
+    )
+    var dialog by remember(library) { mutableStateOf<LibraryDialog?>(null) }
+    var filter by visibility?.filter ?: rememberSaveable(stateSaver = LibraryFilterSaver) { mutableStateOf<LibraryFilter>(LibraryFilter.All) }
+    val reveal: MutableState<Boolean> = visibility?.reveal ?: rememberSaveable { mutableStateOf(false) }
+    var showHidden by reveal
     val shownFilter = state.shownFilter(filter, showHidden)
     if (state.categoriesCurrent && shownFilter != filter) SideEffect { filter = shownFilter }
     Scaffold(
@@ -172,7 +186,7 @@ fun LibraryScreen(
             TopAppBar(
                 title = { Text("Library") },
                 actions = {
-                    if (library != null && state.loaded && state.writable) {
+                    if (library != null && state.loaded && state.writable && !stale) {
                         if (state.editions.isNotEmpty() || state.categories.isNotEmpty()) {
                             TextButton(onClick = { dialog = LibraryDialog.ManageCategories }) { Text("Categories") }
                         }
@@ -213,6 +227,9 @@ fun LibraryScreen(
                     EmptyLibrary(Modifier.weight(1f)) {
                         AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup)
                         OutsideButton(state, library) { dialog = LibraryDialog.Outside }
+                        if (visibility != null && state.categories.any { it.hidden }) {
+                            HiddenChip(showHidden) { showHidden = it }
+                        }
                     }
                 }
             }
@@ -234,7 +251,16 @@ fun LibraryScreen(
             )
         }
     }
-    if (library != null) dialog?.let { LibraryDialogs(it, state, library, shownFilter) { next -> dialog = next } }
+    if (library != null) dialog?.let { open ->
+        if (stale && open != LibraryDialog.Outside) {
+            if (open !is LibraryDialog.EditionCategories) SideEffect { dialog = null }
+        } else {
+            val actions = key(open) { dialogActions(library, listed.listingVersion) }
+            LibraryDialogs(open, state, if (open == LibraryDialog.Outside) library else actions, shownFilter) { next ->
+                if (actions.current()) dialog = next
+            }
+        }
+    }
     state.question?.let { QuestionDialog(it) }
 }
 
@@ -900,6 +926,50 @@ internal fun readAgo(readAt: Instant, now: Instant): String {
         elapsed < 1.days -> elapsed.inWholeHours.let { if (it == 1L) "1 hour ago" else "$it hours ago" }
         elapsed < 2.days -> "Yesterday"
         else -> "${elapsed.inWholeDays} days ago"
+    }
+}
+
+@Composable
+internal fun dialogActions(library: LocalLibrary, version: Long): DialogActions {
+    val actions = remember(library, version) { DialogActions(library, version) }
+    DisposableEffect(actions) { onDispose { actions.closed = true } }
+    return actions
+}
+
+internal class DialogActions(private val library: LocalLibrary, private val version: Long) : LocalLibrary by library {
+    var closed = false
+    fun current() = !closed && state.value.listingVersion == version
+
+    override fun clearImportedReading(chapter: LibraryChapter) {
+        if (current()) library.clearImportedReading(chapter)
+    }
+
+    override fun setBookmark(chapterId: ChapterId, bookmarked: Boolean) {
+        if (current()) library.setBookmark(chapterId, bookmarked)
+    }
+
+    override fun createCategory(name: String) {
+        if (current()) library.createCategory(name)
+    }
+
+    override fun hideCategory(categoryId: CategoryId) {
+        if (current()) library.hideCategory(categoryId)
+    }
+
+    override fun renameCategory(categoryId: CategoryId, name: String) {
+        if (current()) library.renameCategory(categoryId, name)
+    }
+
+    override fun setCategoryMember(editionId: EditionId, categoryId: CategoryId, member: Boolean) {
+        if (current()) library.setCategoryMember(editionId, categoryId, member)
+    }
+
+    override fun confirmCategoryChange(impact: CategoryImpact, delete: Boolean) {
+        if (current()) library.confirmCategoryChange(impact, delete)
+    }
+
+    override fun restoreEdition(editionId: EditionId) {
+        if (current()) library.restoreEdition(editionId)
     }
 }
 

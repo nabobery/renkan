@@ -235,6 +235,51 @@ class LibraryScreenTest {
     )
 
     @Test
+    fun staleListingRevokesCategoryFilterAndOpenDialogBeforeRetry() {
+        val current = LibraryState(loaded = true, categoriesCurrent = true, listingVersion = 1,
+            editions = listOf(standard.copy(categories = setOf(reading.id))), categories = listOf(reading))
+        val library = FakeLibrary(current)
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Fixture Reading").performClick()
+            onNodeWithText("Categories").performClick()
+            val retained = onNodeWithContentDescription("Hide Fixture Reading").fetchSemanticsNode()
+                .config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action!!
+            runOnIdle {
+                library.state.value = current.copy(categoriesCurrent = false, listingVersion = 2)
+                retained()
+            }
+            onAllNodesWithText("Fixture Reading", substring = true, useUnmergedTree = true).assertCountEquals(0)
+            onAllNodes(hasContentDescription("Hide Fixture Reading")).assertCountEquals(0)
+            assertEquals(emptyList(), library.calls)
+            library.state.value = current.copy(categories = listOf(reading.copy(hidden = true)), listingVersion = 3)
+            onAllNodesWithText("Fixture Reading", substring = true).assertCountEquals(0)
+            onNodeWithText("Categories").performClick()
+            onNodeWithText("Fixture Reading").assertExists()
+        }
+    }
+
+    @Test
+    fun staleOutsideChapterActionsCannotMutateAHiddenTitle() {
+        val library = FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true, listingVersion = 1, outside = OutsideCounts(1)))
+        library.outside = { ListingPage(listOf(OutsideTitle(collector.id, "Collector", ImportedOrigin("0", null))), false) }
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Outside the library", substring = true).performScrollTo().performClick()
+            onNodeWithText("Collector").performClick()
+            onNodeWithContentDescription("More actions for Translated in Collector").performClick()
+            val actions = listOf("Clear imported reading", "Bookmark").map {
+                onNodeWithText(it).fetchSemanticsNode().config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action!!
+            }
+            runOnIdle {
+                library.state.value = library.state.value.copy(listingVersion = 2, outside = OutsideCounts(hidden = 1))
+                actions.forEach { it() }
+            }
+        }
+        assertEquals(emptyList(), library.calls)
+    }
+
+    @Test
     fun anOutsideTitleWithoutMembersOrHistoryShowsClaimsButNeverOffersReading() {
         val library = FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true, outside = OutsideCounts(1)))
         library.outside = { ListingPage(listOf(OutsideTitle(collector.id, "Collector", ImportedOrigin("0", null))), false) }

@@ -49,6 +49,14 @@ The first Android mapping uses adapter version 1. Advance the version when a rel
 
 Receipt counts contain only positive totals by record and outcome. Whole-file warnings and unused fields stay in the preview. The schema lists the allowed names, so adding one later rebuilds a table.
 
+### Recovery
+
+Before preparing rows and again inside the write transaction, check for the attempt's receipt. A match gives the stored time and counts. Report any difference from the preview. Reuse of the ID with different choices or input is a conflict. For a new import, verify the full receipt before commit.
+
+After the write starts, closing a window detaches the preview. Shutdown waits for the transaction and recovery. If acknowledgement is lost, check the receipt in a new transaction. A failed read leaves the result unknown and blocks a new import. Retry only the read. A new process can report the last committed receipt without the backup file.
+
+Refresh the library separately. A failed refresh leaves the receipt intact. Withhold stale category names and imported details. Revealing hidden categories applies only to the current window, destination and import.
+
 ## Consequences
 
 A library can keep titles, categories and reading claims without their sources, and can show later what an import did, also after the process ended during it.

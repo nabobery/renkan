@@ -78,7 +78,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -124,7 +123,7 @@ import kotlin.time.Clock
  * whose pages changed.
  */
 class LibraryController internal constructor(
-    databasePath: String,
+    internal val databasePath: String,
     private val documents: LocalDocuments,
     private val picker: ChapterPicker,
     private val grants: GrantStore,
@@ -134,6 +133,7 @@ class LibraryController internal constructor(
     private val reading: PageReading? = null,
     private val remoteChapters: RemoteChapters? = null,
     private val beforeReading: () -> suspend () -> Unit = { {} },
+    open: suspend (String) -> LibraryDatabase = { LibraryDatabase.open(it) },
 ) : LocalLibrary {
 
     constructor(
@@ -147,10 +147,15 @@ class LibraryController internal constructor(
         beforeReading: () -> suspend () -> Unit = { {} },
     ) : this(databasePath, documents, picker, grants, scope, LocalChapterIndexer(), {}, reading, remoteChapters, beforeReading)
 
-    private val mutableState = MutableStateFlow(LibraryState(readsSources = reading != null && remoteChapters != null))
-    override val state: StateFlow<LibraryState> = mutableState.asStateFlow()
+    private val mutableState = LibraryPublications(LibraryState(readsSources = reading != null && remoteChapters != null))
+    override val state: StateFlow<LibraryState> = mutableState
+    internal val restoreLifetime get() = mutableState.publications.value.restoreLifetime
 
-    private val database = scope.async(Dispatchers.IO) { LibraryDatabase.open(databasePath) }
+    internal fun bindRestores() {
+        mutableState.startRestoreLifetime { it }
+    }
+
+    private val database = scope.async(Dispatchers.IO) { open(databasePath) }
     private val serial = Mutex()
 
     /**
@@ -778,9 +783,41 @@ class LibraryController internal constructor(
     }
 
     /** Shows what was stored from a source, with [notice] about it, and tells the open chapter. */
-    internal suspend fun showStored(notice: String?) {
-        publishListing(notice?.let(::Outcome))
+    internal suspend fun showStored(notice: String?): Long? {
+        val version = publishListing(notice?.let(::Outcome))
         checkOpenSession(relinked = null)
+        return version
+    }
+
+    /** Held through disposal of the decoded input and mapped rows, before any waiting relist. */
+    internal inner class RestoreListing {
+        suspend fun invalidate() {
+            listing.lock(this)
+            mutableState.startRestoreLifetime { it.staleListing() }
+        }
+
+        suspend fun <T> write(
+            version: Long,
+            probe: suspend () -> Unit,
+            promote: () -> Boolean,
+            apply: suspend () -> T,
+        ): T? {
+            listing.lock(this)
+            probe()
+            val accepted = synchronized(admission) {
+                val state = mutableState.value
+                state.loaded && state.categoriesCurrent && state.listingVersion == version && state.canStartAction && promote()
+            }
+            if (!accepted) return null
+            return withContext(NonCancellable) {
+                mutableState.startRestoreLifetime { it.staleListing() }
+                apply()
+            }
+        }
+
+        fun release() {
+            if (listing.holdsLock(this)) listing.unlock(this)
+        }
     }
 
     /**
@@ -968,14 +1005,14 @@ class LibraryController internal constructor(
      * showing hold [listing] together, so what is shown never goes back to an earlier read. When the
      * library cannot be read, imported titles are withheld.
      */
-    private suspend fun publishListing(outcome: Outcome? = null, duringAction: Boolean = false) {
+    private suspend fun publishListing(outcome: Outcome? = null, duringAction: Boolean = false): Long? {
         val db = try {
             database.await()
         } catch (_: Exception) {
             outcome?.let { shown -> mutableState.update { it.showing(shown, duringAction || it.activity != null) } }
-            return
+            return null
         }
-        listing.withLock {
+        return listing.withLock {
             val listed = try {
                 val unlisted = mutableState.value.unlisted?.id
                 db.read { reader -> reader.listing(unlisted) }
@@ -987,6 +1024,7 @@ class LibraryController internal constructor(
                 val shown = outcome?.let { updated.showing(it, duringAction || updated.activity != null) } ?: updated
                 shown.copy(loaded = true)
             }
+            if (listed == null) null else mutableState.value.listingVersion
         }
     }
 

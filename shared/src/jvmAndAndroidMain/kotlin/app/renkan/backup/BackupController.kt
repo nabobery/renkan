@@ -1,6 +1,5 @@
 package app.renkan.backup
 
-import app.renkan.backup.PreviewProblem.Incomplete
 import app.renkan.backup.PreviewProblem.NotEnoughMemory
 import app.renkan.backup.PreviewProblem.TooLarge
 import app.renkan.backup.PreviewProblem.Unavailable
@@ -13,7 +12,6 @@ import app.renkan.library.index.ChapterContainerException
 import app.renkan.reader.ResourceBudget
 import java.io.IOException
 import java.io.InputStream
-import java.nio.file.Files
 import java.nio.file.Path
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -79,8 +77,6 @@ class BackupController internal constructor(
         val selection = MutableStateFlow(PreviewSelection(DefaultGroups))
     }
 
-    private class Refusal(val problem: PreviewProblem) : Exception()
-
     private val mutableState = MutableStateFlow<BackupState>(BackupState.Idle())
     override val state: StateFlow<BackupState> = mutableState.asStateFlow()
 
@@ -114,7 +110,7 @@ class BackupController internal constructor(
     fun choose(files: BackupFiles) = replace(BackupState.Working(PreviewStep.Choosing)) { session ->
         val problem = try {
             files.pick()?.let { preview(session, it) }
-        } catch (refusal: Refusal) {
+        } catch (refusal: PreviewRefusal) {
             refusal.problem
         } catch (_: ChapterContainerException) {
             TooLarge
@@ -205,41 +201,15 @@ class BackupController internal constructor(
         }
     }
 
-    /** Shows the backup until cancelled. Throws a [Refusal] when there is nothing to show. */
+    /** Shows the backup until cancelled. Throws a [PreviewRefusal] when there is nothing to show. */
     private suspend fun preview(session: Session, picked: PickedBackup): Nothing {
-        val reservation = memory.tryReserve(reservedBytes) ?: throw Refusal(NotEnoughMemory)
+        val reservation = memory.tryReserve(reservedBytes) ?: throw PreviewRefusal(NotEnoughMemory)
         try {
             publish(session, BackupState.Working(PreviewStep.Copying))
-            val contents = picked.read { stream, size ->
-                staging.withStagedCopy({ stream }) { copy ->
-                    if (size != null && Files.size(copy) != size) throw Refusal(Incomplete)
-                    try {
-                        androidContents(decoded(session, copy), isSizeKnown = size != null, limits = limits)
-                    } catch (failure: BackupRejection) {
-                        throw Refusal(failure.problem.forPreview())
-                    }
-                }
-            }
-            show(session, contents)
+            val backup = picked.stage(staging, decode, limits, { publish(session, it) }, session.namedApp::await)
+            show(session, backup.contents)
         } finally {
             reservation.release()
-        }
-    }
-
-    private suspend fun decoded(session: Session, copy: Path): BackupDecoding.Decoded {
-        var app: AndroidBackupApp? = null
-        while (true) {
-            publish(session, BackupState.Working(PreviewStep.Reading))
-            when (val result = decode.decode(app) { Files.newInputStream(copy) }) {
-                is BackupDecoding.Decoded -> return result
-                is BackupDecoding.Refused -> throw Refusal(result.problem.forPreview())
-                is BackupDecoding.AidokuDecoded -> throw Refusal(UnsupportedFormat)
-                is BackupDecoding.SourceAppNeeded -> {
-                    if (app != null) throw Refusal(Unreadable)
-                    publish(session, BackupState.AppNeeded(result.choices))
-                    app = session.namedApp.await()
-                }
-            }
         }
     }
 
@@ -269,7 +239,7 @@ class BackupController internal constructor(
     }
 }
 
-private fun BackupProblem.forPreview(): PreviewProblem = when (this) {
+internal fun BackupProblem.forPreview(): PreviewProblem = when (this) {
     BackupProblem.AidokuDisabled, BackupProblem.UnsupportedMarkup, BackupProblem.Json,
     BackupProblem.UnsupportedGzip, BackupProblem.UnsupportedPropertyListVersion,
     -> UnsupportedFormat

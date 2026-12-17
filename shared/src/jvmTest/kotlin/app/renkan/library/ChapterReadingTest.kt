@@ -1,10 +1,21 @@
 package app.renkan.library
 
 import java.io.InputStream
+import app.renkan.backup.retainedClick
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.v2.runComposeUiTest
+import app.renkan.ui.RenkanApp
 import app.renkan.backup.PreviewStep
 import app.renkan.backup.PickedBackup
 import app.renkan.backup.BackupState
 import app.renkan.backup.BackupController
+import app.renkan.backup.RestoreController
+import app.renkan.backup.RestorePhase
+import app.renkan.backup.RestoreSpace
+import app.renkan.backup.RestoreStep
+import app.renkan.backup.RestoreCapacity
 import androidx.sqlite.execSQL
 import app.renkan.activation.PackageApproval
 import app.renkan.activation.Sha256
@@ -389,7 +400,39 @@ class ChapterReadingTest {
     }
 
     @Test
-    fun chapterWaitsForTheBackupChosenBeforeItAndNotForALaterOne() = fixture {
+    fun chapterWaitsForTheBackupChosenBeforeItAndNotForALaterOne() = chapterWait(scoped = false)
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun readerNavigationRevokesTheIdleBackupVisit() = fixture {
+        add(archive("Chapter.cbz", 1, 2, 3))
+        val restore = RestoreController(library, root.resolve("backups"), 128L shl 20, scope, RestoreCapacity { _, _ -> null })
+        val observer = restore.openWindow { error("Stale picker") }
+        val later = restore.openWindow { if (it.claim()) awaitCancellation() else null }
+        beforeReading = { restore.current()::end }
+        try {
+            runComposeUiTest {
+                setContent { RenkanApp(library = library, backups = observer) }
+                onNodeWithText("Check a backup").performClick()
+                val choose = onNodeWithText("Choose a file").retainedClick()
+                runBlocking { open().firstShown() }
+                waitForIdle()
+                close()
+                onNodeWithText("Check a backup").assertExists()
+                later.choose()
+                val active = later.current()
+                runOnIdle { choose() }
+                assertSame(active, restore.current())
+            }
+        } finally {
+            restore.end()
+        }
+    }
+
+    @Test
+    fun chapterWaitsOnlyForTheScopedWorkItCaptured() = chapterWait(scoped = true)
+
+    private fun chapterWait(scoped: Boolean) = fixture {
         add(archive("Chapter.cbz", 1, 2, 3))
         val reading = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
@@ -401,19 +444,24 @@ class ChapterReadingTest {
                 withContext(NonCancellable) { release.await() }
             }
         }
-        val backups = BackupController({ slow }, root.resolve("backups"), library.state, 1L shl 30, scope)
-        beforeReading = { backups.current()::end }
+        val directory = root.resolve("backups")
+        val restore = if (scoped) RestoreController(library, directory, 128L shl 20, scope, RestoreCapacity { _, _ -> null }) else null
+        val preview = if (!scoped) BackupController({ slow }, directory, library.state, 1L shl 30, scope) else null
+        val first = restore?.openWindow { if (it.claim()) slow else null } ?: checkNotNull(preview)
+        val later = restore?.openWindow { if (it.claim()) awaitCancellation() else null } ?: checkNotNull(preview)
+        beforeReading = { (restore?.current() ?: first.current())::end }
         documents.openGate = CompletableDeferred(Unit)
-        backups.choose()
+        first.choose()
         withTimeout(10_000) { reading.await() }
 
         val reader = open()
-        backups.choose { awaitCancellation() }
+        if (preview != null) preview.choose { awaitCancellation() } else later.choose()
         assertNull(withTimeoutOrNull(200) { documents.openEntered.await() })
         release.complete(Unit)
         reader.firstShown()
-        assertEquals(BackupState.Working(PreviewStep.Choosing), backups.state.value)
-        backups.end()
+        assertEquals(BackupState.Working(PreviewStep.Choosing), later.state.value)
+        restore?.end()
+        preview?.end()
     }
 
     @Test
@@ -1236,6 +1284,46 @@ class ChapterReadingTest {
         assertNull(shown.unlisted)
         assertEquals(two.id, shown.adjacentChapter(one.id, forward = true)?.id)
         reopened.close()
+    }
+
+    @Test
+    fun unlistedChaptersInvalidateAnOutstandingSpaceProbe() = fixture {
+        val edition = addSeries("Ch. 1.cbz", "Ch. 2.cbz")
+        library.close()
+        readFromASource(edition)
+        val reopened = restarted()
+        val version = reopened.state.value.listingVersion
+        val probing = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val phases = mutableListOf<RestorePhase>()
+        val restore = RestoreController(reopened, root.resolve("stages"), 128L shl 20, scope, RestoreCapacity { _, usage ->
+            phases.add(usage.phase)
+            probing.complete(Unit)
+            resume.await()
+            RestoreSpace(1024, 1024)
+        })
+        val window = restore.openWindow { entry ->
+            if (!entry.claim()) return@openWindow null
+            object : PickedBackup {
+                override suspend fun <T> read(block: suspend (InputStream, Long?) -> T) = byteArrayOf(0).inputStream().use { block(it, 1L) }
+            }
+        }
+        try {
+            withTimeout(10_000) {
+                window.choose()
+                probing.await()
+                reopened.openChapter(edition.chapters.first().id)
+                reopened.state.first { it.unlisted?.chapters?.size == 2 }
+                assertEquals(version, reopened.state.value.listingVersion)
+                resume.complete(Unit)
+                window.frame.first { it.step == RestoreStep.Refused }
+                assertEquals(listOf(RestorePhase.Stage), phases)
+            }
+        } finally {
+            resume.complete(Unit)
+            restore.end()
+            reopened.close()
+        }
     }
 
     @Test

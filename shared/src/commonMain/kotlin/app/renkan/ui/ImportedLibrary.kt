@@ -120,7 +120,7 @@ internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: ()
                                 ImportedHeader(title.origin)
                             },
                         ) { chapter ->
-                            Chapter(chapter, title.seriesTitle, false, state.writable, false, library)
+                            Chapter(chapter, title.seriesTitle, false, state.writable, false, dialogActions(library, state.listingVersion))
                         }
                     }
                 }

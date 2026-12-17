@@ -4,6 +4,12 @@ import app.renkan.backup.BackupProblem.*
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.ensureActive
 
+internal class DecodeUsage : kotlin.coroutines.AbstractCoroutineContextElement(Key) {
+    companion object Key : CoroutineContext.Key<DecodeUsage>
+    var bytes = 0L
+    var records = 0
+}
+
 internal class BackupRejection(val problem: BackupProblem) : Exception(problem.toString())
 
 internal fun reject(problem: BackupProblem): Nothing = throw BackupRejection(problem)
@@ -268,6 +274,10 @@ internal class BackupWireReader(private val input: BackupInput, private val limi
         bufferPosition = 0
         bufferEnd = 0
         if (count == -1) {
+            context[DecodeUsage]?.let {
+                it.bytes = bytesReceived
+                it.records = records
+            }
             isAtEnd = true
             return false
         }
