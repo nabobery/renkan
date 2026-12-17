@@ -12,6 +12,7 @@ import app.renkan.library.storage.ImportedHistoryFacts
 import app.renkan.library.storage.StoredChapter
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
@@ -95,7 +96,7 @@ class MergeReadingTest {
         val claimOnly = plan(chapter(page = 3, marked = false), says(read = true, marked = true), setOf(claim))
         assertEquals(mapOf(Partial to 1), claimOnly.of(ImportRecord.Reading))
         assertEquals(mapOf(KeptLocal to 1), claimOnly.of(ImportRecord.ChapterField))
-        assertEquals(emptyList(), claimOnly.bookmarks())
+        assertEquals(listOf<MergeEffect>(MergeEffect.SetClaim(ChapterId("id-c"), read = true, lastPage = 3, generation = 0)), claimOnly.effects)
 
         val bookmarkOnly = plan(chapter(page = 3, marked = false, current = 1), says(read = true, marked = true), setOf(claim, bookmark))
         assertEquals(mapOf(Partial to 1), bookmarkOnly.of(ImportRecord.Reading))
@@ -143,6 +144,22 @@ class MergeReadingTest {
         assertEquals(plans[0].counts, plans[1].counts)
         assertEquals(listOf("id-a", "id-b"), plans.map { it.effectsOf<MergeEffect.SetClaim>().single().chapter.value })
         assertTrue(plans[0].basis != plans[1].basis)
+    }
+
+    @Test
+    fun aPageOfChaptersBeyondTheLastIsEmptyHoweverFar() = decoding {
+        val count = TitlePage.ROWS + 10
+        val contents = komikku { series(7, "s") { for (at in 0 until count) chapter("c$at") { varint(4, 1) } } }
+        val facts = contents.compareWith(FakeLibrary(mapOf(storedTitle("s", *Array(count) { storedChapter("c$it", it, page = 1) }))))
+        val plan = MergePlan(facts, MergeChoices(setOf(R)))
+        assertEquals((0 until TitlePage.ROWS).toList() to true, chapterOffers(plan, 0, 0).let { (rows, more) -> rows.map { it.chapter } to more })
+        assertEquals((TitlePage.ROWS until count).toList() to false, chapterOffers(plan, 0, 1).let { (rows, more) -> rows.map { it.chapter } to more })
+        // The second of these has a first row below zero as an Int and the third one of 4, a row that exists.
+        for (page in listOf(2, 42_949_673, 85_899_346, Int.MAX_VALUE)) {
+            assertEquals(emptyList<ChapterOffer>() to false, chapterOffers(plan, 0, page), "$page")
+            assertEquals(emptyList<ChapterOffer>() to false, chapterOffers(plan, 5, page), "$page")
+        }
+        for (page in listOf(-1, Int.MIN_VALUE)) assertFailsWith<IllegalArgumentException> { chapterOffers(plan, 0, page) }
     }
 
     @Test

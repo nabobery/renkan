@@ -14,9 +14,11 @@ internal data class MergePreview(
     val detailDifferences: Int,
     /** Whether another collection shows some of these titles already. */
     val overlaps: Boolean,
-    /** Visible categories whose names the library has already. */
+    /** One page of the visible categories whose names the library has already. */
     val categories: List<CategoryQuestion>,
+    /** How many there are on every page, answered or not. */
     val categoryQuestions: Int,
+    val categoryPage: Int,
     val page: MergePage,
 )
 
@@ -31,9 +33,10 @@ internal data class MergeRow(val title: Int, val name: String?, val source: Stri
 /** A chapter for which something can be accepted by itself, named only by its number and translation. */
 internal data class ChapterOffer(val chapter: Int, val number: String?, val translation: String?, val claim: Boolean, val bookmark: Boolean, val history: Boolean)
 
-private const val MAX_QUESTIONS = 20
+private const val QUESTION_ROWS = 20
 
-internal fun mergePreviewOf(plan: MergePlan, page: Int): MergePreview {
+/** Titles and category questions turn their pages apart. A page beyond the last is the last one. */
+internal fun mergePreviewOf(plan: MergePlan, page: Int, categoryPage: Int = 0): MergePreview {
     val facts = plan.facts
     val contents = facts.contents
     val listed = contents.listed.filter { it !in facts.privateTitles && it !in facts.incoming.excluded && it !in facts.incoming.unclear && facts.titles[it] !is TitleMatch.Closed }
@@ -47,9 +50,10 @@ internal fun mergePreviewOf(plan: MergePlan, page: Int): MergePreview {
         )
     }
     val questions = plan.categoryQuestions()
+    val asked = categoryPage.coerceIn(0, maxOf(0, (questions.size - 1) / QUESTION_ROWS))
     return MergePreview(
         plan.choices.revision, plan.result, plan.counts, plan.hidden, plan.membershipDifferences, plan.detailDifferences, facts.overlaps,
-        questions.take(MAX_QUESTIONS), questions.size, MergePage(shown, rows, listed.size),
+        questions.drop(asked * QUESTION_ROWS).take(QUESTION_ROWS), questions.size, asked, MergePage(shown, rows, listed.size),
     )
 }
 
@@ -57,6 +61,8 @@ internal fun mergePreviewOf(plan: MergePlan, page: Int): MergePreview {
 internal fun chapterOffers(plan: MergePlan, title: Int, page: Int): Pair<List<ChapterOffer>, Boolean> {
     require(page >= 0)
     val match = plan.facts.titles.getOrNull(title) as? TitleMatch.Open ?: return emptyList<ChapterOffer>() to false
+    val first = page.toLong() * TitlePage.ROWS
+    if (first >= match.chapters.size) return emptyList<ChapterOffer>() to false
     val found = match.chapters.asSequence().withIndex().mapNotNull { (position, chapter) ->
         chapter ?: return@mapNotNull null
         ChapterOffer(
@@ -64,7 +70,7 @@ internal fun chapterOffers(plan: MergePlan, title: Int, page: Int): Pair<List<Ch
             claim = plan.isOffered(MergeItem.Claim(title, position)), bookmark = plan.isOffered(MergeItem.Bookmark(title, position)),
             history = plan.isOffered(MergeItem.History(title, position)),
         ).takeIf { it.claim || it.bookmark || it.history }
-    }.drop(page * TitlePage.ROWS).take(TitlePage.ROWS + 1).toList()
+    }.drop(first.toInt()).take(TitlePage.ROWS + 1).toList()
     return found.take(TitlePage.ROWS) to (found.size > TitlePage.ROWS)
 }
 

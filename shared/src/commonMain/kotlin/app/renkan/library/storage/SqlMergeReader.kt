@@ -246,34 +246,34 @@ internal class SqlMergeReader(
 
     private class Measured(val rows: Long, val bytes: Long)
 
-    private fun count(limited: String, vararg arguments: Any?, visits: Long = 1): Long {
-        val rows = list("SELECT count(*) FROM ($limited)", *arguments, budget.rowProbe) { it.getLong(0) }.single()
-        charge(rows, visits)
-        return rows
-    }
+    private fun count(limited: String, vararg arguments: Any?, visits: Long = 1): Long = probe(limited, arguments, visits) { 0 }.rows
 
     /** How many rows [limited] has and the sum of their `size`. Each row stands for [visits]. */
-    private fun measure(limited: String, vararg arguments: Any?, visits: Long = 1): Measured {
-        val result = list("SELECT count(*), ifnull(sum(size), 0) FROM ($limited)", *arguments, budget.rowProbe) { Measured(it.getLong(0), it.getLong(1)) }.single()
-        charge(result.rows, visits)
-        return result
+    private fun measure(limited: String, vararg arguments: Any?, visits: Long = 1): Measured = probe(limited, arguments, visits) { it.getLong(0) }
+
+    /** Counts here and not in SQLite, which would look at every row before a cancelled caller could stop it. */
+    private fun probe(limited: String, arguments: Array<out Any?>, visits: Long, sizeOf: (SQLiteStatement) -> Long): Measured {
+        var rows = 0L
+        var bytes = 0L
+        forEachRow(limited, *arguments, budget.rowProbe(visits)) {
+            budget.visit(visits)
+            rows++
+            bytes += sizeOf(it)
+        }
+        return Measured(rows, bytes)
     }
 
-    private fun charge(rows: Long, visits: Long) {
-        for (visit in 0 until visits) budget.visit(rows)
-    }
+    private fun <T> list(sql: String, vararg arguments: Any?, row: (SQLiteStatement) -> T): List<T> = buildList { forEachRow(sql, *arguments) { add(row(it)) } }
 
-    private fun <T> list(sql: String, vararg arguments: Any?, row: (SQLiteStatement) -> T): List<T> {
+    private fun forEachRow(sql: String, vararg arguments: Any?, row: (SQLiteStatement) -> Unit) {
         requireActive()
         budget.query()
         val statement = statements.getOrPut(sql) { connection.prepare(sql) }
         try {
             statement.bindAll(*arguments)
-            return buildList {
-                while (statement.step()) {
-                    budget.ensureActive()
-                    add(row(statement))
-                }
+            while (statement.step()) {
+                budget.ensureActive()
+                row(statement)
             }
         } finally {
             statement.reset()

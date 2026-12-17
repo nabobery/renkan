@@ -33,8 +33,8 @@ internal class MergeBudget(val limits: MergeLimits, val ensureActive: () -> Unit
     var keptBytes = 0L
         private set
 
-    /** One more than may still be read, so that a count up to it shows whether there are too many. */
-    val rowProbe: Long get() = (limits.maxRows - rows).let { if (it == Long.MAX_VALUE) it else it + 1 }
+    /** One more than may still be read of rows that each stand for [visits], so that the last one shows that there are too many. */
+    fun rowProbe(visits: Long): Long = ((limits.maxRows - rows) / visits).let { if (it == Long.MAX_VALUE) it else it + 1 }
 
     fun query() {
         ensureActive()
@@ -64,6 +64,16 @@ internal class MergeBudget(val limits: MergeLimits, val ensureActive: () -> Unit
         keptBytes = added(keptBytes, RECORD_BYTES + texts.sumOf { if (it == null) 0L else TEXT_BYTES + 2L * it.length }, limits.maxKeptBytes)
     }
 
+    /** Claims memory for [count] places in a list, each of which can hold a number. */
+    fun keepPlaces(count: Int) {
+        keptBytes = added(keptBytes, PLACE_BYTES * count, limits.maxKeptBytes)
+    }
+
+    /** Claims memory for [count] entries of a map or records of a few numbers. */
+    fun keepEntries(count: Int) {
+        keptBytes = added(keptBytes, ENTRY_BYTES * count, limits.maxKeptBytes)
+    }
+
     private fun added(used: Long, more: Long, limit: Long): Long {
         check(more >= 0)
         if (more > limit - used) throw MergeTooLargeException()
@@ -73,6 +83,8 @@ internal class MergeBudget(val limits: MergeLimits, val ensureActive: () -> Unit
     private companion object {
         const val RECORD_BYTES = 160L
         const val TEXT_BYTES = 56L
+        const val PLACE_BYTES = 32L
+        const val ENTRY_BYTES = 128L
     }
 }
 

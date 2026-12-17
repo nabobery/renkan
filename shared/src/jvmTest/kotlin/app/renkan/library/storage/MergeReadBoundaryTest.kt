@@ -42,6 +42,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
@@ -60,12 +61,18 @@ class MergeReadBoundaryTest {
         var runs = 0
         var longestText = 0
 
+        /** The last whole number given to each statement, which for a probe is its limit, and the rows it returned. */
+        val limits = HashMap<String, Long>()
+        val rows = HashMap<String, Int>()
+
         @Volatile var onRow: (sql: String) -> Unit = {}
 
         fun forget() {
             prepared.clear()
             runs = 0
             longestText = 0
+            limits.clear()
+            rows.clear()
         }
 
         override fun open(fileName: String): SQLiteConnection {
@@ -81,7 +88,16 @@ class MergeReadBoundaryTest {
                         override fun step(): Boolean {
                             if (!isRunning) runs++
                             isRunning = true
-                            return statement.step().also { if (it) onRow(sql) }
+                            return statement.step().also {
+                                if (!it) return@also
+                                rows[sql] = (rows[sql] ?: 0) + 1
+                                onRow(sql)
+                            }
+                        }
+
+                        override fun bindLong(index: Int, value: Long) {
+                            limits[sql] = value
+                            statement.bindLong(index, value)
                         }
 
                         override fun reset() {
@@ -170,14 +186,31 @@ class MergeReadBoundaryTest {
             queries.addAll(driver.selects)
         }
         withRawConnection(path) { db ->
-            // Rows of these are counted first, with a limit, whatever they belong to.
-            val counted = setOf("category", "imported_category", "imported_saved_search", "import_collection", "edition_category", "o", "(subquery-1)", "CONSTANT")
+            // Only these look at rows whatever those belong to. Each is a count with a limit, or comes after it.
+            val walks = setOf(
+                "category" to "AS size FROM category LIMIT ?", "category" to "SELECT id, name, hidden FROM category ORDER BY rowid",
+                "imported_saved_search" to "FROM imported_saved_search LIMIT ?", "imported_saved_search" to "SELECT source_key, source_written, name, query, filters FROM imported_saved_search",
+                "edition_category" to "SELECT 1 FROM edition_category LIMIT ?", "import_collection" to "SELECT 1 FROM import_collection LIMIT ?",
+                "o" to "SELECT 1 FROM import_collection o CROSS JOIN imported_edition i",
+            )
+            val walked = HashSet<Pair<String, String>>()
+            var lookups = 0
             for (sql in queries) {
                 val plan = db.prepare("EXPLAIN QUERY PLAN $sql").use { row -> buildList { while (row.step()) add(row.getText(3)) } }
                 println("$sql\n  ${plan.joinToString("\n  ")}\n")
-                for (step in plan.filter { it.startsWith("SCAN") }) assertTrue(step.split(" ")[1] in counted, "$step in $sql")
+                for (step in plan.filter { it.startsWith("SCAN") && it != "SCAN CONSTANT ROW" }) {
+                    val walk = walks.singleOrNull { (table, query) -> step.split(" ")[1] == table && query in sql }
+                    walked.add(assertNotNull(walk, "$step in $sql"))
+                }
+                if ("FROM edition_category WHERE edition_id = ?" in sql) {
+                    assertEquals(1, plan.size, "$plan")
+                    assertTrue(plan.single().startsWith("SEARCH edition_category USING") && plan.single().endsWith("(edition_id=?)"), "$plan")
+                    lookups++
+                }
                 assertFalse(plan.any { "TEMP B-TREE" in it || "AUTOMATIC" in it }, "$plan")
             }
+            assertEquals(walks, walked)
+            assertEquals(2, lookups)
         }
     }
 
@@ -219,22 +252,41 @@ class MergeReadBoundaryTest {
     fun cancellingStopsAtTheNextRowAndLetsTheWaitingSaveThrough() = libraryTest { path ->
         val contents = file(3)
         seed(path, contents)
+        cancelAtTheSecondRow(path, contents, into(), "p.generation")
+    }
+
+    @Test
+    fun cancellingStopsWhileRowsAreCountedAndMeasured() = libraryTest { path ->
+        val contents = file(3)
+        seed(path, contents)
+        rawExecute(path, *Array(5) { "INSERT INTO category VALUES ('more$it', 'Category $it', 0)" }, *Array(5) { "INSERT INTO import_collection VALUES ('other$it', 'android')" },
+            *Array(5) { "INSERT INTO imported_saved_search VALUES ('search$it', 'a', '7', 1, 'n$it', NULL, NULL)" })
+        val probes = listOf(
+            into() to "AS size FROM category LIMIT", into() to "SELECT 1 FROM chapter WHERE edition_id = ? LIMIT", into() to "FROM imported_chapter i JOIN chapter c ON c.id = i.chapter_id WHERE i.edition_id = ? LIMIT",
+            into() to "FROM imported_saved_search LIMIT", separately to "SELECT 1 FROM edition_category LIMIT", separately to "SELECT 1 FROM import_collection LIMIT",
+        )
+        for ((scope, probe) in probes) cancelAtTheSecondRow(path, contents, scope, probe)
+    }
+
+    /** Cancels while a save waits and [query] has returned two of its rows, and expects that it returns no third. */
+    private suspend fun cancelAtTheSecondRow(path: String, contents: BackupContents, scope: MergeScope, query: String) {
+        val before = withLibrary(path) { db -> db.read { reader -> reader.categories().map { it.name } } }
         counted(path) { driver, db ->
             val entered = CountDownLatch(1)
             val release = CountDownLatch(1)
             var rows = 0
             driver.onRow = { sql ->
-                if ("p.generation" in sql && ++rows == 2) {
+                if (query in sql && ++rows == 2) {
                     entered.countDown()
                     check(release.await(TIMEOUT_SECONDS, SECONDS)) { "The test did not release the read." }
                 }
             }
             withTimeout(TIMEOUT_SECONDS.seconds) {
                 coroutineScope {
-                    val comparing = async(Dispatchers.IO) { compareDestination(contents, into(), db, amplyLimited) }
+                    val comparing = async(Dispatchers.IO) { compareDestination(contents, scope, db, amplyLimited) }
                     try {
-                        assertTrue(entered.await(TIMEOUT_SECONDS, SECONDS), "The read did not start.")
-                        val saving = async(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) { db.write { it.createCategory("Saved") } }
+                        assertTrue(entered.await(TIMEOUT_SECONDS, SECONDS), "The read did not return two rows of $query.")
+                        val saving = async(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) { db.write { it.createCategory("Saved $query") } }
                         assertFalse(saving.isCompleted)
                         comparing.cancel()
                         release.countDown()
@@ -246,11 +298,53 @@ class MergeReadBoundaryTest {
                     }
                 }
             }
-            assertEquals(2, rows)
+            assertEquals(2, rows, query)
+            assertTrue(query in driver.prepared[driver.prepared.indexOf("ROLLBACK") - 1], "another query followed $query")
             assertEquals(1, driver.prepared.count { it == "ROLLBACK" })
             assertEquals(0, driver.open)
-            assertEquals(listOf("K", "Saved"), db.read { reader -> reader.categories().map { it.name } })
+            assertEquals(before + "Saved $query", db.read { reader -> reader.categories().map { it.name } })
         }
+    }
+
+    @Test
+    fun aCountStopsAtTheFirstRowThatCannotFit() = libraryTest { path ->
+        val contents = komikku {
+            for (at in 0 until 40) category("k$at", at.toLong())
+            series(7, "t") { for (at in 0 until 40) { varint(17, at.toLong()); chapter("c$at") } }
+        }
+        seed(path, contents)
+        rawExecute(path, *Array(39) { "INSERT INTO import_collection VALUES ('other$it', 'android')" })
+        val title: (StoredLibrary) -> Unit = { it.title(someCollection, "7", "t") }
+        val overlap: (StoredLibrary) -> Unit = { it.isShownAnywhere("7", "t") }
+        // The weight of one row, what was charged before, and the statement. Each table has 40 rows.
+        val probes = listOf(
+            Probe("SELECT 1 FROM edition_category LIMIT ?", 3, 0, overlap), Probe("SELECT 1 FROM import_collection LIMIT ?", 4, 40 * 3, overlap),
+            Probe("SELECT 1 FROM chapter WHERE edition_id = ? LIMIT ?", 5, 1, title),
+            Probe("FROM imported_chapter i JOIN chapter c ON c.id = i.chapter_id WHERE i.edition_id = ? LIMIT ?", 6, 1 + 40 * 5, title),
+            Probe("SELECT octet_length(id) + octet_length(name) AS size FROM category LIMIT ?", 1, 0) { it.categories() },
+        )
+        for (probe in probes) for (left in listOf(0, 1, probe.weight, 10 * probe.weight - 1, 10 * probe.weight, 40 * probe.weight - 1, 40 * probe.weight)) counted(path) { driver, db ->
+            val fits = left / probe.weight
+            val read = runCatching { db.readMerge(amplyLimited.copy(maxRows = probe.before + left.toLong())) { library, _ -> probe.read(library) } }
+            val sql = driver.limits.keys.single { probe.sql in it }
+            assertEquals(fits + 1L, driver.limits[sql], "$left for ${probe.sql}")
+            assertEquals(minOf(fits + 1, 40), driver.rows[sql], "$left for ${probe.sql}")
+            if (fits < 40) {
+                assertIs<MergeTooLargeException>(read.exceptionOrNull(), "$left for ${probe.sql}")
+                assertTrue(probe.sql in driver.selects.last())
+            }
+        }
+    }
+
+    private class Probe(val sql: String, val weight: Int, val before: Int, val read: (StoredLibrary) -> Unit)
+
+    @Test
+    fun aProbeOfAnEndlessAllowanceDoesNotWrapAround() {
+        val endless = MergeBudget(amplyLimited.copy(maxRows = Long.MAX_VALUE)) {}
+        assertEquals(listOf(Long.MAX_VALUE, Long.MAX_VALUE / 3 + 1), listOf(1L, 3L).map(endless::rowProbe))
+        endless.visit(Long.MAX_VALUE - 2)
+        assertEquals(listOf(3L, 2L, 1L), listOf(1L, 2L, 3L).map(endless::rowProbe))
+        assertFailsWith<MergeTooLargeException> { endless.visit(3) }
     }
 
     @Test

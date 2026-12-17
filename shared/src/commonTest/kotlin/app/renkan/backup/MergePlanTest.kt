@@ -16,11 +16,15 @@ import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportRecord
 import app.renkan.library.storage.ImportedHistoryFacts
 import app.renkan.library.storage.ImportedTitleFacts
+import app.renkan.library.storage.MergeBudget
+import app.renkan.library.storage.MergeTooLargeException
+import app.renkan.library.storage.StoredChapter
 import app.renkan.library.storage.StoredLink
 import app.renkan.library.storage.StoredMatch
 import app.renkan.library.storage.StoredSearch
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
@@ -259,6 +263,7 @@ class MergePlanTest {
         val accepted = MergePlan(plan.facts, plan.choices.change(items = setOf(MergeItem.Title(0, TitleValue.Artist))))
         assertEquals(mapOf(MergeOutcome.Partial to 1), accepted.of(ImportRecord.Title))
         assertEquals(mapOf(KeptLocal to 1), accepted.of(ImportRecord.TitleField))
+        assertEquals(listOf<MergeEffect>(MergeEffect.ChangeTitle(EditionId("id-s"), 0, setOf(TitleValue.Artist))), accepted.effects)
     }
 
     @Test
@@ -314,10 +319,32 @@ class MergePlanTest {
 
     @Test
     fun chapterNumbersAreComparedByTheirBits() = decoding {
-        for ((stored, incoming, outcome) in listOf(Triple(0f, -0f, KeptLocal), Triple(null, 0f, Unchanged), Triple(42.1f, 42.1f, Unchanged))) {
-            val contents = komikku { series(7, "s") { chapter("c") { float(9, incoming) } } }
+        val cases = listOf(
+            Triple(null, null, Unchanged), Triple(0f, null, Unchanged), Triple(42.1f, null, Unchanged),
+            // The library shows a written 0 and shows nothing for a number that was left out.
+            Triple(null, 0f, KeptLocal), Triple(null, -0f, KeptLocal), Triple(0f, 0f, Unchanged), Triple(-0f, -0f, Unchanged),
+            Triple(0f, -0f, KeptLocal), Triple(-0f, 0f, KeptLocal), Triple(42.1f, 42.1f, Unchanged), Triple(42.1f, 42.2f, KeptLocal),
+        )
+        for ((stored, incoming, outcome) in cases) {
+            val contents = komikku { series(7, "s") { chapter("c") { incoming?.let { float(9, it) } } } }
             val plan = MergePlan(contents.compareWith(FakeLibrary(mapOf(storedTitle("s", storedChapter("c", 0, number = stored))))), consenting(T))
-            assertEquals(mapOf(outcome to 1), plan.of(ImportRecord.Chapter))
+            assertEquals(mapOf(outcome to 1), plan.of(ImportRecord.Chapter), "$stored, $incoming")
+            assertTrue(plan.effects.isEmpty())
+        }
+    }
+
+    @Test
+    fun noStatusIsStatusZeroAndNoTextIsEmptyText() = decoding {
+        for ((stored, incoming, outcome) in listOf(Triple(null, null, Unchanged), Triple(null, 0L, Unchanged), Triple(2, null, Unchanged), Triple(0, 0L, Unchanged), Triple(null, 2L, KeptLocal), Triple(2, 0L, KeptLocal))) {
+            val plan = title(ImportedTitleFacts("7", "s", status = stored)) { incoming?.let { varint(8, it) } }
+            assertEquals(mapOf(outcome to 1), plan.of(ImportRecord.Title), "status $stored, $incoming")
+        }
+        for ((stored, incoming, outcome) in listOf(Triple(null, null, Unchanged), Triple(null, "", Unchanged), Triple("A", null, Unchanged), Triple("", "", Unchanged), Triple("A", "", KeptLocal), Triple(null, "A", KeptLocal))) {
+            val artist = title(ImportedTitleFacts("7", "s", artist = stored)) { incoming?.let { text(4, it) } }
+            assertEquals(mapOf(outcome to 1), artist.of(ImportRecord.Title), "artist $stored, $incoming")
+            val contents = komikku { series(7, "s") { chapter("c") { incoming?.let { text(3, it) } } } }
+            val translation = MergePlan(contents.compareWith(FakeLibrary(mapOf(storedTitle("s", storedChapter("c", 0, translation = stored))))), consenting(T))
+            assertEquals(mapOf(outcome to 1), translation.of(ImportRecord.Chapter), "translation $stored, $incoming")
         }
     }
 
@@ -334,6 +361,24 @@ class MergePlanTest {
         assertEquals(MergeResult.Changes, MergePlan(separate, consenting(T, Q)).result)
         val blank = komikku { generatedSearch(7, name = " ") }.compareWith(FakeLibrary())
         assertEquals(MergeResult.AllLeftOut, MergePlan(blank, consenting(Q)).result)
+    }
+
+    @Test
+    fun aSkippedCategoryIsLeftOutAndAMissingOneIsNoRecord() = decoding {
+        val library = FakeLibrary(live = listOf(live("y", "Open")))
+        val facts = komikku { category("open", 1) }.compareWith(library)
+        val skipped = consenting(K).change(categories = mapOf(0 to CategoryChoice.Skip))
+        val plan = MergePlan(facts, skipped)
+        assertEquals(mapOf(MergeOutcome.NotSelected to 1), plan.of(ImportRecord.Category))
+        assertEquals(MergeResult.AllLeftOut, plan.result)
+        assertEquals(MergeResult.AllLeftOut, MergePlan(komikku { category("a", 1); category("A", 2) }.compareWith(library, separately), skipped.change(categories = mapOf(0 to CategoryChoice.Skip, 1 to CategoryChoice.Skip))).result)
+        // The answer says nothing once the group is off, or when the file has no category.
+        assertEquals(MergeResult.NoRecords, MergePlan(facts, skipped.change(groups = setOf(H))).result)
+        assertEquals(MergeResult.NothingSelected, MergePlan(facts, skipped.change(groups = emptySet())).result)
+        assertEquals(MergeResult.NoRecords, MergePlan(komikku { series(7, "s") }.compareWith(library), skipped).result)
+        // Beside a title that is the same, it changes nothing about the answer.
+        val both = komikku { category("open", 1); series(7, "s") }.compareWith(FakeLibrary(mapOf(storedTitle("s")), live = listOf(live("y", "Open"))))
+        assertEquals(MergeResult.Unchanged, MergePlan(both, skipped.change(groups = setOf(T, K))).result)
     }
 
     @Test
@@ -374,6 +419,117 @@ class MergePlanTest {
         assertEquals(basis(), basis(artist = "Not in the file"))
         assertEquals(basis(groups = setOf(T)), basis(history = 1500, groups = setOf(T)))
         assertNotEquals(basis(), MergePlan(contents.compareWith(FakeLibrary()), MergeChoices(setOf(T, H))).basis)
+    }
+
+    private suspend fun basisOf(contents: BackupContents, facts: ImportedTitleFacts, chapter: StoredChapter, groups: Set<PreviewGroup> = setOf(T)): MergeBasis {
+        val plan = MergePlan(contents.compareWith(FakeLibrary(mapOf(storedTitle("s", chapter, facts = facts)))), MergeChoices(groups))
+        assertTrue(plan.effects.isEmpty())
+        return plan.basis
+    }
+
+    @Test
+    fun theBasisHoldsTheExactChapterDetailsThatTheFileStates() = decoding {
+        val details = listOf<Triple<String, Fields, (Long?) -> StoredChapter>>(
+            Triple("fetched", { varint(7, 90) }, { storedChapter("c", 0, fetchedAt = it) }),
+            Triple("uploaded", { varint(8, 90) }, { storedChapter("c", 0, uploadedAt = it) }),
+            Triple("changed", { varint(11, 90) }, { storedChapter("c", 0, changedAt = it) }),
+        )
+        val title = ImportedTitleFacts("7", "s")
+        val silent = komikku { series(7, "s") { chapter("c") } }
+        for ((name, fields, stored) in details) {
+            val contents = komikku { series(7, "s") { chapter("c", fields = fields) } }
+            val bases = listOf(null, 1L, 2L, 90L).map { basisOf(contents, title, stored(it)) }
+            assertEquals(4, bases.distinct().size, name)
+            assertEquals(bases[1], basisOf(contents, title, stored(1)))
+            for (value in listOf(1L, 2L)) assertEquals(basisOf(silent, title, stored(null)), basisOf(silent, title, stored(value)), name)
+            assertEquals(basisOf(contents, title, stored(1), setOf(R)), basisOf(contents, title, stored(2), setOf(R)), name)
+        }
+        // One detail that differs doesn't bring in another that the file leaves out, nor do texts.
+        val changed = komikku { series(7, "s") { chapter("c") { varint(11, 90); float(9, 2f) } } }
+        assertEquals(
+            basisOf(changed, title, storedChapter("c", 0, changedAt = 1, number = 1f, uploadedAt = 5, translation = "A")),
+            basisOf(changed, title, storedChapter("c", 0, changedAt = 1, number = 1f, uploadedAt = 6, translation = "B")),
+        )
+    }
+
+    @Test
+    fun theBasisHoldsTheExactTitleDetailsThatTheFileStates() = decoding {
+        val none = ImportedTitleFacts("7", "s")
+        val details = listOf<Triple<String, Fields, List<ImportedTitleFacts>>>(
+            Triple("added", { varint(13, 90) }, listOf(none.copy(addedAtMilliseconds = 1), none.copy(addedAtMilliseconds = 2))),
+            Triple("changed", { varint(106, 90) }, listOf(none.copy(changedAtSeconds = 1), none.copy(changedAtSeconds = 2))),
+            Triple("membership", { varint(107, 90) }, listOf(none.copy(membershipChangedAtSeconds = 1), none.copy(membershipChangedAtSeconds = 2))),
+            Triple("legacy viewer", { varint(14, 90) }, listOf(none.copy(legacyViewer = 1), none.copy(legacyViewer = 2))),
+            Triple("viewer", { varint(103, 90) }, listOf(none.copy(viewerFlags = 1), none.copy(viewerFlags = 2))),
+            Triple("chapter flags", { varint(101, 90) }, listOf(none.copy(chapterFlags = 1), none.copy(chapterFlags = 2))),
+            Triple("update", { varint(105, 90) }, listOf(none.copy(updateStrategy = 1), none.copy(updateStrategy = 2))),
+            Triple("details", { varint(111, 1) }, listOf(none.copy(hasDetails = false), none.copy(hasDetails = true))),
+            Triple("translators", { text(108, "x") }, listOf(none.copy(excludedTranslators = listOf("a")), none.copy(excludedTranslators = listOf("b")))),
+        )
+        val chapter = storedChapter("c", 0)
+        val silent = komikku { series(7, "s") }
+        for ((name, fields, stored) in details) {
+            val contents = komikku { series(7, "s", fields) }
+            assertEquals(3, (stored + none).map { basisOf(contents, it, chapter) }.distinct().size, name)
+            assertEquals(basisOf(contents, stored[0], chapter), basisOf(contents, stored[0], chapter), name)
+            assertEquals(1, (stored + none).map { basisOf(silent, it, chapter) }.distinct().size, name)
+            assertEquals(1, (stored + none).map { basisOf(contents, it, chapter, setOf(K)) }.distinct().size, name)
+            assertTrue("90" !in basisOf(contents, stored[0], chapter).titles.toString())
+        }
+    }
+
+    @Test
+    fun everythingKeptOfATitleIsClaimedToTheLastUnit() = decoding {
+        val many = 1000
+        val searches = List(many) { StoredSearch("7", true, "n$it", null, null) }
+        suspend fun kept(fields: Fields, limit: Long = amplyLimited.maxKeptBytes, rest: Fields = {}): Long {
+            val budget = MergeBudget(amplyLimited.copy(maxKeptBytes = limit)) {}
+            IncomingRecords(komikku { series(7, "s") { chapter("c") { varint(10, 10_000) }; fields() }; rest() }, into()) {}
+                .read(FakeLibrary(mapOf(storedTitle("s", storedChapter("c", 0, name = null))), searches = searches), budget)
+            return budget.keptBytes
+        }
+        val anchor = kept({})
+        val shapes = mapOf<String, Pair<Int, Fields>>(
+            // A place in the list of chapters and an entry with the new position, then only the place.
+            "new chapters" to (100 to { for (at in 0 until many) chapter("n$at") }),
+            "repeated chapters" to (8 to { for (at in 0 until many) chapter("twice") }),
+            "last-read records" to (8 to { for (at in 0 until many) read("gone$at", 5) }),
+        )
+        for ((name, shape) in shapes) {
+            val (least, fields) = shape
+            val all = kept(fields)
+            assertTrue(all - anchor >= least.toLong() * many, "$name: $anchor, $all")
+            assertFailsWith<MergeTooLargeException>(name) { kept(fields, anchor) }
+            assertFailsWith<MergeTooLargeException>(name) { kept(fields, all - 1) }
+            assertEquals(all, kept(fields, all), name)
+        }
+        val others = mapOf<String, Fields>(
+            "missing titles" to { for (at in 0 until many) series(7, "n$at") },
+            "new categories" to { for (at in 0 until many) category("n$at", at.toLong()) },
+            "known searches" to { for (at in 0 until many) generatedSearch(7, name = "n$at") },
+        )
+        for ((name, rest) in others) {
+            val all = kept({}, rest = rest)
+            assertTrue(all - anchor >= 8L * many, "$name: $anchor, $all")
+            assertFailsWith<MergeTooLargeException>(name) { kept({}, all - 1, rest) }
+            assertEquals(all, kept({}, all, rest), name)
+        }
+    }
+
+    @Test
+    fun storedDetailsThatAreKeptAreClaimedToo() = decoding {
+        val translator = "t".repeat(1000)
+        val facts = ImportedTitleFacts("7", "s", changedAtSeconds = 1, excludedTranslators = listOf(translator))
+        suspend fun kept(title: Fields, chapter: Fields): Long {
+            val budget = MergeBudget(amplyLimited) {}
+            IncomingRecords(komikku { series(7, "s") { chapter("c", fields = chapter); title() } }, into()) {}
+                .read(FakeLibrary(mapOf(storedTitle("s", storedChapter("c", 0, changedAt = 1), facts = facts))), budget)
+            return budget.keptBytes
+        }
+        val none = kept({}, {})
+        assertEquals(none, kept({ varint(106, 1) }, { varint(11, 1) }))
+        assertTrue(kept({}, { varint(11, 2) }) >= none + 100)
+        assertTrue(kept({ text(108, "x") }, {}) >= none + 2 * translator.length)
     }
 
     @Test

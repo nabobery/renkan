@@ -220,6 +220,66 @@ class MergeCategoryTest {
     }
 
     @Test
+    fun aCategoryThatAnExactMatchHasIsNotOfferedForAnotherName() = decoding {
+        for (names in listOf(listOf("Open", " open"), listOf(" open", "Open"))) {
+            val contents = komikku { names.forEachIndexed { at, name -> category(name, at.toLong()) }; series(7, "a") { varint(17, 0) }; series(7, "b") { varint(17, 1) } }
+            val exact = names.indexOf("Open")
+            val other = 1 - exact
+            val facts = contents.compareWith(library(null, live = listOf(live("y", "Open")), baselines = listOf(baseline("by", "y", "Open"))))
+            fun chosen(choice: CategoryChoice?) = MergePlan(facts, consenting(T, K).change(categories = choice?.let { mapOf(other to it) }.orEmpty()))
+            assertEquals(listOf(CategoryQuestion(other, "open", canReuse = false, isUnanswered = true)), chosen(null).categoryQuestions())
+            // An answer that was given before, or that no screen offers, takes nothing from the exact match.
+            val stale = chosen(CategoryChoice.Reuse)
+            assertEquals(mapOf(Unchanged to 1, NeedsChoice to 1), stale.categories())
+            assertEquals(mapOf(Stored to 1, NeedsChoice to 1), stale.assignments())
+            assertEquals(listOf(exact), stale.effectsOf<MergeEffect.FileTitle>().map { it.category })
+            assertEquals(emptyList(), stale.effectsOf<MergeEffect.ReuseCategory>())
+            assertEquals(listOf(CategoryQuestion(other, "open", canReuse = false, isUnanswered = true)), stale.categoryQuestions())
+            assertEquals(mapOf(Unchanged to 1, Stored to 1), chosen(CategoryChoice.Rename("Other")).categories())
+            assertEquals(mapOf(Unchanged to 1, MergeOutcome.NotSelected to 1), chosen(CategoryChoice.Skip).categories())
+        }
+        // The exact match keeps what it became under a new name, and the old name is another category now.
+        val moved = listOf(live("y", "Moved"), live("z", "Open"))
+        val facts = komikku { category("Open", 0); category("moved", 1); category("open", 2) }
+            .compareWith(library(null, live = moved, baselines = listOf(baseline("by", "y", "Open"))))
+        val plan = MergePlan(facts, consenting(K).change(categories = mapOf(1 to CategoryChoice.Reuse, 2 to CategoryChoice.Reuse)))
+        assertEquals(listOf(1 to false, 2 to true), plan.categoryQuestions().map { it.category to it.canReuse })
+        assertEquals(listOf<MergeEffect>(MergeEffect.ReuseCategory(2, moved[1].id)), plan.effects)
+        // Two that only resemble it can each have it until both want it.
+        val alike = komikku { category("OPEN", 0); category("open", 1) }.compareWith(library(null, live = listOf(live("y", "Open")), baselines = emptyList()))
+        assertEquals(listOf(true, true), MergePlan(alike, consenting(K)).categoryQuestions().map { it.canReuse })
+        assertEquals(mapOf(Stored to 1, NeedsChoice to 1), MergePlan(alike, consenting(K).change(categories = mapOf(1 to CategoryChoice.Reuse))).categories())
+    }
+
+    @Test
+    fun everyCategoryQuestionHasAPageOfItsOwn() = decoding {
+        val contents = komikku {
+            for (at in 0 until 41) category("c$at", at.toLong())
+            for (at in 0 until 30) category("Word$at", 100L + at)
+            for (at in 0 until TitlePage.ROWS + 1) series(7, "t$at")
+        }
+        val open = List(41) { live("l$it", "C$it") }
+        val plan = MergePlan(contents.compareWith(library(null, live = open + List(30) { live("h$it", "word$it", true) }, baselines = emptyList())), consenting(T, K))
+        fun asked(plan: MergePlan, page: Int, titles: Int = 0) = mergePreviewOf(plan, titles, page).let { it.categoryPage to it.categories.map { question -> question.category } }
+        val pages = listOf(0 to (0 until 20).toList(), 1 to (20 until 40).toList(), 2 to listOf(40))
+        assertEquals(pages, (0..2).map { asked(plan, it) })
+        assertEquals(pages[0], asked(plan, -1))
+        for (page in listOf(3, 214_748_365, Int.MAX_VALUE)) assertEquals(pages[2], asked(plan, page))
+        // Answered questions stay where they are, so that an answer can be changed.
+        val answered = MergePlan(plan.facts, plan.choices.change(categories = (0 until 20).associateWith { CategoryChoice.Skip }))
+        assertEquals(pages, (0..2).map { asked(answered, it) })
+        assertEquals(setOf(false), mergePreviewOf(answered, 0, 0).categories.mapTo(HashSet()) { it.isUnanswered })
+        // Titles turn their own pages, and neither kind tells of what is hidden.
+        val both = mergePreviewOf(plan, 1, 2)
+        assertEquals(1 to listOf(TitlePage.ROWS), both.page.index to both.page.rows.map { it.title })
+        assertEquals(pages[2] to 41, asked(plan, 2, titles = 1) to both.categoryQuestions)
+        assertEquals(mergePreviewOf(plan, 1, 0).page, both.page)
+        assertFalse((0..2).any { "word" in mergePreviewOf(plan, 0, it).toString().lowercase() })
+        val off = mergePreviewOf(MergePlan(plan.facts, consenting(T)), 0, 2)
+        assertEquals(Triple(0, 0, emptyList<CategoryQuestion>()), Triple(off.categoryPage, off.categoryQuestions, off.categories))
+    }
+
+    @Test
     fun twoCategoriesNeverBecomeOneAndAmbiguousOriginsAreNotChosen() = decoding {
         val two = komikku { category("A", 1); category("B", 2); category("Third", 3); category("Fourth", 4) }
         val live = listOf(live("l", "Both"), live("3", "third"), live("4", "fourth"))

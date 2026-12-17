@@ -122,6 +122,8 @@ internal class IncomingRecords(val contents: BackupContents, val scope: MergeSco
             val isAndroid = library.hasFormat(collection, ImportFormat.Android) ?: return Outcome.Refused(MergeComparison.Refused.NoSuchCollection)
             if (!isAndroid) return Outcome.Refused(MergeComparison.Refused.OtherFormat)
         }
+        budget.keepPlaces(series.size)
+        budget.keepEntries(contents.snapshot.categories.size)
         val live = library.categories().onEach { budget.keep(it.id.value, it.name) }
         val baselines = collection?.let(library::baselines).orEmpty().onEach { budget.keep(it.id, it.live?.value, it.name) }
         val categories = StoredCategories(live, baselines, budget.ensureActive)
@@ -155,7 +157,10 @@ internal class IncomingRecords(val contents: BackupContents, val scope: MergeSco
         if (collection != null && searches.isNotEmpty()) {
             for ((_, search) in searches) if (search.sourceKey !in sources) sources[search.sourceKey] = library.source(collection, search.sourceKey)
             val known = KeyIndex(library.searches(collection), storedSearchOrder, budget.ensureActive) { it }
-            for ((position, search) in searches) if (known.positionsOf(search.stored).isNotEmpty()) stored.add(position)
+            for ((position, search) in searches) if (known.positionsOf(search.stored).isNotEmpty()) {
+                budget.keepEntries(1)
+                stored.add(position)
+            }
         }
         for (source in sources.values) budget.keep(source?.label)
         return Read(titles, categories, matches, sources, stored, overlaps)
@@ -271,8 +276,8 @@ internal sealed interface TitleMatch {
         /** Those of its categories in the file that an earlier import filed it under and the person took it out of. */
         val undone: Set<CategoryId>,
         val differences: List<DifferentValue>,
-        /** Whether a time, a flag or another detail that nobody sees differs. */
-        val hasOlderDetails: Boolean,
+        /** What is stored when a time, a flag or another detail that nobody sees differs, and otherwise null. */
+        val olderDetails: StoredTitleDetails?,
         /** By position in the file, null for a chapter the library lacks. */
         val chapters: List<ChapterMatch?>,
         /** The chapter of each last-read record, or null when the file lacks it. */
@@ -293,7 +298,8 @@ internal data class ChapterMatch(
     val isDistinct: Boolean,
     /** What is stored when that differs, and otherwise null. */
     val text: StoredText?,
-    val hasOlderDetails: Boolean,
+    /** Its stored times when one differs, and otherwise null. */
+    val olderDetails: StoredChapterTimes?,
     /** Null when the file says nothing about reading it. */
     val reading: StoredReading?,
     /** Null when the file has no usable last-read record of it. */
@@ -302,8 +308,29 @@ internal data class ChapterMatch(
     override fun toString() = "ChapterMatch"
 }
 
+/** Exact stored values. One that the file leaves out is always null here, since it has nothing to do with the comparison. */
 internal data class StoredText(val name: String?, val translation: String?, val numberBits: Int?) {
     override fun toString() = "StoredText"
+}
+
+/** Exact stored values, as in [StoredText]. */
+internal data class StoredChapterTimes(val fetchedAt: Long?, val uploadedAt: Long?, val changedAt: Long?) {
+    override fun toString() = "StoredChapterTimes"
+}
+
+/** Exact stored values, as in [StoredText]. */
+internal data class StoredTitleDetails(
+    val addedAt: Long?,
+    val membershipChangedAt: Long?,
+    val changedAt: Long?,
+    val legacyViewer: Int?,
+    val viewerFlags: Int?,
+    val chapterFlags: Int?,
+    val updateStrategy: Int?,
+    val hasDetails: Boolean?,
+    val excludedTranslators: List<String>?,
+) {
+    override fun toString() = "StoredTitleDetails"
 }
 
 /** [record] is the position of the file's last-read record. */
@@ -420,6 +447,11 @@ private fun compareTitle(
         val stored = difference.stored
         if (stored is List<*>) stored.forEach { budget.keep(it as String) } else budget.keep(stored as? String)
     }
+    val olderDetails = olderDetails(series, title.facts)
+    if (olderDetails != null) {
+        budget.keepEntries(3)
+        olderDetails.excludedTranslators?.forEach { budget.keep(it) }
+    }
     val ids = title.baselines + title.categories.map { it.value }
     budget.keep(found.editionId.value, title.shownTitle, *ids.toTypedArray())
 
@@ -430,17 +462,20 @@ private fun compareTitle(
         val shifts = if (added.isEmpty()) emptyList() else title.chapters.mapIndexedNotNull { index, chapter ->
             if (chapter.position == kept[index]) null else Placement.Shift(chapter.id, chapter.position, kept[index]).also { budget.keep(it.chapter.value) }
         }
+        budget.keepEntries(added.size)
         Placement(added.entries.associate { order[it.key] to it.value }, shifts, title.chapters.size)
     }
     val labels = KeyIndex(title.chapters, chapterLabelOrder, active) { it }
     val historyChapters = if (series.history.isEmpty()) emptyList() else {
         val keys = KeyIndex(series.chapters, naturalOrder<String>(), active) { it.key }
+        budget.keepPlaces(series.history.size)
         series.history.map { keys.positionsOf(it.chapterKey).firstOrNull() }
     }
     val read = HashMap<Int, Int>()
     historyChapters.forEachIndexed { at, chapter ->
         if (chapter != null && at !in blockedHistory && series.history[at].lastReadAt.epochMilliseconds != null) read[chapter] = at
     }
+    budget.keepPlaces(series.chapters.size)
     val chapters = series.chapters.mapIndexed { position, chapter ->
         active()
         val known = indices[position]?.let { title.chapters[it] }
@@ -448,6 +483,7 @@ private fun compareTitle(
         val isDistinct = (known.shownNumber != null || known.shownTranslation != null) && labels.positionsOf(known).size == 1
         compareChapter(chapter, known, isDistinct, read[position]).also {
             budget.keep(it.id.value, it.shownNumber, it.shownTranslation, it.text?.name, it.text?.translation)
+            if (it.olderDetails != null) budget.keepEntries(1)
         }
     }
     return TitleMatch.Open(
@@ -460,7 +496,7 @@ private fun compareTitle(
         categories = categories.hidden(title.categories) + title.categories.filter { it in filed },
         undone = categories.undone(title).filterTo(HashSet()) { it in filed },
         differences = differences,
-        hasOlderDetails = hasOlderDetails(series, title.facts),
+        olderDetails = olderDetails,
         chapters = chapters,
         historyChapters = historyChapters,
         placement = placed,
@@ -473,7 +509,7 @@ private fun compareChapter(chapter: ImportedChapter, stored: StoredChapter, isDi
     val facts = stored.facts
     val number = facts.number?.toRawBits()
     val isEqual = isSame(chapter.name, facts.name) && isSame(chapter.translation, facts.translation) &&
-        (!chapter.number.isWritten || chapter.rawNumber.toRawBits() == (number ?: 0f.toRawBits()))
+        (!chapter.number.isWritten || chapter.rawNumber.toRawBits() == number)
     val saysReading = chapter.isRead.isWritten || chapter.isBookmarked.isWritten || chapter.lastPage.isWritten
     return ChapterMatch(
         id = stored.id,
@@ -481,10 +517,19 @@ private fun compareChapter(chapter: ImportedChapter, stored: StoredChapter, isDi
         shownNumber = stored.shownNumber,
         shownTranslation = stored.shownTranslation,
         isDistinct = isDistinct,
-        text = if (isEqual) null else StoredText(facts.name, facts.translation, number),
-        hasOlderDetails = chapter.fetchedAt.isWritten && chapter.rawFetchedAt != facts.fetchedAtMilliseconds ||
+        text = if (isEqual) null else StoredText(
+            facts.name.takeIf { isWhole(chapter.name) }, facts.translation.takeIf { chapter.translation?.let(::isWhole) == true }, number.takeIf { chapter.number.isWritten },
+        ),
+        olderDetails = if (
+            chapter.fetchedAt.isWritten && chapter.rawFetchedAt != facts.fetchedAtMilliseconds ||
             chapter.uploadedAt.isWritten && chapter.rawUploadedAt != facts.uploadedAtMilliseconds ||
-            chapter.changedAt.isWritten && chapter.rawChangedAt != facts.changedAtSeconds,
+            chapter.changedAt.isWritten && chapter.rawChangedAt != facts.changedAtSeconds
+        ) {
+            StoredChapterTimes(
+                facts.fetchedAtMilliseconds.takeIf { chapter.fetchedAt.isWritten }, facts.uploadedAtMilliseconds.takeIf { chapter.uploadedAt.isWritten },
+                facts.changedAtSeconds.takeIf { chapter.changedAt.isWritten },
+            )
+        } else null,
         reading = if (!saysReading) null else StoredReading(
             read = facts.reading?.isRead, lastPage = facts.reading?.lastPage, bookmarked = facts.reading?.isBookmarked, isBookmarked = stored.isBookmarked,
             generation = stored.generation, currentGeneration = stored.currentGeneration, hasImportedHistory = facts.history != null,
@@ -512,18 +557,23 @@ private fun differences(series: ImportedSeries, stored: ImportedTitleFacts): Lis
     text(TitleValue.Notes, series.notes.value.takeIf { series.notes.isWritten }, stored.notes)
 }
 
-private fun hasOlderDetails(series: ImportedSeries, stored: ImportedTitleFacts): Boolean {
-    fun <T> differs(incoming: Stated<T>, known: T?) = incoming.isWritten && incoming.value != known
-    return series.addedAt.isWritten && series.addedAt.value.raw != stored.addedAtMilliseconds ||
-        series.membershipChangedAt != null && series.membershipChangedAt.raw != stored.membershipChangedAtSeconds ||
-        series.changedAt.isWritten && series.changedAt.value.raw != stored.changedAtSeconds ||
-        differs(series.legacyViewer, stored.legacyViewer) ||
-        series.viewerFlags != null && series.viewerFlags != stored.viewerFlags ||
-        differs(series.chapterFlags, stored.chapterFlags) ||
-        differs(series.updateStrategy, stored.updateStrategy) ||
-        differs(series.hasDetails, stored.hasDetails) ||
-        series.excludedTranslators.isNotEmpty() && series.excludedTranslators.filter(::isWhole) != stored.excludedTranslators
+private fun olderDetails(series: ImportedSeries, stored: ImportedTitleFacts): StoredTitleDetails? {
+    val translators = series.excludedTranslators.filter(::isWhole).takeIf { series.excludedTranslators.isNotEmpty() }
+    val incoming = StoredTitleDetails(
+        series.addedAt.value.raw.takeIf { series.addedAt.isWritten }, series.membershipChangedAt?.raw, series.changedAt.value.raw.takeIf { series.changedAt.isWritten },
+        series.legacyViewer.stated, series.viewerFlags, series.chapterFlags.stated, series.updateStrategy.stated, series.hasDetails.stated, translators,
+    )
+    val known = StoredTitleDetails(
+        stored.addedAtMilliseconds.takeIf { incoming.addedAt != null }, stored.membershipChangedAtSeconds.takeIf { incoming.membershipChangedAt != null },
+        stored.changedAtSeconds.takeIf { incoming.changedAt != null }, stored.legacyViewer.takeIf { incoming.legacyViewer != null },
+        stored.viewerFlags.takeIf { incoming.viewerFlags != null }, stored.chapterFlags.takeIf { incoming.chapterFlags != null },
+        stored.updateStrategy.takeIf { incoming.updateStrategy != null }, stored.hasDetails.takeIf { incoming.hasDetails != null },
+        stored.excludedTranslators.takeIf { translators != null },
+    )
+    return known.takeIf { it != incoming }
 }
+
+private val <T> Stated<T>.stated: T? get() = value.takeIf { isWritten }
 
 /**
  * The file and the destination compared, whatever is chosen later. It holds private text, so only [MergePreview]

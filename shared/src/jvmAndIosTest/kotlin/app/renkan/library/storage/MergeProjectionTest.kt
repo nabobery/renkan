@@ -378,6 +378,36 @@ class MergeProjectionTest {
     }
 
     @Test
+    fun theBasisFollowsTheExactDetailsThatTheFileStates() = libraryTest { path ->
+        seed(path) { series(7, "s") { varint(106, 1); varint(101, 1); chapter("c") { varint(11, 1); varint(7, 1) } } }
+        val contents = komikku { series(7, "s") { varint(106, 90); chapter("c") { varint(11, 90) } } }
+        suspend fun plan(groups: Set<PreviewGroup> = setOf(T)) = MergePlan(compared(path, contents), MergeChoices(groups))
+        val first = plan()
+        assertEquals(2, first.detailDifferences)
+        rawExecute(path, "UPDATE imported_edition SET chapter_flags = 2", "UPDATE imported_chapter SET fetched_at_ms = 2")
+        assertEquals(first.basis, plan().basis)
+        val bases = mutableListOf(first.basis)
+        val off = plan(setOf(R)).basis
+        for (edit in listOf("imported_edition SET changed_at_s = 2", "imported_edition SET changed_at_s = NULL", "imported_chapter SET changed_at_s = 2", "imported_chapter SET changed_at_s = NULL")) {
+            rawExecute(path, "UPDATE $edit")
+            val next = plan()
+            assertEquals(first.counts to 2, next.counts to next.detailDifferences)
+            bases.add(next.basis)
+        }
+        assertEquals(5, bases.distinct().size)
+        assertEquals(off, plan(setOf(R)).basis)
+    }
+
+    @Test
+    fun aWrittenZeroIsNoMissingChapterNumber() = libraryTest { path ->
+        seed(path) { series(7, "s") { chapter("absent"); chapter("zero") { float(9, 0f) }; chapter("negative") { float(9, -0f) } } }
+        suspend fun chapters(number: Float?) =
+            MergePlan(compared(path, komikku { series(7, "s") { for (key in listOf("absent", "zero", "negative")) chapter(key) { number?.let { float(9, it) } } } }), consenting(T)).of(ImportRecord.Chapter)
+        assertEquals(mapOf(MergeOutcome.Unchanged to 3), chapters(null))
+        for (number in listOf(0f, -0f)) assertEquals(mapOf(MergeOutcome.Unchanged to 1, MergeOutcome.KeptLocal to 2), chapters(number), "$number")
+    }
+
+    @Test
     fun otherDestinationsAreRefusedAndUnansweredOnesReadNothing() = libraryTest { path ->
         seed(path) { series(7, "s") }
         rawExecute(path, "INSERT INTO import_collection VALUES ('other', 'aidoku')")

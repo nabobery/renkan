@@ -63,9 +63,15 @@ internal fun storedChapter(
     number: Float? = null,
     shownNumber: String? = "${position + 1}",
     changedAt: Long? = null,
+    translation: String? = null,
+    fetchedAt: Long? = null,
+    uploadedAt: Long? = null,
 ) = StoredChapter(
     ChapterId("id-$key"), position,
-    ImportedChapterFacts(key, name = name, number = number, changedAtSeconds = changedAt, reading = ImportedReadingFacts(read, bookmarked, page), history = history),
+    ImportedChapterFacts(
+        key, name = name, translation = translation, number = number, fetchedAtMilliseconds = fetchedAt, uploadedAtMilliseconds = uploadedAt,
+        changedAtSeconds = changedAt, reading = ImportedReadingFacts(read, bookmarked, page), history = history,
+    ),
     generation, current, isBookmarked, localHistory, completed, shownNumber, null,
 )
 

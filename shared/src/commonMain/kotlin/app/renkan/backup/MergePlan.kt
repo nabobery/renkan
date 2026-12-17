@@ -186,6 +186,9 @@ internal class MergePlan(val facts: MergeFacts, val choices: MergeChoices, priva
     private val takesCategories = PreviewGroup.Categories in groups
     private val takesReading = PreviewGroup.Reading in groups
     private val takesHistory = PreviewGroup.History in groups
+
+    /** Live categories that the collection has under the exact name of another incoming one. */
+    private val claimedCategories = HashSet<CategoryId>()
     private val targets: List<Target> = categoryTargets()
 
     /** Why nothing under a title may be stored, or null. */
@@ -221,11 +224,13 @@ internal class MergePlan(val facts: MergeFacts, val choices: MergeChoices, priva
     val result: MergeResult = run {
         val chosen = counts.values.flatMap { it.keys } - setOf(MergeOutcome.NotSelected, MergeOutcome.Unsupported)
         val stored = listOf(ImportRecord.Title, ImportRecord.Nonmember, ImportRecord.Category).any { MergeOutcome.Stored in counts[it].orEmpty() }
+        // While the group is on, only an answer leaves a category out this way.
+        val hasSkipped = takesCategories && MergeOutcome.NotSelected in counts[ImportRecord.Category].orEmpty()
         when {
             groups.isEmpty() -> MergeResult.NothingSelected
             facts.isSeparate && effects.isNotEmpty() && !stored -> MergeResult.NeedsTitleOrCategory
             effects.isNotEmpty() -> MergeResult.Changes
-            chosen.isEmpty() -> MergeResult.NoRecords
+            chosen.isEmpty() && !hasSkipped -> MergeResult.NoRecords
             MergeOutcome.Unchanged in chosen || MergeOutcome.KeptLocal in chosen -> MergeResult.Unchanged
             else -> MergeResult.AllLeftOut
         }
@@ -237,7 +242,7 @@ internal class MergePlan(val facts: MergeFacts, val choices: MergeChoices, priva
             if (match !is TitleMatch.Open) return@map match
             match.copy(
                 differences = if (takesTitles) match.differences else emptyList(),
-                hasOlderDetails = takesTitles && match.hasOlderDetails,
+                olderDetails = if (takesTitles) match.olderDetails else null,
                 placement = if (takesTitles) match.placement else null,
                 baselines = if (takesCategories) match.baselines else emptySet(),
                 undone = if (takesCategories) match.undone else emptySet(),
@@ -245,7 +250,7 @@ internal class MergePlan(val facts: MergeFacts, val choices: MergeChoices, priva
                 chapters = match.chapters.map {
                     it?.copy(
                         text = if (takesTitles) it.text else null,
-                        hasOlderDetails = takesTitles && it.hasOlderDetails,
+                        olderDetails = if (takesTitles) it.olderDetails else null,
                         reading = if (takesReading) it.reading else null,
                         history = if (takesHistory) it.history else null,
                     )
@@ -329,8 +334,10 @@ internal class MergePlan(val facts: MergeFacts, val choices: MergeChoices, priva
                 }
             }
         }
-        val live = targets.groupingBy { it.live }.eachCount()
-        return targets.map { target ->
+        targets.mapNotNullTo(claimedCategories) { (it as? Target.Known)?.live }
+        val free = targets.map { if (it is Target.Reused && it.live in claimedCategories) Target.None(MergeOutcome.NeedsChoice) else it }
+        val live = free.groupingBy { it.live }.eachCount()
+        return free.map { target ->
             if (target.live != null && live.getValue(target.live) > 1) Target.None(MergeOutcome.NeedsChoice) else target
         }
     }
@@ -355,7 +362,7 @@ internal class MergePlan(val facts: MergeFacts, val choices: MergeChoices, priva
         val match = facts.categories[position] ?: return@mapNotNull null
         val isOpen = position !in exclusions.withheldCategories && !match.hasHidden && match.exact == null && !match.isAmbiguous
         if (!isOpen || match.isNew && position !in exclusions.clashingCategories) return@mapNotNull null
-        CategoryQuestion(position, snapshot.categories[position].name.trim().shortened(), match.live != null, (targets[position] as? Target.None)?.reason == MergeOutcome.NeedsChoice)
+        CategoryQuestion(position, snapshot.categories[position].name.trim().shortened(), match.live != null && match.live.id !in claimedCategories, (targets[position] as? Target.None)?.reason == MergeOutcome.NeedsChoice)
     }
 
     private fun targetsOf(title: Int): List<Target> =
@@ -477,7 +484,7 @@ internal class MergePlan(val facts: MergeFacts, val choices: MergeChoices, priva
             count(ImportRecord.TitleField, MergeOutcome.KeptLocal)
             membershipDifferences++
         }
-        if (match.differences.isEmpty() && match.hasOlderDetails && position !in facts.privateTitles) detailDifferences++
+        if (match.differences.isEmpty() && match.olderDetails != null && position !in facts.privateTitles) detailDifferences++
     }
 
     private fun assignment(title: Int, at: Int, effect: (MergeEffect) -> Unit) {
@@ -539,7 +546,7 @@ internal class MergePlan(val facts: MergeFacts, val choices: MergeChoices, priva
             omission != null -> count(ImportRecord.Chapter, omission)
             known != null -> {
                 count(ImportRecord.Chapter, if (known.text == null) MergeOutcome.Unchanged else MergeOutcome.KeptLocal)
-                if (known.text == null && known.hasOlderDetails && title !in facts.privateTitles) detailDifferences++
+                if (known.text == null && known.olderDetails != null && title !in facts.privateTitles) detailDifferences++
             }
             else -> {
                 count(ImportRecord.Chapter, MergeOutcome.Stored)
