@@ -90,6 +90,23 @@ class RestoreAgreementTest {
                 assertEquals(members + outside, count("imported_edition"))
                 assertEquals(members + outside + saved, count("imported_source"))
                 assertEquals((if (titles) 1 else 0) + outside, count("imported_chapter"))
+                val expectedReading = buildSet {
+                    if (titles && reading) {
+                        add("7|a|c|1|1|2")
+                        add("0|a|c|NULL|NULL|4")
+                        if (categories) add("10|hidden|c|NULL|1|NULL")
+                    } else if (titles) {
+                        add("7|a|c|NULL|NULL|NULL")
+                    }
+                }
+                val storedReading = db.rows(
+                    """
+                    SELECT e.source_key, e.series_key, c.chapter_key, c.read, c.bookmarked, c.last_page
+                    FROM imported_chapter c
+                    JOIN imported_edition e ON e.edition_id = c.edition_id
+                    """.trimIndent(),
+                )
+                assertEquals(expectedReading, storedReading.toSet(), "reading fields for mask $mask")
                 assertEquals(outside, count("chapter_bookmark"))
                 val expectedBookmarks = buildSet {
                     if (titles && reading) {
