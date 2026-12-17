@@ -896,8 +896,12 @@ class RestoreControllerTest {
     }
 
     /** Runs [block] with a controller whose own scope can be cancelled while the fixture stays active. */
-    private suspend fun RestoreFixture.starting(from: LibraryController, block: suspend (RestoreController, CoroutineScope) -> Unit) {
-        val own = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private suspend fun RestoreFixture.starting(
+        from: LibraryController,
+        context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext,
+        block: suspend (RestoreController, CoroutineScope) -> Unit,
+    ) {
+        val own = CoroutineScope(SupervisorJob() + Dispatchers.Default + context)
         try {
             block(RestoreController(from, directory, 128L shl 20, own, RestoreCapacity { _, _ -> null }), own)
         } finally {
@@ -934,15 +938,29 @@ class RestoreControllerTest {
         }
     }
 
+    /** Records each coroutine once it has suspended and left its thread. */
+    private class Suspensions : kotlinx.coroutines.ThreadContextElement<Unit> {
+        val jobs = kotlinx.coroutines.flow.MutableStateFlow(emptySet<kotlinx.coroutines.Job>())
+        override val key = Key
+        override fun updateThreadContext(context: kotlin.coroutines.CoroutineContext) = Unit
+
+        @Synchronized
+        override fun restoreThreadContext(context: kotlin.coroutines.CoroutineContext, oldState: Unit) {
+            jobs.value += context.job
+        }
+
+        companion object Key : kotlin.coroutines.CoroutineContext.Key<Suspensions>
+    }
+
     @Test
     fun cancellingWhileTheLibraryOpensPublishesNoResult() = fixture {
-        val opening = CompletableDeferred<Unit>()
-        val closed = opening {
-            opening.complete(Unit)
-            awaitCancellation()
-        }
-        starting(closed) { starting, own ->
-            opening.await()
+        val closed = opening { awaitCancellation() }
+        val suspensions = Suspensions()
+        starting(closed, suspensions) { starting, own ->
+            starting.current().end()
+            // Only recovery is left, and it can't get past its wait for a library that never opens.
+            val recovery = own.coroutineContext.job.children.single { it.isActive }
+            suspensions.jobs.first { recovery in it }
             own.cancel()
             own.coroutineContext.job.join()
             assertTrue(starting.status.value == RestoreStatus.Loading)
