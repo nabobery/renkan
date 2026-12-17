@@ -15,8 +15,6 @@ enum class LossReason {
     /** Understood and left out on purpose, because it may hold secrets, grant trust or is not portable. */
     NotImported,
 
-    /** The app the backup was read as ignores the field. */
-    IgnoredByApp,
     MissingLabel,
 
     /** Refers to a record the backup does not hold. */
@@ -28,6 +26,12 @@ enum class LossReason {
 
 /** [count] records or fields affected. It never holds a key, name or value from the backup. */
 data class BackupLoss(val group: BackupGroup, val field: String, val reason: LossReason, val count: Int)
+
+/**
+ * A field the snapshot keeps although the app the backup was read as does not use it. [count] records
+ * hold it.
+ */
+data class UnusedField(val group: BackupGroup, val field: String, val count: Int)
 
 /**
  * Records of one kind that share an identity. [positions] lists all of them, even when they agree.
@@ -72,8 +76,13 @@ data class BlockedRecords(
 )
 
 data class MappingReport(
-    /** Ordered by group, field and reason. */
+    /**
+     * What the snapshot leaves out, can't resolve or keeps although it is out of range or unknown.
+     * Ordered by group, field and reason.
+     */
     val losses: List<BackupLoss>,
+    /** Ordered by group and field. Empty when the app is unknown. */
+    val unusedFields: List<UnusedField>,
     val ambiguities: List<Ambiguity>,
     val blocked: BlockedRecords,
 )

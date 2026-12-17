@@ -124,6 +124,35 @@ class BackupLimitsTest {
         assertEquals(4, input.position)
     }
 
+    /** The text would take more bytes than the input may still hold, whether or not some were already read. */
+    @Test
+    fun textIsCheckedAgainstTheRemainingInflatedBytesBeforeItIsRead() = decoding {
+        val limits = BackupLimits(maxInflatedBytes = 16)
+        val exact = proto { series(1, "a".repeat(10)) }
+        assertEquals(16, exact.size)
+        for (step in 1..17) assertIs<BackupDecoding.Decoded>(decode(exact, limits = limits, step = step), "Reads of $step bytes")
+
+        val longer = proto { key(1, 2); rawVarint(40); varint(1, 1); key(2, 2); rawVarint(11); raw(ByteArray(50)) }
+        for ((step, taken) in listOf(1 to 6, 8 to 8)) {
+            val input = ByteInput(longer, step)
+            assertEquals(BackupDecoding.Refused(InflatedTooLarge(16)), AndroidBackupDecoder(limits).decode(input))
+            assertEquals(taken, input.position)
+        }
+    }
+
+    @Test
+    fun aPackedNumberEndsWithinItsField() = decoding {
+        val exact = proto { series(1, "s") { key(17, 2); rawVarint(3); raw(5, 0x80, 1); text(3, "Title") } }
+        val series = assertIs<BackupDecoding.Decoded>(decode(exact, step = 1)).snapshot.series.single()
+        assertEquals(listOf(5L, 128L), series.categoryOrders)
+        assertEquals("Title", series.title.value)
+
+        val start = proto { varint(1, 1); text(2, "s"); key(17, 2); rawVarint(2); raw(5, 0x80) }
+        val input = ByteInput(proto { message(1) { raw(start); text(3, "Title") } }, step = 1)
+        assertEquals(BackupDecoding.Refused(Truncated("series")), AndroidBackupDecoder().decode(input))
+        assertEquals(2 + start.size, input.position)
+    }
+
     @Test
     fun deepUnknownDataIsSkippedWithoutBeingEntered() = decoding {
         var nested = byteArrayOf()

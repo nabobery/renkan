@@ -28,7 +28,12 @@ internal class LossCounter {
 }
 
 /** Finds repeated identities and unresolved references, and what they keep from being applied. */
-internal class MappingReview(private val snapshot: ImportSnapshot, private val losses: LossCounter, private val ensureActive: () -> Unit) {
+internal class MappingReview(
+    private val snapshot: ImportSnapshot,
+    private val losses: LossCounter,
+    private val unusedFields: List<UnusedField>,
+    private val ensureActive: () -> Unit,
+) {
 
     private val seriesIndex = KeyIndex(snapshot.series, seriesKeyOrder) { it.key }
     private val ambiguities = ArrayList<Ambiguity>()
@@ -48,7 +53,7 @@ internal class MappingReview(private val snapshot: ImportSnapshot, private val l
             ambiguous(Ambiguity.Source(snapshot.sources[positions.first()].source, positions), BackupGroup.Sources, "id")
         }
         mergedSeries()
-        return MappingReport(losses.ordered(), ambiguities, BlockedRecords(blockedSeries, blockedChapters, blockedHistory, blockedCategories))
+        return MappingReport(losses.ordered(), unusedFields, ambiguities, BlockedRecords(blockedSeries, blockedChapters, blockedHistory, blockedCategories))
     }
 
     private fun ambiguous(ambiguity: Ambiguity, group: BackupGroup, field: String) {
@@ -146,7 +151,7 @@ fun ImportSnapshot.sourceLabels(lastKnown: Map<ImportedSourceKey, String> = empt
         one.mergedSeries.mapTo(mentions) { it.member.source }
     }
     savedSearches.filter { it.source.isWritten }.mapTo(mentions) { it.source.value }
-    feeds.filter { it.source.isWritten }.mapTo(mentions) { it.source.value }
+    feeds.forEach { feed -> listOfNotNull(feed.source, feed.search?.source).filter { it.isWritten }.mapTo(mentions) { it.value } }
     val index = KeyIndex(mentions, sourceKeyOrder) { it }
     return mentions.filterIndexed { position, source -> index.positionsOf(source).first() == position }.map { source ->
         val own = listed.positionsOf(source).singleOrNull()?.let { sources[it].name }

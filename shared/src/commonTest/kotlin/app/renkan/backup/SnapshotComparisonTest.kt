@@ -90,4 +90,13 @@ class SnapshotComparisonTest {
         assertEquals(listOf("B", "A"), after.series.single().excludedTranslators)
         assertEquals(emptyList(), compareSnapshots(before, after).differences)
     }
+
+    @Test
+    fun changedReferencesDiffer() = decoding {
+        suspend fun library(order: Long, translator: String) = snapshot { series(1, "a") { varint(17, 1); varint(17, order); text(108, "A"); text(108, translator) } }
+        val before = library(2, "B")
+        val key = seriesKey(1, "a")
+        assertEquals(listOf(FieldDifference(Series(key), "categoryOrders")), compareSnapshots(before, library(3, "B")).differences)
+        assertEquals(listOf(FieldDifference(Series(key), "excludedTranslators")), compareSnapshots(before, library(2, "C")).differences)
+    }
 }

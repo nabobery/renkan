@@ -131,8 +131,7 @@ internal class BackupWireReader(private val input: BackupInput, private val limi
         val end = position + length
         while (position < end) {
             count()
-            values.add(varint())
-            if (position > end) reject(Truncated(frame.name))
+            values.add(varint(end))
         }
     }
 
@@ -194,6 +193,7 @@ internal class BackupWireReader(private val input: BackupInput, private val limi
     private fun textValue(): String {
         val length = length()
         if (length > limits.maxTextBytes) reject(TextTooLong(frame.name, field, limits.maxTextBytes))
+        if (length > limits.maxInflatedBytes - position) reject(InflatedTooLarge(limits.maxInflatedBytes))
         val count = length.toInt()
         val bytes: ByteArray
         val start: Int
@@ -238,9 +238,10 @@ internal class BackupWireReader(private val input: BackupInput, private val limi
         }
     }
 
-    private fun varint(): Long {
+    private fun varint(end: Long = frame.end): Long {
         var value = 0L
         for (index in 0 until MAX_VARINT_BYTES) {
+            if (position == end) reject(Truncated(frame.name))
             val byte = byte()
             if (index == MAX_VARINT_BYTES - 1 && byte > 1) reject(VarintTooLong(frame.name))
             value = value or ((byte and 0x7F).toLong() shl (7 * index))

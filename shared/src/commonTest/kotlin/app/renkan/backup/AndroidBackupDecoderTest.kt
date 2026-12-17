@@ -358,12 +358,8 @@ class AndroidBackupDecoderTest {
         assertEquals(
             listOf(
                 BackupLoss(BackupGroup.Backup, "700", LossReason.Unrecognised, 1),
-                BackupLoss(BackupGroup.Series, "106", LossReason.IgnoredByApp, 1),
-                BackupLoss(BackupGroup.Series, "109", LossReason.IgnoredByApp, 1),
                 BackupLoss(BackupGroup.Series, "114", LossReason.Unrecognised, 1),
                 BackupLoss(BackupGroup.Series, "memo", LossReason.NotImported, 1),
-                BackupLoss(BackupGroup.Chapters, "11", LossReason.IgnoredByApp, 1),
-                BackupLoss(BackupGroup.Chapters, "12", LossReason.IgnoredByApp, 1),
                 BackupLoss(BackupGroup.Chapters, "99", LossReason.Unrecognised, 2),
                 BackupLoss(BackupGroup.Chapters, "memo", LossReason.NotImported, 1),
                 BackupLoss(BackupGroup.Sources, "name", LossReason.MissingLabel, 1),
@@ -434,5 +430,17 @@ class AndroidBackupDecoderTest {
         assertNull(result.snapshot.app)
         assertNull(result.snapshot.series.single().customDetails.description)
         assertEquals(emptyList(), result.snapshot.series.single().customDetails.genres)
+    }
+
+    @Test
+    fun sourcesNamedByTheSearchOfAFeedAreLabelled() = decoding {
+        fun search(source: Long?): Fields = { message(9) { text(1, "Search"); source?.let { varint(4, it) } } }
+        val snapshot = decoded {
+            message(610, search(12))
+            message(610) { varint(1, 11); search(12)() }
+            message(610) { varint(1, 13); search(14)() }
+            message(610, search(null))
+        }.snapshot
+        assertEquals(listOf("12", "11", "13", "14"), snapshot.sourceLabels().map { it.text })
     }
 }

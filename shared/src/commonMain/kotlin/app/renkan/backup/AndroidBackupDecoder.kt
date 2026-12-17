@@ -12,7 +12,8 @@ import kotlinx.coroutines.ensureActive
 
 /**
  * Decodes an inflated Mihon or Komikku backup by the definitions of Mihon 0.21.3 and Komikku 1.14.2.
- * Returns nothing until [BackupInput] reports its end.
+ * Returns [Decoded] or [SourceAppNeeded] only after [BackupInput] reported its end. [Refused] can come
+ * earlier and says nothing about the rest of the input.
  *
  * The file states neither its app nor its version. Fields only Komikku defines select its layout, and
  * naming Mihon for such a file is refused. The sync fields older Mihon versions also wrote need the
@@ -42,7 +43,7 @@ class AndroidBackupDecoder(private val limits: BackupLimits = BackupLimits()) {
                 else -> null
             }
             val snapshot = records.snapshot(app)
-            Decoded(snapshot, MappingReview(snapshot, records.losses(app)) { context.ensureActive() }.report())
+            Decoded(snapshot, MappingReview(snapshot, records.losses, records.unusedFields(app)) { context.ensureActive() }.report())
         } catch (rejection: BackupRejection) {
             Refused(rejection.problem)
         }
@@ -57,7 +58,7 @@ private class AndroidRecords(private val reader: BackupWireReader, private val l
     private val sources = ArrayList<ImportedSource>()
     private val savedSearches = ArrayList<ImportedSearch>()
     private val feeds = ArrayList<ImportedFeed>()
-    private val losses = LossCounter()
+    val losses = LossCounter()
     private var hasKnownField = false
     private var hasKomikkuFields = false
 
@@ -77,16 +78,17 @@ private class AndroidRecords(private val reader: BackupWireReader, private val l
 
     fun snapshot(app: AndroidBackupApp?) = ImportSnapshot(app, series, categories, sources, savedSearches, feeds)
 
-    fun losses(app: AndroidBackupApp?): LossCounter {
-        if (app == Mihon) {
-            losses.add(BackupGroup.Series, "106", LossReason.IgnoredByApp, seriesChangedAt)
-            losses.add(BackupGroup.Series, "109", LossReason.IgnoredByApp, seriesVersion)
-            losses.add(BackupGroup.Chapters, "11", LossReason.IgnoredByApp, chapterChangedAt)
-            losses.add(BackupGroup.Chapters, "12", LossReason.IgnoredByApp, chapterVersion)
-        }
-        if (app == Komikku) losses.add(BackupGroup.Series, "113", LossReason.Unrecognised, nextUpdate)
-        return losses
-    }
+    /** Kept in the snapshot, but not used by [app]. */
+    fun unusedFields(app: AndroidBackupApp?): List<UnusedField> = when (app) {
+        Mihon -> listOf(
+            UnusedField(BackupGroup.Series, "106", seriesChangedAt),
+            UnusedField(BackupGroup.Series, "109", seriesVersion),
+            UnusedField(BackupGroup.Chapters, "11", chapterChangedAt),
+            UnusedField(BackupGroup.Chapters, "12", chapterVersion),
+        )
+        Komikku -> listOf(UnusedField(BackupGroup.Series, "113", nextUpdate))
+        null -> emptyList()
+    }.filter { it.count > 0 }
 
     fun read() {
         // Field 15 with a group wire type, which no backup holds, so this cannot hide one.
