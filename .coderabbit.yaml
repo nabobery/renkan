@@ -33,7 +33,7 @@ reviews:
       that contain it are ZipPreflight, ChapterSources.kt, ReadBudget,
       EntryNames, ComicInfoXml, PageImageCheck, PngStreamCheck, WebpCheck,
       ArchiveStaging, ResourceBudget, BackupWireReader, CompressedBackup,
-      JsonCursor, PlistCursor and AidokuBackupDecoder.
+      PreviewLimits, JsonCursor, PlistCursor and AidokuBackupDecoder.
       High risk: weakening one of these checks, reading or writing outside
       the selected files and Renkan's private directories, running code that
       Renkan did not ship, adding an Android permission, exported component,
@@ -60,6 +60,8 @@ reviews:
           applyTo: "shared/src/*/kotlin/app/renkan/backup/**"
         - files: "docs/adr/0017-offline-aidoku-backup-decoding.md"
           applyTo: "shared/src/*/kotlin/app/renkan/backup/**"
+        - files: "docs/adr/0018-backup-previews.md"
+          applyTo: "shared/src/*/kotlin/app/renkan/backup/**,shared/src/commonMain/kotlin/app/renkan/ui/BackupScreen.kt,androidApp/src/main/**,desktopApp/src/main/**"
         - files: "docs/building.md"
           applyTo: "shared/**,androidApp/**,desktopApp/**,iosApp/**,gradle/**,**/*.gradle.kts,.github/workflows/**"
   auto_review:

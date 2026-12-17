@@ -175,6 +175,31 @@ class PinnedBackupsTest {
         assertEquals(3, snapshot.sourceLabels().count { it.origin == SourceLabel.Origin.Backup })
     }
 
+    @Test
+    fun previewsCountEveryRecordAndNameNothingHidden() = decoding {
+        val backups = supplied() ?: return@decoding
+        val asks = setOf("komikku-clean", "komikku-instances", "komikku-later", "komikku-replay")
+        for (role in roles - "cut") {
+            val decoded = assertIs<BackupDecoding.Decoded>(read(backups.getValue(role), if (role in asks) Komikku else null), role)
+            val snapshot = decoded.snapshot
+            val contents = androidContents(decoded)
+            for (groups in listOf(SupportedGroups, SupportedGroups - PreviewGroup.Categories, emptySet())) {
+                val shown = previewOf(contents, PreviewSelection(groups), emptyList())
+                val counts = shown.groups.associate { it.group to it.count }
+                assertTrue((counts.values + shown.nonmembers + shown.assignments).all { it.inFile == it.included + it.omitted.values.sum() }, role)
+                assertEquals(snapshot.series.size, counts.getValue(PreviewGroup.Titles).inFile + shown.nonmembers.inFile, role)
+                assertEquals(snapshot.series.sumOf { it.history.size }, counts.getValue(PreviewGroup.History).inFile, role)
+                assertEquals(snapshot.series.size, shown.titles.run { visible + hidden + blocked }, role)
+                assertEquals(BackupEncoding.VerifiedGzip, shown.evidence.encoding, role)
+                val hidden = snapshot.categories.filter { it.isHidden.value }
+                val filed = snapshot.series.filter { one -> hidden.any { it.order.value in one.categoryOrders } }
+                assertEquals(filed.size, shown.titles.hidden, role)
+                assertTrue(hidden.none { it.name in shown.toString() }, role)
+                assertTrue(shown.titles.rows.none { row -> snapshot.series[row.position] in filed }, role)
+            }
+        }
+    }
+
     /** An early app exported one library with its history, without it, and with it again. */
     @Test
     fun earlyExportsKeepLabelsAndReadingStateAndLoseOnlyHistory() = decoding {

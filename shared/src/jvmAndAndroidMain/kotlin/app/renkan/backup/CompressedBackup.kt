@@ -12,7 +12,10 @@ import java.io.InputStream
 import java.util.zip.CRC32
 import java.util.zip.DataFormatException
 import java.util.zip.Inflater
+import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /**
@@ -29,11 +32,14 @@ class CompressedBackup(private val limits: BackupLimits = BackupLimits()) {
 
     /** Leaves [stream] open and reads it on the caller's thread. */
     internal suspend fun decodeOpened(stream: InputStream, sourceApp: AndroidBackupApp?): BackupDecoding =
-        FileBackupInput(stream, limits.maxCompressedBytes).use { input -> AndroidBackupDecoder(limits).decode(input, sourceApp) }
+        FileBackupInput(stream, limits.maxCompressedBytes, currentCoroutineContext()).use { input ->
+            val result = AndroidBackupDecoder(limits).decode(input, sourceApp)
+            if (result is BackupDecoding.Decoded && input.isVerifiedGzip) result.copy(encoding = BackupEncoding.VerifiedGzip) else result
+        }
 }
 
 /** Reads one gzip member, or the file itself when it has no gzip signature, through one fixed buffer. */
-private class FileBackupInput(private val stream: InputStream, private val maxBytes: Long) : BackupInput, Closeable {
+private class FileBackupInput(private val stream: InputStream, private val maxBytes: Long, private val context: CoroutineContext) : BackupInput, Closeable {
 
     private val buffer = ByteArray(BUFFER_BYTES)
     private var position = 0
@@ -43,6 +49,10 @@ private class FileBackupInput(private val stream: InputStream, private val maxBy
     private var isStarted = false
     private var isFinished = false
     private var inflater: Inflater? = null
+
+    /** True once the trailer matched and nothing followed it. */
+    val isVerifiedGzip: Boolean get() = inflater != null && isFinished
+
     private val headerCrc = CRC32()
     private val contentCrc = CRC32()
 
@@ -143,6 +153,8 @@ private class FileBackupInput(private val stream: InputStream, private val maxBy
             end = 0
         }
         val wanted = minOf(buffer.size - end - 1L, maxBytes - bytesReceived).toInt() + 1
+        // A gzip header, or blocks without content, can take the whole file before a byte is returned.
+        context.ensureActive()
         val count = stream.read(buffer, end, wanted)
         if (count == -1) return false
         check(count > 0) { "The stream returned no bytes." }

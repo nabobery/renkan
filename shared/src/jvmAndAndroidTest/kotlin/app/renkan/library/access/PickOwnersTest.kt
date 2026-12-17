@@ -81,6 +81,16 @@ class PickOwnersTest {
     }
 
     @Test
+    fun aWindowLaunchesItsOwnPickBehindAnotherOne() = runBlocking {
+        val first = Window("first")
+        Window("second")
+        val pick = async(start = CoroutineStart.UNDISPATCHED) { first.owner.pick(Launcher.Document) }
+        assertEquals(listOf("first Document"), launched)
+        first.owner.deliver(Launcher.Document, "chosen")
+        assertEquals("chosen", pick.await())
+    }
+
+    @Test
     fun resultOfAnotherWindowNeverReachesAPick() = runBlocking {
         val first = Window("first")
         val pick = pick(Launcher.Document)

@@ -12,6 +12,8 @@ import java.io.InputStream
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFileAttributeView
+import java.nio.file.attribute.PosixFilePermission
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.io.path.listDirectoryEntries
@@ -51,6 +53,20 @@ class ArchiveStagingTest {
         override fun read(): Int = source.read()
 
         override fun read(buffer: ByteArray, offset: Int, length: Int): Int = source.read(buffer, offset, minOf(length, 1000))
+    }
+
+    @Test
+    fun onlyTheOwnerCanReadACopy() = runBlocking<Unit> {
+        val directory = Files.createTempDirectory("renkan-private")
+        try {
+            if (Files.getFileAttributeView(directory, PosixFileAttributeView::class.java) == null) return@runBlocking
+            val staging = ArchiveStaging(directory, maxBytes = 10)
+            val owner = setOf(PosixFilePermission.OWNER_READ, PosixFilePermission.OWNER_WRITE)
+            staging.withStagedCopy({ ByteArrayInputStream(byteArrayOf(1)) }) { assertEquals(owner, Files.getPosixFilePermissions(it)) }
+            staging.newFile().use { assertEquals(owner, Files.getPosixFilePermissions(it.path)) }
+        } finally {
+            directory.toFile().deleteRecursively()
+        }
     }
 
     @Test

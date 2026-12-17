@@ -13,6 +13,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
+import app.renkan.backup.BackupController
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.NoGrants
@@ -35,17 +36,20 @@ import kotlinx.coroutines.launch
 fun main() {
     val data = Files.createDirectories(dataDirectory())
     val picker = DesktopChapterPicker()
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val library = LibraryController(
         databasePath = data.resolve("library.db").toString(),
         documents = PathDocuments(),
         picker = picker,
         grants = NoGrants,
-        scope = CoroutineScope(SupervisorJob() + Dispatchers.Default),
+        scope = scope,
         reading = PageReading(
             ReaderResources(ReaderLimits.Desktop, ArchiveStaging(data.resolve("pages"), MAX_PAGE_COPY_BYTES)),
             DesktopPageImaging(),
         ),
     )
+    val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Desktop.run { inputBytes + tileBytes } - OTHER_HEAP_BYTES
+    val backups = BackupController(picker.backups, data.resolve("backups"), library.state, available, scope)
     application {
         val interfaceScope = rememberCoroutineScope()
         var quitting by remember { mutableStateOf(false) }
@@ -54,6 +58,7 @@ fun main() {
             if (!quitting) {
                 quitting = true
                 interfaceScope.launch {
+                    backups.end()
                     library.closeInBackground().join()
                     exitApplication()
                 }
@@ -77,10 +82,13 @@ fun main() {
                 window.minimumSize = Dimension(360, 480)
                 picker.owner = window
             }
-            RenkanApp(library)
+            RenkanApp(library, backups = backups)
         }
     }
 }
+
+/** What the app takes beside an open chapter and a backup. */
+private const val OTHER_HEAP_BYTES = 64L * 1024 * 1024
 
 /** The most a page kept in a private file for reading may hold, which the page checks bound further. */
 private const val MAX_PAGE_COPY_BYTES = 2L * 1024 * 1024 * 1024

@@ -78,7 +78,7 @@ class BackupFileTest {
     @Test
     fun theFirstBytesChooseTheFormatHoweverTheyArrive() = decoding {
         for (step in listOf(1, 2, 5, 7, 8, 9, Int.MAX_VALUE)) {
-            assertEquals(decodeFile(android), decodeFile(gzip(android), step))
+            assertEquals(assertIs<BackupDecoding.Decoded>(decodeFile(android)).copy(encoding = BackupEncoding.VerifiedGzip), decodeFile(gzip(android), step))
             assertEquals(AidokuContainer.BinaryPlist, assertIs<BackupDecoding.AidokuDecoded>(decodeFile(plist(aidokuRoot), step)).snapshot.container)
             assertEquals(AidokuContainer.Json, assertIs<BackupDecoding.AidokuDecoded>(decodeFile(json(aidokuRoot).encodeToByteArray(), step)).snapshot.container)
             listOf("<?xml version=\"1.0\"?><plist/>", "<!DOCTYPE html><html></html>", "<svg/>", "<").forEach {

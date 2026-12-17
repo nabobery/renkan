@@ -566,6 +566,7 @@ class LibraryController internal constructor(
             } catch (failure: CancellationException) {
                 throw failure
             } catch (failure: Exception) {
+                mutableState.update { it.copy(categoriesCurrent = false) }
                 if (synchronized(sessions) { shutdown == null && opening === request }) show(describe(failure))
                 return
             }
@@ -940,7 +941,7 @@ class LibraryController internal constructor(
                 null
             }
             mutableState.update { current ->
-                val updated = listed?.let { current.showing(it) } ?: current
+                val updated = listed?.let { current.showing(it) } ?: current.copy(categoriesCurrent = false)
                 val shown = outcome?.let { updated.showing(it, duringAction || updated.activity != null) } ?: updated
                 shown.copy(loaded = true)
             }
@@ -982,6 +983,7 @@ class LibraryController internal constructor(
         removed = listed.removed,
         unlisted = listed.unlisted?.withAvailability(),
         categories = listed.categories,
+        categoriesCurrent = true,
         history = listed.history,
     )
 

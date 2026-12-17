@@ -44,6 +44,8 @@ Tests of the Android backup decoder live in `shared/src/commonTest`, and tests o
 
 The roles are `mihon-` and `komikku-` followed by `seed` for an export of the expanded library, `seed-again` for the export after restoring it, `clean` for a small library, `replay` for that library after an older backup was restored over it, `instances` for it with three sources that share a path, and `later` for another export of that. `instances` alone is the backup with the three sources, and `cut` is the start of it. `early-on`, `early-off` and `early-again` are TachiyomiSY's exports of one library with its history, without it, and with it again. Without both properties the test checks nothing and says so. With one of them, or with a missing or different file, it fails.
 
+What a preview counts and hides is tested in `BackupPreviewTest` and `RestoreDecisionsTest` in `shared/src/commonTest`, and how it copies, cancels and cleans up in `BackupControllerTest` in `shared/src/jvmAndAndroidTest`. `PinnedBackupsTest` previews the 17 files too. On a device, `PickedUriTest` reads from a provider that stalls, fails or gives no size, and `PreviewMemoryTest` previews the costliest files the limits allow while it fills the rest of the heap.
+
 Tests of the Aidoku backup decoder are in the same places, and `LargeAidokuBackupTest` measures its large files. `BackupFileTest` covers how a file's first bytes choose its format. `PinnedAidokuBackupsTest` also replays 3 files that Aidoku's own backup code wrote from generated content, when you have them. They are not published. Pass a list with one `<SHA-256>  <role>  <path relative to the list>` per line:
 
 ```sh
@@ -103,6 +105,17 @@ Android and desktop support **Add CBZ file** and **Add folder**. The iPhone and 
 - If you add a file and later add its folder, the other chapters join the same series. Renkan refuses the import if the files already belong to different series.
 
 Renkan asks before updating changed pages. Choosing **Keep current** cancels the entire import, including any new chapters in the selection. If a provider is still listing a folder, wait for it to finish and try again. Renkan refuses a folder when it or a subfolder it checks exceeds 10,000 entries. Desktop listings count links and special files toward that limit and skip them during import.
+
+### Checking a backup
+
+On Android and desktop, **Check a backup** shows what a backup from Mihon, Komikku or an early Tachiyomi-style app holds. It imports nothing.
+
+- If the file doesn't prove which app made it, Renkan asks, because the apps read some fields differently.
+- Choose which groups to include to see what an import would take and what it would leave out, with the reasons. Groups without a checkbox can't be imported yet.
+- Titles that were hidden in the other app, or may have been, are only counted. So are titles that can't be imported.
+- Categories are compared with your library by name. Titles aren't.
+- Renkan refuses a file whose size changed while it was copied. If a file has no checksum, Renkan says so, because it can't tell whether the file was already incomplete.
+- The size of backup that fits depends on the memory Android gives the app.
 
 ### Reading
 
@@ -270,12 +283,12 @@ To try a source without a public server, use the `fixture` build described above
 
 | Platform | Library location | File access |
 | --- | --- | --- |
-| Android | `library.db` in the app's no-backup directory | Renkan uses the network permission only for extension repositories, the extensions you install, the sources you set up and the pages you sign in on. Extension packages are in `extensions`, and the encrypted keys and sign-in cookies of sources in `source-keys`. The system picker grants read access to selected documents and folders. Renkan releases a grant when no chapter needs it. Archives that cannot be read in place use a temporary copy in `staging`. Reading such a chapter copies it when the first page is read and reuses the copy for the pages that follow. If reading a page is interrupted, the copy is deleted and the next page read copies the archive again. Pages kept in files while reading go to `pages`. |
+| Android | `library.db` in the app's no-backup directory | Renkan uses the network permission only for extension repositories, the extensions you install, the sources you set up and the pages you sign in on. Extension packages are in `extensions`, and the encrypted keys and sign-in cookies of sources in `source-keys`. The system picker grants read access to selected documents and folders. Renkan releases a grant when no chapter needs it. Archives that cannot be read in place use a temporary copy in `staging`. Reading such a chapter copies it when the first page is read and reuses the copy for the pages that follow. If reading a page is interrupted, the copy is deleted and the next page read copies the archive again. Pages kept in files while reading go to `pages`. A backup you check is copied to `backups` while it is read. It is read with the access that came with your choice, and Renkan keeps none. |
 | macOS | `~/Library/Application Support/Renkan/library.db` | The unsandboxed app reads selected paths directly. It checks the folder identity before and after opening each page. |
 | Windows | `%LOCALAPPDATA%\Renkan\library.db` | The Swing chooser selects folders. If Java provides no file identity, the app cannot distinguish a replacement directory at the same path. |
 | Linux | `$XDG_DATA_HOME/renkan/library.db` or `~/.local/share/renkan/library.db` | Where supported, the app opens pages relative to the directory handle it used for listing. |
 
-On desktop, pages kept in files while reading go to `pages` next to `library.db`. Desktop pages are decoded with the Java runtime's image readers, so the packaged runtime must include the `java.desktop` module, which the default Compose packaging already does.
+On desktop, pages kept in files while reading go to `pages` next to `library.db`, and the copy of a backup you check goes to `backups` while it is read. Desktop pages are decoded with the Java runtime's image readers, so the packaged runtime must include the `java.desktop` module, which the default Compose packaging already does.
 
 Desktop imports check that each page is still a regular file immediately before opening it. These checks reduce the risk of a file or directory changing between inspection and use. A replacement can still occur in that interval. If a saved path now goes through a symbolic link, use **Relink** to choose the intended location.
 

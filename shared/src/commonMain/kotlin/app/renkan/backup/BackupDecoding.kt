@@ -35,8 +35,17 @@ fun interface BackupInput {
     fun read(into: ByteArray, offset: Int, count: Int): Int
 }
 
+/** How an Android backup was stored, which decides whether damage to it shows. */
+enum class BackupEncoding {
+    /** No checksum. A file cut between two records decodes as a smaller backup. */
+    Protobuf,
+
+    /** Read to its end, with a matching checksum and size. */
+    VerifiedGzip,
+}
+
 sealed interface BackupDecoding {
-    data class Decoded(val snapshot: ImportSnapshot, val report: MappingReport) : BackupDecoding
+    data class Decoded(val snapshot: ImportSnapshot, val report: MappingReport, val encoding: BackupEncoding = BackupEncoding.Protobuf) : BackupDecoding
 
     /** Show and apply only what [report] does not exclude. */
     data class AidokuDecoded(val snapshot: AidokuSnapshot, val report: AidokuReport) : BackupDecoding {
