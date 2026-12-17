@@ -17,7 +17,10 @@ data class BackupLimits(
     val maxSeriesBytes: Int = 32 * 1024 * 1024,
     /** UTF-8 bytes of one text. */
     val maxTextBytes: Int = 256 * 1024,
-    /** Messages inside one another, counting the backup itself. */
+    /**
+     * Messages inside one another, counting the backup itself. In an Aidoku backup, objects and lists, of
+     * which it allows at most six however high this is.
+     */
     val maxDepth: Int = 4,
 ) {
     init {

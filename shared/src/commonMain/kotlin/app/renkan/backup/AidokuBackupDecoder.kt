@@ -27,9 +27,9 @@ class AidokuBackupDecoder(private val canonical: CanonicalText, private val limi
             val budget = RecordBudget(limits.maxRecords, ensureActive)
             val losses = LossCounter()
             val cursor = cursor(document, budget)
-            val records = AidokuRecords(cursor, budget, losses)
+            val records = AidokuRecords(cursor, budget, losses, limits.maxSeries)
             val snapshot = records.read() ?: reject(if (cursor.container == AidokuContainer.Json) BackupProblem.Json else BackupProblem.NotABackup)
-            AidokuDecoded(snapshot, AidokuReview(snapshot, records.keys, losses, canonical, limits, ensureActive).report())
+            AidokuDecoded(snapshot, AidokuReview(snapshot, records.keys, losses, canonical, limits.maxInflatedBytes, ensureActive).report())
         } catch (rejection: BackupRejection) {
             Refused(rejection.problem)
         }
@@ -40,18 +40,19 @@ class AidokuBackupDecoder(private val canonical: CanonicalText, private val limi
     private fun cursor(document: DocumentInput, budget: RecordBudget): DocumentCursor {
         while (document.end < AidokuHeader.BYTES) if (!document.fill()) break
         val start = document.buffer.copyOf(minOf(document.end, AidokuHeader.BYTES))
+        val maxDepth = minOf(limits.maxDepth, MAX_DEPTH)
         return when (AidokuHeader.container(start)) {
-            AidokuContainer.Json -> JsonCursor(document, budget, MAX_DEPTH, limits.maxTextBytes)
+            AidokuContainer.Json -> JsonCursor(document, budget, maxDepth, limits.maxTextBytes)
             AidokuContainer.BinaryPlist -> {
                 if (!AidokuHeader.isSupported(start)) reject(BackupProblem.UnsupportedPropertyListVersion)
-                PlistCursor(SegmentedBytes.read(document), budget, MAX_DEPTH, limits.maxTextBytes)
+                PlistCursor(SegmentedBytes.read(document), budget, maxDepth, limits.maxTextBytes)
             }
             null -> reject(BackupProblem.NotABackup)
         }
     }
 
     private companion object {
-        /** The backup, a table, a record and its list take four. */
+        /** A known backup takes four levels: itself, a table, a record and its list. */
         const val MAX_DEPTH = 6
     }
 }

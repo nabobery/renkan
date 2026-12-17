@@ -125,7 +125,7 @@ suspend fun aidoku(bytes: ByteArray): BackupDecoding.AidokuDecoded = when (val r
 
 suspend fun aidokuProblem(bytes: ByteArray, limits: BackupLimits = BackupLimits()): BackupProblem = when (val result = decodeAidoku(bytes, limits)) {
     is BackupDecoding.Refused -> result.problem
-    else -> fail("Not refused: $result")
+    else -> fail("Not refused: ${result::class}")
 }
 
 fun scoped(key: String, source: String = SOURCE) = ImportedSeriesKey(ImportedSourceKey.Scoped(source), key)

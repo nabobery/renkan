@@ -282,6 +282,23 @@ class AidokuLockTest {
         }
     }
 
+    /** These marks are old enough for every platform, so they hide nothing but the other spelling of what is locked. */
+    @Test
+    fun aLockCoversTheOtherSpellingBesideASupplementaryMark() = decoding {
+        val selector = "\uDB40\uDD00"
+        for ((one, other) in listOf(composed + selector to decomposed + selector, decomposed + selector to composed + selector)) {
+            val result = aidoku(
+                backup(
+                    "categories" to listOf(one, other, "Open$selector"),
+                    "library" to listOf(libraryRow("book", listOf(one)), libraryRow("free$selector", listOf("Open$selector"))),
+                    settings = locks(library = true, categories = listOf(other)),
+                ),
+            )
+            assertEquals(listOf(setOf(LibraryLocked), setOf(LibraryLocked), nobody), result.excluded(BackupGroup.Categories))
+            assertEquals(listOf(setOf(LibraryLocked), nobody), result.excluded(BackupGroup.Library))
+        }
+    }
+
     @Test
     fun aLockCoversTitlesThePlatformCannotCompare() = decoding {
         for ((one, other) in listOf(newMark, newMark.reversed())) {

@@ -115,7 +115,9 @@ class LargeAidokuBackupTest {
         val decoded = decodedFile("$name, most text with $bytesEach bytes a letter", maxHeld = limits.maxInflatedBytes * 5 / 4) { out ->
             encode(out) { table("manga", (0 until count).asSequence().map { row -> mangaRow("$row", more = arrayOf("desc" to text)) }) }
         }
-        assertEquals(count, decoded.snapshot.manga!!.size)
+        val manga = decoded.snapshot.manga!!
+        assertEquals(count, manga.size)
+        assertEquals(-1, manga.indexOfFirst { it.description != text }, "The first title without its whole description")
     }
 
     /** Every key is non-ASCII, so each has to be converted and compared in both orders. */
@@ -128,7 +130,7 @@ class LargeAidokuBackupTest {
             }
         }
         assertEquals(titles, decoded.eligible(BackupGroup.Manga).size)
-        assertEquals(List(titles / 2) { listOf(2 * it, 2 * it + 1) }, decoded.report.ambiguities.map { it.positions })
+        assertTrue(List(titles / 2) { listOf(2 * it, 2 * it + 1) } == decoded.report.ambiguities.map { it.positions }, "Each title is joined with its other spelling")
     }
 
     @Test
@@ -161,9 +163,20 @@ class LargeAidokuBackupTest {
         for ((name, encode) in formats) {
             val file = File.createTempFile("large", ".backup")
             try {
-                file.outputStream().buffered().use { encode(it, library) }
-                fun decode(check: () -> Unit) = file.inputStream().use { AidokuBackupDecoder(JavaCanonicalText).decode(it::read, check) }
+                file.outputStream().buffered().use { out ->
+                    encode(out) {
+                        library()
+                        // Only the review converts text, so this tells when it runs.
+                        table("sources", sequenceOf("caf\u00E9"))
+                    }
+                }
                 var checks = 0L
+                var checksBeforeReview = 0L
+                val canonical = CanonicalText { text ->
+                    checksBeforeReview = checks
+                    JavaCanonicalText.nfc(text)
+                }
+                fun decode(check: () -> Unit) = file.inputStream().use { AidokuBackupDecoder(canonical).decode(it::read, check) }
                 var last = System.nanoTime()
                 var longest = 0L
                 fun timed() {
@@ -171,11 +184,15 @@ class LargeAidokuBackupTest {
                     longest = maxOf(longest, now - last)
                     last = now
                 }
-                decode { checks++; timed() }
+                val whole = assertIs<BackupDecoding.AidokuDecoded>(decode { checks++; timed() })
+                assertEquals(titles, whole.eligible(BackupGroup.Library).size)
                 println("Aidoku $name: $checks cancellation checks, at most ${longest / 1_000_000} ms apart")
-                for (part in 1L..5L) {
+                val reading = checksBeforeReview
+                val reviewing = checks - reading
+                assertTrue(reading > 100_000, "$reading checks while reading")
+                assertTrue(reviewing > 1_000, "$reviewing checks while reviewing")
+                for (stop in (1L..4L).map { reading * it / 4 } + (1L..4L).map { reading + reviewing * it / 4 }) {
                     var seen = 0L
-                    val stop = checks * part / 5
                     assertFailsWith<CancellationException> { decode { if (++seen == stop) throw CancellationException("stop") } }
                 }
             } finally {

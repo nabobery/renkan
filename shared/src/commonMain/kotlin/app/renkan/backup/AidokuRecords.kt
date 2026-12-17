@@ -65,11 +65,14 @@ internal class AidokuKeys(val pool: TextPool) {
 }
 
 /** Maps a document to rows. Its depth and field names are fixed, whatever the document holds. */
-internal class AidokuRecords(private val cursor: DocumentCursor, private val budget: RecordBudget, private val losses: LossCounter) {
+internal class AidokuRecords(private val cursor: DocumentCursor, private val budget: RecordBudget, private val losses: LossCounter, maxSeries: Int) {
 
     val keys = AidokuKeys(TextPool(budget))
     private val epoch = if (cursor.container == AidokuContainer.Json) TimeEpoch.Since1970 else TimeEpoch.Since2001
-    private val seriesKeys = arrayOfNulls<SharedKey>(SERIES_SLOTS)
+    private val series = SeriesIndex(maxSeries)
+
+    /** Titles used lately, so that most rows need no search. */
+    private val recentSeries = arrayOfNulls<SharedKey>(SERIES_SLOTS)
 
     /** What is being read, in Aidoku's words or "other". */
     private var record = "backup"
@@ -251,18 +254,17 @@ internal class AidokuRecords(private val cursor: DocumentCursor, private val bud
 
     private fun <T : Any> required(value: T?, name: String): T = value ?: invalidField(record, name, FieldFault.Missing)
 
-    /** Adds the row's identity to [rows] and returns the title's key, shared between its rows. */
+    /** Adds the row's identity to [rows], unless its title is one too many, and returns the title's shared key. */
     private fun identity(rows: RowKeys, source: String, manga: String, item: String? = null): ImportedSeriesKey {
         val sourceNumber = keys.pool.numberOf(source)
         val mangaNumber = keys.pool.numberOf(manga)
+        val slot = (sourceNumber * 31 + mangaNumber) and (SERIES_SLOTS - 1)
+        val shared = recentSeries[slot]?.takeIf { it.source == sourceNumber && it.manga == mangaNumber }
+            ?: SharedKey(sourceNumber, mangaNumber, series.keyOf(keys.pool.texts[sourceNumber], keys.pool.texts[mangaNumber])).also { recentSeries[slot] = it }
         rows.source.add(sourceNumber)
         rows.manga.add(mangaNumber)
         if (item != null) rows.item.add(keys.pool.numberOf(item))
-        val slot = (sourceNumber * 31 + mangaNumber) and (SERIES_SLOTS - 1)
-        seriesKeys[slot]?.let { if (it.source == sourceNumber && it.manga == mangaNumber) return it.key }
-        val key = ImportedSeriesKey(ImportedSourceKey.Scoped(keys.pool.texts[sourceNumber]), keys.pool.texts[mangaNumber])
-        seriesKeys[slot] = SharedKey(sourceNumber, mangaNumber, key)
-        return key
+        return shared.key
     }
 
     private fun manga(): AidokuManga {
@@ -511,9 +513,9 @@ internal class AidokuRecords(private val cursor: DocumentCursor, private val bud
         cursor.beginObject()
         while (true) {
             when (nextKey() ?: break) {
-                "Library.lockLibrary" -> library = lock()
-                "Library.lockedCategories" -> lockedCategories = lockedCategories()
-                "History.lockHistoryTab" -> history = lock()
+                "Library.lockLibrary" -> library = lock("Library.lockLibrary")
+                "Library.lockedCategories" -> lockedCategories = lockedCategories("Library.lockedCategories")
+                "History.lockHistoryTab" -> history = lock("History.lockHistoryTab")
                 else -> {
                     others++
                     cursor.skip()
@@ -526,7 +528,8 @@ internal class AidokuRecords(private val cursor: DocumentCursor, private val bud
     }
 
     /** Aidoku 0.7.2 to 0.8.4 wrote 0 and 1, later versions Booleans. Anything else proves nothing. */
-    private fun lock(): AidokuLock {
+    private fun lock(name: String): AidokuLock {
+        field = name
         val value = when (cursor.type()) {
             ValueType.Boolean -> if (cursor.boolean()) 1L else 0L
             ValueType.Integer -> cursor.integerOrNull()
@@ -543,7 +546,8 @@ internal class AidokuRecords(private val cursor: DocumentCursor, private val bud
     }
 
     /** Null for anything but a list of text, since a list read in part would hide too little. */
-    private fun lockedCategories(): List<String>? {
+    private fun lockedCategories(name: String): List<String>? {
+        field = name
         if (cursor.type() != ValueType.Array) {
             cursor.skip()
             return null

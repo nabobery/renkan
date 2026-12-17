@@ -220,11 +220,25 @@ class AidokuDocumentTest {
         val marks = "\u0315\u0301"
         for (bytes in listOf<(Any) -> ByteArray>(::plist, { json(it).encodeToByteArray() })) {
             // Stored as two marks each, surrogate pairs, and marks that some platforms are too old to know.
-            for (run in listOf(marks.repeat(60), "\u0F73".repeat(120), "\uD834\uDD65".repeat(101), "\u0315\u0897".repeat(60), "\u0315\u0899".repeat(60))) for (letter in listOf("e", "\u00E9")) {
+            for (run in listOf("\uDB40\uDD00".repeat(101), "\uDB40\uDDEF".repeat(101), marks.repeat(60), "\u0F73".repeat(120), "\uD834\uDD65".repeat(101), "\u0315\u0897".repeat(60), "\u0315\u0899".repeat(60))) for (letter in listOf("e", "\u00E9")) {
                 assertEquals(MalformedDocument(DocumentFault.BadText), aidokuProblem(bytes(backup("manga" to listOf(mangaRow(letter + run))))))
             }
             val fine = listOf("e" + marks.repeat(20), "\uD83D\uDCD6".repeat(400), "\u0E01\u0E34".repeat(5_000))
             assertEquals(fine.indices.toList(), assertIs<BackupDecoding.AidokuDecoded>(decodeAidoku(bytes(backup("manga" to fine.map { mangaRow(it) })))).eligible(BackupGroup.Manga))
+        }
+    }
+
+    /** Counts characters, not the two units some are stored as. */
+    @Test
+    fun aHundredMarksInARowAreTheMost() = decoding {
+        val first = "\uDB40\uDD00"
+        val last = "\uDB40\uDDEF"
+        val emoji = "\uD83D\uDCD6"
+        val fine = listOf("\u0301".repeat(100), first.repeat(100), last.repeat(100), (first + "\u0301").repeat(50), "\u0897".repeat(50) + last.repeat(50), emoji.repeat(2_000), (first.repeat(60) + emoji).repeat(3), "\uDB40\uDDF0".repeat(200))
+        val tooMany = listOf("\u0301".repeat(101), (first + "\u0301").repeat(50) + last, "\u0897".repeat(50) + last.repeat(51), emoji + first.repeat(101))
+        for (encode in listOf<(Any) -> ByteArray>(::plist, { json(it).encodeToByteArray() })) {
+            fine.forEachIndexed { index, text -> assertIs<BackupDecoding.AidokuDecoded>(decodeAidoku(encode(backup("manga" to listOf(mangaRow("e$text"))))), "Fine $index") }
+            tooMany.forEachIndexed { index, text -> assertEquals(MalformedDocument(DocumentFault.BadText), aidokuProblem(encode(backup("manga" to listOf(mangaRow("e$text"))))), "Too many $index") }
         }
     }
 
@@ -276,7 +290,7 @@ class AidokuDocumentTest {
         assertEquals(1, keys.map { it.hashCode() }.toSet().size)
         val text = json(backup("manga" to keys.map { mangaRow(it) }, "chapters" to keys.map { chapterRow("c", it) })).encodeToByteArray()
         val result = assertIs<BackupDecoding.AidokuDecoded>(decodeAidoku(text))
-        assertEquals(keys, result.snapshot.manga!!.map { it.key.key })
+        assertTrue(keys == result.snapshot.manga!!.map { it.key.key }, "Every key is kept in order")
         assertEquals(keys.size, result.eligible(BackupGroup.Chapters).size)
         assertEquals(emptyList(), result.report.ambiguities)
     }
@@ -287,6 +301,145 @@ class AidokuDocumentTest {
         val result = aidoku(backup("manga" to listOf(mangaRow("K"), mangaRow("\u212A"), mangaRow("k"))))
         assertEquals(listOf(listOf(0, 1)), result.report.ambiguities.map { it.positions })
         assertEquals(AmbiguityKind.SameCanonicalKey, result.report.ambiguities.single().kind)
+    }
+
+    private val titled = mapOf<String, (String, String) -> Map<String, Any>>(
+        "manga" to { key, source -> mangaRow(key, source) },
+        "library" to { key, source -> libraryRow(key, source = source) },
+        "chapters" to { key, source -> chapterRow("c", key, source) },
+        "history" to { key, source -> historyRow("c", key, source) },
+        "trackItems" to { key, source -> trackerRow("t", key, source) },
+    )
+
+    /** What follows the row is damaged, so only a decoder that stops at the row names the limit. */
+    @Test
+    fun aTitleOverTheLimitIsRefusedWhenItsRowIsRead() = decoding {
+        for ((table, row) in titled) {
+            val rows = listOf(row("a", SOURCE), row("a", SOURCE), row("b", SOURCE))
+            val text = """{"date":1,"$table":[${rows.joinToString(",") { json(it) }},damage""".encodeToByteArray()
+            val binary = plist(backup(table to rows + "no row"))
+            assertEquals(TooManySeries(1), aidokuProblem(text, BackupLimits(maxSeries = 1)), table)
+            assertEquals(TooManySeries(1), aidokuProblem(binary, BackupLimits(maxSeries = 1)), table)
+            assertEquals(MalformedDocument(DocumentFault.Syntax), aidokuProblem(text, BackupLimits(maxSeries = 2)), table)
+            assertEquals(InvalidField("backup", table, FieldFault.WrongType), aidokuProblem(binary, BackupLimits(maxSeries = 2)), table)
+        }
+    }
+
+    @Test
+    fun aTitleCountsOnceAcrossTablesAndOnceForEachSource() = decoding {
+        fun encoded(root: Map<String, Any>) = listOf(plist(root), json(root).encodeToByteArray())
+        val same = titled.map { (table, row) -> table to List(3) { row("book", SOURCE) } }.toTypedArray()
+        for (bytes in encoded(backup(*same))) assertIs<BackupDecoding.AidokuDecoded>(decodeAidoku(bytes, BackupLimits(maxSeries = 1)))
+        for ((table, row) in titled) for (other in listOf(row("other", SOURCE), row("book", "fixture.b"))) {
+            val root = backup(*same, table to listOf(row("book", SOURCE), other))
+            for (bytes in encoded(root)) {
+                assertEquals(TooManySeries(1), aidokuProblem(bytes, BackupLimits(maxSeries = 1)), table)
+                assertIs<BackupDecoding.AidokuDecoded>(decodeAidoku(bytes, BackupLimits(maxSeries = 2)), table)
+            }
+        }
+        // Both keys of a title join to one text here, and each is another title.
+        val shifted = backup("history" to listOf(historyRow("c", "bc", "a"), historyRow("c", "c", "ab")))
+        for (bytes in encoded(shifted)) assertEquals(TooManySeries(1), aidokuProblem(bytes, BackupLimits(maxSeries = 1)))
+    }
+
+    /** Keys with one hash push each other out of any table of fixed size, and still are the same titles. */
+    @Test
+    fun titlesWithOneHashAreCountedExactly() = decoding {
+        val keys = List(1 shl 11) { bits -> (0 until 11).joinToString("") { if (bits shr it and 1 == 0) "Aa" else "BB" } }
+        val root = backup("manga" to keys.map { mangaRow(it) }, "library" to keys.reversed().map { libraryRow(it) }, "history" to (keys + keys).map { historyRow("c", it) })
+        val bytes = json(root).encodeToByteArray()
+        assertIs<BackupDecoding.AidokuDecoded>(decodeAidoku(bytes, BackupLimits(maxSeries = keys.size)))
+        assertEquals(TooManySeries(keys.size - 1), aidokuProblem(bytes, BackupLimits(maxSeries = keys.size - 1)))
+    }
+
+    @Test
+    fun theCallersDepthAppliesUpToSix() = decoding {
+        val tooDeep = MalformedDocument(DocumentFault.TooDeep)
+        // The backup, a table, a row and its list.
+        val deepest = backup("manga" to listOf(mangaRow("book", more = arrayOf("tags" to listOf("Drama")))))
+        val roots = listOf(backup("manga" to emptyList<Any>(), settings = null) to 2, backup("manga" to listOf(mangaRow("book")), settings = null) to 3, deepest to 4)
+        for ((root, depth) in roots) for (bytes in listOf(plist(root), json(root).encodeToByteArray())) {
+            assertIs<BackupDecoding.AidokuDecoded>(decodeAidoku(bytes, BackupLimits(maxDepth = depth)), "$depth")
+            assertEquals(tooDeep, aidokuProblem(bytes, BackupLimits(maxDepth = depth - 1)), "$depth")
+        }
+        // Skipped JSON has to be read. A property list's is not entered.
+        fun nested(depth: Int) = backup("manga" to emptyList<Any>()) + ("other" to (2..depth).fold("x" as Any) { inner, _ -> listOf(inner) })
+        for ((limit, deepestAllowed) in listOf(4 to 4, 5 to 5, 6 to 6, 100 to 6)) {
+            assertIs<BackupDecoding.AidokuDecoded>(decodeAidoku(json(nested(deepestAllowed)).encodeToByteArray(), BackupLimits(maxDepth = limit)), "$limit")
+            assertEquals(tooDeep, aidokuProblem(json(nested(deepestAllowed + 1)).encodeToByteArray(), BackupLimits(maxDepth = limit)), "$limit")
+        }
+        assertIs<BackupDecoding.AidokuDecoded>(decodeAidoku(plist(nested(20))))
+    }
+
+    /** The name is Aidoku's own. Nothing else in the settings may be named. */
+    @Test
+    fun onlyAKnownLockIsNamedWhenItsTextIsTooLong() = decoding {
+        val limits = BackupLimits(maxTextBytes = 64)
+        val long = "CANARY".repeat(20)
+        val tooLong = mapOf("Library.lockLibrary" to long, "Library.lockedCategories" to listOf("Open", long), "History.lockHistoryTab" to long, "CANARY.unknown" to long)
+        for ((setting, value) in tooLong) {
+            val named = InvalidField("settings", if ("CANARY" in setting) "other" else setting, FieldFault.TextTooLong)
+            val root = backup("manga" to emptyList<Any>(), settings = mapOf(setting to value))
+            assertEquals(named, aidokuProblem(json(root).encodeToByteArray(), limits))
+            // A property list's text is only read where a text belongs.
+            if (value is List<*>) assertEquals(named, aidokuProblem(plist(root), limits)) else assertIs<BackupDecoding.AidokuDecoded>(decodeAidoku(plist(root), limits))
+        }
+        // The name of one setting does not stay for the next.
+        val after = backup("manga" to emptyList<Any>(), settings = mapOf("Library.lockLibrary" to true, "CANARY" to long))
+        assertEquals(InvalidField("settings", "other", FieldFault.TextTooLong), aidokuProblem(json(after).encodeToByteArray(), limits))
+        for (root in listOf(backup("manga" to emptyList<Any>(), settings = mapOf(long to true)))) {
+            for (bytes in listOf(plist(root), json(root).encodeToByteArray())) assertEquals(InvalidField("settings", "key", FieldFault.TextTooLong), aidokuProblem(bytes, limits))
+        }
+    }
+
+    /** Where the offsets of a document from [plistOf] start. */
+    private fun tableOf(bytes: ByteArray) = (bytes.size - 4 until bytes.size).fold(0) { value, index -> value shl 8 or (bytes[index].toInt() and 0xFF) }
+
+    /** Nothing reads these values, and their place and size are checked all the same. */
+    @Test
+    fun skippedValuesOfAPropertyListAreInBoundsToo() = decoding {
+        val structure = MalformedDocument(DocumentFault.Structure)
+        fun file(other: ByteArray, vararg more: ByteArray) = plistOf(
+            listOf(container(0xD0, 3, listOf(1, 3, 5, 2, 4, 6)), scalar("date"), scalar(PlistDate(1.0)), scalar("manga"), container(0xA0, 0, emptyList()), scalar("other"), other) + more,
+        )
+        fun moved(bytes: ByteArray, item: Int, offset: Int) = bytes.copyOf().also { copy ->
+            for (index in 0 until 4) copy[tableOf(copy) + 4 * item + index] = (offset ushr (24 - 8 * index)).toByte()
+        }
+        val fine = listOf(
+            file(scalar("x")), file(container(0xA0, 1, listOf(6))), file(container(0xA0, 2, listOf(7, 7)), scalar(1)),
+            file(container(0xD0, 1, listOf(7, 6)), scalar("k")), file(container(0xA0, 1, listOf(7)), container(0xA0, 1, listOf(6))), file(byteArrayOf(0x80.toByte(), 1)),
+        )
+        fine.forEachIndexed { index, bytes -> assertIs<BackupDecoding.AidokuDecoded>(decodeAidoku(bytes), "Fine $index") }
+
+        val whole = file(container(0xA0, 1, listOf(7)), scalar("x"))
+        val damaged = listOf(
+            moved(whole, 6, 7), moved(whole, 6, tableOf(whole)), moved(whole, 6, Int.MAX_VALUE), moved(whole, 7, 0),
+            file(container(0xA0, 1, listOf(7))), file(container(0xA0, 2, listOf(6, 65_535))), file(container(0xD0, 1, listOf(6, 7))),
+            file(container(0xA0, 1, listOf(7)), container(0xA0, 1, listOf(8))), file(container(0xD0, 1, listOf(5, 7)), container(0xD0, 1, listOf(5, 8))),
+            file(byteArrayOf(0xA5.toByte())), file(byteArrayOf(0xDF.toByte(), 0x12, 0x7F, -1, -1, -1)), file(byteArrayOf(0x5E)), file(byteArrayOf(0x6F, 0x10, 9, 0)),
+            file(byteArrayOf(0x4F, 0x13, -1, -1, -1, -1, -1, -1, -1, -1)), file(byteArrayOf(0x13, 1)), file(byteArrayOf(0x33)), file(byteArrayOf(0x8F.toByte(), 1)), file(byteArrayOf(0x70)),
+            // Not even a reference leads to the last one.
+            file(scalar("x"), byteArrayOf(0xA5.toByte())),
+        )
+        damaged.forEachIndexed { index, bytes -> assertEquals(structure, aidokuProblem(bytes), "Damaged $index") }
+    }
+
+    /** Each object is looked at once, however many refer to it, and many that share their bytes are refused at once. */
+    @Test
+    fun skippedObjectsAreCheckedOnceAndCanBeCancelled() = decoding {
+        val levels = 40
+        val start = listOf(container(0xD0, 3, listOf(1, 3, 5, 2, 4, 6)), scalar("date"), scalar(PlistDate(1.0)), scalar("manga"), container(0xA0, 0, emptyList()), scalar("other"))
+        // Entering this would visit two to the power of forty values.
+        val graph = start + List(levels) { container(0xA0, 2, listOf(7 + it, 7 + it)) } + scalar("x")
+        assertIs<BackupDecoding.AidokuDecoded>(decodeAidoku(plistOf(graph)))
+
+        fun checks(references: Int): Int {
+            val input = ByteInput(plistOf(start + container(0xA0, references, List(references) { 4 })))
+            var checks = 0
+            assertIs<BackupDecoding.AidokuDecoded>(aidokuDecoder().decode(input) { checks++ })
+            return checks - input.reads
+        }
+        assertTrue(checks(60_000) - checks(1) >= 10, "A long list is checked in parts")
     }
 
     @Test
@@ -307,9 +460,15 @@ class AidokuDocumentTest {
     @Test
     fun cancellationWhileReadingIsThrown() = decoding {
         listOf(plist(sample), json(sample).encodeToByteArray()).forEach { bytes ->
+            val whole = ByteInput(bytes, step = 16)
+            assertIs<BackupDecoding.AidokuDecoded>(aidokuDecoder().decode(whole))
+            assertTrue(whole.reads > 3, "There is more to read after the third read")
+
             lateinit var job: kotlinx.coroutines.Deferred<BackupDecoding>
-            job = async(start = CoroutineStart.LAZY) { aidokuDecoder().decode(ByteInput(bytes, step = 16) { if (it == 2) job.cancel() }) }
+            val input = ByteInput(bytes, step = 16) { if (it == 2) job.cancel() }
+            job = async(start = CoroutineStart.LAZY) { aidokuDecoder().decode(input) }
             assertFailsWith<CancellationException> { job.await() }
+            assertEquals(3, input.reads)
         }
     }
 

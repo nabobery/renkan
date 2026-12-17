@@ -39,11 +39,13 @@ internal class SegmentedBytes private constructor(private val segments: List<Byt
 }
 
 /**
- * Walks a `bplist00` document from its root. Only what the caller reads is entered, so the contents of
- * a skipped value are not checked and an object that holds itself ends.
+ * Walks a `bplist00` document from its root. First it looks at each object once, whether or not the root
+ * leads to it, and checks that the object and its references are in bounds and that all objects together
+ * are no larger than the space they have. Overlapping ones could otherwise stand for far more data.
+ * After that only what the caller reads is entered, so an object that holds itself ends, and the text and
+ * keys of a skipped value are not checked.
  *
- * Many objects may refer to one, and each use counts as a record. Objects that overlap could make a
- * small file decode into far more text than it holds, so all decoded text together must fit in the file.
+ * Many objects may refer to one, and each use counts as a record.
  */
 internal class PlistCursor(private val bytes: SegmentedBytes, private val budget: RecordBudget, private val maxDepth: Int, private val maxTextBytes: Int) : DocumentCursor {
 
@@ -58,10 +60,9 @@ internal class PlistCursor(private val bytes: SegmentedBytes, private val budget
     private val offsetBytes: Int
     private val referenceBytes: Int
     private val texts: Array<String?>
-    private val isChecked: BooleanArray
 
-    /** What is left of the file's size for objects not read before. */
-    private var unreadBytes: Long
+    /** Whether the keys of an object have been checked. */
+    private val isChecked: BooleanArray
     private val frames = ArrayList<Frame>()
     private var next: Int
 
@@ -80,8 +81,40 @@ internal class PlistCursor(private val bytes: SegmentedBytes, private val budget
         table = start.toInt()
         texts = arrayOfNulls(count.toInt())
         isChecked = BooleanArray(count.toInt())
-        unreadBytes = bytes.size.toLong()
         next = root.toInt()
+        checkObjects()
+    }
+
+    private fun checkObjects() {
+        var free = (table - HEADER_BYTES).toLong()
+        for (item in texts.indices) {
+            if (item % CHECK_INTERVAL == 0) budget.ensureActive()
+            val end = when (typeOf(item)) {
+                ValueType.Null, ValueType.Boolean -> offset(item) + 1
+                ValueType.Integer, ValueType.Real, ValueType.Date -> end(offset(item) + 1, 1 shl (marker(item) and 15))
+                ValueType.Text -> contents(item, if (isAscii(item)) 1 else 2) { start, count -> start + if (isAscii(item)) count else 2 * count }
+                ValueType.Array -> contents(item, referenceBytes, ::checkReferences)
+                ValueType.Object -> contents(item, 2 * referenceBytes) { start, count -> checkReferences(start, 2 * count) }
+                ValueType.Other -> when (marker(item) ushr 4) {
+                    4 -> contents(item, 1) { start, count -> start + count }
+                    8 -> end(offset(item) + 1, (marker(item) and 15) + 1)
+                    else -> contents(item, referenceBytes, ::checkReferences)
+                }
+            }
+            free -= end - offset(item)
+            if (free < 0) damaged()
+        }
+    }
+
+    private fun end(start: Int, width: Int): Int = if (width > table - start) damaged() else start + width
+
+    /** Returns where the references end. */
+    private fun checkReferences(start: Int, count: Int): Int {
+        for (index in 0 until count) {
+            if (index % CHECK_INTERVAL == 0) budget.ensureActive()
+            reference(start, index)
+        }
+        return start + count * referenceBytes
     }
 
     private fun damaged(): Nothing = malformed(DocumentFault.Structure)
@@ -159,15 +192,13 @@ internal class PlistCursor(private val bytes: SegmentedBytes, private val budget
     override fun beginObject() = contents(next, 2 * referenceBytes) { start, count ->
         budget.add(maxOf(0, count - RecordBudget.FREE_KEYS))
         if (!isChecked[next]) {
-            check(start, count)
+            checkKeys(start, count)
             isChecked[next] = true
         }
         enter(start, start + count * referenceBytes, count)
     }
 
-    private fun check(start: Int, count: Int) {
-        claim(2L * count * referenceBytes)
-        for (index in 0 until 2 * count) reference(start, index)
+    private fun checkKeys(start: Int, count: Int) {
         val keys = List(count) { keyAt(start, it) }
         keys.forEach(budget::addUse)
         if (hasRepeated(keys)) malformed(DocumentFault.RepeatedKey)
@@ -181,7 +212,7 @@ internal class PlistCursor(private val bytes: SegmentedBytes, private val budget
         return key
     }
 
-    /** [check] already read and measured the keys. */
+    /** [checkKeys] already read and measured the keys. */
     override fun nextKey(): String? {
         val frame = frames.last()
         return if (advance(frame)) checkNotNull(texts[reference(frame.keys, frame.index - 1)]) else null
@@ -200,11 +231,6 @@ internal class PlistCursor(private val bytes: SegmentedBytes, private val budget
         return true
     }
 
-    private fun claim(count: Long) {
-        if (count > unreadBytes) damaged()
-        unreadBytes -= count
-    }
-
     override fun text(): String = textOf(next, isKey = false)
 
     private fun textOf(item: Int, isKey: Boolean): String = texts[item] ?: contents(item, if (isAscii(item)) 1 else 2) { start, count ->
@@ -220,7 +246,6 @@ internal class PlistCursor(private val bytes: SegmentedBytes, private val budget
 
     private fun decode(start: Int, count: Int, isAscii: Boolean): String {
         val encoded = ByteArray(if (isAscii) count else 2 * count)
-        claim(encoded.size.toLong())
         bytes.copy(start, encoded)
         if (isAscii) {
             if (encoded.any { it < 0 }) malformed(DocumentFault.BadText)
@@ -249,7 +274,6 @@ internal class PlistCursor(private val bytes: SegmentedBytes, private val budget
         if (width < 16) return scalar(width)
         // Apple writes 16 bytes for an unsigned 64-bit value above the range of Long.
         val high = scalar(8)
-        if (16 > table - offset(next) - 1) damaged()
         val low = number(offset(next) + 9, 8)
         return low.takeIf { high == low shr 63 }
     }
@@ -276,5 +300,8 @@ internal class PlistCursor(private val bytes: SegmentedBytes, private val budget
 
         /** Half a million records of some ten distinct values each, with room. */
         const val MAX_OBJECTS = 8_000_000
+
+        /** Objects or references between two checks for cancellation. */
+        const val CHECK_INTERVAL = 4096
     }
 }

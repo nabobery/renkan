@@ -1,7 +1,6 @@
 package app.renkan.backup
 
 import app.renkan.backup.BackupProblem.InflatedTooLarge
-import app.renkan.backup.BackupProblem.TooManySeries
 import app.renkan.backup.BlockReason.*
 
 /** Finds rows by their key. [keys] holds one for each position. */
@@ -45,7 +44,7 @@ internal class AidokuReview(
     private val keys: AidokuKeys,
     private val losses: LossCounter,
     private val canonical: CanonicalText,
-    private val limits: BackupLimits,
+    private val maxCanonicalBytes: Long,
     private val ensureActive: () -> Unit,
 ) {
     private val texts = keys.pool.texts
@@ -81,7 +80,6 @@ internal class AidokuReview(
     init {
         val rowTitles = tables.associate { (group, rows) -> group to LongArray(rows.size) { pair(exact[rows.source[it]], exact[rows.manga[it]]) } }
         titles = distinct(rowTitles.values)
-        if (titles.size > limits.maxSeries) reject(TooManySeries(limits.maxSeries))
         titleOf = rowTitles.mapValues { (_, rows) -> IntArray(rows.size) { indexOf(titles, rows[it]) } }
         titleReasons = IntArray(titles.size)
         val canonicalKeys = LongArray(titles.size)
@@ -155,7 +153,7 @@ internal class AidokuReview(
             if (hasEndlessMarks(text)) malformed(DocumentFault.BadText)
             val form = canonical.nfc(text)
             characters += form.length
-            if (characters * 2 > limits.maxInflatedBytes) reject(InflatedTooLarge(limits.maxInflatedBytes))
+            if (characters * 2 > maxCanonicalBytes) reject(InflatedTooLarge(maxCanonicalBytes))
             converted[exact[index]] = if (form == text) text else form
         }
         return if (converted.isEmpty()) exact else ranks(List(texts.size) { converted[exact[it]] ?: texts[it] })
@@ -167,11 +165,17 @@ internal class AidokuReview(
      */
     private fun hasEndlessMarks(text: String): Boolean {
         var run = 0
-        return text.any { character ->
-            if (!character.isLowSurrogate()) run = if (character.category in MARKS || mayBeNewer(character)) run + 1 else 0
-            run > MAX_MARKS
+        for (index in text.indices) {
+            val character = text[index]
+            if (character.isLowSurrogate()) continue
+            run = if (character.category in MARKS || mayBeNewer(character) || isVariationSelector(text, index)) run + 1 else 0
+            if (run > MAX_MARKS) return true
         }
+        return false
     }
+
+    /** U+E0100 to U+E01EF, the only marks above the emoji. */
+    private fun isVariationSelector(text: String, index: Int): Boolean = text[index] == '\uDB40' && text[index + 1] in '\uDD00'..'\uDDEF'
 
     /**
      * Whether [character] may be a mark that the platform's tables do not have yet, so that it can't tell
