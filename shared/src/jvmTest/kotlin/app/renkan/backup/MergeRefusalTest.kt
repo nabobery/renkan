@@ -17,6 +17,7 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.cancelAndJoin
@@ -25,6 +26,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 /**
@@ -64,8 +66,11 @@ class MergeRefusalTest {
         suspend fun asked() = shown.first { it.frame?.stage == MergeStage.Asking && it.frame.collections != null }.frame!!
 
         suspend fun end() {
-            job.cancelAndJoin()
-            thread.close()
+            try {
+                job.cancelAndJoin()
+            } finally {
+                thread.close()
+            }
             assertEquals(0, memory.inUse)
         }
     }
@@ -82,21 +87,23 @@ class MergeRefusalTest {
             "INSERT INTO import_commit SELECT value, 'r' || value FROM json_each('$others')",
         )
         val fixture = RestoreFixture(path)
-        withTimeout(10_000) {
-            try {
+        var running: Running? = null
+        val failure = runCatching {
+            withTimeout(10_000) {
                 fixture.ready()
                 val staged = StagedBackup(komikku(file), Sha256("a".repeat(64)), null, RestoreUsage(RestorePhase.Preview, 1, titles = 1))
-                val running = Running(fixture, staged, fixture.library.openDatabase())
-                try {
-                    assertEquals(0, running.asked().collections!!.index)
-                    running.block()
-                } finally {
-                    running.end()
-                }
-            } finally {
-                fixture.end()
+                val started = Running(fixture, staged, fixture.library.openDatabase()).also { running = it }
+                assertEquals(0, started.asked().collections!!.index)
+                started.block()
             }
+        }.exceptionOrNull()
+        // Each end has its own limit, also after the body timed out, and runs even when the one before failed.
+        val ends = listOf(suspend { running?.end() }, suspend { fixture.end() }).mapNotNull { end ->
+            runCatching { withContext(NonCancellable) { withTimeout(5_000) { end() } } }.exceptionOrNull()
         }
+        val first = failure ?: ends.firstOrNull() ?: return@libraryTest
+        ends.filter { it !== first }.forEach(first::addSuppressed)
+        throw first
     }
 
     /** Asks for page 1 of the collections, and refuses that once [supersede] has run. Returns what shows next. */

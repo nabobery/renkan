@@ -165,6 +165,9 @@ class MergeScreenTest {
             find("Chapter 1: Mark as read in the other app and set the place to page 3").assertIsOff()
             find("Chapter 1: Remove the bookmark").assertIsOff().performClick()
             await(w) { it.choices.items.size == 2 && it.isSettled() }
+            find("Chapter 1: Remove the bookmark").assertIsOn()
+            find("Chapter 1: Mark as read in the other app and set the place to page 3").assertIsOff()
+            assertEquals(setOf<MergeItem>(MergeItem.Title(0, TitleValue.Title), MergeItem.Bookmark(0, 0)), w.frame.value.merge!!.choices.items)
             assertFalse(Q in w.frame.value.merge!!.choices.groups)
             assertFalse("private-" in wholeScreen())
             assertTrue(onAllNodesWithText("Confirm import").fetchSemanticsNodes().isEmpty() && onAllNodesWithText("Review import").fetchSemanticsNodes().isEmpty())
