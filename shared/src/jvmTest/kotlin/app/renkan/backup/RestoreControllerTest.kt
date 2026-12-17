@@ -26,6 +26,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
@@ -33,9 +34,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
-internal class RestoreFixture(val path: String) {
+internal class RestoreFixture(val path: String, val driver: RestoreDriver = RestoreDriver()) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    val driver = RestoreDriver()
     val library = LibraryController(path, PathDocuments(), object : ChapterPicker {
         override suspend fun pickArchive() = error("Unexpected archive")
         override suspend fun pickFolder() = error("Unexpected folder")
@@ -523,23 +523,30 @@ class RestoreControllerTest {
 
     @Test
     fun stagingNeverWritesBeyondTheAdmittedSize() = fixture {
-        for (declared in listOf(1L, 0L, bytes.size + 1L, Long.MAX_VALUE, null, bytes.size.toLong())) {
+        for (declared in listOf(1L, 0L, bytes.size - 1L, bytes.size + 1L, Long.MAX_VALUE, null, bytes.size.toLong())) {
             var largest = 0L
             var closed = false
+            var measuredAtClose = false
             val phases = usage.size
             val w = controller.openWindow { entry ->
                 if (!entry.claim()) return@openWindow null
                 object : PickedBackup {
                     override suspend fun <T> read(block: suspend (InputStream, Long?) -> T): T {
+                        fun measure(): Boolean = java.nio.file.Files.list(directory).use { files ->
+                            val sizes = files.toList().map(java.nio.file.Files::size)
+                            largest = maxOf(largest, sizes.maxOrNull() ?: 0)
+                            sizes.isNotEmpty()
+                        }
                         val input = object : java.io.ByteArrayInputStream(bytes) {
                             override fun read(buffer: ByteArray, offset: Int, length: Int): Int {
-                                java.nio.file.Files.list(directory).use { files ->
-                                    files.forEach { largest = maxOf(largest, java.nio.file.Files.size(it)) }
-                                }
+                                measure()
                                 return super.read(buffer, offset, minOf(length, 3))
                             }
 
-                            override fun close() { closed = true }
+                            override fun close() {
+                                if (!closed) measuredAtClose = measure()
+                                closed = true
+                            }
                         }
                         return input.use { block(it, declared) }
                     }
@@ -548,6 +555,7 @@ class RestoreControllerTest {
             w.choose()
             val frame = w.frame.first { it.state is BackupState.Shown || it.step == RestoreStep.Refused }
             assertTrue(closed)
+            assertEquals(declared != Long.MAX_VALUE, measuredAtClose, "The copy of $declared bytes was not measured before its deletion")
             assertTrue(java.nio.file.Files.list(directory).use { it.findAny().isEmpty })
             assertTrue(largest <= (declared ?: bytes.size.toLong()), "Wrote $largest bytes after admitting $declared")
             if (declared == null || declared == bytes.size.toLong()) {
@@ -679,13 +687,24 @@ class RestoreControllerTest {
 
     @Test
     fun pageAloneDoesNotRevokeConsent() = fixture {
+        val preparing = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        probe = {
+            if (it.phase == RestorePhase.Prepare) {
+                preparing.complete(Unit)
+                release.await()
+            }
+            RestoreSpace(64L shl 20, 1024)
+        }
         val w = window(proto { repeat(51) { series(7, "title-$it") } })
         w.choose()
         val confirm = w.review()
         w.showPage(1)
         w.frame.first { (it.state as? BackupState.Shown)?.preview?.titles?.index == 1 }
         confirm.confirm()
+        preparing.await()
         assertEquals(RestoreStep.Preparing, w.frame.value.step)
+        release.complete(Unit)
         controller.status.first { it is RestoreStatus.Imported }
         assertEquals(1, maps)
     }
@@ -824,16 +843,126 @@ class RestoreControllerTest {
     }
 
     @Test
-    fun failedRollbackCannotProveAbsence() = fixture {
-        driver.beforeCommit = { throw java.io.IOException() }
-        driver.refuseRollback = true
-        val w = window(bytes)
-        w.choose()
-        w.review().confirm()
-        controller.status.first { it == RestoreStatus.Unknown }
-        w.checkAgain()
-        controller.status.first { it == RestoreStatus.Unknown }
-        assertEquals(1, driver.writes)
+    fun failedRollbackNeedsAReopenToProveAbsence() = libraryTest { path ->
+        val stuck = RestoreFixture(path)
+        try {
+            withTimeout(15_000) {
+                stuck.ready()
+                stuck.driver.beforeCommit = { throw java.io.IOException() }
+                stuck.driver.refuseRollback = true
+                val w = stuck.window(bytes)
+                w.choose()
+                w.review().confirm()
+                w.status.first { it == RestoreStatus.Unknown }
+                stuck.controller.current().end()
+                val retrying = CompletableDeferred<Unit>()
+                val release = java.util.concurrent.CountDownLatch(1)
+                stuck.driver.beforeBegin = {
+                    retrying.complete(Unit)
+                    check(release.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                }
+                try {
+                    w.checkAgain()
+                    retrying.await()
+                    assertTrue(w.status.value == RestoreStatus.Finishing)
+                } finally {
+                    release.countDown()
+                }
+                w.status.first { it == RestoreStatus.Unknown }
+                w.choose()
+                assertTrue(w.frame.value.state is BackupState.Idle)
+                assertEquals(1, stuck.maps)
+                assertEquals(1, stuck.driver.writes)
+            }
+        } finally {
+            stuck.end()
+        }
+        val reopened = RestoreFixture(path)
+        try {
+            withTimeout(15_000) {
+                reopened.ready()
+                assertTrue(reopened.controller.status.value == RestoreStatus.Empty)
+                assertTrue(reopened.library.openDatabase().read { it.imports.isFresh() })
+                assertEquals(0, reopened.driver.writes)
+                val w = reopened.window(bytes)
+                w.choose()
+                w.review().confirm()
+                w.status.first { it is RestoreStatus.Imported }
+                assertEquals(1, reopened.driver.writes)
+            }
+        } finally {
+            reopened.end()
+        }
+    }
+
+    /** Runs [block] with a controller whose own scope can be cancelled while the fixture stays active. */
+    private suspend fun RestoreFixture.starting(from: LibraryController, block: suspend (RestoreController, CoroutineScope) -> Unit) {
+        val own = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            block(RestoreController(from, directory, 128L shl 20, own, RestoreCapacity { _, _ -> null }), own)
+        } finally {
+            own.cancel()
+            own.coroutineContext.job.join()
+        }
+    }
+
+    private fun RestoreFixture.opening(open: suspend () -> app.renkan.library.storage.LibraryDatabase) =
+        LibraryController("$path.other", PathDocuments(), object : ChapterPicker {
+            override suspend fun pickArchive() = error("Unexpected archive")
+            override suspend fun pickFolder() = error("Unexpected folder")
+        }, NoGrants, scope, app.renkan.library.index.LocalChapterIndexer(), {}, open = { open() })
+
+    @Test
+    fun cancellingTheStartupReceiptReadPublishesNoResult() = fixture {
+        val reading = CompletableDeferred<Unit>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        driver.beforeReceipt = {
+            reading.complete(Unit)
+            check(release.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            throw java.io.IOException()
+        }
+        try {
+            starting(library) { starting, own ->
+                reading.await()
+                own.cancel()
+                release.countDown()
+                own.coroutineContext.job.join()
+                assertTrue(starting.status.value == RestoreStatus.Loading)
+            }
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test
+    fun cancellingWhileTheLibraryOpensPublishesNoResult() = fixture {
+        val opening = CompletableDeferred<Unit>()
+        val closed = opening {
+            opening.complete(Unit)
+            awaitCancellation()
+        }
+        starting(closed) { starting, own ->
+            opening.await()
+            own.cancel()
+            own.coroutineContext.job.join()
+            assertTrue(starting.status.value == RestoreStatus.Loading)
+        }
+        closed.close()
+    }
+
+    @Test
+    fun failedStartupReadsAreReportedWhileTheControllerIsActive() = fixture {
+        for (failure in listOf(java.io.IOException(), kotlinx.coroutines.CancellationException())) {
+            driver.beforeReceipt = { throw failure }
+            starting(library) { starting, _ ->
+                assertTrue(starting.status.first { it != RestoreStatus.Loading } == RestoreStatus.Unknown)
+            }
+            val closed = opening { throw failure }
+            starting(closed) { starting, _ ->
+                assertTrue(starting.status.first { it != RestoreStatus.Loading } == RestoreStatus.Unavailable)
+            }
+            closed.close()
+        }
     }
 
     @Test

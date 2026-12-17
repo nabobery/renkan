@@ -94,8 +94,9 @@ enum class ImportOutcome(internal val code: String) {
 typealias ImportCounts = Map<ImportRecord, Map<ImportOutcome, Int>>
 
 /**
- * What a person confirmed: [sha256] of the bytes that were decoded, read by [adapterVersion] of the
- * decoder as a backup of [app], or null when no app had to be named, and [groups] as chosen.
+ * What a person confirmed: [sha256] of the exact staged file bytes through EOF, including any gzip
+ * framing, read by [adapterVersion] of the decoder as a backup of [app], or null when no app had to
+ * be named, and [groups] as chosen.
  */
 data class ImportAttempt(
     val id: ImportAttemptId,

@@ -33,9 +33,13 @@ internal interface RestoreActions : BackupPreviews {
     fun confirm()
 }
 
+/** An accepted Back. [cleanup] still has to end before leaving. It is null when nothing is left or a write has started. */
+internal class RestoreDeparture(val cleanup: PreviewWork?)
+
 internal interface RestoreVisit {
     fun actions(displayed: RestoreFrame): RestoreActions
-    fun back(displayed: RestoreFrame): Boolean
+    /** Ends this visit at once. Returns null when it had already ended or shows something else. */
+    fun back(displayed: RestoreFrame): RestoreDeparture?
     fun leave()
     fun checkAgain()
     fun refresh(version: Long)

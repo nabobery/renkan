@@ -20,7 +20,7 @@ import kotlinx.coroutines.withTimeout
 class RestoreProcessTest {
     @Test
     fun reopeningWithoutTheFileUsesOnlyCommittedReceipts() {
-        for (phase in listOf("answer", "dirty", "committed", "listing")) libraryTest { path ->
+        for (phase in listOf("answer", "dirty", "stuck", "committed", "listing")) libraryTest { path ->
             withLibrary(path) {}
             val size = Files.size(Path.of(path))
             killChildWhenReady(RestoreChild::class.java, phase, path)
@@ -80,6 +80,10 @@ object RestoreChild {
         }
         when (phase) {
             "dirty" -> f.driver.beforeCommit = { stop() }
+            "stuck" -> {
+                f.driver.refuseRollback = true
+                f.driver.beforeCommit = { throw java.io.IOException() }
+            }
             "committed" -> f.driver.afterCommit = { stop() }
             "listing" -> f.driver.beforeListing = { stop() }
         }
@@ -90,6 +94,10 @@ object RestoreChild {
             stop()
         }
         w.review().confirm()
+        if (phase == "stuck") {
+            w.status.first { it == RestoreStatus.Unknown }
+            stop()
+        }
         awaitCancellation()
     }
 }

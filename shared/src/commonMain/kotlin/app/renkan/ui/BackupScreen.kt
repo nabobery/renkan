@@ -200,6 +200,7 @@ private fun LazyListScope.receipt(result: RestoreStatus, visit: RestoreVisit) {
             Column {
                 Line("The import result could not be read. Checking again only reads the result.")
                 Button(onClick = visit::checkAgain) { Text("Check again") }
+                Line("Until it can be read, Renkan can't tell whether the import was applied, and no new import can start. If this keeps failing, close Renkan completely and open it again, then check here.")
             }
         }
         is RestoreStatus.Imported -> item {
@@ -267,10 +268,10 @@ private fun LazyListScope.preview(shown: BackupState.Shown, backups: BackupPrevi
             item { Line("Not used by the app the file was read for: " + preview.unusedFields.joinToString { "${it.group.label()} field ${it.field} (${it.count})" } + ".") }
         }
     }
-    titles(preview, backups)
+    titles(shown.result, preview, backups)
 }
 
-private fun LazyListScope.titles(preview: BackupPreview, backups: BackupPreviews) {
+private fun LazyListScope.titles(result: Int, preview: BackupPreview, backups: BackupPreviews) {
     val page = preview.titles
     item {
         val first = page.index * TitlePage.ROWS + 1
@@ -283,8 +284,9 @@ private fun LazyListScope.titles(preview: BackupPreview, backups: BackupPreviews
     )
     if (unlisted.isNotEmpty()) item { Line("Not listed: ${unlisted.joinToString()}.") }
     if (page.visible > TitlePage.ROWS) {
-        item {
-            key(backups) {
+        item(key = "title pages") {
+            // Not by the actions, which each page replaces, so the button pressed keeps the keyboard focus.
+            key(result) {
                 Row(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     TextButton(onClick = { backups.showPage(page.index - 1) }, enabled = page.index > 0) { Text("Previous titles") }
                     TextButton(onClick = { backups.showPage(page.index + 1) }, enabled = (page.index + 1) * TitlePage.ROWS < page.visible) { Text("Next titles") }

@@ -7,6 +7,8 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import java.io.IOException
 
 internal class RestoreDriver : SQLiteDriver {
+    @Volatile var beforeBegin: () -> Unit = {}
+    @Volatile var beforeReceipt: () -> Unit = {}
     @Volatile var beforeCommit: () -> Unit = {}
     @Volatile var afterCommit: () -> Unit = {}
     @Volatile var beforeListing: () -> Unit = {}
@@ -20,10 +22,14 @@ internal class RestoreDriver : SQLiteDriver {
         val db = BundledSQLiteDriver().open(fileName)
         return object : SQLiteConnection by db {
             override fun prepare(sql: String): SQLiteStatement {
+                if (sql.startsWith("BEGIN")) beforeBegin()
                 if (writing && changeTime && sql.contains("FROM import_receipt r")) {
                     db.prepare("UPDATE import_receipt SET applied_at = applied_at + 1").use { it.step() }
                 }
-                if (sql.contains("FROM import_receipt r") && refuseReceipt) throw IOException()
+                if (sql.contains("FROM import_receipt r")) {
+                    beforeReceipt()
+                    if (refuseReceipt) throw IOException()
+                }
                 if (sql.contains("FROM series s JOIN edition e")) beforeListing()
                 if (sql.startsWith("INSERT INTO import_collection")) {
                     writing = true

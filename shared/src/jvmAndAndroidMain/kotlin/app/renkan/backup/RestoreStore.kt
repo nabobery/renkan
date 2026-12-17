@@ -10,6 +10,8 @@ import app.renkan.library.storage.ImportReceipt
 import app.renkan.library.storage.LibraryDatabase
 import kotlin.time.Clock
 import kotlin.time.Instant
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 internal class ReviewedImport(val attempt: ImportAttempt, val counts: ImportCounts) {
     constructor(file: StagedBackup, preview: BackupPreview, ids: Pair<ImportAttemptId, ImportCollectionId>) : this(
@@ -53,5 +55,6 @@ internal suspend fun LibraryDatabase.recover(pending: ReviewedImport?): RestoreS
         else reader.imports.receipt(pending.attempt.id)?.let(pending::result) ?: RestoreStatus.NotApplied
     }
 } catch (_: Exception) {
+    currentCoroutineContext().ensureActive()
     RestoreStatus.Unknown
 }

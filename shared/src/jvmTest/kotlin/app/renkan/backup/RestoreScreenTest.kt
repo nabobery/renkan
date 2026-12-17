@@ -3,17 +3,28 @@ package app.renkan.backup
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.InspectableValue
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.v2.runComposeUiTest
 import app.renkan.catalog.proto
 import app.renkan.library.storage.libraryTest
@@ -21,6 +32,7 @@ import app.renkan.source.SourcesState
 import app.renkan.ui.RenkanApp
 import app.renkan.ui.SourcesScreenTest
 import java.io.InputStream
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -463,7 +475,8 @@ class RestoreScreenTest {
             waitForIdle()
             retained.confirm()
             window.actions(previous).confirm()
-            assertEquals(RestoreStep.Confirm, window.frame.value.step)
+            assertTrue(window.frame.value.state is BackupState.Idle)
+            waitUntil(timeoutMillis = 10_000) { a.controller.reservedBytes == 0L }
             picker = b.window(proto { category("Second") })
             onAllNodesWithText("Choose a file").assertCountEquals(0)
             onNodeWithText("Check a backup").performClick()
@@ -493,6 +506,346 @@ class RestoreScreenTest {
             onNodeWithText("Confirm import").performScrollTo().performClick()
             waitUntil(timeoutMillis = 10_000) { window.status.value is RestoreStatus.Imported }
             assertEquals(1, a.maps)
+        }
+    }
+
+    @Test
+    fun switchingDestinationRefusesAQueuedPicker() = pickerAcross(claimed = false, switch = true)
+
+    @Test
+    fun switchingDestinationDiscardsAnOpenPickersResult() = pickerAcross(claimed = true, switch = true)
+
+    @Test
+    fun rotatingKeepsAQueuedPicker() = pickerAcross(claimed = false, switch = false)
+
+    @Test
+    fun rotatingKeepsAnOpenPickersResult() = pickerAcross(claimed = true, switch = false)
+
+    private fun pickerAcross(claimed: Boolean, switch: Boolean) = destinations { a, b ->
+        val bytes = proto { category("Only", 1) }
+        val queued = CompletableDeferred<() -> Unit>()
+        val release = CompletableDeferred<Unit>()
+        val opened = AtomicInteger()
+        val reads = AtomicInteger()
+        val window = a.controller.openWindow { entry ->
+            queued.complete { if (entry.claim()) opened.incrementAndGet() }
+            withContext(NonCancellable) { release.await() }
+            object : PickedBackup {
+                override suspend fun <T> read(block: suspend (InputStream, Long?) -> T): T {
+                    reads.incrementAndGet()
+                    return bytes.inputStream().use { block(it, bytes.size.toLong()) }
+                }
+            }
+        }
+        val other = b.window(byteArrayOf())
+        var switched by mutableStateOf(false)
+        var rotation by mutableStateOf(0)
+        try {
+            runComposeUiTest {
+                setContent {
+                    androidx.compose.runtime.key(rotation) {
+                        RenkanApp(library = if (switched) b.library else a.library, backups = if (switched) other else window)
+                    }
+                }
+                onNodeWithText("Check a backup").performClick()
+                onNodeWithText("Choose a file").performClick()
+                val dispatch = runBlocking { withTimeout(10_000) { queued.await() } }
+                if (claimed) java.awt.EventQueue.invokeLater(dispatch)
+                if (claimed) waitUntil(timeoutMillis = 10_000) { opened.get() == 1 }
+                if (switch) switched = true else rotation++
+                waitForIdle()
+                if (!claimed) {
+                    val dispatched = CompletableDeferred<Unit>()
+                    java.awt.EventQueue.invokeLater {
+                        dispatch()
+                        dispatched.complete(Unit)
+                    }
+                    runBlocking { withTimeout(10_000) { dispatched.await() } }
+                }
+                release.complete(Unit)
+                waitUntil(timeoutMillis = 10_000) { window.frame.value.state.let { it is BackupState.Idle || it is BackupState.Shown } }
+            }
+            assertEquals(if (claimed || !switch) 1 else 0, opened.get())
+            assertEquals(if (switch) 0 else 1, reads.get())
+            assertEquals(!switch, window.frame.value.state is BackupState.Shown)
+            window.current().end()
+            assertEquals(if (switch) 0 else 1, reads.get())
+        } finally {
+            release.complete(Unit)
+        }
+    }
+
+    @Test
+    fun toolbarBackWaitsForTheCleanupOfItsOwnChoice() = backDuringCleanup(platform = false, cancelFirst = false)
+
+    @Test
+    fun platformBackWaitsForTheCleanupOfItsOwnChoice() = backDuringCleanup(platform = true, cancelFirst = false)
+
+    @Test
+    fun backAfterCancelWaitsForTheSameCleanup() = backDuringCleanup(platform = false, cancelFirst = true)
+
+    /** A window whose provider takes until [release] to let go of the file. */
+    private fun RestoreFixture.slow(reading: CompletableDeferred<Unit>, release: CompletableDeferred<Unit>) = controller.openWindow { entry ->
+        if (!entry.claim()) return@openWindow null
+        object : PickedBackup {
+            override suspend fun <T> read(block: suspend (InputStream, Long?) -> T): T = try {
+                reading.complete(Unit)
+                awaitCancellation()
+            } finally {
+                withContext(NonCancellable) { release.await() }
+            }
+        }
+    }
+
+    private fun backDuringCleanup(platform: Boolean, cancelFirst: Boolean) = withWindow { f ->
+        val reading = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val w = f.slow(reading, release)
+        val later = f.controller.openWindow { if (it.claim()) awaitCancellation() else null }
+        lateinit var system: () -> Unit
+        try {
+            runComposeUiTest {
+                setContent { RenkanApp(library = f.library, backups = w, backHandler = { enabled, action -> if (enabled) system = action }) }
+                onNodeWithText("Check a backup").performClick()
+                onNodeWithText("Choose a file").performClick()
+                waitUntil(timeoutMillis = 10_000) { reading.isCompleted }
+                val toolbar = onNodeWithContentDescription("Back to library")
+                fun back() = if (platform) runOnIdle { system() } else toolbar.performClick()
+                if (cancelFirst) {
+                    onNodeWithText("Cancel").performClick()
+                    onNodeWithText("Choose a file").assertExists()
+                }
+                val captured = w.current()
+                back()
+                onNodeWithText("Closing the backup…").assertExists()
+                onAllNodesWithText("Choose a file").assertCountEquals(0)
+                back()
+                assertTrue(w.current() === captured)
+                onNodeWithText("Closing the backup…").assertExists()
+                later.choose()
+                release.complete(Unit)
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(hasContentDescription("Back to library")).fetchSemanticsNodes().isEmpty() }
+                waitUntil(timeoutMillis = 10_000) { f.controller.current() === later.current() }
+                assertEquals(BackupState.Working(PreviewStep.Choosing), later.frame.value.state)
+                onNodeWithText("Check a backup").performClick()
+                onNodeWithText("Choose a file").assertExists()
+            }
+        } finally {
+            release.complete(Unit)
+        }
+    }
+
+    @Test
+    fun backLeavesAStartedWriteToFinish() = withWindow { f ->
+        val w = f.window(proto { category("Only", 1) })
+        val entered = CompletableDeferred<Unit>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        f.driver.beforeCommit = {
+            entered.complete(Unit)
+            check(release.await(10, java.util.concurrent.TimeUnit.SECONDS))
+        }
+        try {
+            runComposeUiTest {
+                setContent { RenkanApp(library = f.library, backups = w) }
+                onNodeWithText("Check a backup").performClick()
+                w.choose()
+                runBlocking { withTimeout(10_000) { w.review().confirm() } }
+                waitUntil(timeoutMillis = 10_000) { entered.isCompleted }
+                onNodeWithContentDescription("Back to library").performClick()
+                onAllNodes(hasContentDescription("Back to library")).assertCountEquals(0)
+                assertTrue(w.status.value == RestoreStatus.Finishing)
+                release.countDown()
+                waitUntil(timeoutMillis = 10_000) { w.status.value is RestoreStatus.Imported }
+            }
+            assertEquals(1, f.driver.writes)
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test
+    fun rotatingWhileBackWaitsDoesNotBringTheScreenBack() = withWindow { f ->
+        val reading = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val w = f.slow(reading, release)
+        var attached by mutableStateOf(true)
+        try {
+            runComposeUiTest {
+                setContent {
+                    val saved = androidx.compose.runtime.saveable.rememberSaveableStateHolder()
+                    if (attached) saved.SaveableStateProvider("app") { RenkanApp(library = f.library, backups = w) }
+                }
+                onNodeWithText("Check a backup").performClick()
+                attached = false
+                waitForIdle()
+                attached = true
+                onNodeWithText("Choose a file").performClick()
+                waitUntil(timeoutMillis = 10_000) { reading.isCompleted }
+                onNodeWithContentDescription("Back to library").performClick()
+                onNodeWithText("Closing the backup…").assertExists()
+                attached = false
+                waitForIdle()
+                attached = true
+                waitForIdle()
+                onAllNodes(hasContentDescription("Back to library")).assertCountEquals(0)
+                release.complete(Unit)
+                waitForIdle()
+                onNodeWithText("Check a backup").performClick()
+                onNodeWithText("Choose a file").assertExists()
+            }
+        } finally {
+            release.complete(Unit)
+        }
+    }
+
+    @Test
+    fun sharedTextTakesOverFromAWaitingBack() = withWindow { f ->
+        val reading = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val w = f.slow(reading, release)
+        val sources = SourcesScreenTest.FakeSources(SourcesState(loaded = true))
+        var text by mutableStateOf<String?>(null)
+        try {
+            runComposeUiTest {
+                setContent { RenkanApp(library = f.library, backups = w, sources = sources, shared = text, onSharedTaken = { text = null }) }
+                onNodeWithText("Check a backup").performClick()
+                onNodeWithText("Choose a file").performClick()
+                waitUntil(timeoutMillis = 10_000) { reading.isCompleted }
+                onNodeWithContentDescription("Back to library").performClick()
+                text = "hello"
+                onNodeWithText("Closing the backup…").assertExists()
+                assertEquals("hello", text)
+                release.complete(Unit)
+                waitUntil(timeoutMillis = 10_000) { text == null }
+                onNodeWithText("hello").assertExists()
+            }
+        } finally {
+            release.complete(Unit)
+        }
+    }
+
+    @Test
+    fun nextTitlesKeepsTheKeyboardFocusAcrossPages() = withWindow { f ->
+        val w = f.window(proto { repeat(101) { series(7, "title-$it") } })
+        fun page() = (w.frame.value.state as? BackupState.Shown)?.preview?.titles?.index
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            onNodeWithText("Choose a file").performClick()
+            waitUntil(timeoutMillis = 10_000) { w.frame.value.canReview }
+            onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Next titles"))
+            val next = onNodeWithText("Next titles").requestFocus().assertIsFocused()
+            val first = next.retainedClick()
+            next.performKeyInput { pressKey(Key.Enter) }
+            waitUntil(timeoutMillis = 10_000) { page() == 1 }
+            next.assertIsFocused().assertIsEnabled()
+            val second = w.frame.value
+            runOnIdle { first() }
+            waitForIdle()
+            assertTrue(w.frame.value === second)
+            next.performKeyInput { pressKey(Key.Enter) }
+            waitUntil(timeoutMillis = 10_000) { page() == 2 }
+            next.assertIsNotEnabled()
+        }
+    }
+
+    @Test
+    fun aHeldPageButtonCannotTurnThePageOfAnotherChoice() = withWindow { f ->
+        val w = f.window(proto { repeat(101) { series(7, "title-$it") } })
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            val next = onNodeWithText("Next titles")
+            repeat(2) {
+                w.choose()
+                val shown = runBlocking { withTimeout(10_000) { w.frame.first { it.canReview } } }
+                waitForIdle()
+                onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Next titles"))
+                if (it == 0) next.performTouchInput { down(center) } else {
+                    next.performTouchInput { up() }
+                    waitForIdle()
+                    assertTrue(w.frame.value === shown)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun aStuckConnectionAsksForARestartAndOffersNoImport() = withWindow { f ->
+        f.driver.beforeCommit = { throw java.io.IOException() }
+        f.driver.refuseRollback = true
+        val w = f.window(proto { category("Only", 1) })
+        w.choose()
+        withTimeout(10_000) {
+            w.review().confirm()
+            w.status.first { it == RestoreStatus.Unknown }
+        }
+        val retrying = CompletableDeferred<Unit>()
+        f.driver.beforeBegin = { retrying.complete(Unit) }
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            onNodeWithText("Check again").performScrollTo().performClick()
+            waitUntil(timeoutMillis = 10_000) { retrying.isCompleted && w.status.value == RestoreStatus.Unknown }
+            onNodeWithText("Check again").assertExists()
+            onNodeWithText("close Renkan completely and open it again", substring = true).assertExists()
+            onAllNodesWithText("Choose a file").assertCountEquals(0)
+        }
+        assertEquals(1, f.driver.writes)
+    }
+
+    @Test
+    fun anUnreadableReceiptAfterReopeningStaysUnresolvedUntilItIsRead() = libraryTest { path ->
+        val file = proto { category("Only", 1) }
+        val first = RestoreFixture(path)
+        try {
+            withTimeout(10_000) {
+                first.ready()
+                val w = first.window(file)
+                w.choose()
+                w.review().confirm()
+                w.status.first { it is RestoreStatus.Imported }
+            }
+        } finally {
+            first.end()
+        }
+        val reopened = RestoreFixture(path, RestoreDriver().apply { refuseReceipt = true })
+        try {
+            withTimeout(10_000) { reopened.ready() }
+            val w = reopened.window(file)
+            runComposeUiTest {
+                setContent { RenkanApp(library = reopened.library, backups = w) }
+                onNodeWithText("Check a backup").performClick()
+                fun assertUnresolved() {
+                    assertTrue(reopened.library.state.value.loaded && w.status.value == RestoreStatus.Unknown)
+                    onAllNodesWithText("not applied", substring = true).assertCountEquals(0)
+                    onNodeWithText("Renkan can't tell whether the import was applied", substring = true).assertExists()
+                    onNodeWithText("close Renkan completely and open it again", substring = true).assertExists()
+                    onAllNodesWithText("Last import", substring = true).assertCountEquals(0)
+                    onAllNodesWithText("Choose a file").assertCountEquals(0)
+                }
+                assertUnresolved()
+                val before = w.current()
+                w.choose()
+                assertTrue(w.current() === before)
+
+                val read = CompletableDeferred<Unit>()
+                reopened.driver.beforeReceipt = { read.complete(Unit) }
+                onNodeWithText("Check again").performScrollTo().performClick()
+                waitUntil(timeoutMillis = 10_000) { read.isCompleted && w.status.value == RestoreStatus.Unknown }
+                waitForIdle()
+                assertUnresolved()
+
+                reopened.driver.refuseReceipt = false
+                onNodeWithText("Check again").performScrollTo().performClick()
+                waitUntil(timeoutMillis = 10_000) { w.status.value is RestoreStatus.Imported }
+                onNodeWithText("Last import", substring = true).assertExists()
+            }
+            assertEquals(0, reopened.maps)
+            assertEquals(0, reopened.driver.writes)
+            assertEquals(1, reopened.library.openDatabase().read { it.imports.receipts().size })
+        } finally {
+            reopened.end()
         }
     }
 

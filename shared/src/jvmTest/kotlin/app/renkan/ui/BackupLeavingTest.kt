@@ -5,7 +5,9 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.v2.runComposeUiTest
@@ -55,6 +57,50 @@ class BackupLeavingTest {
         release.complete(Unit)
         scope.cancel()
         directory.toFile().deleteRecursively()
+    }
+
+    @Test
+    fun toolbarBackWaitsForThisWindowsCleanup() = back(platform = false, shared = true)
+
+    @Test
+    fun platformBackWaitsForThisWindowsCleanup() = back(platform = true, shared = true)
+
+    @Test
+    fun toolbarBackWaitsForTheOnlyWindowsCleanup() = back(platform = false, shared = false)
+
+    @Test
+    fun platformBackWaitsForTheOnlyWindowsCleanup() = back(platform = true, shared = false)
+
+    /** With [shared] the windows use [BackupWindows] as on Android, and otherwise the controller itself as on the desktop. */
+    private fun back(platform: Boolean, shared: Boolean) = runComposeUiTest {
+        val window = if (shared) windows.open(scope) { backups.choose { slowToEnd } } else backups
+        val another = windows.open(scope) { backups.choose { awaitCancellation() } }
+        lateinit var system: () -> Unit
+        setContent { RenkanApp(darkTheme = false, backups = window, backHandler = { enabled, action -> if (enabled) system = action }) }
+        val toolbar = onNodeWithContentDescription("Back to library")
+        fun back() = if (platform) runOnIdle { system() } else toolbar.performClick()
+
+        onNodeWithText("Check a backup").performClick()
+        back()
+        toolbar.assertDoesNotExist()
+        onNodeWithText("Check a backup").performClick()
+        if (shared) onNodeWithText("Choose a file").performClick() else backups.choose { slowToEnd }
+        waitUntil(timeoutMillis = 10_000) { reading.isCompleted }
+
+        back()
+        assertEquals(BackupState.Working(PreviewStep.Closing), backups.state.value)
+        onNodeWithText("Closing the backup…").assertExists()
+        onAllNodesWithText("Choose a file").assertCountEquals(0)
+        another.choose()
+        back()
+        onNodeWithText("Closing the backup…").assertExists()
+        assertEquals(BackupState.Working(PreviewStep.Choosing), backups.state.value)
+
+        release.complete(Unit)
+        waitUntil(timeoutMillis = 10_000) { onAllNodesWithContentDescription("Back to library").fetchSemanticsNodes().isEmpty() }
+        onNodeWithText("Check a backup").assertExists()
+        assertEquals(BackupState.Working(PreviewStep.Choosing), backups.state.value)
+        waitUntil(timeoutMillis = 10_000) { another.state.value == BackupState.Working(PreviewStep.Choosing) }
     }
 
     @Test

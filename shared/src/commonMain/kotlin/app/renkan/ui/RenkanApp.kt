@@ -11,12 +11,14 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import app.renkan.activation.Extensions
 import app.renkan.backup.BackupPreviews
+import app.renkan.backup.PreviewWork
 import app.renkan.backup.RestoreWindow
 import app.renkan.catalog.SourceRepositories
 import app.renkan.library.LibraryFilter
@@ -25,6 +27,8 @@ import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.RepositoryId
 import app.renkan.source.Sources
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.launch
 
 internal class RestoreVisibility {
     val filter = mutableStateOf<LibraryFilter>(LibraryFilter.All)
@@ -67,20 +71,35 @@ fun RenkanApp(
         }
         var checkingBackup by rememberSaveable(library, paired) { mutableStateOf(false) }
         var leavingBackup by remember(library, paired) { mutableStateOf(false) }
+        var endingBackup by remember(library, paired) { mutableStateOf(false) }
+        val endings = rememberCoroutineScope()
+        val showingBackup = checkingBackup || endingBackup
         val published = key(library) { (library?.state as? LibraryPublications)?.publications?.collectAsState()?.value }
         val display = published?.restoreLifetime?.let { lifetime ->
             val visibility = remember(library, window, lifetime) { RestoreVisibility() }
             RestoreDisplay(published.rows, visibility)
         }
-        val visit = if (checkingBackup && reader == null && window != null) remember(window) { window.visit() } else null
+        val visit = if (showingBackup && reader == null && window != null) remember(window) { window.visit() } else null
         if (visit != null) DisposableEffect(visit) { onDispose { visit.leave() } }
         val frame = key(visit) { if (visit != null) window?.frame?.collectAsState()?.value else null }
+        fun leaveBackupAfter(work: PreviewWork?) {
+            checkingBackup = false
+            if (work == null) return
+            endingBackup = true
+            // Undispatched, so the work is told to end before this returns and leaving is immediate when none is left.
+            endings.launch(start = CoroutineStart.UNDISPATCHED) {
+                try {
+                    work.end()
+                } finally {
+                    endingBackup = false
+                }
+            }
+        }
         val leaveBackup = {
             if (window == null) {
-                paired?.close()
-                checkingBackup = false
-            } else if (frame != null && visit?.back(frame) == true) {
-                checkingBackup = false
+                if (!endingBackup) leaveBackupAfter(paired?.current())
+            } else if (frame != null) {
+                visit?.back(frame)?.let { leaveBackupAfter(it.cleanup) }
             }
         }
         var searching by rememberSaveable { mutableStateOf(false) }
@@ -109,7 +128,8 @@ fun RenkanApp(
         // A chapter asked for earlier can open now. It reads nothing until the backup chosen before it is gone.
         LaunchedEffect(library, paired, reader != null) {
             if (reader != null && checkingBackup) {
-                if (window == null) leaveBackup() else checkingBackup = false
+                if (window == null) paired?.close()
+                checkingBackup = false
             }
         }
         backHandler(reader != null) { library?.closeChapter() }
@@ -134,12 +154,12 @@ fun RenkanApp(
                 )
             }
             state.question?.let { QuestionDialog(it) }
-        } else if (paired != null && checkingBackup) {
+        } else if (paired != null && showingBackup) {
             key(paired, library, visit) {
                 backHandler(true, leaveBackup)
                 BackupScreen(
                     paired, leaveBackup,
-                    isLeaving = { leavingBackup },
+                    isLeaving = { leavingBackup || endingBackup },
                     library = if (window == null) null else library,
                     visit = visit,
                 )

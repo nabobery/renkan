@@ -50,7 +50,7 @@ The platform launchers still offer preview only. An internal confirmation flow n
 
 Hash the staged bytes through EOF below format detection, including gzip framing. If choosing the source app requires another read, require the same length and SHA-256 on both passes. Discard the copy before displaying the preview. Plain Protobuf with unknown size can only be previewed. A verified gzip stream has its own length and checksum.
 
-Only the window that chose the file can confirm the displayed result. Bind that result to its decoded contents, selected groups, revision and current library listing. Changing groups invalidates consent even when the same groups are selected again. Paging alone preserves it. Keep saved searches off for each new choice.
+Only the window that chose the file can confirm the displayed result. Bind that result to its decoded contents, selected groups, revision and current library listing. Changing groups invalidates consent even when the same groups are selected again. Paging alone preserves it. Keep saved searches off for each new choice. Rotation keeps the choice. Showing another library in its window ends it, also while its picker waits to open, unless the write has started.
 
 ## Consequences
 

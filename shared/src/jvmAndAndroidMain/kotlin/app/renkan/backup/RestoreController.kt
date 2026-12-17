@@ -109,6 +109,7 @@ internal class RestoreController(
                 val recovered = try {
                     library.openDatabase().recover(prior)
                 } catch (_: Exception) {
+                    ensureActive()
                     if (prior == null) RestoreStatus.Unavailable else RestoreStatus.Unknown
                 }
                 try {
@@ -170,12 +171,7 @@ internal class RestoreController(
             val cancel = synchronized(lock) {
                 attachment = Any()
                 val active = session
-                if (replaced && active?.window === this && active.accepted.isCompleted && !active.finishing) {
-                    session = null
-                    val preparing = work.job
-                    display(RestoreFrame())
-                    preparing
-                } else {
+                if (replaced && active?.window === this && !active.finishing) detach(active) else {
                     val old = view.value
                     display(RestoreFrame(old.state, old.step, old.revision, old.canReview, old.consent, old.listingVersion))
                     null
@@ -224,14 +220,16 @@ internal class RestoreController(
 
             override fun leave() = synchronized(lock) { left = true }
 
-            override fun back(displayed: RestoreFrame): Boolean {
-                val cancel = synchronized(lock) {
-                    if (!current() || view.value !== displayed) return false
+            override fun back(displayed: RestoreFrame): RestoreDeparture? {
+                val (cancel, cleanup) = synchronized(lock) {
+                    if (!current() || view.value !== displayed) return null
                     left = true
-                    session?.takeIf { it.window === this@Window && !it.finishing }?.let(::detach)
+                    val active = session?.takeIf { it.window === this@Window }
+                    if (active?.finishing == true) return RestoreDeparture(null)
+                    active?.let(::detach) to (chosen as? Work)?.takeUnless { it.job.isCompleted }
                 }
                 cancel?.cancel()
-                return true
+                return RestoreDeparture(cleanup)
             }
 
             override fun checkAgain() {
