@@ -2,6 +2,7 @@ package app.renkan.library.storage
 
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteStatement
+import app.renkan.backup.ReviewedMerge
 import app.renkan.library.storage.ChapterImportOutcome.Created
 import app.renkan.library.storage.ChapterImportOutcome.Revised
 import app.renkan.library.storage.ChapterImportOutcome.Unchanged
@@ -234,7 +235,11 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
 
     override val imports: ImportWriter = SqlImportWriter(connection, ::requireActive, guard, library = this)
 
+    private val merging = SqlMergeWriter(connection, ::requireActive, guard, library = this)
+
     private var importFailure: Throwable? = null
+
+    fun merge(reviewed: ReviewedMerge, at: Instant): ImportReceipt = merging.merge(reviewed, at)
 
     /** Runs [change] of what sources can use, and ends the requests it leaves without that, whatever the same write does next. */
     private fun settling(change: () -> Unit) = poisonOnFailure {

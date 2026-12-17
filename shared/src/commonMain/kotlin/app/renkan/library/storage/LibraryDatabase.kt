@@ -4,6 +4,9 @@ import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
+import app.renkan.backup.MergeCheck
+import app.renkan.backup.MergeResult
+import app.renkan.backup.ReviewedMerge
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
@@ -217,6 +220,36 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
             reader.merges(budget).use { block(it, budget) }
         }
     }
+
+    /**
+     * Looks for the receipt of [reviewed] and compares again, and writes nothing. It is enough for a merge without
+     * effects. Cancelling the caller stops it like [readMerge].
+     *
+     * @throws MergeTooLargeException when the comparison now needs more than it may use.
+     */
+    internal suspend fun checkMerge(reviewed: ReviewedMerge): MergeCheck {
+        val context = currentCoroutineContext()
+        return transaction("BEGIN DEFERRED", ::SqlLibraryReader) { reader ->
+            val receipt = reader.imports.receipt(reviewed.attempt.id)
+            if (receipt != null) return@transaction if (receipt.attempt == reviewed.attempt) MergeCheck.Applied(receipt) else MergeCheck.Conflict
+            val budget = MergeBudget(reviewed.limits) { context.ensureActive() }
+            reader.merges(budget).use { reviewed.recheck(it, budget) } ?: return@transaction MergeCheck.Stale
+            if (reviewed.result == MergeResult.Changes) MergeCheck.Ready else MergeCheck.Nothing(reviewed.result)
+        }
+    }
+
+    /**
+     * Applies [reviewed] with its receipt, or returns the receipt when the attempt was applied before. A failure before
+     * the commit leaves the library as it was, unless a suppressed exception says that the rollback failed too. Cancelling
+     * the caller can lose the answer of a merge that was committed, so then only the attempt's receipt tells.
+     *
+     * @throws ImportAttemptMismatchException when another import used the attempt's ID.
+     * @throws MergeStaleException when anything that the decision rests on is different now.
+     * @throws MergeTooLargeException when the comparison now needs more than it may use.
+     * @throws IllegalArgumentException when [reviewed] has nothing to write.
+     */
+    internal suspend fun writeMerge(reviewed: ReviewedMerge, at: Instant): ImportReceipt =
+        transaction("BEGIN IMMEDIATE", ::SqlLibraryWriter) { it.merge(reviewed, at) }
 
     /** Waits for earlier transactions, then closes the file. Later calls fail. */
     suspend fun close() {

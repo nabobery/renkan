@@ -53,7 +53,7 @@ class ImportedLibraryScreenTest {
             val restore = ImportFixture.restore(listOf(title), counts, listOf(ImportFixture.open, ImportFixture.hidden), mapOf("7" to "Secret source"))
             db.write { it.imports.restoreFresh(ImportFixture.attempt(), restore, ImportFixture.at) }
         }
-        rawExecute(path, "INSERT INTO imported_source VALUES ('library-1', '8', 'Unused source')")
+        rawExecute(path, "INSERT INTO imported_source (collection_id, source_key, label) VALUES ('library-1', '8', 'Unused source')")
         withController(path) { library ->
             withTimeout(10_000) { library.state.first { it.categoriesCurrent && it.outside.hidden == 1 } }
             runComposeUiTest {
@@ -69,7 +69,9 @@ class ImportedLibraryScreenTest {
                 val hiddenTitle = hasText("Secret title") and hasClickAction()
                 waitUntil(timeoutMillis = 10_000) { onAllNodes(hiddenTitle).fetchSemanticsNodes().size == 1 }
                 onNodeWithText("Secret title").performClick()
-                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Secret source", substring = true).fetchSemanticsNodes().isNotEmpty() }
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Source 7", substring = true).fetchSemanticsNodes().isNotEmpty() }
+                // Only hidden titles support the name, so not even the revealed category shows it.
+                onAllNodesWithText("Secret source", substring = true, useUnmergedTree = true).assertCountEquals(0)
                 onNodeWithText("Bookmarked", substring = true).assertIsDisplayed()
                 onAllNodesWithText("Unused source", substring = true, useUnmergedTree = true).assertCountEquals(0)
                 onAllNodes(hasText("Name of secret") and hasClickAction()).assertCountEquals(0)

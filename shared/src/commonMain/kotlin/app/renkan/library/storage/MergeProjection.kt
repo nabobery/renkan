@@ -107,6 +107,9 @@ internal interface StoredLibrary {
     /** Null when the collection has nothing of this source. */
     fun source(collection: ImportCollectionId, sourceKey: String): StoredSource?
 
+    /** Whether the collection has a title of this source that is neither removed nor hidden. It costs the same whatever is hidden. */
+    fun hasShownTitle(collection: ImportCollectionId, sourceKey: String): Boolean
+
     fun searches(collection: ImportCollectionId): List<StoredSearch>
 
     /**
@@ -121,7 +124,8 @@ internal data class StoredBaseline(val id: String, val live: CategoryId?, val na
     override fun toString() = "StoredBaseline"
 }
 
-internal data class StoredSource(val label: String?) {
+/** [shownAs] is the exact text of [label] once it may show. */
+internal data class StoredSource(val label: String?, val shownAs: String?) {
     override fun toString() = "StoredSource"
 }
 

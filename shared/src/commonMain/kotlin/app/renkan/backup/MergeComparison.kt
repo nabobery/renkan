@@ -162,8 +162,14 @@ internal class IncomingRecords(val contents: BackupContents, val scope: MergeSco
                 stored.add(position)
             }
         }
-        for (source in sources.values) budget.keep(source?.label)
-        return Read(titles, categories, matches, sources, stored, overlaps)
+        for (source in sources.values) budget.keep(source?.label, source?.shownAs)
+        // Only a name that may show at all can depend on a title that shows.
+        val shown = HashSet<String>()
+        if (collection != null) for ((key, source) in sources) if (source?.shownAs != null && library.hasShownTitle(collection, key)) {
+            budget.keepEntries(1)
+            shown.add(key)
+        }
+        return Read(titles, categories, matches, sources, shown, stored, overlaps)
     }
 
     sealed interface Outcome {
@@ -175,6 +181,8 @@ internal class IncomingRecords(val contents: BackupContents, val scope: MergeSco
         val stored: StoredCategories,
         val categories: List<CategoryMatch?>,
         val sources: Map<String, StoredSource?>,
+        /** Sources with a title here that may be shown, when their stored name depends on it. */
+        val shownSources: Set<String>,
         val searches: Set<Int>,
         val overlaps: Boolean,
     ) : Outcome
@@ -392,8 +400,8 @@ internal enum class ClaimState {
     Protected,
 }
 
-/** Where new chapters go. [added] has their final positions by position in the file. */
-internal data class Placement(val added: Map<Int, Int>, val shifts: List<Shift>, val existing: Int) {
+/** Where new chapters go. [added] has their final positions by position in the file, and [existing] the stored chapters in order. */
+internal data class Placement(val added: Map<Int, Int>, val shifts: List<Shift>, val existing: List<ChapterId>) {
     data class Shift(val chapter: ChapterId, val from: Int, val to: Int)
 }
 
@@ -463,7 +471,8 @@ private fun compareTitle(
             if (chapter.position == kept[index]) null else Placement.Shift(chapter.id, chapter.position, kept[index]).also { budget.keep(it.chapter.value) }
         }
         budget.keepEntries(added.size)
-        Placement(added.entries.associate { order[it.key] to it.value }, shifts, title.chapters.size)
+        val existing = if (added.isEmpty()) emptyList() else title.chapters.map { chapter -> chapter.id.also { budget.keep(it.value) } }
+        Placement(added.entries.associate { order[it.key] to it.value }, shifts, existing)
     }
     val labels = KeyIndex(title.chapters, chapterLabelOrder, active) { it }
     val historyChapters = if (series.history.isEmpty()) emptyList() else {
@@ -598,10 +607,24 @@ internal class MergeFacts(val incoming: IncomingRecords, private val read: Incom
     /** Matched titles that one line on screen tells from every other matched one. */
     val distinctTitles: Set<Int> = run {
         val shown = titles.indices.filter { it !in privateTitles && titles[it] is TitleMatch.Open }
-        val order = compareBy<Pair<String, String>> { it.first }.thenBy { it.second }
-        val index = KeyIndex(shown, order, ensureActive) { (titles[it] as TitleMatch.Open).shownTitle.shortened() to contents.label(contents.snapshot.series[it].key.source).orEmpty() }
-        shown.filterIndexedTo(HashSet()) { _, position ->
-            index.positionsOf((titles[position] as TitleMatch.Open).shownTitle.shortened() to contents.label(contents.snapshot.series[position].key.source).orEmpty()).size == 1
+        val order = compareBy<Pair<String, String?>> { it.first }.thenBy { it.second }
+        fun line(title: Int) = (titles[title] as TitleMatch.Open).shownTitle.shortened() to sourceName(title)
+        val index = KeyIndex(shown, order, ensureActive, ::line)
+        shown.filterTo(HashSet()) { index.positionsOf(line(it)).size == 1 }
+    }
+
+    /**
+     * The source of a title that may be shown as a row names it, or null for the other device's own files. Only for a title
+     * the library lacks can it depend on another title, since a matched one that shows is what its own stored name needs.
+     */
+    fun sourceName(title: Int): String? {
+        val source = contents.snapshot.series[title].key.source
+        val stored = sources[source.exactText]?.let { LabelEvidence(it.label, it.shownAs) }
+        return when (val shown = sourceLabel(source.exactText, contents.nameOf(source), stored, source.exactText in read.shownSources, title !in privateTitles).shown) {
+            is ShownSource.Stored -> shown.label.shortened()
+            is ShownSource.FromFile -> shown.label.shortened()
+            is ShownSource.Id -> shown.id.shortened()
+            ShownSource.DeviceFiles, null -> null
         }
     }
 

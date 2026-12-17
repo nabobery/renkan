@@ -1,8 +1,5 @@
 package app.renkan.library.storage
 
-import app.renkan.backup.ANDROID_RESTORE_VERSION
-import app.renkan.backup.BackupContents
-import app.renkan.backup.BackupLimits
 import app.renkan.backup.CategoryChoice
 import app.renkan.backup.ClaimState
 import app.renkan.backup.Fields
@@ -13,41 +10,32 @@ import app.renkan.backup.MergeChoices
 import app.renkan.backup.MergeComparison
 import app.renkan.backup.MergeDestination
 import app.renkan.backup.MergeEffect
-import app.renkan.backup.MergeFacts
 import app.renkan.backup.MergeItem
 import app.renkan.backup.MergeOutcome
 import app.renkan.backup.MergePlan
 import app.renkan.backup.MergeResult
-import app.renkan.backup.MergeScope
 import app.renkan.backup.PreviewGroup
-import app.renkan.backup.PreviewSelection
 import app.renkan.backup.Q
 import app.renkan.backup.R
-import app.renkan.backup.SupportedGroups
 import app.renkan.backup.T
 import app.renkan.backup.TitleMatch
 import app.renkan.backup.TitleValue
 import app.renkan.backup.amplyLimited
 import app.renkan.backup.category
 import app.renkan.backup.chapter
-import app.renkan.backup.compareDestination
 import app.renkan.backup.consenting
 import app.renkan.backup.effectsOf
 import app.renkan.backup.everyGroup
 import app.renkan.backup.float
-import app.renkan.backup.freshRestoreOf
 import app.renkan.backup.generatedSearch
 import app.renkan.backup.groupsOf
-import app.renkan.backup.importGroups
 import app.renkan.backup.into
 import app.renkan.backup.komikku
 import app.renkan.backup.maskOrder
 import app.renkan.backup.mergePreviewOf
 import app.renkan.backup.of
-import app.renkan.backup.previewOf
 import app.renkan.backup.separately
 import app.renkan.backup.series
-import app.renkan.backup.someCollection
 import app.renkan.backup.source
 import app.renkan.backup.totals
 import app.renkan.backup.totalsOf
@@ -60,27 +48,6 @@ import kotlin.test.assertTrue
 
 /** The comparison against real rows. Each library starts as a fresh import, and what no writer makes yet is added by hand. */
 class MergeProjectionTest {
-    private suspend fun seed(path: String, groups: Set<PreviewGroup> = SupportedGroups, fields: Fields) = seed(path, komikku(fields), groups)
-
-    private suspend fun seed(path: String, contents: BackupContents, groups: Set<PreviewGroup> = SupportedGroups) {
-        val shown = previewOf(contents, PreviewSelection(groups), emptyList())
-        val attempt = ImportFixture.attempt(collection = someCollection, adapterVersion = ANDROID_RESTORE_VERSION, groups = shown.importGroups())
-        val restore = freshRestoreOf(contents, shown, BackupLimits())
-        withLibrary(path) { db -> db.write { it.imports.restoreFresh(attempt, restore, ImportFixture.at) } }
-    }
-
-    /** Compares and requires that every row stays as it was. */
-    private suspend fun comparison(path: String, contents: BackupContents, scope: MergeScope = into(), limits: MergeLimits = amplyLimited): MergeComparison {
-        assertEquals(emptyList(), integrityProblems(path))
-        val before = libraryRows(path)
-        val found = withLibrary(path) { compareDestination(contents, scope, it, limits) }
-        assertEquals(before, libraryRows(path))
-        return found
-    }
-
-    private suspend fun compared(path: String, contents: BackupContents, scope: MergeScope = into()): MergeFacts =
-        assertIs<MergeComparison.Ready>(comparison(path, contents, scope)).facts
-
     private fun ProtoWriter.read(key: String, time: Long, duration: Long? = null) = message(104) { text(1, key); varint(2, time); duration?.let { varint(3, it) } }
 
     @Test
@@ -139,7 +106,7 @@ class MergeProjectionTest {
         val keys = listOf("42 A", "é", "Key", " key", "/same")
         seed(path) { keys.forEach { series(7, it) { text(3, "Same") } }; series(8, "other") }
         rawExecute(
-            path, "INSERT INTO import_collection VALUES ('b', 'android')", "INSERT INTO imported_source VALUES ('b', '9', 'Elsewhere')",
+            path, "INSERT INTO import_collection VALUES ('b', 'android')", "INSERT INTO imported_source (collection_id, source_key, label) VALUES ('b', '9', 'Elsewhere')",
             "UPDATE imported_edition SET collection_id = 'b', source_key = '9' WHERE series_key = 'other'",
         )
         val incoming = keys + listOf("42 B", "e\u0301", "key", "other")
@@ -336,7 +303,7 @@ class MergeProjectionTest {
             generatedSearch(0, query = "", filters = "[]"); generatedSearch(7, name = "\uE000"); generatedSearch(7, name = "\uD800\uDC00")
         }
         seed(path) { category("K"); forms() }
-        rawExecute(path, "INSERT INTO import_collection VALUES ('b', 'android')", "INSERT INTO imported_source VALUES ('b', '0', NULL)",
+        rawExecute(path, "INSERT INTO import_collection VALUES ('b', 'android')", "INSERT INTO imported_source (collection_id, source_key, label) VALUES ('b', '0', NULL)",
             "INSERT INTO imported_saved_search VALUES ('other', 'b', '0', 1, 'Only there', NULL, NULL)")
         val more: Fields = { forms(); generatedSearch(0, name = "Only there"); generatedSearch(0, filters = "[]") }
         for (fields in listOf(more, { generatedSearch(0, filters = "[]"); generatedSearch(0, name = "Only there"); forms() })) {
@@ -447,12 +414,10 @@ class MergeProjectionTest {
             exact.copy(maxTitleBytes = exact.maxTitleBytes - 1), exact.copy(maxKeptBytes = exact.maxKeptBytes - 1),
         )
         for (limits in short) assertEquals(MergeComparison.Refused.TooLarge, comparison(path, contents, limits = limits), "$limits")
-        // Searches of another collection are looked at too, since no index leads past them.
-        rawExecute(path, "INSERT INTO import_collection VALUES ('b', 'android')", "INSERT INTO imported_source VALUES ('b', '7', NULL)",
+        // An index leads past the searches of other collections.
+        rawExecute(path, "INSERT INTO import_collection VALUES ('b', 'android')", "INSERT INTO imported_source (collection_id, source_key, label) VALUES ('b', '7', NULL)",
             *Array(20) { "INSERT INTO imported_saved_search VALUES ('s$it', 'b', '7', 1, 'n', NULL, NULL)" })
-        assertEquals(MergeComparison.Refused.TooLarge, comparison(path, contents, limits = exact))
-        assertEquals(MergeComparison.Refused.TooLarge, comparison(path, contents, limits = exact.copy(maxRows = exact.maxRows + 19)))
-        assertIs<MergeComparison.Ready>(comparison(path, contents, limits = exact.copy(maxRows = exact.maxRows + 20)))
+        assertIs<MergeComparison.Ready>(comparison(path, contents, limits = exact))
     }
 
     @Test

@@ -29,6 +29,7 @@ internal class FakeLibrary(
     val live: List<CategoryRecord> = emptyList(),
     val baselines: List<StoredBaseline> = emptyList(),
     val labels: Map<String, String?> = titles.keys.associate { it.first to null },
+    val permitted: Set<String> = labels.keys,
     val searches: List<StoredSearch> = emptyList(),
     val format: String? = "android",
     val shown: Set<Pair<String, String>> = emptySet(),
@@ -38,7 +39,9 @@ internal class FakeLibrary(
     override fun baselines(collection: ImportCollectionId) = baselines
     override fun title(collection: ImportCollectionId, sourceKey: String, seriesKey: String) = titles[sourceKey to seriesKey]
     override fun isHidden(edition: EditionId) = false
-    override fun source(collection: ImportCollectionId, sourceKey: String) = if (sourceKey in labels) StoredSource(labels[sourceKey]) else null
+    override fun source(collection: ImportCollectionId, sourceKey: String) = if (sourceKey in labels) StoredSource(labels[sourceKey], labels[sourceKey].takeIf { sourceKey in permitted }) else null
+    override fun hasShownTitle(collection: ImportCollectionId, sourceKey: String) =
+        titles.any { (key, match) -> key.first == sourceKey && match is StoredMatch.Open && match.title.categories.none { id -> live.any { it.id == id && it.hidden } } }
     override fun searches(collection: ImportCollectionId) = searches
     override fun isShownAnywhere(sourceKey: String, seriesKey: String) = sourceKey to seriesKey in shown
 }

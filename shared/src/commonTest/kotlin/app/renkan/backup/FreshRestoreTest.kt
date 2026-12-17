@@ -22,7 +22,10 @@ import kotlinx.coroutines.launch
 class FreshRestoreTest {
     @Test
     fun receiptOutcomesCoverEveryReasonExactlyOnce() {
-        assertEquals(ImportOutcome.entries.toSet() - Stored, Omission.entries.map { it.outcome }.toSet())
+        val ofMergesOnly = setOf(
+            ImportOutcome.Changed, ImportOutcome.Unchanged, ImportOutcome.KeptLocal, ImportOutcome.Partial, ImportOutcome.Linked, ImportOutcome.Removed, ImportOutcome.SourceExcluded,
+        )
+        assertEquals(ImportOutcome.entries.toSet() - Stored - ofMergesOnly, Omission.entries.map { it.outcome }.toSet())
         Omission.entries.forEach { assertEquals(it.name, it.outcome.name) }
     }
 

@@ -520,11 +520,11 @@ class ImportStorageTest {
         val restore = restoreWithSearches()
         val tables = listOf(
             "import_collection", "category", "imported_category", "imported_source", "series", "edition", "imported_edition", "imported_edition_text",
-            "edition_category", "imported_edition_category", "chapter", "imported_chapter", "chapter_bookmark", "imported_saved_search", "import_receipt", "import_receipt_group", "import_receipt_count",
+            "edition_category", "imported_edition_category", "chapter", "imported_chapter", "chapter_bookmark", "imported_saved_search", "import_receipt", "import_receipt_group", "import_receipt_count", "import_commit",
         )
         for (table in tables) {
             // Lets the first row pass where there are several, so that some rows of the table are written.
-            rawExecute(path, "CREATE TRIGGER refuse BEFORE INSERT ON $table WHEN (SELECT count(*) FROM $table) >= ${if (table in setOf("import_collection", "import_receipt", "imported_edition_text")) 0 else 1} BEGIN SELECT RAISE(ABORT, 'refused'); END")
+            rawExecute(path, "CREATE TRIGGER refuse BEFORE INSERT ON $table WHEN (SELECT count(*) FROM $table) >= ${if (table in setOf("import_collection", "import_receipt", "import_commit", "imported_edition_text")) 0 else 1} BEGIN SELECT RAISE(ABORT, 'refused'); END")
             withLibrary(path) { db ->
                 assertFailsWith<SQLiteException>(table) { db.restoreFresh(restore = restore) }
                 // Catching the failure inside the write doesn't save what was written before it.
@@ -563,7 +563,7 @@ class ImportStorageTest {
         rawExecute(
             path,
             "INSERT INTO import_collection VALUES ('library-2', 'android')",
-            "INSERT INTO imported_source VALUES ('library-2', '7', 'Other')",
+            "INSERT INTO imported_source (collection_id, source_key, label) VALUES ('library-2', '7', 'Other')",
             "INSERT INTO series (id, title) VALUES ('s2', 'Same title')",
             "INSERT INTO edition (id, series_id) VALUES ('e2', 's2')",
             "INSERT INTO imported_edition (edition_id, collection_id, source_key, series_key, added) VALUES ('e2', 'library-2', '7', '/a', 1)",

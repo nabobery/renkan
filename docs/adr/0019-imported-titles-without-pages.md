@@ -39,7 +39,7 @@ A backup from another app names titles and chapters and says what was read, but 
 
 **Writing**
 
-- Import into an empty library only. Empty means no series, edition, category or collection. Removed and hidden titles count, and so do titles that were only read. Repositories, extensions and sources don't, and stay as they are.
+- A fresh import goes into an empty library only. [ADR 0020](./0020-merging-a-backup-into-a-collection.md) covers a library with content. Empty means no series, edition, category or collection. Removed and hidden titles count, and so do titles that were only read. Repositories, extensions and sources don't, and stay as they are.
 - Write everything and a receipt in one transaction. Look for the receipt before anything else, then check that the library is empty. Require a stored title, including a nonmember, or a category. Searches alone cannot start a library.
 - A receipt belongs to one attempt: its collection, the SHA-256 of the exact staged file bytes through EOF, including any gzip framing, the adapter version, the app that was chosen and the exact groups, also groups that stored nothing. The same attempt gets its receipt back and writes nothing. An attempt that differs in any part is refused.
 - Count what is stored while writing. Refuse and roll back when the numbers differ from those that were confirmed, which are copied before the first title is read. The writer never leaves out a record on its own.
@@ -53,7 +53,7 @@ Receipt counts contain only positive totals by record and outcome. Whole-file wa
 
 Before preparing rows and again inside the write transaction, check for the attempt's receipt. A match gives the stored time and counts. Report any difference from the preview. Reuse of the ID with different choices or input is a conflict. For a new import, verify the full receipt before commit.
 
-After the write starts, closing a window detaches the preview. Shutdown waits for the transaction and recovery. If acknowledgement is lost, check the receipt in a new transaction. A failed read leaves the result unknown and blocks a new import. Retry only the read. If a failed rollback leaves its transaction open, retries on that connection fail too, and the person has to restart the app to read through a new one. Until a read succeeds, also after a restart, the result stays unknown. A new process can report the last committed receipt without the backup file.
+After the write starts, closing a window detaches the preview. Shutdown waits for the transaction and recovery. If acknowledgement is lost, check the receipt in a new transaction. A failed read leaves the result unknown and blocks a new import. Retry only the read. If a failed rollback leaves its transaction open, retries on that connection fail too, and the person has to restart the app to read through a new one. Until a read succeeds, also after a restart, the result stays unknown. A new process can report the last committed receipt, by the order ADR 0020 stores, without the backup file.
 
 Refresh the library separately. A failed refresh leaves the receipt intact. Withhold stale category names and imported details. Revealing hidden categories applies only to the current window, destination and import.
 
@@ -63,6 +63,6 @@ A library can keep titles, categories and reading claims without their sources, 
 
 An imported chapter can't be opened. Files and sources are linked by a later decision, which also has to say what happens when a key is already linked to another edition.
 
-Importing into a library that has content is refused until there is a way to compare both. An emptied library isn't empty in this sense, because removed titles are kept.
+A fresh import into a library that has content is refused. ADR 0020 decides how a merge compares both, and no screen offers it yet. An emptied library isn't empty in this sense, because removed titles are kept.
 
 One large import is one transaction, so other saves wait for it. A limit has to be measured before an import is offered.

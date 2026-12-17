@@ -23,5 +23,6 @@ Architecture decision records capture durable technical choices and their conseq
 | [0017](./0017-offline-aidoku-backup-decoding.md) | Aidoku backups decoded offline, with everything withheld that a lock may have hidden |
 | [0018](./0018-backup-previews.md) | Checking an Android backup without importing it, with hidden titles only counted |
 | [0019](./0019-imported-titles-without-pages.md) | Imported titles without pages, inactive saved searches, origins and receipts |
+| [0020](./0020-merging-a-backup-into-a-collection.md) | Merging a reviewed backup into a collection, with ordered receipts and refusal on any change |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.

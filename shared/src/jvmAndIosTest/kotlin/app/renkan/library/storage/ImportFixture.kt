@@ -112,7 +112,7 @@ object ImportFixture {
 
 private val importTables = listOf(
     "import_collection", "imported_source", "imported_edition", "imported_edition_text", "imported_chapter", "imported_category",
-    "imported_edition_category", "imported_saved_search", "import_receipt", "import_receipt_group", "import_receipt_count",
+    "imported_edition_category", "imported_saved_search", "import_receipt", "import_receipt_group", "import_receipt_count", "import_commit",
 )
 
 /** Every row that an import can write or must leave alone, with its ID. */

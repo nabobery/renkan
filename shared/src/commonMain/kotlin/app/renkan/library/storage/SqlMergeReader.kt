@@ -12,6 +12,9 @@ private const val OVERLAP_VISITS = 4L
 /** An assignment as counted and as asked about, and its category. */
 private const val ASSIGNMENT_VISITS = 3L
 
+/** An imported edition, the edition, one of its assignments and the category. */
+private const val WITNESS_VISITS = 4L
+
 /** The imported chapter, the chapter it became and the four tables of its reading. */
 private const val CHAPTER_VISITS = 6L
 
@@ -206,18 +209,44 @@ internal class SqlMergeReader(
 
     override fun source(collection: ImportCollectionId, sourceKey: String): StoredSource? {
         budget.visit()
-        val size = list("SELECT ifnull(octet_length(label), 0) FROM imported_source WHERE collection_id = ? AND source_key = ?", collection.value, sourceKey) { it.getLong(0) }
+        val size = list("SELECT ifnull(octet_length(label), 0) + ifnull(octet_length(shown_label), 0) FROM imported_source WHERE collection_id = ? AND source_key = ?", collection.value, sourceKey) { it.getLong(0) }
             .singleOrNull() ?: return null
         budget.text(size)
-        return list("SELECT label FROM imported_source WHERE collection_id = ? AND source_key = ?", collection.value, sourceKey) { StoredSource(it.textOrNull(0)) }.single()
+        return list("SELECT label, shown_label FROM imported_source WHERE collection_id = ? AND source_key = ?", collection.value, sourceKey) {
+            StoredSource(it.textOrNull(0), it.textOrNull(1))
+        }.single()
+    }
+
+    override fun hasShownTitle(collection: ImportCollectionId, sourceKey: String): Boolean {
+        var title: Long? = null
+        var isOpen = false
+        var isShown = false
+        // The rows of one edition come together, since its categories can only be looked up after it.
+        forEachRow(
+            """
+            SELECT i.rowid, e.removed_at IS NULL AND ifnull(k.hidden, 0) = 0
+            FROM imported_edition i CROSS JOIN edition e ON e.id = i.edition_id
+                LEFT JOIN edition_category m ON m.edition_id = e.id LEFT JOIN category k ON k.id = m.category_id
+            WHERE i.collection_id = ? AND i.source_key = ? LIMIT ?
+            """,
+            collection.value, sourceKey, budget.rowProbe(WITNESS_VISITS),
+        ) {
+            budget.visit(WITNESS_VISITS)
+            if (it.getLong(0) != title) {
+                isShown = isShown || isOpen
+                title = it.getLong(0)
+                isOpen = true
+            }
+            isOpen = isOpen && it.getLong(1) == 1L
+        }
+        return isShown || isOpen
     }
 
     override fun searches(collection: ImportCollectionId): List<StoredSearch> {
-        // No index starts with the collection, so searches of every collection count.
         measure(
             """
-            SELECT CASE WHEN collection_id = ? THEN octet_length(source_key) + octet_length(name) + ifnull(octet_length(query), 0)
-                + ifnull(octet_length(filters), 0) ELSE 0 END AS size FROM imported_saved_search LIMIT ?
+            SELECT octet_length(source_key) + octet_length(name) + ifnull(octet_length(query), 0) + ifnull(octet_length(filters), 0) AS size
+            FROM imported_saved_search WHERE collection_id = ? LIMIT ?
             """,
             collection.value,
         ).bytes.let(budget::text)

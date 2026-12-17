@@ -287,9 +287,11 @@ private fun BackupContents.page(index: Int): TitlePage {
 /** The only label the file has for [source], or its exact ID. Null for the other device's own files. */
 internal fun BackupContents.label(source: ImportedSourceKey): String? {
     if (source is ImportedSourceKey.Numbered && source.isLocalFiles) return null
-    val name = sources.nameOf(snapshot, source)
-    return (name ?: source.exactText).shortened()
+    return (nameOf(source) ?: source.exactText).shortened()
 }
+
+/** The only safe name that the file has for [source]. */
+internal fun BackupContents.nameOf(source: ImportedSourceKey): String? = sources.nameOf(snapshot, source)
 
 private fun KeyIndex<ImportedSource, ImportedSourceKey>.nameOf(snapshot: ImportSnapshot, source: ImportedSourceKey): String? =
     positionsOf(source).singleOrNull()?.let { snapshot.sources[it].name?.takeIf(String::safeName) }

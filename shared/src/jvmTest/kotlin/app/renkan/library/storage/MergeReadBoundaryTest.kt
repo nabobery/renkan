@@ -35,6 +35,7 @@ import app.renkan.backup.previewOf
 import app.renkan.backup.separately
 import app.renkan.backup.series
 import app.renkan.backup.someCollection
+import app.renkan.backup.source
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.test.Test
@@ -121,6 +122,7 @@ class MergeReadBoundaryTest {
         category("K", 1)
         for (t in 0 until titles) series(7, "t$t") { varint(17, 1); text(6, "x".repeat(5000)); for (c in 0 until 3) chapter("c$c") { varint(6, 3) } }
         generatedSearch(7)
+        source(7, "Site")
     }
 
     private suspend fun seed(path: String, contents: BackupContents) {
@@ -189,7 +191,6 @@ class MergeReadBoundaryTest {
             // Only these look at rows whatever those belong to. Each is a count with a limit, or comes after it.
             val walks = setOf(
                 "category" to "AS size FROM category LIMIT ?", "category" to "SELECT id, name, hidden FROM category ORDER BY rowid",
-                "imported_saved_search" to "FROM imported_saved_search LIMIT ?", "imported_saved_search" to "SELECT source_key, source_written, name, query, filters FROM imported_saved_search",
                 "edition_category" to "SELECT 1 FROM edition_category LIMIT ?", "import_collection" to "SELECT 1 FROM import_collection LIMIT ?",
                 "o" to "SELECT 1 FROM import_collection o CROSS JOIN imported_edition i",
             )
@@ -210,6 +211,8 @@ class MergeReadBoundaryTest {
                 assertFalse(plan.any { "TEMP B-TREE" in it || "AUTOMATIC" in it }, "$plan")
             }
             assertEquals(walks, walked)
+            assertEquals(1, queries.count { "FROM imported_edition i CROSS JOIN edition e" in it })
+            assertEquals(2, queries.count { "FROM imported_saved_search WHERE collection_id = ?" in it })
             assertEquals(2, lookups)
         }
     }
@@ -263,7 +266,7 @@ class MergeReadBoundaryTest {
             *Array(5) { "INSERT INTO imported_saved_search VALUES ('search$it', 'a', '7', 1, 'n$it', NULL, NULL)" })
         val probes = listOf(
             into() to "AS size FROM category LIMIT", into() to "SELECT 1 FROM chapter WHERE edition_id = ? LIMIT", into() to "FROM imported_chapter i JOIN chapter c ON c.id = i.chapter_id WHERE i.edition_id = ? LIMIT",
-            into() to "FROM imported_saved_search LIMIT", separately to "SELECT 1 FROM edition_category LIMIT", separately to "SELECT 1 FROM import_collection LIMIT",
+            into() to "FROM imported_saved_search WHERE collection_id = ? LIMIT", into() to "FROM imported_edition i CROSS JOIN edition e", separately to "SELECT 1 FROM edition_category LIMIT", separately to "SELECT 1 FROM import_collection LIMIT",
         )
         for ((scope, probe) in probes) cancelAtTheSecondRow(path, contents, scope, probe)
     }
@@ -311,6 +314,7 @@ class MergeReadBoundaryTest {
         val contents = komikku {
             for (at in 0 until 40) category("k$at", at.toLong())
             series(7, "t") { for (at in 0 until 40) { varint(17, at.toLong()); chapter("c$at") } }
+            for (at in 0 until 40) generatedSearch(7, query = "q$at")
         }
         seed(path, contents)
         rawExecute(path, *Array(39) { "INSERT INTO import_collection VALUES ('other$it', 'android')" })
@@ -322,6 +326,8 @@ class MergeReadBoundaryTest {
             Probe("SELECT 1 FROM chapter WHERE edition_id = ? LIMIT ?", 5, 1, title),
             Probe("FROM imported_chapter i JOIN chapter c ON c.id = i.chapter_id WHERE i.edition_id = ? LIMIT ?", 6, 1 + 40 * 5, title),
             Probe("SELECT octet_length(id) + octet_length(name) AS size FROM category LIMIT ?", 1, 0) { it.categories() },
+            Probe("FROM imported_saved_search WHERE collection_id = ? LIMIT ?", 1, 0) { it.searches(someCollection) },
+            Probe("FROM imported_edition i CROSS JOIN edition e", 4, 0) { it.hasShownTitle(someCollection, "7") },
         )
         for (probe in probes) for (left in listOf(0, 1, probe.weight, 10 * probe.weight - 1, 10 * probe.weight, 40 * probe.weight - 1, 40 * probe.weight)) counted(path) { driver, db ->
             val fits = left / probe.weight
