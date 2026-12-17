@@ -213,13 +213,31 @@ class MergeStatementTest {
             db.writeMerge(merge, mergedAt)
             db.read { it.imports.run { latestReceipt(); collections(5); commits(0, 5); shownTitles(ImportCollectionId("a"), 100) } }
             db.read { it.display.members() }
+            assertTrue(driver.executed.any { CHAPTERS_OF_A_TITLE in it })
             statements.addAll(driver.prepared.filter { sql -> listOf("BEGIN", "COMMIT", "ROLLBACK").none(sql::startsWith) })
         }
+        // Only these walk a table: short lists, the newest import, rows that were limited before, and the whole library.
+        val walks = listOf(
+            "category" to "SELECT octet_length(id) + octet_length(name) AS size FROM category LIMIT ?",
+            "category" to "SELECT id, name, hidden FROM category ORDER BY rowid",
+            "import_commit" to "WHERE r.attempt_id = (SELECT attempt_id FROM import_commit ORDER BY sequence DESC LIMIT 1)",
+            "import_collection" to "SELECT id, format FROM import_collection ORDER BY rowid LIMIT ?",
+            "(subquery-1)" to "SELECT 1 FROM imported_edition i LEFT JOIN edition_category m ON m.edition_id = i.edition_id WHERE i.collection_id = ? LIMIT ?",
+            "src" to "SELECT src.collection_id, src.source_key, src.shown_label FROM imported_source src",
+            "e" to "FROM series s JOIN edition e ON e.series_id = s.id LEFT JOIN imported_edition i ON i.edition_id = e.id",
+        )
+        for ((_, query) in walks) assertEquals(1, statements.count { query in it }, query)
         withRawConnection(path) { db ->
             for (sql in statements) {
                 val plan = db.prepare("EXPLAIN QUERY PLAN $sql").use { row -> buildList { while (row.step()) add(row.getText(3)) } }
                 if (plan.any { it.startsWith("SCAN") }) println("$sql\n  ${plan.joinToString("\n  ")}\n")
-                // A change must find its row by a key. Reads that look at everything are those of the whole library, and limited ones.
+                // Also a statement that may walk one table must not walk another, or the same one twice.
+                val walked = plan.filter { it.startsWith("SCAN") && it != "SCAN CONSTANT ROW" }.map { it.split(" ")[1] }
+                assertEquals(walks.filter { (_, query) -> query in sql }.map { (table, _) -> table }, walked, "$plan for $sql")
+                // SQLite walks a table to build such an index.
+                assertFalse(plan.any { "AUTOMATIC" in it }, "$plan for $sql")
+                if (CHAPTERS_OF_A_TITLE in sql) assertTrue(plan.any { it.startsWith("SEARCH i USING") && it.endsWith("(edition_id=?)") }, "$plan for $sql")
+                // A change must find its row by a key.
                 if (sql.startsWith("UPDATE") || sql.startsWith("DELETE")) assertFalse(plan.any { it.startsWith("SCAN") }, "$plan for $sql")
                 if ("import_commit" in sql) assertFalse(plan.any { "TEMP B-TREE" in it }, "$plan for $sql")
             }
@@ -229,5 +247,6 @@ class MergeStatementTest {
 
     private companion object {
         const val SETTLEMENT = "UPDATE source_instance AS i SET"
+        const val CHAPTERS_OF_A_TITLE = "i.generation, p.generation, "
     }
 }
