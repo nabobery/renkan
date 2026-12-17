@@ -66,7 +66,8 @@ class ImportedLibraryScreenTest {
                 onAllNodesWithText("Unused source", substring = true, useUnmergedTree = true).assertCountEquals(0)
                 onNodeWithText("Show hidden categories").performClick()
                 onNodeWithText("Private").performClick()
-                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Secret title").fetchSemanticsNodes().isNotEmpty() }
+                val hiddenTitle = hasText("Secret title") and hasClickAction()
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(hiddenTitle).fetchSemanticsNodes().size == 1 }
                 onNodeWithText("Secret title").performClick()
                 waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Secret source", substring = true).fetchSemanticsNodes().isNotEmpty() }
                 onNodeWithText("Bookmarked", substring = true).assertIsDisplayed()
@@ -75,7 +76,10 @@ class ImportedLibraryScreenTest {
                 onNodeWithContentDescription("More actions for Name of secret in Secret title").performClick()
                 onAllNodesWithText("Clear imported reading").assertCountEquals(0)
                 onNodeWithText("Remove bookmark").performClick()
+                val unbookmarked = hasText("Name of secret") and !hasText("Bookmarked", substring = true)
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(unbookmarked).fetchSemanticsNodes().size == 1 }
                 onNodeWithText("Back").performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(hiddenTitle).fetchSemanticsNodes().size == 1 }
                 onNodeWithText("Close").performClick()
                 onAllNodes(secret, useUnmergedTree = true).assertCountEquals(0)
             }
