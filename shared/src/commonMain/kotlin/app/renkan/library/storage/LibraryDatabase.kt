@@ -19,6 +19,9 @@ interface LibraryReader {
     /** Configured sources and what the library has from them. */
     val remote: RemoteLibraryReader
 
+    /** What was imported from backups of other apps. */
+    val imports: ImportReader
+
     /** All series in the order they were added. */
     fun series(): List<SeriesRecord>
     fun editions(seriesId: SeriesId): List<EditionRecord>
@@ -58,6 +61,8 @@ interface LibraryWriter : LibraryReader {
     override val activation: ActivationWriter
 
     override val remote: RemoteLibraryWriter
+
+    override val imports: ImportWriter
 
     /**
      * Adds an edition or updates one imported before. Existing chapters are found only through

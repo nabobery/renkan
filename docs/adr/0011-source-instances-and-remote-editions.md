@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed.
+Proposed. [ADR 0019](./0019-imported-titles-without-pages.md) lets an import store categories for a title that is not added.
 
 ## Context
 

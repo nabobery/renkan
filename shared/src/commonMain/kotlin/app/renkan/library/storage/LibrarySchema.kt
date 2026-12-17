@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 12
+    const val VERSION = 13
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -407,6 +407,147 @@ internal object LibrarySchema {
                 source_instance_id TEXT NOT NULL REFERENCES source_instance (id),
                 origin TEXT NOT NULL CHECK (origin GLOB 'http*://?*' AND substr(origin, instr(origin, '://') + 3) NOT GLOB '*[^a-z0-9._:-]*'),
                 PRIMARY KEY (source_instance_id, origin)
+            ) STRICT
+            """,
+        ),
+        // What an import kept of a backup from another app. A collection is one library or profile of that
+        // app. A source is named as the app names it, which connects nothing. The imported tables hold what
+        // the file said: null is a value it left out or a group that was not chosen, which the receipt tells.
+        // number_bits are those of a 32-bit float, since SQLite stores a NaN as null. last_page is as stored,
+        // also when it is 0 or negative, and the collection's format says where it counts from. category_id
+        // is the category made from an imported one, until the person deletes that. Both sides of an
+        // assignment share its collection. length, GLOB and the driver on iOS stop at a NUL, so keys refuse one.
+        listOf(
+            """
+            CREATE TABLE import_collection (
+                id TEXT NOT NULL PRIMARY KEY CHECK (id <> '' AND instr(id, char(0)) = 0),
+                format TEXT NOT NULL CHECK (format <> '' AND instr(format, char(0)) = 0)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE imported_source (
+                collection_id TEXT NOT NULL REFERENCES import_collection (id),
+                source_key TEXT NOT NULL CHECK (source_key <> '' AND instr(source_key, char(0)) = 0),
+                label TEXT CHECK (label <> '' AND instr(label, char(0)) = 0),
+                PRIMARY KEY (collection_id, source_key)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE imported_edition (
+                edition_id TEXT NOT NULL PRIMARY KEY REFERENCES edition (id),
+                collection_id TEXT NOT NULL,
+                source_key TEXT NOT NULL,
+                series_key TEXT NOT NULL CHECK (series_key <> '' AND instr(series_key, char(0)) = 0),
+                added INTEGER NOT NULL CHECK (added IN (0, 1)),
+                in_library INTEGER CHECK (in_library IN (0, 1)),
+                title TEXT,
+                artist TEXT,
+                author TEXT,
+                description TEXT,
+                status INTEGER,
+                notes TEXT,
+                added_at_ms INTEGER,
+                membership_changed_at_s INTEGER,
+                changed_at_s INTEGER,
+                legacy_viewer INTEGER,
+                viewer_flags INTEGER,
+                chapter_flags INTEGER,
+                update_strategy INTEGER,
+                has_details INTEGER CHECK (has_details IN (0, 1)),
+                UNIQUE (collection_id, source_key, series_key),
+                UNIQUE (collection_id, edition_id),
+                FOREIGN KEY (collection_id, source_key) REFERENCES imported_source (collection_id, source_key)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE imported_edition_text (
+                edition_id TEXT NOT NULL REFERENCES imported_edition (edition_id),
+                kind TEXT NOT NULL CHECK (kind IN ('genre', 'excluded_translator')),
+                position INTEGER NOT NULL CHECK (position >= 0),
+                value TEXT NOT NULL,
+                PRIMARY KEY (edition_id, kind, position)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE imported_chapter (
+                chapter_id TEXT NOT NULL PRIMARY KEY,
+                edition_id TEXT NOT NULL REFERENCES imported_edition (edition_id),
+                chapter_key TEXT NOT NULL CHECK (chapter_key <> '' AND instr(chapter_key, char(0)) = 0),
+                position INTEGER NOT NULL CHECK (position >= 0),
+                source_order INTEGER,
+                name TEXT,
+                translation TEXT,
+                number_bits INTEGER CHECK (number_bits BETWEEN -2147483648 AND 2147483647),
+                fetched_at_ms INTEGER,
+                uploaded_at_ms INTEGER,
+                changed_at_s INTEGER,
+                generation INTEGER NOT NULL CHECK (generation >= 0),
+                read INTEGER CHECK (read IN (0, 1)),
+                bookmarked INTEGER CHECK (bookmarked IN (0, 1)),
+                last_page INTEGER,
+                read_at INTEGER,
+                read_duration_ms INTEGER,
+                UNIQUE (edition_id, chapter_key),
+                UNIQUE (edition_id, position),
+                CHECK (read_duration_ms IS NULL OR read_at IS NOT NULL),
+                FOREIGN KEY (chapter_id, edition_id) REFERENCES chapter (id, edition_id)
+            ) STRICT
+            """,
+            "CREATE INDEX imported_chapter_read_at ON imported_chapter (read_at) WHERE read_at IS NOT NULL",
+            """
+            CREATE TABLE imported_category (
+                id TEXT NOT NULL PRIMARY KEY CHECK (id <> '' AND instr(id, char(0)) = 0),
+                collection_id TEXT NOT NULL REFERENCES import_collection (id),
+                category_id TEXT REFERENCES category (id) ON DELETE SET NULL,
+                name TEXT NOT NULL CHECK (name <> '' AND instr(name, char(0)) = 0),
+                source_order INTEGER,
+                source_category_id INTEGER,
+                flags INTEGER,
+                hidden INTEGER CHECK (hidden IN (0, 1)),
+                UNIQUE (collection_id, id)
+            ) STRICT
+            """,
+            "CREATE INDEX imported_category_category ON imported_category (category_id)",
+            """
+            CREATE TABLE imported_edition_category (
+                collection_id TEXT NOT NULL,
+                edition_id TEXT NOT NULL,
+                imported_category_id TEXT NOT NULL,
+                PRIMARY KEY (edition_id, imported_category_id),
+                FOREIGN KEY (collection_id, edition_id) REFERENCES imported_edition (collection_id, edition_id),
+                FOREIGN KEY (collection_id, imported_category_id) REFERENCES imported_category (collection_id, id)
+            ) STRICT
+            """,
+            "CREATE INDEX imported_edition_category_category ON imported_edition_category (collection_id, imported_category_id)",
+            """
+            CREATE TABLE import_receipt (
+                attempt_id TEXT NOT NULL PRIMARY KEY CHECK (attempt_id <> '' AND instr(attempt_id, char(0)) = 0),
+                collection_id TEXT NOT NULL REFERENCES import_collection (id),
+                content_sha256 TEXT NOT NULL CHECK (length(CAST(content_sha256 AS BLOB)) = 64 AND instr(content_sha256, char(0)) = 0
+                    AND content_sha256 NOT GLOB '*[^0-9a-f]*'),
+                adapter_version INTEGER NOT NULL CHECK (adapter_version >= 1),
+                app TEXT CHECK (app <> '' AND instr(app, char(0)) = 0),
+                applied_at INTEGER NOT NULL
+            ) STRICT
+            """,
+            "CREATE INDEX import_receipt_collection ON import_receipt (collection_id)",
+            """
+            CREATE TABLE import_receipt_group (
+                attempt_id TEXT NOT NULL REFERENCES import_receipt (attempt_id),
+                name TEXT NOT NULL CHECK (name IN ('titles', 'categories', 'reading', 'history', 'saved_searches')),
+                PRIMARY KEY (attempt_id, name)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE import_receipt_count (
+                attempt_id TEXT NOT NULL REFERENCES import_receipt (attempt_id),
+                record TEXT NOT NULL CHECK (record IN ('title', 'nonmember', 'title_field', 'chapter', 'chapter_field', 'category',
+                    'assignment', 'reading', 'history', 'tracker', 'saved_search', 'feed', 'merge', 'custom_details')),
+                outcome TEXT NOT NULL CHECK (outcome IN ('stored', 'unsupported', 'not_selected', 'unclear', 'no_reading_selected',
+                    'needs_title', 'needs_categories', 'needs_member', 'missing_record', 'unknown_time', 'needs_choice', 'repeated',
+                    'unstorable')),
+                count INTEGER NOT NULL CHECK (count > 0),
+                PRIMARY KEY (attempt_id, record, outcome)
             ) STRICT
             """,
         ),

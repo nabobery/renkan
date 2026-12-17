@@ -279,7 +279,8 @@ data class SeriesRecord(val id: SeriesId, val title: String, val source: SourceR
  * [favorite] marks an edition the person chose to keep at hand. [removedAt] is when the person
  * removed it from the library, and null while it is in the library. A removed edition keeps its
  * chapters, bindings, grants and reading state so it can be restored. [added] is false for an
- * edition from a source that was read and never added. It is neither in the library nor removed.
+ * edition from a source that was read and never added, and for one a backup kept outside the other
+ * app's library. It is neither in the library nor removed.
  */
 data class EditionRecord(
     val id: EditionId,

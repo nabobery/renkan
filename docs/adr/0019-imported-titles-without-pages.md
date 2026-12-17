@@ -1,0 +1,54 @@
+# ADR 0019: Titles imported from a backup, kept without pages
+
+## Status
+
+Proposed. Narrows one rule of [ADR 0011](./0011-source-instances-and-remote-editions.md), as described below.
+
+## Context
+
+A backup from another app names titles and chapters and says what was read, but it holds no pages. Its source IDs say which website or server a title came from on the other device. They don't say that Renkan has that source, that the person approved it, or which account was used. Two libraries can use one source ID and one path for different titles.
+
+[ADR 0006](./0006-reading-progress-generations-and-completion.md) stores progress as a point in a page of one revision, and completion as evidence from decoded pages. A backup has neither. [ADR 0018](./0018-backup-previews.md) decides which records an import may take. This decision is about how the library keeps them.
+
+## Decision
+
+**Identity**
+
+- Keep what came from a backup in its own tables, beside `edition` and `chapter`, which keep their app-owned IDs. Create no source instance, file binding, revision or page for it, and leave the source reference of its series empty, because that reference is unique in the whole library.
+- Call one library or profile of another app a collection. The person says which one a file belongs to. Nothing in a file identifies it. Find a title by its collection, source ID and key, and a chapter by its title and key, all as exact text. A source ID stays decimal text, and source 0 means files on the other device.
+- Give an edition and a chapter at most one imported origin. Keep it when a file or source is linked later, and never point it at another edition. Records of two collections are never joined.
+- Order chapters by the stored order, highest first, and then by their place in the file. Number them from 0 and read them ascending. These apps store 0 for the newest chapter. Keep the stored order too.
+
+**Membership and categories**
+
+- Keep what the file said about membership apart from whether the title is in Renkan's library now, and both apart from removal. A title outside the library is in neither the library nor the removed titles. It can't be a favorite, be removed or restored, or join or leave a category. An edition is in the library only if neither its source nor its import keeps it out, so a link can't add it.
+- ADR 0011 lets no title outside the library join a category. An import may still store the categories the file gave such a title, because they decide who may see it. Without them, a title hidden in the other app would show here through its history. No other action may do so.
+- Refuse the whole import when a title hidden in the file has no hidden category here.
+- Keep each category and assignment as the file had them, apart from the current ones. Renaming, hiding and unfiling leave that record alone. Deleting a category clears only its link to the record. A new category with the old name isn't linked.
+
+**Facts**
+
+- Keep no place for what only steers the other app or could grant access: the sync versions of titles and chapters, the next update time, cover addresses, trackers, merge links, feeds and details typed over the source's own. An import counts the ones it leaves out as unsupported, also single values of a title or chapter that is stored. Saved searches have no place yet.
+- Store every other value as the file had it, in the unit it used, and null for one the file left out. An explicit 0 or false stays different from null. Keep chapter numbers as the bits of their 32-bit value, because SQLite turns a NaN into null. The title, chapter number and translation that the library shows are separate copies, which a linked source may change later.
+- A read flag and a last page are claims of the other app. They create no completion, position or history of Renkan's. A bookmark also becomes a bookmark here.
+- A claim belongs to the chapter's reading generation. Clearing it starts a new generation and keeps the bookmark and the last-read time. Nothing gives a stored claim a later generation, so neither an old backup nor a link brings it back. Once the chapter has pages, the ordinary reset does this.
+
+**Writing**
+
+- Import into an empty library only. Empty means no series, edition, category or collection. Removed and hidden titles count, and so do titles that were only read. Repositories, extensions and sources don't, and stay as they are.
+- Write everything and a receipt in one transaction. Look for the receipt before anything else, then check that the library is empty. Refuse an import that stores nothing.
+- A receipt belongs to one attempt: its collection, the digest of the decoded bytes, the adapter version, the app that was chosen and the exact groups, also groups that stored nothing. The same attempt gets its receipt back and writes nothing. An attempt that differs in any part is refused.
+- Count what is stored while writing. Refuse and roll back when the numbers differ from those that were confirmed, which are copied before the first title is read. The writer never leaves out a record on its own.
+- Refuse a blank key and text with a NUL character before writing. The schema refuses a NUL in a key again.
+
+Receipts name only kinds of records, reasons and numbers. The schema lists the allowed names, so adding one later rebuilds a table.
+
+## Consequences
+
+A library can keep titles, categories and reading claims without their sources, and can show later what an import did, also after the process ended during it.
+
+An imported chapter can't be opened. Files and sources are linked by a later decision, which also has to say what happens when a key is already linked to another edition.
+
+Importing into a library that has content is refused until there is a way to compare both. An emptied library isn't empty in this sense, because removed titles are kept.
+
+One large import is one transaction, so other saves wait for it. A limit has to be measured before an import is offered.

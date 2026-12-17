@@ -96,8 +96,8 @@ internal open class SqlRemoteLibraryReader(private val connection: SQLiteConnect
         val wanted = title.comparable()
         return list(
             """
-            SELECT e.id, s.title FROM edition e JOIN series s ON s.id = e.series_id LEFT JOIN remote_edition m ON m.edition_id = e.id
-            WHERE e.removed_at IS NULL AND m.added IS NOT 0 ORDER BY e.rowid
+            SELECT e.id, s.title FROM edition e JOIN series s ON s.id = e.series_id
+            WHERE e.removed_at IS NULL AND $EDITION_ADDED ORDER BY e.rowid
             """,
         ) { EditionId(it.getText(0)) to it.getText(1) }.filter { it.second.comparable() == wanted }.map { it.first }
     }
