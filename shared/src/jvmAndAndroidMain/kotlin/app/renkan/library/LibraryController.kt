@@ -1006,7 +1006,11 @@ class LibraryController internal constructor(
         val changed = edition.chapters.count { chapter -> current[chapter.fileReference]?.hasContentOf(chapter) == false }
         if (changed > 0 && !askToUpdate(changed)) return "Kept your library as it was."
         val result = db.write { writer ->
-            writer.importEdition(edition, edition.chapters.associate { it.fileReference to current[it.fileReference]?.id })
+            writer.importEdition(
+                edition,
+                edition.chapters.associate { it.fileReference to current[it.fileReference]?.id },
+                excluded = leftOut.keys + check.missing.keys,
+            )
         }
         result.chapters.zip(edition.chapters) { outcome, chapter -> availability[outcome.chapterId] = chapter.checkedAvailability() }
         afterCommit()

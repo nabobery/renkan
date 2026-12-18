@@ -663,6 +663,56 @@ class LibraryControllerTest {
     }
 
     @Test
+    fun folderLeavingOutAFileOfATitleKeptSeparatelyIsRefusedBeforeAnythingIsAsked() = library {
+        archive("Selected/One.cbz", "1-1")
+        archive("Selected/Two.cbz", "2-1")
+        // A subfolder with no pages of its own is not a chapter, so the import leaves it out.
+        Files.createDirectories(files.resolve("Selected/Extras"))
+        val kept = files.resolve("Selected/Extras").toRealPath().toString()
+        withLibrary(databasePath) {}
+        keepAway(kept)
+        picker.choose(files.resolve("Selected"))
+        val controller = open()
+
+        val before = snapshot("edition", "chapter", "manifest_revision", "page", "local_file_binding", "edition_category")
+        val (state, asked) = controller.runAnswering(true) { addFolder() }
+        controller.close()
+
+        assertEquals(emptyList(), asked)
+        assertEquals(KEPT_FILES, state.notice)
+        assertFalse("Extras" in state.notice.orEmpty() || "Kept elsewhere" in state.notice.orEmpty())
+        assertTrue(state.editions.none { it.seriesTitle == "Selected" })
+        assertEquals(before, snapshot("edition", "chapter", "manifest_revision", "page", "local_file_binding", "edition_category"))
+        assertEquals(emptySet<String>(), grants.held)
+        assertEquals(listOf("grant-1"), grants.released)
+    }
+
+    @Test
+    fun folderNoLongerListingAFileOfATitleKeptSeparatelyIsRefusedBeforeAnythingIsAsked() = library {
+        archive("Selected/One.cbz", "1-1")
+        archive("Selected/Two.cbz", "2-1")
+        // The file of a title from a backup is gone, so the folder no longer lists it although it is its parent.
+        val gone = archive("Selected/Three.cbz", "3-1").toRealPath()
+        withLibrary(databasePath) {}
+        keepAway(gone.toString())
+        Files.delete(gone)
+        picker.choose(files.resolve("Selected"))
+        val controller = open()
+
+        val before = snapshot("edition", "chapter", "manifest_revision", "page", "local_file_binding", "edition_category")
+        val (state, asked) = controller.runAnswering(true) { addFolder() }
+        controller.close()
+
+        assertEquals(emptyList(), asked)
+        assertEquals(KEPT_FILES, state.notice)
+        assertFalse("Three" in state.notice.orEmpty() || "Kept elsewhere" in state.notice.orEmpty())
+        assertTrue(state.editions.none { it.seriesTitle == "Selected" })
+        assertEquals(before, snapshot("edition", "chapter", "manifest_revision", "page", "local_file_binding", "edition_category"))
+        assertEquals(emptySet<String>(), grants.held)
+        assertEquals(listOf("grant-1"), grants.released)
+    }
+
+    @Test
     fun fileOfATitleKeptSeparatelyIsRefusedAndOnlyNewGrantsAreReleased() = library {
         val plain = archive("Plain/Unrelated.cbz", "p")
         val kept = archive("Kept/Chapter 42.cbz", "k")

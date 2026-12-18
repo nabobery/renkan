@@ -77,6 +77,122 @@ class ImportedGuardsTest {
     }
 
     @Test
+    fun theWriterRefusesAFileOfATitleFromABackupThatTheImportLeavesOut() = libraryTest { path ->
+        val other = withLibrary(path) { db -> db.write { it.importEdition(singleChapterEdition("Other", "local/Other")) } }
+        keepAway(path, "kept", "Kept elsewhere")
+        rawExecute(
+            path,
+            "INSERT INTO local_file_binding (id, access_reference, chapter_id) VALUES ('b-skipped', 'local/Other/skipped.cbz', 'ch-kept')",
+        )
+        val before = snapshot(path)
+
+        withLibrary(path) { db ->
+            assertFailsWith<ImportedFilesConflictException> {
+                db.write { writer ->
+                    writer.importEdition(
+                        singleChapterEdition("Other", "local/Other"),
+                        mapOf("local/Other/chapter.cbz" to other.chapters.single().manifestRevisionId),
+                        excluded = listOf("local/Other/skipped.cbz"),
+                    )
+                }
+            }
+        }
+
+        assertEquals(before, snapshot(path))
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun theWriterRefusesAContainerBoundToAChapterOfATitleFromABackup() = libraryTest { path ->
+        withLibrary(path) { db -> db.write { it.importEdition(singleChapterEdition("Other", "local/Other")) } }
+        keepAway(path, "kept", "Kept elsewhere")
+        rawExecute(
+            path,
+            "UPDATE local_file_binding SET edition_id = NULL, chapter_id = 'ch-kept' WHERE access_reference = 'local/Other'",
+        )
+        val before = snapshot(path)
+
+        withLibrary(path) { db ->
+            assertFailsWith<ImportedFilesConflictException> {
+                db.write { it.importEdition(singleChapterEdition("Other", "local/Other")) }
+            }
+        }
+
+        assertEquals(before, snapshot(path))
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun theWriterRefusesAChapterBoundToATitleFromABackupAsItsContainer() = libraryTest { path ->
+        withLibrary(path) { db -> db.write { it.importEdition(singleChapterEdition("Other", "local/Other")) } }
+        keepAway(path, "kept", "Kept elsewhere")
+        rawExecute(
+            path,
+            "UPDATE local_file_binding SET edition_id = 'e-kept', chapter_id = NULL WHERE access_reference = 'local/Other/chapter.cbz'",
+        )
+        val before = snapshot(path)
+
+        withLibrary(path) { db ->
+            assertFailsWith<ImportedFilesConflictException> {
+                db.write { it.importEdition(singleChapterEdition("Other", "local/Other")) }
+            }
+        }
+
+        assertEquals(before, snapshot(path))
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun theWriterRefusesAChapterOfAPageLessTitleFromABackupWhileComparing() = libraryTest { path ->
+        withLibrary(path) {}
+        // A title from a backup has chapters without pages, so it has no revision to compare.
+        keepAway(path, "kept", "Kept elsewhere")
+        rawExecute(
+            path,
+            "INSERT INTO local_file_binding (id, access_reference, chapter_id) VALUES ('b-paging', 'local/Paging/chapter.cbz', 'ch-kept')",
+        )
+        val before = snapshot(path)
+
+        withLibrary(path) { db ->
+            assertFailsWith<ImportedFilesConflictException> {
+                db.write { writer ->
+                    writer.importEdition(singleChapterEdition("Paging", "local/Paging"), mapOf("local/Paging/chapter.cbz" to null))
+                }
+            }
+        }
+
+        assertEquals(before, snapshot(path))
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun aCaughtRefusalOfATitleFromABackupStillCommitsNothing() = libraryTest { path ->
+        withLibrary(path) { db -> db.write { it.importEdition(singleChapterEdition("Other", "local/Other")) } }
+        keepAway(path, "kept", "Kept elsewhere")
+        rawExecute(
+            path,
+            "UPDATE local_file_binding SET edition_id = NULL, chapter_id = 'ch-kept' WHERE access_reference = 'local/Other'",
+        )
+        val before = snapshot(path)
+
+        withLibrary(path) { db ->
+            assertFailsWith<ImportedFilesConflictException> {
+                db.write { writer ->
+                    try {
+                        writer.importEdition(singleChapterEdition("Other", "local/Other"))
+                    } catch (_: ImportedFilesConflictException) {
+                        // Caught here, but the write must store nothing.
+                    }
+                    runCatching { writer.createCategory("Inserted") }
+                }
+            }
+        }
+
+        assertEquals(before, snapshot(path))
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
     fun theWriterRefusesATitleFromABackupWhoseChapterFileIsBound() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(singleChapterEdition("Other", "local/Other")) } }
         keepAway(path, "kept", "Kept elsewhere")

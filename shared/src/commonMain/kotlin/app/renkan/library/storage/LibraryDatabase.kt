@@ -85,12 +85,20 @@ interface LibraryWriter : LibraryReader {
     /**
      * Like [importEdition] after checking what the caller compared: for each chapter's file
      * reference, [expectedRevisions] holds the current revision of the chapter it was bound to, or
-     * null when it was not bound. It must name every chapter of [edition].
+     * null when it was not bound. It must name every chapter of [edition]. [excluded] names the
+     * references the import leaves out of a folder or the folder no longer lists, which are checked
+     * like the others although nothing is imported at them.
      *
      * @throws LibraryStaleStateException when a file is now bound differently or its chapter has
      *   another current revision.
+     * @throws ImportedFilesConflictException when one of the references, [excluded] included, is
+     *   bound to a title that came from a backup.
      */
-    fun importEdition(edition: LocalEditionImport, expectedRevisions: Map<String, ManifestRevisionId?>): EditionImportResult
+    fun importEdition(
+        edition: LocalEditionImport,
+        expectedRevisions: Map<String, ManifestRevisionId?>,
+        excluded: Collection<String> = emptyList(),
+    ): EditionImportResult
 
     /**
      * Applies [relink] and returns the chapter's current revision afterwards.
