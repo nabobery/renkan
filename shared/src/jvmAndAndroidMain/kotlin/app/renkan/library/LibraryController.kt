@@ -78,7 +78,6 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
-import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -124,7 +123,7 @@ import kotlin.time.Clock
  * whose pages changed.
  */
 class LibraryController internal constructor(
-    databasePath: String,
+    internal val databasePath: String,
     private val documents: LocalDocuments,
     private val picker: ChapterPicker,
     private val grants: GrantStore,
@@ -134,6 +133,7 @@ class LibraryController internal constructor(
     private val reading: PageReading? = null,
     private val remoteChapters: RemoteChapters? = null,
     private val beforeReading: () -> suspend () -> Unit = { {} },
+    open: suspend (String) -> LibraryDatabase = { LibraryDatabase.open(it) },
 ) : LocalLibrary {
 
     constructor(
@@ -147,10 +147,15 @@ class LibraryController internal constructor(
         beforeReading: () -> suspend () -> Unit = { {} },
     ) : this(databasePath, documents, picker, grants, scope, LocalChapterIndexer(), {}, reading, remoteChapters, beforeReading)
 
-    private val mutableState = MutableStateFlow(LibraryState(readsSources = reading != null && remoteChapters != null))
-    override val state: StateFlow<LibraryState> = mutableState.asStateFlow()
+    private val mutableState = LibraryPublications(LibraryState(readsSources = reading != null && remoteChapters != null))
+    override val state: StateFlow<LibraryState> = mutableState
+    internal val restoreLifetime get() = mutableState.publications.value.restoreLifetime
 
-    private val database = scope.async(Dispatchers.IO) { LibraryDatabase.open(databasePath) }
+    internal fun bindRestores() {
+        mutableState.startRestoreLifetime { it }
+    }
+
+    private val database = scope.async(Dispatchers.IO) { open(databasePath) }
     private val serial = Mutex()
 
     /**
@@ -173,6 +178,12 @@ class LibraryController internal constructor(
      * [LibraryState.savingEditionChange] is true. Guarded by [admission].
      */
     private var admitted = 0
+
+    /** Set when closing reaches the database, after which no [RestoreListing.write] is accepted. Guarded by [admission]. */
+    private var restoreWritesClosed = false
+
+    /** Completes when the accepted [RestoreListing.write] ends, which closing waits for. Guarded by [admission]. */
+    private var activeRestoreWrite: CompletableDeferred<Unit>? = null
     @Volatile
     private var running: Job? = null
 
@@ -447,7 +458,7 @@ class LibraryController internal constructor(
 
     private fun privacyEdit(write: (LibraryWriter) -> Unit) = edit { db ->
         listing.withLock {
-            mutableState.update { it.staleListing() }
+            mutableState.update { it.staleListing(updatingPrivacy = true) }
             db.write(write)
         }
         null
@@ -778,9 +789,47 @@ class LibraryController internal constructor(
     }
 
     /** Shows what was stored from a source, with [notice] about it, and tells the open chapter. */
-    internal suspend fun showStored(notice: String?) {
-        publishListing(notice?.let(::Outcome))
+    internal suspend fun showStored(notice: String?): Long? {
+        val version = publishListing(notice?.let(::Outcome))
         checkOpenSession(relinked = null)
+        return version
+    }
+
+    /** Held through disposal of the decoded input and mapped rows, before any waiting relist. */
+    internal inner class RestoreListing {
+        suspend fun invalidate() {
+            listing.lock(this)
+            mutableState.startRestoreLifetime { it.staleListing(updatingRestore = true) }
+        }
+
+        suspend fun <T> write(
+            version: Long,
+            probe: suspend () -> Unit,
+            promote: () -> Boolean,
+            apply: suspend () -> T,
+        ): T? {
+            listing.lock(this)
+            probe()
+            val written = synchronized(admission) {
+                val state = mutableState.value
+                val accepted = !restoreWritesClosed && state.loaded && state.categoriesCurrent && state.listingVersion == version &&
+                    state.canStartAction && promote()
+                if (accepted) CompletableDeferred<Unit>().also { activeRestoreWrite = it } else null
+            } ?: return null
+            return withContext(NonCancellable) {
+                try {
+                    mutableState.startRestoreLifetime { it.staleListing(updatingRestore = true) }
+                    apply()
+                } finally {
+                    synchronized(admission) { if (activeRestoreWrite === written) activeRestoreWrite = null }
+                    written.complete(Unit)
+                }
+            }
+        }
+
+        fun release() {
+            if (listing.holdsLock(this)) listing.unlock(this)
+        }
     }
 
     /**
@@ -793,9 +842,10 @@ class LibraryController internal constructor(
      * Starts closing the library on its own scope, the first time it is called, and returns that
      * closing. From then on no chapter opens. Closing waits for every chapter to close, including
      * one whose closing started just before, so its last settled place is saved before the library
-     * closes, and for every change to the library's organization asked for before it started. Later
-     * calls return the same job, so an application can quit once it completes without waiting on
-     * its interface thread or closing twice.
+     * closes, and for every change to the library's organization asked for before it started. Before
+     * closing the database it stops accepting restore writes and waits for the one already accepted,
+     * if any, to end. Later calls return the same job, so an application can quit once it completes
+     * without waiting on its interface thread or closing twice.
      */
     @OptIn(DelicateCoroutinesApi::class)
     fun closeInBackground(): Job = synchronized(sessions) {
@@ -806,6 +856,10 @@ class LibraryController internal constructor(
                 running?.cancelAndJoin()
                 edits.close()
                 editor.join()
+                synchronized(admission) {
+                    restoreWritesClosed = true
+                    activeRestoreWrite
+                }?.await()
                 serial.withLock {
                     if (database.isCompleted && !database.isCancelled) runCatching { database.await().close() }
                     database.cancel()
@@ -968,14 +1022,14 @@ class LibraryController internal constructor(
      * showing hold [listing] together, so what is shown never goes back to an earlier read. When the
      * library cannot be read, imported titles are withheld.
      */
-    private suspend fun publishListing(outcome: Outcome? = null, duringAction: Boolean = false) {
+    private suspend fun publishListing(outcome: Outcome? = null, duringAction: Boolean = false): Long? {
         val db = try {
             database.await()
         } catch (_: Exception) {
             outcome?.let { shown -> mutableState.update { it.showing(shown, duringAction || it.activity != null) } }
-            return
+            return null
         }
-        listing.withLock {
+        return listing.withLock {
             val listed = try {
                 val unlisted = mutableState.value.unlisted?.id
                 db.read { reader -> reader.listing(unlisted) }
@@ -987,6 +1041,7 @@ class LibraryController internal constructor(
                 val shown = outcome?.let { updated.showing(it, duringAction || updated.activity != null) } ?: updated
                 shown.copy(loaded = true)
             }
+            if (listed == null) null else mutableState.value.listingVersion
         }
     }
 
@@ -1020,8 +1075,10 @@ class LibraryController internal constructor(
         }
     }
 
-    private fun LibraryState.staleListing() = copy(
+    private fun LibraryState.staleListing(updatingPrivacy: Boolean = false, updatingRestore: Boolean = false) = copy(
         categoriesCurrent = false,
+        updatingPrivacy = updatingPrivacy,
+        updatingRestore = updatingRestore,
         listingVersion = listingVersion + 1,
         editions = editions.filter { it.importedFrom == null },
         removed = removed.filter { it.importedFrom == null },
@@ -1035,6 +1092,8 @@ class LibraryController internal constructor(
         unlisted = listed.unlisted?.withAvailability(),
         categories = listed.categories,
         categoriesCurrent = true,
+        updatingPrivacy = false,
+        updatingRestore = false,
         history = listed.history,
         outside = listed.outside,
         listingVersion = listingVersion + 1,

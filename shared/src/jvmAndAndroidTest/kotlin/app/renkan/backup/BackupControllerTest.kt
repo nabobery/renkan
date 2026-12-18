@@ -81,6 +81,23 @@ class BackupControllerTest {
     private val unclear = proto { series(1, "a") { text(3, "One"); varint(106, 5) } }
 
     @Test
+    fun changingOnlyTheGzipTimestampBetweenPassesIsRefused() = runBlocking<Unit> {
+        val bytes = gzip(unclear)
+        val backups = controller(file(bytes, reported = null))
+        backups.choose()
+        backups.await<BackupState.AppNeeded>()
+        val changed = bytes.copyOf()
+        changed[4] = (changed[4].toInt() xor 1).toByte()
+        assertTrue(java.util.zip.GZIPInputStream(changed.inputStream()).use { it.readBytes() }.contentEquals(unclear))
+        Files.write(directory.listDirectoryEntries().single(), changed)
+        backups.readAs(AndroidBackupApp.Komikku)
+        val result = withTimeout(10_000) { backups.state.first { it is BackupState.Shown || it is BackupState.Idle } }
+        assertTrue(result is BackupState.Idle && result.problem == PreviewProblem.Incomplete)
+        backups.end()
+        assertNothingKept()
+    }
+
+    @Test
     fun searchesRequireOptInForEachNewFile() = runBlocking<Unit> {
         val bytes = proto { generatedSearch() }
         val backups = controller(file(bytes), file(bytes))

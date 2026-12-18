@@ -45,11 +45,14 @@ internal sealed class SearchDecision(val omission: Omission?) {
 internal val searchTupleOrder = compareBy<ValidatedSearch> { it.sourceKey }.thenBy { it.sourceWritten }
     .thenBy { it.name }.thenBy { it.query }.thenBy { it.filters }
 
-internal fun validateSavedSearches(snapshot: ImportSnapshot, limits: BackupLimits, ensureActive: () -> Unit): List<SearchDecision> {
+internal fun validateSavedSearches(snapshot: ImportSnapshot, limits: BackupLimits, ensureActive: () -> Unit) =
+    validateSavedSearches(snapshot, RecordBudget(limits.maxRecords, ensureActive))
+
+internal fun validateSavedSearches(snapshot: ImportSnapshot, budget: RecordBudget): List<SearchDecision> {
+    val ensureActive = budget.ensureActive
     val searches = snapshot.savedSearches
     if (searches.isEmpty()) return emptyList()
     if (snapshot.hasEarlyRecords || snapshot.app != AndroidBackupApp.Komikku) return List(searches.size) { SearchDecision.Unsupported }
-    val budget = RecordBudget(limits.maxRecords, ensureActive)
     val decisions = searches.mapTo(ArrayList(searches.size)) {
         ensureActive()
         ValidatedSearch.check(it, budget)

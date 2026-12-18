@@ -44,7 +44,8 @@ internal class DocumentInput(private val input: BackupInput, private val maxByte
 
 /** Counts what a document holds against the record limit, each use of a shared object included. */
 internal class RecordBudget(private val limit: Int, val ensureActive: () -> Unit) {
-    private var records = 0
+    var records = 0
+        private set
 
     fun add(count: Int = 1) {
         ensureActive()

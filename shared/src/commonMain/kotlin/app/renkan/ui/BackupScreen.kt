@@ -68,19 +68,42 @@ import app.renkan.backup.PreviewGroup
 import app.renkan.backup.PreviewProblem
 import app.renkan.backup.PreviewStep
 import app.renkan.backup.RecordCount
+import app.renkan.backup.RestoreActions
+import app.renkan.backup.RestoreFrame
+import app.renkan.backup.RestoreStatus
+import app.renkan.backup.RestoreStep
+import app.renkan.backup.RestoreVisit
+import app.renkan.backup.RestoreWindow
 import app.renkan.backup.TitlePage
 import app.renkan.backup.TitleRow
+import app.renkan.library.LocalLibrary
 
-/** Chooses a backup file and shows what it holds. It offers no way to import it. */
 @Composable
-internal fun BackupScreen(backups: BackupPreviews, onBack: () -> Unit, modifier: Modifier = Modifier, isLeaving: () -> Boolean = { false }) {
-    val shown = backups.state.collectAsState().value
-    val state = if (isLeaving()) BackupState.Working(PreviewStep.Closing) else shown
+internal fun BackupScreen(
+    backups: BackupPreviews,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+    isLeaving: () -> Boolean = { false },
+    library: LocalLibrary? = null,
+    visit: RestoreVisit? = null,
+) {
+    val window = backups as? RestoreWindow
+    val frame = window?.frame?.collectAsState()?.value
+    val result = window?.status?.collectAsState()?.value
+    val actions = remember(backups, frame, visit) { if (frame == null) backups else checkNotNull(visit).actions(frame) }
+    val shown = frame?.state ?: backups.state.collectAsState().value
+    val listing = library?.state?.collectAsState()?.value
+    val state = when {
+        isLeaving() -> BackupState.Working(PreviewStep.Closing)
+        frame?.listingVersion != null && listing != null &&
+            (!listing.categoriesCurrent || listing.listingVersion != frame.listingVersion) -> BackupState.Working(PreviewStep.Reading)
+        else -> shown
+    }
     var focusedResult by rememberSaveable { mutableStateOf<Int?>(null) }
     LaunchedEffect(state is BackupState.Shown) { if (state !is BackupState.Shown) focusedResult = null }
     Scaffold(
         modifier = modifier,
-        topBar = { RepositoryTopBar("Check a backup", "Back to library", onBack, notice = null, onDismissNotice = {}) },
+        topBar = { key(frame) { RepositoryTopBar("Check a backup", "Back to library", onBack, notice = null, onDismissNotice = {}) } },
         contentWindowInsets = WindowInsets.safeDrawing,
     ) { innerPadding ->
         BoxWithConstraints(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding)) {
@@ -95,7 +118,7 @@ internal fun BackupScreen(backups: BackupPreviews, onBack: () -> Unit, modifier:
                         CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.size(12.dp))
                     }
-                    Text(state.status(), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    Text(if (result == RestoreStatus.Finishing) "Finishing import…" else state.status(), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 }
                 LazyColumn(
                     Modifier.weight(1f).fillMaxWidth(),
@@ -103,11 +126,28 @@ internal fun BackupScreen(backups: BackupPreviews, onBack: () -> Unit, modifier:
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    item {
+                    if (visit != null && frame != null && result != null) {
+                        if (listing != null && listing.loaded && listing.writable && !listing.categoriesCurrent && !listing.updatingPrivacy &&
+                            !listing.updatingRestore && result != RestoreStatus.Finishing
+                        ) {
+                            val version = listing.listingVersion
+                            item {
+                                Column(Modifier.repositoryContent()) {
+                                    Line("The library display is out of date. Refreshing only reads the library.")
+                                    TextButton(onClick = { visit.refresh(version) }) { Text("Refresh library") }
+                                }
+                            }
+                        }
+                        receipt(result, visit)
+                        if (result == RestoreStatus.Finishing || result == RestoreStatus.Unknown) return@LazyColumn
+                    } else item {
                         Explanation("Renkan reads the file you choose and shows what it holds. It imports nothing, and neither the file nor your library changes.")
                     }
-                    item { Choices(state, backups, choose = { if (!isLeaving()) backups.choose() }) }
-                    if (state is BackupState.Shown) preview(state, backups, needsFocus = { focusedResult != state.result }, onFocused = { focusedResult = state.result })
+                    item { key(frame) { Choices(state, actions, choose = { if (!isLeaving()) actions.choose() }) } }
+                    if (state is BackupState.Shown) {
+                        if (frame != null && actions is RestoreActions) item { key(frame) { Review(frame, actions, state.preview) } }
+                        preview(state, actions, needsFocus = { focusedResult != state.result }, onFocused = { focusedResult = state.result })
+                    }
                 }
             }
         }
@@ -130,13 +170,62 @@ private fun Choices(state: BackupState, backups: BackupPreviews, choose: () -> U
     }
 }
 
+@Composable
+private fun Review(frame: RestoreFrame, actions: RestoreActions, preview: BackupPreview) {
+    when {
+        frame.step == RestoreStep.Preparing -> TextButton(onClick = actions::close) { Text("Cancel preparation") }
+        frame.step == RestoreStep.Checking -> Line("Checking your selection…")
+        frame.step == RestoreStep.Confirm -> Column(Modifier.repositoryContent()) {
+            Heading("First import")
+            Line("Selected groups · " + preview.selection.groups.joinToString { it.label() })
+            Line("Only the selected records shown below will be kept. Pages are not included. Titles stay disconnected and saved searches stay inactive.")
+            Line("Keep the original backup. A partial import cannot be completed by merging another file.")
+            Button(onClick = actions::confirm) { Text("Confirm import") }
+        }
+        !preview.evidence.isSizeKnown && preview.evidence.encoding != BackupEncoding.VerifiedGzip ->
+            Line("The file may be incomplete. Choose a fresh gzip backup to import.")
+        frame.canReview -> Button(onClick = actions::review) { Text("Review import") }
+        frame.step == RestoreStep.Refused -> Line("Import needs a fresh library. Check the library and try again.")
+    }
+}
+
+private fun String.words() = replace(Regex("([a-z])([A-Z])"), "$1 $2").lowercase()
+
+private fun LazyListScope.receipt(result: RestoreStatus, visit: RestoreVisit) {
+    when (result) {
+        RestoreStatus.Empty, RestoreStatus.Finishing -> Unit
+        RestoreStatus.Loading -> item { Line("Checking the last import…") }
+        RestoreStatus.NotApplied -> item { Line("The import was not applied. Choose the file again to start over.") }
+        RestoreStatus.Conflict -> item { Line("The recorded import does not match. No further import will run.") }
+        RestoreStatus.Unavailable -> item { Line("The library could not be opened. Reopen it to check the last import.") }
+        RestoreStatus.Unknown -> item {
+            Column {
+                Line("The import result could not be read. Checking again only reads the result.")
+                Button(onClick = visit::checkAgain) { Text("Check again") }
+                Line("Until it can be read, Renkan can't tell whether the import was applied, and no new import can start. If this keeps failing, close Renkan completely and open it again, then check here.")
+            }
+        }
+        is RestoreStatus.Imported -> item {
+            Column(Modifier.repositoryContent()) {
+                Heading("Last import · ${result.at}")
+                Line("Selected groups · " + result.groups.joinToString { it.name.words() })
+                if (result.discrepancy) Line("Recorded totals differ from the preview. These are the recorded totals.")
+                result.counts.forEach { (record, counts) ->
+                    Line(record.name.words().replaceFirstChar { it.uppercase() } + " · " +
+                        counts.entries.joinToString { (reason, count) -> "$count ${reason.name.words()}" })
+                }
+            }
+        }
+    }
+}
+
 private fun LazyListScope.preview(shown: BackupState.Shown, backups: BackupPreviews, needsFocus: () -> Boolean, onFocused: () -> Unit) {
     val preview = shown.preview
     item(key = "file") { ResultHeading("What the file holds", needsFocus, onFocused) }
 
     item { Heading("What to include") }
     items(preview.groups, key = { it.group.name }) { row ->
-        key(shown.result, row.group) {
+        key(shown.result, row.group, backups) {
             GroupRow(row, row.group in preview.selection.groups) { selected -> backups.select(shown.result, row.group, selected) }
         }
     }
@@ -181,10 +270,10 @@ private fun LazyListScope.preview(shown: BackupState.Shown, backups: BackupPrevi
             item { Line("Not used by the app the file was read for: " + preview.unusedFields.joinToString { "${it.group.label()} field ${it.field} (${it.count})" } + ".") }
         }
     }
-    titles(preview, backups)
+    titles(shown.result, preview, backups)
 }
 
-private fun LazyListScope.titles(preview: BackupPreview, backups: BackupPreviews) {
+private fun LazyListScope.titles(result: Int, preview: BackupPreview, backups: BackupPreviews) {
     val page = preview.titles
     item {
         val first = page.index * TitlePage.ROWS + 1
@@ -197,10 +286,13 @@ private fun LazyListScope.titles(preview: BackupPreview, backups: BackupPreviews
     )
     if (unlisted.isNotEmpty()) item { Line("Not listed: ${unlisted.joinToString()}.") }
     if (page.visible > TitlePage.ROWS) {
-        item {
-            Row(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = { backups.showPage(page.index - 1) }, enabled = page.index > 0) { Text("Previous titles") }
-                TextButton(onClick = { backups.showPage(page.index + 1) }, enabled = (page.index + 1) * TitlePage.ROWS < page.visible) { Text("Next titles") }
+        item(key = "title pages") {
+            // Not by the actions, which each page replaces, so the button pressed keeps the keyboard focus.
+            key(result) {
+                Row(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    TextButton(onClick = { backups.showPage(page.index - 1) }, enabled = page.index > 0) { Text("Previous titles") }
+                    TextButton(onClick = { backups.showPage(page.index + 1) }, enabled = (page.index + 1) * TitlePage.ROWS < page.visible) { Text("Next titles") }
+                }
             }
         }
     }

@@ -43,6 +43,7 @@ internal class BackupContents(
     val unlistedSources: Int,
     val searches: List<SearchDecision>,
     val unnamedReferences: Int,
+    val searchWork: Int,
 ) {
     fun sourceLabels(needed: Set<String>, ensureActive: () -> Unit): Map<String, String> = buildMap {
         snapshot.sources.forEach { item ->
@@ -97,9 +98,10 @@ internal suspend fun androidContents(decoded: BackupDecoding.Decoded, isSizeKnow
         return key is ImportedSourceKey.Numbered && !key.isLocalFiles && sources.nameOf(snapshot, key) == null
     }
     val unnamedReferences = snapshot.series.count { unnamed(it.key.source) } + snapshot.savedSearches.count { unnamed(it.source.value) }
+    val budget = RecordBudget(limits.maxRecords, ensureActive)
     return BackupContents(
         snapshot, limits, decoded.report, BackupEvidence(decoded.encoding, isSizeKnown), exclusions, titles, listed, members,
-        repeatedAssignments, sources, named - used.size, validateSavedSearches(snapshot, limits, ensureActive), unnamedReferences,
+        repeatedAssignments, sources, named - used.size, validateSavedSearches(snapshot, budget), unnamedReferences, budget.records,
     )
 }
 

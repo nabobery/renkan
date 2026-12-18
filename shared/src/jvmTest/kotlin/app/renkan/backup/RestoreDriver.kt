@@ -1,0 +1,54 @@
+package app.renkan.backup
+
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteDriver
+import androidx.sqlite.SQLiteStatement
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import java.io.IOException
+
+internal class RestoreDriver : SQLiteDriver {
+    @Volatile var beforeBegin: () -> Unit = {}
+    @Volatile var beforeReceipt: () -> Unit = {}
+    @Volatile var beforeCommit: () -> Unit = {}
+    @Volatile var afterCommit: () -> Unit = {}
+    @Volatile var beforeListing: () -> Unit = {}
+    @Volatile var changeTime = false
+    @Volatile var refuseRollback = false
+    @Volatile var refuseReceipt = false
+    @Volatile var writes = 0
+    private var writing = false
+
+    override fun open(fileName: String): SQLiteConnection {
+        val db = BundledSQLiteDriver().open(fileName)
+        return object : SQLiteConnection by db {
+            override fun prepare(sql: String): SQLiteStatement {
+                if (sql.startsWith("BEGIN")) beforeBegin()
+                if (writing && changeTime && sql.contains("FROM import_receipt r")) {
+                    db.prepare("UPDATE import_receipt SET applied_at = applied_at + 1").use { it.step() }
+                }
+                if (sql.contains("FROM import_receipt r")) {
+                    beforeReceipt()
+                    if (refuseReceipt) throw IOException()
+                }
+                if (sql.contains("FROM series s JOIN edition e")) beforeListing()
+                if (sql.startsWith("INSERT INTO import_collection")) {
+                    writing = true
+                    writes++
+                }
+                if (sql == "ROLLBACK" && writing) {
+                    if (refuseRollback) throw IOException()
+                    writing = false
+                }
+                if (!writing || sql != "COMMIT") return db.prepare(sql)
+                beforeCommit()
+                val statement = db.prepare(sql)
+                return object : SQLiteStatement by statement {
+                    override fun step(): Boolean = statement.step().also {
+                        writing = false
+                        afterCommit()
+                    }
+                }
+            }
+        }
+    }
+}
