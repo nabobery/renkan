@@ -51,7 +51,7 @@ internal fun ImportReceipt.status(discrepancy: Boolean = false) =
 
 internal suspend fun LibraryDatabase.recover(pending: ReviewedImport?): RestoreStatus = try {
     read { reader ->
-        if (pending == null) reader.imports.receipts().firstOrNull()?.status() ?: RestoreStatus.Empty
+        if (pending == null) reader.imports.latestReceipt()?.status() ?: RestoreStatus.Empty
         else reader.imports.receipt(pending.attempt.id)?.let(pending::result) ?: RestoreStatus.NotApplied
     }
 } catch (_: Exception) {

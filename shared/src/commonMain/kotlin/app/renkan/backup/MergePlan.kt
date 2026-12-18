@@ -59,10 +59,12 @@ internal typealias MergeCounts = Map<ImportRecord, Map<MergeOutcome, Int>>
 
 /** One change that a person can accept by itself. Positions are those in the file. */
 internal sealed interface MergeItem {
-    data class Title(val title: Int, val value: TitleValue) : MergeItem
-    data class Claim(val title: Int, val chapter: Int) : MergeItem
-    data class Bookmark(val title: Int, val chapter: Int) : MergeItem
-    data class History(val title: Int, val chapter: Int) : MergeItem
+    val title: Int
+
+    data class Title(override val title: Int, val value: TitleValue) : MergeItem
+    data class Claim(override val title: Int, val chapter: Int) : MergeItem
+    data class Bookmark(override val title: Int, val chapter: Int) : MergeItem
+    data class History(override val title: Int, val chapter: Int) : MergeItem
 }
 
 /** What to do with a category whose name the library already has, and may show. */
@@ -120,6 +122,8 @@ internal sealed class MergeEffect {
 
     /** [isShown] says whether a title that may be shown supplied [label]. */
     data class StoreSource(val source: String, val label: String?, val isShown: Boolean) : MergeEffect()
+
+    /** Lets a source that the collection has be called [label], which it has no other name than. */
     data class LabelSource(val source: String, val label: String) : MergeEffect()
     data class StoreCategory(val category: Int, val name: String, val isHidden: Boolean) : MergeEffect()
     data class ReuseCategory(val category: Int, val live: CategoryId) : MergeEffect()
@@ -156,12 +160,17 @@ internal enum class MergeResult {
     Changes,
 }
 
-/** Records that a person agrees to by their number, since nothing else of them may be shown. */
+/**
+ * Records that a person agrees to by their number, since nothing else of them may be shown. They follow the chosen
+ * groups but none of these agreements. [MergeChoices.changesHidden] covers [titles] and [filedInHidden], which have no title in common.
+ */
 internal data class HiddenCounts(
     val newCategories: Int,
-    /** Titles hidden here for which the file has something, when they can change at all. */
+    /** Titles hidden here that can change at all and for which the file has something of the chosen groups. */
     val titles: Int,
-    /** Titles that show now and that the file would hide. */
+    /** Titles not hidden here, new or showing now, that the file would file under a hidden category the library has. */
+    val filedInHidden: Int,
+    /** Titles that show now and that the file would hide, in whichever category. */
     val newlyHidden: Int,
 )
 
@@ -195,7 +204,6 @@ internal class MergePlan(val facts: MergeFacts, val choices: MergeChoices, priva
     private val parents: List<MergeOutcome?> = snapshot.series.indices.map(::parent)
 
     private val tally = HashMap<ImportRecord, HashMap<MergeOutcome, Int>>()
-    private val newlyHidden = HashSet<Int>()
 
     /** Titles whose membership in the other app is not what it was. No import changes it. */
     var membershipDifferences = 0
@@ -215,11 +223,7 @@ internal class MergePlan(val facts: MergeFacts, val choices: MergeChoices, priva
 
     val counts: MergeCounts = tally.mapValues { it.value.toMap() }
 
-    val hidden = HiddenCounts(
-        newCategories = if (!takesCategories) 0 else snapshot.categories.indices.count { isNewHidden(it) },
-        titles = snapshot.series.indices.count { position -> (facts.titles[position] as? TitleMatch.Open)?.let { position in facts.privateTitles && it.isProtected } == true },
-        newlyHidden = newlyHidden.size,
-    )
+    val hidden: HiddenCounts = hiddenCounts()
 
     val result: MergeResult = run {
         val chosen = counts.values.flatMap { it.keys } - setOf(MergeOutcome.NotSelected, MergeOutcome.Unsupported)
@@ -295,6 +299,50 @@ internal class MergePlan(val facts: MergeFacts, val choices: MergeChoices, priva
         val match = facts.categories[position] ?: return false
         return snapshot.categories[position].isHidden.value && position !in exclusions.clashingCategories && match.isNew
     }
+
+    private fun hiddenCounts(): HiddenCounts {
+        var titles = 0
+        var filed = 0
+        var newlyHidden = 0
+        for (position in snapshot.series.indices) {
+            ensureActive()
+            val match = facts.titles[position]
+            if (position in facts.incoming.excluded || position in facts.incoming.unclear || match is TitleMatch.Closed) continue
+            if (match == null && (!takesTitles || lacksReading(position))) continue
+            val open = match as? TitleMatch.Open
+            val hiding = if (takesCategories) hidingCategories(position, open) else emptyList()
+            val isFiled = hiding.any { targets[it] is Target.Known }
+            when {
+                open == null -> if (isFiled) filed++
+                open.isHidden -> if (open.isProtected && hasChosen(position) || hiding.any { lacksOrigin(open, targets[it]) }) titles++
+                hiding.isNotEmpty() -> {
+                    newlyHidden++
+                    if (isFiled) filed++
+                }
+            }
+        }
+        return HiddenCounts(if (takesCategories) snapshot.categories.indices.count(::isNewHidden) else 0, titles, filed, newlyHidden)
+    }
+
+    private fun hasChosen(title: Int): Boolean {
+        val counts = contents.titles[title]
+        return takesTitles || takesCategories && snapshot.series[title].categoryOrders.isNotEmpty() ||
+            takesReading && counts.usableReading > 0 || takesHistory && counts.usableHistory > 0
+    }
+
+    /** The hidden categories the file would add [title] to, whether or not that was agreed to. */
+    private fun hidingCategories(title: Int, match: TitleMatch.Open?): List<Int> =
+        snapshot.series[title].categoryOrders.indices.filter { contents.repeatedAssignments[title]?.contains(it) != true }
+            .mapNotNull { facts.incoming.categoryOf(snapshot.series[title].categoryOrders[it]) }
+            .filter { category ->
+                val target = targets[category]
+                if (target !is Target.Known) return@filter isNewHidden(category)
+                target.isHidden && (match == null || target.live !in match.undone && target.baseline !in match.baselines)
+            }
+
+    /** Whether the title is in the hidden category already and only the record that an import filed it there is missing. */
+    private fun lacksOrigin(match: TitleMatch.Open, target: Target) =
+        target is Target.Known && target.isHidden && target.live in match.categories && target.baseline !in match.baselines
 
     private fun categoryTargets(): List<Target> {
         val categories = snapshot.categories
@@ -392,16 +440,21 @@ internal class MergePlan(val facts: MergeFacts, val choices: MergeChoices, priva
     }
 
     private fun newTitle(position: Int): MergeOutcome? {
-        val counts = contents.titles[position]
-        val hasReading = takesReading && counts.usableReading > 0 || takesHistory && counts.usableHistory > 0
         val hiding = if (takesCategories) targetsOf(position).filter { it.isHidden } else emptyList()
         return when {
-            !snapshot.series[position].isInLibrary.value && !hasReading -> MergeOutcome.NoReadingSelected
+            lacksReading(position) -> MergeOutcome.NoReadingSelected
             !takesTitles -> MergeOutcome.NeedsTitle
             position !in facts.privateTitles || hiding.any { it is Target.New || choices.changesHidden } -> null
             hiding.isEmpty() -> MergeOutcome.NeedsCategories
             else -> MergeOutcome.NeedsChoice
         }
+    }
+
+    /** Whether the other app kept it only for its reading, and none of that was chosen. */
+    private fun lacksReading(position: Int): Boolean {
+        val counts = contents.titles[position]
+        val hasReading = takesReading && counts.usableReading > 0 || takesHistory && counts.usableHistory > 0
+        return !snapshot.series[position].isInLibrary.value && !hasReading
     }
 
     private fun isAccepted(item: MergeItem) = item in choices.items && isOffered(item)
@@ -518,11 +571,11 @@ internal class MergePlan(val facts: MergeFacts, val choices: MergeChoices, priva
             if (match != null && target is Target.Known && target.baseline in match.baselines) return@run parent ?: MergeOutcome.Unchanged
             val stored = when {
                 match == null -> parent ?: if (target is Target.Known && target.isHidden && !choices.changesHidden) MergeOutcome.NeedsChoice else MergeOutcome.Stored
-                target.isHidden && !match.isHidden -> {
-                    // Hiding the title is what would protect it, so that it isn't protected yet doesn't matter.
-                    newlyHidden.add(title)
+                // Hiding the title is what would protect it, so that it isn't protected yet doesn't matter.
+                target.isHidden && !match.isHidden ->
                     if (choices.hidesShownTitles && (target is Target.New || choices.changesHidden)) MergeOutcome.Stored else MergeOutcome.NeedsChoice
-                }
+                // The missing record is what would protect it. Nothing else of the title changes in the same import.
+                lacksOrigin(match, target) -> if (choices.changesHidden) MergeOutcome.Stored else MergeOutcome.NeedsChoice
                 parent != null -> parent
                 target.isHidden -> if (choices.changesHidden) MergeOutcome.Stored else MergeOutcome.NeedsChoice
                 else -> if (choices.filesExistingTitles) MergeOutcome.Stored else MergeOutcome.NeedsChoice
@@ -678,8 +731,8 @@ internal class MergePlan(val facts: MergeFacts, val choices: MergeChoices, priva
         for (source in needed) if (facts.sources[source] == null) effects.add(MergeEffect.StoreSource(source, labels[source], isShown = source in shown && source in labels))
         for (source in shown) {
             val stored = facts.sources[source] ?: continue
-            val label = labels[source]
-            if (stored.label == null && label != null) effects.add(MergeEffect.LabelSource(source, label))
+            val label = labels[source] ?: continue
+            if (stored.label == null || stored.label == label && stored.shownAs == null) effects.add(MergeEffect.LabelSource(source, label))
         }
     }
 

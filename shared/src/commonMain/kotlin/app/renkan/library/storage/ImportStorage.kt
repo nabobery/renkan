@@ -71,9 +71,25 @@ enum class ImportRecord(internal val code: String) {
     CustomDetails("custom_details"),
 }
 
-/** What happened to a record: [Stored], or why it was left out. */
+/** What happened to a record. A fresh import only has [Stored] and the reasons to leave one out. */
 enum class ImportOutcome(internal val code: String) {
     Stored("stored"),
+    Changed("changed"),
+    Unchanged("unchanged"),
+
+    /** The library's own values stayed although the file had others. */
+    KeptLocal("kept_local"),
+
+    /** Only a part of what the file said was accepted. */
+    Partial("partial"),
+
+    /** Files or a source lead to the title, so the import left all of it alone. */
+    Linked("linked"),
+    Removed("removed"),
+
+    /** The person left its source out. */
+    SourceExcluded("source_excluded"),
+
     /** The library has no place for it. */
     Unsupported("unsupported"),
     NotSelected("not_selected"),
@@ -96,7 +112,7 @@ typealias ImportCounts = Map<ImportRecord, Map<ImportOutcome, Int>>
 /**
  * What a person confirmed: [sha256] of the exact staged file bytes through EOF, including any gzip
  * framing, read by [adapterVersion] of the decoder as a backup of [app], or null when no app had to
- * be named, and [groups] as chosen.
+ * be named, and [groups] as chosen. [decisions] is null for a fresh import.
  */
 data class ImportAttempt(
     val id: ImportAttemptId,
@@ -106,10 +122,18 @@ data class ImportAttempt(
     val adapterVersion: Int,
     val app: String?,
     val groups: Set<ImportGroup>,
+    val decisions: MergeDecisionDigest? = null,
 ) {
     init {
         require(adapterVersion >= 1) { "An adapter version starts at 1." }
         if (app != null) requireIdentity(app, "An app")
+    }
+}
+
+/** What a merge was agreed to: [sha256] of every choice and proposed write, under [version] of the rules. */
+data class MergeDecisionDigest(val version: Int, val sha256: Sha256) {
+    init {
+        require(version >= 1) { "A merge version starts at 1." }
     }
 }
 
@@ -226,14 +250,33 @@ data class ImportedTitle(val editionId: EditionId, val collection: ImportCollect
 /** [hasActiveClaim] is false once the chapter's reading state was started over, and then for good. */
 data class ImportedChapter(val chapterId: ChapterId, val position: Int, val facts: ImportedChapterFacts, val hasActiveClaim: Boolean)
 
+data class ImportedCollection(val id: ImportCollectionId, val format: ImportFormat)
+
+data class ImportCommit(val sequence: Long, val collection: ImportCollectionId, val appliedAt: Instant)
+
 interface ImportReader {
     /** Whether nothing was ever added, imported, read from a source or put in a category here. Removed titles count as content. */
     fun isFresh(): Boolean
 
     fun receipt(id: ImportAttemptId): ImportReceipt?
 
-    /** The latest import first. */
+    /** The latest import first, by the order in which they were committed. */
     fun receipts(): List<ImportReceipt>
+
+    /** The last import that was committed, whatever its time says. */
+    fun latestReceipt(): ImportReceipt?
+
+    /** Up to [limit] collections. */
+    fun collections(limit: Int): List<ImportedCollection>
+
+    /** Up to [limit] imports after the one numbered [after], in the order in which they were committed. */
+    fun commits(after: Long, limit: Int): List<ImportCommit>
+
+    /**
+     * How many titles of [collection] are neither removed nor hidden, also those outside the library. Null when
+     * the titles and their categories are more than [maxRows] rows.
+     */
+    fun shownTitles(collection: ImportCollectionId, maxRows: Int): Int?
 
     /** Null for an edition that did not come from an import. */
     fun title(editionId: EditionId): ImportedTitle?

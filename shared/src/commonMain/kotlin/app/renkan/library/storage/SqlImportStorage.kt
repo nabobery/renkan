@@ -8,7 +8,6 @@ import app.renkan.backup.hasFreshContent
 import app.renkan.backup.safeName
 import app.renkan.backup.searchTupleOrder
 import kotlin.time.Instant
-import kotlin.uuid.Uuid
 
 /**
  * Whether edition `e` is in the library or was removed from it. One that was only read from a source, or
@@ -19,9 +18,6 @@ internal const val EDITION_ADDED =
     (NOT EXISTS (SELECT 1 FROM remote_edition WHERE edition_id = e.id AND added = 0)
         AND NOT EXISTS (SELECT 1 FROM imported_edition WHERE edition_id = e.id AND added = 0))
     """
-
-private const val GENRE = "genre"
-private const val EXCLUDED_TRANSLATOR = "excluded_translator"
 
 /** Reads what was imported within a transaction. [requireActive] throws once the transaction has ended. */
 internal open class SqlImportReader(private val connection: SQLiteConnection, private val requireActive: () -> Unit) : ImportReader {
@@ -35,12 +31,54 @@ internal open class SqlImportReader(private val connection: SQLiteConnection, pr
 
     override fun receipt(id: ImportAttemptId): ImportReceipt? = receipts("WHERE r.attempt_id = ?", id.value).singleOrNull()
 
-    override fun receipts(): List<ImportReceipt> = receipts("ORDER BY r.applied_at DESC, r.rowid DESC")
+    override fun receipts(): List<ImportReceipt> = receipts("JOIN import_commit o ON o.attempt_id = r.attempt_id ORDER BY o.sequence DESC")
+
+    override fun latestReceipt(): ImportReceipt? =
+        receipts("WHERE r.attempt_id = (SELECT attempt_id FROM import_commit ORDER BY sequence DESC LIMIT 1)").singleOrNull()
+
+    override fun collections(limit: Int): List<ImportedCollection> {
+        require(limit >= 0)
+        return list("SELECT id, format FROM import_collection ORDER BY rowid LIMIT ?", limit) { ImportedCollection(ImportCollectionId(it.getText(0)), format(it.getText(1))) }
+    }
+
+    override fun commits(after: Long, limit: Int): List<ImportCommit> {
+        require(limit >= 0)
+        return list(
+            """
+            SELECT o.sequence, r.collection_id, r.applied_at FROM import_commit o CROSS JOIN import_receipt r ON r.attempt_id = o.attempt_id
+            WHERE o.sequence > ? ORDER BY o.sequence LIMIT ?
+            """,
+            after, limit,
+        ) { ImportCommit(it.getLong(0), ImportCollectionId(it.getText(1)), Instant.fromEpochMilliseconds(it.getLong(2))) }
+    }
+
+    override fun shownTitles(collection: ImportCollectionId, maxRows: Int): Int? {
+        require(maxRows >= 0)
+        val rows = list(
+            """
+            SELECT count(*) FROM (
+                SELECT 1 FROM imported_edition i LEFT JOIN edition_category m ON m.edition_id = i.edition_id WHERE i.collection_id = ? LIMIT ?
+            )
+            """,
+            collection.value, maxRows + 1L,
+        ) { it.getLong(0) }.single()
+        if (rows > maxRows) return null
+        return list(
+            """
+            SELECT count(*) FROM imported_edition i CROSS JOIN edition e ON e.id = i.edition_id
+            WHERE i.collection_id = ? AND e.removed_at IS NULL
+                AND NOT EXISTS (SELECT 1 FROM edition_category m JOIN category k ON k.id = m.category_id WHERE m.edition_id = e.id AND k.hidden = 1)
+            """,
+            collection.value,
+        ) { it.getLong(0).toInt() }.single()
+    }
+
+    private fun format(code: String) = ImportFormat.entries.single { it.code == code }
 
     private fun receipts(condition: String, vararg arguments: Any?): List<ImportReceipt> =
         list(
             """
-            SELECT r.attempt_id, r.collection_id, c.format, r.content_sha256, r.adapter_version, r.app, r.applied_at
+            SELECT r.attempt_id, r.collection_id, c.format, r.content_sha256, r.adapter_version, r.app, r.applied_at, r.merge_version, r.decision_sha256
             FROM import_receipt r JOIN import_collection c ON c.id = r.collection_id $condition
             """,
             *arguments,
@@ -48,11 +86,12 @@ internal open class SqlImportReader(private val connection: SQLiteConnection, pr
             val attempt = ImportAttempt(
                 id = ImportAttemptId(row.getText(0)),
                 collection = ImportCollectionId(row.getText(1)),
-                format = ImportFormat.entries.single { it.code == row.getText(2) },
+                format = format(row.getText(2)),
                 sha256 = Sha256(row.getText(3)),
                 adapterVersion = row.getLong(4).toInt(),
                 app = row.textOrNull(5),
                 groups = groups(row.getText(0)),
+                decisions = if (row.isNull(7)) null else MergeDecisionDigest(row.getLong(7).toInt(), Sha256(row.getText(8))),
             )
             ImportReceipt(attempt, Instant.fromEpochMilliseconds(row.getLong(6)), counts(row.getText(0)))
         }
@@ -149,13 +188,14 @@ internal open class SqlImportReader(private val connection: SQLiteConnection, pr
 
 /** Uses [library] for what an import shares with every other write: category names, bookmarks and progress. */
 internal class SqlImportWriter(
-    connection: SQLiteConnection,
-    requireActive: () -> Unit,
+    private val connection: SQLiteConnection,
+    private val requireActive: () -> Unit,
     private val guard: WriteGuard,
     private val library: LibraryWriter,
 ) : SqlImportReader(connection, requireActive), ImportWriter {
 
     override fun restoreFresh(attempt: ImportAttempt, restore: FreshRestore, at: Instant): ImportReceipt = guard.run {
+        require(attempt.decisions == null) { "A fresh import has no merge decisions." }
         val applied = receipt(attempt.id)
         when {
             applied == null -> apply(attempt, restore, at)
@@ -170,19 +210,20 @@ internal class SqlImportWriter(
         val attempt = requested.copy(groups = requested.groups.toSet())
         val counts = restore.counts.mapValues { it.value.toMap() }
 
-        execute("INSERT INTO import_collection (id, format) VALUES (?, ?)", attempt.collection.value, attempt.format.code)
-        val stored = FreshImport(attempt, restore).store()
+        val rows = SqlImportRows(connection, requireActive, library, attempt.collection)
+        rows.storeCollection(attempt.format)
+        val stored = FreshImport(attempt, restore, rows).store()
         if (!hasFreshContent(stored[ImportRecord.Title] ?: 0, stored[ImportRecord.Nonmember] ?: 0, stored[ImportRecord.Category] ?: 0)) {
             throw NothingToImportException()
         }
         val confirmed = counts.mapValues { (_, outcomes) -> outcomes[ImportOutcome.Stored] ?: 0 }.filterValues { it != 0 }
         check(stored == confirmed) { "The import would store $stored instead of $confirmed." }
-        storeReceipt(attempt, counts, at)
+        rows.storeReceipt(attempt, counts, at)
         return checkNotNull(receipt(attempt.id))
     }
 
     /** The rows of one import, and how many there are of each kind. */
-    private inner class FreshImport(private val attempt: ImportAttempt, private val restore: FreshRestore) {
+    private inner class FreshImport(private val attempt: ImportAttempt, private val restore: FreshRestore, private val rows: SqlImportRows) {
         private val stored = HashMap<ImportRecord, Int>()
         private val knownSources = HashSet<String>()
         private val labels = restore.sourceLabels.toMap()
@@ -197,133 +238,61 @@ internal class SqlImportWriter(
             val categories = restore.categories.withIndex().sortedBy { it.value.order ?: 0 }.associate { it.index to store(it.value) }
             for (title in restore.titles) store(title, title.categories.map(categories::getValue))
             for (search in searches) storeSearch(search)
+            showLabels()
             return stored
         }
 
         private fun storeSource(key: String) {
-            if (!knownSources.add(key)) return
-            val label = labels[key]?.takeIf { it.safeName() }
-            execute("INSERT INTO imported_source (collection_id, source_key, label) VALUES (?, ?, ?)", attempt.collection.value, key, label)
+            if (knownSources.add(key)) rows.storeSource(key, labels[key]?.takeIf { it.safeName() }, isShown = false)
         }
+
+        /** Lets a label show once a title that shows has its source. A search or a hidden title is not enough. */
+        private fun showLabels() = execute(
+            """
+            UPDATE imported_source SET shown_label = label WHERE collection_id = ? AND label IS NOT NULL AND EXISTS (
+                SELECT 1 FROM imported_edition i WHERE i.collection_id = imported_source.collection_id AND i.source_key = imported_source.source_key
+                    AND NOT EXISTS (SELECT 1 FROM edition_category m JOIN category k ON k.id = m.category_id WHERE m.edition_id = i.edition_id AND k.hidden = 1)
+            )
+            """,
+            attempt.collection.value,
+        )
 
         private fun storeSearch(search: ValidatedSearch) {
             requireGroup(ImportGroup.SavedSearches)
             storeSource(search.sourceKey)
-            execute(
-                """
-                INSERT INTO imported_saved_search (id, collection_id, source_key, source_written, name, query, filters)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                newId(), attempt.collection.value, search.sourceKey, search.sourceWritten.toLong(), search.name, search.query, search.filters,
-            )
+            rows.storeSearch(search)
             count(ImportRecord.SavedSearch)
         }
 
-        private fun store(category: ImportedCategoryFacts): StoredCategory {
-            val isHidden = category.isHidden == true
-            val live = try {
-                library.createCategory(category.name)
-            } catch (_: CategoryNameTakenException) {
-                // Its message has the name, which nothing about an import may repeat.
-                error("The library can't tell two categories of the import apart.")
-            }
-            if (isHidden) library.setCategoryHidden(live, true)
-            val id = newId()
-            execute(
-                """
-                INSERT INTO imported_category (id, collection_id, category_id, name, source_order, source_category_id, flags, hidden)
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                id, attempt.collection.value, live.value, category.name, category.order, category.id, category.flags, category.isHidden.toLong(),
-            )
-            count(ImportRecord.Category)
-            return StoredCategory(id, live, isHidden)
-        }
+        private fun store(category: ImportedCategoryFacts): StoredCategory = rows.createCategory(category, category.name).also { count(ImportRecord.Category) }
 
         private fun store(title: TitleRestore, categories: List<StoredCategory>) {
             requireGroup(ImportGroup.Titles)
             check(!title.mustStayHidden || categories.any { it.isHidden }) { "A title hidden in the other app would be shown." }
-            val facts = title.facts
-            storeSource(facts.sourceKey)
-            val seriesId = newId()
-            val editionId = newId()
-            execute("INSERT INTO series (id, title) VALUES (?, ?)", seriesId, title.shownTitle)
-            execute("INSERT INTO edition (id, series_id) VALUES (?, ?)", editionId, seriesId)
-            execute(
-                """
-                INSERT INTO imported_edition (
-                    edition_id, collection_id, source_key, series_key, added, in_library, title, artist, author, description, status, notes,
-                    added_at_ms, membership_changed_at_s, changed_at_s, legacy_viewer, viewer_flags, chapter_flags, update_strategy, has_details
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                """,
-                editionId, attempt.collection.value, facts.sourceKey, facts.seriesKey, title.added.toLong(), facts.isInLibrary.toLong(),
-                facts.title, facts.artist, facts.author, facts.description, facts.status, facts.notes,
-                facts.addedAtMilliseconds, facts.membershipChangedAtSeconds, facts.changedAtSeconds,
-                facts.legacyViewer, facts.viewerFlags, facts.chapterFlags, facts.updateStrategy, facts.hasDetails.toLong(),
-            )
+            storeSource(title.facts.sourceKey)
+            val edition = rows.storeTitle(title.facts, title.shownTitle, title.added)
             count(if (title.added) ImportRecord.Title else ImportRecord.Nonmember)
-            storeTexts(editionId, GENRE, facts.genres)
-            storeTexts(editionId, EXCLUDED_TRANSLATOR, facts.excludedTranslators)
             for (category in categories) {
-                // Not through setCategoryMembership, which refuses a title outside the library. This says who may see it.
-                execute("INSERT INTO edition_category (edition_id, category_id) VALUES (?, ?)", editionId, category.live.value)
-                execute(
-                    "INSERT INTO imported_edition_category (collection_id, edition_id, imported_category_id) VALUES (?, ?, ?)",
-                    attempt.collection.value, editionId, category.id,
-                )
+                rows.fileTitle(edition, category)
                 count(ImportRecord.Assignment)
             }
-            title.chapters.sortedByDescending { it.facts.order ?: 0 }.forEachIndexed { position, chapter -> store(editionId, position, chapter) }
+            title.chapters.sortedByDescending { it.facts.order ?: 0 }.forEachIndexed { position, chapter -> store(edition, position, chapter) }
         }
 
-        private fun storeTexts(editionId: String, kind: String, values: List<String>) = values.forEachIndexed { position, value ->
-            requireWholeText(value, "Text of a title")
-            execute("INSERT INTO imported_edition_text (edition_id, kind, position, value) VALUES (?, ?, ?, ?)", editionId, kind, position, value)
-        }
-
-        private fun store(editionId: String, position: Int, chapter: ChapterRestore) {
-            val facts = chapter.facts
-            val reading = facts.reading
-            val history = facts.history
+        private fun store(edition: EditionId, position: Int, chapter: ChapterRestore) {
+            val reading = chapter.facts.reading
             if (reading != null) requireGroup(ImportGroup.Reading)
-            if (history != null) requireGroup(ImportGroup.History)
-            val chapterId = newId()
-            execute("INSERT INTO chapter (id, edition_id, number, translation) VALUES (?, ?, ?, ?)", chapterId, editionId, chapter.shownNumber, chapter.shownTranslation)
-            execute(
-                """
-                INSERT INTO imported_chapter (
-                    chapter_id, edition_id, chapter_key, position, source_order, name, translation, number_bits, fetched_at_ms, uploaded_at_ms, changed_at_s,
-                    generation, read, bookmarked, last_page, read_at, read_duration_ms
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, ?, ?, ?, ?, ?)
-                """,
-                chapterId, editionId, facts.key, position, facts.order, facts.name, facts.translation, facts.number?.toRawBits(),
-                facts.fetchedAtMilliseconds, facts.uploadedAtMilliseconds, facts.changedAtSeconds,
-                reading?.isRead.toLong(), reading?.isBookmarked.toLong(), reading?.lastPage, history?.readAtMilliseconds, history?.durationMilliseconds,
-            )
+            if (chapter.facts.history != null) requireGroup(ImportGroup.History)
+            rows.storeChapter(edition, position, chapter)
             count(ImportRecord.Chapter)
-            val isBookmarked = reading?.isBookmarked == true
-            if (isBookmarked) library.setBookmark(ChapterId(chapterId), true)
-            if (isBookmarked || reading?.isClaim == true) count(ImportRecord.Reading)
-            if (history != null) count(ImportRecord.History)
+            if (reading?.isBookmarked == true || reading?.isClaim == true) count(ImportRecord.Reading)
+            if (chapter.facts.history != null) count(ImportRecord.History)
         }
 
         private fun requireGroup(group: ImportGroup) = require(group in attempt.groups) { "The import has records of $group, which was not chosen." }
 
         private fun count(record: ImportRecord) {
             stored[record] = (stored[record] ?: 0) + 1
-        }
-    }
-
-    private class StoredCategory(val id: String, val live: CategoryId, val isHidden: Boolean)
-
-    private fun storeReceipt(attempt: ImportAttempt, counts: ImportCounts, at: Instant) {
-        execute(
-            "INSERT INTO import_receipt (attempt_id, collection_id, content_sha256, adapter_version, app, applied_at) VALUES (?, ?, ?, ?, ?, ?)",
-            attempt.id.value, attempt.collection.value, attempt.sha256.hex, attempt.adapterVersion, attempt.app, at.toEpochMilliseconds(),
-        )
-        for (group in attempt.groups) execute("INSERT INTO import_receipt_group (attempt_id, name) VALUES (?, ?)", attempt.id.value, group.code)
-        for ((record, outcomes) in counts) for ((outcome, count) in outcomes) {
-            execute("INSERT INTO import_receipt_count (attempt_id, record, outcome, count) VALUES (?, ?, ?, ?)", attempt.id.value, record.code, outcome.code, count)
         }
     }
 
@@ -342,8 +311,4 @@ internal class SqlImportWriter(
     private fun execute(sql: String, vararg arguments: Any?) {
         list(sql, *arguments) {}
     }
-
-    private fun Boolean?.toLong(): Long? = this?.let { if (it) 1 else 0 }
-
-    private fun newId(): String = Uuid.random().toString()
 }

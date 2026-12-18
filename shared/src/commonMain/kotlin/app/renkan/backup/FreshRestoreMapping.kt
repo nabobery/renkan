@@ -22,7 +22,7 @@ internal fun BackupPreview.importGroups(): Set<ImportGroup> = buildSet {
     selection.groups.mapTo(this) { it.importGroup() }
 }
 
-private fun PreviewGroup.importGroup(): ImportGroup =
+internal fun PreviewGroup.importGroup(): ImportGroup =
     when (this) {
         PreviewGroup.Titles -> ImportGroup.Titles
         PreviewGroup.Categories -> ImportGroup.Categories
@@ -104,7 +104,7 @@ internal suspend fun freshRestoreOf(contents: BackupContents, preview: BackupPre
     val categories = snapshot.categories.mapIndexedNotNull { i, category ->
         active()
         if (!tally.take(ImportRecord.Category, decisions.category(i))) return@mapIndexedNotNull null
-        ImportedCategoryFacts(category.name, category.order.written(), category.id.written(), category.flags.written(), category.isHidden.written())
+        category.facts()
     }
     val orders = KeyIndex(categories, naturalOrder<Long>(), active) { it.order ?: 0L }
     val mapping = TitleMapping(decisions, categories, orders)
@@ -224,10 +224,33 @@ private class TitleMapping(
         val hidden = i in contents.exclusions.withheldSeries
         check(!hidden || assignments.any { categories[it].isHidden == true })
         val facts = series.facts(tally, active)
-        val shown = facts.title?.trim()?.takeIf { it.isNotEmpty() } ?: "Untitled"
-        return TitleRestore(facts, shown, added, hidden, assignments, chapters)
+        return TitleRestore(facts, facts.shownTitle, added, hidden, assignments, chapters)
     }
 }
+
+/** Records of the file as a library stores them, the same for a merge as for a fresh import. Positions are those in the file. */
+internal class IncomingValues(private val contents: BackupContents) {
+    private val snapshot = contents.snapshot
+
+    fun category(position: Int): ImportedCategoryFacts = snapshot.categories[position].facts()
+
+    fun title(position: Int): ImportedTitleFacts = snapshot.series[position].facts(null) {}
+
+    /** Without [takesReading] nothing the file says about reading it is kept. [history] is the position of its last-read record. */
+    fun chapter(title: Int, position: Int, takesReading: Boolean, history: Int?): ChapterRestore {
+        val series = snapshot.series[title]
+        return series.chapters[position].restore(Omission.NotSelected.takeUnless { takesReading }, history?.let(series.history::get), null)
+    }
+
+    fun search(position: Int): ValidatedSearch = (contents.searches[position] as SearchDecision.Accepted).facts
+}
+
+/** What the library calls a title with these facts. */
+internal val ImportedTitleFacts.shownTitle: String get() = title?.trim()?.takeIf { it.isNotEmpty() } ?: "Untitled"
+
+internal fun ImportedHistory.facts() = ImportedHistoryFacts(checkNotNull(lastReadAt.epochMilliseconds), durationMilliseconds.written())
+
+private fun ImportedCategory.facts() = ImportedCategoryFacts(name, order.written(), id.written(), flags.written(), isHidden.written())
 
 private fun String?.whole(kind: ImportRecord, tally: PositionalCounts?): String? {
     if (this == null || '\u0000' !in this) return this
@@ -285,7 +308,7 @@ private fun ImportedChapter.restore(omission: Omission?, last: ImportedHistory?,
         reading = if (omission == null && (isRead.isWritten || isBookmarked.isWritten || lastPage.isWritten)) {
             ImportedReadingFacts(isRead.written(), isBookmarked.written(), lastPage.written()?.index)
         } else null,
-        history = last?.let { ImportedHistoryFacts(checkNotNull(it.lastReadAt.epochMilliseconds), it.durationMilliseconds.written()) },
+        history = last?.facts(),
     )
     return ChapterRestore(facts, facts.number?.let(::chapterNumberText), facts.translation?.takeIf { it.isNotBlank() })
 }

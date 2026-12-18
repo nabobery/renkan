@@ -18,9 +18,9 @@ import app.renkan.library.storage.ImportedHistoryFacts
 import app.renkan.library.storage.ImportedTitleFacts
 import app.renkan.library.storage.MergeBudget
 import app.renkan.library.storage.MergeTooLargeException
-import app.renkan.library.storage.StoredChapter
 import app.renkan.library.storage.StoredLink
 import app.renkan.library.storage.StoredMatch
+import app.renkan.library.storage.StoredChapter
 import app.renkan.library.storage.StoredSearch
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -543,6 +543,43 @@ class MergePlanTest {
         assertEquals(none, kept({ varint(106, 1) }, { varint(11, 1) }))
         assertTrue(kept({}, { varint(11, 2) }) >= none + 100)
         assertTrue(kept({ text(108, "x") }, {}) >= none + 2 * translator.length)
+    }
+
+    @Test
+    fun shownSourcesAndTheOrderOfStoredChaptersAreClaimedToo() = decoding {
+        val many = 1000
+        suspend fun kept(library: FakeLibrary, limit: Long = amplyLimited.maxKeptBytes, fields: Fields): Long {
+            val budget = MergeBudget(amplyLimited.copy(maxKeptBytes = limit)) {}
+            IncomingRecords(komikku(fields), into()) {}.read(library, budget)
+            return budget.keptBytes
+        }
+        val titles = (1..many).associate { ("$it" to "s") to storedTitle("s").second }
+        val sources: Fields = { for (id in 1..many) series(id.toLong(), "s") }
+        val named = FakeLibrary(titles, labels = (1..many).associate { "$it" to "Site" })
+        val unnamed = kept(FakeLibrary(titles, labels = named.labels, permitted = emptySet()), fields = sources)
+        val all = kept(named, fields = sources)
+        assertTrue(all - unnamed >= (2L * "Site".length + 100) * many, "$unnamed, $all")
+        assertFailsWith<MergeTooLargeException> { kept(named, all - 1, sources) }
+
+        val stored = FakeLibrary(mapOf(storedTitle("s", *Array(many) { storedChapter("c$it", it) })))
+        // Nothing moves, since the new chapter comes after every stored one.
+        val none = kept(stored) { series(7, "s") { chapter("c999") } }
+        val placed = kept(stored) { series(7, "s") { chapter("c999"); chapter("new") } }
+        val unplaced = kept(stored) { series(7, "s") { chapter("new") } }
+        assertTrue(placed - maxOf(none, unplaced) >= 100L * many, "$none, $unplaced, $placed")
+    }
+
+    @Test
+    fun newChaptersDependOnWhichChaptersAreStoredAndWhere() = decoding {
+        val contents = komikku { series(7, "s") { chapter("a"); chapter("new") } }
+        suspend fun basis(vararg stored: StoredChapter, choices: MergeChoices = consenting(T)) = MergePlan(contents.compareWith(FakeLibrary(mapOf(storedTitle("s", *stored)))), choices).basis
+        val lists = listOf(
+            arrayOf(storedChapter("a", 0), storedChapter("y", 1)), arrayOf(storedChapter("a", 0), storedChapter("z", 1)), arrayOf(storedChapter("z", 0), storedChapter("a", 1)),
+            arrayOf(storedChapter("a", 0), storedChapter("y", 4)), arrayOf(storedChapter("a", 0)),
+            arrayOf(storedChapter("y", 0), storedChapter("a", 1)),
+        )
+        assertEquals(lists.size, lists.map { basis(*it) }.distinct().size)
+        assertEquals(1, lists.take(2).map { basis(*it, choices = consenting(R)) }.distinct().size)
     }
 
     @Test

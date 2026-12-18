@@ -341,6 +341,11 @@ class MergeCategoryTest {
         assertEquals(MergeResult.Unchanged, plan("Other", T).result)
         val hidden = MergePlan(contents.compareWith(library()), consenting(T))
         assertTrue(hidden.effects.isEmpty())
+        // A name that an older library kept without saying where it came from.
+        suspend fun unproven(label: String, vararg groups: PreviewGroup) =
+            MergePlan(contents.compareWith(FakeLibrary(mapOf(shownS), labels = mapOf("7" to label), permitted = emptySet())), consenting(*groups)).effects
+        assertEquals(listOf<MergeEffect>(MergeEffect.LabelSource("7", "Site")), unproven("Site", T))
+        for (effects in listOf(unproven("Other", T), unproven("Site", K, R, H, Q))) assertEquals(emptyList(), effects)
     }
 
     @Test

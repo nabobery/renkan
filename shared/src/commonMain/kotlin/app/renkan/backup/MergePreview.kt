@@ -45,7 +45,7 @@ internal fun mergePreviewOf(plan: MergePlan, page: Int, categoryPage: Int = 0): 
         val series = contents.snapshot.series[position]
         val match = facts.titles[position] as? TitleMatch.Open
         MergeRow(
-            position, (match?.shownTitle ?: series.title.value.takeUnless { '\u0000' in it }?.trim()?.ifEmpty { null })?.shortened(), contents.label(series.key.source),
+            position, (match?.shownTitle ?: series.title.value.takeUnless { '\u0000' in it }?.trim()?.ifEmpty { null })?.shortened(), facts.sourceName(position),
             isKnown = match != null, offered = TitleValue.entries.filterTo(LinkedHashSet()) { plan.isOffered(MergeItem.Title(position, it)) },
         )
     }
@@ -84,7 +84,7 @@ internal sealed interface ShownSource {
     data class Id(val id: String) : ShownSource
 }
 
-/** A stored label, with the exact text a title that may be shown once vouched for. Libraries up to schema 14 don't know it. */
+/** A stored label, with the exact text that a title that may be shown once vouched for. */
 internal data class LabelEvidence(val label: String?, val shownAs: String?) {
     override fun toString() = "LabelEvidence"
 }

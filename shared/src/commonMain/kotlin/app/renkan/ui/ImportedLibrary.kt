@@ -32,9 +32,9 @@ import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.CategoryImpact
+import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportedOrigin
 import app.renkan.library.storage.ListingPage
-import app.renkan.library.storage.OutsideTitle
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 
@@ -60,10 +60,10 @@ internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: ()
     var reveal by remember(library) { mutableStateOf(false) }
     var category by remember(library) { mutableStateOf<CategoryId?>(null) }
     var titlePage by remember(library) { mutableIntStateOf(0) }
-    var selected by remember(library) { mutableStateOf<OutsideTitle?>(null) }
+    var selected by remember(library) { mutableStateOf<EditionId?>(null) }
     var chapterPage by remember(library) { mutableIntStateOf(0) }
-    val title = selected
-    val back = { if (title != null) selected = null else close() }
+    val chosen = selected
+    val back = { if (chosen != null) selected = null else close() }
     AlertDialog(
         onDismissRequest = back,
         title = { Text("Outside the library") },
@@ -76,12 +76,13 @@ internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: ()
                     category = null
                     titlePage = 0
                 }
-                else -> key(library, state.listingVersion, category, titlePage, title, chapterPage) {
-                    if (title == null) {
+                else -> key(library, state.listingVersion, category, titlePage, chosen, chapterPage) {
+                    if (chosen == null) {
                         Page(
                             page = titlePage,
                             change = { titlePage = it },
                             load = { library.outsideTitles(category, titlePage) },
+                            rows = { it },
                             id = { it.editionId.value },
                             header = {
                                 if (state.outside.hidden > 0 || reveal) {
@@ -103,9 +104,9 @@ internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: ()
                                     }
                                 }
                             },
-                        ) { row ->
+                        ) { _, row ->
                             Text(row.seriesTitle, Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable {
-                                selected = row
+                                selected = row.editionId
                                 chapterPage = 0
                             }.padding(vertical = 12.dp))
                         }
@@ -113,36 +114,42 @@ internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: ()
                         Page(
                             page = chapterPage,
                             change = { chapterPage = it },
-                            load = { library.outsideDetails(title.editionId, category, chapterPage) },
+                            load = { library.outsideDetails(chosen, category, chapterPage) },
                             onMissing = { selected = null },
+                            rows = { it.chapters },
                             id = { it.id.value },
-                            header = {
-                                Text(title.seriesTitle, style = MaterialTheme.typography.titleLarge)
-                                ImportedHeader(title.origin)
+                            header = { details ->
+                                Text(details.title.seriesTitle, style = MaterialTheme.typography.titleLarge)
+                                ImportedHeader(details.title.origin)
                             },
-                        ) { chapter ->
-                            Chapter(chapter, title.seriesTitle, false, state.writable, false, dialogActions(library, state.listingVersion))
+                        ) { details, chapter ->
+                            Chapter(chapter, details.title.seriesTitle, false, state.writable, false, dialogActions(library, state.listingVersion))
                         }
                     }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = back) { Text(if (title == null) "Close" else "Back") } },
+        confirmButton = { TextButton(onClick = back) { Text(if (chosen == null) "Close" else "Back") } },
     )
 }
 
+/**
+ * One page of [load]'s rows, which [rows] takes from what it returned, with [header] describing that
+ * reply. A reply that no longer lists the title it was asked for leaves through [onMissing].
+ */
 @Composable
-private fun <T> Page(
+private fun <T, R> Page(
     page: Int,
     change: (Int) -> Unit,
-    load: suspend () -> ListingPage<T>?,
+    load: suspend () -> R?,
+    rows: (R) -> ListingPage<T>,
     id: (T) -> String,
-    header: @Composable () -> Unit,
+    header: @Composable (R) -> Unit,
     filters: LazyListScope.() -> Unit = {},
     onMissing: () -> Unit = {},
-    row: @Composable (T) -> Unit,
+    row: @Composable (R, T) -> Unit,
 ) {
-    var result by remember { mutableStateOf<ListingPage<T>?>(null) }
+    var result by remember { mutableStateOf<R?>(null) }
     var failed by remember { mutableStateOf(false) }
     var retry by remember { mutableIntStateOf(0) }
     LaunchedEffect(retry) {
@@ -158,7 +165,7 @@ private fun <T> Page(
         ensureActive()
         when {
             loaded == null -> onMissing()
-            page > 0 && loaded.rows.isEmpty() -> change(0)
+            page > 0 && rows(loaded).rows.isEmpty() -> change(0)
             else -> result = loaded
         }
     }
@@ -167,12 +174,13 @@ private fun <T> Page(
         failed -> TextButton(onClick = { retry++ }) { Text("Unavailable · Try again") }
         current == null -> Text("Loading…")
         else -> LazyColumn {
-            item { Column { header() } }
+            item { Column { header(current) } }
             filters()
+            val listed = rows(current)
             if (page > 0) item { TextButton(onClick = { change(page - 1) }) { Text("Previous page") } }
-            if (current.rows.isEmpty()) item { Text("Nothing here.") }
-            items(current.rows, key = id) { row(it) }
-            if (current.hasNext) item { TextButton(onClick = { change(page + 1) }) { Text("Next page") } }
+            if (listed.rows.isEmpty()) item { Text("Nothing here.") }
+            items(listed.rows, key = id) { row(current, it) }
+            if (listed.hasNext) item { TextButton(onClick = { change(page + 1) }) { Text("Next page") } }
         }
     }
 }

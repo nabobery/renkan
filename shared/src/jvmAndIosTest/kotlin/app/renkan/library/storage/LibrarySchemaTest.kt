@@ -17,12 +17,12 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(14, connection.long("PRAGMA user_version"))
+            assertEquals(15, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf(
                     "catalog_choice", "catalog_package", "catalog_source", "catalog_source_mirror", "category", "chapter", "chapter_bookmark",
-                    "chapter_completion", "edition", "edition_category", "extension_probe", "extension_version", "import_collection", "import_receipt",
+                    "chapter_completion", "edition", "edition_category", "extension_probe", "extension_version", "import_collection", "import_commit", "import_receipt",
                     "import_receipt_count", "import_receipt_group", "imported_category", "imported_chapter", "imported_edition", "imported_edition_category",
                     "imported_edition_text", "imported_saved_search", "imported_source", "local_file_binding",
                     "manifest_revision", "page", "reading_history", "reading_progress", "remote_chapter", "remote_chapter_group", "remote_edition", "repository_approved_origin",
@@ -388,10 +388,15 @@ class LibrarySchemaTest {
         fun category(id: String = "'m2'", collection: String = "x1", live: String = "NULL", name: String = "'Name'", hidden: Any = "NULL") =
             "INSERT INTO imported_category (id, collection_id, category_id, name, hidden) VALUES ($id, '$collection', $live, $name, $hidden)"
         fun assignment(collection: String, edition: String, category: String) = "INSERT INTO imported_edition_category VALUES ($collection, '$edition', '$category')"
-        fun source(collection: String = "x1", key: String = "'8'", label: String = "NULL") = "INSERT INTO imported_source VALUES ('$collection', $key, $label)"
+        fun source(collection: String = "x1", key: String = "'8'", label: String = "NULL", shown: String = "NULL") =
+            "INSERT INTO imported_source (collection_id, source_key, label, shown_label) VALUES ('$collection', $key, $label, $shown)"
         fun text(edition: String = "e1", kind: String = "genre", position: Int = 1) = "INSERT INTO imported_edition_text VALUES ('$edition', '$kind', $position, '')"
-        fun receipt(id: String = "'t2'", collection: String = "x1", sha256: String = "'$digest'", adapter: Int = 1, app: String = "NULL") =
-            "INSERT INTO import_receipt VALUES ($id, '$collection', $sha256, $adapter, $app, 0)"
+        fun receipt(id: String = "'t2'", collection: String = "x1", sha256: String = "'$digest'", adapter: Int = 1, app: String = "NULL",
+                    mode: String = "fresh", version: String = "NULL", decisions: String = "NULL") =
+            "INSERT INTO import_receipt (attempt_id, collection_id, content_sha256, adapter_version, app, applied_at, mode, merge_version, decision_sha256) " +
+                "VALUES ($id, '$collection', $sha256, $adapter, $app, 0, '$mode', $version, $decisions)"
+        fun merge(id: String = "'t2'", version: String = "1", decisions: String = "'$digest'") = receipt(id, mode = "merge", version = version, decisions = decisions)
+        fun commit(sequence: String = "2", attempt: String = "t0") = "INSERT INTO import_commit (sequence, attempt_id) VALUES ($sequence, '$attempt')"
         fun group(attempt: String = "t1", name: String = "history") = "INSERT INTO import_receipt_group VALUES ('$attempt', '$name')"
         fun count(attempt: String = "t1", record: String = "history", outcome: String = "unknown_time", count: Int = 1) =
             "INSERT INTO import_receipt_count VALUES ('$attempt', '$record', '$outcome', $count)"
@@ -404,7 +409,7 @@ class LibrarySchemaTest {
             "INSERT INTO chapter (id, edition_id) VALUES ('c1', 'e1'), ('c2', 'e1'), ('c3', 'e2'), ('c4', 'e4'), ('c5', 'e1')",
             "INSERT INTO category (id, name, hidden) VALUES ('k1', 'Hidden', 1)",
             "INSERT INTO import_collection VALUES ('x1', 'android'), ('x2', 'android')",
-            source(key = "'0'"), source(key = "'-7'", label = "'Site'"), source("x2", "'-7'"),
+            source(key = "'0'"), source(key = "'-7'", label = "'Site'"), source(key = "'-9'", label = "'Shown'", shown = "'Shown'"), source("x2", "'-7'"),
             search("'a1'"), search("'a2'", written = "1", query = "''", filters = "'[]'"),
             title("e1", key = "'/a'"),
             // Another collection may use the same source and key.
@@ -413,7 +418,7 @@ class LibrarySchemaTest {
             chapter("c2", key = "'/2'", position = 1, column = "last_page", value = -3),
             category("'m1'", live = "'k1'", name = "' Hidden '", hidden = 1), category("'m8'"), category("'m9'", "x2"),
             assignment("'x1'", "e1", "m1"),
-            text(position = 0), receipt("'t1'"), group(name = "titles"), count(record = "title", outcome = "stored"),
+            text(position = 0), receipt("'t0'"), receipt("'t1'"), commit("1", "t1"), group(name = "titles"), count(record = "title", outcome = "stored"),
         )
         val check = "CHECK constraint failed"
         val unique = "UNIQUE constraint failed"
@@ -449,6 +454,9 @@ class LibrarySchemaTest {
             "empty label" to (source(label = "''") to "$check: label"),
             "NUL in a label" to (source(label = nul) to "$check: label"),
             "source of a missing collection" to (source("x9") to reference),
+            "name that may be shown but isn't the stored one" to (source(label = "'Site'", shown = "'site'") to "$check: shown_label"),
+            "name that may be shown without a stored one" to (source(shown = "'Site'") to "$check: shown_label"),
+            "stored name changed without its permission" to ("UPDATE imported_source SET label = 'New' WHERE source_key = '-9'" to "$check: shown_label"),
             "second origin of an edition" to (title("e1", "x2") to "$unique: imported_edition.edition_id"),
             "second edition of an origin" to (title(key = "'/a'") to "$unique: imported_edition.collection_id"),
             "title of a missing edition" to (title("e9") to reference),
@@ -498,6 +506,20 @@ class LibrarySchemaTest {
             "adapter version 0" to (receipt(adapter = 0) to "$check: adapter_version"),
             "empty app" to (receipt(app = "''") to "$check: app"),
             "NUL in an app" to (receipt(app = nul) to "$check: app"),
+            "unknown mode" to (receipt(mode = "other") to "$check: "),
+            "fresh receipt with a merge version" to (receipt(version = "1") to "$check: (merge_version"),
+            "fresh receipt with a decision digest" to (receipt(decisions = "'$digest'") to "$check: (decision_sha256"),
+            "merge without a version" to (merge(version = "NULL") to "$check: (merge_version"),
+            "merge version 0" to (merge(version = "0") to "$check: (merge_version"),
+            "merge without a digest" to (merge(decisions = "NULL") to "$check: (decision_sha256"),
+            "short decision digest" to (merge(decisions = "'abc'") to "$check: (decision_sha256"),
+            "decision digest in capital letters" to (merge(decisions = "'${digest.uppercase()}'") to "$check: (decision_sha256"),
+            "decision digest with another letter" to (merge(decisions = "'${digest.drop(1)}g'") to "$check: (decision_sha256"),
+            "decision digest cut by a NUL" to (merge(decisions = "'${digest.drop(1)}' || char(0)") to "$check: (decision_sha256"),
+            "commit number 0" to (commit("0") to "$check: sequence"),
+            "repeated commit number" to (commit("1") to unique),
+            "second commit of an attempt" to (commit(attempt = "t1") to unique),
+            "commit of a missing receipt" to (commit(attempt = "t9") to reference),
             "repeated group" to (group(name = "titles") to unique),
             "group that can't be stored" to (group(name = "trackers") to "$check: name"),
             "group of a missing receipt" to (group("t9") to reference),
@@ -519,14 +541,22 @@ class LibrarySchemaTest {
             // The rows each case changes one part of are themselves valid.
             listOf(
                 "INSERT INTO import_collection VALUES ('x3', 'android')", source(), title(), chapter(), category(), text(), receipt(app = "'komikku'"),
-                receipt("'t3'", sha256 = "'${"0123456789abcdef".repeat(4)}'"), group(), group(name = "saved_searches"), count(), assignment("'x1'", "e1", "m8"), assignment("'x2'", "e2", "m9"),
+                receipt("'t3'", sha256 = "'${"0123456789abcdef".repeat(4)}'"), merge("'t4'"), commit("2", "t0"), commit("9", "t2"),
+                source(key = "'9'", label = "'Site'", shown = "'Site'"), group(), group(name = "saved_searches"), count(), assignment("'x1'", "e1", "m8"), assignment("'x2'", "e2", "m9"),
             ).forEach(connection::execSQL)
+            connection.execSQL("DELETE FROM import_receipt_count")
+            for (record in ImportRecord.entries) for (outcome in mergeOutcomes) connection.execSQL(count(record = record.code, outcome = outcome))
             connection.execSQL("DELETE FROM category WHERE id = 'k1'")
             assertEquals(listOf("NULL| Hidden |1"), connection.rows("SELECT category_id, name, hidden FROM imported_category WHERE id = 'm1'"))
             assertEquals(1, connection.long("SELECT count(*) FROM imported_edition_category WHERE imported_category_id = 'm1'"))
         }
         assertEquals(emptyList(), integrityProblems(path))
     }
+
+    private val mergeOutcomes = listOf(
+        "stored", "changed", "unchanged", "kept_local", "partial", "linked", "removed", "source_excluded", "unsupported", "not_selected", "unclear", "no_reading_selected",
+        "needs_title", "needs_categories", "needs_member", "missing_record", "unknown_time", "needs_choice", "repeated", "unstorable",
+    )
 
     private fun packageRow(repository: String, position: Int, name: String) =
         "INSERT INTO catalog_package VALUES ('$repository', $position, '$name', '', '', '', '', '1.6', 1, '1', 0)"
@@ -537,16 +567,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 15")
+        rawExecute(path, "PRAGMA user_version = 16")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 15. This build supports version 14.", failure.message)
+        assertEquals("The library uses schema version 16. This build supports version 15.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(15, connection.long("PRAGMA user_version"))
+            assertEquals(16, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 14")
+        rawExecute(path, "PRAGMA user_version = 15")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 

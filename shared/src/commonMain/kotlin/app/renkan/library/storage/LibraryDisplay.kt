@@ -49,10 +49,7 @@ private const val HIDDEN = """
     EXISTS (SELECT 1 FROM edition_category m JOIN category k ON k.id = m.category_id
             WHERE m.edition_id = e.id AND k.hidden = 1)
 """
-private const val ORIGIN = """
-    LEFT JOIN imported_edition i ON i.edition_id = e.id
-    LEFT JOIN imported_source src ON src.collection_id = i.collection_id AND src.source_key = i.source_key
-"""
+private const val ORIGIN = "LEFT JOIN imported_edition i ON i.edition_id = e.id"
 private const val OUTSIDE = "i.edition_id IS NOT NULL AND NOT $EDITION_ADDED AND e.removed_at IS NULL"
 
 /** Projections of live assignments and imported facts, confined to a single library transaction. */
@@ -60,15 +57,37 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
     internal fun seriesTitle(id: SeriesId): String =
         list("SELECT title FROM series WHERE id = ?", id.value) { it.getText(0) }.single()
 
-    internal fun members(): List<Member> = list(
+    /**
+     * The names that sources may show in lists, by collection and source ID. A name needs its own permission and, now, a
+     * title that uses the source and is neither removed nor hidden. Otherwise lists show the exact ID. With [of], only the
+     * source of that title.
+     */
+    private fun sourceNames(of: EditionId? = null): Map<Pair<String, String>, String> = list(
         """
-        SELECT s.title, e.id, e.series_id, e.name, e.favorite, e.removed_at, i.source_key, src.label
-        FROM series s JOIN edition e ON e.series_id = s.id $ORIGIN
-        WHERE $EDITION_ADDED ORDER BY s.rowid, e.rowid
+        SELECT src.collection_id, src.source_key, src.shown_label FROM imported_source src
+        WHERE src.shown_label IS NOT NULL AND EXISTS (
+            SELECT 1 FROM imported_edition i JOIN edition e ON e.id = i.edition_id
+            WHERE i.collection_id = src.collection_id AND i.source_key = src.source_key AND e.removed_at IS NULL AND NOT $HIDDEN
+        ) ${if (of == null) "" else "AND (src.collection_id, src.source_key) = (SELECT collection_id, source_key FROM imported_edition WHERE edition_id = ?)"}
         """,
-    ) {
-        val record = EditionRecord(EditionId(it.getText(1)), SeriesId(it.getText(2)), it.textOrNull(3), it.getLong(4) == 1L, it.time(5), added = true)
-        Member(it.getText(0), record, it.textOrNull(6)?.let { key -> ImportedOrigin(key, it.textOrNull(7)) })
+        *listOfNotNull(of?.value).toTypedArray(),
+    ) { (it.getText(0) to it.getText(1)) to it.getText(2) }.toMap()
+
+    private fun SQLiteStatement.origin(column: Int, names: Map<Pair<String, String>, String>): ImportedOrigin? =
+        textOrNull(column)?.let { collection -> getText(column + 1).let { key -> ImportedOrigin(key, names[collection to key]) } }
+
+    internal fun members(): List<Member> {
+        val names = sourceNames()
+        return list(
+            """
+            SELECT s.title, e.id, e.series_id, e.name, e.favorite, e.removed_at, i.collection_id, i.source_key
+            FROM series s JOIN edition e ON e.series_id = s.id $ORIGIN
+            WHERE $EDITION_ADDED ORDER BY s.rowid, e.rowid
+            """,
+        ) {
+            val record = EditionRecord(EditionId(it.getText(1)), SeriesId(it.getText(2)), it.textOrNull(3), it.getLong(4) == 1L, it.time(5), added = true)
+            Member(it.getText(0), record, it.origin(6, names))
+        }
     }
 
     fun outsideCounts(): OutsideCounts {
@@ -96,13 +115,14 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
         """
         val arguments = listOfNotNull(hiddenCategory?.value, id?.value)
         val selected = if (id == null) "" else "AND e.id = ?"
+        val names = sourceNames(id)
         return list(
             """
-            SELECT e.id, s.title, i.source_key, src.label FROM edition e JOIN series s ON s.id = e.series_id $ORIGIN
+            SELECT e.id, s.title, i.collection_id, i.source_key FROM edition e JOIN series s ON s.id = e.series_id $ORIGIN
             WHERE $OUTSIDE AND $visibility $selected ORDER BY e.rowid LIMIT ? OFFSET ?
             """,
             *arguments.toTypedArray(), PAGE_SIZE + 1, offset(page),
-        ) { OutsideTitle(EditionId(it.getText(0)), it.getText(1), ImportedOrigin(it.getText(2), it.textOrNull(3))) }
+        ) { OutsideTitle(EditionId(it.getText(0)), it.getText(1), checkNotNull(it.origin(2, names))) }
     }
 
     internal fun chapters(id: EditionId, page: Int? = null): List<ListedChapter> = list(

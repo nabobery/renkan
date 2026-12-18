@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 14
+    const val VERSION = 15
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -564,6 +564,59 @@ internal object LibrarySchema {
                 FOREIGN KEY (collection_id, source_key) REFERENCES imported_source (collection_id, source_key)
             ) STRICT
             """,
+        ),
+        // Merges into a collection. decision_sha256 stands for what the person agreed to under merge_version of the
+        // rules. import_commit orders the receipts, since neither a clock nor a row ID does. shown_label is the stored
+        // label once a title that may be shown had it, and any other text ends that permission.
+        listOf(
+            "ALTER TABLE import_receipt ADD COLUMN mode TEXT NOT NULL DEFAULT 'fresh' CHECK (mode IN ('fresh', 'merge'))",
+            """
+            ALTER TABLE import_receipt ADD COLUMN merge_version INTEGER
+                CHECK ((merge_version IS NOT NULL) = (mode = 'merge') AND (merge_version IS NULL OR merge_version >= 1))
+            """,
+            """
+            ALTER TABLE import_receipt ADD COLUMN decision_sha256 TEXT
+                CHECK ((decision_sha256 IS NOT NULL) = (mode = 'merge') AND (decision_sha256 IS NULL
+                    OR length(CAST(decision_sha256 AS BLOB)) = 64 AND instr(decision_sha256, char(0)) = 0
+                    AND decision_sha256 NOT GLOB '*[^0-9a-f]*'))
+            """,
+            """
+            CREATE TABLE import_commit (
+                sequence INTEGER NOT NULL PRIMARY KEY CHECK (sequence >= 1),
+                attempt_id TEXT NOT NULL UNIQUE REFERENCES import_receipt (attempt_id)
+            ) STRICT
+            """,
+            "INSERT INTO import_commit (sequence, attempt_id) SELECT row_number() OVER (ORDER BY rowid), attempt_id FROM import_receipt",
+            """
+            CREATE TABLE import_receipt_count_15 (
+                attempt_id TEXT NOT NULL REFERENCES import_receipt (attempt_id),
+                record TEXT NOT NULL CHECK (record IN ('title', 'nonmember', 'title_field', 'chapter', 'chapter_field', 'category',
+                    'assignment', 'reading', 'history', 'tracker', 'saved_search', 'feed', 'merge', 'custom_details')),
+                outcome TEXT NOT NULL CHECK (outcome IN ('stored', 'changed', 'unchanged', 'kept_local', 'partial', 'linked', 'removed',
+                    'source_excluded', 'unsupported', 'not_selected', 'unclear', 'no_reading_selected', 'needs_title', 'needs_categories',
+                    'needs_member', 'missing_record', 'unknown_time', 'needs_choice', 'repeated', 'unstorable')),
+                count INTEGER NOT NULL CHECK (count > 0),
+                PRIMARY KEY (attempt_id, record, outcome)
+            ) STRICT
+            """,
+            """
+            INSERT INTO import_receipt_count_15 (attempt_id, record, outcome, count)
+                SELECT attempt_id, record, outcome, count FROM import_receipt_count ORDER BY rowid
+            """,
+            "DROP TABLE import_receipt_count",
+            "ALTER TABLE import_receipt_count_15 RENAME TO import_receipt_count",
+            "ALTER TABLE imported_source ADD COLUMN shown_label TEXT CHECK (shown_label IS NULL OR shown_label IS label)",
+            """
+            UPDATE imported_source SET shown_label = label WHERE label IS NOT NULL AND EXISTS (
+                SELECT 1 FROM imported_edition i JOIN edition e ON e.id = i.edition_id
+                WHERE i.collection_id = imported_source.collection_id AND i.source_key = imported_source.source_key
+                    AND e.removed_at IS NULL AND NOT EXISTS (
+                        SELECT 1 FROM edition_category m JOIN category k ON k.id = m.category_id
+                        WHERE m.edition_id = e.id AND k.hidden = 1
+                    )
+            )
+            """,
+            "CREATE INDEX imported_saved_search_source ON imported_saved_search (collection_id, source_key)",
         ),
     )
 
