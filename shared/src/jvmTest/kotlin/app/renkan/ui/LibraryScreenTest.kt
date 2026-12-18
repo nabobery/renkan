@@ -1191,7 +1191,7 @@ class LibraryScreenTest {
 
     @Test
     fun choosingAChapterOpensItAndBackReturnsToTheLibrary() {
-        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), activity = LibraryActivity.Checking))
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), hasLocalFiles = true, activity = LibraryActivity.Checking))
         runComposeUiTest {
             setContent { RenkanApp(library = library, darkTheme = false) }
 

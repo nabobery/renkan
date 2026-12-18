@@ -172,13 +172,16 @@ class LinkedFilesScreenTest {
         }
     }
 
-    /** The library as the screen uses it, keeping the agreements it is asked to link under. */
+    /**
+     * The library as the screen uses it, keeping every agreement it is asked to link under. It runs no
+     * link, so the agreements the screen handed out can be compared without an action changing the
+     * listing afterwards and beginning another one.
+     */
     private class RecordingLibrary(private val library: LocalLibrary) : LocalLibrary by library {
         val agreements = mutableListOf<Agreement>()
 
         override fun linkFile(chapter: LibraryChapter, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) {
             agreements += agreement
-            library.linkFile(chapter, hiddenCategory, listingVersion, agreement)
         }
     }
 
@@ -366,8 +369,12 @@ class LinkedFilesScreenTest {
                 waitUntil(timeoutMillis = 10_000) { screen.agreements.size == 1 }
                 val first = screen.agreements.single()
 
+                // Hiding the category ends what the link agreed to, before anything is revealed again.
                 onNodeWithText("Show hidden categories").performScrollTo().performClick()
                 waitForIdle()
+                assertTrue(!first.active)
+
+                // Revealing the same category again begins another agreement rather than bringing that one back.
                 onNodeWithText("Show hidden categories").performScrollTo().performClick()
                 onNodeWithText("Private").performScrollTo().performClick()
                 waitUntil(timeoutMillis = 10_000) { onAllNodes(menu).fetchSemanticsNodes().size == 1 }
@@ -376,8 +383,6 @@ class LinkedFilesScreenTest {
                 waitUntil(timeoutMillis = 10_000) { screen.agreements.size == 2 }
                 val second = screen.agreements.last()
 
-                // The one the hidden category was revealed under is gone for good, and revealing offers another.
-                assertTrue(!first.active)
                 assertTrue(second !== first)
                 assertTrue(second.active)
             }

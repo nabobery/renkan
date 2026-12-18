@@ -335,6 +335,7 @@ class LinkFilesTest {
     @Test
     fun aFailureBeforeTheWriteReleasesTheNewGrant() = library {
         val seeded = seed()
+        // The start of an archive only, which is refused as a chapter before anything is written.
         val broken = files.resolve("Linked/Broken.cbz")
         Files.createDirectories(broken.parent)
         Files.write(broken, TestZip.archive(listOf(TestZip.Entry("1.png", png(4, 4)))).copyOf(40))
@@ -347,7 +348,7 @@ class LinkFilesTest {
         val refused = controller.state.first { it.notice != null }
         controller.close()
 
-        assertEquals("Renkan couldn't read “Broken.cbz”.", refused.notice)
+        assertEquals("“Broken.cbz” isn't a chapter Renkan can open.", refused.notice)
         assertTrue(grants.held.isEmpty())
         assertEquals(listOf("grant-1"), grants.released)
         assertEquals(before, snapshot())
