@@ -18,7 +18,7 @@ class BackupWindowsTest {
         val calls = mutableListOf<String>()
         override fun choose() { calls += "choose"; state.value = BackupState.Working(PreviewStep.Choosing) }
         override fun readAs(app: AndroidBackupApp) { calls += "read as" }
-        override fun select(group: PreviewGroup, selected: Boolean) { calls += "select" }
+        override fun select(result: Int, group: PreviewGroup, selected: Boolean) { calls += "select" }
         override fun showPage(index: Int) { calls += "page" }
         override fun close() { calls += "close"; state.value = BackupState.Idle() }
         override fun current() = PreviewWork {}
@@ -45,7 +45,7 @@ class BackupWindowsTest {
         assertEquals(true, first.state.isIdle())
         assertEquals(BackupState.Working(PreviewStep.Choosing), second.state.value)
 
-        first.select(PreviewGroup.Titles, false); first.showPage(1); first.readAs(AndroidBackupApp.Mihon); first.close()
+        first.select(1, PreviewGroup.Titles, false); first.showPage(1); first.readAs(AndroidBackupApp.Mihon); first.close()
         assertEquals(listOf("choose", "choose"), shared.calls)
         second.close()
         assertEquals(listOf("choose", "choose", "close"), shared.calls)

@@ -35,7 +35,14 @@ internal class BackupContents(
     val repeatedAssignments: Map<Int, Set<Int>>,
     val sources: KeyIndex<ImportedSource, ImportedSourceKey>,
     val unlistedSources: Int,
+    val searches: List<SearchDecision>,
 ) {
+    fun sourceLabels(): Map<String, String> = buildMap {
+        snapshot.sources.forEach { item ->
+            if (item.name != null && item.name.safeName() && sources.positionsOf(item.source).size == 1) put(item.source.exactText, item.name)
+        }
+    }
+
     /** What titles use to refer to [AndroidExclusions.clashingCategories]. */
     val clashingOrders: Set<Long> = exclusions.clashingCategories.mapTo(HashSet()) { snapshot.categories[it].order.value }
 
@@ -51,7 +58,7 @@ internal class BackupContents(
  * Reads every chapter once, so that a changed selection only adds up counts. [isSizeKnown] says whether
  * the file had the size its provider gave.
  */
-internal suspend fun androidContents(decoded: BackupDecoding.Decoded, isSizeKnown: Boolean = false): BackupContents {
+internal suspend fun androidContents(decoded: BackupDecoding.Decoded, isSizeKnown: Boolean = false, limits: BackupLimits = BackupLimits()): BackupContents {
     val context = currentCoroutineContext()
     val ensureActive = { context.ensureActive() }
     val snapshot = decoded.snapshot
@@ -76,7 +83,7 @@ internal suspend fun androidContents(decoded: BackupDecoding.Decoded, isSizeKnow
     val used = HashSet<Int>()
     listed.forEach { used.addAll(sources.positionsOf(snapshot.series[it].key.source).take(1)) }
     val named = snapshot.sources.indices.count { sources.positionsOf(snapshot.sources[it].source).first() == it }
-    return BackupContents(snapshot, decoded.report, BackupEvidence(decoded.encoding, isSizeKnown), exclusions, titles, listed, members, repeatedAssignments, sources, named - used.size)
+    return BackupContents(snapshot, decoded.report, BackupEvidence(decoded.encoding, isSizeKnown), exclusions, titles, listed, members, repeatedAssignments, sources, named - used.size, validateSavedSearches(snapshot, limits, ensureActive))
 }
 
 private fun counts(series: ImportedSeries, blockedChapters: Set<Int>, blockedHistory: Set<Int>, ensureActive: () -> Unit): TitleCounts {
@@ -144,7 +151,10 @@ internal suspend fun previewOf(
         series.categoryOrders.indices.forEach { assignments.add(1, decisions.assignment(position, it)) }
     }
     snapshot.categories.indices.forEach { tally(PreviewGroup.Categories).add(1, decisions.category(it)) }
-    tally(PreviewGroup.SavedSearches).add(snapshot.savedSearches.size, decisions.group(PreviewGroup.SavedSearches))
+    snapshot.savedSearches.indices.forEach {
+        context.ensureActive()
+        tally(PreviewGroup.SavedSearches).add(1, decisions.savedSearch(it))
+    }
     tally(PreviewGroup.Feeds).add(snapshot.feeds.size, decisions.group(PreviewGroup.Feeds))
 
     return BackupPreview(

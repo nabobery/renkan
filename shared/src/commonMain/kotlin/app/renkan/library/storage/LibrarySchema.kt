@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 13
+    const val VERSION = 14
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -548,6 +548,20 @@ internal object LibrarySchema {
                     'unstorable')),
                 count INTEGER NOT NULL CHECK (count > 0),
                 PRIMARY KEY (attempt_id, record, outcome)
+            ) STRICT
+            """,
+        ),
+        listOf(
+            """
+            CREATE TABLE imported_saved_search (
+                id TEXT NOT NULL PRIMARY KEY CHECK (id <> '' AND instr(id, char(0)) = 0),
+                collection_id TEXT NOT NULL,
+                source_key TEXT NOT NULL,
+                source_written INTEGER NOT NULL CHECK (source_written IN (0, 1) AND (source_written = 1 OR source_key = '0')),
+                name TEXT NOT NULL CHECK (name <> '' AND instr(name, char(0)) = 0),
+                query TEXT CHECK (instr(query, char(0)) = 0),
+                filters TEXT CHECK (instr(filters, char(0)) = 0),
+                FOREIGN KEY (collection_id, source_key) REFERENCES imported_source (collection_id, source_key)
             ) STRICT
             """,
         ),

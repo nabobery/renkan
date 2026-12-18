@@ -208,6 +208,7 @@ private class AndroidRecords(private val reader: BackupWireReader, private val l
         var name = ""
         var query = ""
         var filters = ""
+        var hasUnknownFields = false
         var source = 0L
         while (reader.next()) {
             when (reader.field) {
@@ -215,11 +216,14 @@ private class AndroidRecords(private val reader: BackupWireReader, private val l
                 2 -> query = reader.text()
                 3 -> filters = reader.text()
                 4 -> source = reader.int64()
-                else -> skipUnknown(BackupGroup.SavedSearches)
+                else -> {
+                    hasUnknownFields = true
+                    skipUnknown(BackupGroup.SavedSearches)
+                }
             }
         }
         reader.require(1)
-        ImportedSearch(stated(sourceKey(source), 4), name, stated(query, 2), stated(filters, 3))
+        ImportedSearch(stated(sourceKey(source), 4), name, stated(query, 2), stated(filters, 3), hasUnknownFields)
     }
 
     private fun feed(): ImportedFeed = reader.message("feed") {

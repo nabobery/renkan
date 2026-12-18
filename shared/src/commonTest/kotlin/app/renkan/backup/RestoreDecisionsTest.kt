@@ -113,7 +113,7 @@ class RestoreDecisionsTest {
     fun unsupportedGroupsIncludeNothingAndChangeNothingElse() = decoding {
         val contents = androidContents(decoded(AndroidBackupApp.Komikku, fields = mixed))
         val unsupported = everything - SupportedGroups
-        assertEquals(setOf(PreviewGroup.Trackers, PreviewGroup.SavedSearches, PreviewGroup.Feeds, PreviewGroup.MergedSeries, PreviewGroup.CustomDetails), unsupported)
+        assertEquals(setOf(PreviewGroup.Trackers, PreviewGroup.Feeds, PreviewGroup.MergedSeries, PreviewGroup.CustomDetails), unsupported)
         val with = previewOf(contents, PreviewSelection(everything), emptyList())
         val without = previewOf(contents, PreviewSelection(SupportedGroups), emptyList())
         for (preview in listOf(with, without)) for (group in unsupported) {

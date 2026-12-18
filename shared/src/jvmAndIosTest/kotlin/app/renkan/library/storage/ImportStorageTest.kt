@@ -5,6 +5,8 @@ import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.SQLiteException
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
+import app.renkan.backup.admitted
+import app.renkan.backup.generatedSearch
 import app.renkan.library.storage.ImportFixture.attempt
 import app.renkan.library.storage.ImportFixture.chapter
 import app.renkan.library.storage.ImportFixture.restore
@@ -191,7 +193,7 @@ class ImportStorageTest {
 
     @Test
     fun groupsThatStoredNothingAreStillOnTheReceipt() = libraryTest { path ->
-        val attempt = attempt(app = "mihon", groups = setOf(ImportGroup.Categories, ImportGroup.History))
+        val attempt = attempt(app = "mihon", groups = setOf(ImportGroup.Categories, ImportGroup.History, ImportGroup.SavedSearches))
         withLibrary(path) { it.restoreFresh(attempt, restore(titles = emptyList(), categories = listOf(ImportFixture.unused), counts = storedCounts(ImportRecord.Category to 1))) }
 
         withLibrary(path) { db -> assertEquals(attempt, db.read { it.imports.receipts().single().attempt }) }
@@ -313,11 +315,18 @@ class ImportStorageTest {
         assertEquals(emptyList(), libraryRows(path))
     }
 
+    private suspend fun restoreWithSearches(): FreshRestore {
+        val rows = admitted { generatedSearch(); generatedSearch(0) }
+        val base = restore()
+        val counts = base.counts + (ImportRecord.SavedSearch to mapOf(Stored to rows.size))
+        return FreshRestore(base.sourceLabels, base.categories, base.titles, counts, searches = rows)
+    }
+
     @Test
     fun recordsOfAGroupThatWasNotChosenAreRefused() = libraryTest { path ->
         withLibrary(path) { db ->
             for (group in ImportGroup.entries) {
-                assertFailsWith<IllegalArgumentException>(group.name) { db.restoreFresh(attempt(groups = ImportGroup.entries.toSet() - group)) }
+                assertFailsWith<IllegalArgumentException>(group.name) { db.restoreFresh(attempt(groups = ImportGroup.entries.toSet() - group), restoreWithSearches()) }
             }
         }
         assertEquals(emptyList(), libraryRows(path))
@@ -524,23 +533,24 @@ class ImportStorageTest {
     @Test
     fun aFailureAtAnyTableLeavesNothingAndTheAttemptCanBeMadeAgain() = libraryTest { path ->
         withLibrary(path) {}
+        val restore = restoreWithSearches()
         val tables = listOf(
             "import_collection", "category", "imported_category", "imported_source", "series", "edition", "imported_edition", "imported_edition_text",
-            "edition_category", "imported_edition_category", "chapter", "imported_chapter", "chapter_bookmark", "import_receipt", "import_receipt_group", "import_receipt_count",
+            "edition_category", "imported_edition_category", "chapter", "imported_chapter", "chapter_bookmark", "imported_saved_search", "import_receipt", "import_receipt_group", "import_receipt_count",
         )
         for (table in tables) {
             // Lets the first row pass where there are several, so that some rows of the table are written.
             rawExecute(path, "CREATE TRIGGER refuse BEFORE INSERT ON $table WHEN (SELECT count(*) FROM $table) >= ${if (table in setOf("import_collection", "import_receipt", "imported_edition_text")) 0 else 1} BEGIN SELECT RAISE(ABORT, 'refused'); END")
             withLibrary(path) { db ->
-                assertFailsWith<SQLiteException>(table) { db.restoreFresh() }
+                assertFailsWith<SQLiteException>(table) { db.restoreFresh(restore = restore) }
                 // Catching the failure inside the write doesn't save what was written before it.
-                assertFailsWith<SQLiteException>(table) { db.write { runCatching { it.imports.restoreFresh(attempt(), restore(), ImportFixture.at) } } }
+                assertFailsWith<SQLiteException>(table) { db.write { runCatching { it.imports.restoreFresh(attempt(), restore, ImportFixture.at) } } }
                 assertNull(db.read { it.imports.receipt(attempt().id) }, table)
             }
             assertEquals(emptyList(), libraryRows(path), table)
             rawExecute(path, "DROP TRIGGER refuse")
         }
-        withLibrary(path) { db -> assertEquals(ImportFixture.counts, db.restoreFresh().counts) }
+        withLibrary(path) { db -> assertEquals(restore.counts, db.restoreFresh(restore = restore).counts) }
         assertEquals(emptyList(), integrityProblems(path))
     }
 

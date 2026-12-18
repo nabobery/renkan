@@ -3,6 +3,10 @@ package app.renkan.library.storage
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteStatement
 import app.renkan.activation.Sha256
+import app.renkan.backup.ValidatedSearch
+import app.renkan.backup.hasFreshContent
+import app.renkan.backup.safeName
+import app.renkan.backup.searchTupleOrder
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
 
@@ -168,7 +172,9 @@ internal class SqlImportWriter(
 
         execute("INSERT INTO import_collection (id, format) VALUES (?, ?)", attempt.collection.value, attempt.format.code)
         val stored = FreshImport(attempt, restore).store()
-        if (stored.isEmpty()) throw NothingToImportException()
+        if (!hasFreshContent(stored[ImportRecord.Title] ?: 0, stored[ImportRecord.Nonmember] ?: 0, stored[ImportRecord.Category] ?: 0)) {
+            throw NothingToImportException()
+        }
         val confirmed = counts.mapValues { (_, outcomes) -> outcomes[ImportOutcome.Stored] ?: 0 }.filterValues { it != 0 }
         check(stored == confirmed) { "The import would store $stored instead of $confirmed." }
         storeReceipt(attempt, counts, at)
@@ -179,13 +185,38 @@ internal class SqlImportWriter(
     private inner class FreshImport(private val attempt: ImportAttempt, private val restore: FreshRestore) {
         private val stored = HashMap<ImportRecord, Int>()
         private val knownSources = HashSet<String>()
+        private val labels = restore.sourceLabels.toMap()
+        private val searches = restore.searches.sortedWith(searchTupleOrder)
 
         fun store(): Map<ImportRecord, Int> {
+            for (i in 1 until searches.size) {
+                require(searchTupleOrder.compare(searches[i - 1], searches[i]) != 0) { "The import repeats a saved search." }
+            }
             if (restore.categories.isNotEmpty()) requireGroup(ImportGroup.Categories)
             // Categories are listed in the order they were created. A missing order means 0 there.
             val categories = restore.categories.withIndex().sortedBy { it.value.order ?: 0 }.associate { it.index to store(it.value) }
             for (title in restore.titles) store(title, title.categories.map(categories::getValue))
+            for (search in searches) storeSearch(search)
             return stored
+        }
+
+        private fun storeSource(key: String) {
+            if (!knownSources.add(key)) return
+            val label = labels[key]?.takeIf { it.safeName() }
+            execute("INSERT INTO imported_source (collection_id, source_key, label) VALUES (?, ?, ?)", attempt.collection.value, key, label)
+        }
+
+        private fun storeSearch(search: ValidatedSearch) {
+            requireGroup(ImportGroup.SavedSearches)
+            storeSource(search.sourceKey)
+            execute(
+                """
+                INSERT INTO imported_saved_search (id, collection_id, source_key, source_written, name, query, filters)
+                VALUES (?, ?, ?, ?, ?, ?, ?)
+                """,
+                newId(), attempt.collection.value, search.sourceKey, search.sourceWritten.toLong(), search.name, search.query, search.filters,
+            )
+            count(ImportRecord.SavedSearch)
         }
 
         private fun store(category: ImportedCategoryFacts): StoredCategory {
@@ -213,10 +244,7 @@ internal class SqlImportWriter(
             requireGroup(ImportGroup.Titles)
             check(!title.mustStayHidden || categories.any { it.isHidden }) { "A title hidden in the other app would be shown." }
             val facts = title.facts
-            if (knownSources.add(facts.sourceKey)) {
-                val label = restore.sourceLabels[facts.sourceKey]?.also { requireIdentity(it, "A source name") }
-                execute("INSERT INTO imported_source (collection_id, source_key, label) VALUES (?, ?, ?)", attempt.collection.value, facts.sourceKey, label)
-            }
+            storeSource(facts.sourceKey)
             val seriesId = newId()
             val editionId = newId()
             execute("INSERT INTO series (id, title) VALUES (?, ?)", seriesId, title.shownTitle)

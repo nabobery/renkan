@@ -11,8 +11,11 @@ internal fun malformed(fault: DocumentFault): Nothing = reject(MalformedDocument
  * Reads a backup's bytes through one fixed buffer. It asks for at most one byte more than the limit
  * allows and checks for cancellation before each request.
  */
-internal class DocumentInput(private val input: BackupInput, private val maxBytes: Long, private val ensureActive: () -> Unit) {
-    val buffer = ByteArray(64 * 1024)
+internal class DocumentInput(private val input: BackupInput, private val maxBytes: Long, private val ensureActive: () -> Unit, val buffer: ByteArray = ByteArray(64 * 1024)) {
+    constructor(bytes: ByteArray, ensureActive: () -> Unit) : this(BackupInput { _, _, _ -> -1 }, bytes.size.toLong(), ensureActive, bytes) {
+        end = bytes.size
+    }
+
     var position = 0
     var end = 0
         private set

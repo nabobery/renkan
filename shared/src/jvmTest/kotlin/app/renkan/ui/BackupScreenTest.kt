@@ -10,6 +10,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ComposeUiTest
@@ -30,8 +31,10 @@ import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.Density
@@ -71,7 +74,7 @@ class BackupScreenTest {
         val calls = mutableListOf<String>()
         override fun choose() { calls += "choose" }
         override fun readAs(app: AndroidBackupApp) { calls += "read as $app" }
-        override fun select(group: PreviewGroup, selected: Boolean) { calls += "select $group $selected" }
+        override fun select(result: Int, group: PreviewGroup, selected: Boolean) { calls += "select $result $group $selected" }
         override fun showPage(index: Int) { calls += "page $index" }
         override fun close() { calls += "close"; state.value = BackupState.Idle() }
         override fun current() = PreviewWork { close() }
@@ -169,7 +172,51 @@ class BackupScreenTest {
         titles.performClick()
         backups.state.value = BackupState.Shown(1, shown.copy(selection = PreviewSelection(supported - PreviewGroup.Titles)))
         reach("2 of 5").assertIsOff().performClick()
-        assertEquals(listOf("select Titles false", "select Titles true"), backups.calls)
+        assertEquals(listOf("select 1 Titles false", "select 1 Titles true"), backups.calls)
+    }
+
+    private fun searchPreview(): BackupPreview {
+        val groups = shown.groups.map {
+            if (it.group == PreviewGroup.SavedSearches) GroupCount(it.group, RecordCount(1, 0, mapOf(Omission.Unstorable to 1)), true) else it
+        }
+        return shown.copy(groups = groups)
+    }
+
+    @Test
+    fun aPressStartedOnOneResultCannotSelectSearchesOnAnother() = runComposeUiTest {
+        val preview = searchPreview()
+        val backups = FakeBackups(BackupState.Shown(7, preview))
+        open(backups)
+        reach("Saved searches").assertIsOff().performTouchInput { down(center) }
+        backups.state.value = BackupState.Shown(8, preview)
+        waitForIdle()
+        onRoot().performTouchInput { up() }
+        waitForIdle()
+        assertEquals(emptyList(), backups.calls)
+        reach("Saved searches").assertIsOff().performTouchInput { down(center); up() }
+        waitForIdle()
+        assertEquals(listOf("select 8 SavedSearches true"), backups.calls)
+    }
+
+    @Test
+    fun savedSearchActionsKeepTheResultThatDisplayedThem() = runComposeUiTest {
+        val preview = searchPreview()
+        val backups = FakeBackups(BackupState.Shown(7, preview))
+        open(backups)
+        val searches = reach("Saved searches").assertIsOff().assertTextContains("private text", substring = true)
+            .assertTextContains("cannot yet be viewed or used", substring = true).assertTextContains("0 of 1 included", substring = true)
+        assertEquals(Role.Checkbox, searches.fetchSemanticsNode().config.getOrNull(SemanticsProperties.Role))
+        val toggle = searches.fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+        runOnIdle {
+            backups.state.value = BackupState.Shown(8, preview)
+            toggle()
+        }
+        waitForIdle()
+        reach("Saved searches").assertIsOff()
+        runOnIdle { toggle() }
+        assertEquals(listOf("select 7 SavedSearches true", "select 7 SavedSearches true"), backups.calls)
+        reach("Saved searches").assertIsOff().performClick()
+        assertEquals(listOf("select 7 SavedSearches true", "select 7 SavedSearches true", "select 8 SavedSearches true"), backups.calls)
     }
 
     @Test

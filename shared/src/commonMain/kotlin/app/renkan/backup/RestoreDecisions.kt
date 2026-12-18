@@ -1,7 +1,8 @@
 package app.renkan.backup
 
-/** The groups Renkan can store. Add one only together with a writer for it. */
-internal val SupportedGroups: Set<PreviewGroup> = setOf(PreviewGroup.Titles, PreviewGroup.Categories, PreviewGroup.Reading, PreviewGroup.History)
+internal val DefaultGroups: Set<PreviewGroup> = setOf(PreviewGroup.Titles, PreviewGroup.Categories, PreviewGroup.Reading, PreviewGroup.History)
+
+internal val SupportedGroups = DefaultGroups + PreviewGroup.SavedSearches
 
 /**
  * Decides for each record of [contents] whether an import of [groups] takes it, or why it does not. The
@@ -75,7 +76,11 @@ internal class RestoreDecisions(
     /** For a title whose custom details [hasAny]. */
     fun customDetails(title: Int): Omission? = ofTitle(PreviewGroup.CustomDetails, title)
 
-    fun savedSearch(position: Int): Omission? = group(PreviewGroup.SavedSearches).also { contents.snapshot.savedSearches[position] }
+    fun savedSearch(position: Int): Omission? = group(PreviewGroup.SavedSearches) ?: contents.searches[position].omission
+
+    fun selectedSearches(): List<ValidatedSearch> = contents.searches.mapIndexedNotNull { position, result ->
+        if (savedSearch(position) == null) (result as SearchDecision.Accepted).facts else null
+    }
 
     fun feed(position: Int): Omission? = group(PreviewGroup.Feeds).also { contents.snapshot.feeds[position] }
 

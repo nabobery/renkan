@@ -64,7 +64,7 @@ class BackupControllerTest {
 
     private fun controller(vararg picks: PickedBackup?, limits: BackupLimits = BackupLimits(), decode: BackupDecode = previewDecode(limits), beforePublish: suspend () -> Unit = {}): BackupController {
         val waiting = ArrayDeque(picks.toList())
-        return BackupController({ waiting.removeFirst() }, ArchiveStaging(directory, limits.maxCompressedBytes), library, memory, reservedBytes = 60, scope, decode, beforePublish)
+        return BackupController({ waiting.removeFirst() }, ArchiveStaging(directory, limits.maxCompressedBytes), library, memory, reservedBytes = 60, scope, decode, limits, beforePublish)
     }
 
     private suspend inline fun <reified T : BackupState> BackupController.await(crossinline matches: (T) -> Boolean = { true }): T =
@@ -79,6 +79,79 @@ class BackupControllerTest {
 
     /** Only sync fields, so the app must be named. */
     private val unclear = proto { series(1, "a") { text(3, "One"); varint(106, 5) } }
+
+    @Test
+    fun searchesRequireOptInForEachNewFile() = runBlocking<Unit> {
+        val bytes = proto { generatedSearch() }
+        val backups = controller(file(bytes), file(bytes))
+        repeat(2) {
+            backups.choose()
+            val shown = backups.await<BackupState.Shown>()
+            val preview = shown.preview
+            assertEquals(setOf(PreviewGroup.Titles, PreviewGroup.Categories, PreviewGroup.Reading, PreviewGroup.History), preview.selection.groups)
+            backups.select(shown.result, PreviewGroup.SavedSearches, true)
+            backups.await<BackupState.Shown> { row -> row.preview.groups.any { it.group == PreviewGroup.SavedSearches && it.count.included == 1 } }
+            backups.current().end()
+        }
+    }
+
+    @Test
+    fun staleSearchToggleCannotOptInAnotherFileWhileReading() = staleSearchToggle(duringRead = true)
+
+    @Test
+    fun staleSearchToggleCannotOptInAnIdenticalFileShownLater() = staleSearchToggle(duringRead = false)
+
+    private fun staleSearchToggle(duringRead: Boolean) = runBlocking<Unit> {
+        val bytes = proto {
+            generatedSearch()
+            repeat(TitlePage.ROWS + 1) { series(1, it.toString()) { text(3, "Title") } }
+        }
+        val reading = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val decoder = previewDecode(BackupLimits())
+        var reads = 0
+        val firstFile = if (duringRead) proto { generatedSearch() } else bytes
+        val backups = controller(file(firstFile), file(bytes), decode = BackupDecode { app, open ->
+            if (++reads == 2) {
+                reading.complete(Unit)
+                release.await()
+            }
+            decoder.decode(app, open)
+        })
+        val window = BackupWindows(backups).open(scope, backups::choose)
+        fun toggle(shown: BackupState.Shown): () -> Unit {
+            val group = shown.preview.groups.single { it.group == PreviewGroup.SavedSearches && it.isSupported }
+            return { window.select(shown.result, group.group, true) }
+        }
+        window.choose()
+        val first = backups.await<BackupState.Shown>()
+        val stale = toggle(first)
+        window.choose()
+        withTimeout(10_000) { reading.await() }
+        if (duringRead) stale()
+        release.complete(Unit)
+        val second = backups.await<BackupState.Shown> { it.result != first.result }
+        assertFalse(PreviewGroup.SavedSearches in second.preview.selection.groups)
+        if (!duringRead) stale()
+        window.showPage(1)
+        val next = backups.await<BackupState.Shown> { it.preview.titles.index == 1 }
+        assertFalse(PreviewGroup.SavedSearches in next.preview.selection.groups)
+        toggle(second)()
+        val selected = backups.await<BackupState.Shown> { PreviewGroup.SavedSearches in it.preview.selection.groups }
+        assertEquals(second.result, selected.result)
+        assertEquals(1, selected.preview.titles.index)
+        window.current().end()
+        assertNothingKept()
+    }
+
+    @Test
+    fun aggregateSearchExhaustionRefusesTheWholePreview() = runBlocking<Unit> {
+        val bytes = proto { category("Kept"); repeat(3) { generatedSearch(filters = "[]") } }
+        val backups = controller(file(bytes), limits = BackupLimits(maxRecords = 5))
+        backups.choose()
+        assertEquals(PreviewProblem.TooLarge, backups.await<BackupState.Idle> { it.problem != null }.problem)
+        assertNothingKept()
+    }
 
     @Test
     fun theCopyGoesAfterDecodingAndTheMemoryAfterClosing() = runBlocking<Unit> {
@@ -195,7 +268,7 @@ class BackupControllerTest {
             // Nothing counts the earlier file any more, so a change to the library or selection can't show it again.
             withTimeout(10_000) { library.subscriptionCount.first { it == 0 } }
             library.value = LibraryState(loaded = true, categoriesCurrent = true)
-            backups.select(PreviewGroup.Categories, false)
+            backups.select(1, PreviewGroup.Categories, false)
             backups.showPage(1)
             backups.readAs(AndroidBackupApp.Mihon)
             assertEquals<BackupState>(refused, backups.state.value, name)
@@ -335,7 +408,7 @@ class BackupControllerTest {
                 assertTrue(withContext(Dispatchers.IO) { slow.cancelling.await(10, TimeUnit.SECONDS) }, name)
                 val others = launch(Dispatchers.IO) {
                     backups.readAs(AndroidBackupApp.Mihon)
-                    backups.select(PreviewGroup.Titles, false)
+                    backups.select(1, PreviewGroup.Titles, false)
                     backups.current()
                     backups.close()
                 }
@@ -417,7 +490,7 @@ class BackupControllerTest {
         val backups = controller(file(sample), file(sample))
         backups.choose()
         val first = backups.await<BackupState.Shown>()
-        backups.select(PreviewGroup.Categories, false)
+        backups.select(first.result, PreviewGroup.Categories, false)
         assertEquals(first.result, backups.await<BackupState.Shown> { PreviewGroup.Categories !in it.preview.selection.groups }.result)
         backups.choose()
         val second = backups.await<BackupState.Shown> { it.result != first.result }
@@ -464,8 +537,8 @@ class BackupControllerTest {
         backups.choose()
         backups.await<BackupState.Shown>()
         library.value = LibraryState(loaded = true, categoriesCurrent = true, categories = listOf(LibraryCategory(CategoryId("1"), "open", hidden = false)))
-        backups.await<BackupState.Shown> { it.preview.conflicts == CategoryConflicts(listOf("Open"), visible = 1, hidden = 0) }
-        backups.select(PreviewGroup.Categories, false)
+        val shown = backups.await<BackupState.Shown> { it.preview.conflicts == CategoryConflicts(listOf("Open"), visible = 1, hidden = 0) }
+        backups.select(shown.result, PreviewGroup.Categories, false)
         val preview = backups.await<BackupState.Shown> { PreviewGroup.Categories !in it.preview.selection.groups }.preview
         assertEquals(CategoryConflicts(emptyList(), 0, 0), preview.conflicts)
     }
@@ -562,7 +635,7 @@ class BackupControllerTest {
         val picks = ArrayDeque<PickedBackup>(listOf(Picked(null) { stalled }, file(sample)))
         val backups = BackupController(
             { if (picks.size == 1) atPick = memory.inUse + directory.listDirectoryEntries().size; picks.removeFirst() },
-            ArchiveStaging(directory, 1000), library, memory, reservedBytes = 60, scope, previewDecode(BackupLimits()),
+            ArchiveStaging(directory, 1000), library, memory, reservedBytes = 60, scope, previewDecode(BackupLimits()), BackupLimits(),
         )
         backups.choose()
         withTimeout(10_000) { stalled.reading.await() }

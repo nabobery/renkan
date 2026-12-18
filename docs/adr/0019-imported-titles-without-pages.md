@@ -28,7 +28,9 @@ A backup from another app names titles and chapters and says what was read, but 
 
 **Facts**
 
-- Keep no place for what only steers the other app or could grant access: the sync versions of titles and chapters, the next update time, cover addresses, trackers, merge links, feeds and details typed over the source's own. An import counts the ones it leaves out as unsupported, also single values of a title or chapter that is stored. Saved searches have no place yet.
+- Keep no place for what only steers the other app or could grant access: the sync versions of titles and chapters, the next update time, cover addresses, trackers, merge links, feeds and details typed over the source's own. An import counts the ones it leaves out as unsupported, also single values of a title or chapter that is stored.
+- Keep selected standalone searches from the modern Komikku layout apart from live searches. Give each a new ID. Compare the exact source, name, query and filter text within the collection, including presence. A missing source means zero with a separate flag. Neither form grants file access. Keep null, empty text and an empty array distinct. Ignore missing, unusable or repeated source labels. A search may need its own imported source row but never makes a source visible.
+- Keep only validated filter arrays with headers, separators, checkboxes, three-state choices, selections, groups and sorts. Keep the exact representation, including option order. Never load a type named by the file or execute the search. A later export must validate the stored values again.
 - Store every other value as the file had it, in the unit it used, and null for one the file left out. An explicit 0 or false stays different from null. Keep chapter numbers as the bits of their 32-bit value, because SQLite turns a NaN into null. The title, chapter number and translation that the library shows are separate copies, which a linked source may change later.
 - A read flag and a last page are claims of the other app. They create no completion, position or history of Renkan's. A bookmark also becomes a bookmark here.
 - A claim belongs to the chapter's reading generation. Clearing it starts a new generation and keeps the bookmark and the last-read time. Nothing gives a stored claim a later generation, so neither an old backup nor a link brings it back. Once the chapter has pages, the ordinary reset does this.
@@ -36,7 +38,7 @@ A backup from another app names titles and chapters and says what was read, but 
 **Writing**
 
 - Import into an empty library only. Empty means no series, edition, category or collection. Removed and hidden titles count, and so do titles that were only read. Repositories, extensions and sources don't, and stay as they are.
-- Write everything and a receipt in one transaction. Look for the receipt before anything else, then check that the library is empty. Refuse an import that stores nothing.
+- Write everything and a receipt in one transaction. Look for the receipt before anything else, then check that the library is empty. Require a stored title, including a nonmember, or a category. Searches alone cannot start a library.
 - A receipt belongs to one attempt: its collection, the digest of the decoded bytes, the adapter version, the app that was chosen and the exact groups, also groups that stored nothing. The same attempt gets its receipt back and writes nothing. An attempt that differs in any part is refused.
 - Count what is stored while writing. Refuse and roll back when the numbers differ from those that were confirmed, which are copied before the first title is read. The writer never leaves out a record on its own.
 - Refuse a blank key and text with a NUL character before writing. The schema refuses a NUL in a key again.
