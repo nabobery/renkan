@@ -36,7 +36,8 @@ class RestoreProcessTest {
                     fixture.controller.current().end()
                 }
                 assertTrue(Files.list(fixture.directory).use { it.findAny().isEmpty })
-                assertEquals(committed, fixture.controller.status.value is RestoreStatus.Imported)
+                val status = fixture.controller.status.value
+                assertTrue(if (committed) status is RestoreStatus.Imported else status === RestoreStatus.Empty, "Reopened after $phase with $status")
                 assertEquals(0, fixture.driver.writes)
                 if (committed) {
                     fixture.probe = { null }
