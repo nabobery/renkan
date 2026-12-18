@@ -31,4 +31,12 @@ class MergeReceiptTest {
             merged(mapOf(ImportRecord.Title to mapOf(ImportOutcome.Stored to 1, ImportOutcome.Removed to 1))).mergeLines(),
         )
     }
+
+    @Test
+    fun textThatCanNotBeKeptSafelyIsNamedSoWhateverItsLength() {
+        assertEquals(
+            "Details of chapters · 1 stored, 1 with text that can't be kept safely",
+            merged(mapOf(ImportRecord.ChapterField to mapOf(ImportOutcome.Stored to 1, ImportOutcome.Unstorable to 1))).mergeLines().last(),
+        )
+    }
 }

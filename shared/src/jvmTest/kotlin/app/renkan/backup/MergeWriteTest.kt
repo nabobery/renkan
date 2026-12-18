@@ -10,7 +10,6 @@ import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.seed
 import java.io.IOException
-import java.lang.ref.WeakReference
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.test.Test
@@ -22,7 +21,6 @@ import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
@@ -70,18 +68,26 @@ class MergeWriteTest {
     private val comparedBytes = fileBytes + (6L shl 20)
     private val reviewedBytes = comparedBytes + (7L shl 20)
 
-    private fun merging(probe: MergeProbe = MergeProbe(), available: Long = 1L shl 30, before: Fields = first, block: suspend RestoreFixture.(String) -> Unit) = libraryTest { path ->
+    /** With [isCounted], the library runs on a [CountingDispatcher] of its own. */
+    private fun merging(
+        probe: MergeProbe = MergeProbe(),
+        available: Long = 1L shl 30,
+        before: Fields = first,
+        isCounted: Boolean = false,
+        block: suspend RestoreFixture.(String) -> Unit,
+    ) = libraryTest { path ->
         seed(path, fields = before)
-        val fixture = RestoreFixture(path, available = available, merge = probe.policy)
+        val fixture = RestoreFixture(path, available = available, merge = probe.policy, libraryDispatcher = if (isCounted) CountingDispatcher() else null)
         fixture.driver.seesMerges = true
-        withTimeout(20_000) {
-            try {
-                fixture.ready()
-                fixture.block(path)
-            } finally {
-                fixture.end()
-            }
-        }
+        endingAfter(
+            {
+                withTimeout(20_000) {
+                    fixture.ready()
+                    fixture.block(path)
+                }
+            },
+            { fixture.end() },
+        )
         assertEquals(emptyList(), integrityProblems(path))
     }
 
@@ -540,7 +546,7 @@ class MergeWriteTest {
     }
 
     @Test
-    fun closingDuringTheWriteReadsALostResultBeforeTheLibraryCloses() = merging {
+    fun closingDuringTheWriteReadsALostResultBeforeTheLibraryCloses() = merging(isCounted = true) {
         val w = opened(later)
         w.comparedWith()
         val confirm = w.reviewedMerge()
@@ -555,20 +561,32 @@ class MergeWriteTest {
             lost.set(true)
             throw IOException()
         }
-        // Whether the import still held the library when its receipt was looked for again.
-        val held = CompletableDeferred<Boolean>()
-        driver.beforeBegin = { if (lost.get()) held.complete(library.state.value.savingImport) }
+        // Whether the import still held the library when it looked for the receipt of its attempt again.
+        val looked = CompletableDeferred<Boolean>()
+        driver.beforeReceipt = { if (lost.get()) looked.complete(library.state.value.savingImport) }
+        // Whether that look had happened, and the import held the library, when the connection closed.
+        val closed = CompletableDeferred<Pair<Boolean, Boolean>>()
+        driver.beforeClose = { closed.complete(looked.isCompleted to library.state.value.savingImport) }
+        val tasks = checkNotNull(libraryDispatcher)
+        // What closing does next: whether the connection was closed and the import held the library then.
+        val resumed = CompletableDeferred<Pair<Boolean, Boolean>>()
         try {
             confirm.confirm()
             committing.await()
             val closing = library.closeInBackground()
+            until { library.claimsClosed() && tasks.isIdle }
+            assertFalse(closing.isCompleted)
+            tasks.onDispatch = { resumed.complete(closed.isCompleted to library.state.value.savingImport) }
             release.countDown()
             closing.join()
         } finally {
             release.countDown()
         }
         val result = w.status.first { it !is RestoreStatus.Finishing && it !is RestoreStatus.Loading }
-        assertTrue(held.isCompleted && held.await())
+        assertTrue(looked.isCompleted && looked.await())
+        assertTrue(resumed.isCompleted)
+        assertEquals(false to false, resumed.await())
+        assertEquals(true to false, closed.await())
         assertIs<RestoreStatus.Imported>(result)
         assertEquals(1, driver.writes)
     }
@@ -763,37 +781,55 @@ class MergeWriteTest {
         assertEquals(1, driver.writes)
     }
 
+    /**
+     * What still holds the decoded file or its comparison: the merge and the confirmation of [session], kept from before
+     * the confirmation, and of the controller's session, and its pending import when that is more than the attempt and
+     * its totals. Read under the controller's lock.
+     */
+    private fun RestoreFixture.holdersOfTheFile(session: Any): List<String> = synchronized(checkNotNull(controller.privateField("lock"))) {
+        val current = controller.privateField("session")
+        val pending = controller.privateField("pending")
+        listOfNotNull(
+            "merge of the session".takeIf { session.privateField("merge") != null },
+            "confirmation of the session".takeIf { session.privateField("reviewed") != null },
+            "merge of the current session".takeIf { current?.privateField("merge") != null },
+            "confirmation of the current session".takeIf { current?.privateField("reviewed") != null },
+            "pending import".takeIf { pending != null && pending !is ReviewedImport },
+        )
+    }
+
+    @Test
+    fun aPendingImportIsOnlyItsAttemptAndTotals() {
+        assertEquals(setOf("attempt", "counts"), ReviewedImport::class.java.declaredFields.filterNot { java.lang.reflect.Modifier.isStatic(it.modifiers) }.map { it.name }.toSet())
+    }
+
     @Test
     fun nothingOfTheFileIsKeptWhileTheLibraryIsShownAgain() = merging {
         val w = opened(later)
         w.comparedWith()
         val confirm = w.reviewedMerge()
-        val contents = WeakReference(assertNotNull(assertNotNull(assertNotNull(controller.field("session")).field("merge")).field("contents")))
-        var isKept = true
+        val session = assertNotNull(controller.privateField("session"))
+        assertEquals(listOf("merge of the session", "merge of the current session"), holdersOfTheFile(session))
+        val holders = CompletableDeferred<List<String>>()
         driver.afterCommit = {
             driver.beforeListing = {
                 driver.beforeListing = {}
-                for (attempt in 1..100) {
-                    if (contents.get() == null) break
-                    System.gc()
-                    Thread.sleep(20)
-                }
-                isKept = contents.get() != null
+                holders.complete(holdersOfTheFile(session))
             }
         }
         confirm.confirm()
         assertIs<RestoreStatus.Imported>(w.mergeResult())
-        assertFalse(isKept)
+        assertTrue(holders.isCompleted)
+        assertEquals(emptyList(), holders.await())
+        assertNull(w.frame.value.merge)
     }
-
-    private fun Any.field(name: String): Any? = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)
 
     @Test
     fun anUnknownResultKeepsNothingOfTheFile() = merging {
         val w = opened(later)
         w.comparedWith()
         val confirm = w.reviewedMerge()
-        val contents = WeakReference(assertNotNull(assertNotNull(assertNotNull(controller.field("session")).field("merge")).field("contents")))
+        val session = assertNotNull(controller.privateField("session"))
         driver.afterCommit = {
             driver.refuseReceipt = true
             throw IOException()
@@ -801,10 +837,10 @@ class MergeWriteTest {
         confirm.confirm()
         assertSame(RestoreStatus.Unknown, w.mergeResult())
         w.current().end()
-        while (contents.get() != null) {
-            System.gc()
-            delay(20)
-        }
+        assertEquals(emptyList(), holdersOfTheFile(session))
+        assertNull(controller.privateField("session"))
+        assertIs<ReviewedImport>(controller.privateField("pending"))
+        assertNull(w.frame.value.merge)
         driver.refuseReceipt = false
     }
 }

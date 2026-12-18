@@ -17,17 +17,20 @@ import app.renkan.library.storage.withLibrary
 import java.io.InputStream
 import java.nio.file.Path
 import java.security.MessageDigest
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
@@ -37,18 +40,65 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
+/** Runs what it is given on [Dispatchers.Default], and tells whether any of it is still waiting to run or running. */
+internal class CountingDispatcher : CoroutineDispatcher() {
+    private val tasks = java.util.concurrent.atomic.AtomicInteger()
+
+    /** Called on the dispatching thread before each task is handed on. */
+    @Volatile var onDispatch: () -> Unit = {}
+
+    val isIdle: Boolean get() = tasks.get() == 0
+
+    override fun dispatch(context: CoroutineContext, block: Runnable) {
+        tasks.incrementAndGet()
+        onDispatch()
+        Dispatchers.Default.dispatch(context, Runnable {
+            try {
+                block.run()
+            } finally {
+                tasks.decrementAndGet()
+            }
+        })
+    }
+}
+
+internal fun Any.privateField(name: String): Any? = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)
+
+/** Whether closing has decided that no merge is claimed any more. Read under the lock that claims take. */
+internal fun LibraryController.claimsClosed(): Boolean = synchronized(checkNotNull(privateField("admission"))) { privateField("claimsClosed") as Boolean }
+
+/** Polls [condition] until it holds. The caller's timeout bounds it. */
+internal suspend fun until(condition: () -> Boolean) {
+    while (!condition()) delay(2)
+}
+
+/**
+ * Runs [body], then each of [ends] within its own limit and beside cancellation, also after [body] failed, timed out or
+ * an earlier end failed. Throws the first failure, with the later ones suppressed.
+ */
+internal suspend fun endingAfter(body: suspend () -> Unit, vararg ends: suspend () -> Unit) {
+    val failure = runCatching { body() }.exceptionOrNull()
+    val endFailures = ends.mapNotNull { end -> runCatching { withContext(NonCancellable) { withTimeout(5_000) { end() } } }.exceptionOrNull() }
+    val first = failure ?: endFailures.firstOrNull() ?: return
+    endFailures.filter { it !== first }.forEach(first::addSuppressed)
+    throw first
+}
+
+/** With [libraryDispatcher], the library runs on a scope of its own that only that dispatcher runs. */
 internal class RestoreFixture(
     val path: String,
     val driver: RestoreDriver = RestoreDriver(),
     val available: Long = 128L shl 20,
     merge: MergePolicy? = null,
+    val libraryDispatcher: CountingDispatcher? = null,
 ) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val libraryScope = libraryDispatcher?.let { CoroutineScope(SupervisorJob() + it) } ?: scope
     var pickArchive: suspend () -> app.renkan.library.access.LocalDocument? = { error("Unexpected archive") }
     val library = LibraryController(path, PathDocuments(), object : ChapterPicker {
         override suspend fun pickArchive() = pickArchive.invoke()
         override suspend fun pickFolder() = error("Unexpected folder")
-    }, NoGrants, scope, app.renkan.library.index.LocalChapterIndexer(), {},
+    }, NoGrants, libraryScope, app.renkan.library.index.LocalChapterIndexer(), {},
         open = { app.renkan.library.storage.LibraryDatabase.open(it, driver) })
     val directory = Path.of("$path.stages")
     var afterAdmission: () -> Unit = {}
@@ -75,12 +125,14 @@ internal class RestoreFixture(
         controller.status.first { it !is RestoreStatus.Loading }
     }
 
-    suspend fun end() {
-        controller.end()
-        assertEquals(0L, controller.reservedBytes)
-        library.close()
-        scope.cancel()
-    }
+    /** Each step runs, also when one before it failed. */
+    suspend fun end() = endingAfter(
+        { controller.end() },
+        { assertEquals(0L, controller.reservedBytes) },
+        { library.close() },
+        { scope.cancel() },
+        { libraryScope.cancel() },
+    )
 
     fun window(bytes: ByteArray, declared: Long? = bytes.size.toLong()) = controller.openWindow { entry ->
         if (!entry.claim()) return@openWindow null

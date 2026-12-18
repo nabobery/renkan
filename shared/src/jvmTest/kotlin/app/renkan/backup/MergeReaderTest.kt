@@ -27,15 +27,19 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** A chapter that is read while a backup is merged, with the controllers of the application. */
 class MergeReaderTest {
@@ -86,24 +90,29 @@ class MergeReaderTest {
         }
     }
 
+    /** Ends the controllers, each within its own limit and however [block] ended, before the files are deleted. */
     private fun reading(block: suspend Reading.() -> Unit) = libraryTest { path ->
         seed(path, fields = first)
         val root = Files.createTempDirectory("renkan-merge-reading").toRealPath()
-        val reading = Reading(path, root)
         try {
-            withTimeout(60_000) {
-                with(reading) {
-                    library.state.first { it.loaded && it.categoriesCurrent }
-                    restore.status.first { it is RestoreStatus.Imported }
-                    library.addFile()
-                    library.state.first { state -> state.activity == null && state.editions.size == 2 }
-                    block()
-                    restore.end()
-                    library.close()
-                }
-            }
+            val reading = Reading(path, root)
+            endingAfter(
+                {
+                    withTimeout(60_000) {
+                        with(reading) {
+                            library.state.first { it.loaded && it.categoriesCurrent }
+                            restore.status.first { it is RestoreStatus.Imported }
+                            library.addFile()
+                            library.state.first { state -> state.activity == null && state.editions.size == 2 }
+                            block()
+                        }
+                    }
+                },
+                { reading.restore.end() },
+                { reading.library.close() },
+                { reading.scope.cancel() },
+            )
         } finally {
-            reading.scope.cancel()
             root.toFile().deleteRecursively()
         }
     }
@@ -125,11 +134,14 @@ class MergeReaderTest {
             entered.complete(Unit)
             check(release.await(20, SECONDS))
         }
-        w.reviewedMerge().confirm()
-        entered.await()
-        reader.scrollBy(900f)
-        reader.settle()
-        release.countDown()
+        try {
+            w.reviewedMerge().confirm()
+            entered.await()
+            reader.scrollBy(900f)
+            reader.settle()
+        } finally {
+            release.countDown()
+        }
         val stored = assertIs<RestoreStatus.Imported>(w.mergeResult())
         assertTrue(stored.isMerge)
         assertEquals(reader, library.reader.value)
@@ -142,24 +154,54 @@ class MergeReaderTest {
 
     @Test
     fun aChapterOpenedDuringTheWriteLoadsAfterIt() = reading {
-        beforeReading = { restore.current()::end }
         val w = window(later)
         w.choose()
         w.asked()
         w.comparedWith()
-        val entered = CompletableDeferred<Unit>()
-        val release = CountDownLatch(1)
-        driver.beforeCommit = {
-            driver.beforeCommit = {}
-            entered.complete(Unit)
-            check(release.await(20, SECONDS))
+        // Once the merge committed, the listing is taken before the import can show it, so the import waits after its
+        // write and outside SQLite. Whoever takes the listing lets it go once it is freed, even when it is freed first.
+        val listing = library.RestoreListing()
+        val held = CompletableDeferred<Unit>()
+        val free = CompletableDeferred<Unit>()
+        driver.afterCommit = {
+            driver.afterCommit = {}
+            scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                listing.invalidate()
+                try {
+                    held.complete(Unit)
+                    free.await()
+                } finally {
+                    listing.release()
+                }
+            }
         }
-        w.reviewedMerge().confirm()
-        entered.await()
-        val reader = open()
-        delay(200)
-        assertEquals(ReaderView.Opening, reader.view.value)
-        release.countDown()
+        // The work that opening the chapter ends first, and when its loading reaches it.
+        val ended = CompletableDeferred<PreviewWork>()
+        val reached = CompletableDeferred<Unit>()
+        beforeReading = {
+            val work = restore.current()
+            ended.complete(work)
+            suspend {
+                reached.complete(Unit)
+                work.end()
+            }
+        }
+        val reader = try {
+            w.reviewedMerge().confirm()
+            held.await()
+            assertEquals(RestoreStatus.Finishing, restore.status.value)
+            val writing = restore.current()
+            val reader = open()
+            assertSame(writing, ended.await())
+            until { reached.isCompleted || reader.view.value != ReaderView.Opening }
+            assertTrue(reached.isCompleted)
+            // SQLite is free, so only the import holds the chapter back.
+            library.openDatabase().read { }
+            assertNull(withTimeoutOrNull(1_000) { reader.view.first { it != ReaderView.Opening } })
+            reader
+        } finally {
+            free.complete(Unit)
+        }
         reader.shown()
         assertIs<RestoreStatus.Imported>(restore.status.value)
         library.closeChapter()

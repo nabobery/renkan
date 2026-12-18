@@ -423,7 +423,7 @@ internal fun ImportOutcome.explanation(): String = when (this) {
     ImportOutcome.UnknownTime -> "without a time"
     ImportOutcome.NeedsChoice -> "waiting for your choice"
     ImportOutcome.Repeated -> "in the file more than once"
-    ImportOutcome.Unstorable -> "too long to keep"
+    ImportOutcome.Unstorable -> "with text that can't be kept safely"
 }
 
 private fun TitleValue.offer(fileTitle: String?): String = when (this) {
