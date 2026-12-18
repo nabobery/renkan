@@ -8,6 +8,7 @@ import app.renkan.library.access.PathDocuments
 import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.index.TestZip
 import app.renkan.library.storage.CategoryId
+import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportOutcome
