@@ -478,7 +478,7 @@ class LibraryController internal constructor(
     override suspend fun outsideDetails(id: EditionId, hiddenCategory: CategoryId?, page: Int) =
         database.await().read { reader ->
             reader.display.outsideDetails(id, hiddenCategory, page)?.let { details ->
-                ListingPage(details.chapters.rows.map { it.disconnected() }, details.chapters.hasNext)
+                OutsideTitleDetails(details.title, ListingPage(details.chapters.rows.map { it.disconnected() }, details.chapters.hasNext))
             }
         }
 

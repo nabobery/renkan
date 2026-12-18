@@ -43,6 +43,11 @@ internal class MergeRun(
     private val publish: (MergeFrame?, Long?) -> Unit,
     /** The IDs of a new attempt, and of a new collection for it. */
     private val ids: () -> Pair<ImportAttemptId, ImportCollectionId>,
+    /** Makes the opaque, increasing numbers that tell sessions and comparisons apart. Called only while [lock] is held. */
+    private val nextToken: () -> Long = run {
+        var last = 0L
+        { ++last }
+    },
     /**
      * Writes what was reviewed against a version of the listing. It asks the second function once nothing has to be
      * waited for, and the third, while it holds [lock], whether the review is still wanted. Returns why it promised nothing,
@@ -50,8 +55,8 @@ internal class MergeRun(
      */
     private val write: suspend (ReviewedMerge, Long, suspend () -> Unit, () -> Boolean) -> MergeProblem?,
 ) {
-    /** One press of Compare. */
-    private class Comparison(val scope: MergeScope)
+    /** One press of Compare, or its restart for another listing. [id] is what the screen sees of it. */
+    private class Comparison(val id: Long, val scope: MergeScope)
 
     /** One request for a page of collections. Another one for the same page is another request. */
     private class Place(val page: Int = 0, val looks: Int = 0)
@@ -95,6 +100,7 @@ internal class MergeRun(
     private var problem: MergeProblem? = null
     private var preview: MergePreview? = null
     private var chapters: ChapterPage? = null
+    private var sessionToken = 0L
 
     /** Set while the controller's lock is held, once the controller promised to write. */
     @Volatile private var promoted = false
@@ -109,7 +115,7 @@ internal class MergeRun(
             preview == null && problem == null -> MergeStage.Comparing
             else -> MergeStage.Compared
         }
-        MergeFrame(collections, sources, contents.unlistedSources, request.answers, stage, problem, request.choices, preview, chapters, request.review?.step ?: MergeStep.Choosing, isComplete).also { latest = it }
+        MergeFrame(collections, sources, contents.unlistedSources, request.answers, stage, problem, request.choices, preview, chapters, request.review?.step ?: MergeStep.Choosing, isComplete, sessionToken, request.comparison?.id).also { latest = it }
     }
 
     private fun shown(request: Request): MergeFrame {
@@ -157,7 +163,7 @@ internal class MergeRun(
             }
         }
         problem = null
-        return shown(request.copy(comparison = Comparison(scope), choices = request.choices.withoutAgreements(), pages = Pages(), review = null))
+        return shown(request.copy(comparison = Comparison(nextToken(), scope), choices = request.choices.withoutAgreements(), pages = Pages(), review = null))
     }
 
     fun reconsider(): MergeFrame? {
@@ -309,7 +315,10 @@ internal class MergeRun(
         found = null
         collections = null
         listed = listing.version.takeIf { listing.isCurrent }
-        requests.value = requests.value.let { it.copy(choices = it.choices.withoutAgreements(), pages = Pages(), review = null) }
+        sessionToken = nextToken()
+        requests.value = requests.value.let {
+            it.copy(comparison = it.comparison?.let { current -> Comparison(nextToken(), current.scope) }, choices = it.choices.withoutAgreements(), pages = Pages(), review = null)
+        }
         publish(null, null)
         listing.isCurrent
     }
@@ -507,7 +516,7 @@ internal class MergeRun(
                     val request = requests.value
                     if (request.review === review && shows(listing)) {
                         withhold()
-                        requests.value = request.copy(comparison = Comparison(comparison.scope), choices = request.choices.withoutAgreements(), pages = Pages(), review = null)
+                        requests.value = request.copy(comparison = Comparison(comparison.id, comparison.scope), choices = request.choices.withoutAgreements(), pages = Pages(), review = null)
                         show(listing)
                     }
                 }

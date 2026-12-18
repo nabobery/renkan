@@ -80,6 +80,9 @@ internal class RestoreController(
     /** Only the running [Work] uses it, and each waits for the one before. */
     private var directory: CollectionDirectory? = null
 
+    /** The last number given to a merge session or comparison, so that another file never shows one again. Guarded by [lock]. */
+    private var mergeToken = 0L
+
     private inner class Work(val job: Job) : PreviewWork {
         override suspend fun end() {
             val cancel = synchronized(lock) {
@@ -591,7 +594,7 @@ internal class RestoreController(
             s.publish(RestoreFrame(state, revision = merge?.choices?.revision ?: 0, listingVersion = version, merge = merge))
         }
         val run = MergeRun(
-            file, policy, target, memory, library, db, known, lock, { leases.checkPreview(requireSpace(checkNotNull(file.usage))) }, ::publish, ids,
+            file, policy, target, memory, library, db, known, lock, { leases.checkPreview(requireSpace(checkNotNull(file.usage))) }, ::publish, ids, { ++mergeToken },
         ) { merge, version, probe, wanted -> write(s, db, gate, merge, version, probe, wanted) }
         synchronized(lock) { s.merge = run }
         run.run()

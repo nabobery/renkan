@@ -97,6 +97,16 @@ internal class MergeFrame(
     val step: MergeStep,
     /** Whether the file is known to be complete. Another one can only be compared. */
     val isComplete: Boolean,
+    /**
+     * An opaque UI sequence number of the run of questions and collections this frame belongs to, never a database ID.
+     * It stays across page turns and changes with the listing or the file.
+     */
+    val session: Long = 0L,
+    /**
+     * An opaque UI sequence number of the comparison shown, never a database ID. Null while [stage] is
+     * [MergeStage.Asking]. Each new comparison, also one restarted for another listing, gets a new one.
+     */
+    val comparison: Long? = null,
 ) {
     /** What is shown is what the choices lead to, and nothing that only an answer can settle is in the way. */
     val canReview: Boolean get() = isComplete && (step == MergeStep.Choosing || step == MergeStep.Checked) &&
