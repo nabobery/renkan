@@ -7,6 +7,7 @@ import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
 import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.index.TestZip
+import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportOutcome
@@ -79,11 +80,14 @@ class LinkedReadingTest {
 
         suspend fun idle(): LibraryState = library.state.first { it.loaded && it.activity == null }
 
-        /** One title from a backup, in the library, with one chapter the other app read and claimed. */
-        suspend fun seed(): EditionId {
+        /**
+         * One title from a backup, in the library, with one chapter the other app read and claimed.
+         * The chapter's key names it, so a test can look for that name where it must not appear.
+         */
+        suspend fun seed(chapterKey: String = "/1"): EditionId {
             val title = ImportFixture.title(
                 "/solo", added = true,
-                chapters = listOf(ImportFixture.chapter("/1", reading = ImportedReadingFacts(isRead = true, lastPage = 1))),
+                chapters = listOf(ImportFixture.chapter(chapterKey, reading = ImportedReadingFacts(isRead = true, lastPage = 1))),
             ).copy(shownTitle = "Imported title")
             val counts = mapOf(
                 ImportRecord.Title to 1, ImportRecord.Chapter to 1, ImportRecord.Reading to 1,
@@ -106,10 +110,10 @@ class LinkedReadingTest {
         suspend fun link(file: Path) = link(idle().editions.single().chapters.single(), file)
 
         /** Links [file] as the pages of [chapter], whichever window shows it. */
-        suspend fun link(chapter: LibraryChapter, file: Path) {
+        suspend fun link(chapter: LibraryChapter, file: Path, hiddenCategory: CategoryId? = null) {
             picker.archives.addLast(file)
             val before = library.state.value.listingVersion
-            library.linkFile(chapter, hiddenCategory = null, before, Agreement())
+            library.linkFile(chapter, hiddenCategory, before, Agreement())
             // Another link left the same notice behind, so wait for this one's listing instead.
             library.state.first { it.listingVersion > before && it.notice == "Linked 1 chapter." }
         }
@@ -139,6 +143,40 @@ class LinkedReadingTest {
                 db.read { reader ->
                     reader.series().flatMap { series -> reader.editions(series.id) }
                         .single { reader.chapters(it.id).isNotEmpty() }.id
+                }
+            }
+        }
+
+        /**
+         * A title from a backup, outside the library, kept in a hidden category, with one chapter
+         * that has no pages. Returns its edition and the hidden category that reveals it.
+         */
+        suspend fun seedHiddenOutside(): Pair<EditionId, CategoryId> {
+            val title = ImportFixture.title(
+                "/hidden-outside", added = false, mustStayHidden = true, categories = setOf(1),
+                chapters = listOf(ImportFixture.chapter("/o1")),
+            ).copy(shownTitle = "Hidden outside title")
+            val counts = mapOf(
+                ImportRecord.Nonmember to 1, ImportRecord.Chapter to 1,
+                ImportRecord.Category to 2, ImportRecord.Assignment to 1,
+            ).mapValues { mapOf(ImportOutcome.Stored to it.value) }
+            withLibrary(databasePath) { db ->
+                db.write {
+                    it.imports.restoreFresh(
+                        ImportFixture.attempt(),
+                        ImportFixture.restore(
+                            listOf(title), counts,
+                            categories = listOf(ImportFixture.open, ImportFixture.hidden),
+                        ),
+                        ImportFixture.at,
+                    )
+                }
+            }
+            return withLibrary(databasePath) { db ->
+                db.read { reader ->
+                    val edition = reader.series().flatMap { series -> reader.editions(series.id) }
+                        .single { reader.chapters(it.id).isNotEmpty() }
+                    edition.id to reader.categories().single { it.hidden }.id
                 }
             }
         }
@@ -272,5 +310,46 @@ class LinkedReadingTest {
         assertTrue("changed" in refused.notice!!, refused.notice)
         assertEquals(0, progress.generation)
         assertTrue(claimed.hasActiveClaim)
+    }
+
+    @Test
+    fun markNoticesOfAnImportedChapterNameNeitherItNorItsTitle() = fixture {
+        seed(chapterKey = "/secret")
+        link(archive("Linked.cbz", 1, 2))
+        val chapter = idle().editions.single().chapters.single()
+        assertEquals("Name of /secret", chapter.title)
+
+        library.markUnread(chapter)
+        val unread = library.state.first { it.notice == "Marked the chapter unread." }
+        // The chapter no longer stands as it was shown, so the same mark is refused.
+        library.markUnread(chapter)
+        val refused = library.state.first {
+            it.notice == "The chapter changed since the library showed it, so it wasn't marked. Try again."
+        }
+
+        assertEquals("Marked the chapter unread.", unread.notice)
+        assertEquals("The chapter changed since the library showed it, so it wasn't marked. Try again.", refused.notice)
+        for (notice in listOfNotNull(unread.notice, refused.notice)) {
+            for (secret in listOf("Name of /secret", "/secret", "/solo", "Imported title")) {
+                assertFalse(secret in notice, "$notice names $secret")
+            }
+        }
+    }
+
+    @Test
+    fun aHiddenTitleOutsideTheLibraryTakesMarksOnceThePersonShowsIt() = fixture {
+        val (outsideId, hiddenCategory) = seedHiddenOutside()
+        val chapter = assertNotNull(library.outsideDetails(outsideId, hiddenCategory, 0)).chapters.rows.single()
+        link(chapter, archive("Outside.cbz", 1, 2), hiddenCategory = hiddenCategory)
+
+        // The title is the one the Outside window shows, so its chapter takes marks there.
+        library.openChapter(chapter.id)
+        withTimeout(20_000) { library.reader.filterNotNull().first() }
+        val shown = library.state.first { it.unlisted != null }
+        library.markRead(shown.unlisted!!.chapters.single())
+        val marked = library.state.first { it.unlisted?.chapters?.single()?.read == true }
+
+        assertTrue(marked.unlisted!!.chapters.single().read)
+        assertTrue(library.openDatabase().read { it.readingProgress(chapter.id).completed })
     }
 }
