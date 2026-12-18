@@ -849,19 +849,23 @@ class LibraryController internal constructor(
         private suspend fun <T> writeAdmitted(version: Long, probe: suspend () -> Unit, admit: () -> Boolean, apply: suspend () -> T): T? {
             listing.lock(this)
             probe()
+            var accepted = false
             val written = synchronized(admission) {
                 val state = mutableState.value
-                val accepted = !restoreWritesClosed && state.loaded && state.categoriesCurrent &&
+                accepted = !restoreWritesClosed && state.loaded && state.categoriesCurrent &&
                     state.listingVersion == version && state.canStartAction && admit()
-                if (accepted) CompletableDeferred<Unit>().also { activeRestoreWrite = it } else null
-            } ?: return null
+                if (accepted && claim == null) CompletableDeferred<Unit>().also { activeRestoreWrite = it } else null
+            }
+            if (!accepted) return null
             return withContext(NonCancellable) {
                 try {
                     mutableState.startRestoreLifetime { it.staleListing(updatingRestore = true) }
                     apply()
                 } finally {
-                    synchronized(admission) { if (activeRestoreWrite === written) activeRestoreWrite = null }
-                    written.complete(Unit)
+                    if (written != null) {
+                        synchronized(admission) { if (activeRestoreWrite === written) activeRestoreWrite = null }
+                        written.complete(Unit)
+                    }
                 }
             }
         }
@@ -903,12 +907,10 @@ class LibraryController internal constructor(
                 running?.cancelAndJoin()
                 edits.close()
                 editor.join()
-                val (activeWrite, activeClaim) = synchronized(admission) {
+                synchronized(admission) {
                     restoreWritesClosed = true
-                    activeRestoreWrite to claim
-                }
-                activeWrite?.await()
-                activeClaim?.await()
+                    claim ?: activeRestoreWrite
+                }?.await()
                 serial.withLock {
                     if (database.isCompleted && !database.isCancelled) runCatching { database.await().close() }
                     database.cancel()
