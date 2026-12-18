@@ -258,6 +258,19 @@ class MergePlanTest {
     }
 
     @Test
+    fun listsWithNothingThatCanBeKeptAreLeftOut() = decoding {
+        val genres = title { text(7, "bad\u0000") }
+        assertEquals(mapOf(Unchanged to 1), genres.of(ImportRecord.Title))
+        assertFalse(genres.isOffered(MergeItem.Title(0, TitleValue.Genres)))
+        val empty = title { text(7, "") }
+        assertEquals(mapOf(KeptLocal to 1), empty.of(ImportRecord.Title))
+        assertTrue(empty.isOffered(MergeItem.Title(0, TitleValue.Genres)))
+        val translated = facts.copy(excludedTranslators = listOf("a"))
+        assertEquals(0, title(translated) { text(108, "bad\u0000") }.detailDifferences)
+        assertEquals(1, title(translated) { text(108, "bad\u0000"); text(108, "x") }.detailDifferences)
+    }
+
+    @Test
     fun acceptingOneOfTwoValuesLeavesTheOther() = decoding {
         val plan = title { text(4, "B"); text(6, "E") }
         val accepted = MergePlan(plan.facts, plan.choices.change(items = setOf(MergeItem.Title(0, TitleValue.Artist))))

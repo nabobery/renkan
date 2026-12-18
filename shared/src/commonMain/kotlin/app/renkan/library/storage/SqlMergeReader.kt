@@ -18,6 +18,9 @@ private const val WITNESS_VISITS = 4L
 /** The imported chapter, the chapter it became and the four tables of its reading. */
 private const val CHAPTER_VISITS = 6L
 
+/** The imported edition, its edition and its series. */
+private const val TITLE_VISITS = 3L
+
 /**
  * Reads what a comparison needs within one transaction. It counts rows and measures text before it copies any,
  * and keeps its statements for the next title until [close].
@@ -53,7 +56,7 @@ internal class SqlMergeReader(
     }
 
     override fun title(collection: ImportCollectionId, sourceKey: String, seriesKey: String): StoredMatch? {
-        budget.visit()
+        budget.visit(TITLE_VISITS)
         val found = list(
             """
             SELECT CASE WHEN octet_length(i.edition_id) <= ? THEN i.edition_id END, i.added, e.removed_at IS NOT NULL,

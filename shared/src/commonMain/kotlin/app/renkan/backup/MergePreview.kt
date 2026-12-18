@@ -81,7 +81,7 @@ internal fun mergePreviewOf(plan: MergePlan, page: Int, categoryPage: Int = 0): 
         val offered = TitleValue.entries.filterTo(LinkedHashSet()) { plan.isOffered(MergeItem.Title(position, it)) }
         MergeRow(
             position, if (match == null) fileTitle else match.shownTitle.shortened(), facts.sourceName(position), isKnown = match != null, offered,
-            fileTitle = fileTitle.takeIf { TitleValue.Title in offered }, hasChapterOffers = match != null && offersOf(plan, position, match).any(),
+            fileTitle = fileTitle.takeIf { TitleValue.Title in offered }, hasChapterOffers = match != null && plan.offeredChapters(position).isNotEmpty(),
         )
     }
     val questions = plan.categoryQuestions().withPlaces()
@@ -96,16 +96,14 @@ internal fun mergePreviewOf(plan: MergePlan, page: Int, categoryPage: Int = 0): 
 internal fun chapterOffers(plan: MergePlan, title: Int, page: Int): Pair<List<ChapterOffer>, Boolean> {
     require(page >= 0)
     val match = plan.facts.titles.getOrNull(title) as? TitleMatch.Open ?: return emptyList<ChapterOffer>() to false
+    val offered = plan.offeredChapters(title)
     val first = page.toLong() * TitlePage.ROWS
-    if (first >= match.chapters.size) return emptyList<ChapterOffer>() to false
-    val found = offersOf(plan, title, match).drop(first.toInt()).take(TitlePage.ROWS + 1).toList()
-    return found.take(TitlePage.ROWS) to (found.size > TitlePage.ROWS)
-}
-
-private fun offersOf(plan: MergePlan, title: Int, match: TitleMatch.Open): Sequence<ChapterOffer> =
-    match.chapters.asSequence().withIndex().mapNotNull { (position, chapter) ->
-        chapter ?: return@mapNotNull null
-        val incoming = plan.facts.contents.snapshot.series[title].chapters[position]
+    if (first >= offered.size) return emptyList<ChapterOffer>() to false
+    val end = minOf(offered.size.toLong(), first + TitlePage.ROWS).toInt()
+    val series = plan.facts.contents.snapshot.series[title]
+    val rows = offered.subList(first.toInt(), end).mapNotNull { position ->
+        val chapter = match.chapters[position] ?: return@mapNotNull null
+        val incoming = series.chapters[position]
         ChapterOffer(
             position, chapter.shownNumber?.shortened(), chapter.shownTranslation?.shortened(),
             claim = if (!plan.isOffered(MergeItem.Claim(title, position))) null else OfferedClaim(
@@ -113,8 +111,10 @@ private fun offersOf(plan: MergePlan, title: Int, match: TitleMatch.Open): Seque
             ),
             bookmark = incoming.isBookmarked.value.takeIf { plan.isOffered(MergeItem.Bookmark(title, position)) },
             history = plan.isOffered(MergeItem.History(title, position)),
-        ).takeIf { it.claim != null || it.bookmark != null || it.history }
+        )
     }
+    return rows to (offered.size > end)
+}
 
 private fun List<CategoryQuestion>.withPlaces(): List<CategoryQuestion> {
     val alike = groupingBy { it.name }.eachCount()
