@@ -178,13 +178,115 @@ class MergeScreenTest {
             assertEquals(setOf<MergeItem>(MergeItem.Title(0, TitleValue.Title), MergeItem.Bookmark(0, 0)), w.frame.value.merge!!.choices.items)
             assertFalse(Q in w.frame.value.merge!!.choices.groups)
             assertFalse("private-" in wholeScreen())
-            assertTrue(onAllNodesWithText("Confirm import").fetchSemanticsNodes().isEmpty() && onAllNodesWithText("Review import").fetchSemanticsNodes().isEmpty())
+            find("Review import").assertIsEnabled()
+            assertTrue(onAllNodesWithText("Confirm import").fetchSemanticsNodes().isEmpty())
             find("Change these answers").performClick()
             find("Yes, from the same device").assertIsSelected()
             assertTrue(onAllNodesWithText("What would happen").fetchSemanticsNodes().isEmpty())
         }
         assertEquals(before, libraryRows(path))
         assertEquals(0, f.driver.writes)
+    }
+
+    @Test
+    fun aReviewedImportIsConfirmedOnTheScreenAndItsReceiptShows() = withWindow { f, _ ->
+        f.driver.seesMerges = true
+        val w = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            find("Review import").performClick()
+            await(w) { it.step == MergeStep.Confirm }
+            onNodeWithText("Check what would change, then confirm the import. Nothing was imported yet.").assertExists()
+            find("Keep the file").assertExists()
+            find("Go back").performClick()
+            await(w) { it.step == MergeStep.Choosing }
+            find("Review import").performClick()
+            await(w) { it.step == MergeStep.Confirm }
+            assertFalse("private-" in wholeScreen())
+            find("Confirm import").performClick()
+            waitUntil(timeoutMillis = 10_000) { w.status.value.let { it is RestoreStatus.Imported && it.isMerge } }
+            find("Merged into your library.").assertExists()
+            find("Titles ·").assertExists()
+            assertFalse("private-" in wholeScreen(minimum = 0))
+        }
+        assertEquals(1, f.driver.writes)
+    }
+
+    @Test
+    fun aReviewThatChangesNothingSaysSoAndOffersToLookAgain() = withWindow { f, path ->
+        val before = libraryRows(path)
+        val w = f.window(proto(stored))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            assertTrue(onAllNodesWithText("Review import").fetchSemanticsNodes().isEmpty())
+            find("Check again").performClick()
+            await(w) { it.step == MergeStep.Checked }
+            onNodeWithText("Your library was checked again. There is nothing to import.").assertExists()
+            find("Check again").assertIsEnabled()
+        }
+        assertEquals(before, libraryRows(path))
+    }
+
+    @Test
+    fun anImportTheLibraryTurnedDownSaysWhyAndKeepsTheEarlierOne() = withWindow { f, path ->
+        val w = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            find("Review import").performClick()
+            await(w) { it.step == MergeStep.Confirm }
+            app.renkan.library.storage.rawExecute(path, "UPDATE series SET title = 'Other' WHERE title = 'Shown'")
+            find("Confirm import").performClick()
+            waitUntil(timeoutMillis = 10_000) { w.status.value is RestoreStatus.NotMerged }
+            find("Your library changed after the review, so nothing was imported.").assertExists()
+            find("Earlier import").assertExists()
+        }
+    }
+
+    @Test
+    fun anUnreadableResultShowsTheEarlierImportApart() = withWindow { f, _ ->
+        f.driver.seesMerges = true
+        val w = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            find("Review import").performClick()
+            await(w) { it.step == MergeStep.Confirm }
+            f.driver.afterCommit = {
+                f.driver.refuseReceipt = true
+                throw java.io.IOException()
+            }
+            find("Confirm import").performClick()
+            waitUntil(timeoutMillis = 10_000) { w.status.value == RestoreStatus.Unknown }
+            find("The import result could not be read.").assertExists()
+            find("Earlier import").assertExists()
+            find("This doesn't tell whether the import that was just confirmed was applied.").assertExists()
+            f.driver.refuseReceipt = false
+        }
+    }
+
+    @Test
+    fun aFileThatMayBeIncompleteCanOnlyBeCompared() = withWindow { f, _ ->
+        f.largestFile = Long.MAX_VALUE
+        val w = f.window(proto(later), declared = null)
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            find("The file may be incomplete. Choose a fresh gzip backup to import.").assertExists()
+            assertTrue(onAllNodesWithText("Review import").fetchSemanticsNodes().isEmpty())
+        }
     }
 
     @Test
@@ -313,6 +415,86 @@ class MergeScreenTest {
             waitForIdle()
             assertEquals(0, w.frame.value.merge!!.preview!!.page.index)
             find("Titles 1–50 of 111").assertExists()
+        }
+    }
+
+    @Test
+    fun aPressHeldOnReviewImportDoesNothingOnTheNextFrame() = withWindow { f, _ ->
+        val w = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            find("Review import").assertIsEnabled().performTouchInput { down(center) }
+            val shown = w.frame.value.merge!!
+            runOnIdle {
+                // The change and its settled frame in one go, so that the button stays composed and enabled in between.
+                w.visit().actions(w.frame.value).merge.change(MergeEdit.Item(MergeItem.Title(0, TitleValue.Title), isAccepted = true))
+                runBlocking { withTimeout(10_000) { w.frame.first { it.merge?.let { m -> m !== shown && m.choices.items.isNotEmpty() && m.canReview && m.isSettled() } == true } } }
+            }
+            waitForIdle()
+            onRoot().performTouchInput { up() }
+            waitForIdle()
+            assertEquals(MergeStep.Choosing, w.frame.value.merge!!.step)
+            find("Review import").performClick()
+            await(w) { it.step == MergeStep.Confirm }
+        }
+        assertEquals(0, f.driver.writes)
+    }
+
+    @Test
+    fun aPressHeldOnConfirmImportDoesNothingOnTheNextFrame() = withWindow { f, _ ->
+        f.driver.seesMerges = true
+        val w = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            find("Review import").performClick()
+            await(w) { it.step == MergeStep.Confirm }
+            find("Confirm import").performTouchInput { down(center) }
+            val shown = w.frame.value.merge!!
+            runOnIdle {
+                // Back and a fresh review in one go, so that the button stays composed in between.
+                w.visit().actions(w.frame.value).merge.withdraw()
+                w.visit().actions(w.frame.value).merge.review()
+                runBlocking { withTimeout(10_000) { w.frame.first { it.merge?.let { m -> m !== shown && m.step == MergeStep.Confirm } == true } } }
+            }
+            waitForIdle()
+            onRoot().performTouchInput { up() }
+            waitForIdle()
+            assertEquals(MergeStep.Confirm, w.frame.value.merge?.step)
+            assertEquals(0, f.driver.writes)
+            find("Confirm import").performClick()
+            waitUntil(timeoutMillis = 10_000) { w.status.value.let { it is RestoreStatus.Imported && it.isMerge } }
+        }
+        assertEquals(1, f.driver.writes)
+    }
+
+    @Test
+    fun aLibraryThatChangedUnseenComparesAgainWithoutWhatWasTyped() = withWindow(before = { category("Word", 1); series(7, "S") { text(3, "Shown") } }) { f, path ->
+        val w = f.window(proto { category("word", 1); series(7, "S") { text(3, "Shown"); varint(17, 1) } })
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            find("Leave out “word”").performClick()
+            await(w) { it.preview?.categories?.singleOrNull()?.isUnanswered == false && it.isSettled() }
+            find("Another name for “word”").performTextInput("typed-stale")
+            assertTrue("typed-stale" in allText())
+            find("Change these answers").requestFocus().assertIsFocused()
+            // Written past the library, so that its listing stays the same.
+            app.renkan.library.storage.rawExecute(path, "UPDATE series SET title = 'Other' WHERE title = 'Shown'")
+            val before = w.frame.value.merge!!
+            val version = w.frame.value.listingVersion
+            find("Check again").assertIsEnabled().performClick()
+            await(w) { it !== before && it.stage == MergeStage.Compared && it.step == MergeStep.Choosing && it.isSettled() }
+            assertEquals(version, w.frame.value.listingVersion)
+            assertFalse("typed-stale" in allText())
+            find("What to include").assertIsFocused()
         }
     }
 

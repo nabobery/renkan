@@ -66,6 +66,7 @@ import app.renkan.backup.CategoryConflicts
 import app.renkan.backup.DEVICE_FILES
 import app.renkan.backup.GroupCount
 import app.renkan.backup.LossReason
+import app.renkan.backup.MergeRefusal
 import app.renkan.backup.MergeStage
 import app.renkan.backup.Omission
 import app.renkan.backup.PreviewGroup
@@ -80,6 +81,7 @@ import app.renkan.backup.RestoreVisit
 import app.renkan.backup.RestoreWindow
 import app.renkan.backup.TitlePage
 import app.renkan.backup.TitleRow
+import app.renkan.library.storage.ImportOutcome
 import app.renkan.library.LocalLibrary
 
 @Composable
@@ -93,7 +95,10 @@ internal fun BackupScreen(
 ) {
     val window = backups as? RestoreWindow
     val frame = window?.frame?.collectAsState()?.value
-    val result = window?.status?.collectAsState()?.value
+    // One state, so that the result and the last receipt shown are always of the same moment.
+    val outcome = window?.outcome?.collectAsState()?.value
+    val result = outcome?.status
+    val last = outcome?.last
     val actions = remember(backups, frame, visit) { if (frame == null) backups else checkNotNull(visit).actions(frame) }
     val shown = frame?.state ?: backups.state.collectAsState().value
     val listing = library?.state?.collectAsState()?.value
@@ -154,7 +159,7 @@ internal fun BackupScreen(
                                 }
                             }
                         }
-                        receipt(result, visit)
+                        receipt(result, last, visit)
                         if (result == RestoreStatus.Finishing || result == RestoreStatus.Unknown) return@LazyColumn
                     } else item {
                         Explanation("Renkan reads the file you choose and shows what it holds. It imports nothing, and neither the file nor your library changes.")
@@ -210,11 +215,20 @@ private fun Review(frame: RestoreFrame, actions: RestoreActions, preview: Backup
 
 private fun String.words() = replace(Regex("([a-z])([A-Z])"), "$1 $2").lowercase()
 
-private fun LazyListScope.receipt(result: RestoreStatus, visit: RestoreVisit) {
+/** The [result] of the last import that was started, and apart from it the [last] one that the library has a receipt of. */
+private fun LazyListScope.receipt(result: RestoreStatus, last: RestoreStatus.Imported?, visit: RestoreVisit) {
     when (result) {
         RestoreStatus.Empty, RestoreStatus.Finishing -> Unit
         RestoreStatus.Loading -> item { Line("Checking the last import…") }
         RestoreStatus.NotApplied -> item { Line("The import was not applied. Choose the file again to start over.") }
+        is RestoreStatus.NotMerged -> item {
+            Line(
+                when (result.reason) {
+                    MergeRefusal.Stale -> "Your library changed after the review, so nothing was imported. Compare the file again."
+                    MergeRefusal.TooLarge -> "Your library is now too large to compare with the file on this device, so nothing was imported."
+                },
+            )
+        }
         RestoreStatus.Conflict -> item { Line("The recorded import does not match. No further import will run.") }
         RestoreStatus.Unavailable -> item { Line("The library could not be opened. Reopen it to check the last import.") }
         RestoreStatus.Unknown -> item {
@@ -224,17 +238,37 @@ private fun LazyListScope.receipt(result: RestoreStatus, visit: RestoreVisit) {
                 Line("Until it can be read, Renkan can't tell whether the import was applied, and no new import can start. If this keeps failing, close Renkan completely and open it again, then check here.")
             }
         }
-        is RestoreStatus.Imported -> item {
-            Column(Modifier.repositoryContent()) {
-                Heading("Last import · ${result.at}")
-                Line("Selected groups · " + result.groups.joinToString { it.name.words() })
-                if (result.discrepancy) Line("Recorded totals differ from the preview. These are the recorded totals.")
-                result.counts.forEach { (record, counts) ->
-                    Line(record.name.words().replaceFirstChar { it.uppercase() } + " · " +
-                        counts.entries.joinToString { (reason, count) -> "$count ${reason.name.words()}" })
-                }
-            }
+        is RestoreStatus.Imported -> item { Imported(result, "Last import") }
+    }
+    val earlier = last?.takeIf { it !== result && result != RestoreStatus.Finishing && result != RestoreStatus.Loading } ?: return
+    item {
+        Column(Modifier.repositoryContent()) {
+            if (result == RestoreStatus.Unknown) Line("This doesn't tell whether the import that was just confirmed was applied.")
+            Imported(earlier, "Earlier import")
         }
+    }
+}
+
+@Composable
+private fun Imported(result: RestoreStatus.Imported, title: String) {
+    Column(Modifier.repositoryContent()) {
+        Heading("$title · ${result.at}")
+        Line("Selected groups · " + result.groups.joinToString { it.name.words() })
+        if (result.discrepancy) Line("Recorded totals differ from the preview. These are the recorded totals.")
+        if (result.isMerge) result.mergeLines().forEach { Line(it) }
+        else result.counts.forEach { (record, counts) ->
+            Line(record.name.words().replaceFirstChar { it.uppercase() } + " · " +
+                counts.entries.joinToString { (reason, count) -> "$count ${reason.name.words()}" })
+        }
+    }
+}
+
+internal fun RestoreStatus.Imported.mergeLines(): List<String> = buildList {
+    add("Merged into your library.")
+    val changes = setOf(ImportOutcome.Stored, ImportOutcome.Changed, ImportOutcome.Partial)
+    if (counts.values.none { counts -> counts.keys.any { it in changes } }) add("Only source names were updated or allowed to show.")
+    counts.forEach { (record, counts) ->
+        add(record.label() + " · " + counts.entries.joinToString { (outcome, count) -> "$count ${outcome.explanation()}" })
     }
 }
 

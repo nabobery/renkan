@@ -17,13 +17,13 @@ import kotlin.time.Instant
 
 /**
  * The library on this device as the interface shows it, with the actions of a platform that can
- * choose local files. One action runs at a time. An action started while another runs, or while a
- * removal or restore is being saved, is ignored, so [LibraryState.canStartAction] says when one can
- * start.
+ * choose local files. One action runs at a time. An action started while another runs, while a
+ * removal or restore is being saved, or while a backup is merged, is ignored, so
+ * [LibraryState.canStartAction] says when one can start.
  *
  * Changes that organize the library, such as favorites, categories, bookmarks and read marks, run
  * one after another in the order they were asked for, alongside any running action, and the
- * library shows each once it is saved. A change that cannot be saved says why in
+ * library shows each once it is saved. While a backup is merged they wait for it. A change that cannot be saved says why in
  * [LibraryState.notice]. What a change says while an action runs is shown with the action's own
  * notice once it ends.
  */
@@ -147,6 +147,7 @@ data class OutsideTitleDetails(val title: OutsideTitle, val chapters: ListingPag
  * changes made while an action ran said, and [undoableRemoval] is the edition a removal it
  * describes took out, which [LocalLibrary.restoreEdition] brings back. [savingEditionChange] is
  * true from when a removal or restore is accepted until the last one accepted is shown.
+ * [savingImport] is true while a backup is merged into the library.
  *
  * [editions] are the editions in the library, including those of hidden categories, and [removed]
  * those taken out of it, the most recently removed first. [unlisted] is the edition from a source
@@ -174,6 +175,7 @@ data class LibraryState(
     val history: List<LibraryHistoryEntry> = emptyList(),
     val undoableRemoval: EditionId? = null,
     val savingEditionChange: Boolean = false,
+    val savingImport: Boolean = false,
     val unlisted: LibraryEdition? = null,
     val readsSources: Boolean = false,
     val categoriesCurrent: Boolean = false,
@@ -186,7 +188,7 @@ data class LibraryState(
     val currentCategories: List<LibraryCategory>? get() = categories.takeIf { categoriesCurrent }
 
     /** Whether adding, [LocalLibrary.rescan] or [LocalLibrary.relink] can start now. Asked for otherwise, they are ignored. */
-    val canStartAction: Boolean get() = writable && activity == null && !savingEditionChange
+    val canStartAction: Boolean get() = writable && activity == null && !savingEditionChange && !savingImport
 
     /** The chapter after [chapterId] in its edition when [forward], or the one before it, or null when there is none or it cannot be opened. */
     fun adjacentChapter(chapterId: ChapterId, forward: Boolean): LibraryChapter? {

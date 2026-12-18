@@ -63,6 +63,6 @@ A library can keep titles, categories and reading claims without their sources, 
 
 An imported chapter can't be opened. Files and sources are linked by a later decision, which also has to say what happens when a key is already linked to another edition.
 
-A fresh import into a library that has content is refused. ADR 0020 decides how a merge compares both, and no screen offers it yet. An emptied library isn't empty in this sense, because removed titles are kept.
+A fresh import into a library that has content is refused. ADR 0020 decides how a merge compares both and writes, and no build offers it yet. An emptied library isn't empty in this sense, because removed titles are kept.
 
 One large import is one transaction, so other saves wait for it. A limit has to be measured before an import is offered.

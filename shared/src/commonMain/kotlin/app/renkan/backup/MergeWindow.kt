@@ -47,7 +47,33 @@ internal data class MergeAnswers(
 
 internal enum class MergeStage { Asking, Comparing, Compared }
 
-internal enum class MergeProblem { NotEnoughMemory, TooLarge, Unavailable }
+/** How far one press of Review got. */
+internal enum class MergeStep {
+    /** Nothing is reviewed. */
+    Choosing,
+    Checking,
+
+    /** The choices are fixed, and only they can be confirmed. */
+    Confirm,
+
+    /** Confirmed, and the library may still turn it down. */
+    Preparing,
+
+    /** The library was looked at again, and there is nothing to import. */
+    Checked,
+}
+
+internal enum class MergeProblem {
+    NotEnoughMemory,
+    TooLarge,
+    Unavailable,
+
+    /** The comparison stays, but an import doesn't fit beside it. */
+    NoRoomToImport,
+
+    /** The library was changing when the import was confirmed. */
+    LibraryBusy,
+}
 
 /** A page of the chapters of one listed title that have something to accept. */
 internal data class ChapterPage(val title: Int, val index: Int, val offers: List<ChapterOffer>, val hasMore: Boolean)
@@ -68,6 +94,9 @@ internal class MergeFrame(
     val choices: MergeChoices,
     val preview: MergePreview?,
     val chapters: ChapterPage?,
+    val step: MergeStep,
+    /** Whether the file is known to be complete. Another one can only be compared. */
+    val isComplete: Boolean,
     /**
      * An opaque UI sequence number of the run of questions and collections this frame belongs to, never a database ID.
      * It stays across page turns and changes with the listing or the file.
@@ -79,6 +108,10 @@ internal class MergeFrame(
      */
     val comparison: Long? = null,
 ) {
+    /** What is shown is what the choices lead to, and nothing that only an answer can settle is in the way. */
+    val canReview: Boolean get() = isComplete && (step == MergeStep.Choosing || step == MergeStep.Checked) &&
+        preview?.run { isAnswerable && revision == choices.revision && result != MergeResult.NeedsTitleOrCategory } == true
+
     override fun toString() = "MergeFrame($stage)"
 }
 
@@ -114,6 +147,15 @@ internal interface MergeActions {
 
     /** Null closes them. */
     fun showChapters(title: Int?, page: Int = 0)
+
+    /** Fixes the choices and prepares their import, or looks at the library again when they change nothing. Another choice ends it. */
+    fun review()
+
+    /** Imports exactly what was reviewed. */
+    fun confirm()
+
+    /** Returns from the review to the choices. */
+    fun withdraw()
 }
 
 /** A longer name isn't accepted as an answer. */

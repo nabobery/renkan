@@ -15,6 +15,7 @@ internal class RestoreDriver : SQLiteDriver {
     @Volatile var beforeCommit: () -> Unit = {}
     @Volatile var afterCommit: () -> Unit = {}
     @Volatile var beforeListing: () -> Unit = {}
+    @Volatile var beforeClose: () -> Unit = {}
     @Volatile var beforeCollections: () -> Unit = {}
     @Volatile var beforeShownTitles: () -> Unit = {}
     @Volatile var changeTime = false
@@ -22,13 +23,29 @@ internal class RestoreDriver : SQLiteDriver {
     @Volatile var refuseReceipt = false
     @Volatile var writes = 0
     @Volatile var limitSeriesInsert: CompletableDeferred<SQLiteException>? = null
+
+    /** Also counts a merge as a write. It starts with the look for its receipt, since it needn't add a collection. */
+    @Volatile var seesMerges = false
     private var writing = false
+    private var isImmediate = false
 
     override fun open(fileName: String): SQLiteConnection {
         val db = BundledSQLiteDriver().open(fileName)
         return object : SQLiteConnection by db {
+            override fun close() {
+                beforeClose()
+                db.close()
+            }
+
             override fun prepare(sql: String): SQLiteStatement {
-                if (sql.startsWith("BEGIN")) beforeBegin()
+                if (sql.startsWith("BEGIN")) {
+                    beforeBegin()
+                    isImmediate = sql == "BEGIN IMMEDIATE"
+                }
+                if (seesMerges && isImmediate && !writing && sql.contains("FROM import_receipt r")) {
+                    writing = true
+                    writes++
+                }
                 if (writing && changeTime && sql.contains("FROM import_receipt r")) {
                     db.prepare("UPDATE import_receipt SET applied_at = applied_at + 1").use { it.step() }
                 }
@@ -39,7 +56,7 @@ internal class RestoreDriver : SQLiteDriver {
                 if (sql.contains("FROM series s JOIN edition e")) beforeListing()
                 if (sql.contains("FROM import_collection ORDER BY rowid")) beforeCollections()
                 if (sql.contains("FROM imported_edition i LEFT JOIN edition_category m")) beforeShownTitles()
-                if (sql.startsWith("INSERT INTO import_collection")) {
+                if (!writing && sql.startsWith("INSERT INTO import_collection")) {
                     writing = true
                     writes++
                 }

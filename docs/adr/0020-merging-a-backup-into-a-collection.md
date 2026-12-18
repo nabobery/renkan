@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. Extends the writing and recovery rules of [ADR 0019](./0019-imported-titles-without-pages.md) to libraries that have content. A screen to choose and compare exists, but no build turns it on and nothing can be confirmed there yet.
+Proposed. Extends the writing and recovery rules of [ADR 0019](./0019-imported-titles-without-pages.md) to libraries that have content. The backup screen can choose, compare, confirm and write a merge, but no build turns it on.
 
 ## Context
 
@@ -62,6 +62,17 @@ The names of hidden titles and categories are never shown, so a person agrees to
 - Read the receipt back and compare all of it before the commit.
 - A merge that changes nothing writes no receipt. It is checked in a read transaction.
 
+**Confirming**
+
+- Review fixes the choices on screen. Any other choice, another comparison or another listing ends the review, also when the same choices come back. Turning pages keeps it. Only the frame that shows the review can confirm it, in the same window and visit.
+- A file that may be incomplete can be compared but not imported.
+- Review reserves a second part of memory for one more set of facts, the plan and the writer, beside the comparison that stays shown. Without it nothing is offered for confirmation. Once nothing has to be waited for, Renkan asks again whether the file may stay and whether that second part is enough.
+- A review that changes nothing only looks at the library again. When the library changed meanwhile, Renkan compares again and every agreement ends.
+- The write is promised only while the library shows the listing that was reviewed, no action runs, and no change to how the library is organized was accepted without being shown yet. From then on actions wait for the merge to end, and such changes wait for it without a lock. Saving a place in a chapter, sources and repositories only wait for SQLite. Nothing waits for a chapter to close.
+- A promised merge finishes even when the person leaves, closes the window or opens a chapter. Closing the library waits for it and for the read of its receipt when the write's result was lost, and no merge is promised once closing waits. Afterwards the session keeps only the attempt and its totals.
+- A receipt that the library holds already for the attempt is taken as the result only while the reviewed listing still shows and an action could start, so not while an action runs or a removal or restore waits to be shown. Another change that is accepted and not shown yet doesn't stop it, since it writes nothing.
+- The current result and the last receipt are shown apart. A refused merge says whether the library changed or grew too large, and the earlier receipt stays shown. When the result can't be read, Renkan reads the receipt of that attempt again by its ID when asked. It never writes the attempt again and never takes the latest receipt as proof of it, also when the receipt is missing, reads keep failing or a rollback may have failed. The latest receipt is read only at start. When that first read fails, checking again is still the start, since the process knows of no attempt, so it reads the latest receipt again.
+
 **Order of imports**
 
 - Give each receipt the next number of one sequence in its own transaction. The clock can go back, and SQLite may change row IDs that no column names, so neither decides which import was last.
@@ -79,7 +90,7 @@ The names of hidden titles and categories are never shown, so a person agrees to
 
 A change in an unrelated part of a compared title can refuse a whole merge, also when a chapter is replaced in a title that gets new chapters. The person then has to compare again.
 
-The decoded file and two comparisons are in memory during the write, and other saves wait for it. Neither the memory nor the time has been measured, so merging stays unavailable until limits exist.
+The decoded file and two comparisons are in memory during the write, and changes to how the library is organized wait for it. Neither the memory nor the time has been measured, so merging stays unavailable until limits exist.
 
 The part that a decoded file holds grows with the memory there is. On a small heap it can take all of it, and then every comparison is refused. The shares have to be measured before a build turns merging on.
 
