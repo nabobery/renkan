@@ -2159,7 +2159,7 @@ class LibraryControllerTest {
         val outside = controller.outsideTitles(null, 0).rows.single()
         assertEquals(OutsideCounts(1, 1), listed.outside)
 
-        controller.addToLibrary(outside.editionId, hiddenCategory = null, listed.listingVersion)
+        controller.addToLibrary(outside.editionId, hiddenCategory = null, listed.listingVersion, Agreement())
         val added = controller.awaitState { it.outside.visible == 0 }
         val stored = controller.openDatabase().read { it.imports.title(outside.editionId) }
         controller.close()
@@ -2183,7 +2183,7 @@ class LibraryControllerTest {
 
         controller.addFile()
         gated.entered.await()
-        controller.addToLibrary(outside.editionId, hiddenCategory = null, listed.listingVersion)
+        controller.addToLibrary(outside.editionId, hiddenCategory = null, listed.listingVersion, Agreement())
         val refused = controller.awaitState { it.notice != null }
         gated.gate.complete(Unit)
         val after = controller.idle()
@@ -2204,7 +2204,7 @@ class LibraryControllerTest {
         val listed = controller.idle()
         val outside = controller.outsideTitles(null, 0).rows.single()
 
-        controller.addToLibrary(outside.editionId, hiddenCategory = null, listed.listingVersion - 1)
+        controller.addToLibrary(outside.editionId, hiddenCategory = null, listed.listingVersion - 1, Agreement())
         val refused = controller.awaitState { it.notice != null }
         val stored = controller.openDatabase().read { it.imports.title(outside.editionId) }
         controller.close()
@@ -2232,7 +2232,7 @@ class LibraryControllerTest {
         }
         try {
             entered.await()
-            controller.addToLibrary(outside.editionId, hiddenCategory = null, listed.listingVersion)
+            controller.addToLibrary(outside.editionId, hiddenCategory = null, listed.listingVersion, Agreement())
             // Accepted behind the merge: it waits and writes nothing meanwhile.
             val waiting = controller.awaitState { it.savingEditionChange }
             assertFalse(waiting.canStartAction)
@@ -2278,7 +2278,7 @@ class LibraryControllerTest {
             publishing.await()
             // Held here, so the add runs while that publication is in progress.
             tasks.hold()
-            controller.addToLibrary(outside.editionId, hiddenCategory = null, listed.listingVersion)
+            controller.addToLibrary(outside.editionId, hiddenCategory = null, listed.listingVersion, Agreement())
             until { !tasks.isIdle }
             tasks.release()
             // The add waits for the listing, and the publication ends only once it is released.
@@ -2292,6 +2292,64 @@ class LibraryControllerTest {
         } finally {
             release.countDown()
             controller.close()
+            published.cancel()
+        }
+    }
+
+    /**
+     * The window that showed the title closes, or reveals another category, while the add waits to
+     * run. The agreement ended there, so the add writes nothing and says the library changed.
+     */
+    @Test
+    fun addingAnOutsideTitleRefusesAnAgreementThatEndedWhileItWaited() = library {
+        seedAddable()
+        val tasks = CountingDispatcher()
+        val published = CoroutineScope(SupervisorJob() + tasks)
+        val controller = open(scope = published)
+        try {
+            val listed = controller.idle()
+            val outside = controller.outsideTitles(null, 0).rows.single()
+            val agreement = Agreement()
+            // Accepted here, then held, so the agreement ends before the add runs.
+            tasks.hold()
+            controller.addToLibrary(outside.editionId, hiddenCategory = null, listed.listingVersion, agreement)
+            until { !tasks.isIdle }
+            agreement.end()
+            tasks.release()
+            val after = controller.idle()
+            val stored = controller.openDatabase().read { it.imports.title(outside.editionId) }
+            assertEquals("The library changed, so the title wasn't added. Try again.", after.notice)
+            assertEquals(OutsideCounts(1, 1), after.outside)
+            assertEquals(false, stored?.added)
+        } finally {
+            controller.close()
+            published.cancel()
+        }
+    }
+
+    /**
+     * Closing begins while the add waits to run. Closing drains every change it accepted, so the add
+     * has to refuse rather than commit while the library shuts down.
+     */
+    @Test
+    fun addingAnOutsideTitleWritesNothingWhenClosingBeginsWhileItWaits() = library {
+        seedAddable()
+        val tasks = CountingDispatcher()
+        val published = CoroutineScope(SupervisorJob() + tasks)
+        val controller = open(scope = published)
+        val listed = controller.idle()
+        val outside = controller.outsideTitles(null, 0).rows.single()
+        tasks.hold()
+        controller.addToLibrary(outside.editionId, hiddenCategory = null, listed.listingVersion, Agreement())
+        until { !tasks.isIdle }
+        val closing = controller.closeInBackground()
+        tasks.release()
+        try {
+            withTimeout(10_000) { closing.join() }
+            // Read once the library closed, when a drained add would have committed.
+            val stored = withLibrary(databasePath) { db -> db.read { reader -> reader.imports.title(outside.editionId) } }
+            assertEquals(false, stored?.added)
+        } finally {
             published.cancel()
         }
     }

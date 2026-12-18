@@ -434,15 +434,17 @@ class LibraryController internal constructor(
         }
     }
 
-    override fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long) {
+    override fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) {
         val changed = "The library changed, so the title wasn't added. Try again."
         editAlone(refusal = "“Imported title” wasn't added because another action was running. Try again.") { db ->
-            // Held while the listing is checked and the title is written, so no other one is published between.
+            // Held while the listing and the agreement are checked and the title is written, so no other one is published between.
             val added = listing.withLock {
                 val state = mutableState.value
                 val shown = state.loaded && state.categoriesCurrent && !state.updatingPrivacy && !state.updatingRestore &&
                     state.listingVersion == listingVersion
-                if (!shown) {
+                // The window still shows that listing and reveals that category, and closing has not begun.
+                val agreed = agreement.active && synchronized(admission) { !restoreWritesClosed }
+                if (!shown || !agreed) {
                     false
                 } else {
                     try {

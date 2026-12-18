@@ -111,9 +111,11 @@ interface LocalLibrary {
      * Makes the imported title [editionId] a member of the library, and with it a source that has
      * the title, keeping the membership the file stated. [hiddenCategory] is the hidden category the
      * listing that showed the title reveals, or null when it showed visible titles. Refused while an
-     * action runs, and with a notice once the library changed the listing [listingVersion] showed.
+     * action runs, and with a notice, writing nothing, once the library changed the listing
+     * [listingVersion] showed or [agreement] ended, as it does when the window that showed the title
+     * closes, shows another listing or reveals another category, or the library begins closing.
      */
-    fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long)
+    fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement)
 
     fun createCategory(name: String)
 

@@ -20,6 +20,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.v2.runComposeUiTest
+import app.renkan.library.Agreement
 import app.renkan.library.LibraryActivity
 import app.renkan.library.LibraryController
 import app.renkan.library.LibraryEdition
@@ -45,6 +46,7 @@ import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotSame
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -241,7 +243,7 @@ class ImportedLibraryScreenTest {
             val window = object : LocalLibrary by library {
                 override val state: StateFlow<LibraryState> = shown
 
-                override fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long) {
+                override fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) {
                     calls += "${editionId.value} ${hiddenCategory?.value} $listingVersion"
                 }
             }
@@ -319,7 +321,7 @@ class ImportedLibraryScreenTest {
             val window = object : LocalLibrary by library {
                 override val state: StateFlow<LibraryState> = shown
 
-                override fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long) {
+                override fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) {
                     calls += "${editionId.value} ${hiddenCategory?.value} $listingVersion"
                 }
             }
@@ -340,6 +342,110 @@ class ImportedLibraryScreenTest {
                 }
             }
             assertEquals(emptyList(), calls)
+        }
+    }
+
+    /** Closing the window ends the agreement the add was made under, so the add can no longer write. */
+    @Test
+    fun closingTheOutsideWindowEndsTheAgreementAnAddWasMadeUnder() = libraryTest { path ->
+        seedPrivateTitle(path)
+        withController(path) { library ->
+            withTimeout(10_000) { library.state.first { it.categoriesCurrent && it.outside.hidden == 1 } }
+            val agreements = mutableListOf<Agreement>()
+            val window = object : LocalLibrary by library {
+                override fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) {
+                    agreements += agreement
+                }
+            }
+            runComposeUiTest {
+                setContent { RenkanApp(library = window, darkTheme = false) }
+                onNodeWithText("Outside the library (0 visible, 1 hidden)").performScrollTo().performClick()
+                onNode(hasText("Show hidden categories") and hasAnyAncestor(isDialog())).performClick()
+                onNode(hasText("Private") and hasAnyAncestor(isDialog())).performClick()
+                val row = hasText("Private title") and hasClickAction()
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(row).fetchSemanticsNodes().size == 1 }
+                onNode(row).performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Add to library").fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithText("Add to library").performClick()
+                // Back at the titles of the revealed category, where the window still stands.
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(row).fetchSemanticsNodes().size == 1 }
+                assertEquals(true, agreements.single().active)
+                onNodeWithText("Close").performClick()
+                waitUntil(timeoutMillis = 10_000) { agreements.singleOrNull()?.active == false }
+                assertEquals(false, agreements.single().active)
+            }
+        }
+    }
+
+    /** Turning the reveal off ends the agreement the hidden title's add was made under. */
+    @Test
+    fun turningOffShowHiddenCategoriesEndsTheAgreementAnAddWasMadeUnder() = libraryTest { path ->
+        seedPrivateTitle(path)
+        withController(path) { library ->
+            withTimeout(10_000) { library.state.first { it.categoriesCurrent && it.outside.hidden == 1 } }
+            val agreements = mutableListOf<Agreement>()
+            val window = object : LocalLibrary by library {
+                override fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) {
+                    agreements += agreement
+                }
+            }
+            runComposeUiTest {
+                setContent { RenkanApp(library = window, darkTheme = false) }
+                onNodeWithText("Outside the library (0 visible, 1 hidden)").performScrollTo().performClick()
+                onNode(hasText("Show hidden categories") and hasAnyAncestor(isDialog())).performClick()
+                onNode(hasText("Private") and hasAnyAncestor(isDialog())).performClick()
+                val row = hasText("Private title") and hasClickAction()
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(row).fetchSemanticsNodes().size == 1 }
+                onNode(row).performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Add to library").fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithText("Add to library").performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(row).fetchSemanticsNodes().size == 1 }
+                onNode(hasText("Show hidden categories") and hasAnyAncestor(isDialog())).performClick()
+                waitUntil(timeoutMillis = 10_000) { agreements.singleOrNull()?.active == false }
+                assertEquals(false, agreements.single().active)
+            }
+        }
+    }
+
+    /** Revealing the hidden categories again begins another agreement, and the first stays ended. */
+    @Test
+    fun revealingHiddenCategoriesAgainBeginsAnotherAgreement() = libraryTest { path ->
+        seedPrivateTitle(path)
+        withController(path) { library ->
+            withTimeout(10_000) { library.state.first { it.categoriesCurrent && it.outside.hidden == 1 } }
+            val agreements = mutableListOf<Agreement>()
+            val window = object : LocalLibrary by library {
+                override fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) {
+                    agreements += agreement
+                }
+            }
+            runComposeUiTest {
+                setContent { RenkanApp(library = window, darkTheme = false) }
+                onNodeWithText("Outside the library (0 visible, 1 hidden)").performScrollTo().performClick()
+                onNode(hasText("Show hidden categories") and hasAnyAncestor(isDialog())).performClick()
+                onNode(hasText("Private") and hasAnyAncestor(isDialog())).performClick()
+                val row = hasText("Private title") and hasClickAction()
+                val hiddenChip = hasText("Private") and hasAnyAncestor(isDialog())
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(row).fetchSemanticsNodes().size == 1 }
+                onNode(row).performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Add to library").fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithText("Add to library").performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(row).fetchSemanticsNodes().size == 1 }
+                onNode(hasText("Show hidden categories") and hasAnyAncestor(isDialog())).performClick()
+                waitUntil(timeoutMillis = 10_000) { agreements.singleOrNull()?.active == false }
+                onNode(hasText("Show hidden categories") and hasAnyAncestor(isDialog())).performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(hiddenChip).fetchSemanticsNodes().size == 1 }
+                onNode(hiddenChip).performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(row).fetchSemanticsNodes().size == 1 }
+                onNode(row).performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Add to library").fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithText("Add to library").performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(row).fetchSemanticsNodes().size == 1 }
+                assertEquals(2, agreements.size)
+                assertNotSame(agreements[0], agreements[1])
+                assertEquals(false, agreements[0].active)
+                assertEquals(true, agreements[1].active)
+            }
         }
     }
 
