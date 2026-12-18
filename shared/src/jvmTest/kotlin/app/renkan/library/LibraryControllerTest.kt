@@ -2123,10 +2123,14 @@ class LibraryControllerTest {
             picker.choose(archive("Linked/Ch. 1.cbz", "1"))
             controller.linkFile(linked, hiddenCategory = null, seeded.listingVersion, Agreement())
             controller.state.first { it.notice == "Linked 1 chapter." }
+            val linkedListing = controller.state.first { it.notice == "Linked 1 chapter." && it.activity == null }.listingVersion
             rawExecute(databasePath, "INSERT INTO reading_history (chapter_id, read_at) VALUES ('${linked.id.value}', 1700000000000)")
             controller.retryListing()
 
-            val before = controller.awaitState { it.categoriesCurrent && it.history.any { entry -> entry.chapterId == linked.id } }
+            // The listing that read the row, not the one the link left.
+            val before = controller.awaitState {
+                it.listingVersion > linkedListing && it.categoriesCurrent && it.history.any { entry -> entry.chapterId == linked.id }
+            }
             assertEquals(2, before.history.size)
             // Nothing about the row tells that its chapter came from a backup, now that it has pages.
             val linkedEntry = before.history.single { it.chapterId == linked.id }

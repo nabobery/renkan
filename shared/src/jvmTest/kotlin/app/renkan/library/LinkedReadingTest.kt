@@ -112,7 +112,8 @@ class LinkedReadingTest {
         /** Links [file] as the pages of [chapter], whichever window shows it. */
         suspend fun link(chapter: LibraryChapter, file: Path, hiddenCategory: CategoryId? = null) {
             picker.archives.addLast(file)
-            val before = library.state.value.listingVersion
+            // The listing the library published once it started, so the link agrees to the one shown.
+            val before = library.state.first { it.loaded && it.categoriesCurrent && it.activity == null }.listingVersion
             library.linkFile(chapter, hiddenCategory, before, Agreement())
             // Another link left the same notice behind, so wait for this one's listing instead.
             library.state.first { it.listingVersion > before && it.notice == "Linked 1 chapter." }
