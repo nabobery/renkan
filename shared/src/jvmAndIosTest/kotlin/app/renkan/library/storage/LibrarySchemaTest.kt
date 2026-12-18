@@ -17,12 +17,14 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(12, connection.long("PRAGMA user_version"))
+            assertEquals(13, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf(
                     "catalog_choice", "catalog_package", "catalog_source", "catalog_source_mirror", "category", "chapter", "chapter_bookmark",
-                    "chapter_completion", "edition", "edition_category", "extension_probe", "extension_version", "local_file_binding",
+                    "chapter_completion", "edition", "edition_category", "extension_probe", "extension_version", "import_collection", "import_receipt",
+                    "import_receipt_count", "import_receipt_group", "imported_category", "imported_chapter", "imported_edition", "imported_edition_category",
+                    "imported_edition_text", "imported_source", "local_file_binding",
                     "manifest_revision", "page", "reading_history", "reading_progress", "remote_chapter", "remote_chapter_group", "remote_edition", "repository_approved_origin",
                     "saved_search", "saved_search_filter", "saved_search_filter_step", "series", "source_instance", "source_origin", "source_repository",
                 ),
@@ -373,6 +375,139 @@ class LibrarySchemaTest {
         assertEquals(emptyList(), integrityProblems(path))
     }
 
+    @Test
+    fun schemaRejectsImportedRowsThatBreakOriginRules() = libraryTest { path ->
+        withLibrary(path) {}
+        val digest = "a".repeat(64)
+        val nul = "'x' || char(0) || 'y'"
+        val titleColumns = "edition_id, collection_id, source_key, series_key, added"
+        fun title(id: String = "e3", collection: String = "x1", source: String = "-7", key: String = "'/b'", added: Any = 1) =
+            "INSERT INTO imported_edition ($titleColumns) VALUES ('$id', '$collection', '$source', $key, $added)"
+        fun chapter(id: String = "c5", edition: String = "e1", key: String = "'/5'", position: Int = 5, generation: Int = 0, column: String = "read", value: Any = 1) =
+            "INSERT INTO imported_chapter (chapter_id, edition_id, chapter_key, position, generation, $column) VALUES ('$id', '$edition', $key, $position, $generation, $value)"
+        fun category(id: String = "'m2'", collection: String = "x1", live: String = "NULL", name: String = "'Name'", hidden: Any = "NULL") =
+            "INSERT INTO imported_category (id, collection_id, category_id, name, hidden) VALUES ($id, '$collection', $live, $name, $hidden)"
+        fun assignment(collection: String, edition: String, category: String) = "INSERT INTO imported_edition_category VALUES ($collection, '$edition', '$category')"
+        fun source(collection: String = "x1", key: String = "'8'", label: String = "NULL") = "INSERT INTO imported_source VALUES ('$collection', $key, $label)"
+        fun text(edition: String = "e1", kind: String = "genre", position: Int = 1) = "INSERT INTO imported_edition_text VALUES ('$edition', '$kind', $position, '')"
+        fun receipt(id: String = "'t2'", collection: String = "x1", sha256: String = "'$digest'", adapter: Int = 1, app: String = "NULL") =
+            "INSERT INTO import_receipt VALUES ($id, '$collection', $sha256, $adapter, $app, 0)"
+        fun group(attempt: String = "t1", name: String = "history") = "INSERT INTO import_receipt_group VALUES ('$attempt', '$name')"
+        fun count(attempt: String = "t1", record: String = "history", outcome: String = "unknown_time", count: Int = 1) =
+            "INSERT INTO import_receipt_count VALUES ('$attempt', '$record', '$outcome', $count)"
+        val validRows = listOf(
+            "INSERT INTO series (id, title) VALUES ('s1', 'A')",
+            "INSERT INTO edition (id, series_id) VALUES ('e1', 's1'), ('e2', 's1'), ('e3', 's1'), ('e4', 's1')",
+            "INSERT INTO chapter (id, edition_id) VALUES ('c1', 'e1'), ('c2', 'e1'), ('c3', 'e2'), ('c4', 'e4'), ('c5', 'e1')",
+            "INSERT INTO category (id, name, hidden) VALUES ('k1', 'Hidden', 1)",
+            "INSERT INTO import_collection VALUES ('x1', 'android'), ('x2', 'android')",
+            source(key = "'0'"), source(key = "'-7'", label = "'Site'"), source("x2", "'-7'"),
+            title("e1", key = "'/a'"),
+            // Another collection may use the same source and key.
+            title("e2", "x2", key = "'/a'", added = 0),
+            chapter("c1", key = "'/1'", position = 0, column = "last_page", value = 0),
+            chapter("c2", key = "'/2'", position = 1, column = "last_page", value = -3),
+            category("'m1'", live = "'k1'", name = "' Hidden '", hidden = 1), category("'m8'"), category("'m9'", "x2"),
+            assignment("'x1'", "e1", "m1"),
+            text(position = 0), receipt("'t1'"), group(name = "titles"), count(record = "title", outcome = "stored"),
+        )
+        val check = "CHECK constraint failed"
+        val unique = "UNIQUE constraint failed"
+        val reference = "FOREIGN KEY constraint failed"
+        val missing = "NOT NULL constraint failed"
+        val digestCheck = "$check: length(CAST(content_sha256 AS BLOB)) = 64"
+        val invalidRows = mapOf(
+            "collection without an ID" to ("INSERT INTO import_collection VALUES (NULL, 'android')" to missing),
+            "repeated collection ID" to ("INSERT INTO import_collection VALUES ('x1', 'android')" to "$unique: import_collection.id"),
+            "NUL in a collection ID" to ("INSERT INTO import_collection VALUES ($nul, 'android')" to "$check: id"),
+            "collection without a format" to ("INSERT INTO import_collection VALUES ('x3', '')" to "$check: format"),
+            "NUL in a format" to ("INSERT INTO import_collection VALUES ('x3', $nul)" to "$check: format"),
+            "source ID that is not text" to (source(key = "x'37'") to "cannot store BLOB"),
+            "repeated source" to (source(key = "'-7'") to unique),
+            "empty source ID" to (source(key = "''") to "$check: source_key"),
+            "NUL in a source ID" to (source(key = nul) to "$check: source_key"),
+            "empty label" to (source(label = "''") to "$check: label"),
+            "NUL in a label" to (source(label = nul) to "$check: label"),
+            "source of a missing collection" to (source("x9") to reference),
+            "second origin of an edition" to (title("e1", "x2") to "$unique: imported_edition.edition_id"),
+            "second edition of an origin" to (title(key = "'/a'") to "$unique: imported_edition.collection_id"),
+            "title of a missing edition" to (title("e9") to reference),
+            "title of a source its collection does not have" to (title(collection = "x2", source = "0") to reference),
+            "empty series key" to (title(key = "''") to "$check: series_key"),
+            "NUL in a series key" to (title(key = nul) to "$check: series_key"),
+            "added that is neither 0 nor 1" to (title(added = 2) to "$check: added"),
+            "title without membership" to (title(added = "NULL") to missing),
+            "stated membership that is neither 0 nor 1" to ("UPDATE imported_edition SET in_library = 2" to "$check: in_library"),
+            "stated details that are neither 0 nor 1" to ("UPDATE imported_edition SET has_details = 2" to "$check: has_details"),
+            "text of an unknown kind" to (text(kind = "tag") to "$check: kind"),
+            "repeated text position" to (text(position = 0) to unique),
+            "negative text position" to (text(position = -1) to "$check: position"),
+            "text of a title that was not imported" to (text("e4") to reference),
+            "second origin of a chapter" to (chapter("c1") to "$unique: imported_chapter.chapter_id"),
+            "chapter of another edition" to (chapter("c3") to reference),
+            "chapter of a title that was not imported" to (chapter("c4", "e4") to reference),
+            "repeated chapter key" to (chapter(key = "'/1'") to "$unique: imported_chapter.edition_id, imported_chapter.chapter_key"),
+            "repeated chapter position" to (chapter(position = 1) to "$unique: imported_chapter.edition_id, imported_chapter.position"),
+            "empty chapter key" to (chapter(key = "''") to "$check: chapter_key"),
+            "NUL in a chapter key" to (chapter(key = nul) to "$check: chapter_key"),
+            "negative chapter position" to (chapter(position = -1) to "$check: position"),
+            "negative generation of a claim" to (chapter(generation = -1) to "$check: generation"),
+            "read that is neither 0 nor 1" to (chapter(value = 2) to "$check: read"),
+            "bookmarked that is neither 0 nor 1" to (chapter(column = "bookmarked", value = 2) to "$check: bookmarked"),
+            "number beyond 32 bits" to (chapter(column = "number_bits", value = 2147483648) to "$check: number_bits"),
+            "duration without a time" to (chapter(column = "read_duration_ms", value = 5) to "$check: read_duration_ms"),
+            "repeated category ID" to (category("'m1'") to unique),
+            "NUL in a category ID" to (category(nul) to "$check: id"),
+            "category without a name" to (category(name = "''") to "$check: name"),
+            "NUL in a category name" to (category(name = nul) to "$check: name"),
+            "hidden that is neither 0 nor 1" to (category(hidden = 2) to "$check: hidden"),
+            "missing live category" to (category(live = "'k9'") to reference),
+            "category of a missing collection" to (category(collection = "x9") to reference),
+            "repeated assignment" to (assignment("'x1'", "e1", "m1") to unique),
+            "assignment without a collection" to (assignment("NULL", "e2", "m9") to missing),
+            "title under another collection's category" to (assignment("'x2'", "e2", "m1") to reference),
+            "category under another collection's title" to (assignment("'x1'", "e2", "m1") to reference),
+            "assignment of a title that was not imported" to (assignment("'x1'", "e4", "m1") to reference),
+            "repeated attempt" to (receipt("'t1'") to unique),
+            "NUL in an attempt ID" to (receipt(nul) to "$check: attempt_id"),
+            "receipt of a missing collection" to (receipt(collection = "x9") to reference),
+            "short digest" to (receipt(sha256 = "'abc'") to digestCheck),
+            "digest in capital letters" to (receipt(sha256 = "'${digest.uppercase()}'") to digestCheck),
+            "digest with more after a NUL" to (receipt(sha256 = "'$digest' || char(0) || 'x'") to digestCheck),
+            "digest cut by a NUL" to (receipt(sha256 = "'${digest.drop(1)}' || char(0)") to digestCheck),
+            "adapter version 0" to (receipt(adapter = 0) to "$check: adapter_version"),
+            "empty app" to (receipt(app = "''") to "$check: app"),
+            "NUL in an app" to (receipt(app = nul) to "$check: app"),
+            "repeated group" to (group(name = "titles") to unique),
+            "group that can't be stored" to (group(name = "trackers") to "$check: name"),
+            "group of a missing receipt" to (group("t9") to reference),
+            "repeated count" to (count(record = "title", outcome = "stored") to unique),
+            "count of nothing" to (count(count = 0) to "$check: count"),
+            "count of an unknown record" to (count(record = "titles") to "$check: record"),
+            "count with an unknown outcome" to (count(outcome = "lost") to "$check: outcome"),
+            "count of a missing receipt" to (count("t9") to reference),
+            "deleting a chapter that has an origin" to ("DELETE FROM chapter WHERE id = 'c1'" to reference),
+        )
+
+        withRawConnection(path) { connection ->
+            connection.execSQL("PRAGMA foreign_keys = ON")
+            validRows.forEach(connection::execSQL)
+            for ((case, row) in invalidRows) {
+                val failure = assertFailsWith<SQLiteException>(case) { connection.execSQL(row.first) }
+                assertTrue(row.second in failure.message.orEmpty(), "$case: ${failure.message}")
+            }
+            // The rows each case changes one part of are themselves valid.
+            listOf(
+                "INSERT INTO import_collection VALUES ('x3', 'android')", source(), title(), chapter(), category(), text(), receipt(app = "'komikku'"),
+                receipt("'t3'", sha256 = "'${"0123456789abcdef".repeat(4)}'"), group(), group(name = "saved_searches"), count(), assignment("'x1'", "e1", "m8"), assignment("'x2'", "e2", "m9"),
+            ).forEach(connection::execSQL)
+            connection.execSQL("DELETE FROM category WHERE id = 'k1'")
+            assertEquals(listOf("NULL| Hidden |1"), connection.rows("SELECT category_id, name, hidden FROM imported_category WHERE id = 'm1'"))
+            assertEquals(1, connection.long("SELECT count(*) FROM imported_edition_category WHERE imported_category_id = 'm1'"))
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
     private fun packageRow(repository: String, position: Int, name: String) =
         "INSERT INTO catalog_package VALUES ('$repository', $position, '$name', '', '', '', '', '1.6', 1, '1', 0)"
 
@@ -382,16 +517,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 13")
+        rawExecute(path, "PRAGMA user_version = 14")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 13. This build supports version 12.", failure.message)
+        assertEquals("The library uses schema version 14. This build supports version 13.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(13, connection.long("PRAGMA user_version"))
+            assertEquals(14, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 12")
+        rawExecute(path, "PRAGMA user_version = 13")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 

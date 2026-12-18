@@ -23,6 +23,7 @@ A late writer must not restore reset progress or overwrite newer pages:
 
 - `saveReadingPosition`, `resetReading` and `markRead` compare the generation, and
   the revision the caller saw.
+- `discardReading` compares the generation, and refuses a chapter that has pages.
 - `importEdition`, `relinkChapter` and `addMissingPageDetails` compare the revision
   the caller saw.
 - `importEdition` and `resetReading` can be called without a revision. Check that a

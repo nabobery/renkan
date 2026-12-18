@@ -5,12 +5,17 @@ import app.renkan.catalog.SourceId
 import kotlin.jvm.JvmInline
 import kotlin.uuid.Uuid
 
-/**
- * Also refuses text that SQLite drivers read back as another, so that two identities never become
- * one: the driver on iOS cuts text at a NUL character, and half of a surrogate pair is replaced.
- */
-private fun requireIdentity(text: String, what: String) {
+/** Refuses blank text and text that would not come back whole, so that two identities never become one. */
+internal fun requireIdentity(text: String, what: String) {
     require(text.isNotBlank()) { "$what cannot be blank." }
+    requireWholeText(text, what)
+}
+
+/**
+ * Refuses text that SQLite drivers read back as another: the driver on iOS cuts text at a NUL
+ * character, and half of a surrogate pair is replaced.
+ */
+internal fun requireWholeText(text: String, what: String) {
     requireNoNul(text, what)
     require(text.hasWholeSurrogatePairs()) { "$what cannot contain half of a surrogate pair." }
 }

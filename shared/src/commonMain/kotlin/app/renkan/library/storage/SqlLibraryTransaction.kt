@@ -48,6 +48,8 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
 
     override val remote: RemoteLibraryReader = SqlRemoteLibraryReader(connection, ::requireActive)
 
+    override val imports: ImportReader = SqlImportReader(connection, ::requireActive)
+
     override fun series(): List<SeriesRecord> =
         list("SELECT id, title, source_id, source_series_key FROM series ORDER BY rowid") {
             val source = it.textOrNull(2)?.let { sourceId -> SourceReference(sourceId, it.getText(3)) }
@@ -205,8 +207,8 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
     private companion object {
         const val EDITION_QUERY =
             """
-            SELECT e.id, e.series_id, e.name, e.favorite, e.removed_at, ifnull(m.added, 1)
-            FROM edition e LEFT JOIN remote_edition m ON m.edition_id = e.id
+            SELECT e.id, e.series_id, e.name, e.favorite, e.removed_at, $EDITION_ADDED
+            FROM edition e
             """
 
         const val BINDING_COLUMNS =
@@ -220,13 +222,13 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
 
     override val activation: ActivationWriter = SqlActivationWriter(connection, ::requireActive, ::settling)
 
-    override val remote: SqlRemoteLibraryWriter = SqlRemoteLibraryWriter(
-        connection,
-        ::requireActive,
-        object : WriteGuard {
-            override fun <T> run(write: () -> T): T = poisonOnFailure(write)
-        },
-    )
+    private val guard = object : WriteGuard {
+        override fun <T> run(write: () -> T): T = poisonOnFailure(write)
+    }
+
+    override val remote: SqlRemoteLibraryWriter = SqlRemoteLibraryWriter(connection, ::requireActive, guard)
+
+    override val imports: ImportWriter = SqlImportWriter(connection, ::requireActive, guard, library = this)
 
     private var importFailure: Throwable? = null
 
@@ -437,10 +439,7 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
     /** Returns when [editionId] was removed, or null while it is in the library. One that was never added is in neither state. */
     private fun requireEdition(editionId: EditionId): Instant? =
         list(
-            """
-            SELECT removed_at FROM edition WHERE id = ?1
-            AND NOT EXISTS (SELECT 1 FROM remote_edition WHERE edition_id = ?1 AND added = 0)
-            """,
+            "SELECT e.removed_at FROM edition e WHERE e.id = ? AND $EDITION_ADDED",
             editionId.value,
         ) {
             if (it.isNull(0)) null else Instant.fromEpochMilliseconds(it.getLong(0))
