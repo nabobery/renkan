@@ -1,6 +1,9 @@
 package app.renkan.library
 
 import androidx.sqlite.execSQL
+import app.renkan.backup.CountingDispatcher
+import app.renkan.backup.RestoreDriver
+import app.renkan.backup.until
 import app.renkan.library.ChapterAvailability.Changed
 import app.renkan.library.ChapterAvailability.Ready
 import app.renkan.library.ChapterAvailability.Unavailable
@@ -25,6 +28,7 @@ import app.renkan.library.storage.ChapterKind
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportOutcome
 import app.renkan.library.storage.ImportRecord
+import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.OutsideCounts
 import app.renkan.library.storage.seedOutside
 import app.renkan.library.storage.contents
@@ -37,6 +41,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentLinkedQueue
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -130,7 +135,12 @@ class LibraryControllerTest {
             indexer: LocalChapterIndexer = LocalChapterIndexer(),
             scope: CoroutineScope = this.scope,
             afterCommit: suspend () -> Unit = {},
-        ) = LibraryController(databasePath, documents, picker, grants, scope, indexer, afterCommit)
+            database: (suspend (String) -> LibraryDatabase)? = null,
+        ) = if (database == null) {
+            LibraryController(databasePath, documents, picker, grants, scope, indexer, afterCommit)
+        } else {
+            LibraryController(databasePath, documents, picker, grants, scope, indexer, afterCommit, open = database)
+        }
 
         /** A CBZ with one PNG page per label, so equal labels mean equal page bytes. */
         fun archive(relative: String, vararg labels: String): Path {
@@ -2240,6 +2250,50 @@ class LibraryControllerTest {
         assertEquals("The library changed, so the title wasn't added. Try again.", after.notice)
         assertEquals(OutsideCounts(1, 1), after.outside)
         assertEquals(false, stored?.added)
+    }
+
+    /**
+     * Another listing is being published when the add runs, so the one it agreed to is no longer
+     * shown. The add waits for that publication and then refuses, writing nothing.
+     */
+    @Test
+    fun addingAnOutsideTitleWaitsForAListingThatIsBeingPublishedAndThenRefuses() = library {
+        seedAddable()
+        val driver = RestoreDriver()
+        val tasks = CountingDispatcher()
+        val published = CoroutineScope(SupervisorJob() + tasks)
+        val controller = open(scope = published, database = { path -> LibraryDatabase.open(path, driver) })
+        val publishing = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        try {
+            val listed = controller.idle()
+            val outside = controller.outsideTitles(null, 0).rows.single()
+            // The publication holds the listing while it reads it, so the agreement ends only once it shows.
+            driver.beforeListing = {
+                driver.beforeListing = {}
+                publishing.complete(Unit)
+                check(release.await(10, SECONDS))
+            }
+            controller.retryListing()
+            publishing.await()
+            // Held here, so the add runs while that publication is in progress.
+            tasks.hold()
+            controller.addToLibrary(outside.editionId, hiddenCategory = null, listed.listingVersion)
+            until { !tasks.isIdle }
+            tasks.release()
+            // The add waits for the listing, and the publication ends only once it is released.
+            until { tasks.isIdle }
+            release.countDown()
+            val after = controller.idle()
+            val stored = controller.openDatabase().read { it.imports.title(outside.editionId) }
+            assertEquals("The library changed, so the title wasn't added. Try again.", after.notice)
+            assertEquals(OutsideCounts(1, 1), after.outside)
+            assertEquals(false, stored?.added)
+        } finally {
+            release.countDown()
+            controller.close()
+            published.cancel()
+        }
     }
 
     private suspend fun Library.contentsWhileOpen(controller: LibraryController): List<String> {

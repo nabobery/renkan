@@ -437,19 +437,23 @@ class LibraryController internal constructor(
     override fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long) {
         val changed = "The library changed, so the title wasn't added. Try again."
         editAlone(refusal = "“Imported title” wasn't added because another action was running. Try again.") { db ->
-            val state = mutableState.value
-            val shown = state.loaded && state.categoriesCurrent && !state.updatingPrivacy && !state.updatingRestore &&
-                state.listingVersion == listingVersion
-            if (!shown) {
-                Outcome(changed)
-            } else {
-                try {
-                    db.write { it.imports.addToLibrary(editionId, hiddenCategory) }
-                    Outcome("Added “Imported title” to your library.")
-                } catch (_: LibraryStaleStateException) {
-                    Outcome(changed)
+            // Held while the listing is checked and the title is written, so no other one is published between.
+            val added = listing.withLock {
+                val state = mutableState.value
+                val shown = state.loaded && state.categoriesCurrent && !state.updatingPrivacy && !state.updatingRestore &&
+                    state.listingVersion == listingVersion
+                if (!shown) {
+                    false
+                } else {
+                    try {
+                        db.write { it.imports.addToLibrary(editionId, hiddenCategory) }
+                        true
+                    } catch (_: LibraryStaleStateException) {
+                        false
+                    }
                 }
             }
+            if (added) Outcome("Added “Imported title” to your library.") else Outcome(changed)
         }
     }
 
