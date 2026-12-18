@@ -40,6 +40,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -153,7 +154,7 @@ class LinkFilesTest {
                     )
                 }
             }
-            withLibrary(databasePath) { db ->
+            return withLibrary(databasePath) { db ->
                 db.read { reader ->
                     val editions = reader.series().flatMap { series -> reader.editions(series.id) }
                     fun keyOf(id: EditionId) = reader.imports.title(id)?.facts?.seriesKey
@@ -453,6 +454,72 @@ class LinkFilesTest {
         val revisions = withLibrary(databasePath) { db -> db.read { it.manifestRevisions(chapter.id) } }
         assertEquals(listOf(1, 2), revisions.map { it.revision })
         assertEquals(emptyList(), integrityProblems(databasePath))
+    }
+
+    @Test
+    fun aLinkedChapterOfATitleOutsideTheLibraryTakesMarksBeforeItIsOpened() = library {
+        val seeded = seed()
+        val controller = open()
+        picker.choose(archive("Linked/Outside.cbz", "1", "2"))
+        val listed = controller.idle()
+        val outside = assertNotNull(controller.outsideDetails(seeded.outsideId, hiddenCategory = null, page = 0))
+        controller.linkFile(outside.chapters.rows.single(), hiddenCategory = null, listed.listingVersion, Agreement())
+        val linked = controller.state.first { it.notice == "Linked 1 chapter." }
+        val shown = assertNotNull(controller.outsideDetails(seeded.outsideId, null, 0)).chapters.rows.single()
+        assertNotNull(shown.revision)
+
+        // Marking it read needs its edition, although the Outside window shows it and nothing opened it.
+        controller.markRead(shown)
+        val read = controller.state.first { it.listingVersion > linked.listingVersion }
+        val completed = withLibrary(databasePath) { db -> db.read { it.readingProgress(shown.id).completed } }
+        val marked = assertNotNull(controller.outsideDetails(seeded.outsideId, null, 0)).chapters.rows.single()
+        controller.markUnread(marked)
+        controller.state.first { it.listingVersion > read.listingVersion }
+        controller.close()
+
+        val progress = withLibrary(databasePath) { db -> db.read { it.readingProgress(shown.id) } }
+
+        assertTrue(completed)
+        assertEquals(1, progress.generation)
+        assertNull(progress.position)
+        assertEquals(emptyList(), integrityProblems(databasePath))
+    }
+
+    @Test
+    fun aLinkNoticeNamesNoImportedTitleChapterOrBackupKey() = library {
+        seed()
+        val own = archive("Own/Ch. 1.cbz", "1")
+        val controller = open()
+        picker.choose(own)
+        controller.addFile()
+        // The listing the link is asked from, once the added chapter has a file of its own.
+        val listed = controller.idle()
+        val chapters = controller.memberChapters()
+        picker.choose(archive("Linked/Chapter 1.cbz", "1"), own, archive("Linked/Chapter 2.cbz", "1"))
+        controller.linkFile(chapters.first(), hiddenCategory = null, listed.listingVersion, Agreement())
+        val linked = controller.state.first { it.notice == "Linked 1 chapter." }
+        // The chosen file already belongs to another chapter.
+        controller.linkFile(chapters.last(), hiddenCategory = null, linked.listingVersion, Agreement())
+        val refused = controller.state.first { it.notice == "This chapter can't be linked." }
+        // The listing that showed the chapter is no longer the one it agreed to.
+        controller.linkFile(chapters.last(), hiddenCategory = null, 0, Agreement())
+        val changed = controller.state.first { it.notice == "The library changed, so the chapter wasn't linked. Try again." }
+        controller.close()
+
+        val notices = listOf(linked, refused, changed).map { assertNotNull(it.notice) }
+        assertEquals(
+            listOf(
+                "Linked 1 chapter.",
+                "This chapter can't be linked.",
+                "The library changed, so the chapter wasn't linked. Try again.",
+            ),
+            notices,
+        )
+        for (notice in notices) {
+            for (secret in listOf("/member", "/m1", "Member title", "Name of /m1", "/outside", "7")) {
+                assertFalse(secret in notice, "$notice names $secret")
+            }
+        }
     }
 
     /** Runs [action], answering every question it asks with [answer]. Returns the end state and the titles asked. */

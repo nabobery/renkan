@@ -1,5 +1,9 @@
 package app.renkan.ui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.ui.Modifier
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -12,22 +16,30 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.unit.dp
 import app.renkan.library.Agreement
+import app.renkan.library.LibraryChapter
 import app.renkan.library.LibraryController
 import app.renkan.library.LibraryState
+import app.renkan.library.LocalLibrary
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
+import app.renkan.library.access.LocalDocuments
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.index.ChapterIndex
 import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.index.TestImages.png
 import app.renkan.library.index.TestZip
+import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportOutcome
 import app.renkan.library.storage.ImportRecord
+import app.renkan.library.storage.integrityProblems
 import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
@@ -36,6 +48,7 @@ import app.renkan.reader.ReaderResources
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.Paths
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -45,6 +58,7 @@ import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
 
 /**
  * What the screens offer for a chapter of a title that came from a backup: the way to give it a file,
@@ -68,24 +82,42 @@ class LinkedFilesScreenTest {
         return file
     }
 
-    /** A title with two chapters that have no pages, in the library, and a title outside it. */
-    private suspend fun seed(path: String): Pair<EditionId, EditionId> {
-        val member = ImportFixture.title(
-            "/member", added = true,
-            chapters = listOf(ImportFixture.chapter("/m1"), ImportFixture.chapter("/m2")),
-        ).copy(shownTitle = "Member title")
-        val outside = ImportFixture.title(
-            "/outside", added = false,
-            chapters = listOf(ImportFixture.chapter("/o1")),
-        ).copy(shownTitle = "Outside title")
-        val counts = mapOf(
-            ImportRecord.Title to 1, ImportRecord.Nonmember to 1, ImportRecord.Chapter to 3,
-        ).mapValues { mapOf(ImportOutcome.Stored to it.value) }
+    /**
+     * A title outside the library and, unless [member] is false, one in the library. With [hidden] the
+     * title in the library sits in a hidden category, so it shows only once that is revealed.
+     */
+    private suspend fun seed(path: String, member: Boolean = true, hidden: Boolean = false): Pair<EditionId, EditionId> {
+        val titles = buildList {
+            if (member) {
+                add(
+                    ImportFixture.title(
+                        "/member", added = true, mustStayHidden = hidden, categories = if (hidden) setOf(1) else emptySet(),
+                        chapters = listOf(ImportFixture.chapter("/m1"), ImportFixture.chapter("/m2")),
+                    ).copy(shownTitle = "Member title"),
+                )
+            }
+            add(
+                ImportFixture.title(
+                    "/outside", added = false,
+                    chapters = listOf(ImportFixture.chapter("/o1")),
+                ).copy(shownTitle = "Outside title"),
+            )
+        }
+        val counts = buildMap {
+            if (member) put(ImportRecord.Title, 1)
+            put(ImportRecord.Nonmember, 1)
+            put(ImportRecord.Chapter, if (member) 3 else 1)
+            if (hidden) {
+                put(ImportRecord.Category, 2)
+                put(ImportRecord.Assignment, 1)
+            }
+        }.mapValues { mapOf(ImportOutcome.Stored to it.value) }
+        val categories = if (hidden) listOf(ImportFixture.open, ImportFixture.hidden) else emptyList()
         withLibrary(path) { db ->
             db.write {
                 it.imports.restoreFresh(
                     ImportFixture.attempt(),
-                    ImportFixture.restore(listOf(member, outside), counts, categories = emptyList()),
+                    ImportFixture.restore(titles, counts, categories),
                     ImportFixture.at,
                 )
             }
@@ -94,23 +126,29 @@ class LinkedFilesScreenTest {
             db.read { reader ->
                 val editions = reader.series().flatMap { series -> reader.editions(series.id) }
                 fun keyOf(id: EditionId) = reader.imports.title(id)?.facts?.seriesKey
-                editions.single { keyOf(it.id) == "/member" }.id to editions.single { keyOf(it.id) == "/outside" }.id
+                (editions.singleOrNull { keyOf(it.id) == "/member" }?.id ?: EditionId("")) to
+                    editions.single { keyOf(it.id) == "/outside" }.id
             }
         }
     }
 
-    private suspend fun withController(path: String, vararg archives: Path, block: suspend (LibraryController) -> Unit) {
+    private suspend fun withController(
+        path: String,
+        vararg archives: Path,
+        documents: LocalDocuments = PathDocuments(),
+        block: suspend (LibraryController) -> Unit,
+    ) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val answers = ArrayDeque(archives.toList())
         val picker = object : ChapterPicker {
-            override suspend fun pickArchive(): LocalDocument =
-                answers.removeFirstOrNull()?.let(PathDocuments::describe) ?: error("Unexpected file request")
+            // A pick with no answer left is the person closing the picker without choosing.
+            override suspend fun pickArchive(): LocalDocument? = answers.removeFirstOrNull()?.let(PathDocuments::describe)
 
-            override suspend fun pickFolder(): LocalDocument = error("Unexpected folder request")
+            override suspend fun pickFolder(): LocalDocument? = null
         }
-        val staging = Files.createTempDirectory("renkan-linked-pages").toString()
+        val staging = Files.createTempDirectory("renkan-linked-pages")
         val library = LibraryController(
-            path, PathDocuments(), picker, NoGrants, scope, LocalChapterIndexer(), {},
+            path, documents, picker, NoGrants, scope, LocalChapterIndexer(), {},
             PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(staging, Long.MAX_VALUE)), DesktopPageImaging()),
         )
         try {
@@ -118,7 +156,29 @@ class LinkedFilesScreenTest {
         } finally {
             library.close()
             scope.cancel()
-            Paths.get(staging).toFile().deleteRecursively()
+            staging.toFile().deleteRecursively()
+        }
+    }
+
+    /** Reads through [PathDocuments], but each index waits at [gate] after signalling [entered]. */
+    private class GatedDocuments(private val delegate: LocalDocuments = PathDocuments()) : LocalDocuments by delegate {
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+
+        override suspend fun index(document: LocalDocument, indexer: LocalChapterIndexer): ChapterIndex {
+            entered.complete(Unit)
+            gate.await()
+            return delegate.index(document, indexer)
+        }
+    }
+
+    /** The library as the screen uses it, keeping the agreements it is asked to link under. */
+    private class RecordingLibrary(private val library: LocalLibrary) : LocalLibrary by library {
+        val agreements = mutableListOf<Agreement>()
+
+        override fun linkFile(chapter: LibraryChapter, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) {
+            agreements += agreement
+            library.linkFile(chapter, hiddenCategory, listingVersion, agreement)
         }
     }
 
@@ -193,6 +253,159 @@ class LinkedFilesScreenTest {
                 }
                 onNodeWithContentDescription("Back to library").assertIsDisplayed()
             }
+        }
+    }
+
+    @Test
+    fun rescanShowsOnceAChapterInTheLibraryHasALinkedFile() = libraryTest { path ->
+        seed(path)
+        val linked = archive(path, "Linked")
+        withController(path, linked) { library ->
+            val listed = library.listed()
+            library.linkFile(listed.editions.single().chapters.first(), null, listed.listingVersion, Agreement())
+            withTimeout(10_000) { library.state.first { it.notice == "Linked 1 chapter." } }
+
+            runComposeUiTest {
+                setContent { RenkanApp(library = library, darkTheme = false) }
+                onNodeWithText("Rescan").performScrollTo().assertIsDisplayed()
+            }
+        }
+    }
+
+    @Test
+    fun rescanShowsWhenOnlyATitleOutsideTheLibraryHasALinkedFile() = libraryTest { path ->
+        val (_, outsideId) = seed(path, member = false)
+        val linked = archive(path, "Chapter 1")
+        withController(path, linked) { library ->
+            val listed = library.listed()
+            val chapter = assertNotNull(library.outsideDetails(outsideId, hiddenCategory = null, page = 0)).chapters.rows.single()
+            library.linkFile(chapter, null, listed.listingVersion, Agreement())
+            withTimeout(10_000) { library.state.first { it.notice == "Linked 1 chapter." } }
+            assertTrue(library.state.value.editions.isEmpty())
+
+            runComposeUiTest {
+                setContent { RenkanApp(library = library, darkTheme = false) }
+                onNodeWithText("Rescan").performScrollTo().assertIsDisplayed()
+            }
+        }
+    }
+
+    @Test
+    fun aLinkedChapterOutsideTheLibraryOpensFromRecentlyRead() = libraryTest { path ->
+        val (_, outsideId) = seed(path, member = false)
+        val linked = archive(path, "Chapter 1")
+        withController(path, linked) { library ->
+            val listed = library.listed()
+            val chapter = assertNotNull(library.outsideDetails(outsideId, hiddenCategory = null, page = 0)).chapters.rows.single()
+            library.linkFile(chapter, null, listed.listingVersion, Agreement())
+            withTimeout(10_000) { library.state.first { it.notice == "Linked 1 chapter." } }
+            rawExecute(path, "INSERT INTO reading_history (chapter_id, read_at) VALUES ('${chapter.id.value}', 1700000000000)")
+            library.retryListing()
+            withTimeout(10_000) { library.state.first { it.history.isNotEmpty() } }
+
+            runComposeUiTest {
+                setContent { Box(Modifier.size(1000.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
+                onAllNodesWithText("Not connected", substring = true).assertCountEquals(0)
+                waitUntil(timeoutMillis = 10_000) {
+                    onAllNodes(hasText("Chapter 1") and hasClickAction()).fetchSemanticsNodes().size == 1
+                }
+
+                onNode(hasText("Chapter 1") and hasClickAction()).performClick()
+
+                waitUntil(timeoutMillis = 10_000) { library.reader.value?.chapterId == chapter.id }
+            }
+        }
+    }
+
+    @Test
+    fun hidingTheRevealedCategoryEndsTheAgreementALinkWaitsUnder() = libraryTest { path ->
+        seed(path, hidden = true)
+        val linked = pages(path, "Linked")
+        val gated = GatedDocuments()
+        withController(path, linked, documents = gated) { library ->
+            val listed = library.listed()
+            val chapter = listed.editions.single().chapters.first()
+            runComposeUiTest {
+                setContent { RenkanApp(library = library, darkTheme = false) }
+                onNodeWithText("Show hidden categories").performScrollTo().performClick()
+                onNodeWithText("Private").performScrollTo().performClick()
+                val menu = hasContentDescription("More actions for Name of /m1 in Member title")
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(menu).fetchSemanticsNodes().size == 1 }
+                onNode(menu).performScrollTo().performClick()
+                onNodeWithText("Link a file…").performClick()
+                waitUntil(timeoutMillis = 10_000) { gated.entered.isCompleted }
+                // The person hides the revealed category while the file is still being read.
+                onNodeWithText("Show hidden categories").performScrollTo().performClick()
+                runOnIdle { gated.gate.complete(Unit) }
+                waitUntil(timeoutMillis = 10_000) {
+                    library.state.value.notice == "The library changed, so the chapter wasn't linked. Try again."
+                }
+            }
+
+            assertEquals(emptyList(), withLibrary(path) { db -> db.read { it.manifestRevisions(chapter.id) } })
+            assertEquals(emptyList(), integrityProblems(path))
+        }
+    }
+
+    @Test
+    fun revealingTheCategoryAgainOffersAnotherAgreement() = libraryTest { path ->
+        seed(path, hidden = true)
+        val linked = pages(path, "Linked")
+        withController(path, linked) { library ->
+            library.listed()
+            val screen = RecordingLibrary(library)
+            runComposeUiTest {
+                setContent { RenkanApp(library = screen, darkTheme = false) }
+                onNodeWithText("Show hidden categories").performScrollTo().performClick()
+                onNodeWithText("Private").performScrollTo().performClick()
+                val menu = hasContentDescription("More actions for Name of /m1 in Member title")
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(menu).fetchSemanticsNodes().size == 1 }
+                onNode(menu).performScrollTo().performClick()
+                // The picker offers nothing, so this only shows which agreement the screen would use.
+                onNodeWithText("Link a file…").performClick()
+                waitUntil(timeoutMillis = 10_000) { screen.agreements.size == 1 }
+                val first = screen.agreements.single()
+
+                onNodeWithText("Show hidden categories").performScrollTo().performClick()
+                waitForIdle()
+                onNodeWithText("Show hidden categories").performScrollTo().performClick()
+                onNodeWithText("Private").performScrollTo().performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(menu).fetchSemanticsNodes().size == 1 }
+                onNode(menu).performScrollTo().performClick()
+                onNodeWithText("Link a file…").performClick()
+                waitUntil(timeoutMillis = 10_000) { screen.agreements.size == 2 }
+                val second = screen.agreements.last()
+
+                // The one the hidden category was revealed under is gone for good, and revealing offers another.
+                assertTrue(!first.active)
+                assertTrue(second !== first)
+                assertTrue(second.active)
+            }
+        }
+    }
+
+    @Test
+    fun theAgreementOutlivesCrossingThePaneBreakpoint() = libraryTest { path ->
+        seed(path)
+        val linked = pages(path, "Linked")
+        val gated = GatedDocuments()
+        withController(path, linked, documents = gated) { library ->
+            val listed = library.listed()
+            val chapter = listed.editions.single().chapters.first()
+            val width = mutableStateOf(1000.dp)
+            runComposeUiTest {
+                setContent { Box(Modifier.size(width.value, 700.dp)) { RenkanApp(library = library, darkTheme = false) } }
+                onNodeWithContentDescription("More actions for Name of /m1 in Member title").performScrollTo().performClick()
+                onNodeWithText("Link a file…").performClick()
+                waitUntil(timeoutMillis = 10_000) { gated.entered.isCompleted }
+                // The panes swap here, and the link agreed to under that listing keeps going.
+                runOnIdle { width.value = 400.dp }
+                waitForIdle()
+                runOnIdle { gated.gate.complete(Unit) }
+                waitUntil(timeoutMillis = 10_000) { library.state.value.notice == "Linked 1 chapter." }
+            }
+
+            assertEquals(1, withLibrary(path) { db -> db.read { it.manifestRevisions(chapter.id) } }.size)
         }
     }
 }

@@ -26,6 +26,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -102,11 +103,44 @@ class LinkedReadingTest {
         }
 
         /** Links [file] as the pages of the edition's only chapter, as the library's action does. */
-        suspend fun link(file: Path) {
-            val chapter = idle().editions.single().chapters.single()
+        suspend fun link(file: Path) = link(idle().editions.single().chapters.single(), file)
+
+        /** Links [file] as the pages of [chapter], whichever window shows it. */
+        suspend fun link(chapter: LibraryChapter, file: Path) {
             picker.archives.addLast(file)
-            library.linkFile(chapter, hiddenCategory = null, library.state.value.listingVersion, Agreement())
-            library.state.first { it.notice == "Linked 1 chapter." }
+            val before = library.state.value.listingVersion
+            library.linkFile(chapter, hiddenCategory = null, before, Agreement())
+            // Another link left the same notice behind, so wait for this one's listing instead.
+            library.state.first { it.listingVersion > before && it.notice == "Linked 1 chapter." }
+        }
+
+        /**
+         * A title from a backup, outside the library, whose two chapters were stored in the order "/b"
+         * then "/a", which is not the order of the files linked to them.
+         */
+        suspend fun seedOutside(): EditionId {
+            val title = ImportFixture.title(
+                "/outside", source = "0", added = false,
+                chapters = listOf(ImportFixture.chapter("/b"), ImportFixture.chapter("/a")),
+            ).copy(shownTitle = "Outside title")
+            val counts = mapOf(
+                ImportRecord.Nonmember to 1, ImportRecord.Chapter to 2,
+            ).mapValues { mapOf(ImportOutcome.Stored to it.value) }
+            withLibrary(databasePath) { db ->
+                db.write {
+                    it.imports.restoreFresh(
+                        ImportFixture.attempt(),
+                        ImportFixture.restore(listOf(title), counts, categories = emptyList()),
+                        ImportFixture.at,
+                    )
+                }
+            }
+            return withLibrary(databasePath) { db ->
+                db.read { reader ->
+                    reader.series().flatMap { series -> reader.editions(series.id) }
+                        .single { reader.chapters(it.id).isNotEmpty() }.id
+                }
+            }
         }
 
         /** Opens the linked chapter once the library lists its pages. */
@@ -177,6 +211,25 @@ class LinkedReadingTest {
     }
 
     @Test
+    fun aLinkedChapterOfATitleOutsideTheLibraryOpensAsOutsideTheLibraryShowsIt() = fixture {
+        val outsideId = seedOutside()
+        val first = assertNotNull(library.outsideDetails(outsideId, hiddenCategory = null, page = 0)).chapters.rows
+        // The files are named in the other order than the chapters were stored in.
+        link(first[0], archive("Chapter 2.cbz", 1))
+        link(first[1], archive("Chapter 1.cbz", 1))
+        val shown = assertNotNull(library.outsideDetails(outsideId, null, 0)).chapters.rows
+
+        library.openChapter(shown.first().id)
+        // A chapter outside the library is looked up before it opens, so the reader arrives later.
+        val reader = withTimeout(20_000) { library.reader.filterNotNull().first() }.also { it.setViewport(400, 600) }
+        val listed = library.state.first { it.unlisted != null }
+
+        assertEquals("Name of /b", reader.title)
+        assertEquals(listOf("Name of /b", "Name of /a"), listed.unlisted!!.chapters.map { it.title })
+        assertNotNull(listed.unlisted!!.importedFrom)
+    }
+
+    @Test
     fun markingALinkedChapterUnreadStartsItOverAndStopsTheOpenReaderSaving() = fixture {
         val editionId = seed()
         link(archive("Linked.cbz", 1, 2, 3))
@@ -211,7 +264,8 @@ class LinkedReadingTest {
         assertNotNull(chapter.claim)
 
         library.clearImportedReading(chapter)
-        val refused = library.state.first { it.notice != null }
+        // The link that just finished left its own notice, so wait for this refusal instead.
+        val refused = library.state.first { it.notice == "The library changed while this was running. Try again." }
         val progress = library.openDatabase().read { it.readingProgress(chapter.id) }
         val claimed = library.openDatabase().read { reader -> reader.imports.chapters(editionId).single() }
 
