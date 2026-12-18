@@ -90,7 +90,7 @@ UNDEFINED = "undefined"
 FAILED_OUTCOMES = ("timedout", "failed", "processended", "setupfailed")
 
 # An outcome that ends a group before anything it times was measured, so none of its timing or disk gates apply.
-NO_MEASURE_OUTCOMES = ("refusedbypreviewlimits",)
+NO_MEASURE_OUTCOMES = ("refusedbypreviewlimits", "refusednomergeroom")
 
 
 def scenario_of(result):

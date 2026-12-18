@@ -194,6 +194,21 @@ class CapacityHarnessTest {
     }
 
     @Test
+    fun aRollbackWhosePreviewIsTooLargeRecordsTheRefusalInsteadOfAFailedRollback() = runBlocking {
+        val result = withTimeout(120_000) {
+            runCapacity(
+                config(Scenario.Rollback, directory("rollbacklarge").resolve("library.db"), chapters = 40_000, available = 48L shl 20),
+                DesktopProbe(),
+                documents,
+                localChapters,
+            )
+        }
+        assertReported(result)
+        assertEquals("refusedByPreviewLimits", result.outcome)
+        assertEquals(true, result.checks["noWrite"], "a refused rollback wrote something")
+    }
+
+    @Test
     fun aMeasuredMergeThatRunsOutOfMemoryDoesNotPass() = runBlocking {
         // The class leaves the run a few MiB of a library that takes far more, so the run runs out of it.
         val result = runCapacity(

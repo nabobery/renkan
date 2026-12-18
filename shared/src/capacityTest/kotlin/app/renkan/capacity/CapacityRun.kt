@@ -498,6 +498,8 @@ private class CapacityRun(
         driver.capPagesAfterFirstSeriesInsert = true
         sampler.at("listing")
         val refused = import(library, controller)
+        // A file the preview limits refuse never reaches the write, so there is nothing to roll back.
+        if (refusedByPreview) return
         report.check("notApplied", refused == RestoreStatus.NotApplied)
         report.check("writeBegun", driver.writeCount >= 1)
         report.check("capApplied", driver.capApplied)
@@ -885,7 +887,7 @@ private class CapacityRun(
      */
     private fun expectedRefusal(problem: PreviewProblem?): String? = when (config.scenario) {
         // A small class reads less of a file than it holds, and the preview says so before the write.
-        Scenario.Restore, Scenario.Cold, Scenario.Merge, Scenario.MergeMeasured ->
+        Scenario.Restore, Scenario.Cold, Scenario.Merge, Scenario.MergeMeasured, Scenario.Rollback ->
             CapacityResult.OUTCOME_REFUSED_BY_PREVIEW_LIMITS.takeIf { problem == PreviewProblem.TooLarge }
         Scenario.NoCapacity ->
             CapacityResult.OUTCOME_REFUSED.takeIf { problem == PreviewProblem.NotEnoughMemory && capacity?.declinedEveryAsk == true }
