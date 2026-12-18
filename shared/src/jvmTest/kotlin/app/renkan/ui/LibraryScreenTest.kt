@@ -49,6 +49,7 @@ import app.renkan.library.LibraryHistoryEntry
 import app.renkan.library.LibraryQuestion
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
+import app.renkan.library.OutsideTitleDetails
 import app.renkan.library.storage.CategoryImpact
 import app.renkan.library.storage.ImportedOrigin
 import app.renkan.library.storage.ListingPage
@@ -194,7 +195,7 @@ class LibraryScreenTest {
         override suspend fun outsideTitles(hiddenCategory: CategoryId?, page: Int) =
             if (outsideCategory == hiddenCategory) outside(page) else ListingPage(emptyList(), false)
         override suspend fun outsideDetails(id: EditionId, hiddenCategory: CategoryId?, page: Int) =
-            ListingPage(listOf(disconnected), false)
+            OutsideTitleDetails(OutsideTitle(id, "Collector", ImportedOrigin("0", null)), ListingPage(listOf(disconnected), false))
 
         override fun setCategoryMember(editionId: EditionId, categoryId: CategoryId, member: Boolean) {
             calls += "member ${editionId.value} ${categoryId.value} $member"

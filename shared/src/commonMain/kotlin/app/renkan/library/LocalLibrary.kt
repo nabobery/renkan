@@ -125,11 +125,20 @@ interface LocalLibrary {
     /** Zero-based pages of nonmembers. Null selects visible titles, an ID selects a live hidden category. */
     suspend fun outsideTitles(hiddenCategory: CategoryId?, page: Int): ListingPage<OutsideTitle>
 
-    /** Returns null if the title has left the selected set since the list was shown. */
-    suspend fun outsideDetails(id: EditionId, hiddenCategory: CategoryId?, page: Int): ListingPage<LibraryChapter>?
+    /**
+     * The title as it shows now, with one page of its chapters. Returns null if the title has left
+     * the selected set since the list was shown.
+     */
+    suspend fun outsideDetails(id: EditionId, hiddenCategory: CategoryId?, page: Int): OutsideTitleDetails?
 
     fun setCategoryMember(editionId: EditionId, categoryId: CategoryId, member: Boolean)
 }
+
+/**
+ * A title kept outside the library, with one page of its chapters. [title] is read together with
+ * them, so the source name it shows is the one the rest of the library grants it now.
+ */
+data class OutsideTitleDetails(val title: OutsideTitle, val chapters: ListingPage<LibraryChapter>)
 
 /**
  * [loaded] is false until the library was first read. [writable] is false when the library could
