@@ -490,15 +490,18 @@ class LibraryController internal constructor(
         if (chapter.imported) IMPORTED_MARKED_UNREAD else "Marked “${chapter.title}” unread."
 
     /**
-     * Whether [chapterId] can be marked now: the library holds its chapter and its edition, the edition
-     * was not removed, and it is either in no hidden category or the one the Outside window shows. A
-     * hiding or a removal that committed while the mark waited is seen, since it is asked within the
-     * write, and so is a chapter the library no longer has.
+     * Whether [chapterId] can be marked now: the library holds its chapter and its edition, and the
+     * edition was not removed. A title the library lists is marked as before, also in a hidden category
+     * the person revealed. A title outside the library is marked only when it is in no hidden category
+     * or is the one the Outside window shows. A hiding or a removal that committed while the mark waited
+     * is seen, since it is asked within the write, and so is a chapter the library no longer has.
      */
     private fun LibraryReader.canMark(chapterId: ChapterId): Boolean {
         val editionId = chapterEdition(chapterId) ?: return false
         val record = edition(editionId) ?: return false
-        return record.removedAt == null && (editionId == mutableState.value.unlisted?.id || !editionHidden(editionId))
+        if (record.removedAt != null) return false
+        val shown = mutableState.value
+        return shown.editionOf(chapterId) != null || editionId == shown.unlisted?.id || !editionHidden(editionId)
     }
 
     override fun removeEdition(editionId: EditionId) {
