@@ -127,7 +127,9 @@ internal fun BackupScreen(
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
                     if (visit != null && frame != null && result != null) {
-                        if (listing != null && listing.loaded && listing.writable && !listing.categoriesCurrent && result != RestoreStatus.Finishing) {
+                        if (listing != null && listing.loaded && listing.writable && !listing.categoriesCurrent && !listing.updatingPrivacy &&
+                            !listing.updatingRestore && result != RestoreStatus.Finishing
+                        ) {
                             val version = listing.listingVersion
                             item {
                                 Column(Modifier.repositoryContent()) {
