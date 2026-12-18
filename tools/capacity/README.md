@@ -2,7 +2,8 @@
 
 What a restore and a merge of a backup cost in time, heap, and disk, measured on generated libraries of
 1,000 to 200,000 chapters. This is a measurement harness, not a test of behaviour: it measures only when
-it is asked to, and an ordinary `./gradlew :shared:jvmTest` measures nothing.
+it is asked to, and an ordinary `./gradlew :shared:jvmTest` measures nothing. The measured results and the
+profile they propose are in [docs/capacity/restore-and-merge.md](../../docs/capacity/restore-and-merge.md).
 
 ## Prerequisites
 
