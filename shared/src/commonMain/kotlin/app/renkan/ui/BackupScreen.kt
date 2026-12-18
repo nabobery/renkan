@@ -106,9 +106,12 @@ internal fun BackupScreen(
     var focusedResult by rememberSaveable { mutableStateOf<Int?>(null) }
     LaunchedEffect(state is BackupState.Shown) { if (state !is BackupState.Shown) focusedResult = null }
     val merge = frame?.merge?.takeIf { state == BackupState.Merging }
-    val isComparing = merge != null && merge.stage != MergeStage.Asking
-    val names = remember(isComparing, frame?.listingVersion) { mutableStateMapOf<Int, String>() }
-    var isComparisonFocused by remember(isComparing, frame?.listingVersion) { mutableStateOf(false) }
+    val comparison = merge?.comparison?.takeIf { merge.stage != MergeStage.Asking }
+    // What is typed is private, so it is never saved.
+    val names = remember(comparison, frame?.listingVersion) { mutableStateMapOf<Int, String>() }
+    // Only the opaque number of the comparison, so that a recreated screen leaves the focus where the person moved it.
+    var focusedComparison by rememberSaveable { mutableStateOf<Long?>(null) }
+    LaunchedEffect(comparison) { if (comparison == null) focusedComparison = null }
     Scaffold(
         modifier = modifier,
         topBar = { key(frame) { RepositoryTopBar("Check a backup", "Back to library", onBack, notice = null, onDismissNotice = {}) } },
@@ -151,7 +154,7 @@ internal fun BackupScreen(
                     }
                     item { key(frame) { Choices(state, actions, choose = { if (!isLeaving()) actions.choose() }) } }
                     if (merge != null && actions is RestoreActions) {
-                        mergeSections(merge, actions.merge, names, needsFocus = { !isComparisonFocused }, onFocused = { isComparisonFocused = true })
+                        mergeSections(merge, actions.merge, names, needsFocus = { comparison != null && focusedComparison != comparison }, onFocused = { focusedComparison = comparison })
                     }
                     if (state is BackupState.Shown) {
                         if (frame != null && actions is RestoreActions) item { key(frame) { Review(frame, actions, state.preview) } }

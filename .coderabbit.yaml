@@ -65,7 +65,7 @@ reviews:
         - files: "docs/adr/0019-imported-titles-without-pages.md"
           applyTo: "shared/src/*/kotlin/app/renkan/library/storage/**,shared/src/*/kotlin/app/renkan/backup/**,shared/src/*/kotlin/app/renkan/ui/BackupScreen*.kt,shared/src/commonMain/kotlin/app/renkan/ui/MergeSections.kt,shared/src/commonMain/kotlin/app/renkan/ui/ImportedLibrary.kt,shared/src/commonMain/kotlin/app/renkan/ui/LibraryScreen.kt"
         - files: "docs/adr/0020-merging-a-backup-into-a-collection.md"
-          applyTo: "shared/src/*/kotlin/app/renkan/library/storage/**,shared/src/*/kotlin/app/renkan/backup/**,shared/src/commonMain/kotlin/app/renkan/ui/BackupScreen*.kt"
+          applyTo: "shared/src/*/kotlin/app/renkan/library/storage/**,shared/src/*/kotlin/app/renkan/backup/**,shared/src/commonMain/kotlin/app/renkan/ui/BackupScreen*.kt,shared/src/commonMain/kotlin/app/renkan/ui/MergeSections.kt"
         - files: "docs/building.md"
           applyTo: "shared/**,androidApp/**,desktopApp/**,iosApp/**,gradle/**,**/*.gradle.kts,.github/workflows/**"
   auto_review:

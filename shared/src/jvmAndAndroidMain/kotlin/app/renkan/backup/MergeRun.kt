@@ -31,11 +31,16 @@ internal class MergeRun(
     private val lock: Any,
     /** Throws when the file may not stay in memory beside what the library shows. */
     private val checkFile: suspend () -> Unit,
+    /** Makes the opaque, increasing numbers that tell sessions and comparisons apart. Called only while [lock] is held. */
+    private val nextToken: () -> Long = run {
+        var last = 0L
+        { ++last }
+    },
     /** Shows a frame for a version of the listing, or nothing but that the library is read. */
     private val publish: (MergeFrame?, Long?) -> Unit,
 ) {
-    /** One press of Compare. */
-    private class Comparison(val scope: MergeScope)
+    /** One press of Compare, or its restart for another listing. [id] is what the screen sees of it. */
+    private class Comparison(val id: Long, val scope: MergeScope)
 
     /** One request for a page of collections. Another one for the same page is another request. */
     private class Place(val page: Int = 0, val looks: Int = 0)
@@ -68,6 +73,7 @@ internal class MergeRun(
     private var problem: MergeProblem? = null
     private var preview: MergePreview? = null
     private var chapters: ChapterPage? = null
+    private var sessionToken = 0L
 
     /** The frame of what is above, or null when that changed since. */
     private var latest: MergeFrame? = null
@@ -78,7 +84,7 @@ internal class MergeRun(
             preview == null && problem == null -> MergeStage.Comparing
             else -> MergeStage.Compared
         }
-        MergeFrame(collections, sources, contents.unlistedSources, request.answers, stage, problem, request.choices, preview, chapters).also { latest = it }
+        MergeFrame(collections, sources, contents.unlistedSources, request.answers, stage, problem, request.choices, preview, chapters, sessionToken, request.comparison?.id).also { latest = it }
     }
 
     private fun shown(request: Request): MergeFrame {
@@ -126,7 +132,7 @@ internal class MergeRun(
             }
         }
         problem = null
-        return shown(request.copy(comparison = Comparison(scope), choices = request.choices.withoutAgreements(), pages = Pages()))
+        return shown(request.copy(comparison = Comparison(nextToken(), scope), choices = request.choices.withoutAgreements(), pages = Pages()))
     }
 
     fun reconsider(): MergeFrame? {
@@ -249,7 +255,10 @@ internal class MergeRun(
         found = null
         collections = null
         listed = listing.version.takeIf { listing.isCurrent }
-        requests.value = requests.value.let { it.copy(choices = it.choices.withoutAgreements(), pages = Pages()) }
+        sessionToken = nextToken()
+        requests.value = requests.value.let {
+            it.copy(comparison = it.comparison?.let { current -> Comparison(nextToken(), current.scope) }, choices = it.choices.withoutAgreements(), pages = Pages())
+        }
         publish(null, null)
         listing.isCurrent
     }

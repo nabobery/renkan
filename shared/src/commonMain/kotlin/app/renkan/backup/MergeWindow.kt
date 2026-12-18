@@ -68,6 +68,16 @@ internal class MergeFrame(
     val choices: MergeChoices,
     val preview: MergePreview?,
     val chapters: ChapterPage?,
+    /**
+     * An opaque UI sequence number of the run of questions and collections this frame belongs to, never a database ID.
+     * It stays across page turns and changes with the listing or the file.
+     */
+    val session: Long = 0L,
+    /**
+     * An opaque UI sequence number of the comparison shown, never a database ID. Null while [stage] is
+     * [MergeStage.Asking]. Each new comparison, also one restarted for another listing, gets a new one.
+     */
+    val comparison: Long? = null,
 ) {
     override fun toString() = "MergeFrame($stage)"
 }

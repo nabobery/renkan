@@ -21,10 +21,13 @@ import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.key
 import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.onClick
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.renkan.backup.CategoryChoice
@@ -56,7 +59,13 @@ import app.renkan.backup.TitlePage
 import app.renkan.backup.TitleValue
 import app.renkan.library.storage.ImportRecord
 
-/** [names] holds what is typed for each category until it is used. It belongs in no saved state. */
+/**
+ * [names] holds what is typed for each category until it is used. It belongs in no saved state.
+ *
+ * Each control is keyed by [actions], which every frame replaces, so that a press or a retained click on one ends with its
+ * frame. The items keep their keys, so the list stays where it is, and page buttons are keyed by what they page through, so
+ * the one pressed keeps the keyboard focus.
+ */
 internal fun LazyListScope.mergeSections(frame: MergeFrame, actions: MergeActions, names: SnapshotStateMap<Int, String>, needsFocus: () -> Boolean, onFocused: () -> Unit) {
     if (frame.stage == MergeStage.Asking) questions(frame, actions) else comparison(frame, actions, names, needsFocus, onFocused)
 }
@@ -86,17 +95,21 @@ private fun LazyListScope.questions(frame: MergeFrame, actions: MergeActions) {
     val collections = frame.collections
     if (collections == null) {
         item(key = "merge again") {
-            Column(Modifier.repositoryContent()) {
-                Line("Your imported collections can't be listed.")
-                TextButton(onClick = actions::lookFurther) { Text("Try again") }
+            key(actions) {
+                Column(Modifier.repositoryContent()) {
+                    Line("Your imported collections can't be listed.")
+                    TextButton(onClick = actions::lookFurther) { Text("Try again") }
+                }
             }
         }
-    } else collections(collections, answers, actions)
+    } else collections(collections, frame.session, answers, actions)
     item(key = "merge separate") {
-        Option(
-            "A new collection of its own", "It matches nothing. It gets its own copies of what you choose, also of titles you have already.",
-            answers.target == MergeTarget.Separate,
-        ) { actions.answer(answers.copy(target = MergeTarget.Separate)) }
+        key(actions) {
+            Option(
+                "A new collection of its own", "It matches nothing. It gets its own copies of what you choose, also of titles you have already.",
+                answers.target == MergeTarget.Separate,
+            ) { actions.answer(answers.copy(target = MergeTarget.Separate)) }
+        }
     }
     (answers.target as? MergeTarget.Collection)?.let { collection(it.number, answers, actions) }
     if (frame.sources.isNotEmpty()) {
@@ -104,30 +117,36 @@ private fun LazyListScope.questions(frame: MergeFrame, actions: MergeActions) {
         itemsIndexed(frame.sources, key = { at, _ -> "merge source $at" }) { at, source ->
             val name = listOfNotNull(source.name ?: DEVICE_FILES, source.id).joinToString(" · ")
             val isForcedOut = source.name == null && answers.leavesOutDeviceFiles
-            Toggle(name, isOn = at !in answers.excluded && !isForcedOut, isEnabled = !isForcedOut) { isIncluded ->
-                actions.answer(answers.copy(excluded = if (isIncluded) answers.excluded - at else answers.excluded + at))
+            key(actions) {
+                Toggle(name, isOn = at !in answers.excluded && !isForcedOut, isEnabled = !isForcedOut) { isIncluded ->
+                    actions.answer(answers.copy(excluded = if (isIncluded) answers.excluded - at else answers.excluded + at))
+                }
             }
         }
     }
     if (frame.unlistedSources > 0) item { Line("${counted(frame.unlistedSources, "source")} that no listed title uses can't be left out here.") }
-    item(key = "merge compare") { Button(onClick = actions::compare, enabled = answers.isComplete) { Text("Compare") } }
+    item(key = "merge compare") { key(actions) { Button(onClick = actions::compare, enabled = answers.isComplete) { Text("Compare") } } }
 }
 
-private fun LazyListScope.collections(page: CollectionPage, answers: MergeAnswers, actions: MergeActions) {
+private fun LazyListScope.collections(page: CollectionPage, session: Long, answers: MergeAnswers, actions: MergeActions) {
     if (page.isTooMany) item { Line("You have more collections than Renkan can list, so only a new one can be chosen.") }
     items(page.rows, key = { "merge collection ${it.number}" }) { row ->
-        Option("Collection ${row.number}", row.detail(), answers.target == MergeTarget.Collection(row.number)) { actions.answer(answers.copy(target = MergeTarget.Collection(row.number))) }
+        key(actions) {
+            Option("Collection ${row.number}", row.detail(), answers.target == MergeTarget.Collection(row.number)) { actions.answer(answers.copy(target = MergeTarget.Collection(row.number))) }
+        }
     }
     val chosen = (answers.target as? MergeTarget.Collection)?.number
     if (chosen != null && page.rows.none { it.number == chosen }) item { Line("You chose collection $chosen on another page.") }
-    if (page.count > CollectionPage.ROWS) pages("collections", page.index, page.index + 1 < (page.count + CollectionPage.ROWS - 1) / CollectionPage.ROWS, actions::showCollections)
+    if (page.count > CollectionPage.ROWS) pages("collections", session, page.index, page.index + 1 < (page.count + CollectionPage.ROWS - 1) / CollectionPage.ROWS, actions::showCollections)
     if (page.unseen == 0) return
     item(key = "merge further") {
-        Column(Modifier.repositoryContent()) {
-            if (page.canLookFurther) {
-                Line("${counted(page.unseen, "more collection")} from later imports. Looking further takes a moment.")
-                TextButton(onClick = actions::lookFurther) { Text("Look further") }
-            } else Line("${counted(page.unseen, "more collection")} without a recorded import can't be chosen.")
+        key(actions) {
+            Column(Modifier.repositoryContent()) {
+                if (page.canLookFurther) {
+                    Line("${counted(page.unseen, "more collection")} from later imports. Looking further takes a moment.")
+                    TextButton(onClick = actions::lookFurther) { Text("Look further") }
+                } else Line("${counted(page.unseen, "more collection")} without a recorded import can't be chosen.")
+            }
         }
     }
 }
@@ -138,13 +157,13 @@ private fun LazyListScope.collection(number: Int, answers: MergeAnswers, actions
     item { Heading("Is the file from the same library as collection $number?") }
     item { Line("No backup says which account or profile it came from, so only you can tell.") }
     item(key = "merge same library") {
-        Choice(answers.isSameLibrary, "Yes, from the same library", "No, or I don't know") { actions.answer(answers.copy(isSameLibrary = it)) }
+        key(actions) { Choice(answers.isSameLibrary, "Yes, from the same library", "No, or I don't know") { actions.answer(answers.copy(isSameLibrary = it)) } }
     }
     if (answers.isSameLibrary == false) item { Line("Titles with the same key can then be different ones. Choose a new collection instead.") }
     item { Heading("Is it from the same device?") }
     item { Line("Titles from files on the other device can only be matched with those of the same device.") }
     item(key = "merge same device") {
-        Choice(answers.isSameDevice, "Yes, from the same device", "No, or I don't know. Leave such files out.") { actions.answer(answers.copy(isSameDevice = it)) }
+        key(actions) { Choice(answers.isSameDevice, "Yes, from the same device", "No, or I don't know. Leave such files out.") { actions.answer(answers.copy(isSameDevice = it)) } }
     }
 }
 
@@ -159,13 +178,13 @@ private fun LazyListScope.comparison(
                     else -> "Compared as a new collection of its own."
                 },
             )
-            OutlinedButton(onClick = actions::reconsider) { Text(if (frame.stage == MergeStage.Comparing) "Stop comparing" else "Change these answers") }
+            key(actions) { OutlinedButton(onClick = actions::reconsider) { Text(if (frame.stage == MergeStage.Comparing) "Stop comparing" else "Change these answers") } }
         }
     }
     if (frame.stage == MergeStage.Comparing && frame.preview == null) return
     item(key = "merge result") { ResultHeading("What to include", needsFocus, onFocused) }
     items(PreviewGroup.entries.filter { it in SupportedGroups }, key = { "merge group $it" }) { group ->
-        Toggle(group.label(), isOn = group in frame.choices.groups) { actions.change(MergeEdit.Group(group, it)) }
+        key(actions) { Toggle(group.label(), isOn = group in frame.choices.groups) { actions.change(MergeEdit.Group(group, it)) } }
     }
     val preview = frame.preview ?: return
     item { Line("An import would add and change only what is chosen here. A read mark or bookmark that the other app took back changes nothing unless you accept it below.") }
@@ -195,7 +214,7 @@ private fun LazyListScope.agreements(frame: MergeFrame, preview: MergePreview, a
     val choices = frame.choices
     val hidden = preview.hidden
     fun agreement(consent: MergeConsent, text: String, isGiven: Boolean) = item(key = "merge agreement $consent") {
-        Toggle(text, isOn = isGiven, isEnabled = preview.isAnswerable) { actions.change(MergeEdit.Consent(consent, it)) }
+        key(actions) { Toggle(text, isOn = isGiven, isEnabled = preview.isAnswerable) { actions.change(MergeEdit.Consent(consent, it)) } }
     }
     val asksForReading = PreviewGroup.Reading in choices.groups && frame.answers.target is MergeTarget.Collection
     val asksForFiling = PreviewGroup.Categories in choices.groups && frame.answers.target is MergeTarget.Collection
@@ -231,25 +250,37 @@ private fun LazyListScope.categories(frame: MergeFrame, preview: MergePreview, a
     if (preview.categoryQuestions == 0) return
     item { Heading("${counted(preview.categoryQuestions, "category name")} to settle") }
     items(preview.categories, key = { "merge category ${it.category}" }) { question ->
-        CategoryAnswer(question, preview.isAnswerable, frame.choices.categories[question.category], names[question.category].orEmpty(), { names[question.category] = it }) {
-            actions.change(MergeEdit.Category(question.category, it))
-        }
+        CategoryAnswer(
+            question, actions, frame.comparison, preview.isAnswerable, frame.choices.categories[question.category], names[question.category].orEmpty(),
+            { names[question.category] = it },
+        ) { actions.change(MergeEdit.Category(question.category, it)) }
     }
     if (preview.categoryQuestions > QUESTION_ROWS) {
-        pages("categories", preview.categoryPage, (preview.categoryPage + 1) * QUESTION_ROWS < preview.categoryQuestions, actions::showCategories)
+        pages("categories", frame.comparison, preview.categoryPage, (preview.categoryPage + 1) * QUESTION_ROWS < preview.categoryQuestions, actions::showCategories)
     }
 }
 
 @Composable
-private fun CategoryAnswer(question: CategoryQuestion, isEnabled: Boolean, choice: CategoryChoice?, name: String, onName: (String) -> Unit, onChoice: (CategoryChoice) -> Unit) {
+private fun CategoryAnswer(
+    question: CategoryQuestion,
+    actions: MergeActions,
+    comparison: Long?,
+    isEnabled: Boolean,
+    choice: CategoryChoice?,
+    name: String,
+    onName: (String) -> Unit,
+    onChoice: (CategoryChoice) -> Unit,
+) {
     Column(Modifier.repositoryContent().padding(top = 8.dp)) {
         val shown = "“${question.name}”" + question.place?.let { ", number $it of this name in the file" }.orEmpty()
         Text(shown, style = MaterialTheme.typography.bodyLarge)
-        if (question.canReuse) Option("Use your category of this name for $shown", null, choice == CategoryChoice.Reuse, isEnabled) { onChoice(CategoryChoice.Reuse) }
-        Option("Leave out $shown", null, choice == CategoryChoice.Skip, isEnabled) { onChoice(CategoryChoice.Skip) }
+        CategoryOptions(shown, question.canReuse, actions, isEnabled, choice, onChoice)
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            OutlinedTextField(name, { onName(it.take(LONGEST_NAME)) }, Modifier.weight(1f), label = { Text("Another name for $shown") }, singleLine = true)
-            TextButton(onClick = { onChoice(CategoryChoice.Rename(name)) }, enabled = isEnabled) { Text("Use this name") }
+            // Not by the actions, which change while the person types, so the field keeps the keyboard.
+            key(comparison, question.category) {
+                OutlinedTextField(name, { onName(it.take(LONGEST_NAME)) }, Modifier.weight(1f), label = { Text("Another name for $shown") }, singleLine = true)
+            }
+            key(actions) { TextButton(onClick = { onChoice(CategoryChoice.Rename(name)) }, enabled = isEnabled) { Text("Use this name") } }
         }
         when {
             !question.isChecked -> {}
@@ -260,22 +291,36 @@ private fun CategoryAnswer(question: CategoryQuestion, isEnabled: Boolean, choic
     }
 }
 
+/**
+ * Its own composable because, on Compose Multiplatform 1.13.0, these keyed options beside the keyed button in the row of
+ * [CategoryAnswer] left that composition with a wrong count of nodes once the actions changed.
+ */
+@Composable
+private fun CategoryOptions(shown: String, canReuse: Boolean, actions: MergeActions, isEnabled: Boolean, choice: CategoryChoice?, onChoice: (CategoryChoice) -> Unit) {
+    key(actions) {
+        if (canReuse) Option("Use your category of this name for $shown", null, choice == CategoryChoice.Reuse, isEnabled) { onChoice(CategoryChoice.Reuse) }
+        Option("Leave out $shown", null, choice == CategoryChoice.Skip, isEnabled) { onChoice(CategoryChoice.Skip) }
+    }
+}
+
 private fun LazyListScope.titles(frame: MergeFrame, preview: MergePreview, actions: MergeActions) {
     val page = preview.page
     val first = page.index * TitlePage.ROWS + 1
     item { Heading(if (page.rows.isEmpty()) "No titles to list" else "Titles $first–${first + page.rows.size - 1} of ${page.visible}") }
-    if (page.visible > TitlePage.ROWS) pages("titles", page.index, (page.index + 1) * TitlePage.ROWS < page.visible, actions::showTitles)
+    if (page.visible > TitlePage.ROWS) pages("titles", frame.comparison, page.index, (page.index + 1) * TitlePage.ROWS < page.visible, actions::showTitles)
     for (row in page.rows) {
         item(key = "merge title ${row.title}") { MergedTitle(row) }
         items(row.offered.toList(), key = { "merge value ${row.title} $it" }) { value ->
             val item = MergeItem.Title(row.title, value)
-            Toggle(value.offer(row.fileTitle), isOn = item in frame.choices.items, isEnabled = preview.isAnswerable) { actions.change(MergeEdit.Item(item, it)) }
+            key(actions) { Toggle(value.offer(row.fileTitle), isOn = item in frame.choices.items, isEnabled = preview.isAnswerable) { actions.change(MergeEdit.Item(item, it)) } }
         }
         val chapters = frame.chapters?.takeIf { it.title == row.title }
         if (row.hasChapterOffers) {
             item(key = "merge chapters ${row.title}") {
-                TextButton(onClick = { actions.showChapters(if (chapters == null) row.title else null) }, Modifier.repositoryContent()) {
-                    Text((if (chapters == null) "Show" else "Hide") + " chapters that differ in ${row.name ?: "Untitled"}")
+                key(actions) {
+                    TextButton(onClick = { actions.showChapters(if (chapters == null) row.title else null) }, Modifier.repositoryContent()) {
+                        Text((if (chapters == null) "Show" else "Hide") + " chapters that differ in ${row.name ?: "Untitled"}")
+                    }
                 }
             }
         }
@@ -287,10 +332,12 @@ private fun LazyListScope.chapters(page: ChapterPage, frame: MergeFrame, actions
     for (offer in page.offers) {
         val name = listOfNotNull(offer.number?.let { "Chapter $it" } ?: "Chapter", offer.translation).joinToString(" · ")
         for ((item, text) in offer.choices(page.title)) {
-            item(key = "merge chapter $item") { Toggle("$name: $text", isOn = item in frame.choices.items, isEnabled = frame.preview?.isAnswerable == true) { actions.change(MergeEdit.Item(item, it)) } }
+            item(key = "merge chapter $item") {
+                key(actions) { Toggle("$name: $text", isOn = item in frame.choices.items, isEnabled = frame.preview?.isAnswerable == true) { actions.change(MergeEdit.Item(item, it)) } }
+            }
         }
     }
-    if (page.index > 0 || page.hasMore) pages("chapters", page.index, page.hasMore) { actions.showChapters(page.title, it) }
+    if (page.index > 0 || page.hasMore) pages("chapters", frame.comparison to page.title, page.index, page.hasMore) { actions.showChapters(page.title, it) }
 }
 
 private fun ChapterOffer.choices(title: Int): List<Pair<MergeItem, String>> = listOfNotNull(
@@ -316,11 +363,14 @@ private fun MergedTitle(row: MergeRow) {
     }
 }
 
-private fun LazyListScope.pages(noun: String, index: Int, isMore: Boolean, show: (Int) -> Unit) {
+/** Keyed by [scope], what is paged through, rather than the actions, so the button pressed keeps the focus as pages turn. */
+private fun LazyListScope.pages(noun: String, scope: Any?, index: Int, isMore: Boolean, show: (Int) -> Unit) {
     item(key = "merge pages $noun") {
-        Row(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            TextButton(onClick = { show(index - 1) }, enabled = index > 0) { Text("Previous $noun") }
-            TextButton(onClick = { show(index + 1) }, enabled = isMore) { Text("Next $noun") }
+        key(scope) {
+            Row(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = { show(index - 1) }, enabled = index > 0) { Text("Previous $noun") }
+                TextButton(onClick = { show(index + 1) }, enabled = isMore) { Text("Next $noun") }
+            }
         }
     }
 }
@@ -335,8 +385,10 @@ private fun Choice(answer: Boolean?, yes: String, no: String, onAnswer: (Boolean
 
 @Composable
 private fun Option(text: String, detail: String?, isChosen: Boolean, isEnabled: Boolean = true, onChoose: () -> Unit) {
+    val modifier = Modifier.repositoryContent().heightIn(min = 48.dp)
     Row(
-        Modifier.repositoryContent().heightIn(min = 48.dp).selectable(isChosen, isEnabled, role = Role.RadioButton, onClick = onChoose),
+        // The click of the semantics is this composition's own, so one retained from an earlier frame ends with it.
+        (if (isEnabled) modifier.semantics { onClick { onChoose(); true } } else modifier).selectable(isChosen, isEnabled, role = Role.RadioButton, onClick = onChoose),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         RadioButton(isChosen, onClick = null, enabled = isEnabled)
@@ -350,8 +402,9 @@ private fun Option(text: String, detail: String?, isChosen: Boolean, isEnabled: 
 
 @Composable
 private fun Toggle(text: String, isOn: Boolean, isEnabled: Boolean = true, onChange: (Boolean) -> Unit) {
+    val modifier = Modifier.repositoryContent().heightIn(min = 48.dp)
     Row(
-        Modifier.repositoryContent().heightIn(min = 48.dp).toggleable(isOn, isEnabled, role = Role.Checkbox, onValueChange = onChange),
+        (if (isEnabled) modifier.semantics { onClick { onChange(!isOn); true } } else modifier).toggleable(isOn, isEnabled, role = Role.Checkbox, onValueChange = onChange),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Checkbox(isOn, onCheckedChange = null, enabled = isEnabled)

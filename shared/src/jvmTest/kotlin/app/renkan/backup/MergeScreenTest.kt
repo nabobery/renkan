@@ -6,6 +6,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
@@ -14,6 +15,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsOff
@@ -25,10 +27,12 @@ import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.v2.runComposeUiTest
 import app.renkan.catalog.proto
@@ -254,6 +258,88 @@ class MergeScreenTest {
         }
     }
 
+    /** Changes the frame as another part of the screen would, outside the composition. */
+    private fun ComposeUiTest.act(w: RestoreWindow, block: MergeActions.(MergeFrame) -> Unit) = runOnIdle {
+        val frame = w.frame.value
+        w.visit().actions(frame).merge.block(frame.merge!!)
+    }
+
+    private fun SemanticsNodeInteraction.retainedSemanticsClick(): () -> Boolean = fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+
+    @Test
+    fun aPressHeldOnCompareDoesNothingOnTheNextFrame() = withWindow { f, _ ->
+        val w = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            find("Collection 1").performClick()
+            find("Yes, from the same library").performClick()
+            find("Yes, from the same device").performClick()
+            find("Compare").assertIsEnabled().performTouchInput { down(center) }
+            act(w) { answer(it.answers.copy(excluded = setOf(0))) }
+            waitForIdle()
+            onRoot().performTouchInput { up() }
+            waitForIdle()
+            assertEquals(MergeStage.Asking, w.frame.value.merge!!.stage)
+            assertEquals(setOf(0), w.frame.value.merge!!.answers.excluded)
+            find("Compare").performClick()
+            await(w) { it.stage == MergeStage.Compared && it.isSettled() }
+        }
+    }
+
+    @Test
+    fun aPressHeldOnAnotherComparisonsPageButtonTurnsNoPage() = withWindow(before = { for (at in 0..110) series(7, "t$at") { text(3, "Title $at") } }) { f, _ ->
+        val w = f.window(proto { for (at in 0..110) series(7, "t$at") { text(3, "Title $at") } })
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            find("Next titles").performTouchInput { down(center) }
+            val shown = w.frame.value.merge!!
+            runOnIdle {
+                // Both frames in one go, so that the button stays composed in between.
+                w.visit().actions(w.frame.value).merge.reconsider()
+                w.visit().actions(w.frame.value).merge.compare()
+                runBlocking { withTimeout(10_000) { w.frame.first { it.merge?.let { m -> m !== shown && m.stage == MergeStage.Compared && m.isSettled() } == true } } }
+            }
+            waitForIdle()
+            onRoot().performTouchInput { up() }
+            waitForIdle()
+            assertEquals(0, w.frame.value.merge!!.preview!!.page.index)
+            find("Titles 1–50 of 111").assertExists()
+        }
+    }
+
+    @Test
+    fun aRetainedClickOfAnOptionOrToggleDoesNothingOnTheNextFrame() = withWindow { f, _ ->
+        val w = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            find("Collection 1").performClick()
+            find("Yes, from the same library").performClick()
+            val separate = find("A new collection of its own").retainedSemanticsClick()
+            val site = find("Site").retainedSemanticsClick()
+            act(w) { answer(it.answers.copy(isSameDevice = true)) }
+            waitForIdle()
+            val shown = w.frame.value
+            runOnIdle {
+                separate()
+                site()
+            }
+            waitForIdle()
+            assertTrue(w.frame.value === shown)
+            val answers = checkNotNull(shown.merge).answers
+            assertEquals(MergeTarget.Collection(1), answers.target)
+            assertEquals(emptySet(), answers.excluded)
+            find("Site").performClick()
+            assertEquals(setOf(0), w.frame.value.merge!!.answers.excluded)
+        }
+    }
+
     @Test
     fun theOtherWindowShowsNothingOfAComparison() = withWindow { f, _ ->
         val owner = f.window(proto(later))
@@ -377,6 +463,35 @@ class MergeScreenTest {
             find("Use the title in the file: “Renamed”").assertExists()
             assertTrue(w.frame.value === frame)
             assertFalse("typed-Name" in wholeScreen(minimum = 10))
+        }
+    }
+
+    @Test
+    fun aRecreatedScreenLeavesTheFocusWhereItWasMoved() = withWindow(before = { category("Word", 1); series(7, "S") { text(3, "Shown") } }) { f, _ ->
+        val w = f.window(proto { category("word", 1); series(7, "S") { text(3, "Renamed"); varint(17, 1) } })
+        val visit = w.visit()
+        var kept by mutableStateOf<SaveableStateRegistry?>(SaveableStateRegistry(null) { true })
+        runComposeUiTest {
+            setContent {
+                kept?.let { registry ->
+                    CompositionLocalProvider(LocalSaveableStateRegistry provides registry) { BackupScreen(w, onBack = {}, library = f.library, visit = visit) }
+                }
+            }
+            pick(w)
+            answerAndCompare(w)
+            onNodeWithText("What to include").assertIsFocused()
+            find("Another name for “word”").performTextInput("typed-Name")
+            find("Change these answers").requestFocus().assertIsFocused()
+            val saved = runOnIdle { kept!!.performSave() }
+            for (text in listOf("typed-Name", "word", "Shown", "Renamed")) assertFalse(text in saved.toString(), text)
+            runOnIdle { kept = null }
+            waitForIdle()
+            runOnIdle { kept = SaveableStateRegistry(saved) { true } }
+            find("What to include").assertIsNotFocused()
+            find("Change these answers").performClick()
+            find("Compare").performClick()
+            await(w) { it.stage == MergeStage.Compared && it.isSettled() }
+            find("What to include").assertIsFocused()
         }
     }
 
