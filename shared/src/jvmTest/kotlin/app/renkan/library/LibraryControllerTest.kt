@@ -629,6 +629,93 @@ class LibraryControllerTest {
     }
 
     @Test
+    fun folderWithAFileOfATitleKeptSeparatelyIsRefusedBeforeAnythingIsAsked() = library {
+        archive("Selected/One.cbz", "1-1")
+        archive("Selected/Two.cbz", "2-1")
+        val kept = files.resolve("Selected/One.cbz").toRealPath().toString()
+        withLibrary(databasePath) {}
+        keepAway(kept)
+        picker.choose(files.resolve("Selected"), files.resolve("Selected"), files.resolve("Selected"), files.resolve("Selected"))
+        val controller = open()
+        controller.idle()
+        try {
+            for ((variant, state) in listOf(
+                "a member" to Triple(true, false, false),
+                "outside the library" to Triple(false, false, false),
+                "removed" to Triple(true, false, true),
+                "hidden in a category" to Triple(true, true, false),
+            )) {
+                keepAway(kept, added = state.first, hidden = state.second, removed = state.third)
+                val before = snapshot("edition", "chapter", "manifest_revision", "page", "local_file_binding", "edition_category")
+                val (after, asked) = controller.runAnswering(true) { addFolder() }
+
+                assertEquals(emptyList(), asked, variant)
+                assertEquals(KEPT_FILES, after.notice, variant)
+                assertFalse("One" in after.notice.orEmpty() || "Kept elsewhere" in after.notice.orEmpty(), variant)
+                assertTrue(after.editions.none { it.seriesTitle == "Selected" }, variant)
+                assertEquals(before, snapshot("edition", "chapter", "manifest_revision", "page", "local_file_binding", "edition_category"), variant)
+            }
+        } finally {
+            controller.close()
+        }
+        assertEquals(emptySet<String>(), grants.held)
+        assertEquals(listOf("grant-1", "grant-2", "grant-3", "grant-4"), grants.released)
+    }
+
+    @Test
+    fun fileOfATitleKeptSeparatelyIsRefusedAndOnlyNewGrantsAreReleased() = library {
+        val plain = archive("Plain/Unrelated.cbz", "p")
+        val kept = archive("Kept/Chapter 42.cbz", "k")
+        withLibrary(databasePath) {}
+        keepAway(kept.toRealPath().toString())
+        picker.choose(plain, kept)
+        val controller = open()
+        val unrelated = controller.run { addFile() }.editions.single { it.seriesTitle == "Unrelated" }.chapters.single()
+        val before = snapshot("edition", "chapter", "manifest_revision", "page", "local_file_binding")
+        val (state, asked) = controller.runAnswering(true) { addFile() }
+        controller.close()
+
+        assertEquals(emptyList(), asked)
+        assertEquals(KEPT_FILES, state.notice)
+        assertFalse("Chapter 42" in state.notice.orEmpty() || "Kept elsewhere" in state.notice.orEmpty())
+        assertEquals(setOf("Unrelated", "Kept elsewhere"), state.editions.map { it.seriesTitle }.toSet())
+        assertEquals(before, snapshot("edition", "chapter", "manifest_revision", "page", "local_file_binding"))
+        assertEquals(listOf(unrelated.id), state.editions.single { it.seriesTitle == "Unrelated" }.chapters.map { it.id })
+        assertEquals(setOf("grant-1"), grants.held)
+        assertEquals(listOf("grant-2"), grants.released)
+    }
+
+    private val KEPT_FILES = "Those files are kept separately in your library, so they weren't added."
+
+    /** Every row of these tables, to show that a refused add wrote nothing. */
+    private fun Library.snapshot(vararg tables: String): List<String> = withRawConnection(databasePath) { connection ->
+        tables.flatMap { table -> connection.rows("SELECT * FROM $table ORDER BY rowid").map { "$table $it" } }
+    }
+
+    /** Keeps one chapter of a title that came from a backup, with the file at [reference] bound to it. */
+    private fun Library.keepAway(reference: String, added: Boolean = true, hidden: Boolean = false, removed: Boolean = false) {
+        val statements = mutableListOf(
+            "INSERT INTO import_collection (id, format) VALUES ('c', 'android') ON CONFLICT DO NOTHING",
+            "INSERT INTO imported_source (collection_id, source_key) VALUES ('c', '7') ON CONFLICT DO NOTHING",
+            "INSERT INTO series (id, title) VALUES ('s-kept', 'Kept elsewhere') ON CONFLICT DO NOTHING",
+            "INSERT INTO edition (id, series_id) VALUES ('e-kept', 's-kept') ON CONFLICT DO NOTHING",
+            "INSERT INTO chapter (id, edition_id, number) VALUES ('ch-kept', 'e-kept', '1') ON CONFLICT DO NOTHING",
+            "INSERT INTO imported_edition (edition_id, collection_id, source_key, series_key, added) VALUES ('e-kept', 'c', '7', '/kept', 1) ON CONFLICT DO NOTHING",
+            "INSERT INTO local_file_binding (id, access_reference, chapter_id) VALUES ('b-kept', '$reference', 'ch-kept') ON CONFLICT DO NOTHING",
+        )
+        if (hidden) {
+            statements += "INSERT INTO category (id, name, hidden) VALUES ('cat-kept', 'Private', 1) ON CONFLICT DO NOTHING"
+            statements += "INSERT INTO edition_category (edition_id, category_id) VALUES ('e-kept', 'cat-kept') ON CONFLICT DO NOTHING"
+        }
+        rawExecute(databasePath, *statements.toTypedArray())
+        rawExecute(
+            databasePath,
+            "UPDATE imported_edition SET added = ${if (added) 1 else 0} WHERE edition_id = 'e-kept'",
+            "UPDATE edition SET removed_at = ${if (removed) 1700000000000L else "NULL"} WHERE id = 'e-kept'",
+        )
+    }
+
+    @Test
     fun linksAndSpecialFilesInsideAnAddedFolderAreNotAdded() = library {
         val outside = archive("Outside/Elsewhere.cbz", "x")
         val images = folder("Outside/Images", "y")

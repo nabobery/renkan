@@ -13,6 +13,7 @@ import app.renkan.library.storage.ManifestRevision
 import app.renkan.library.storage.RemoteAddOutcome
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
 import app.renkan.source.SourceFixture.KOMGA
 import app.renkan.source.SourceFixture.addSource
@@ -45,7 +46,7 @@ class SourceGatewayTest {
     private val title = ListedTitle("/series/1", "Seed")
     private val images = listOf(TestImages.png(30, 40), TestImages.png(40, 30), TestImages.png(50, 50))
 
-    private inner class Fixture(val db: LibraryDatabase, scope: CoroutineScope) {
+    private inner class Fixture(val db: LibraryDatabase, val path: String, scope: CoroutineScope) {
         val server = ScriptedServer().apply {
             titles = { _, _ -> ListedTitles(listOf(title), hasMore = true) }
             chapters = { ListedChapters("Seed", listOf(ListedChapter("/b/1", "1 - One", 1f), ListedChapter("/b/2", " ", 2.5f, listOf("Group, Inc", "Other")))) }
@@ -83,7 +84,7 @@ class SourceGatewayTest {
         withLibrary(path) { db ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             try {
-                Fixture(db, scope).body()
+                Fixture(db, path, scope).body()
             } finally {
                 scope.cancel()
             }
@@ -214,6 +215,27 @@ class SourceGatewayTest {
         assertEquals(RemoteAddOutcome.Added, gateway.add(other, allowSameTitle = true).outcome)
         // The edition itself is no other one.
         assertEquals(RemoteAddOutcome.AlreadyInLibrary, gateway.add(gateway.chapters(one, title), allowSameTitle = true).outcome)
+    }
+
+    @Test
+    fun aTitleFromABackupIsInTheLibraryWithoutAskingAboutAnotherOfItsName() = gatewayTest {
+        val source = source()
+        val kept = gateway.add(gateway.chapters(source, title), allowSameTitle = false).editionId
+        rawExecute(
+            path,
+            "INSERT INTO import_collection (id, format) VALUES ('c', 'android')",
+            "INSERT INTO imported_source (collection_id, source_key) VALUES ('c', '7')",
+            "INSERT INTO imported_edition (edition_id, collection_id, source_key, series_key, added) VALUES ('${kept.value}', 'c', '7', '/series/1', 1)",
+        )
+        val other = source(1)
+        gateway.add(gateway.chapters(other, title), allowSameTitle = true)
+
+        val again = gateway.add(gateway.chapters(source, title), allowSameTitle = false)
+
+        assertEquals(kept to RemoteAddOutcome.AlreadyInLibrary, again.editionId to again.outcome)
+        assertTrue(again.imported)
+        // Another edition of the name still asks, as an ordinary one does.
+        assertFailsWith<SameTitleException> { gateway.add(gateway.chapters(other, title), allowSameTitle = false) }
     }
 
     @Test

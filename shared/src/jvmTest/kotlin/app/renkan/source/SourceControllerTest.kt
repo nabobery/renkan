@@ -19,6 +19,7 @@ import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
 import app.renkan.library.storage.LibraryWriter
 import app.renkan.library.storage.SourceInstanceId
+import app.renkan.library.storage.rawExecute
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.RealImages
 import app.renkan.reader.RealImages.bandColor
@@ -90,8 +91,9 @@ class SourceControllerTest {
         val gateway: SourceGateway = SourceGateway({ beforeLibrary(); library.openDatabase() }, SourceSessions(runner, scope), { ActivePackages { _, _ -> code.also { whenChecked(); if (!readable) throw IOException("unreadable") } } }, secrets)
         val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
         private val reading = PageReading(resources, DesktopPageImaging())
+        val databasePath: String = root.resolve("library.db").toString()
         val library: LibraryController = LibraryController(
-            root.resolve("library.db").toString(), PathDocuments(), NoPicker, NoGrants, scope,
+            databasePath, PathDocuments(), NoPicker, NoGrants, scope,
             reading, gateway,
         )
         val installed = MutableStateFlow(extensions)
@@ -242,6 +244,32 @@ class SourceControllerTest {
         sources.add(allowSameTitle = true)
         browsing { it.opened?.added == true }
         assertEquals(2, library { it.editions.size == 2 }.editions.size)
+    }
+
+    @Test
+    fun aTitleKeptSeparatelyIsRefusedInWordsThatNameNothing() = sourcesTest {
+        val source = setUp()
+        library { true }
+        rawExecute(
+            databasePath,
+            "INSERT INTO import_collection (id, format) VALUES ('c', 'android')",
+            "INSERT INTO imported_source (collection_id, source_key) VALUES ('c', '7')",
+            "INSERT INTO series (id, title) VALUES ('s-kept', 'Title 1')",
+            "INSERT INTO edition (id, series_id) VALUES ('e-kept', 's-kept')",
+            "INSERT INTO chapter (id, edition_id, number) VALUES ('ch-kept', 'e-kept', '1')",
+            "INSERT INTO imported_edition (edition_id, collection_id, source_key, series_key, added) VALUES ('e-kept', 'c', '7', '/s/1', 0)",
+            "INSERT INTO remote_edition (edition_id, source_instance_id, series_key, edition_key, refreshed_at, added) VALUES ('e-kept', '${source.id.value}', '/s/1', NULL, 0, 0)",
+        )
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.chapters != null }
+
+        sources.add()
+        val refused = until { it.notice != null }
+
+        assertEquals("This title is kept separately in your library, so it wasn't added. Use Add to library or Restore where it shows.", refused.notice)
+        assertFalse("Title 1" in refused.notice.orEmpty())
+        assertTrue(library { it.loaded }.editions.isEmpty())
+        assertEquals(emptyList(), library.openDatabase().read { it.remote.editionsTitled("Title 1") })
     }
 
     @Test

@@ -97,7 +97,9 @@ internal open class SqlRemoteLibraryReader(private val connection: SQLiteConnect
         return list(
             """
             SELECT e.id, s.title FROM edition e JOIN series s ON s.id = e.series_id
-            WHERE e.removed_at IS NULL AND $EDITION_ADDED ORDER BY e.rowid
+            WHERE e.removed_at IS NULL AND $EDITION_ADDED
+                AND NOT (EXISTS (SELECT 1 FROM imported_edition i WHERE i.edition_id = e.id) AND $HIDDEN)
+            ORDER BY e.rowid
             """,
         ) { EditionId(it.getText(0)) to it.getText(1) }.filter { it.second.comparable() == wanted }.map { it.first }
     }
@@ -316,6 +318,11 @@ internal class SqlRemoteLibraryWriter(connection: SQLiteConnection, requireActiv
             val (seriesId, editionId) = create(ticket.sourceId, edition, added = true, at)
             return@run RemoteAddResult(seriesId, editionId, RemoteAddOutcome.Added)
         }
+        // What a backup says about the library is only changed by Add to library and Restore.
+        if (known.imported) {
+            if (known.isMember) return@run RemoteAddResult(known.seriesId, known.id, RemoteAddOutcome.AlreadyInLibrary, imported = true)
+            throw ImportedEditionException()
+        }
         val outcome = when {
             !known.added -> RemoteAddOutcome.Added
             known.removed -> RemoteAddOutcome.Restored
@@ -438,7 +445,22 @@ internal class SqlRemoteLibraryWriter(connection: SQLiteConnection, requireActiv
         }
     }
 
-    private class StoredEdition(val id: EditionId, val seriesId: SeriesId, val source: SourceInstanceId, val added: Boolean, val removed: Boolean)
+    /**
+     * An edition the source lists. [added] is the source's word and [importedAdded] the import's about
+     * the library, and [imported] says whether there is an import at all.
+     */
+    private class StoredEdition(
+        val id: EditionId,
+        val seriesId: SeriesId,
+        val source: SourceInstanceId,
+        val added: Boolean,
+        val removed: Boolean,
+        val imported: Boolean,
+        val importedAdded: Boolean,
+    ) {
+        /** Whether it is in the library, which needs both origins to allow it and nothing to have removed it. */
+        val isMember get() = added && importedAdded && !removed
+    }
 
     private fun edition(id: EditionId): StoredEdition? = storedEditions("e.id = ?", id.value).singleOrNull()
 
@@ -450,13 +472,16 @@ internal class SqlRemoteLibraryWriter(connection: SQLiteConnection, requireActiv
     private fun storedEditions(condition: String, vararg arguments: Any?): List<StoredEdition> =
         list(
             """
-            SELECT e.id, e.series_id, m.source_instance_id, m.added, e.removed_at IS NOT NULL
-            FROM remote_edition m JOIN edition e ON e.id = m.edition_id WHERE $condition
+            SELECT e.id, e.series_id, m.source_instance_id, m.added, e.removed_at IS NOT NULL,
+                i.edition_id IS NOT NULL, coalesce(i.added, 0)
+            FROM remote_edition m JOIN edition e ON e.id = m.edition_id LEFT JOIN imported_edition i ON i.edition_id = e.id
+            WHERE $condition
             """,
             *arguments,
         ) {
             StoredEdition(
                 EditionId(it.getText(0)), SeriesId(it.getText(1)), SourceInstanceId(it.getText(2)), it.getLong(3) == 1L, it.getLong(4) == 1L,
+                it.getLong(5) == 1L, it.getLong(6) == 1L,
             )
         }
 

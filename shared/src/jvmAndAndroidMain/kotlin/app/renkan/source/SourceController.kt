@@ -12,6 +12,7 @@ import app.renkan.discovery.SearchState
 import app.renkan.discovery.SourceSearch
 import app.renkan.library.LibraryController
 import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.ImportedEditionException
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.LibraryReader
 import app.renkan.library.storage.LibraryStaleStateException
@@ -475,6 +476,8 @@ class SourceController(
             }
         } catch (_: SameTitleException) {
             showIfStillOpened(listing) { it.copy(asksSameTitle = true) }
+        } catch (_: ImportedEditionException) {
+            say(KEPT_SEPARATELY)
         }
     }
 
@@ -753,6 +756,10 @@ class SourceController(
     }
 
     private companion object {
+        /** Shown when a title from a backup can't be added as an edition of its source, naming nothing of it. */
+        const val KEPT_SEPARATELY =
+            "This title is kept separately in your library, so it wasn't added. Use Add to library or Restore where it shows."
+
         /** [ask]'s answer or why there is none, except for being cancelled. */
         suspend fun <T> answerOf(ask: suspend () -> T): Result<T> = try {
             Result.success(ask())

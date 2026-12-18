@@ -77,6 +77,8 @@ interface LibraryWriter : LibraryReader {
      *
      * @throws LibraryImportConflictException when the references point at different editions or
      *   series. The enclosing write rolls back and throws it, even when the block catches it.
+     * @throws ImportedFilesConflictException when a reference is bound to a title that came from a
+     *   backup, whose files are linked one chapter at a time.
      */
     fun importEdition(edition: LocalEditionImport): EditionImportResult
 

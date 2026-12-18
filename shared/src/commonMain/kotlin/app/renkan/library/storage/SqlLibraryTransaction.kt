@@ -491,6 +491,12 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
         chapterBindings.filterNotNull().firstOrNull { it.chapterId == null }?.let {
             conflict("${it.accessReference} is bound to an edition, not a chapter.")
         }
+        // A title from a backup keeps its own files, linked one chapter at a time, and nothing here changes it.
+        val importedFiles = (listOfNotNull(containerBinding) + chapterBindings.filterNotNull())
+            .mapNotNull { binding -> binding.editionId ?: binding.chapterId?.let(::editionOf) }
+            .any(::hasImportedOrigin)
+        if (importedFiles) throw ImportedFilesConflictException()
+
         val boundEditions = buildSet {
             containerBinding?.editionId?.let(::add)
             chapterBindings.forEach { binding -> binding?.chapterId?.let { add(editionOf(it)) } }
@@ -638,6 +644,10 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
 
     private fun editionOf(chapterId: ChapterId): EditionId =
         list("SELECT edition_id FROM chapter WHERE id = ?", chapterId.value) { EditionId(it.getText(0)) }.single()
+
+    /** Whether [editionId] came from a backup, whose files and names the library keeps apart. */
+    private fun hasImportedOrigin(editionId: EditionId): Boolean =
+        list("SELECT 1 FROM imported_edition WHERE edition_id = ?", editionId.value) { true }.isNotEmpty()
 
     private fun seriesOf(editionId: EditionId): SeriesId =
         list("SELECT series_id FROM edition WHERE id = ?", editionId.value) { SeriesId(it.getText(0)) }.single()

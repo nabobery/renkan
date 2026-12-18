@@ -101,13 +101,32 @@ class RemoteLibraryTest {
     private suspend fun LibraryDatabase.chapterId(edition: EditionId, key: String): ChapterId =
         read { reader -> reader.remote.remoteChapters(edition).single { it.key == key }.chapterId }
 
-    /** Every row of every remote and library table, to show that a refused write stored nothing. */
+    /** Every row of every remote, imported and library table, to show that a refused write stored nothing. */
     private fun rows(path: String): List<String> = withRawConnection(path) { connection ->
         listOf(
-            "source_instance", "remote_edition", "remote_chapter", "series", "edition", "chapter", "manifest_revision", "page",
-            "local_file_binding", "reading_progress", "chapter_completion", "chapter_bookmark", "reading_history",
+            "source_instance", "remote_edition", "remote_chapter", "import_collection", "imported_source", "imported_edition",
+            "series", "edition", "chapter", "manifest_revision", "page", "local_file_binding", "reading_progress",
+            "chapter_completion", "chapter_bookmark", "reading_history",
         ).flatMap { table -> connection.rows("SELECT * FROM $table ORDER BY rowid").map { "$table $it" } }
     }
+
+    /** Makes [edition] one that came from a backup, with [added] as the file's word about the library. */
+    private fun importOrigin(path: String, edition: EditionId, added: Boolean = true) = withRawConnection(path) { connection ->
+        connection.execSQL("INSERT INTO import_collection (id, format) VALUES ('c', 'android')")
+        connection.execSQL("INSERT INTO imported_source (collection_id, source_key) VALUES ('c', '7')")
+        connection.execSQL(
+            "INSERT INTO imported_edition (edition_id, collection_id, source_key, series_key, added) " +
+                "VALUES ('${edition.value}', 'c', '7', '/backup/${edition.value}', ${if (added) 1 else 0})",
+        )
+    }
+
+    /** What the source and the import say about the library, and whether anything removed the title. */
+    private fun membership(path: String, edition: EditionId, source: Boolean, imported: Boolean, removedAt: Long? = null) =
+        withRawConnection(path) { connection ->
+            connection.execSQL("UPDATE remote_edition SET added = ${if (source) 1 else 0} WHERE edition_id = '${edition.value}'")
+            connection.execSQL("UPDATE imported_edition SET added = ${if (imported) 1 else 0} WHERE edition_id = '${edition.value}'")
+            connection.execSQL("UPDATE edition SET removed_at = ${removedAt ?: "NULL"} WHERE id = '${edition.value}'")
+        }
 
     /** Gives [chapter] the pages a later reader would, since only a chapter with pages has reading progress. */
     private fun resolve(path: String, chapter: ChapterId) = withRawConnection(path) { connection ->
@@ -370,6 +389,42 @@ class RemoteLibraryTest {
             assertEquals(first.copy(outcome = AlreadyInLibrary), db.add(source, listing(title = "Other")))
 
             assertEquals(before, rows(path))
+        }
+    }
+
+    @Test
+    fun anEditionFromABackupIsReportedInTheLibraryAndOtherwiseLeftAsItIs() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val source = db.addSource()
+            val kept = db.add(source).editionId
+            importOrigin(path, kept)
+            val before = rows(path)
+
+            val again = db.add(source)
+            assertEquals(kept to AlreadyInLibrary, again.editionId to again.outcome)
+            assertTrue(again.imported)
+            assertEquals(before, rows(path))
+
+            // Outside the library in the file's words, and here.
+            for (state in listOf(false to false, false to true)) {
+                membership(path, kept, source = state.first, imported = state.second)
+                val outside = rows(path)
+                assertFailsWith<ImportedEditionException>("added $state") { db.add(source) }
+                assertEquals(outside, rows(path), "added $state")
+            }
+
+            // Removed here, which only Restore undoes.
+            membership(path, kept, source = true, imported = true, removedAt = t1.toEpochMilliseconds())
+            val removed = rows(path)
+            assertFailsWith<ImportedEditionException> { db.add(source) }
+            assertEquals(removed, rows(path))
+            assertEquals(t1, db.read { reader -> reader.editions(reader.series().single().id).single().removedAt })
+
+            // The source and the import disagree about the library.
+            membership(path, kept, source = true, imported = false)
+            val disagreeing = rows(path)
+            assertFailsWith<ImportedEditionException> { db.add(source) }
+            assertEquals(disagreeing, rows(path))
         }
     }
 

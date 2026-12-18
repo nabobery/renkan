@@ -35,6 +35,7 @@ import app.renkan.library.storage.ChapterImportOutcome
 import app.renkan.library.storage.ChapterKind
 import app.renkan.library.storage.ChapterRelink
 import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.ImportedFilesConflictException
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.LibraryImportConflictException
 import app.renkan.library.storage.LibraryWriter
@@ -972,7 +973,8 @@ class LibraryController internal constructor(
      * and so is one that would leave a chapter of the library among [leftOut], the references and
      * names of the folder's entries that are not imported, in another edition. The same holds for a
      * chapter of the library whose reference places it directly inside the chosen [folder] although
-     * the folder no longer lists it. [unreadable] chapters of the folder were skipped.
+     * the folder no longer lists it. Files of a title that came from a backup are refused first of
+     * all, naming nothing. [unreadable] chapters of the folder were skipped.
      */
     private suspend fun commit(
         edition: LocalEditionImport,
@@ -982,13 +984,16 @@ class LibraryController internal constructor(
     ): String {
         val db = database.await()
         val check = db.read { reader ->
+            val missing = folder?.let { reader.missingFrom(it, edition, leftOut) }.orEmpty()
+            // Before anything else, because every other refusal names a chapter of the folder or of the library.
+            if (reader.bindsKeptTitle(edition, leftOut + missing)) return@read ImportCheck(keptSeparately = true)
             val current = edition.chapters.associate { chapter ->
                 chapter.fileReference to reader.localFileBinding(chapter.fileReference)?.chapterId?.let { reader.manifestRevisions(it).last() }
             }
-            val missing = folder?.let { reader.missingFrom(it, edition, leftOut) }.orEmpty()
             ImportCheck(current, reader.splitsEditions(edition), reader.separatedFromItsEdition(edition, leftOut + missing), missing)
         }
         val current = check.current
+        if (check.keptSeparately) return KEPT_SEPARATELY_FILES
         if (check.arrangedElsewhere) return describe(LibraryImportConflictException("The files belong to different editions."))
         check.separated?.let { separated ->
             val missing = check.missing[separated]
@@ -1180,6 +1185,7 @@ class LibraryController internal constructor(
         is AccessNotKeptException -> "Renkan can't keep access to “${failure.name}”. Choose it from another location."
         is ListingIncompleteException -> "“${failure.name}” isn't fully available yet. Try again in a moment."
         is FolderTooLargeException -> "“${failure.name}” has too many files to add."
+        is ImportedFilesConflictException -> KEPT_SEPARATELY_FILES
         is LibraryImportConflictException -> "Those files are already in your library in a different arrangement."
         is LibraryStaleStateException -> "The library changed while this was running. Try again."
         is CategoryNameTakenException -> "A category named “${failure.name}” already exists."
@@ -1197,13 +1203,15 @@ class LibraryController internal constructor(
     /**
      * What [commit] read before deciding: the [current] revision of each chapter's bound file, whether
      * the files are [arrangedElsewhere], the reference whose chapter would be [separated] from its
-     * edition, and the references and names of the chapters [missing] from the chosen folder.
+     * edition, the references and names of the chapters [missing] from the chosen folder, and whether
+     * one of the files is [keptSeparately] by a title that came from a backup.
      */
     private class ImportCheck(
-        val current: Map<String, ManifestRevision?>,
-        val arrangedElsewhere: Boolean,
-        val separated: String?,
-        val missing: Map<String, String>,
+        val current: Map<String, ManifestRevision?> = emptyMap(),
+        val arrangedElsewhere: Boolean = false,
+        val separated: String? = null,
+        val missing: Map<String, String> = emptyMap(),
+        val keptSeparately: Boolean = false,
     )
 
     private class BoundChapter(val id: ChapterId, val binding: LocalFileBinding, val current: ManifestRevision) {
@@ -1246,6 +1254,22 @@ class LibraryController internal constructor(
             .filter { it.chapterId != null && it.accessReference !in listed }
             .mapNotNull { binding -> documents.nameInFolder(folder, binding.accessReference)?.let { binding.accessReference to it } }
             .toMap()
+    }
+
+    /**
+     * Whether [edition]'s container or chapter files, or one of the [others] a folder leaves out or
+     * no longer lists, is bound to a title that came from a backup. Such files are linked one chapter
+     * at a time, so a folder or file that would bind or change them is refused.
+     */
+    private fun LibraryReader.bindsKeptTitle(edition: LocalEditionImport, others: Map<String, String>): Boolean {
+        val references = listOfNotNull(edition.containerReference) + edition.chapters.map { it.fileReference } + others.keys
+        val bindings = references.mapNotNull(::localFileBinding)
+        if (bindings.isEmpty()) return false
+        val editionOfChapter = editionOfChapter()
+        return bindings.any { binding ->
+            val target = binding.editionId ?: binding.chapterId?.let(editionOfChapter::get)
+            target != null && imports.title(target) != null
+        }
     }
 
     /** The editions that [edition]'s container and chapter files are bound to. */
@@ -1384,6 +1408,9 @@ class LibraryController internal constructor(
 
     private companion object {
         const val NAME_NEEDED = "Enter a name for the category."
+
+        /** Shown when files of a title from a backup would be bound or changed, naming nothing of it. */
+        const val KEPT_SEPARATELY_FILES = "Those files are kept separately in your library, so they weren't added."
 
         fun LibraryEdition.label(): String = editionName?.let { "$seriesTitle ($it)" } ?: seriesTitle
 

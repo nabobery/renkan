@@ -57,10 +57,21 @@ enum class RemoteAddOutcome {
     AlreadyInLibrary,
 }
 
-data class RemoteAddResult(val seriesId: SeriesId, val editionId: EditionId, val outcome: RemoteAddOutcome)
+/**
+ * What [RemoteLibraryWriter.addEdition] made of a listing. [imported] says that the edition it found
+ * came from a backup, whose membership only Add to library and Restore change.
+ */
+data class RemoteAddResult(val seriesId: SeriesId, val editionId: EditionId, val outcome: RemoteAddOutcome, val imported: Boolean = false)
 
 /** The source is set up already, as [existing]. The write rolls back. */
 class SourceInstanceExistsException(val existing: SourceInstanceId) : Exception("This source is set up already.")
+
+/**
+ * The edition the listing names came from a backup and is not a member that nothing removed, so
+ * adding it would change what that backup says. Only Add to library and Restore change it. The write
+ * rolls back, and nothing of the title is named.
+ */
+class ImportedEditionException : Exception("The title is kept separately in this library.")
 
 interface RemoteLibraryReader {
     /** Every configured source in the order it was added, including those that cannot be used now. */
@@ -92,7 +103,8 @@ interface RemoteLibraryReader {
 
     /**
      * The editions in the library, from files or any source, whose series has the same title,
-     * ignoring case and spacing. Use it to ask before adding, never to join entries.
+     * ignoring case and spacing, except titles from a backup that a hidden category conceals. Use it
+     * to ask before adding, never to join entries.
      */
     fun editionsTitled(title: String): List<EditionId>
 
@@ -151,8 +163,12 @@ interface RemoteLibraryWriter : RemoteLibraryReader {
     /**
      * Adds [listing] as an edition of its own, with its chapters and without pages or file access,
      * or the one its keys name, with its identities and reading, when that was only read or removed.
+     * An edition that came from a backup is never added, restored or changed: it is reported as in
+     * the library when it is a member that nothing removed, and refused otherwise.
      *
      * @throws LibraryStaleStateException when [ticket] has ended.
+     * @throws ImportedEditionException when the edition came from a backup and is not a member that
+     *   nothing removed.
      */
     fun addEdition(ticket: SourceTicket, listing: RemoteEditionListing, at: Instant): RemoteAddResult
 

@@ -383,7 +383,13 @@ class UnsupportedLibraryDatabaseException(message: String) : Exception(message)
  * An import contradicts existing bindings or source references. Its transaction rolls back, even when
  * the transaction's block catches this exception.
  */
-class LibraryImportConflictException(message: String) : Exception(message)
+open class LibraryImportConflictException(message: String) : Exception(message)
+
+/**
+ * Files that adding them would bind belong to a title that came from a backup, whose files are linked
+ * one chapter at a time. Nothing is written, and no title or chapter is named.
+ */
+class ImportedFilesConflictException : LibraryImportConflictException("The files are kept separately in this library.")
 
 /**
  * The library no longer matches what the caller read before deciding on a write. The write rolls
