@@ -1,6 +1,7 @@
 package app.renkan.backup
 
 import android.net.Uri
+import android.os.ParcelFileDescriptor
 import androidx.test.platform.app.InstrumentationRegistry
 import app.renkan.library.access.ArchiveStaging
 import java.io.File
@@ -14,14 +15,18 @@ import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Reads through the device's own content resolver and pipes, which no host JVM has. */
 class PickedUriTest {
@@ -29,7 +34,8 @@ class PickedUriTest {
     private val directory = File(context.noBackupFilesDir, "picked-test")
     private val staging = ArchiveStaging(directory.toPath(), maxBytes = 10_000)
 
-    private fun picked(name: String) = PickedUri(context.contentResolver, Uri.parse("content://${context.packageName}.picked/$name"))
+    private fun picked(name: String, pending: PendingOpens = PendingOpens.shared) =
+        PickedUri(context.contentResolver, Uri.parse("content://${context.packageName}.picked/$name"), pending)
 
     private suspend fun copy(name: String): Pair<ByteArray, Long?> =
         picked(name).read { stream, size -> staging.withStagedCopy({ stream }) { Files.readAllBytes(it) } to size }
@@ -84,6 +90,50 @@ class PickedUriTest {
         assertEquals(1, PickedFileProvider.rowRelease.count)
         assertFailsWith<IOException> { FileOutputStream(PickedFileProvider.stalledWriter!!.fileDescriptor).write(1) }
         assertTrue(directory.listFiles().isNullOrEmpty())
+    }
+
+    /** A cancelled opening whose provider still holds the size stays behind, so it holds up its own document and a place. */
+    @Test
+    fun aStalledDocumentIsOpenedOnceAndFewStalledOnesRefuseTheNext() = runBlocking<Unit> {
+        val pending = PendingOpens(limit = 2)
+        PickedFileProvider.rowRelease = CountDownLatch(1)
+        val writers = mutableListOf<ParcelFileDescriptor>()
+        try {
+            // The provider tells documents apart by the last part of the address only.
+            for (name in listOf(PickedFileProvider.STALLED_ROW, "second/${PickedFileProvider.STALLED_ROW}")) {
+                PickedFileProvider.stalled = CompletableDeferred()
+                val reading = launch(Dispatchers.Default) { picked(name, pending).read { _, _ -> error("read") } }
+                withTimeout(10_000) {
+                    PickedFileProvider.stalled.await()
+                    reading.cancelAndJoin()
+                }
+                writers += PickedFileProvider.stalledWriter!!
+            }
+            PickedFileProvider.stalled = CompletableDeferred()
+            val again = launch(Dispatchers.Default) { picked(PickedFileProvider.STALLED_ROW, pending).read { _, _ -> error("read") } }
+            assertNull(withTimeoutOrNull(200) { again.join() }, "the same document is still being opened")
+            assertFalse(PickedFileProvider.stalled.isCompleted, "and is not asked for again")
+            withTimeout(10_000) { again.cancelAndJoin() }
+            withTimeout(10_000) { assertFailsWith<IOException> { picked(PickedFileProvider.FILE, pending).read { _, _ -> error("read") } } }
+
+            PickedFileProvider.rowRelease.countDown()
+            val size = withTimeout(10_000) {
+                var read: Long? = null
+                while (read == null) {
+                    read = try {
+                        picked(PickedFileProvider.FILE, pending).read { _, size -> size }
+                    } catch (_: IOException) {
+                        delay(5)
+                        null
+                    }
+                }
+                read
+            }
+            assertEquals(PickedFileProvider.CONTENT.size.toLong(), size)
+        } finally {
+            PickedFileProvider.rowRelease.countDown()
+            writers.forEach { it.close() }
+        }
     }
 
     @Test

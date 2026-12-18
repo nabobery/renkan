@@ -39,4 +39,25 @@ class MergeScaleTest {
         val plan = MergePlan(contents.compareWith(library), consenting(K))
         assertEquals(mapOf(MergeOutcome.KeptLocal to count - 1, MergeOutcome.NeedsChoice to 1), plan.of(ImportRecord.Category))
     }
+
+    @Test
+    fun laterPagesOfChapterOffersDoNotLookAtEarlierChaptersAgain() = decoding {
+        val count = 3 * TitlePage.ROWS + 5
+        val contents = komikku { series(7, "s") { for (at in 0 until count) chapter("c$at") { varint(4, 1) } } }
+        val facts = contents.compareWith(FakeLibrary(mapOf(storedTitle("s", *Array(count) { storedChapter("c$it", it, page = 1) }))))
+        var looks = 0
+        fun pages(plan: MergePlan) = (0..4).map { page -> chapterOffers(plan, 0, page).let { (rows, more) -> rows.map { it.chapter } to more } }
+        val reading = MergePlan(facts, MergeChoices(setOf(R))) { looks++ }
+        looks = 0
+        val expected = (0 until 3).map { page -> (page * TitlePage.ROWS until (page + 1) * TitlePage.ROWS).toList() to true } +
+            listOf((3 * TitlePage.ROWS until count).toList() to false, emptyList<Int>() to false)
+        assertEquals(expected, pages(reading))
+        assertEquals(expected, pages(reading))
+        // Each chapter is looked at once, whichever pages are asked for and however often.
+        assertEquals(count, looks)
+        val titlesOnly = MergePlan(facts, reading.choices.change(groups = setOf(T))) { looks++ }
+        looks = 0
+        assertEquals(List(5) { emptyList<Int>() to false }, pages(titlesOnly))
+        assertEquals(count, looks)
+    }
 }

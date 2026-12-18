@@ -443,6 +443,7 @@ class LibrarySchemaTest {
             "NUL query" to (search(query = nul) to check),
             "NUL filters" to (search(filters = nul) to check),
             "collection without an ID" to ("INSERT INTO import_collection VALUES (NULL, 'android')" to missing),
+            "repeated collection ID" to ("INSERT INTO import_collection VALUES ('x1', 'android')" to "$unique: import_collection.id"),
             "NUL in a collection ID" to ("INSERT INTO import_collection VALUES ($nul, 'android')" to "$check: id"),
             "collection without a format" to ("INSERT INTO import_collection VALUES ('x3', '')" to "$check: format"),
             "NUL in a format" to ("INSERT INTO import_collection VALUES ('x3', $nul)" to "$check: format"),

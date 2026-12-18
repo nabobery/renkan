@@ -323,8 +323,8 @@ class MergeReadBoundaryTest {
         // The weight of one row, what was charged before, and the statement. Each table has 40 rows.
         val probes = listOf(
             Probe("SELECT 1 FROM edition_category LIMIT ?", 3, 0, overlap), Probe("SELECT 1 FROM import_collection LIMIT ?", 4, 40 * 3, overlap),
-            Probe("SELECT 1 FROM chapter WHERE edition_id = ? LIMIT ?", 5, 1, title),
-            Probe("FROM imported_chapter i JOIN chapter c ON c.id = i.chapter_id WHERE i.edition_id = ? LIMIT ?", 6, 1 + 40 * 5, title),
+            Probe("SELECT 1 FROM chapter WHERE edition_id = ? LIMIT ?", 5, 3, title),
+            Probe("FROM imported_chapter i JOIN chapter c ON c.id = i.chapter_id WHERE i.edition_id = ? LIMIT ?", 6, 3 + 40 * 5, title),
             Probe("SELECT octet_length(id) + octet_length(name) AS size FROM category LIMIT ?", 1, 0) { it.categories() },
             Probe("FROM imported_saved_search WHERE collection_id = ? LIMIT ?", 1, 0) { it.searches(someCollection) },
             Probe("FROM imported_edition i CROSS JOIN edition e", 4, 0) { it.hasShownTitle(someCollection, "7") },
@@ -343,6 +343,18 @@ class MergeReadBoundaryTest {
     }
 
     private class Probe(val sql: String, val weight: Int, val before: Int, val read: (StoredLibrary) -> Unit)
+
+    @Test
+    fun aRemovedTitleIsChargedForEachTableItsLookupReads() = libraryTest { path ->
+        val contents = komikku { series(7, "gone") }
+        seed(path, contents)
+        rawExecute(path, "UPDATE edition SET removed_at = 5")
+        counted(path) { _, db ->
+            // The format, the source, and the imported edition with its edition and series.
+            assertEquals(MergeComparison.Refused.TooLarge, compareDestination(contents, into(), db, amplyLimited.copy(maxRows = 4)))
+            assertIs<MergeComparison.Ready>(compareDestination(contents, into(), db, amplyLimited.copy(maxRows = 5)))
+        }
+    }
 
     @Test
     fun aProbeOfAnEndlessAllowanceDoesNotWrapAround() {
