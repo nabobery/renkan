@@ -102,6 +102,15 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
     override fun editionHidden(editionId: EditionId): Boolean =
         list("SELECT $HIDDEN FROM edition e WHERE e.id = ?", editionId.value) { it.getLong(0) == 1L }.singleOrNull() ?: false
 
+    override fun outsideImportedEdition(chapterId: ChapterId): EditionId? = list(
+        """
+        SELECT e.id FROM chapter c JOIN edition e ON e.id = c.edition_id
+            JOIN imported_edition i ON i.edition_id = e.id
+        WHERE c.id = ? AND e.removed_at IS NULL AND NOT $EDITION_ADDED
+        """,
+        chapterId.value,
+    ) { EditionId(it.getText(0)) }.singleOrNull()
+
     override fun readingProgress(chapterId: ChapterId): ReadingProgress =
         list(
             """

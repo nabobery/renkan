@@ -52,6 +52,12 @@ interface LibraryReader {
     /** Whether the library keeps [editionId] out of its default listing, in a category that is hidden. */
     fun editionHidden(editionId: EditionId): Boolean
 
+    /**
+     * The edition of [chapterId] when it came from a backup, shows outside the library and was not
+     * removed, or null otherwise. Such a title opens where it shows, as one from a source does.
+     */
+    fun outsideImportedEdition(chapterId: ChapterId): EditionId?
+
     /** What the library remembers of reading [chapterId], with generation 0 and nothing else for an unread chapter. */
     fun readingProgress(chapterId: ChapterId): ReadingProgress
 

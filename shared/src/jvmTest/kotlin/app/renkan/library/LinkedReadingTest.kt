@@ -28,6 +28,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -211,6 +213,22 @@ class LinkedReadingTest {
                     edition.id to reader.categories().single { it.hidden }.id
                 }
             }
+        }
+
+        /**
+         * Asks for [chapterId], which the library does not list, and returns once the library's own
+         * lookup ended. The database is held while asking, so the lookup cannot run before it.
+         */
+        suspend fun lookupWithoutOpening(chapterId: ChapterId) {
+            val jobs = scope.coroutineContext.job
+            val lookup = library.openDatabase().read {
+                val running = jobs.children.toSet()
+                library.openChapter(chapterId)
+                val started = jobs.children.toSet() - running
+                assertTrue(started.isNotEmpty(), "The library did not look the chapter up.")
+                started
+            }
+            withTimeout(10_000) { lookup.joinAll() }
         }
 
         /** Opens the linked chapter once the library lists its pages. */
@@ -406,5 +424,21 @@ class LinkedReadingTest {
 
         assertEquals(hidden.notice, after.notice)
         assertTrue(!library.openDatabase().read { it.readingProgress(linked.id).completed })
+    }
+
+    @Test
+    fun aLinkedChapterOfARemovedImportedTitleDoesNotOpen() = fixture {
+        val editionId = seed()
+        link(archive("Linked.cbz", 1, 2))
+        val chapter = idle().editions.single().chapters.single()
+        assertNotNull(chapter.revision)
+
+        library.removeEdition(editionId)
+        val removed = library.state.first { it.removed.isNotEmpty() && !it.savingEditionChange }
+        assertTrue(removed.editions.isEmpty())
+
+        // Its pages stay on this device, but a title taken out of the library opens nowhere.
+        lookupWithoutOpening(chapter.id)
+        assertNull(library.reader.value)
     }
 }

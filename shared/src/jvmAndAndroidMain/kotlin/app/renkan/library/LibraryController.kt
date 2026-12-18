@@ -756,7 +756,7 @@ class LibraryController internal constructor(
                 database.await().read { reader ->
                     // A chapter from a source, or one of a title from a backup that shows outside the library.
                     val editionId = reader.remote.remoteEditionOf(chapterId)
-                        ?: reader.editionOfChapter()[chapterId]
+                        ?: reader.outsideImportedEdition(chapterId)
                         ?: return@read null
                     val unlisted = reader.unlistedEdition(editionId)
                     if (unlisted != null) return@read unlisted to null
