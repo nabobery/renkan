@@ -408,7 +408,7 @@ class BackupControllerTest {
                 assertTrue(withContext(Dispatchers.IO) { slow.cancelling.await(10, TimeUnit.SECONDS) }, name)
                 val others = launch(Dispatchers.IO) {
                     backups.readAs(AndroidBackupApp.Mihon)
-                    backups.select(PreviewGroup.Titles, false)
+                    backups.select(1, PreviewGroup.Titles, false)
                     backups.current()
                     backups.close()
                 }
