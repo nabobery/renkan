@@ -223,7 +223,7 @@ class SavedSearchValidationTest {
             source(4, "Bad\u0000name")
             for (key in 1L..5L) generatedSearch(key)
         })
-        assertTrue(contents.sourceLabels() == mapOf("1" to "Private"))
+        assertTrue(contents.sourceLabels(setOf("1", "2", "3", "4", "5")) {} == mapOf("1" to "Private"))
         val preview = previewOf(contents, PreviewSelection(SupportedGroups), emptyList())
         assertTrue(preview.titles.rows.isEmpty())
         assertFalse("Private" in preview.toString())

@@ -1,6 +1,8 @@
 package app.renkan.backup
 
 import app.renkan.catalog.proto
+import app.renkan.library.storage.ImportOutcome
+import app.renkan.library.storage.ImportRecord
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -19,6 +21,50 @@ class BackupCoverTest {
     private fun files(cover: Fields): Map<String, Fields> = earlyFiles(inSeries = cover) + ("modern" to { series(7, "s") { cover() } })
 
     private fun BackupDecoding.Decoded.leftOut() = report.losses.filter { it.reason == LossReason.NotImported }
+
+    @Test
+    fun oneCustomDetailsRecordSurvivesDiscardingItsOnlyField() = decoding {
+        suspend fun checkCover(address: String?, otherDetail: Boolean = false) {
+            val result = decoded(AndroidBackupApp.Komikku) {
+                series(7, "s") {
+                    if (address != null) {
+                        text(9, address)
+                        text(603, address)
+                    }
+                    if (otherDetail) text(800, "Custom title")
+                }
+            }
+            val retained = address?.takeIf { it.startsWith("https://") }
+            val rejected = !address.isNullOrBlank() && retained == null
+            val expectedLosses = if (rejected) listOf(
+                BackupLoss(BackupGroup.Series, "cover", LossReason.NotImported, 1),
+                BackupLoss(BackupGroup.Series, "customCover", LossReason.NotImported, 1),
+            ) else emptyList()
+            assertEquals(expectedLosses, result.leftOut())
+            assertEquals(retained, result.snapshot.series.single().customDetails.coverAddress)
+            val contents = androidContents(result)
+            val shown = previewOf(contents, PreviewSelection(DefaultGroups), emptyList())
+            val one = mapOf(ImportOutcome.Unsupported to 1)
+            assertEquals(one.takeIf { address != null || otherDetail }, shown.importCounts()[ImportRecord.CustomDetails])
+            assertEquals(one.takeIf { retained != null }, shown.importCounts()[ImportRecord.TitleField])
+            val restore = freshRestoreOf(contents, shown, BackupLimits())
+            assertEquals(shown.importCounts(), restore.counts)
+            assertEquals("s", restore.titles.single().facts.seriesKey)
+        }
+        for (address in listOf(null, "", "  ", "/discarded.jpg", "https://example.org/c")) checkCover(address)
+        checkCover("/discarded.jpg", otherDetail = true)
+    }
+
+    @Test
+    fun comparisonSeesADiscardedCustomCoverButCannotDistinguishRejectedAddresses() = decoding {
+        suspend fun snapshot(address: String?) = decoded(AndroidBackupApp.Komikku) {
+            series(7, "s") { if (address != null) text(603, address) }
+        }.snapshot
+        val rejected = snapshot("/discarded.jpg")
+        val difference = FieldDifference(RecordIdentity.Series(seriesKey(7, "s")), "customDetails")
+        assertEquals(listOf(difference), compareSnapshots(snapshot(null), rejected).differences)
+        assertEquals(emptyList(), compareSnapshots(snapshot("/other.jpg"), rejected).differences)
+    }
 
     @Test
     fun webAddressesAreKeptAsStored() = decoding {

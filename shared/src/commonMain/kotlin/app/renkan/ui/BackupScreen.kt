@@ -133,7 +133,6 @@ private fun Choices(state: BackupState, backups: BackupPreviews, choose: () -> U
 private fun LazyListScope.preview(shown: BackupState.Shown, backups: BackupPreviews, needsFocus: () -> Boolean, onFocused: () -> Unit) {
     val preview = shown.preview
     item(key = "file") { ResultHeading("What the file holds", needsFocus, onFocused) }
-    preview.fileLines().forEach { line -> item { Line(line) } }
 
     item { Heading("What to include") }
     items(preview.groups, key = { it.group.name }) { row ->
@@ -141,6 +140,10 @@ private fun LazyListScope.preview(shown: BackupState.Shown, backups: BackupPrevi
             GroupRow(row, row.group in preview.selection.groups) { selected -> backups.select(shown.result, row.group, selected) }
         }
     }
+    if (preview.chapters.inFile > 0) item { Line("Chapters · ${preview.chapters.summary()}") }
+    if (preview.assignments.inFile > 0) item { Line("Category assignments · ${preview.assignments.summary()}") }
+    preview.titleFields.forEach { (reason, count) -> item { Line("Title fields left out · $count ${reason.explanation()}") } }
+    preview.chapterFields.forEach { (reason, count) -> item { Line("Chapter fields left out · $count ${reason.explanation()}") } }
     if (preview.nonmembers.inFile > 0) {
         item {
             Line(
@@ -166,9 +169,13 @@ private fun LazyListScope.preview(shown: BackupState.Shown, backups: BackupPrevi
         preview.assignments.omitted[Omission.NeedsChoice]?.let { count -> item { Line("Titles are filed under these names ${if (count == 1) "once" else "$count times"}. That would be left out until you choose.") } }
     }
 
+    item { Heading("In the whole file") }
+    preview.fileLines().forEach { line -> item { Line(line) } }
+    if (preview.unnamedReferences > 0) {
+        item { Line("${counted(preview.unnamedReferences, "source reference")} without a reliable name. Renkan uses the source ID instead.") }
+    }
     if (preview.losses.isNotEmpty() || preview.unusedFields.isNotEmpty()) {
-        item { Heading("In the whole file") }
-        item { Line("Renkan leaves these out or can't resolve them, whatever you select.") }
+        item { Line("A warning can describe a value Renkan keeps. These warnings are separate from your selection.") }
         items(preview.losses) { Line(it.explanation()) }
         if (preview.unusedFields.isNotEmpty()) {
             item { Line("Not used by the app the file was read for: " + preview.unusedFields.joinToString { "${it.group.label()} field ${it.field} (${it.count})" } + ".") }
@@ -379,7 +386,7 @@ private fun BackupLoss.explanation(): String = "${group.label()}, $field: $count
 private fun LossReason.explanation(): String = when (this) {
     LossReason.Unrecognised -> "not recognised"
     LossReason.NotImported -> "left out on purpose"
-    LossReason.MissingLabel -> "without a name"
+    LossReason.MissingLabel -> "without a usable name"
     LossReason.DanglingReference -> "of something the file doesn't hold"
     LossReason.AmbiguousIdentity -> "that can't be told apart"
     LossReason.AmbiguousMeaning -> "that apps understand differently"

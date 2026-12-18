@@ -179,7 +179,7 @@ class WebsiteControllerTest {
     fun websiteIsOfferedWithThePublicSitesItsRepositoryNames() = websiteTest {
         library.openDatabase().write { it.approveExtension(KOMGA) }
         approve()
-        val offers = until { it.offers.isNotEmpty() }.offers
+        val offers = until { state -> state.offers.any { it.packageName == packageName } }.offers
         assertEquals(listOf(listOf(site, mirror)), offers.filter { it.packageName == packageName }.map { it.sites })
         assertTrue(offers.filter { it.packageName == KOMGA }.let { it.isNotEmpty() && it.all { offer -> offer.sites == null } })
     }

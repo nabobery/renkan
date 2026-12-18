@@ -21,6 +21,29 @@ import kotlin.test.assertTrue
 
 class BackupPreviewTest {
 
+    @Test
+    fun unusableLabelsAndTitlesNeverReachThePreview() = decoding {
+        val shown = preview {
+            source(7, "unsafe\u0000label")
+            source(8, "unsafe\nlabel")
+            series(7, "a") { text(3, "unsafe\u0000title") }
+            series(8, "b")
+        }
+        assertEquals(listOf("7", "8"), shown.titles.rows.map { it.source })
+        assertNull(shown.titles.rows.first().title)
+    }
+
+    @Test
+    fun aSelectionCannotChangeAfterItWasCounted() = decoding {
+        val groups = DefaultGroups.toMutableSet()
+        val contents = androidContents(decoded { series(1, "a") })
+        val decisions = RestoreDecisions(contents, groups)
+        val shown = previewOf(contents, PreviewSelection(groups), emptyList())
+        groups.clear()
+        assertEquals(DefaultGroups, shown.selection.groups)
+        assertNull(decisions.title(0))
+    }
+
     private val everything = PreviewGroup.entries.toSet()
 
     private suspend fun preview(

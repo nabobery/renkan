@@ -9,6 +9,11 @@ internal class TitleCounts(
     /** Chapters that are not blocked and have [hasReadingFacts]. */
     val usableReading: Int,
     val blockedReading: Int,
+    val unsupportedTitleFields: Int,
+    val unstorableTitleFields: Int,
+    val unsupportedChapterFields: Int,
+    val unstorableChapterFields: Int,
+    val readingDefaults: Int,
     val usableHistory: Int,
     val blockedHistory: Int,
     /** Positions of history that is not blocked, but of a chapter the file does not hold. */
@@ -23,6 +28,7 @@ internal class TitleCounts(
  */
 internal class BackupContents(
     val snapshot: ImportSnapshot,
+    val limits: BackupLimits,
     val report: MappingReport,
     val evidence: BackupEvidence,
     val exclusions: AndroidExclusions,
@@ -36,10 +42,13 @@ internal class BackupContents(
     val sources: KeyIndex<ImportedSource, ImportedSourceKey>,
     val unlistedSources: Int,
     val searches: List<SearchDecision>,
+    val unnamedReferences: Int,
 ) {
-    fun sourceLabels(): Map<String, String> = buildMap {
+    fun sourceLabels(needed: Set<String>, ensureActive: () -> Unit): Map<String, String> = buildMap {
         snapshot.sources.forEach { item ->
-            if (item.name != null && item.name.safeName() && sources.positionsOf(item.source).size == 1) put(item.source.exactText, item.name)
+            ensureActive()
+            val key = item.source.exactText
+            if (key in needed && item.name != null && item.name.safeName() && sources.positionsOf(item.source).size == 1) put(key, item.name)
         }
     }
 
@@ -83,17 +92,54 @@ internal suspend fun androidContents(decoded: BackupDecoding.Decoded, isSizeKnow
     val used = HashSet<Int>()
     listed.forEach { used.addAll(sources.positionsOf(snapshot.series[it].key.source).take(1)) }
     val named = snapshot.sources.indices.count { sources.positionsOf(snapshot.sources[it].source).first() == it }
-    return BackupContents(snapshot, decoded.report, BackupEvidence(decoded.encoding, isSizeKnown), exclusions, titles, listed, members, repeatedAssignments, sources, named - used.size, validateSavedSearches(snapshot, limits, ensureActive))
+    fun unnamed(key: ImportedSourceKey): Boolean {
+        ensureActive()
+        return key is ImportedSourceKey.Numbered && !key.isLocalFiles && sources.nameOf(snapshot, key) == null
+    }
+    val unnamedReferences = snapshot.series.count { unnamed(it.key.source) } + snapshot.savedSearches.count { unnamed(it.source.value) }
+    return BackupContents(
+        snapshot, limits, decoded.report, BackupEvidence(decoded.encoding, isSizeKnown), exclusions, titles, listed, members,
+        repeatedAssignments, sources, named - used.size, validateSavedSearches(snapshot, limits, ensureActive), unnamedReferences,
+    )
 }
 
 private fun counts(series: ImportedSeries, blockedChapters: Set<Int>, blockedHistory: Set<Int>, ensureActive: () -> Unit): TitleCounts {
+    val unsupported = listOf(series.version.isWritten, series.nextUpdateAt.isWritten, series.coverAddress != null).count { it }
+    fun invalid(text: String?): Boolean {
+        ensureActive()
+        return text != null && '\u0000' in text
+    }
+    val unstorable = listOf(series.title.value, series.artist, series.author, series.description, series.notes.value).count(::invalid) +
+        series.genres.count(::invalid) + series.excludedTranslators.count(::invalid)
+    var versions = 0
+    var invalidTexts = 0
+    var defaults = 0
     var usableReading = 0
     var blockedReading = 0
     series.chapters.forEachIndexed { position, chapter ->
         ensureActive()
-        if (chapter.hasReadingFacts) if (position in blockedChapters) blockedReading++ else usableReading++
+        if (position in blockedChapters) {
+            if (chapter.hasReadingFacts) blockedReading++
+            return@forEachIndexed
+        }
+        if (chapter.version.isWritten) versions++
+        if (invalid(chapter.name)) invalidTexts++
+        if (invalid(chapter.translation)) invalidTexts++
+        if (chapter.hasReadingFacts) {
+            usableReading++
+        } else {
+            if (chapter.isRead.isWritten) defaults++
+            if (chapter.isBookmarked.isWritten) defaults++
+            if (chapter.lastPage.isWritten) defaults++
+        }
     }
-    if (series.history.isEmpty()) return TitleCounts(usableReading, blockedReading, 0, 0, emptySet(), 0)
+    fun result(usable: Int, missing: Set<Int>, untimed: Int) = TitleCounts(
+        usableReading = usableReading, blockedReading = blockedReading,
+        unsupportedTitleFields = unsupported, unstorableTitleFields = unstorable,
+        unsupportedChapterFields = versions, unstorableChapterFields = invalidTexts, readingDefaults = defaults,
+        usableHistory = usable, blockedHistory = blockedHistory.size, missingHistory = missing, untimedHistory = untimed,
+    )
+    if (series.history.isEmpty()) return result(0, emptySet(), 0)
     val missing = HashSet<Int>()
     var untimed = 0
     var usable = 0
@@ -107,7 +153,7 @@ private fun counts(series: ImportedSeries, blockedChapters: Set<Int>, blockedHis
             else -> usable++
         }
     }
-    return TitleCounts(usableReading, blockedReading, usable, blockedHistory.size, missing, untimed)
+    return result(usable, missing, untimed)
 }
 
 /**
@@ -128,11 +174,24 @@ internal suspend fun previewOf(
     fun tally(group: PreviewGroup) = tallies.getValue(group)
     val nonmembers = Tally()
     val assignments = Tally()
+    val chapters = Tally()
+    val titleFields = Tally()
+    val chapterFields = Tally()
 
     snapshot.series.forEachIndexed { position, series ->
         context.ensureActive()
         val counts = contents.titles[position]
         (if (series.isInLibrary.value) tally(PreviewGroup.Titles) else nonmembers).add(1, decisions.title(position))
+        val blocked = exclusions.blockedChapters[position].orEmpty().size
+        chapters.add(blocked, Omission.Unclear)
+        chapters.add(series.chapters.size - blocked, decisions.chapterParent(position))
+        if (decisions.title(position) == null) {
+            titleFields.add(counts.unsupportedTitleFields, Omission.Unsupported)
+            titleFields.add(counts.unstorableTitleFields, Omission.Unstorable)
+            chapterFields.add(counts.unsupportedChapterFields, Omission.Unsupported)
+            chapterFields.add(counts.unstorableChapterFields, Omission.Unstorable)
+            decisions.group(PreviewGroup.Reading)?.let { chapterFields.add(counts.readingDefaults, it) }
+        }
         with(tally(PreviewGroup.Reading)) {
             val blocked = decisions.group(PreviewGroup.Reading) ?: Omission.Unclear
             add(counts.usableReading, decisions.ofTitle(PreviewGroup.Reading, position))
@@ -161,13 +220,17 @@ internal suspend fun previewOf(
         evidence = contents.evidence,
         app = snapshot.app,
         hasEarlyRecords = snapshot.hasEarlyRecords,
-        selection = selection,
-        groups = tallies.map { (group, tally) -> GroupCount(group, tally.count(), isSupported = group in supported) },
+        selection = selection.copy(groups = decisions.groups),
+        groups = tallies.map { (group, tally) -> GroupCount(group, tally.count(), isSupported = group in decisions.supported) },
         nonmembers = nonmembers.count(),
         blocked = BlockReason.entries.associateWith { reason -> exclusions.blockedSeries.values.count { reason in it } }.filterValues { it > 0 },
         clashesInFile = conflictsOf(exclusions.clashingCategories.map { snapshot.categories[it].name }, hidden = 0),
         assignments = assignments.count(),
-        conflicts = if (PreviewGroup.Categories in selection.groups) library?.let { decisions.conflictsWith(it) } else conflictsOf(emptyList(), hidden = 0),
+        chapters = chapters.count(),
+        titleFields = titleFields.count().omitted,
+        chapterFields = chapterFields.count().omitted,
+        unnamedReferences = contents.unnamedReferences,
+        conflicts = if (PreviewGroup.Categories in decisions.groups) library?.let { decisions.conflictsWith(it) } else conflictsOf(emptyList(), hidden = 0),
         losses = contents.report.losses,
         unusedFields = contents.report.unusedFields,
         titles = contents.page(selection.page),
@@ -213,7 +276,7 @@ private fun BackupContents.page(index: Int): TitlePage {
     val shown = index.coerceIn(0, last)
     val rows = listed.drop(shown * TitlePage.ROWS).take(TitlePage.ROWS).map { position ->
         val series = snapshot.series[position]
-        TitleRow(position, series.title.value.trim().ifEmpty { null }?.shortened(), label(series.key.source), series.chapters.size, series.isInLibrary.value)
+        TitleRow(position, series.title.value.takeUnless { '\u0000' in it }?.trim()?.ifEmpty { null }?.shortened(), label(series.key.source), series.chapters.size, series.isInLibrary.value)
     }
     val blocked = exclusions.blockedSeries.size
     return TitlePage(shown, rows, listed.size, snapshot.series.size - listed.size - blocked, blocked)
@@ -222,9 +285,12 @@ private fun BackupContents.page(index: Int): TitlePage {
 /** The only label the file has for [source], or its exact ID. Null for the other device's own files. */
 private fun BackupContents.label(source: ImportedSourceKey): String? {
     if (source is ImportedSourceKey.Numbered && source.isLocalFiles) return null
-    val name = sources.positionsOf(source).singleOrNull()?.let { snapshot.sources[it].name }
+    val name = sources.nameOf(snapshot, source)
     return (name ?: source.exactText).shortened()
 }
+
+private fun KeyIndex<ImportedSource, ImportedSourceKey>.nameOf(snapshot: ImportSnapshot, source: ImportedSourceKey): String? =
+    positionsOf(source).singleOrNull()?.let { snapshot.sources[it].name?.takeIf(String::safeName) }
 
 /** Cut between code points, since one text in a file can fill pages. */
 private fun String.shortened(): String {

@@ -111,7 +111,8 @@ Renkan asks before updating changed pages. Choosing **Keep current** cancels the
 On Android and desktop, **Check a backup** shows what a backup from Mihon, Komikku or an early Tachiyomi-style app holds. It imports nothing.
 
 - If the file doesn't prove which app made it, Renkan asks, because the apps read some fields differently.
-- Choose which groups to include to see what an import would take and what it would leave out, with the reasons. Groups without a checkbox can't be imported yet.
+- Under **What to include**, choose groups to see what an import would keep, what it would leave out and why. Groups without a checkbox can't be imported yet.
+- Warnings under **In the whole file** are independent of your choices. They can describe values Renkan keeps.
 - Titles that were hidden in the other app, or may have been, are only counted. So are titles that can't be imported.
 - Categories are compared with your library by name. Titles aren't.
 - Saved searches show only counts and start unchecked, because they may contain private text. Stored searches stay inactive and can't yet be viewed or used.

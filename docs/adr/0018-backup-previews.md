@@ -36,6 +36,12 @@ What may be shown and what may be imported are decided in `AndroidExclusions`, b
 
 Saved searches start unchecked because they may contain private text. Show only counts and explain that the stored searches cannot yet be viewed or used. Validate root searches once under the preview reservation. Keep exact query text and accept only known inert filter shapes and class mappings. A single unsupported child excludes the entire search because the other app matches filters by position. Exceeding the overall budget ends the preview. A first import needs at least one included title, including one outside the library, or a category.
 
+Count the selected records and their omissions separately from warnings about the whole file. A warning can describe a value Renkan keeps, such as a negative page number. Count source definitions without a usable name, including unused definitions. Separately report how many title and search references lack a reliable nonlocal source name. For visible titles use the exact source ID when a name is missing, repeated or unsafe. A search gives no permission to display a name.
+
+Count chapters and fields when analysing the file. Reuse those totals when paging or changing groups. Use the same scaled limits for decoding, search validation and preparation. Before a write, check the displayed totals against a second count by position, including the first reason for every omitted record. Count an omitted field only if its parent is retained. Each group keeps its own selection even when nothing in it qualifies.
+
+Count one custom-details record per title with any override. A blank or rejected custom cover still marks an override. Keep only its presence when discarding the address. Only a retained ordinary cover counts as an unsupported title field.
+
 Compare only category names with the library, since Renkan can't reliably tell which account or file a title came from. `LibraryState.categoriesCurrent` says whether the last listing succeeded. Without it, say that nothing was compared. Never take it as no conflicts.
 
 ## Consequences
