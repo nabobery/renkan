@@ -7,17 +7,17 @@ import android.os.OperationCanceledException
 import android.os.ParcelFileDescriptor
 import android.provider.OpenableColumns
 import java.io.FileNotFoundException
+import java.io.IOException
 import java.io.InputStream
-import kotlin.concurrent.thread
-import kotlin.coroutines.resumeWithException
-import kotlinx.coroutines.suspendCancellableCoroutine
 
 /**
  * A document chosen with the system picker. It is read with the temporary access that came with the
  * choice, and no lasting access is taken. The size is that of the opened file, or what the provider
  * says when it hands over a pipe.
  */
-class PickedUri(private val resolver: ContentResolver, private val uri: Uri) : PickedBackup {
+class PickedUri internal constructor(private val resolver: ContentResolver, private val uri: Uri, private val pending: PendingOpens) : PickedBackup {
+
+    constructor(resolver: ContentResolver, uri: Uri) : this(resolver, uri, PendingOpens.shared)
 
     /** Can be closed by the reader and by cancelling at the same time, which a descriptor itself can't. */
     private class PickedDescriptor(opened: ParcelFileDescriptor) : ParcelFileDescriptor(opened) {
@@ -60,20 +60,15 @@ class PickedUri(private val resolver: ContentResolver, private val uri: Uri) : P
     /**
      * Asks the provider on a thread of its own. A provider may ignore being cancelled, and can't be told to
      * stop while its answer about the size is read, so a cancelled caller leaves the thread behind, but
-     * no open file.
+     * no open file. The same document is not asked for again while it is, and only a few may be left behind.
      */
-    private suspend fun open(): Opened = suspendCancellableCoroutine { waiting ->
+    private suspend fun open(): Opened {
         val opening = Opening()
-        waiting.invokeOnCancellation { opening.cancel() }
-        thread(isDaemon = true, name = "backup-open") {
-            val opened = try {
-                open(opening)
-            } catch (failure: Exception) {
-                waiting.resumeWithException(failure)
-                return@thread
-            }
-            waiting.resume(opened) { _, late, _ -> late.descriptor.close() }
-        }
+        return pending.open(
+            uri.toString(),
+            onCancel = opening::cancel,
+            closeLate = { try { it.descriptor.close() } catch (_: IOException) {} },
+        ) { open(opening) }
     }
 
     private fun open(opening: Opening): Opened {
