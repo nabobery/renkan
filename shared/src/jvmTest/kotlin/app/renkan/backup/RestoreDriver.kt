@@ -15,6 +15,8 @@ internal class RestoreDriver : SQLiteDriver {
     @Volatile var beforeCommit: () -> Unit = {}
     @Volatile var afterCommit: () -> Unit = {}
     @Volatile var beforeListing: () -> Unit = {}
+    @Volatile var beforeCollections: () -> Unit = {}
+    @Volatile var beforeShownTitles: () -> Unit = {}
     @Volatile var changeTime = false
     @Volatile var refuseRollback = false
     @Volatile var refuseReceipt = false
@@ -35,6 +37,8 @@ internal class RestoreDriver : SQLiteDriver {
                     if (refuseReceipt) throw IOException()
                 }
                 if (sql.contains("FROM series s JOIN edition e")) beforeListing()
+                if (sql.contains("FROM import_collection ORDER BY rowid")) beforeCollections()
+                if (sql.contains("FROM imported_edition i LEFT JOIN edition_category m")) beforeShownTitles()
                 if (sql.startsWith("INSERT INTO import_collection")) {
                     writing = true
                     writes++

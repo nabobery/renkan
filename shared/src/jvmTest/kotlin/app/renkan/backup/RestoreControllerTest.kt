@@ -17,19 +17,24 @@ import app.renkan.library.storage.withLibrary
 import java.io.InputStream
 import java.nio.file.Path
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -74,13 +79,16 @@ internal class RestoreFixture(
         controller.status.first { it !is RestoreStatus.Loading }
     }
 
-    /** Ends the controller and always closes the library and cancels [scope], even after a timeout, keeping the first failure. */
-    suspend fun end() = withContext(NonCancellable) {
+    /**
+     * Ends the controller and always closes the library and cancels [scope], even after a timeout, keeping the first failure.
+     * Each of the two steps has [timeoutMillis] of its own, which a caller's timeout can't shorten.
+     */
+    suspend fun end(timeoutMillis: Long = 5_000) = withContext(NonCancellable) {
         val reserved = runCatching {
-            controller.end()
+            withTimeout(timeoutMillis) { controller.end() }
             controller.reservedBytes
         }
-        val closed = runCatching { library.close() }
+        val closed = runCatching { withTimeout(timeoutMillis) { library.close() } }
         scope.cancel()
         reserved.exceptionOrNull()?.let { failure ->
             closed.exceptionOrNull()?.let(failure::addSuppressed)
@@ -116,6 +124,40 @@ class RestoreControllerTest {
                 f.block()
             } finally {
                 f.end()
+            }
+        }
+    }
+
+    @Test
+    fun anEndThatStallsFailsInTimeAndStillClosesTheLibrary() = libraryTest { path ->
+        val f = RestoreFixture(path)
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val runner = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            withTimeout(15_000) { f.ready() }
+            f.probe = {
+                entered.complete(Unit)
+                // Blocks the thread, so that no cancellation ends the work before it is released.
+                check(release.await(30, SECONDS))
+                null
+            }
+            f.window(bytes).choose()
+            withTimeout(15_000) { entered.await() }
+            val ending = runner.async { runCatching { f.end(timeoutMillis = 200) } }
+            val ended = withTimeoutOrNull(5_000) { ending.await() }
+            assertNotNull(ended, "The end didn't return")
+            val failure = ended.exceptionOrNull()
+            assertTrue(failure is TimeoutCancellationException, "$failure")
+            assertEquals(emptyList(), failure.suppressed.toList())
+            assertFalse(f.scope.isActive)
+        } finally {
+            release.countDown()
+            withContext(NonCancellable) {
+                runCatching { withTimeout(5_000) { f.controller.end() } }
+                runCatching { withTimeout(5_000) { f.library.close() } }
+                f.scope.cancel()
+                runner.cancel()
             }
         }
     }

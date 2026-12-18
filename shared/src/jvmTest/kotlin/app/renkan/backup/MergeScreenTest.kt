@@ -35,13 +35,16 @@ import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.text.TextLayoutResult
 import app.renkan.catalog.proto
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.libraryRows
 import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.seed
 import app.renkan.ui.BackupScreen
 import app.renkan.ui.RenkanApp
+import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.test.Test
@@ -75,8 +78,9 @@ class MergeScreenTest {
         series(9, "P") { text(3, "private-Other"); varint(17, 1) }
     }
 
-    private fun withWindow(before: Fields = stored, probe: MergeProbe = MergeProbe(), block: suspend (RestoreFixture, String) -> Unit) = libraryTest { path ->
+    private fun withWindow(before: Fields = stored, probe: MergeProbe = MergeProbe(), rows: Array<String> = emptyArray(), block: suspend (RestoreFixture, String) -> Unit) = libraryTest { path ->
         seed(path, fields = before)
+        if (rows.isNotEmpty()) rawExecute(path, *rows)
         val f = RestoreFixture(path, available = 1L shl 30, merge = probe.policy)
         try {
             f.ready()
@@ -348,10 +352,20 @@ class MergeScreenTest {
             setContent { RenkanApp(library = f.library, backups = observer) }
             onNodeWithText("Check a backup").performClick()
             owner.choose()
-            waitUntil(timeoutMillis = 10_000) { owner.frame.value.merge != null || owner.frame.value.state is BackupState.AppNeeded }
+            waitUntil(timeoutMillis = 10_000) { owner.frame.value.merge?.collections != null || owner.frame.value.state is BackupState.AppNeeded }
+            if (owner.frame.value.state is BackupState.AppNeeded) {
+                owner.readAs(AndroidBackupApp.Komikku)
+                await(owner) { it.collections != null }
+            }
+            runBlocking { withTimeout(10_000) { owner.answerCollection(1) } }
+            owner.merge.compare()
+            await(owner) { it.stage == MergeStage.Compared && it.isSettled() }
+            assertTrue(owner.frame.value.merge?.preview != null)
             waitForIdle()
             onNodeWithText("Choose a file").assertExists()
             assertTrue(onAllNodesWithText("Where the file belongs").fetchSemanticsNodes().isEmpty())
+            val shown = allText()
+            for (text in listOf("What to include", "What would happen", "Shown", "Renamed", "New")) assertFalse(text in shown, text)
             pick(observer)
             assertEquals(null, owner.frame.value.merge)
             find("Where the file belongs").assertExists()
@@ -570,6 +584,83 @@ class MergeScreenTest {
                 release.complete(Unit)
                 await(w) { it.isSettled() }
                 find("This name can't be used").assertExists()
+            }
+        }
+    }
+
+    /** Collections 2 to 60 beside the seeded one, so that 51 to 60 are on the second page. */
+    private val sixtyCollections = (2..60).toList().let { others ->
+        arrayOf(
+            "INSERT INTO import_collection SELECT 'c' || value, 'android' FROM json_each('$others')",
+            "INSERT INTO import_receipt (attempt_id, collection_id, content_sha256, adapter_version, applied_at) SELECT 'r' || value, 'c' || value, '${"b".repeat(64)}', 1, 5 FROM json_each('$others')",
+            "INSERT INTO import_commit SELECT value, 'r' || value FROM json_each('$others')",
+        )
+    }
+
+    @Test
+    fun compareWaitsUntilTheChosenCollectionCanBeListedAgain() = withWindow(rows = sixtyCollections) { f, _ ->
+        val w = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            find("Next collections").performClick()
+            await(w) { it.collections?.index == 1 }
+            find("Collection 55").performClick()
+            find("Yes, from the same library").performClick()
+            find("Yes, from the same device").performClick()
+            find("Previous collections").performClick()
+            await(w) { it.collections?.index == 0 }
+            find("You chose collection 55 on another page.").assertExists()
+            find("Compare").assertIsEnabled()
+            f.driver.beforeShownTitles = { throw IOException() }
+            find("Next collections").performClick()
+            await(w) { it.collections == null }
+            find("Your imported collections can't be listed.").assertExists()
+            assertEquals(MergeTarget.Collection(55), w.frame.value.merge!!.answers.target)
+            find("Compare").assertIsNotEnabled()
+            f.driver.beforeShownTitles = {}
+            find("Try again")
+            onNodeWithText("Try again").performClick()
+            await(w) { it.collections != null }
+            assertEquals(1, w.frame.value.merge!!.collections!!.index)
+            find("Collection 55").assertIsSelected()
+            find("Compare").assertIsEnabled().performClick()
+            await(w) { it.stage == MergeStage.Compared && it.isSettled() }
+            find("Change these answers").performClick()
+            await(w) { it.stage == MergeStage.Asking }
+            f.driver.beforeShownTitles = { throw IOException() }
+            find("Previous collections").performClick()
+            await(w) { it.collections == null }
+            find("Compare").assertIsNotEnabled()
+            find("A new collection of its own").performClick()
+            f.driver.beforeShownTitles = {}
+            find("Compare").assertIsEnabled().performClick()
+            await(w) { it.stage == MergeStage.Compared && it.isSettled() }
+            assertTrue(w.frame.value.merge!!.preview != null)
+        }
+    }
+
+    @Test
+    fun matchedTitlesShowEveryLineThatTellsThemApart() {
+        val names = listOf("A\nB\nC\nD1", "A\nB\nC\nD2")
+        withWindow(before = { source(7, "Site"); for ((at, name) in names.withIndex()) series(7, "t$at") { text(3, name); text(5, "Before") } }) { f, _ ->
+            val w = f.window(proto { source(7, "Site"); for ((at, name) in names.withIndex()) series(7, "t$at") { text(3, name); text(5, "After") } })
+            runComposeUiTest {
+                setContent { RenkanApp(library = f.library, backups = w) }
+                onNodeWithText("Check a backup").performClick()
+                pick(w)
+                answerAndCompare(w)
+                assertEquals(names.map { setOf(TitleValue.Author) }, w.frame.value.merge!!.preview!!.page.rows.map { it.offered })
+                for (name in names) {
+                    onNode(hasScrollToNodeAction()).performScrollToNode(hasText(name))
+                    val layouts = ArrayList<TextLayoutResult>()
+                    onNodeWithText(name, useUnmergedTree = true).fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action!!(layouts)
+                    val layout = layouts.single()
+                    // The width of a layout that semantics reports is the room offered, not the width taken, so only the height tells.
+                    assertFalse(layout.didOverflowHeight, name)
+                    assertTrue(layout.lineCount >= 4, "$name: ${layout.lineCount}")
+                }
             }
         }
     }
