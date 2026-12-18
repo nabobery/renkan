@@ -111,6 +111,19 @@ interface LibraryWriter : LibraryReader {
     fun relinkChapter(relink: ChapterRelink): ChapterImportResult
 
     /**
+     * Binds [ChapterLink.chapter]'s file to [ChapterLink.chapterId] and stores its pages as the
+     * chapter's first revision. The edition must have come from a backup, have no source and not be
+     * removed; the chapter must have no pages and no file; the file must have no binding in any role.
+     * Reading progress, the generation, claims, membership and every imported fact stay as they were.
+     *
+     * @throws LibraryStaleStateException when the chapter is not part of an imported edition that is
+     *   not removed and has no source, when the chapter has pages or a file, or when its generation is
+     *   not [ChapterLink.expectedGeneration]. Nothing is written then.
+     * @throws LibraryImportConflictException when the file already has a binding, whichever role it has.
+     */
+    fun linkChapter(link: ChapterLink): ChapterImportResult
+
+    /**
      * Records the sizes and orientations [chapter] found for pages of [chapterId]'s current revision
      * that have none, as for pages added before the library kept them, keeping every identity,
      * revision and reading state. The caller compared [chapter] with revision [expectedRevision] of

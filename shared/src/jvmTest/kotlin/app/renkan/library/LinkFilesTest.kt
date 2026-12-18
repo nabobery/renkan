@@ -293,7 +293,7 @@ class LinkFilesTest {
     }
 
     @Test
-    fun cancellingWhileTheFileIsIndexedWritesNothingAndKeepsTheGrantOfItsBinding() = library {
+    fun cancellingWhileTheFileIsIndexedReleasesTheNewGrantAndKeepsTheOneItsBindingUses() = library {
         val seeded = seed()
         // A chapter of an ordinary edition, so one grant belongs to a committed binding already.
         picker.choose(archive("Own/Ch. 1.cbz", "own"))
@@ -318,7 +318,8 @@ class LinkFilesTest {
             controller.cancel()
             controller.idle()
 
-            // Nothing reached the writer, and the grant its committed binding uses is kept.
+            // Nothing reached the writer: the grant taken for the chosen file is released, and the
+            // one its committed binding uses is kept.
             assertEquals(setOf("grant-1"), grants.held)
             assertEquals(listOf("grant-2"), grants.released)
             assertEquals(before, snapshot())
@@ -439,7 +440,7 @@ class LinkFilesTest {
         controller.linkFile(chapter, hiddenCategory = null, listed.listingVersion, Agreement())
         val linked = controller.state.first { it.notice == "Linked 1 chapter." }
         // A title outside the library stays outside, and its chapter now has pages.
-        assertTrue(linked.editions.isEmpty())
+        assertEquals(listOf("Member title"), linked.editions.map { it.seriesTitle })
         assertEquals(1, linked.outside.visible)
         assertEquals(2, assertNotNull(controller.outsideDetails(seeded.outsideId, null, 0)).chapters.rows.single().pageCount)
 

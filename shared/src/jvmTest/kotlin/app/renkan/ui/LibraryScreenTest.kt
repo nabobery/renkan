@@ -108,6 +108,14 @@ class LibraryScreenTest {
             calls += "relink ${chapterId.value}"
         }
 
+        override fun linkFile(chapter: LibraryChapter, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) {
+            calls += "link file ${chapter.id.value} $listingVersion"
+        }
+
+        override fun linkFolder(chapter: LibraryChapter, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) {
+            calls += "link folder ${chapter.id.value} $listingVersion"
+        }
+
         override fun cancel() {
             calls += "cancel"
         }

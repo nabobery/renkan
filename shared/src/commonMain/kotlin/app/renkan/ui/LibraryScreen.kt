@@ -534,6 +534,10 @@ private fun Editions(
     }
     val idle = state.activity == null && state.writable
     val shown = state.editionsFor(filter)
+    // A hidden category is revealed by the filter that chose it, and another listing ends what was agreed here.
+    val revealed = (filter as? LibraryFilter.Category)?.takeIf { it.chosenHidden }?.id
+    val agreement = remember(library, state.listingVersion) { Agreement() }
+    DisposableEffect(agreement) { onDispose { agreement.end() } }
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
@@ -568,7 +572,15 @@ private fun Editions(
             itemsIndexed(edition.chapters, key = { _, chapter -> "chapter:${chapter.id.value}" }, contentType = { _, _ -> "chapter" }) { index, chapter ->
                 CardPart(first = false, last = index == edition.chapters.lastIndex) {
                     if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                    Chapter(chapter, edition.label(), state.canOpen(edition, chapter), state.writable, state.canStartAction, library)
+                    Chapter(
+                        chapter,
+                        edition.label(),
+                        state.canOpen(edition, chapter),
+                        state.writable,
+                        state.canStartAction,
+                        library,
+                        edition.linkFor(state.listingVersion, revealed, agreement),
+                    )
                 }
             }
         }
@@ -710,10 +722,19 @@ private fun LibraryEdition.tags(categories: List<LibraryCategory>): String? {
 
 /**
  * A chapter that opens for reading when chosen if it [canOpen], with a way to relink it when its file cannot be
- * used, and a menu to mark it and bookmark it.
+ * used, a way to give a chapter of a title from a backup a file when [link] is given, and a menu to mark it and
+ * bookmark it.
  */
 @Composable
-internal fun Chapter(chapter: LibraryChapter, editionLabel: String, canOpen: Boolean, writable: Boolean, canRelink: Boolean, library: LocalLibrary) {
+internal fun Chapter(
+    chapter: LibraryChapter,
+    editionLabel: String,
+    canOpen: Boolean,
+    writable: Boolean,
+    canRelink: Boolean,
+    library: LocalLibrary,
+    link: ChapterLink? = null,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -751,7 +772,26 @@ internal fun Chapter(chapter: LibraryChapter, editionLabel: String, canOpen: Boo
             ) { Text("Relink") }
         }
         Menu("More actions for ${chapter.title} in $editionLabel", chapter) { chapter, close ->
-            if (chapter.claim != null) {
+            if (link != null && chapter.revision == null) {
+                DropdownMenuItem(
+                    text = { Text("Link a file…") },
+                    enabled = canRelink,
+                    onClick = {
+                        close()
+                        library.linkFile(chapter, link.hiddenCategory, link.listingVersion, link.agreement)
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("Link a folder…") },
+                    enabled = canRelink,
+                    onClick = {
+                        close()
+                        library.linkFolder(chapter, link.hiddenCategory, link.listingVersion, link.agreement)
+                    },
+                )
+            }
+            // Clear imported reading is for a claim without pages; with pages the claim is what Mark as unread clears.
+            if (chapter.claim != null && chapter.revision == null) {
                 DropdownMenuItem(
                     text = { Text("Clear imported reading") },
                     enabled = writable,
@@ -771,7 +811,7 @@ internal fun Chapter(chapter: LibraryChapter, editionLabel: String, canOpen: Boo
                     },
                 )
             }
-            if (chapter.read || chapter.started) {
+            if (chapter.read || chapter.started || (chapter.claim != null && chapter.revision != null)) {
                 DropdownMenuItem(
                     text = { Text("Mark as unread") },
                     enabled = writable,
@@ -913,6 +953,13 @@ internal fun History(
         }
     }
 }
+
+/**
+ * The link a chapter of this edition is offered, or null when the edition cannot be linked: only a title
+ * that came from a backup, without a source and not removed, is linked chapter by chapter.
+ */
+private fun LibraryEdition.linkFor(listingVersion: Long, hiddenCategory: CategoryId?, agreement: Agreement): ChapterLink? =
+    if (importedFrom == null || fromSource || removedAt != null) null else ChapterLink(hiddenCategory, listingVersion, agreement)
 
 internal fun Instant.utcDate(): String = "${toString().substringBefore('T')} UTC"
 
@@ -1218,6 +1265,7 @@ internal fun LibraryActivity.label(): String = when (this) {
     LibraryActivity.Adding -> "Adding…"
     LibraryActivity.Checking -> "Checking files…"
     LibraryActivity.Relinking -> "Relinking…"
+    LibraryActivity.Linking -> "Linking…"
 }
 
 /** Three dots, for a button that opens more actions. */

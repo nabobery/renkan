@@ -8,6 +8,7 @@ import app.renkan.library.ChapterAvailability.Unresolved
 import app.renkan.library.ChapterAvailability.Unverified
 import app.renkan.library.LibraryActivity.Adding
 import app.renkan.library.LibraryActivity.Checking
+import app.renkan.library.LibraryActivity.Linking
 import app.renkan.library.LibraryActivity.Relinking
 import app.renkan.library.access.AccessNotKeptException
 import app.renkan.library.access.ChapterPicker
@@ -33,6 +34,7 @@ import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ChapterRecord
 import app.renkan.library.storage.ChapterImportOutcome
 import app.renkan.library.storage.ChapterKind
+import app.renkan.library.storage.ChapterLink
 import app.renkan.library.storage.ChapterRelink
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportedFilesConflictException
@@ -376,6 +378,63 @@ class LibraryController internal constructor(
         "Relinked “${chapter.title()}”."
     }
 
+    override fun linkFile(chapter: LibraryChapter, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) =
+        start(Linking) { link(chapter, hiddenCategory, listingVersion, agreement, picker::pickArchive) }
+
+    override fun linkFolder(chapter: LibraryChapter, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) =
+        start(Linking) { link(chapter, hiddenCategory, listingVersion, agreement, picker::pickFolder) }
+
+    /**
+     * Links the file or folder [pick] chooses as the pages of [chapter], a chapter of a title that came
+     * from a backup, as [LocalLibrary.linkFile] says. Choosing and reading the file happen outside every
+     * transaction. The listing is checked under [listing], and the agreement and the closing of the
+     * library inside the write, as [addToLibrary] checks them, so neither is missed while it waits.
+     */
+    private suspend fun link(
+        chapter: LibraryChapter,
+        hiddenCategory: CategoryId?,
+        listingVersion: Long,
+        agreement: Agreement,
+        pick: suspend () -> LocalDocument?,
+    ): String? {
+        val document = pick() ?: return null
+        val found = try {
+            indexChapter(document)
+        } catch (failure: UnreadableChapterException) {
+            return describe(failure)
+        }
+        currentCoroutineContext().ensureActive()
+        val db = database.await()
+        // Held while the listing is checked and the link is written, so no other one is published between.
+        val notice = listing.withLock {
+            val state = mutableState.value
+            val shown = state.loaded && state.categoriesCurrent && state.listingVersion == listingVersion
+            if (!shown) {
+                LINK_CHANGED
+            } else {
+                try {
+                    val linked = withContext(NonCancellable) {
+                        val written = db.write { writer ->
+                            // Checked in the transaction, since the window can close while the write waits for the database.
+                            val agreed = agreement.active && synchronized(admission) { !restoreWritesClosed }
+                            if (agreed) writer.linkChapter(ChapterLink(chapter.id, chapter.generation, found, hiddenCategory))
+                            agreed
+                        }
+                        if (written) availability[chapter.id] = found.checkedAvailability()
+                        written
+                    }
+                    if (linked) LINKED_FILE else LINK_CHANGED
+                } catch (_: LibraryImportConflictException) {
+                    LINK_REFUSED
+                } catch (_: LibraryStaleStateException) {
+                    LINK_CHANGED
+                }
+            }
+        }
+        if (notice == LINKED_FILE) afterCommit()
+        return notice
+    }
+
     override fun cancel() {
         running?.cancel()
     }
@@ -508,7 +567,7 @@ class LibraryController internal constructor(
     override suspend fun outsideDetails(id: EditionId, hiddenCategory: CategoryId?, page: Int) =
         database.await().read { reader ->
             reader.display.outsideDetails(id, hiddenCategory, page)?.let { details ->
-                OutsideTitleDetails(details.title, ListingPage(details.chapters.rows.map { it.disconnected() }, details.chapters.hasNext))
+                OutsideTitleDetails(details.title, ListingPage(details.chapters.rows.map { it.listed(reader) }, details.chapters.hasNext))
             }
         }
 
@@ -643,16 +702,20 @@ class LibraryController internal constructor(
     }
 
     /**
-     * Opens [chapterId] of an edition from a source that the library did not list when it was asked
-     * for, unless [request] gave way to a later one or the caller is cancelled. An edition that was
-     * added or restored since is shown in the library first.
+     * Opens [chapterId] of an edition that the library did not list when it was asked for, from a
+     * source or from a backup whose title shows outside the library, unless [request] gave way to a
+     * later one or the caller is cancelled. An edition that was added or restored since is shown in
+     * the library first.
      */
     private suspend fun lookUpAndOpen(chapterId: ChapterId, request: Any, reading: PageReading) {
         val caller = currentCoroutineContext()
         listing.withLock {
             val (edition, listed) = try {
                 database.await().read { reader ->
-                    val editionId = reader.remote.remoteEditionOf(chapterId) ?: return@read null
+                    // A chapter from a source, or one of a title from a backup that shows outside the library.
+                    val editionId = reader.remote.remoteEditionOf(chapterId)
+                        ?: reader.editionOfChapter()[chapterId]
+                        ?: return@read null
                     val unlisted = reader.unlistedEdition(editionId)
                     if (unlisted != null) return@read unlisted to null
                     val listed = reader.listing(unlisted = null)
@@ -1320,12 +1383,17 @@ class LibraryController internal constructor(
     }
 
     private fun LibraryReader.boundChapter(chapterId: ChapterId): BoundChapter? =
-        chapterBinding(chapterId)?.let { BoundChapter(chapterId, it, manifestRevisions(chapterId).last()) }
+        chapterBinding(chapterId)?.let { binding ->
+            manifestRevisions(chapterId).lastOrNull()?.let { current -> BoundChapter(chapterId, binding, current) }
+        }
 
-    /** The bound chapters of editions in the library. Removed editions are not checked. */
+    /**
+     * The bound chapters of every edition that is not removed, whether it is in the library or kept
+     * outside it, so a chapter linked to a file is checked wherever it is read.
+     */
     private fun LibraryReader.boundChapters(): List<BoundChapter> =
-        display.members().filter { it.origin == null && it.edition.removedAt == null }
-            .flatMap { chapters(it.edition.id) }.mapNotNull { boundChapter(it.id) }
+        series().flatMap { editions(it.id) }.filter { it.removedAt == null }
+            .flatMap { chapters(it.id) }.mapNotNull { boundChapter(it.id) }
 
     /** The library as [LibraryState] shows it, before chapters are checked. */
     private class Listing(
@@ -1365,6 +1433,23 @@ class LibraryController internal constructor(
         translation = translation, number = number, claim = claim, importedDate = readAt,
     )
 
+    /**
+     * The chapter as the library shows it, with the pages of the file linked to it, or disconnected
+     * when none is. [reader] reads what the library holds for it now.
+     */
+    private fun ListedChapter.listed(reader: LibraryReader): LibraryChapter {
+        val current = reader.manifestRevisions(id).lastOrNull() ?: return disconnected()
+        val progress = reader.readingProgress(id)
+        return disconnected().copy(
+            pageCount = current.pages.size,
+            failedPages = current.pages.count { it.failure != null },
+            availability = ChapterAvailability.Unchecked,
+            read = progress.completed,
+            started = progress.position != null,
+            revision = current.id,
+        )
+    }
+
     /** The edition [editionId] from a source, or null while the library lists it. */
     private fun LibraryReader.unlistedEdition(editionId: EditionId): LibraryEdition? {
         val record = edition(editionId)?.takeIf { !it.added || it.removedAt != null } ?: return null
@@ -1398,7 +1483,7 @@ class LibraryController internal constructor(
         seriesTitle = title,
         importedFrom = origin,
         editionName = edition.name,
-        chapters = if (origin != null) display.chapters(edition.id).map { it.disconnected() } else titledChapters(edition.id).map { (chapter, title) ->
+        chapters = if (origin != null) display.chapters(edition.id).map { it.listed(this) } else titledChapters(edition.id).map { (chapter, title) ->
             val current = manifestRevisions(chapter.id).lastOrNull()
             val pages = current?.pages.orEmpty()
             val progress = readingProgress(chapter.id)
@@ -1442,6 +1527,15 @@ class LibraryController internal constructor(
 
         /** Shown when files of a title from a backup would be bound or changed, naming nothing of it. */
         const val KEPT_SEPARATELY_FILES = "Those files are kept separately in your library, so they weren't added."
+
+        /** Shown once a chapter of a title from a backup has the pages of its file, naming neither. */
+        const val LINKED_FILE = "Linked 1 chapter."
+
+        /** Shown when a link's listing, revealed category or agreement no longer stood, naming nothing. */
+        const val LINK_CHANGED = "The library changed, so the chapter wasn't linked. Try again."
+
+        /** Shown when the chapter or the chosen file cannot be linked, naming nothing. */
+        const val LINK_REFUSED = "This chapter can't be linked."
 
         fun LibraryEdition.label(): String = editionName?.let { "$seriesTitle ($it)" } ?: seriesTitle
 

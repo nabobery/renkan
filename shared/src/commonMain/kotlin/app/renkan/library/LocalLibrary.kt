@@ -43,6 +43,18 @@ interface LocalLibrary {
     /** Asks for the file or folder that now holds [chapterId] and points the chapter at it. */
     fun relink(chapterId: ChapterId)
 
+    /**
+     * Links the chapter file [chapter] of a title from a backup as its pages. [hiddenCategory] is the
+     * hidden category the listing that showed the chapter reveals, or null when it showed visible
+     * chapters, and [listingVersion] and [agreement] are those of that listing or window. Refused
+     * while an action runs, and with a notice, writing nothing, once that listing was replaced, the
+     * agreement ended, the library began closing, or the chapter gained pages or a file.
+     */
+    fun linkFile(chapter: LibraryChapter, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement)
+
+    /** Links a folder of page images [chapter] as its pages, as [linkFile] does. */
+    fun linkFolder(chapter: LibraryChapter, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement)
+
     /** Stops the running action. What it already committed stays. */
     fun cancel()
 
@@ -52,8 +64,9 @@ interface LocalLibrary {
     /**
      * Opens [chapterId] for reading at its saved place, alongside any running action. Does nothing
      * while a chapter is open or when this platform cannot show pages. A chapter from a source also
-     * opens when its edition was never added or is removed, which neither adds nor restores it. The
-     * library looks such a chapter up first, and the next call that opens or closes a chapter ends that.
+     * opens when its edition was never added or is removed, which neither adds nor restores it, and so
+     * does a chapter with a file in a title from a backup that shows outside the library. The library
+     * looks such a chapter up first, and the next call that opens or closes a chapter ends that.
      * A chapter whose pages are not known yet opens when [LibraryState.canOpen] it, and the reader
      * asks its source for them.
      */
@@ -305,7 +318,7 @@ enum class ChapterAvailability {
     Disconnected,
 }
 
-enum class LibraryActivity { Adding, Checking, Relinking }
+enum class LibraryActivity { Adding, Checking, Relinking, Linking }
 
 /** A decision the running action waits for. [answer] receives true for the confirming choice. */
 class LibraryQuestion(
