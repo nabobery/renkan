@@ -143,7 +143,7 @@ private sealed interface LibraryDialog {
  * categories and includes their editions among the chapters read most recently.
  *
  * [onRepositories] shows the extension repositories and [onSources] the sources set up with their
- * extensions, on a platform that has them. [onRefresh] asks an edition's source for new chapters.
+ * extensions, on a platform that has them. [onCheckBackup] looks into a backup file. [onRefresh] asks an edition's source for new chapters.
  * An edition says so when its source is one of [sources] and can't be asked now.
  */
 @OptIn(ExperimentalMaterial3Api::class)
@@ -155,6 +155,7 @@ fun LibraryScreen(
     onSources: (() -> Unit)? = null,
     onRefresh: ((EditionId) -> Unit)? = null,
     sources: Map<SourceInstanceId, SourceStanding> = emptyMap(),
+    onCheckBackup: (() -> Unit)? = null,
 ) {
     val state = library?.state?.collectAsState()?.value ?: LibraryState(loaded = true)
     var dialog by remember { mutableStateOf<LibraryDialog?>(null) }
@@ -187,7 +188,7 @@ fun LibraryScreen(
             .consumeWindowInsets(innerPadding)
         when {
             !state.loaded -> Box(contentModifier)
-            library == null -> EmptyLibrary(contentModifier) {}
+            library == null -> EmptyLibrary(contentModifier) { onCheckBackup?.let { CheckBackupButton(it) } }
             state.editions.isEmpty() && state.history.isEmpty() -> BoxWithConstraints(contentModifier) {
                 val lines = noticeLines(maxHeight)
                 val statusHeight = maxHeight / 3
@@ -205,7 +206,7 @@ fun LibraryScreen(
                             .padding(horizontal = 16.dp, vertical = 4.dp),
                     )
                     EmptyLibrary(Modifier.weight(1f)) {
-                        AddButtons(library, enabled = state.canStartAction, centered = true)
+                        AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup)
                     }
                 }
             }
@@ -219,6 +220,7 @@ fun LibraryScreen(
                 onDialog = { dialog = it },
                 onRefresh = onRefresh,
                 sources = sources,
+                onCheckBackup = onCheckBackup,
                 modifier = contentModifier,
             )
         }
@@ -307,7 +309,7 @@ private fun EmptyLibrary(modifier: Modifier = Modifier, actions: @Composable () 
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AddButtons(library: LocalLibrary, enabled: Boolean, centered: Boolean, rescan: Boolean = false) {
+private fun AddButtons(library: LocalLibrary, enabled: Boolean, centered: Boolean, onCheckBackup: (() -> Unit)?, rescan: Boolean = false) {
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(12.dp, if (centered) Alignment.CenterHorizontally else Alignment.Start),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -315,7 +317,14 @@ private fun AddButtons(library: LocalLibrary, enabled: Boolean, centered: Boolea
         Button(onClick = library::addFile, enabled = enabled) { Text("Add CBZ file") }
         OutlinedButton(onClick = library::addFolder, enabled = enabled) { Text("Add folder") }
         if (rescan) OutlinedButton(onClick = library::rescan, enabled = enabled) { Text("Rescan") }
+        onCheckBackup?.let { CheckBackupButton(it) }
     }
+}
+
+/** Works beside any action, since it only reads. */
+@Composable
+private fun CheckBackupButton(onClick: () -> Unit) {
+    OutlinedButton(onClick = onClick) { Text("Check a backup") }
 }
 
 /** How many lines of a notice to show in a window [height] tall, so the library keeps most of it. */
@@ -393,6 +402,7 @@ private fun LibraryContent(
     onDialog: (LibraryDialog) -> Unit,
     onRefresh: ((EditionId) -> Unit)?,
     sources: Map<SourceInstanceId, SourceStanding>,
+    onCheckBackup: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     val history = state.historyFor(includeHidden = showHidden)
@@ -412,7 +422,7 @@ private fun LibraryContent(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 4.dp),
             )
-            Panes(state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, Modifier.weight(1f))
+            Panes(state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, Modifier.weight(1f))
         }
     }
 }
@@ -430,12 +440,13 @@ private fun Panes(
     onDialog: (LibraryDialog) -> Unit,
     onRefresh: ((EditionId) -> Unit)?,
     sources: Map<SourceInstanceId, SourceStanding>,
+    onCheckBackup: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(modifier.fillMaxWidth()) {
         if (maxWidth >= TwoPaneWidth) {
             Row(Modifier.fillMaxSize()) {
-                Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, Modifier.weight(1f).fillMaxHeight())
+                Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, Modifier.weight(1f).fillMaxHeight())
                 VerticalDivider()
                 History(history, heading = true, onOpen = library::openChapter, modifier = Modifier.width(HistoryWidth).fillMaxHeight())
             }
@@ -448,7 +459,7 @@ private fun Panes(
                     Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Recently read", maxLines = 1, overflow = TextOverflow.Ellipsis) })
                 }
                 if (tab == 0) {
-                    Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, Modifier.weight(1f))
+                    Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, Modifier.weight(1f))
                 } else {
                     History(history, heading = false, onOpen = library::openChapter, modifier = Modifier.weight(1f))
                 }
@@ -468,10 +479,11 @@ private fun Editions(
     onDialog: (LibraryDialog) -> Unit,
     onRefresh: ((EditionId) -> Unit)?,
     sources: Map<SourceInstanceId, SourceStanding>,
+    onCheckBackup: (() -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     if (state.editions.isEmpty()) {
-        EmptyLibrary(modifier) { AddButtons(library, enabled = state.canStartAction, centered = true) }
+        EmptyLibrary(modifier) { AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup) }
         return
     }
     val idle = state.activity == null && state.writable
@@ -483,7 +495,7 @@ private fun Editions(
     ) {
         item {
             Box(Modifier.widthIn(max = ContentWidth).fillMaxWidth()) {
-                AddButtons(library, enabled = state.canStartAction, centered = false, rescan = true)
+                AddButtons(library, enabled = state.canStartAction, centered = false, onCheckBackup, rescan = true)
             }
         }
         item {

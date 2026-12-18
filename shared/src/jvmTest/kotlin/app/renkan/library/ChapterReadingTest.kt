@@ -1,5 +1,10 @@
 package app.renkan.library
 
+import java.io.InputStream
+import app.renkan.backup.PreviewStep
+import app.renkan.backup.PickedBackup
+import app.renkan.backup.BackupState
+import app.renkan.backup.BackupController
 import androidx.sqlite.execSQL
 import app.renkan.activation.PackageApproval
 import app.renkan.activation.Sha256
@@ -66,6 +71,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
@@ -172,9 +178,10 @@ class ChapterReadingTest {
         val files: Path = Files.createDirectories(root.resolve("files"))
         val picker = Picker()
         val documents = GatedDocuments()
+        @Volatile var beforeReading: () -> suspend () -> Unit = { {} }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
-        val library = LibraryController(databasePath, documents, picker, NoGrants, scope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()))
+        val library = LibraryController(databasePath, documents, picker, NoGrants, scope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()), beforeReading = { beforeReading() })
 
         /** A CBZ of 800 × 1200 pages, each one colour picked by its label, so equal labels mean equal pages. */
         fun archive(name: String, vararg labels: Int): Path {
@@ -362,6 +369,80 @@ class ChapterReadingTest {
             watching.cancel()
         }
         assertNull(library.reader.value)
+    }
+
+    @Test
+    fun chapterReadsNothingUntilWhatRanBeforeItEnded() = fixture {
+        add(archive("Chapter.cbz", 1, 2, 3))
+        val waiting = CompletableDeferred<Unit>()
+        val ended = CompletableDeferred<Unit>()
+        beforeReading = { { waiting.complete(Unit); ended.await() } }
+        documents.openGate = CompletableDeferred(Unit)
+
+        val reader = open()
+        withTimeout(10_000) { waiting.await() }
+        assertTrue(!documents.openEntered.isCompleted)
+        assertEquals(ReaderView.Opening, reader.view.value)
+        ended.complete(Unit)
+        reader.firstShown()
+        assertTrue(documents.openEntered.isCompleted)
+    }
+
+    @Test
+    fun chapterWaitsForTheBackupChosenBeforeItAndNotForALaterOne() = fixture {
+        add(archive("Chapter.cbz", 1, 2, 3))
+        val reading = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val slow = object : PickedBackup {
+            override suspend fun <T> read(block: suspend (stream: InputStream, size: Long?) -> T): T = try {
+                reading.complete(Unit)
+                awaitCancellation()
+            } finally {
+                withContext(NonCancellable) { release.await() }
+            }
+        }
+        val backups = BackupController({ slow }, root.resolve("backups"), library.state, 1L shl 30, scope)
+        beforeReading = { backups.current()::end }
+        documents.openGate = CompletableDeferred(Unit)
+        backups.choose()
+        withTimeout(10_000) { reading.await() }
+
+        val reader = open()
+        backups.choose { awaitCancellation() }
+        assertNull(withTimeoutOrNull(200) { documents.openEntered.await() })
+        release.complete(Unit)
+        reader.firstShown()
+        assertEquals(BackupState.Working(PreviewStep.Choosing), backups.state.value)
+        backups.end()
+    }
+
+    @Test
+    fun chapterLeftWhileItWaitsForWhatRanBeforeItClosesAtOnce() = fixture {
+        add(archive("Chapter.cbz", 1, 2, 3))
+        val waiting = CompletableDeferred<Unit>()
+        beforeReading = { { waiting.complete(Unit); awaitCancellation() } }
+        documents.openGate = CompletableDeferred(Unit)
+        open()
+        withTimeout(10_000) { waiting.await() }
+        close()
+        beforeReading = { {} }
+        open().firstShown()
+        withTimeout(10_000) { library.close() }
+    }
+
+    @Test
+    fun readingAChapterAgainEndsOnlyWhatRanBeforeItOpened() = fixture {
+        val file = archive("Chapter.cbz", 1, 2, 3)
+        add(file)
+        Files.delete(file)
+        val captured = AtomicInteger()
+        val ended = AtomicInteger()
+        beforeReading = { captured.incrementAndGet(); { ended.incrementAndGet() } }
+        val reader = open()
+        withTimeout(10_000) { reader.view.first { it is ReaderView.Failed } }
+        reader.retry()
+        withTimeout(10_000) { while (ended.get() < 2) delay(5) }
+        assertEquals(1, captured.get())
     }
 
     @Test

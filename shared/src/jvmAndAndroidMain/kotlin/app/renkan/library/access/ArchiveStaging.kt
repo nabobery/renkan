@@ -4,6 +4,8 @@ import app.renkan.library.index.ChapterContainerException
 import app.renkan.library.index.ContainerProblem.TotalTooLarge
 import java.io.Closeable
 import java.io.InputStream
+import java.io.OutputStream
+import java.nio.channels.Channels
 import java.nio.channels.FileChannel
 import java.nio.channels.SeekableByteChannel
 import java.nio.file.Files
@@ -11,6 +13,11 @@ import java.nio.file.Path
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
+import java.nio.file.attribute.FileAttribute
+import java.nio.file.attribute.PosixFileAttributeView
+import java.nio.file.attribute.PosixFilePermission.OWNER_READ
+import java.nio.file.attribute.PosixFilePermission.OWNER_WRITE
+import java.nio.file.attribute.PosixFilePermissions
 import java.util.UUID
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CoroutineStart
@@ -84,7 +91,7 @@ class ArchiveStaging(private val directory: Path, private val maxBytes: Long) {
     fun newFile(): StagedFile {
         Files.createDirectories(directory)
         val file = directory.resolve("${UUID.randomUUID()}$SUFFIX")
-        Files.newOutputStream(file, CREATE_NEW, WRITE).close()
+        create(file).close()
         return StagedFile(file)
     }
 
@@ -100,7 +107,7 @@ class ArchiveStaging(private val directory: Path, private val maxBytes: Long) {
         }
         try {
             input.use { source ->
-                Files.newOutputStream(copy, CREATE_NEW, WRITE).use { output ->
+                create(copy).use { output ->
                     val buffer = ByteArray(BUFFER_SIZE)
                     var total = 0L
                     while (true) {
@@ -119,6 +126,13 @@ class ArchiveStaging(private val directory: Path, private val maxBytes: Long) {
         } finally {
             closer.cancel()
         }
+    }
+
+    /** Creates [file] so that from the start no other user of a shared computer can read it, where the file system has such permissions. */
+    private fun create(file: Path): OutputStream {
+        val hasPermissions = Files.getFileAttributeView(directory, PosixFileAttributeView::class.java) != null
+        val attributes = if (hasPermissions) arrayOf<FileAttribute<*>>(PosixFilePermissions.asFileAttribute(setOf(OWNER_READ, OWNER_WRITE))) else emptyArray()
+        return Channels.newOutputStream(Files.newByteChannel(file, setOf(CREATE_NEW, WRITE), *attributes))
     }
 
     private companion object {

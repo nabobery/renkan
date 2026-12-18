@@ -5,6 +5,8 @@ import app.renkan.activation.AndroidPackageInspector
 import app.renkan.activation.ExtensionController
 import app.renkan.activation.IsolatedTrial
 import app.renkan.activation.isIsolatedProcess
+import app.renkan.backup.BackupController
+import app.renkan.backup.BackupWindows
 import app.renkan.catalog.RepositoryController
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
@@ -35,6 +37,10 @@ class RenkanApplication : Application(), HasSignInPages {
     lateinit var picker: AndroidChapterPicker
         private set
     lateinit var library: LibraryController
+        private set
+    lateinit var backups: BackupController
+        private set
+    lateinit var backupWindows: BackupWindows
         private set
     lateinit var repositories: RepositoryController
         private set
@@ -67,7 +73,13 @@ class RenkanApplication : Application(), HasSignInPages {
             scope = scope,
             reading = reading,
             remoteChapters = gateway,
+            beforeReading = { backups.current()::end },
         )
+        // Decoded pages don't count, since Android keeps bitmaps outside the heap.
+        val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Android.inputBytes - OTHER_HEAP_BYTES
+        // Each activity chooses with its own picker, so there is none for the whole app.
+        backups = BackupController({ null }, File(data, "backups").toPath(), library.state, available, scope)
+        backupWindows = BackupWindows(backups)
         repositories = RepositoryController(library::openDatabase, scope, allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES)
         extensions = ExtensionController(
             database = library::openDatabase,
@@ -88,5 +100,8 @@ class RenkanApplication : Application(), HasSignInPages {
     private companion object {
         /** The most a chapter may expand to, plus room for the archive's headers and directory. */
         const val MAX_STAGED_BYTES = 2L * 1024 * 1024 * 1024 + 64L * 1024 * 1024
+
+        /** What the app takes beside an open chapter and a backup. */
+        const val OTHER_HEAP_BYTES = 32L * 1024 * 1024
     }
 }

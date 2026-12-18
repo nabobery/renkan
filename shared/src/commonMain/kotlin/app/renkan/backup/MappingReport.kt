@@ -25,6 +25,9 @@ enum class LossReason {
     AmbiguousMeaning,
     OutOfRange,
     UnknownTime,
+
+    /** A key or name the library can't store, as [isUsableIdentity] tells. */
+    InvalidIdentity,
 }
 
 /** [count] records or fields affected. It never holds a key, name or value from the backup. */
@@ -63,7 +66,7 @@ enum class BlockReason {
     /** Filed under a category the backup does not hold, which may have been hidden. */
     MissingCategory,
 
-    /** A key the record needs is none the library can store, as [isUsableIdentity] tells. */
+    /** A key the record needs, or the name of a category it is filed under, is none the library can store, as [isUsableIdentity] tells. */
     InvalidIdentity,
 
     /** Not a category but a search the person saved, which is only counted. */
@@ -95,7 +98,7 @@ data class BlockedRecords(
     /** A blocked series blocks everything it holds. */
     val series: Map<Int, Set<BlockReason>>,
     val chapters: Map<Int, Set<Int>>,
-    /** Includes the history of every chapter key in [chapters]. */
+    /** Includes the history of every chapter key in [chapters], and records whose own key is unusable. */
     val history: Map<Int, Set<Int>>,
     val categories: Set<Int>,
 )

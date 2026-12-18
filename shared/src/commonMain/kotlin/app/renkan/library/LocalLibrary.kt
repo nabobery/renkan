@@ -132,7 +132,8 @@ interface LocalLibrary {
  * of editions from a source that were read and never added, by when they were last read, the most
  * recent first: at least the [HISTORY_LENGTH] most recent, and the [HISTORY_LENGTH] most recent
  * outside hidden categories. [historyFor] chooses those shown. [readsSources] says whether chapters
- * from a source can be requested here.
+ * from a source can be requested here. [categoriesCurrent] is false until the library was first read and
+ * after a read that failed, which keeps what is shown. Neither [loaded] nor [writable] tells that.
  */
 data class LibraryState(
     val loaded: Boolean = false,
@@ -148,7 +149,11 @@ data class LibraryState(
     val savingEditionChange: Boolean = false,
     val unlisted: LibraryEdition? = null,
     val readsSources: Boolean = false,
+    val categoriesCurrent: Boolean = false,
 ) {
+    /** [categories], or null while they may be out of date. */
+    val currentCategories: List<LibraryCategory>? get() = categories.takeIf { categoriesCurrent }
+
     /** Whether adding, [LocalLibrary.rescan] or [LocalLibrary.relink] can start now. Asked for otherwise, they are ignored. */
     val canStartAction: Boolean get() = writable && activity == null && !savingEditionChange
 

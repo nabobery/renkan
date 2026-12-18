@@ -63,8 +63,8 @@ private class Comparison {
         unclearAfter: Set<Int> = emptySet(),
         compareParts: (T, T) -> Unit = { _, _ -> },
     ) {
-        val beforeIndex = KeyIndex(before, order, keyOf)
-        val afterIndex = KeyIndex(after, order, keyOf)
+        val beforeIndex = KeyIndex(before, order, keyOf = keyOf)
+        val afterIndex = KeyIndex(after, order, keyOf = keyOf)
 
         fun visit(position: Int, key: K, isBefore: Boolean) {
             val old = beforeIndex.positionsOf(key)

@@ -9,6 +9,12 @@ import androidx.activity.enableEdgeToEdge
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.lifecycle.ViewModel
+import androidx.lifecycle.ViewModelProvider
+import androidx.lifecycle.viewmodel.initializer
+import androidx.lifecycle.viewModelScope
+import androidx.lifecycle.viewmodel.viewModelFactory
+import app.renkan.backup.BackupFiles
 import app.renkan.source.MAX_SEARCH_TEXT
 import app.renkan.ui.RenkanApp
 
@@ -20,6 +26,7 @@ class MainActivity : ComponentActivity() {
         super.onCreate(savedInstanceState)
         val application = application as RenkanApplication
         application.picker.attach(this)
+        val backups = ViewModelProvider(this, viewModelFactory { initializer { ActivityBackups(application, application.picker.backupsFrom(this@MainActivity)) } })[ActivityBackups::class].previews
         // One recreated after a rotation already took what was shared.
         shared = savedInstanceState.let { if (it == null) intent.sharedText() else it.getString(SHARED) }
         setContent {
@@ -30,6 +37,7 @@ class MainActivity : ComponentActivity() {
                 sources = application.sources,
                 shared = shared,
                 onSharedTaken = { shared = null },
+                backups = backups,
                 backHandler = { enabled, onBack -> BackHandler(enabled, onBack) },
             )
         }
@@ -55,4 +63,11 @@ class MainActivity : ComponentActivity() {
     private companion object {
         const val SHARED = "shared"
     }
+}
+
+/** The backups as one activity uses them. They outlive its recreation and close when it finishes. */
+private class ActivityBackups(application: RenkanApplication, files: BackupFiles) : ViewModel() {
+    val previews = application.backupWindows.open(viewModelScope) { application.backups.choose(files) }
+
+    override fun onCleared() = previews.close()
 }

@@ -2,11 +2,20 @@ package app.renkan.backup
 
 /**
  * Finds records by their exact key. It sorts instead of hashing, because a file can hold any number of
- * different keys with one hash.
+ * different keys with one hash. [ensureActive] runs before each comparison of the sort, which one long
+ * list can keep busy for a while.
  */
-internal class KeyIndex<T, K>(private val records: List<T>, private val order: Comparator<in K>, private val keyOf: (T) -> K) {
+internal class KeyIndex<T, K>(
+    private val records: List<T>,
+    private val order: Comparator<in K>,
+    ensureActive: () -> Unit = {},
+    private val keyOf: (T) -> K,
+) {
 
-    private val sorted: List<Int> = records.indices.sortedWith { a, b -> order.compare(keyOf(records[a]), keyOf(records[b])) }
+    private val sorted: List<Int> = records.indices.sortedWith { a, b ->
+        ensureActive()
+        order.compare(keyOf(records[a]), keyOf(records[b]))
+    }
 
     /** Every position of [key], ascending. */
     fun positionsOf(key: K): List<Int> = sorted.subList(count(key) { it < 0 }, count(key) { it <= 0 })

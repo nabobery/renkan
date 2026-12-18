@@ -12,6 +12,8 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
+import app.renkan.backup.BackupFiles
+import app.renkan.backup.PickedUri
 import app.renkan.library.access.AccessNotKeptException
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
@@ -24,23 +26,30 @@ import kotlinx.coroutines.withContext
  * last brought to the front. Each activity's picks are held by a view model of that activity, so
  * they survive its recreation, as on rotation, receive only that activity's results and end when
  * it finishes. Read access is persisted only for a result of the expected kind after the pick has
- * received it, so a pick cancelled or lost with its activity or process leaves no grant behind.
+ * received it, so a pick cancelled or lost with its activity or process leaves no grant behind. A
+ * backup is read once, so [backupsFrom] never persists access and leaves grants the app holds as they are.
  */
 class AndroidChapterPicker(private val resolver: ContentResolver, private val documents: AndroidDocuments) : ChapterPicker {
 
-    /** Launchers keyed false for a document and true for a tree. */
-    private val owners = PickOwners<Boolean, Uri>()
+    private enum class Launcher { Archive, Folder, Backup }
+
+    private val owners = PickOwners<Launcher, Uri>()
 
     private val ownerFactory = viewModelFactory { initializer { ActivityPicks(owners.open()) } }
 
     /** Registers the pickers with [activity]. Call from every `onCreate`, before the activity starts. */
     fun attach(activity: ComponentActivity) {
         val picks = ownerOf(activity)
-        val document = activity.registerForActivityResult(ActivityResultContracts.OpenDocument()) { picks.deliver(false, it) }
-        val tree = activity.registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { picks.deliver(true, it) }
-        // Any type, because providers label CBZ files inconsistently. Indexing checks the content.
-        val launch = { isTree: Boolean ->
-            if (isTree) tree.launch(null) else document.launch(arrayOf("*/*"))
+        val archive = activity.registerForActivityResult(ActivityResultContracts.OpenDocument()) { picks.deliver(Launcher.Archive, it) }
+        val folder = activity.registerForActivityResult(ActivityResultContracts.OpenDocumentTree()) { picks.deliver(Launcher.Folder, it) }
+        val backup = activity.registerForActivityResult(ActivityResultContracts.OpenDocument()) { picks.deliver(Launcher.Backup, it) }
+        // Any type, because providers label CBZ files and backups inconsistently. Their content is checked.
+        val launch = { launcher: Launcher ->
+            when (launcher) {
+                Launcher.Archive -> archive.launch(arrayOf("*/*"))
+                Launcher.Folder -> folder.launch(null)
+                Launcher.Backup -> backup.launch(arrayOf("*/*"))
+            }
             true
         }
         picks.attach(launch)
@@ -54,12 +63,21 @@ class AndroidChapterPicker(private val resolver: ContentResolver, private val do
     /** Launches the next picks from [activity], which the user has brought to the front. */
     fun focus(activity: ComponentActivity) = ownerOf(activity).focus()
 
+    /** Picks backups from [activity], also after its recreation and while another one is in front. */
+    fun backupsFrom(activity: ComponentActivity): BackupFiles {
+        val owner = ownerOf(activity)
+        return BackupFiles {
+            withContext(Dispatchers.Main.immediate) { owner.pick(Launcher.Backup) }
+                ?.takeIf { it.scheme == ContentResolver.SCHEME_CONTENT }?.let { PickedUri(resolver, it) }
+        }
+    }
+
     override suspend fun pickArchive(): LocalDocument? = pick(isTree = false)
 
     override suspend fun pickFolder(): LocalDocument? = pick(isTree = true)
 
     private suspend fun pick(isTree: Boolean): LocalDocument? {
-        val uri = withContext(Dispatchers.Main.immediate) { owners.pick(isTree) } ?: return null
+        val uri = launch(if (isTree) Launcher.Folder else Launcher.Archive) ?: return null
         if (uri.scheme != ContentResolver.SCHEME_CONTENT || DocumentsContract.isTreeUri(uri) != isTree) return null
         try {
             resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION)
@@ -69,11 +87,13 @@ class AndroidChapterPicker(private val resolver: ContentResolver, private val do
         return documents.describePicked(uri, isTree)
     }
 
-    private fun ownerOf(activity: ComponentActivity): PickOwners<Boolean, Uri>.Owner =
+    private suspend fun launch(launcher: Launcher): Uri? = withContext(Dispatchers.Main.immediate) { owners.pick(launcher) }
+
+    private fun ownerOf(activity: ComponentActivity): PickOwners<Launcher, Uri>.Owner =
         ViewModelProvider(activity, ownerFactory)[ActivityPicks::class].owner
 
     /** One activity's picks, kept across its recreation and retired when it finishes. */
-    private class ActivityPicks(val owner: PickOwners<Boolean, Uri>.Owner) : ViewModel() {
+    private class ActivityPicks(val owner: PickOwners<Launcher, Uri>.Owner) : ViewModel() {
         override fun onCleared() = owner.retire()
     }
 }

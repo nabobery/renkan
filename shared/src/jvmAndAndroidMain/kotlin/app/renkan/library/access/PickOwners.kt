@@ -17,13 +17,10 @@ class PickOwners<K, R : Any> {
     fun open(): Owner = Owner()
 
     /** Launches [key] from the owner in front and waits for its result. Null when no owner can launch it. */
-    suspend fun pick(key: K): R? {
-        val owner = front ?: return null
-        return owner.results.pick(key) { owner.launch(key) }
-    }
+    suspend fun pick(key: K): R? = front?.pick(key)
 
     inner class Owner internal constructor() {
-        internal val results = PickResults<K, R>()
+        private val results = PickResults<K, R>()
         private var launcher: ((K) -> Boolean)? = null
 
         /** Launches through [launcher] from now on. Each instance of the window attaches its own. */
@@ -41,6 +38,9 @@ class PickOwners<K, R : Any> {
             front = this
         }
 
+        /** Launches [key] from this owner, also behind another one, and waits for its result. Null when it can't launch. */
+        suspend fun pick(key: K): R? = results.pick(key) { launcher?.invoke(key) ?: false }
+
         /** Delivers a result of launcher [key] to this owner's outstanding launch. */
         fun deliver(key: K, result: R?) = results.deliver(key, result)
 
@@ -50,7 +50,5 @@ class PickOwners<K, R : Any> {
             launcher = null
             if (front === this) front = null
         }
-
-        internal fun launch(key: K): Boolean = launcher?.invoke(key) ?: false
     }
 }

@@ -7,10 +7,12 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import app.renkan.activation.Extensions
+import app.renkan.backup.BackupPreviews
 import app.renkan.catalog.SourceRepositories
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.RepositoryId
@@ -20,7 +22,7 @@ import app.renkan.source.Sources
  * The shared application root that each platform launcher hosts: the library, the chapter open from
  * it, or with [repositories] the extension repositories. With [extensions] their extensions can be
  * installed, and with [sources] read from. [shared] is text another app handed over to be searched for
- * there, until [onSharedTaken].
+ * there, until [onSharedTaken]. With [backups] a backup file can be looked into.
  *
  * [backHandler] lets a platform with a system Back action run the given action while it is enabled.
  */
@@ -33,6 +35,7 @@ fun RenkanApp(
     sources: Sources? = null,
     shared: String? = null,
     onSharedTaken: () -> Unit = {},
+    backups: BackupPreviews? = null,
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
 ) {
     RenkanTheme(darkTheme = darkTheme) {
@@ -40,11 +43,24 @@ fun RenkanApp(
         val saved = rememberSaveableStateHolder()
         var showingRepositories by rememberSaveable { mutableStateOf(false) }
         var showingSources by rememberSaveable { mutableStateOf(false) }
+        var checkingBackup by rememberSaveable { mutableStateOf(false) }
+        var leavingBackup by remember { mutableStateOf(false) }
+        val leaveBackup = {
+            backups?.close()
+            checkingBackup = false
+        }
         var searching by rememberSaveable { mutableStateOf(false) }
         var prefilled by rememberSaveable { mutableStateOf<String?>(null) }
         LaunchedEffect(sources, shared) {
             if (sources == null || shared == null) return@LaunchedEffect
             library?.closeChapter()
+            leavingBackup = true
+            try {
+                backups?.current()?.end()
+            } finally {
+                leavingBackup = false
+            }
+            checkingBackup = false
             sources.browse(null)
             sources.search("")
             sources.resumeSearch()
@@ -55,6 +71,8 @@ fun RenkanApp(
             prefilled = shared
             onSharedTaken()
         }
+        // A chapter asked for earlier can open now. It reads nothing until the backup chosen before it is gone.
+        LaunchedEffect(reader != null) { if (reader != null && checkingBackup) leaveBackup() }
         backHandler(reader != null) { library?.closeChapter() }
         if (library != null && reader != null) {
             val state = library.state.collectAsState().value
@@ -77,6 +95,9 @@ fun RenkanApp(
                 )
             }
             state.question?.let { QuestionDialog(it) }
+        } else if (backups != null && checkingBackup) {
+            backHandler(true, leaveBackup)
+            BackupScreen(backups, leaveBackup, isLeaving = { leavingBackup })
         } else if (repositories != null && showingRepositories) {
             saved.SaveableStateProvider("repositories") { Repositories(repositories, extensions, onBack = { showingRepositories = false }, backHandler) }
         } else if (sources != null && showingSources) {
@@ -88,6 +109,7 @@ fun RenkanApp(
                     onRepositories = if (repositories == null) null else ({ showingRepositories = true }),
                     onSources = if (sources == null) null else ({ showingSources = true }),
                     onRefresh = sources?.let { it::refresh },
+                    onCheckBackup = if (backups == null) null else ({ checkingBackup = true }),
                     sources = sources?.state?.collectAsState()?.value?.sources.orEmpty().associate { it.id to it.standing },
                 )
             }

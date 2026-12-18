@@ -91,8 +91,7 @@ class CompressedBackupTest {
         val expected = assertIs<BackupDecoding.Decoded>(decode(sample))
         val gzip = ByteArrayOutputStream().also { out -> GZIPOutputStream(out).use { it.write(sample) } }.toByteArray()
         for (step in listOf(1, 2, 3, Int.MAX_VALUE)) {
-            assertEquals<BackupDecoding>(expected, decodeFile(gzip, step = step))
-            assertEquals<BackupDecoding>(expected, decodeFile(member(), step = step))
+            for (bytes in listOf(gzip, member())) assertEquals<BackupDecoding>(expected.copy(encoding = BackupEncoding.VerifiedGzip), decodeFile(bytes, step = step))
             assertEquals<BackupDecoding>(expected, decodeFile(sample, step = step))
         }
     }
@@ -204,6 +203,37 @@ class CompressedBackupTest {
             assertTrue(reads >= 2)
             assertNull(returned)
             assertTrue(isClosed)
+        }
+    }
+
+    /** A name or comment in the header can fill the whole file. Nothing more is read once its reader is gone. */
+    @Test
+    fun cancellationEndsTheReadingOfALongGzipHeader() = decoding {
+        for (flags in listOf(0x08, 0x10, 0x18)) {
+            lateinit var cancel: () -> Unit
+            var reads = 0
+            var readsAfterCancelling = 0
+            var isClosed = false
+            val start = byteArrayOf(0x1F, 0x8B.toByte(), 8, flags.toByte(), 0, 0, 0, 0, 0, 3)
+            val stream = object : InputStream() {
+                override fun read(): Int = throw AssertionError("Read in blocks")
+                override fun read(into: ByteArray, offset: Int, count: Int): Int {
+                    if (reads > 3) readsAfterCancelling++
+                    if (reads == 3) cancel()
+                    val length = minOf(count, start.size)
+                    if (reads++ == 0) start.copyInto(into, offset, 0, length) else into.fill(1, offset, offset + length)
+                    return length
+                }
+                override fun close() { isClosed = true }
+            }
+            var returned: BackupDecoding? = null
+            val job = launch(start = CoroutineStart.LAZY) { returned = BackupFile(BackupLimits(maxCompressedBytes = 100_000), readsAidoku = false).decode { stream } }
+            cancel = { job.cancel() }
+            job.join()
+            assertTrue(job.isCancelled)
+            assertNull(returned)
+            assertTrue(isClosed)
+            assertEquals(0, readsAfterCancelling)
         }
     }
 }
