@@ -60,10 +60,13 @@ class CapacityDesktopTest {
             failures += "$entry run $run at $heap MiB: $reason"
             return syntheticLine(entry, run, heap, OUTCOME_PROCESS_ENDED, passed = false, reason)
         }
-        when {
-            exit != 0 -> failures += "$entry run $run at $heap MiB exited with $exit: $printed"
-            !printed.contains("\"passed\":true") -> failures += "$entry run $run at $heap MiB did not pass: $printed"
+        // A process that ended badly after printing has not finished its run, whatever the line says.
+        if (exit != 0) {
+            val reason = if (exit == STOPPED) "it was stopped after it printed a result" else "it exited with $exit"
+            failures += "$entry run $run at $heap MiB: $reason"
+            return syntheticLine(entry, run, heap, OUTCOME_PROCESS_ENDED, passed = false, reason)
         }
+        if (!printed.contains("\"passed\":true")) failures += "$entry run $run at $heap MiB did not pass: $printed"
         return printed
     }
 
