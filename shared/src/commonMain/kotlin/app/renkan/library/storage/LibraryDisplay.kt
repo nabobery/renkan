@@ -42,6 +42,7 @@ internal class ListedHistory(
     val hidden: Boolean,
     val fromBackup: Boolean,
     val disconnected: Boolean,
+    val imported: Boolean,
 )
 
 private const val PAGE_SIZE = 50
@@ -196,7 +197,8 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
                 h.read_at, $HIDDEN, h.imported,
                 CASE WHEN i.chapter_id IS NOT NULL AND NOT EXISTS (
                     SELECT 1 FROM manifest_revision m WHERE m.chapter_id = c.id
-                ) THEN 1 ELSE 0 END
+                ) THEN 1 ELSE 0 END,
+                CASE WHEN i.chapter_id IS NOT NULL THEN 1 ELSE 0 END
             FROM recent h JOIN chapter c ON c.id = h.chapter_id JOIN edition e ON e.id = c.edition_id
             JOIN series s ON s.id = e.series_id LEFT JOIN remote_chapter r ON r.chapter_id = c.id
             LEFT JOIN imported_chapter i ON i.chapter_id = c.id LEFT JOIN local_file_binding b ON b.chapter_id = c.id
@@ -206,7 +208,8 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
         ) {
             ListedHistory(
                 ChapterId(it.getText(0)), EditionId(it.getText(1)), it.getText(2), it.textOrNull(3), it.textOrNull(4), it.textOrNull(5),
-                it.textOrNull(6), it.textOrNull(7), Instant.fromEpochMilliseconds(it.getLong(8)), it.getLong(9) == 1L, it.getLong(10) == 1L, it.getLong(11) == 1L,
+                it.textOrNull(6), it.textOrNull(7), Instant.fromEpochMilliseconds(it.getLong(8)), it.getLong(9) == 1L, it.getLong(10) == 1L,
+                it.getLong(11) == 1L, it.getLong(12) == 1L,
             )
         }
     }

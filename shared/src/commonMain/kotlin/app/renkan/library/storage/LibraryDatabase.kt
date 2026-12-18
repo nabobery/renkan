@@ -49,6 +49,9 @@ interface LibraryReader {
     /** The edition of [chapterId], in the library or outside it, or null when the library has no such chapter. */
     fun chapterEdition(chapterId: ChapterId): EditionId?
 
+    /** Whether the library keeps [editionId] out of its default listing, in a category that is hidden. */
+    fun editionHidden(editionId: EditionId): Boolean
+
     /** What the library remembers of reading [chapterId], with generation 0 and nothing else for an unread chapter. */
     fun readingProgress(chapterId: ChapterId): ReadingProgress
 

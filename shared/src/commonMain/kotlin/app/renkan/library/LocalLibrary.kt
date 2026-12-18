@@ -263,6 +263,8 @@ data class LibraryEdition(
  * saved place. [revision] is the chapter's current set of pages, and [generation] counts how often
  * its progress started over, so a mark made from this listing is refused once either is out of date.
  * A chapter from a source has no [revision] until its pages are known, and then only takes a bookmark.
+ * [imported] marks a chapter of a title that came from a backup, whose name and title belong to the
+ * app it came from and so are kept out of what Renkan says about it.
  */
 data class LibraryChapter(
     val id: ChapterId,
@@ -279,11 +281,16 @@ data class LibraryChapter(
     val number: String? = null,
     val claim: ImportedReadingFacts? = null,
     val importedDate: Instant? = null,
+    val imported: Boolean = false,
 )
 
 data class LibraryCategory(val id: CategoryId, val name: String, val hidden: Boolean)
 
-/** The last time [chapterId] of [editionId] was read, with the titles to show for it. */
+/**
+ * The last time [chapterId] of [editionId] was read, with the titles to show for it. [imported] is
+ * true for a chapter of a title that came from a backup, whether or not it has a file, and whatever
+ * [fromBackup] says about which of its two histories was the last read.
+ */
 data class LibraryHistoryEntry(
     val chapterId: ChapterId,
     val editionId: EditionId,
@@ -294,6 +301,7 @@ data class LibraryHistoryEntry(
     val hidden: Boolean = false,
     val fromBackup: Boolean = false,
     val disconnected: Boolean = false,
+    val imported: Boolean = false,
 )
 
 enum class ChapterAvailability {

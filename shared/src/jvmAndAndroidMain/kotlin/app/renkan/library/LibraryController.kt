@@ -450,36 +450,56 @@ class LibraryController internal constructor(
     }
 
     /**
-     * Marks [chapter] read as [LocalLibrary.markRead] says, and does nothing once its edition left the
-     * library. The chapter needs no listing here, so one the Outside window shows is marked too.
+     * Marks [chapter] read as [LocalLibrary.markRead] says, while the library still holds a chapter of
+     * a title that was not removed and that the person can see. The chapter needs no listing here, so
+     * one the Outside window shows is marked too.
      */
     override fun markRead(chapter: LibraryChapter) {
         val revision = chapter.revision ?: return
         edit { db ->
             mark(chapter) {
-                if (db.read { it.canMark(chapter.id) }) db.write { it.markRead(chapter.id, revision, chapter.generation) } else null
+                db.write { writer ->
+                    if (writer.canMark(chapter.id)) writer.markRead(chapter.id, revision, chapter.generation) else null
+                }
             }
         }
     }
 
-    /** Starts [chapter] over as [LocalLibrary.markUnread] says, and does nothing once its edition left the library. */
+    /** Starts [chapter] over as [LocalLibrary.markUnread] says, as [markRead] writes its mark. */
     override fun markUnread(chapter: LibraryChapter) {
         val revision = chapter.revision ?: return
         edit { db ->
             mark(chapter) {
-                if (!db.read { it.canMark(chapter.id) }) return@mark null
-                db.write { it.resetReading(chapter.id, chapter.generation, revision) }
-                "Marked “${chapter.title}” unread."
+                db.write { writer ->
+                    if (!writer.canMark(chapter.id)) {
+                        null
+                    } else {
+                        writer.resetReading(chapter.id, chapter.generation, revision)
+                        markedUnread(chapter)
+                    }
+                }
             }
         }
     }
 
     /**
-     * Whether [chapterId] can be marked: the library holds its edition and the edition was not removed.
-     * A chapter the Outside window shows has its marks the same way one the library lists has.
+     * What [markUnread] says once it wrote its mark: the chapter's own name for one of the library's,
+     * and fixed words for one from a backup, whose name belongs to the app it came from.
      */
-    private fun LibraryReader.canMark(chapterId: ChapterId): Boolean =
-        chapterEdition(chapterId)?.let { edition(it) }?.removedAt == null
+    private fun markedUnread(chapter: LibraryChapter): String =
+        if (chapter.imported) IMPORTED_MARKED_UNREAD else "Marked “${chapter.title}” unread."
+
+    /**
+     * Whether [chapterId] can be marked now: the library holds its chapter and its edition, the edition
+     * was not removed, and it is either in no hidden category or the one the Outside window shows. A
+     * hiding or a removal that committed while the mark waited is seen, since it is asked within the
+     * write, and so is a chapter the library no longer has.
+     */
+    private fun LibraryReader.canMark(chapterId: ChapterId): Boolean {
+        val editionId = chapterEdition(chapterId) ?: return false
+        val record = edition(editionId) ?: return false
+        return record.removedAt == null && (editionId == mutableState.value.unlisted?.id || !editionHidden(editionId))
+    }
 
     override fun removeEdition(editionId: EditionId) {
         val edition = state.value.editions.firstOrNull { it.id == editionId } ?: return
@@ -596,7 +616,13 @@ class LibraryController internal constructor(
     private suspend fun mark(chapter: LibraryChapter, write: suspend () -> Any?): Outcome? = try {
         (write() as? String)?.let(::Outcome)
     } catch (_: LibraryStaleStateException) {
-        Outcome("“${chapter.title}” changed since the library showed it, so it wasn't marked. Try again.")
+        Outcome(
+            if (chapter.imported) {
+                IMPORTED_MARK_CHANGED
+            } else {
+                "“${chapter.title}” changed since the library showed it, so it wasn't marked. Try again."
+            },
+        )
     }
 
     /**
@@ -1251,7 +1277,7 @@ class LibraryController internal constructor(
         listingVersion = listingVersion + 1,
         editions = editions.filter { it.importedFrom == null },
         removed = removed.filter { it.importedFrom == null },
-        history = history.filterNot { it.disconnected },
+        history = history.filterNot { it.imported },
         outside = OutsideCounts(),
     )
 
@@ -1438,6 +1464,7 @@ class LibraryController internal constructor(
                     entry.chapterId, entry.editionId,
                     if (entry.disconnected && !entry.translation.isNullOrBlank()) "$title · ${entry.translation}" else title,
                     entry.title, entry.editionName, entry.readAt, entry.hidden, entry.fromBackup, entry.disconnected,
+                    entry.imported,
                 )
             },
         )
@@ -1446,7 +1473,7 @@ class LibraryController internal constructor(
     private fun ListedChapter.disconnected() = LibraryChapter(
         id, name?.takeIf { it.isNotBlank() } ?: chapterTitle(null, number), pageCount = 0, failedPages = 0,
         availability = ChapterAvailability.Disconnected, bookmarked = bookmark, generation = generation, revision = null,
-        translation = translation, number = number, claim = claim, importedDate = readAt,
+        translation = translation, number = number, claim = claim, importedDate = readAt, imported = true,
     )
 
     /**
@@ -1557,6 +1584,12 @@ class LibraryController internal constructor(
 
         /** Shown when the chapter or the chosen file cannot be linked, naming nothing. */
         const val LINK_REFUSED = "This chapter can't be linked."
+
+        /** Shown once a chapter from a backup was started over, naming nothing of it or its title. */
+        const val IMPORTED_MARKED_UNREAD = "Marked the chapter unread."
+
+        /** Shown when a chapter from a backup is no longer as it was shown, naming nothing of it. */
+        const val IMPORTED_MARK_CHANGED = "The chapter changed since the library showed it, so it wasn't marked. Try again."
 
         fun LibraryEdition.label(): String = editionName?.let { "$seriesTitle ($it)" } ?: seriesTitle
 
