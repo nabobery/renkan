@@ -22,11 +22,48 @@ TIMINGS = [
     "rescan",
     "mixedRescan",
     "localOnlyRescan",
+    "controlSetup",
     "localChapters",
     "reopen",
     "integrityCheck",
     "foreignKeyCheck",
 ]
+
+# What CapacityRun records for each scenario. A gate on a figure that the scenario does not record has
+# nothing to say, and a scenario that records a figure has to record it in every run that passed.
+RESTORE_FIGURES = [
+    "importWrite",
+    "competingSave",
+    "competingListing",
+    "firstListing",
+    "bookmarkRelist",
+    "rescan",
+    "reopen",
+    "integrityCheck",
+    "foreignKeyCheck",
+]
+
+MERGE_FIGURES = [
+    "importWrite",
+    "firstListing",
+    "mixedRescan",
+    "localOnlyRescan",
+    "controlSetup",
+    "localChapters",
+    "reopen",
+    "integrityCheck",
+    "foreignKeyCheck",
+]
+
+REQUIRED_TIMINGS = {
+    "restore": RESTORE_FIGURES,
+    "cold": ["reopen", "integrityCheck", "foreignKeyCheck"],
+    "merge": MERGE_FIGURES,
+    "mergeMeasured": MERGE_FIGURES,
+    "rollback": ["importWrite", "reopen", "integrityCheck"],
+    "noCapacity": ["reopen"],
+    "overCap": ["reopen"],
+}
 
 PROVISIONAL_MS = {
     "transaction": ("importWrite", 2000),
@@ -38,8 +75,18 @@ PROVISIONAL_MS = {
     "disconnectedRescan": ("rescan", 5000),
 }
 
+MEMORY_GATES = ["freeSpace", "javaHeadroom", "nativeHeadroom"]
+RUN_GATES = ["passingRuns", "noFailures"]
+GATE_NAMES = list(PROVISIONAL_MS) + MEMORY_GATES + RUN_GATES
+
 JAVA_HEADROOM = 0.8
 LEAST_RUNS = 5
+
+# No native budget is defined yet, so the gate can qualify nothing and says so rather than claiming a verdict.
+UNDEFINED = "undefined"
+
+# A run that was killed, timed out or crashed, whatever else its line says.
+FAILED_OUTCOMES = ("timedOut", "failed", "processEnded")
 
 
 def read_lines(paths):
@@ -107,6 +154,8 @@ def mebibytes(pair):
 
 
 def mark(holds):
+    if holds == UNDEFINED:
+        return UNDEFINED
     if holds is None:
         return "n.a."
     return "pass" if holds else "fail"
@@ -146,19 +195,57 @@ def measurements(runs):
     return timings, memory
 
 
-def gates_of(runs, timings, memory, heap_bytes):
+def timing_gate(runs, timing, limit, scenario):
+    """Holds only when every run that passed measured [timing], inside [limit], where the scenario records it.
+
+    A figure the scenario does not record has nothing to say, so its gate does not hold or fail. A figure
+    the scenario records but a passing run does not is a gap in what the run measured, so the gate fails.
+    """
+    if timing not in REQUIRED_TIMINGS.get(scenario, ()):
+        return None
+    passing = [run for run in runs if run.get("passed")]
+    if not passing:
+        return False
+    found = []
+    for run in passing:
+        value = run.get("timings", {}).get(timing)
+        if value is None:
+            return False
+        found.append(int(value))
+    return max(found) <= limit
+
+
+def passing_gate(runs):
+    """At least [LEAST_RUNS] distinct runs passed, and every run that was performed passed."""
+    passed = {int(run["run"]) for run in runs if run.get("passed")}
+    return len(passed) >= LEAST_RUNS and all(run.get("passed") for run in runs)
+
+
+def no_failures_gate(runs):
+    """No run of the group was killed, timed out, crashed, or recorded a check that did not hold."""
+    for run in runs:
+        if not run.get("passed") or run.get("outcome") in FAILED_OUTCOMES:
+            return False
+        if any(held is not True for held in run.get("checks", {}).values()):
+            return False
+    return True
+
+
+def gates_of(runs, memory, heap_bytes):
     """Each provisional gate of one group, as True when every run holds it, False when one does not, or None."""
+    scenario = runs[0]["scenario"]
     gates = {}
     for name, (timing, limit) in PROVISIONAL_MS.items():
-        found = timings.get(timing)
-        gates[name] = None if found is None else found[1] <= limit
+        gates[name] = timing_gate(runs, timing, limit, scenario)
     gates["freeSpace"] = all(run.get("diskGate", {}).get("passed", False) for run in runs)
     # A class above the heap the run really had is not modelled, so its headroom has nothing to say.
     java = memory["java"]
     gates["javaHeadroom"] = None if java is None or heap_bytes > max(int(run["maxMemory"]) for run in runs) \
         else java[1] <= JAVA_HEADROOM * heap_bytes
-    gates["nativeHeadroom"] = None
-    gates["passingRuns"] = sum(1 for run in runs if run["passed"]) >= LEAST_RUNS
+    # No native budget is defined yet: the run reports what the native heap took, and the gate says nothing.
+    gates["nativeHeadroom"] = UNDEFINED
+    gates["passingRuns"] = passing_gate(runs)
+    gates["noFailures"] = no_failures_gate(runs)
     return gates
 
 
@@ -167,7 +254,7 @@ def rows_for(results):
     for key, runs in sorted(grouped(results).items()):
         platform, heap, scenario, shape, chapters = key
         timings, memory = measurements(runs)
-        gates = gates_of(runs, timings, memory, heap * MIB)
+        gates = gates_of(runs, memory, heap * MIB)
         rows.append(
             {
                 "platform": platform,
@@ -213,7 +300,7 @@ def ledger(rows):
             cells += [mebibytes(row["memory"]["java"]), mebibytes(row["memory"]["native"]), mebibytes(row["memory"]["pages"])]
             out.append("| " + " | ".join(cells) + " |")
         out.append("")
-        gate_names = list(PROVISIONAL_MS) + ["freeSpace", "javaHeadroom", "nativeHeadroom", "passingRuns"]
+        gate_names = GATE_NAMES
         out.append("| heap MiB | chapters | scenario | shape | " + " | ".join(gate_names) + " |")
         out.append("| --- | --- | --- | --- | " + " | ".join("---" for _ in gate_names) + " |")
         for row in here:

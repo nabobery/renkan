@@ -25,14 +25,27 @@ python3 tools/capacity/summarize.py shared/build/capacity/desktop/results.jsonl
 python3 tools/capacity/summarize.py shared/build/capacity/emulator/results.jsonl
 ```
 
-Each script takes `RUNS`, `ENTRIES` (`scenario:Shape:chapters`, space separated) and `HEAPS` (MiB) from the
-environment, and writes `results.jsonl` and, on a device, `device.txt` under `OUT`. The emulator script boots
-`AVD` headless when no device is attached, installs the test APK, and leaves the emulator running; stop it
-with `$ANDROID_HOME/platform-tools/adb emu kill`. Everything a run writes stays under `shared/build/capacity/`,
-which nothing commits.
+What is measured is [matrix.txt](matrix.txt): one `scenario:Shape:chapters` entry per line, with `#`
+comments, which both scripts read. Each script takes `RUNS`, `ENTRIES` (a space separated list that
+replaces the matrix) and `HEAPS` (MiB) from the environment, and writes `results.jsonl` and, on a device,
+`device.txt` under `OUT`. The emulator script boots `AVD` headless when no device is attached, installs the
+test APK, and leaves the emulator running; stop it with `$ANDROID_HOME/platform-tools/adb emu kill`.
+Everything a run writes stays under `shared/build/capacity/`, which nothing commits.
 
 The emulator and the desktop are summarised in separate tables and never merged: one measures a phone's
 heap and its slower storage, the other a laptop's.
+
+A line is only kept for the entry, heap class and run it was asked for. The emulator script clears the
+app's data and its result file before every run, and records a failed line of its own when a run left none,
+was stopped, or left one for another run. The desktop runner does the same through the child it started.
+
+## Cold starts
+
+A cold start opens a library that an earlier restore made, in a process of its own. Both hosts pair two
+processes: one restore that keeps its library, whose line is only a precondition, and then a fresh process
+that opens the kept library and whose line is the one recorded. A cold run whose restore did not pass is
+recorded as failed for that reason. The kept library is removed after the pair, and a runner removes what an
+earlier run that was killed left behind before it starts.
 
 ## What each scenario measures
 
@@ -46,27 +59,69 @@ heap and its slower storage, the other a laptop's.
 | `noCapacity` | Refuses the file before writing anything | That the refusal comes before the write |
 | `overCap` | Passes the chapter cap by one | That the capacity refuses before the write |
 
+The two requests asked for during an import's write are issued from inside the write, on the writing
+thread, so that each is measured from where it was asked and not from where dispatch happened to start it.
+The listing waits for a publication that follows the version asked at and comes after the commit. A run
+checks that both requests began inside the write, and fails when either began after it.
+
 `mergeMeasured` states `admissibleUnderCurrentAccounting: false`, because production accounting reserves
 the whole budget for the preview on any class below about 508 MiB of budget. A measured merge is given a
 budget past that, so its preview uses the usual limits and the comparison gets the allowance. Only the
 accounting is lifted: the ballast still holds the real heap at the class, so a merge that does not fit
-records `outOfMemory`.
+records `outOfMemory` and does not pass.
 A class above the heap the run really had is not modelled, so its Java headroom is marked `n.a.`.
 
+## Outcomes
+
+A run reports `passed` only when it did what its scenario claims and measured every figure its scenario
+gates on. An outcome is accepted only where the scenario expects that exact outcome for that exact reason:
+
+| Outcome | Accepted for |
+| --- | --- |
+| `imported` | `restore`, `cold` |
+| `merged` | `merge`, `mergeMeasured` |
+| `refusedByPreviewLimits` | `restore`, `cold`, refused with `PreviewProblem.TooLarge` because of the preview limits |
+| `refused` | `noCapacity`, when every ask of the capacity returned null; `overCap`, when an ask saw more chapters than the cap and was declined |
+| `refusedNoMergeRoom` | `merge`, `mergeMeasured`, when the comparison returns `MergeProblem.NotEnoughMemory` |
+| `notApplied` | `rollback` |
+
+Every refusal also requires that nothing was written. A comparison that refuses is run through the
+library's own window and compared rather than predicted, so its refusal and the figures around it are what
+the library answered; another answer is recorded as it came and fails the run. `outOfMemory` is recorded
+when the heap runs out, and does not pass. A refusal the scenario does not expect, an out-of-memory, a
+first listing that never arrives, or a check that does not hold each fail the run, with the reason kept.
+
 The Java peak of every run is reported both raw and less the ballast, which is the part of the heap above
-the run's class that the run takes and holds for its whole length.
+the run's class that the run takes and holds for its whole length. The pages the process holds are read on
+a thread of its own, since reading them stalls the 20 ms loop that reads the heap.
 
 ## Gates
 
-The summary marks each provisional gate as pass, fail or n.a. A gate holds only when every run of its group
-holds it, since a gate asks what the worst run still costs. They are provisional: they say what the harness
-measured, not what the app promises.
+The summary marks each provisional gate as pass, fail, `n.a.` or `undefined`. A gate holds only when every
+run of its group holds it, since a gate asks what the worst run still costs. They are provisional: they say
+what the harness measured, not what the app promises.
 
 | Gate | Bound |
 | --- | --- |
 | Transaction, competing save, competing listing, first listing | 2000 ms |
 | Bookmark relist | 1000 ms |
 | Cold start, disconnected rescan | 5000 ms |
+| Passing runs | at least 5 distinct runs passed, and every run that was performed passed |
+| No failures | no run was killed, timed out or crashed, and none recorded a failing check |
 | Java headroom | `javaPeak - ballast` at most 80% of the heap class |
-| Native headroom | reported, not gated |
-| Passing runs | at least 5 |
+
+A timing gate holds only when every run that passed measured its figure, where the scenario records that
+figure at all; the summary keeps, per scenario, the figures a run of it records. A required figure that a
+passing run does not carry fails the gate, and a gate on a figure the scenario does not measure is `n.a.`.
+
+`nativeHeadroom` reads `undefined`: the run reports what the native heap took, and no native budget is
+defined yet, so this gate cannot qualify anything. It needs a budget from whoever owns that bound before
+it can pass or fail.
+
+## Its own tests
+
+```sh
+python3 -B -m unittest tools/capacity/test_summarize.py
+```
+
+`-B` keeps the run from writing `tools/capacity/__pycache__/`, which nothing commits.

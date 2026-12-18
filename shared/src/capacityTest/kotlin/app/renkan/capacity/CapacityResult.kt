@@ -20,6 +20,9 @@ object TimingNames {
     /** The same rescan of a library that holds only the local chapters. */
     const val ControlRescan = "localOnlyRescan"
 
+    /** Opening the library of the control rescan and binding its local chapters, which the rescan alone leaves out. */
+    const val ControlSetup = "controlSetup"
+
     /** Writing and binding the local chapters of a merge. */
     const val LocalChapters = "localChapters"
 

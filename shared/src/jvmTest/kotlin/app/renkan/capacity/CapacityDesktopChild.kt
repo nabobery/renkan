@@ -19,7 +19,8 @@ object CapacityDesktopChild {
 
     /**
      * Runs `scenario:Shape:chapters` in a JVM whose heap is [args] `1` MiB, at `2` MiB, with `3` MiB of
-     * allowance for a measured merge, which the default stands in for when it is left out.
+     * allowance for a measured merge, which the default stands in for when it is left out. With `4` true, the
+     * library it makes is kept for a cold open of its own process; `5` is the library such a run reads.
      */
     @JvmStatic
     fun main(args: Array<String>) {
@@ -30,11 +31,18 @@ object CapacityDesktopChild {
         val run = args[1].toInt()
         val heapMiB = args[2].toLong()
         val allowanceMiB = args.getOrNull(3)?.toLong() ?: DEFAULT_MERGE_ALLOWANCE_BYTES / MIB_BYTES
-        val scratch = Files.createTempDirectory("renkan-capacity").also { it.toFile().deleteOnExit() }
+        val keep = args.getOrNull(4)?.toBoolean() ?: false
+        val scratch = Files.createTempDirectory(SCRATCH_PREFIX).also { it.toFile().deleteOnExit() }
         try {
             val available = productionAvailableBytes(heapMiB)
             val documents = PathDocuments()
             val localChapters = LocalChapterFolder { folder -> PathDocuments.describe(folder) }
+            val database = when {
+                args.getOrNull(5) != null -> Path.of(checkNotNull(args.getOrNull(5)))
+                keep -> keptDatabase()
+                else -> scratch.resolve(DATABASE)
+            }
+            database.toAbsolutePath().parent?.let { Files.createDirectories(it) }
             fun config(of: Scenario) = CapacityConfig(
                 scenario = of,
                 shape = shape,
@@ -44,38 +52,29 @@ object CapacityDesktopChild {
                 heapClassMiB = heapMiB,
                 productionAvailableBytes = available,
                 mergeAllowanceBytes = allowanceMiB * MIB_BYTES,
-                databasePath = scratch.resolve("library.db"),
-                workDir = scratch.resolve("work"),
+                databasePath = database,
+                workDir = scratch.resolve(WORK),
                 capChapters = if (of == Scenario.OverCap) chapters - 1 else null,
             )
-            // A cold open measures a library that a restore of the same run made.
-            val result = runBlocking {
-                if (scenario == Scenario.Cold) {
-                    runCapacity(config(Scenario.Restore), DesktopProbe(), documents, localChapters)
-                    runCapacity(config(Scenario.Cold), DesktopProbe(), documents, localChapters)
-                } else {
-                    runCapacity(config(scenario), DesktopProbe(), documents, localChapters)
-                }
-            }
+            val result = runBlocking { runCapacity(config(scenario), DesktopProbe(), documents, localChapters) }
             println(PREFIX + result.toJsonLine())
         } finally {
             scratch.toFile().deleteRecursively()
         }
     }
 
-    /** The scenarios that a run without arguments measures, in order. */
-    val ALL = buildList {
-        for (chapters in listOf(1_000, 20_000, 200_000)) {
-            for (entry in listOf(
-                "restore:Uniform", "restore:Skew", "restore:LargestTitle", "restore:WideText",
-                "merge:Uniform", "mergeMeasured:Uniform", "mergeMeasured:Skew", "rollback:Uniform", "cold:Uniform",
-            )) {
-                add("$entry:$chapters")
-            }
-        }
-        add("noCapacity:Uniform:1000")
-        add("overCap:Uniform:${CAPACITY_CHAPTER_CAP + 1}")
-    }
+    /** Where a run that a cold open reads keeps its library, which outlives the process that made it. */
+    fun keptDatabase(): Path = keptDirectory().resolve(DATABASE)
+
+    /** The folder a kept library lives in, which a later run removes if an earlier one was killed. */
+    fun keptDirectory(): Path = Path.of(System.getProperty("java.io.tmpdir"), KEPT_PREFIX)
+
+    /** The prefix of a run's own scratch folder, which a later run removes if an earlier one was killed. */
+    const val SCRATCH_PREFIX = "renkan-capacity-"
+
+    private const val KEPT_PREFIX = "renkan-capacity-kept"
+    private const val DATABASE = "library.db"
+    private const val WORK = "work"
 
     /** Where the lines go when nothing else is asked for, from the shared module's own directory. */
     fun defaultOutput(projectDir: Path): Path = projectDir.resolve("build").resolve("capacity").resolve("desktop")

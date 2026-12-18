@@ -6,7 +6,7 @@
 #
 #   AVD       the virtual device to boot when none is attached (default renkan_m23b)
 #   RUNS      how many times each entry runs (default 5)
-#   ENTRIES   a space separated list of scenario:Shape:chapters (default the whole matrix)
+#   ENTRIES   a space separated list of scenario:Shape:chapters (default the entries of matrix.txt)
 #   HEAPS     the heap classes to measure, in MiB (default the device's memory class and 128)
 #   OUT       where the results and the device report go (default shared/build/capacity/emulator)
 #
@@ -29,7 +29,9 @@ KEPT=capacity/kept/library.db
 root=$(cd "$(dirname "$0")/../.." && pwd)
 OUT="$root/$OUT"
 APK="$root/$APK"
+MATRIX="$root/tools/capacity/matrix.txt"
 RESULTS="$OUT/results.jsonl"
+STOPPED=0
 mkdir -p "$OUT"
 
 die() {
@@ -40,29 +42,39 @@ die() {
 [ -x "$ADB" ] || die "No adb at $ADB. Set ANDROID_HOME to the Android SDK."
 [ -f "$APK" ] || die "No test APK at $APK. Run ./gradlew :shared:assembleAndroidDeviceTest first."
 
-# The whole matrix: each shape over the three library sizes, then the two refusals. The over-cap run
-# passes the cap the harness defines by one chapter.
-default_entries() {
-    for chapters in 1000 20000 200000; do
-        for entry in restore:Uniform restore:Skew restore:LargestTitle restore:WideText \
-            merge:Uniform mergeMeasured:Uniform mergeMeasured:Skew rollback:Uniform cold:Uniform; do
-            printf '%s:%s\n' "$entry" "$chapters"
-        done
-    done
-    printf '%s\n' noCapacity:Uniform:1000 overCap:Uniform:1001
+# Every entry of the matrix, which both scripts read: one scenario:Shape:chapters per line, # comments.
+matrix_entries() {
+    [ -f "$MATRIX" ] || die "No matrix at $MATRIX."
+    sed -e 's/#.*//' "$MATRIX" | tr -d '\r' | awk 'NF { printf "%s ", $1 }'
 }
 
-ENTRIES=${ENTRIES:-$(default_entries | tr '\n' ' ')}
+ENTRIES=${ENTRIES:-$(matrix_entries)}
 
 attached() {
     "$ADB" devices | grep -qw device
+}
+
+# Waits for a device to answer, and gives up after two minutes rather than waiting on one that never comes.
+wait_for_device() {
+    "$ADB" wait-for-device >/dev/null 2>&1 &
+    waiter=$!
+    waited=0
+    while kill -0 "$waiter" 2>/dev/null; do
+        if [ "$waited" -ge 120 ]; then
+            kill "$waiter" 2>/dev/null || true
+            die "No device answered within two minutes. See $OUT/emulator.log."
+        fi
+        sleep 2
+        waited=$((waited + 2))
+    done
+    wait "$waiter" || die "The device went away while it was being waited for."
 }
 
 boot() {
     printf 'Booting %s headless, which takes a while.\n' "$AVD"
     "$EMULATOR" -avd "$AVD" -no-window -no-snapshot -no-boot-anim -gpu swiftshader_indirect \
         >"$OUT/emulator.log" 2>&1 &
-    "$ADB" wait-for-device
+    wait_for_device
     waited=0
     while [ "$("$ADB" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" != "1" ]; do
         [ "$waited" -lt 600 ] || die "The emulator did not boot in ten minutes. See $OUT/emulator.log."
@@ -116,6 +128,48 @@ last_result() {
     "$ADB" shell "cat $RESULT_FILE" 2>/dev/null | tr -d '\r' | tail -n 1
 }
 
+# Removes the result file, and fails when it outlives its removal, since a line would then be an earlier run's.
+remove_result() {
+    "$ADB" shell "rm -f $RESULT_FILE" >/dev/null 2>&1 || true
+    if "$ADB" shell "ls $RESULT_FILE" >/dev/null 2>&1; then
+        die "The result file $RESULT_FILE outlived its removal, so a line cannot be told from an earlier run's."
+    fi
+}
+
+# Clears the app's data, which takes its result file with it.
+clear_run() {
+    "$ADB" shell pm clear "$PACKAGE" >/dev/null 2>&1 || true
+    remove_result
+}
+
+# Prints the line the app left when it is the result of this entry at this heap for this run, and fails otherwise.
+matching_result() {
+    line=$(last_result)
+    [ -n "$line" ] || return 1
+    printf '%s' "$line" | python3 -c '
+import json
+import sys
+
+entry, heap, run = sys.argv[1:4]
+parts = entry.split(":")
+expected = {
+    "scenario": parts[0].lower(),
+    "shape": parts[1].lower(),
+    "chapters": int(parts[2]),
+    "heapClassMiB": int(heap),
+    "run": int(run),
+}
+try:
+    found = json.loads(sys.stdin.read())
+except json.JSONDecodeError:
+    sys.exit(1)
+for key, value in expected.items():
+    if str(found.get(key)) != str(value):
+        sys.exit(1)
+print(json.dumps(found))
+' "$1" "$2" "$3"
+}
+
 # One line for a run that left none of its own, in the shape the summariser reads.
 failed_line() {
     python3 - "$@" <<'PY'
@@ -158,6 +212,15 @@ print(json.dumps({
 PY
 }
 
+record_line() {
+    printf '%s\n' "$1" >>"$RESULTS"
+}
+
+record_failed() {
+    printf '%s\n' "$(failed_line "$1" "$2" "$3" "$4")" >>"$RESULTS"
+    printf '  %s\n' "$4"
+}
+
 # Runs one instrumentation process, and ends it past [limit] seconds so that a stuck run costs one line
 # rather than the rest of the matrix. STOPPED says whether it had to be ended.
 instrument() {
@@ -193,17 +256,20 @@ for heap in $HEAPS; do
         run=1
         while [ "$run" -le "$RUNS" ]; do
             printf '%s at %s MiB, run %s of %s\n' "$entry" "$heap" "$run" "$RUNS"
-            "$ADB" shell pm clear "$PACKAGE" >/dev/null 2>&1 || true
+            clear_run
             case $entry in
             cold:*)
-                # The library the cold open reads is kept by a restore first, in a process of its own,
-                # and no run clears the app's data between the two.
+                # The library the cold open reads is kept by a restore in a process of its own, and the line
+                # that restore leaves is a precondition only: the cold run is what is recorded, and its
+                # setup's line is dropped before the cold process writes its own.
                 instrument "$limit" am instrument -w -r -e class "$CLASS" \
                     -e renkan.capacity "restore:${entry#*:}" \
                     -e renkan.capacityRun "$run" \
                     -e renkan.capacityHeap "$heap" \
                     -e renkan.capacityKeep true \
                     "$RUNNER" || true
+                setup=$(matching_result "restore:${entry#*:}" "$heap" "$run") || setup=""
+                remove_result
                 instrument "$limit" am instrument -w -r -e class "$CLASS" \
                     -e renkan.capacity "$entry" \
                     -e renkan.capacityRun "$run" \
@@ -211,6 +277,15 @@ for heap in $HEAPS; do
                     -e renkan.capacityMergeAllowanceMiB "$ALLOWANCE_MIB" \
                     -e renkan.capacityColdFrom "$KEPT" \
                     "$RUNNER" || true
+                if [ -z "$setup" ]; then
+                    record_failed "$entry" "$heap" "$run" "its setup restore failed"
+                elif [ "$STOPPED" = "1" ]; then
+                    record_failed "$entry" "$heap" "$run" "it was stopped after $limit seconds"
+                elif line=$(matching_result "$entry" "$heap" "$run"); then
+                    record_line "$line"
+                else
+                    record_failed "$entry" "$heap" "$run" "it wrote no result for this run"
+                fi
                 ;;
             *)
                 instrument "$limit" am instrument -w -r -e class "$CLASS" \
@@ -219,20 +294,15 @@ for heap in $HEAPS; do
                     -e renkan.capacityHeap "$heap" \
                     -e renkan.capacityMergeAllowanceMiB "$ALLOWANCE_MIB" \
                     "$RUNNER" || true
+                if [ "$STOPPED" = "1" ]; then
+                    record_failed "$entry" "$heap" "$run" "it was stopped after $limit seconds"
+                elif line=$(matching_result "$entry" "$heap" "$run"); then
+                    record_line "$line"
+                else
+                    record_failed "$entry" "$heap" "$run" "it wrote no result for this run"
+                fi
                 ;;
             esac
-            line=$(last_result)
-            if [ -n "$line" ]; then
-                printf '%s\n' "$line" >>"$RESULTS"
-            else
-                if [ "$STOPPED" = "1" ]; then
-                    reason="it was stopped after $limit seconds"
-                else
-                    reason="it wrote no result"
-                fi
-                printf '%s\n' "$(failed_line "$entry" "$heap" "$run" "$reason")" >>"$RESULTS"
-                printf '  %s\n' "$reason"
-            fi
             run=$((run + 1))
         done
     done

@@ -3,7 +3,7 @@
 # each run measured. Each environment variable below is optional.
 #
 #   RUNS      how many times each entry runs (default 5)
-#   ENTRIES   a space separated list of scenario:Shape:chapters (default the whole matrix)
+#   ENTRIES   a space separated list of scenario:Shape:chapters (default the entries of matrix.txt)
 #   HEAPS     the heap classes to measure, in MiB (default "512 1024 2048")
 #   OUT       where the results go (default shared/build/capacity/desktop)
 #
@@ -17,22 +17,20 @@ ALLOWANCE_MIB=${ALLOWANCE_MIB:-64}
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 OUT="$root/$OUT"
+MATRIX="$root/tools/capacity/matrix.txt"
 mkdir -p "$OUT"
 
-# The whole matrix: each shape over the three library sizes, then the two refusals. The over-cap run
-# passes the cap the harness defines by one chapter.
-default_entries() {
-    for chapters in 1000 20000 200000; do
-        for entry in restore:Uniform restore:Skew restore:LargestTitle restore:WideText \
-            merge:Uniform mergeMeasured:Uniform mergeMeasured:Skew rollback:Uniform cold:Uniform; do
-            printf '%s:%s\n' "$entry" "$chapters"
-        done
-    done
-    printf '%s\n' noCapacity:Uniform:1000 overCap:Uniform:1001
+# Every entry of the matrix, which both scripts read: one scenario:Shape:chapters per line, # comments.
+matrix_entries() {
+    [ -f "$MATRIX" ] || {
+        printf 'No matrix at %s\n' "$MATRIX" >&2
+        exit 1
+    }
+    sed -e 's/#.*//' "$MATRIX" | tr -d '\r' | awk 'NF { printf "%s ", $1 }'
 }
 
 if [ -z "${ENTRIES:-}" ]; then
-    ENTRIES=$(default_entries | tr '\n' ' ')
+    ENTRIES=$(matrix_entries)
 fi
 
 # The harness reads one comma separated list and one comma separated heap list.

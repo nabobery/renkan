@@ -7,6 +7,7 @@ import java.nio.file.Path
 import kotlin.io.path.createDirectories
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 
@@ -78,7 +79,29 @@ class CapacityHarnessTest {
         assertEquals(expectedCounts(CapacitySpec(Shape.Uniform, 1_000, 11)), result.expected)
         assertEquals(result.expected, result.found)
         assertEquals(10, result.found.searches)
+        // The stored history is what the file held, and not what its receipt says of it.
+        assertEquals(result.expected.history, result.found.history, "the history the library stores is not the file's")
+        assertTrue(result.expected.history > 0)
+        // Both requests asked for during the write began inside it, before its commit.
+        assertEquals(true, result.checks["saveStartedInWrite"], "the save began outside the write")
+        assertEquals(true, result.checks["listingStartedInWrite"], "the listing began outside the write")
+        assertTrue(result.timings.getValue(TimingNames.CompetingListing) > 0, "the listing waited for nothing")
         assertTrue(!result.toJsonLine().contains(database.parent.toString()), "The result names a path")
+    }
+
+    @Test
+    fun aRefusalTheScenarioDoesNotExpectFailsTheRun() = runBlocking {
+        // A budget too small to preview the file is refused for want of memory, which a restore does not expect.
+        val result = runCapacity(
+            config(Scenario.Restore, directory("unexpected").resolve("library.db"), available = 1L shl 20),
+            DesktopProbe(),
+            documents,
+        )
+        assertFalse(result.passed, "a refusal that no scenario expects passed: ${result.reason}")
+        assertEquals("failed", result.outcome)
+        assertEquals(true, result.checks["noWrite"], "the refused run wrote something")
+        assertTrue(result.reason.orEmpty().contains("NotEnoughMemory"), "the reason does not name the problem: ${result.reason}")
+        assertEquals(null, result.timings[TimingNames.ImportWrite], "a refused run timed a write")
     }
 
     @Test
@@ -98,7 +121,7 @@ class CapacityHarnessTest {
         assertReported(
             result,
             TimingNames.ImportWrite, TimingNames.FirstListing, TimingNames.MixedRescan, TimingNames.ControlRescan,
-            TimingNames.LocalChapters, TimingNames.Reopen, TimingNames.Integrity,
+            TimingNames.ControlSetup, TimingNames.LocalChapters, TimingNames.Reopen, TimingNames.Integrity,
         )
         assertEquals("merged", result.outcome)
         assertEquals(100, result.found.localChapters)
@@ -139,7 +162,28 @@ class CapacityHarnessTest {
         )
         assertReported(result)
         assertEquals("refusedNoMergeRoom", result.outcome)
+        // The library compared the file and refused it, rather than the run predicting the refusal.
+        assertTrue(
+            result.mergeUsage.any { it.phase == "Compare" },
+            "the comparison never reached the library: ${result.mergeUsage.map { it.phase }}",
+        )
+        assertEquals(true, result.checks["noWrite"], "a comparison that refused wrote something")
+        assertEquals(true, result.checks["noRefusalReceipt"], "a comparison that refused left a receipt")
         assertEquals(null, result.timings[TimingNames.MixedRescan], "A refused merge rescanned")
+        assertEquals(null, result.timings[TimingNames.ImportWrite], "A refused merge timed a write")
+    }
+
+    @Test
+    fun aMeasuredMergeThatRunsOutOfMemoryDoesNotPass() = runBlocking {
+        // The class leaves the run a few MiB of a library that takes far more, so the run runs out of it.
+        val result = runCapacity(
+            config(Scenario.MergeMeasured, directory("oom").resolve("library.db"), chapters = 20_000, heapClassMiB = 8),
+            DesktopProbe(),
+            documents,
+            localChapters,
+        )
+        assertEquals("outOfMemory", result.outcome, "${result.reason}; checks ${result.checks}")
+        assertFalse(result.passed, "a run that ran out of memory passed")
     }
 
     @Test

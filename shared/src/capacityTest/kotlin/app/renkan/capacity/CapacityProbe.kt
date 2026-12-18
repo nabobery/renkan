@@ -6,7 +6,7 @@ import java.nio.file.Path
 import java.util.concurrent.locks.LockSupport
 
 /** What the platform can say about memory at one moment. A figure it cannot read is null. */
-data class MemorySample(val javaUsed: Long, val nativeBytes: Long? = null, val pssOrRssBytes: Long? = null)
+data class MemorySample(val javaUsed: Long, val nativeBytes: Long? = null)
 
 /** The heaps a platform tells apps apart by, in MiB, or null for the one it names none of. */
 data class MemoryClasses(val memoryClassMiB: Long? = null, val largeMemoryClassMiB: Long? = null)
@@ -18,7 +18,14 @@ interface Probe {
 
     val memoryClasses: MemoryClasses get() = MemoryClasses()
 
+    /** The heap and the native bytes of the process, which are cheap to read. */
     fun sample(): MemorySample
+
+    /**
+     * The pages the process holds, which needs the kernel and takes far longer than [sample], so the sampler
+     * reads it on a thread of its own. Null where this platform cannot say.
+     */
+    fun pages(): Long? = null
 }
 
 /**
@@ -36,11 +43,19 @@ class Ballast(bytes: Long) {
     init {
         var taken = 0L
         while (taken + BLOCK_BYTES <= bytes) {
-            blocks += try {
+            val block = try {
                 ByteArray(BLOCK_BYTES.toInt())
             } catch (_: OutOfMemoryError) {
                 break
             }
+            // A heap this full may leave no room for the list itself, so what it holds is what was taken.
+            val kept = try {
+                blocks.add(block)
+                true
+            } catch (_: OutOfMemoryError) {
+                false
+            }
+            if (!kept) break
             taken += BLOCK_BYTES
         }
         this.bytes = taken
@@ -66,9 +81,12 @@ data class Peak(
     fun higher(sample: MemorySample) = Peak(
         maxOf(javaBytes, sample.javaUsed),
         higher(nativeBytes, sample.nativeBytes),
-        higher(pssOrRssBytes, sample.pssOrRssBytes),
+        pssOrRssBytes,
         ballastBytes,
     )
+
+    /** The highest of [bytes] and the pages seen so far, which another thread reads. */
+    fun higherPages(bytes: Long?) = if (bytes == null) this else copy(pssOrRssBytes = higher(pssOrRssBytes, bytes))
 
     fun higher(ballast: Long) = copy(ballastBytes = maxOf(ballastBytes, ballast))
 
@@ -101,14 +119,17 @@ data class DiskPeaks(
 internal class DiskSizes(val db: Long, val journal: Long, val wal: Long, val staging: Long)
 
 /**
- * Samples [probe] and the files of the run on its own daemon thread, so that it keeps sampling while the
- * measured work waits, and keeps the highest figure of every phase it was told about.
+ * Samples [probe] and the files of the run on its own daemon threads, so that it keeps sampling while the
+ * measured work waits, and keeps the highest figure of every phase it was told about. The pages a process
+ * holds take far longer to read than its heap does, so a second thread reads them and keeps their peaks.
  */
 class Sampler(private val probe: Probe, private val database: Path, private val staging: Path) {
 
     private val lock = Any()
     private val phasePeaks = HashMap<String, Peak>()
+    private val phasePages = HashMap<String, Long>()
     private var overall = Peak()
+    private var pagesOverall: Long? = null
     private var disk = DiskPeaks(initialDb = size(database, null))
     private var ballast = 0L
 
@@ -119,19 +140,26 @@ class Sampler(private val probe: Probe, private val database: Path, private val 
     @Volatile
     private var running = false
     private var thread: Thread? = null
+    private var pagesThread: Thread? = null
 
     fun start() {
         synchronized(lock) {
             overall = Peak()
+            pagesOverall = null
             phasePeaks.clear()
+            phasePages.clear()
             disk = DiskPeaks(initialDb = size(database, null))
         }
         running = true
-        thread = Thread({ sampleUntilStopped() }, "capacity-sampler").also { sampler ->
+        thread = sampling("capacity-sampler", ::sampleUntilStopped)
+        pagesThread = sampling("capacity-pages", ::readPagesUntilStopped)
+    }
+
+    private fun sampling(name: String, read: () -> Unit): Thread =
+        Thread(read, name).also { sampler ->
             sampler.isDaemon = true
             sampler.start()
         }
-    }
 
     fun at(name: String) {
         phase = name
@@ -140,10 +168,13 @@ class Sampler(private val probe: Probe, private val database: Path, private val 
     /** Stops sampling. Every caller that started the sampler must reach this. */
     fun stop() {
         running = false
-        val sampler = thread ?: return
+        val samplers = listOfNotNull(thread, pagesThread)
         thread = null
-        LockSupport.unpark(sampler)
-        runCatching { sampler.join(5_000) }
+        pagesThread = null
+        for (sampler in samplers) {
+            LockSupport.unpark(sampler)
+            runCatching { sampler.join(5_000) }
+        }
     }
 
     /** Says how much of the heap the run holds above its class, so that every peak carries it. */
@@ -151,8 +182,10 @@ class Sampler(private val probe: Probe, private val database: Path, private val 
 
     fun peaks(): Map<String, Peak> = synchronized(lock) {
         buildMap {
-            put(ALL, overall.higher(ballast))
-            for ((name, peak) in phasePeaks) put(name, peak.higher(ballast))
+            put(ALL, overall.higher(ballast).higherPages(pagesOverall))
+            for (name in phasePeaks.keys + phasePages.keys) {
+                put(name, (phasePeaks[name] ?: Peak()).higher(ballast).higherPages(phasePages[name]))
+            }
         }
     }
 
@@ -170,6 +203,20 @@ class Sampler(private val probe: Probe, private val database: Path, private val 
                 disk = disk.higher(sizes)
             }
             LockSupport.parkNanos(INTERVAL_NANOS)
+        }
+    }
+
+    /** Reads the pages that the process holds, whose reading would otherwise stall the cheap figures. */
+    private fun readPagesUntilStopped() {
+        while (running) {
+            val read = runCatching { probe.pages() }.getOrNull()
+            if (read != null) {
+                synchronized(lock) {
+                    pagesOverall = maxOf(pagesOverall ?: read, read)
+                    phasePages[phase] = maxOf(phasePages[phase] ?: read, read)
+                }
+            }
+            LockSupport.parkNanos(PAGES_INTERVAL_NANOS)
         }
     }
 
@@ -202,5 +249,8 @@ class Sampler(private val probe: Probe, private val database: Path, private val 
         const val START = "start"
 
         private const val INTERVAL_NANOS = 20_000_000L
+
+        /** The pages need the kernel, so they are read far less often than the heap. */
+        private const val PAGES_INTERVAL_NANOS = 250_000_000L
     }
 }

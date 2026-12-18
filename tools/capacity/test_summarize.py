@@ -15,6 +15,47 @@ import summarize
 
 MIB = 1024 * 1024
 
+RESTORE_TIMINGS = {
+    "importWrite": 900,
+    "competingSave": 120,
+    "competingListing": 200,
+    "firstListing": 1000,
+    "bookmarkRelist": 400,
+    "rescan": 800,
+    "reopen": 1200,
+    "integrityCheck": 60,
+    "foreignKeyCheck": 20,
+}
+
+MERGE_TIMINGS = {
+    "importWrite": 900,
+    "firstListing": 1000,
+    "mixedRescan": 900,
+    "localOnlyRescan": 300,
+    "controlSetup": 200,
+    "localChapters": 500,
+    "reopen": 1200,
+    "integrityCheck": 60,
+    "foreignKeyCheck": 20,
+}
+
+COLD_TIMINGS = {"reopen": 1200, "integrityCheck": 60, "foreignKeyCheck": 20}
+
+
+def timings_for(scenario, first_listing, drop=()):
+    """What the scenario records, with [first_listing] and without the figures in [drop]."""
+    if scenario in ("merge", "mergeMeasured"):
+        timings = dict(MERGE_TIMINGS)
+    elif scenario == "cold":
+        timings = dict(COLD_TIMINGS)
+    else:
+        timings = dict(RESTORE_TIMINGS)
+    if first_listing is not None and "firstListing" in timings:
+        timings["firstListing"] = first_listing
+    for name in drop:
+        timings.pop(name, None)
+    return timings
+
 
 def result(
     platform,
@@ -26,8 +67,11 @@ def result(
     native=None,
     heap=512,
     chapters=1000,
+    outcome=None,
+    passed=True,
+    checks=None,
+    drop=(),
 ):
-    timings = {"importWrite": 900, "firstListing": first_listing, "bookmarkRelist": 400, "reopen": 1200}
     peak = {"javaPeak": java_peak, "ballastBytes": ballast, "pssOrRssPeak": java_peak + MIB}
     if native is not None:
         peak["nativePeak"] = native
@@ -38,7 +82,7 @@ def result(
         "productionAvailableBytes": 298 * MIB,
         "availableBytes": 298 * MIB,
         "mergeAllowanceBytes": 64 * MIB,
-        "admissibleUnderCurrentAccounting": True,
+        "admissibleUnderCurrentAccounting": scenario != "mergeMeasured",
         "ballastBytes": ballast,
         "memoryClassMiB": 256,
         "largeMemoryClassMiB": 512,
@@ -47,10 +91,10 @@ def result(
         "chapters": chapters,
         "seed": 1,
         "run": run,
-        "outcome": "merged" if scenario == "merge" else "imported",
-        "passed": True,
-        "reason": None,
-        "timings": timings,
+        "outcome": outcome or ("merged" if scenario.startswith("merge") else "imported"),
+        "passed": passed,
+        "reason": None if passed else "it failed",
+        "timings": timings_for(scenario, first_listing, drop),
         "memory": {"all": peak},
         "disk": {"db": MIB, "journal": 0, "wal": 0, "staging": 0, "dbPlusJournal": MIB},
         "initialDbBytes": 0,
@@ -61,7 +105,7 @@ def result(
         "mergeUsage": [],
         "expected": {},
         "found": {},
-        "checks": {},
+        "checks": checks if checks is not None else {"importWrite": True, "integrity": True},
     }
 
 
@@ -69,6 +113,13 @@ FIXTURE = [
     result("desktop", "restore", run, 3000 if run == 5 else 1000, 400 * MIB, 100 * MIB)
     for run in range(1, 6)
 ] + [result("android", "merge", 1, 1500, 200 * MIB, 0, native=48 * MIB, heap=256)]
+
+
+def gates_of(lines):
+    """The gates of the one group that [lines] hold."""
+    rows = summarize.rows_for(lines)
+    assert len(rows) == 1, rows
+    return rows[0]["gates"]
 
 
 class SummarizeTest(unittest.TestCase):
@@ -131,10 +182,10 @@ class SummarizeTest(unittest.TestCase):
         gates = self.cells(desktop, self.header(desktop, "transaction"), "| 512 | 1000 | restore |")
         self.assertEqual("pass", gates["transaction"])
         self.assertEqual("fail", gates["firstListing"], "one run over the limit fails the gate")
-        self.assertEqual("n.a.", gates["nativeHeadroom"], "native headroom is reported, not gated")
         self.assertEqual("pass", gates["javaHeadroom"])
         self.assertEqual("pass", gates["freeSpace"])
         self.assertEqual("pass", gates["passingRuns"])
+        self.assertEqual("pass", gates["noFailures"])
 
     def test_the_java_headroom_is_measured_above_the_ballast(self):
         desktop = self.sections()["desktop"]
@@ -163,6 +214,44 @@ class SummarizeTest(unittest.TestCase):
             self.assertIn(path, str(failed.exception))
         finally:
             os.unlink(path)
+
+    def test_a_killed_run_fails_the_gates(self):
+        killed = result(
+            "desktop", "restore", 6, 1000, 400 * MIB, 100 * MIB,
+            outcome="processEnded", passed=False, checks={"importWrite": False},
+        )
+        gates = gates_of(FIXTURE[:5] + [killed])
+        self.assertFalse(gates["noFailures"], "a killed run leaves the group clean")
+        self.assertFalse(gates["passingRuns"], "a group with a killed run passed")
+
+    def test_a_group_without_a_failure_holds_the_no_failure_gate(self):
+        self.assertTrue(gates_of(FIXTURE[:5])["noFailures"])
+
+    def test_a_missing_figure_fails_the_gate_it_feeds(self):
+        without = [result("desktop", "restore", run, 1000, 400 * MIB, 100 * MIB, drop=("firstListing",)) for run in range(1, 6)]
+        gates = gates_of(without)
+        self.assertFalse(gates["firstListing"], "a gate held although no run measured its figure")
+        self.assertTrue(gates["transaction"], "the figures that were measured keep their gates")
+
+    def test_a_figure_a_scenario_does_not_measure_is_not_gated(self):
+        cold = [result("desktop", "cold", run, None, 300 * MIB, 100 * MIB) for run in range(1, 6)]
+        gates = gates_of(cold)
+        self.assertIsNone(gates["transaction"], "a cold open was gated on a transaction it never has")
+        self.assertIsNone(gates["firstListing"])
+        self.assertTrue(gates["coldStart"])
+
+    def test_a_repeated_run_index_counts_once(self):
+        runs = [result("desktop", "restore", run, 1000, 400 * MIB, 100 * MIB) for run in (1, 2, 3, 4, 4)]
+        self.assertFalse(gates_of(runs)["passingRuns"], "a repeated run counted as two")
+        five = [result("desktop", "restore", run, 1000, 400 * MIB, 100 * MIB) for run in (1, 2, 3, 4, 5)]
+        self.assertTrue(gates_of(five)["passingRuns"])
+
+    def test_the_native_headroom_is_undefined_until_a_budget_is_set(self):
+        desktop = self.sections()["desktop"]
+        gates = self.cells(desktop, self.header(desktop, "transaction"), "| 512 | 1000 | restore |")
+        self.assertEqual("undefined", gates["nativeHeadroom"], "native headroom claims a verdict without a budget")
+        android = self.sections()["android"]
+        self.assertEqual("undefined", self.cells(android, self.header(android, "transaction"), "| 256 | 1000 | merge |")["nativeHeadroom"])
 
 
 if __name__ == "__main__":

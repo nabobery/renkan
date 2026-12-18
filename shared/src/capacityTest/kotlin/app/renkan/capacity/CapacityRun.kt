@@ -45,6 +45,7 @@ import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
@@ -156,17 +157,22 @@ internal suspend fun runCapacity(
     val report = CapacityReport(config, probe)
     val staging = config.workDir.resolve(STAGING)
     Files.createDirectories(config.workDir)
+    // Every file the run reads is written first, so that generating it is neither sampled nor charged to the
+    // heap the run measures, and the baseline is taken once what it held is given back.
+    val backups = backupsFor(config)
+    System.gc()
     report.freeBytesDb = usableSpace(config.databasePath.toAbsolutePath().parent)
     report.freeBytesStaging = usableSpace(config.workDir)
+    // The sampler is made before the class is taken, since what it holds and the threads it starts need room.
+    val sampler = Sampler(probe, config.databasePath, staging)
     // What the heap has above the class this run models is taken for its whole length, so the figures are that class's.
     val ballast = Ballast(maxOf(0L, Runtime.getRuntime().maxMemory() - config.heapClassMiB * MIB_BYTES))
     report.ballastBytes = ballast.bytes
-    val sampler = Sampler(probe, config.databasePath, staging)
-    sampler.holds(ballast.bytes)
-    sampler.start()
     try {
+        sampler.holds(ballast.bytes)
+        sampler.start()
         withTimeout(config.timeoutMillis + BACKSTOP_MILLIS) {
-            CapacityRun(config, report, sampler, documents, localChapters).measure()
+            CapacityRun(config, report, sampler, documents, localChapters, backups).measure()
         }
     } catch (timedOut: TimeoutCancellationException) {
         report.fail(CapacityResult.OUTCOME_TIMED_OUT, "it took longer than its limit")
@@ -184,6 +190,24 @@ internal suspend fun runCapacity(
         config.workDir.toFile().deleteRecursively()
     }
     return report.build(sampler)
+}
+
+/** Writes the backups that the scenario of [config] reads, and returns them by the name it asks for them. */
+private fun backupsFor(config: CapacityConfig): Map<String, Path> = when (config.scenario) {
+    Scenario.Cold -> emptyMap()
+    Scenario.Merge, Scenario.MergeMeasured -> {
+        val priorSpec = CapacitySpec(config.shape, maxOf(1, config.chapters / 10), config.seed + 1)
+        mapOf(BACKUP to writeBackup(config, config.spec, BACKUP), PRIOR to writeBackup(config, priorSpec, PRIOR))
+    }
+    Scenario.Restore, Scenario.Rollback, Scenario.NoCapacity, Scenario.OverCap ->
+        mapOf(BACKUP to writeBackup(config, config.spec, BACKUP))
+}
+
+/** Writes the whole backup of [spec] beside the run's library, and returns the file. */
+private fun writeBackup(config: CapacityConfig, spec: CapacitySpec, name: String): Path {
+    val file = config.workDir.resolve(name)
+    Files.newOutputStream(file).use { out -> writeCapacityBackup(spec, out) }
+    return file
 }
 
 private const val STAGING = "staging"
@@ -312,6 +336,8 @@ private class CapacityRun(
     private val sampler: Sampler,
     private val documents: LocalDocuments,
     private val localChapters: LocalChapterFolder,
+    /** The backups the scenario reads, written before anything was measured. */
+    private val backups: Map<String, Path>,
 ) {
     private val driver = TimingDriver()
     private val picker = FolderPicker()
@@ -321,16 +347,23 @@ private class CapacityRun(
     private val listing = CompletableDeferred<Long>()
     private var library: LibraryController? = null
     private var controller: RestoreController? = null
+    private var capacity: RecordingCapacity? = null
+
+    /** Whether the preview refused the file, which is recorded with its own reason by then. */
+    private var refusedByPreview = false
+
+    /** When the save and the listing asked for during the import's write were issued, on the writing thread. */
+    @Volatile
+    private var saveStartedNanos = 0L
+
+    @Volatile
+    private var listingStartedNanos = 0L
 
     suspend fun measure() {
         report.acceptable += when (config.scenario) {
             Scenario.Restore, Scenario.Cold -> setOf(CapacityResult.OUTCOME_IMPORTED)
-            Scenario.Merge -> setOf(CapacityResult.OUTCOME_MERGED, CapacityResult.OUTCOME_REFUSED_NO_MERGE_ROOM)
-            Scenario.MergeMeasured -> setOf(
-                CapacityResult.OUTCOME_MERGED,
-                CapacityResult.OUTCOME_REFUSED_NO_MERGE_ROOM,
-                CapacityResult.OUTCOME_OUT_OF_MEMORY,
-            )
+            Scenario.Merge, Scenario.MergeMeasured ->
+                setOf(CapacityResult.OUTCOME_MERGED, CapacityResult.OUTCOME_REFUSED_NO_MERGE_ROOM)
             Scenario.Rollback -> setOf(CapacityResult.OUTCOME_NOT_APPLIED)
             Scenario.NoCapacity, Scenario.OverCap -> setOf(CapacityResult.OUTCOME_REFUSED)
         }
@@ -350,7 +383,6 @@ private class CapacityRun(
     }
 
     private suspend fun restore() {
-        writeBackup(config.spec)
         val library = open()
         val controller = restoreController(library)
         report.expected = expectedCounts(config.spec)
@@ -360,7 +392,8 @@ private class CapacityRun(
         if (imported !is RestoreStatus.Imported) return refused(imported)
         report.outcome = CapacityResult.OUTCOME_IMPORTED
         report.check("importWrite", driver.writeCount == 1)
-        report.check("history", receiptsHistory() == report.expected.history.toLong())
+        // The file's history is compared by the counts of the stored library, and its receipt separately.
+        report.check("historyReceipts", receiptsHistory() == report.expected.history.toLong())
         report.check("searches", receiptsSearches() == report.expected.searches.toLong())
         report.timings[TimingNames.ImportWrite] = driver.writeMillis ?: 0L
         bookmarkRelist(library)
@@ -389,9 +422,8 @@ private class CapacityRun(
     }
 
     private suspend fun merge() {
-        val measured = writeBackup(config.spec)
+        val measured = backups.getValue(BACKUP)
         val priorSpec = CapacitySpec(config.shape, maxOf(1, config.chapters / 10), config.seed + 1)
-        writeBackup(priorSpec, name = PRIOR)
         val first = open()
         val firstController = restoreController(first)
         val earlier = expectedCounts(priorSpec)
@@ -411,21 +443,23 @@ private class CapacityRun(
         val imported = import(first, firstController, name = PRIOR, expected = earlier, searches = earlier.searches > 0)
         report.check("earlier", imported is RestoreStatus.Imported)
         if (imported !is RestoreStatus.Imported) return refused(imported)
+        report.check("earlierReceipts", receipts() == 1L)
         report.check("earlierSearches", receiptsSearches() == earlier.searches.toLong())
         val library = checkNotNull(library)
         val controller = checkNotNull(controller)
         report.timings[TimingNames.LocalChapters] = timed { check("localChapters", bindLocal(library)) }
-        if (comparisonReserve(config.availableBytes) < MIN_MERGE_BYTES) return refusedForRoom()
-        report.check("comparisonFits", true)
         sampler.at("merging")
-        val merged = mergeImport(library, controller, measured, searches = later.searches > 0)
+        // Whether a comparison has room beside the preview is the library's answer and not the run's, so the
+        // window is compared and a refusal is recorded as the library names it, with nothing written.
+        val merged = mergeImport(library, controller, measured, searches = later.searches > 0, priorReceipts = receipts())
         if (merged !is RestoreStatus.Imported) return
         report.outcome = CapacityResult.OUTCOME_MERGED
         report.check("merged", true)
         report.check("searches", receiptsSearches() == report.expected.searches.toLong())
         report.timings[TimingNames.ImportWrite] = driver.writeMillis ?: 0L
         rescan(library, TimingNames.MixedRescan)
-        report.timings[TimingNames.ControlRescan] = timed { controlRescan() }
+        // The control's setup is reported apart, so that the rescan alone is what its gate reads.
+        report.timings[TimingNames.ControlSetup] = controlRescan()
         reopen(library, report.expected)
         report.found = rawCounts()
         report.timings[TimingNames.Integrity] = timed { check("integrity", integrity()) }
@@ -433,7 +467,6 @@ private class CapacityRun(
     }
 
     private suspend fun rollback() {
-        val backup = writeBackup(config.spec)
         val library = open()
         val controller = restoreController(library)
         report.expected = importedCounts(config.spec)
@@ -464,7 +497,6 @@ private class CapacityRun(
     }
 
     private suspend fun refuse(deny: Boolean) {
-        writeBackup(config.spec)
         report.expected = importedCounts(config.spec)
         val library = open()
         val controller = restoreController(library, deny = deny)
@@ -493,14 +525,18 @@ private class CapacityRun(
         { {} },
     ) { path -> LibraryDatabase.open(path, driver) }.also { library = it }
 
-    private fun restoreController(library: LibraryController, deny: Boolean = false): RestoreController = RestoreController(
-        library,
-        staging,
-        config.availableBytes,
-        scope,
-        RecordingCapacity(report, sampler, config, deny),
-        merge = MergePolicy(config.mergeLimits, RecordingMergeCapacity(report, sampler)),
-    ).also { controller = it }
+    private fun restoreController(library: LibraryController, deny: Boolean = false): RestoreController {
+        val recorder = RecordingCapacity(report, sampler, config, deny)
+        capacity = recorder
+        return RestoreController(
+            library,
+            staging,
+            config.availableBytes,
+            scope,
+            recorder,
+            merge = MergePolicy(config.mergeLimits, RecordingMergeCapacity(report, sampler, comparisonReserve(config.availableBytes))),
+        ).also { controller = it }
+    }
 
     private suspend fun awaitReady(library: LibraryController, controller: RestoreController) {
         library.state.first { it.loaded && it.categoriesCurrent }
@@ -521,7 +557,7 @@ private class CapacityRun(
         searches: Boolean = false,
     ): RestoreStatus {
         driver.reset()
-        val window = controller.openWindow { entry -> if (!entry.claim()) null else filePick(config.workDir.resolve(name)) }
+        val window = controller.openWindow { entry -> if (!entry.claim()) null else filePick(backups.getValue(name)) }
         window.choose()
         val shown = window.frame.first { frame -> frame.state is BackupState.Shown || frame.step == RestoreStep.Refused }
         if (shown.state !is BackupState.Shown) {
@@ -541,19 +577,29 @@ private class CapacityRun(
             System.nanoTime()
         }
         if (competing) {
-            val version = library.state.value.listingVersion
             driver.onWriteBegun = {
-                scope.launch {
-                    val at = System.nanoTime()
+                // Both requests are issued here, on the writing thread, before the write goes on, so that what
+                // they wait is the write itself and not the dispatch that would start them after it.
+                val begun = System.nanoTime()
+                saveStartedNanos = begun
+                scope.launch(start = CoroutineStart.UNDISPATCHED) {
                     runCatching { library.createCategory(COMPETING) }
                     runCatching { library.state.first { state -> state.categories.any { it.name == COMPETING } } }
-                    saving.complete((System.nanoTime() - at) / 1_000_000)
+                    saving.complete((System.nanoTime() - begun) / 1_000_000)
                 }
-                scope.launch {
-                    val at = System.nanoTime()
-                    library.retryListing()
-                    runCatching { library.state.first { it.listingVersion != version } }
-                    listing.complete((System.nanoTime() - at) / 1_000_000)
+                // The listing waits for a publication that both follows the version asked at, and comes after
+                // the commit, so that one published earlier in the write cannot end the wait at once.
+                val version = library.state.value.listingVersion
+                listingStartedNanos = System.nanoTime()
+                scope.launch(start = CoroutineStart.UNDISPATCHED) {
+                    runCatching { library.retryListing() }
+                    runCatching {
+                        library.state.first { state ->
+                            state.loaded && state.categoriesCurrent &&
+                                state.listingVersion > version && driver.writeEndNanos != 0L
+                        }
+                    }
+                    listing.complete((System.nanoTime() - listingStartedNanos) / 1_000_000)
                 }
             }
         }
@@ -561,7 +607,12 @@ private class CapacityRun(
         val status = controller.status.first { it.isSettled() }
         if (status is RestoreStatus.Imported && expected != null) {
             val shown = withTimeoutOrNull(config.timeoutMillis) { listed.await() }
-            if (shown == null) listed.cancel() else report.timings[TimingNames.FirstListing] = ((shown - driver.writeEndNanos) / 1_000_000).coerceAtLeast(0L)
+            if (shown == null) {
+                listed.cancel()
+                report.check(TimingNames.FirstListing, false)
+            } else {
+                report.timings[TimingNames.FirstListing] = ((shown - driver.writeEndNanos) / 1_000_000).coerceAtLeast(0L)
+            }
         } else {
             listed.cancel()
         }
@@ -570,25 +621,33 @@ private class CapacityRun(
             withTimeoutOrNull(30_000) { listing.await() }?.let { report.timings[TimingNames.CompetingListing] = it }
             driver.onWriteBegun = {}
             report.check("competing", report.timings.containsKey(TimingNames.CompetingSave) && report.timings.containsKey(TimingNames.CompetingListing))
+            report.check("saveStartedInWrite", startedInWrite(saveStartedNanos))
+            report.check("listingStartedInWrite", startedInWrite(listingStartedNanos))
             dropCompeting(library)
         }
         runCatching { window.current().end() }
         return status
     }
 
+    /** Whether [at] falls inside the import's write, which a request asked for during it has to. */
+    private fun startedInWrite(at: Long): Boolean =
+        driver.writeBeginNanos > 0 && at in driver.writeBeginNanos..driver.writeEndNanos
+
     /**
      * Compares [backup] with the library and imports it. Where nothing is left beside what the preview
      * reserved, the comparison is refused, which is the answer a small heap class gets. With [searches],
-     * the file's saved searches are among the groups agreed to, as a person opting in to them does.
+     * the file's saved searches are among the groups agreed to, as a person opting in to them does. The
+     * receipts of [priorReceipts] are the library's before the comparison, which a refusal leaves as they were.
+     * It returns null when the comparison refused, since the library's status is then still the earlier import's.
      */
     private suspend fun mergeImport(
         library: LibraryController,
         controller: RestoreController,
         backup: Path,
         searches: Boolean,
-    ): RestoreStatus {
+        priorReceipts: Long,
+    ): RestoreStatus? {
         driver.reset()
-        driver.seesMerges = true
         val window = controller.openWindow { entry -> if (!entry.claim()) null else filePick(backup) }
         window.choose()
         val asked = window.frame.first { frame -> frame.merge?.let { it.stage == MergeStage.Asking && it.collections != null } == true }
@@ -602,14 +661,15 @@ private class CapacityRun(
         }
         compared.merge?.problem?.let { problem ->
             runCatching { window.current().end() }
+            // A comparison that refuses writes nothing: no transaction of the library's, and no receipt.
             report.check("noWrite", driver.writeCount == 0)
-            return if (problem == MergeProblem.NotEnoughMemory) {
+            report.check("noRefusalReceipt", receipts() == priorReceipts)
+            if (problem == MergeProblem.NotEnoughMemory) {
                 report.fail(CapacityResult.OUTCOME_REFUSED_NO_MERGE_ROOM, "the preview reserved what a comparison needs")
-                controller.status.value
             } else {
                 report.fail(CapacityResult.OUTCOME_FAILED, "the comparison ended with $problem")
-                controller.status.value
             }
+            return null
         }
         val settled = if (searches) {
             window.actions(compared).merge.change(MergeEdit.Group(PreviewGroup.SavedSearches, true))
@@ -624,9 +684,8 @@ private class CapacityRun(
         }
         window.actions(settled).merge.review()
         val confirm = window.frame.first { it.merge?.step == MergeStep.Confirm }
-        val version = library.state.value.listingVersion
         val listed = scope.async {
-            library.state.first { state -> state.loaded && state.categoriesCurrent && state.listingVersion != version }
+            library.state.first { state -> shows(state, report.expected) }
             System.nanoTime()
         }
         window.actions(confirm).merge.confirm()
@@ -639,7 +698,12 @@ private class CapacityRun(
             controller.status.value
         }
         val shown = if (status is RestoreStatus.Imported) withTimeoutOrNull(config.timeoutMillis) { listed.await() } else null
-        if (shown == null) listed.cancel() else report.timings[TimingNames.FirstListing] = ((shown - driver.writeEndNanos) / 1_000_000).coerceAtLeast(0L)
+        if (shown == null) {
+            listed.cancel()
+            report.check(TimingNames.FirstListing, false)
+        } else {
+            report.timings[TimingNames.FirstListing] = ((shown - driver.writeEndNanos) / 1_000_000).coerceAtLeast(0L)
+        }
         if (status !is RestoreStatus.Imported) {
             report.fail(CapacityResult.OUTCOME_FAILED, "the merge ended as $status")
         }
@@ -685,16 +749,22 @@ private class CapacityRun(
         report.check(name, startedNow)
     }
 
-    /** The same rescan of a library that holds only the local chapters. */
-    private suspend fun controlRescan() {
+    /**
+     * The same rescan of a library that holds only the local chapters. It returns how long setting that
+     * library up took, which is reported apart from the rescan itself.
+     */
+    private suspend fun controlRescan(): Long {
         val path = config.databasePath.toAbsolutePath().resolveSibling("control.db")
         val other = LibraryController(
             path.toString(), documents, picker, NoGrantsKept, scope, LocalChapterIndexer(), {}, null, null, { {} },
         ) { name -> LibraryDatabase.open(name, BundledSQLiteDriver()) }
         try {
-            other.state.first { it.loaded && it.categoriesCurrent }
-            check("controlLocal", bindLocal(other))
+            val setup = timed {
+                other.state.first { it.loaded && it.categoriesCurrent }
+                check("controlLocal", bindLocal(other))
+            }
             rescan(other, TimingNames.ControlRescan)
+            return setup
         } finally {
             withContext(NonCancellable) { withTimeoutOrNull(END_MILLIS) { runCatching { other.close() } } }
             path.toFile().delete()
@@ -740,30 +810,53 @@ private class CapacityRun(
         return listed.size == expected.titles && listed.sumOf { it.chapters.size } == expected.chapters
     }
 
-    private suspend fun refusedBy(controller: RestoreController, frame: RestoreFrame): RestoreStatus {
-        report.acceptable += CapacityResult.OUTCOME_REFUSED_BY_PREVIEW_LIMITS
-        report.acceptable += CapacityResult.OUTCOME_REFUSED
+    /**
+     * Records the preview's refusal of the file. Only the refusal that the scenario expects of that reason is
+     * accepted; any other one is a failure, with its reason kept.
+     */
+    private fun refusedBy(controller: RestoreController, frame: RestoreFrame): RestoreStatus {
+        refusedByPreview = true
         val problem = (frame.state as? BackupState.Idle)?.problem
-        report.fail(
-            if (problem == PreviewProblem.TooLarge) CapacityResult.OUTCOME_REFUSED_BY_PREVIEW_LIMITS else CapacityResult.OUTCOME_REFUSED,
-            problem?.name ?: "it was refused",
-        )
+        val expected = expectedRefusal(problem)
+        if (expected == null) {
+            report.fail(CapacityResult.OUTCOME_FAILED, "the preview was refused with ${problem ?: frame.step}")
+        } else {
+            report.acceptable += expected
+            report.fail(expected, problem?.name ?: "it was refused")
+        }
         report.check("refused", true)
         report.check("noWrite", driver.writeCount == 0)
         return controller.status.value
     }
 
-    private fun refused(status: RestoreStatus) {
-        report.acceptable += CapacityResult.OUTCOME_REFUSED_BY_PREVIEW_LIMITS
-        report.acceptable += CapacityResult.OUTCOME_REFUSED
-        report.fail(CapacityResult.OUTCOME_REFUSED, "the import was refused")
-        report.check("refused", status != RestoreStatus.NotApplied)
+    /**
+     * The refusal that the scenario expects for [problem], which is the only one it accepts, or null when it
+     * expects none. Each one is asserted by what the capacity was asked and answered.
+     */
+    private fun expectedRefusal(problem: PreviewProblem?): String? = when (config.scenario) {
+        // A small class reads less of a file than it holds, and the preview says so before the write.
+        Scenario.Restore, Scenario.Cold ->
+            CapacityResult.OUTCOME_REFUSED_BY_PREVIEW_LIMITS.takeIf { problem == PreviewProblem.TooLarge }
+        Scenario.NoCapacity ->
+            CapacityResult.OUTCOME_REFUSED.takeIf { problem == PreviewProblem.NotEnoughMemory && capacity?.declinedEveryAsk == true }
+        Scenario.OverCap ->
+            CapacityResult.OUTCOME_REFUSED.takeIf { problem == PreviewProblem.NotEnoughMemory && capacity?.declinedPastCap == true }
+        else -> null
     }
 
-    /** Nothing is left beside what the preview reserved, which is the answer a small class gets. */
-    private fun refusedForRoom() {
-        report.acceptable += CapacityResult.OUTCOME_REFUSED_NO_MERGE_ROOM
-        report.fail(CapacityResult.OUTCOME_REFUSED_NO_MERGE_ROOM, "the comparison does not fit beside the preview")
+    /**
+     * Records an import that ended without importing. No scenario of a first import expects one: a refusal
+     * belongs before the write, so one here has written already. A refusal the preview made is recorded
+     * already, with its own reason.
+     */
+    private fun refused(status: RestoreStatus) {
+        report.check("noWrite", driver.writeCount == 0)
+        if (refusedByPreview) return
+        val why = when (status) {
+            is RestoreStatus.NotMerged -> "the library turned it down: ${status.reason}"
+            else -> "the import ended as ${status::class.simpleName}"
+        }
+        report.fail(CapacityResult.OUTCOME_FAILED, why)
     }
 
     private fun RestoreStatus.isSettled(): Boolean =
@@ -771,12 +864,6 @@ private class CapacityRun(
 
     /** What is compared is settled once the preview belongs to the choices that are shown. */
     private fun MergeFrame.isSettled(): Boolean = preview?.let { it.revision == choices.revision } == true
-
-    private fun writeBackup(spec: CapacitySpec, name: String = BACKUP): Path {
-        val file = config.workDir.resolve(name)
-        Files.newOutputStream(file).use { out -> writeCapacityBackup(spec, out) }
-        return file
-    }
 
     private fun filePick(file: Path) = object : PickedBackup {
         override suspend fun <T> read(block: suspend (InputStream, Long?) -> T): T =
@@ -810,7 +897,8 @@ private class CapacityRun(
     private fun rawCounts(): ExpectedCounts = ExpectedCounts(
         titles = rawCount("SELECT count(*) FROM series").toInt(),
         chapters = rawCount("SELECT count(*) FROM chapter").toInt(),
-        history = receiptsHistory().toInt(),
+        // The generator writes a last-read time and no duration, so the history it stores is the rows with a time.
+        history = rawCount("SELECT count(*) FROM imported_chapter WHERE read_at IS NOT NULL").toInt(),
         categories = rawCount("SELECT count(*) FROM category").toInt(),
         assignments = rawCount("SELECT count(*) FROM edition_category").toInt(),
         searches = rawCount("SELECT count(*) FROM imported_saved_search").toInt(),
@@ -849,7 +937,24 @@ private class RecordingCapacity(
     private val deny: Boolean,
 ) : RestoreCapacity {
 
+    @Volatile
+    var asked = 0
+        private set
+
+    @Volatile
+    var declined = 0
+        private set
+
+    /** Whether every ask returned null, which is what a library without capacity answers. */
+    val declinedEveryAsk: Boolean get() = asked > 0 && declined == asked
+
+    /** Whether an ask saw more chapters than the cap admits, and was declined for it. */
+    @Volatile
+    var declinedPastCap = false
+        private set
+
     override suspend fun admit(target: RestoreTarget, usage: RestoreUsage): RestoreSpace? {
+        asked++
         sampler.at("restore.${usage.phase.name}")
         report.restoreUsage += RestoreUsageRow(
             phase = usage.phase.name,
@@ -872,9 +977,16 @@ private class RecordingCapacity(
             projectedCharacters = usage.projectedCharacters,
             largestTitleCharacters = usage.largestTitleCharacters,
         )
-        if (deny) return null
+        if (deny) {
+            declined++
+            return null
+        }
         val cap = config.capChapters
-        if (cap != null && usage.chapters > cap.toLong()) return null
+        if (cap != null && usage.chapters > cap.toLong()) {
+            declined++
+            declinedPastCap = true
+            return null
+        }
         return space()
     }
 
@@ -887,8 +999,16 @@ private class RecordingCapacity(
     }
 }
 
-/** Records every ask of the merge capacity, and admits the comparison's half of what the preview left. */
-private class RecordingMergeCapacity(private val report: CapacityReport, private val sampler: Sampler) : MergeCapacity {
+/**
+ * Records every ask of the merge capacity, and admits the comparison's half of what the preview left. A
+ * budget that leaves the comparison less than it takes at least is declined, as production accounting
+ * declines one, so the refusal that a small class gets is the library's answer and not the run's.
+ */
+private class RecordingMergeCapacity(
+    private val report: CapacityReport,
+    private val sampler: Sampler,
+    private val reserve: Long,
+) : MergeCapacity {
 
     override suspend fun admit(target: RestoreTarget, usage: MergeUsage): Long? {
         sampler.at("merge.${usage.phase.name}")
@@ -905,6 +1025,8 @@ private class RecordingMergeCapacity(private val report: CapacityReport, private
             maxTitleBytes = usage.limits.maxTitleBytes,
             maxKeptBytes = usage.limits.maxKeptBytes,
         )
+        // Nothing is left beside what the preview reserved, so the comparison cannot be held at all.
+        if (reserve < MIN_MERGE_BYTES) return null
         // The least the policy allows, which leaves the rest of the budget to what it measures.
         return usage.limits.maxKeptBytes + usage.limits.maxTitleBytes
     }

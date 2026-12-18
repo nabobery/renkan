@@ -6,19 +6,16 @@ import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 
 /**
- * Wraps the bundled driver and times the one transaction that writes an import. A restore's write begins
- * with the first row of its collection; a merge's begins with the look for its receipt, since it needn't
- * add a collection. The transaction ends when its commit returns.
+ * Wraps the bundled driver and times the one transaction that writes an import. It begins with the write
+ * transaction's `BEGIN IMMEDIATE`, for a restore and for a merge alike, and ends when its commit returns.
+ * Only the first of the run's immediate transactions is the import's, so a save asked for during its write
+ * and a category removed after it are not counted as one.
  */
 class TimingDriver : SQLiteDriver {
 
     /** Runs once, inside the import's write transaction, after it has begun. */
     @Volatile
     var onWriteBegun: () -> Unit = {}
-
-    /** Counts a merge as a write. */
-    @Volatile
-    var seesMerges = false
 
     /** Keeps the file as large as it was at the first series, so that the write fails as a full disk does. */
     @Volatile
@@ -47,6 +44,9 @@ class TimingDriver : SQLiteDriver {
     /** How long the import's write transaction took, or null when there was none. */
     val writeMillis: Long? get() = endedNanos.takeIf { it > begunNanos }?.let { (it - begunNanos) / 1_000_000 }
 
+    /** When the write's transaction began, and when its commit returned, or 0 before each happened. */
+    val writeBeginNanos: Long get() = begunNanos
+
     val writeEndNanos: Long get() = endedNanos
 
     private var writing = false
@@ -70,8 +70,7 @@ class TimingDriver : SQLiteDriver {
                 if (sql.startsWith("BEGIN")) {
                     isImmediate = sql == "BEGIN IMMEDIATE"
                 }
-                if (isImmediate && !writing && sql.startsWith("INSERT INTO import_collection")) begin()
-                if (seesMerges && isImmediate && !writing && sql.contains("FROM import_receipt r")) begin()
+                if (isImmediate && !writing && writeCount == 0) begin()
                 if (writing && !capped && capPagesAfterFirstSeriesInsert && sql.startsWith("INSERT INTO series ")) applyCap(db)
                 if (sql == "ROLLBACK" && writing) {
                     writing = false

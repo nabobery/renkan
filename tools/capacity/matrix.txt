@@ -1,0 +1,38 @@
+# What the capacity scripts measure, one scenario:Shape:chapters entry per line. Both scripts read it.
+# Each shape over the three library sizes.
+restore:Uniform:1000
+restore:Skew:1000
+restore:LargestTitle:1000
+restore:WideText:1000
+merge:Uniform:1000
+mergeMeasured:Uniform:1000
+mergeMeasured:Skew:1000
+mergeMeasured:LargestTitle:1000
+mergeMeasured:WideText:1000
+rollback:Uniform:1000
+cold:Uniform:1000
+restore:Uniform:20000
+restore:Skew:20000
+restore:LargestTitle:20000
+restore:WideText:20000
+merge:Uniform:20000
+mergeMeasured:Uniform:20000
+mergeMeasured:Skew:20000
+mergeMeasured:LargestTitle:20000
+mergeMeasured:WideText:20000
+rollback:Uniform:20000
+cold:Uniform:20000
+restore:Uniform:200000
+restore:Skew:200000
+restore:LargestTitle:200000
+restore:WideText:200000
+merge:Uniform:200000
+mergeMeasured:Uniform:200000
+mergeMeasured:Skew:200000
+mergeMeasured:LargestTitle:200000
+mergeMeasured:WideText:200000
+rollback:Uniform:200000
+cold:Uniform:200000
+# The two refusals, once each. The over-cap run passes the harness's chapter cap by one chapter.
+noCapacity:Uniform:1000
+overCap:Uniform:1001
