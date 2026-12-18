@@ -114,6 +114,7 @@ On Android and desktop, **Check a backup** shows what a backup from Mihon, Komik
 - Choose which groups to include to see what an import would take and what it would leave out, with the reasons. Groups without a checkbox can't be imported yet.
 - Titles that were hidden in the other app, or may have been, are only counted. So are titles that can't be imported.
 - Categories are compared with your library by name. Titles aren't.
+- Saved searches show only counts and start unchecked, because they may contain private text. Stored searches stay inactive and can't yet be viewed or used.
 - Renkan refuses a file whose size changed while it was copied. If a file has no checksum, Renkan says so, because it can't tell whether the file was already incomplete.
 - The size of backup that fits depends on the memory Android gives the app.
 
