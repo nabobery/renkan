@@ -181,7 +181,7 @@ class LinkedFilesTest {
         rawExecute(
             path,
             "INSERT INTO source_instance (id, package_name, source_id, profile_id, repository_address, signer, language) " +
-                "VALUES ('i1', 'app.one', 7, 'default', 'https://one.example/index.pb', '${\"ab\".repeat(32)}', 'en')",
+                "VALUES ('i1', 'app.one', 7, 'default', 'https://one.example/index.pb', '${"ab".repeat(32)}', 'en')",
             "INSERT INTO remote_edition VALUES ('e-kept', 'i1', '/kept', NULL, 0, 0, 1)",
         )
         val before = snapshot(path)

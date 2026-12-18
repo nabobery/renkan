@@ -348,7 +348,7 @@ class LinkFilesTest {
         controller.close()
 
         assertEquals("Renkan couldn't read “Broken.cbz”.", refused.notice)
-        assertEquals(emptyList(), grants.held)
+        assertTrue(grants.held.isEmpty())
         assertEquals(listOf("grant-1"), grants.released)
         assertEquals(before, snapshot())
         assertTrue(withLibrary(databasePath) { db -> db.read { it.manifestRevisions(seeded.chapterIds.first()) } }.isEmpty())
