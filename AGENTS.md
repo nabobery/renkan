@@ -17,6 +17,8 @@ Renkan is an offline-first manga reader built with Kotlin Multiplatform and Comp
 | `shared/src/jvmTest` | Desktop I/O, process-death, `LibraryController`, `ReaderSession`, and Compose UI tests | Runs on desktop JVM. |
 | `shared/src/androidHostTest` | Tests of the Android request broker against a local server | Runs on the Android host. |
 | `shared/src/androidDeviceTest` | Tests of the isolated process, sign-in page, Keystore and WebP decoding | Needs a device or emulator; see [the build guide](docs/building.md). |
+| `shared/src/capacityTest` | The restore and merge capacity harness, which the desktop JVM and a device both compile through `srcDir` | Test-only and free of platform APIs; it measures only when it is asked to. |
+| `tools/capacity` | Host scripts that measure the capacity harness on an emulator and on the desktop, and summarise what they kept | Measure only when asked; everything they write stays under `build/`. |
 | `androidApp` | Android launcher, SAF picker and grants, `AndroidManifest.xml` | Thin launcher and OS grants only. Keep `allowBackup="false"`. |
 | `desktopApp` | Desktop launcher, AWT and Swing pickers, DMG and MSI packaging | Thin launcher and window wiring only. |
 | `iosApp` | Xcode project and SwiftUI wrapper linking the static `Shared` framework | Thin Apple shell only. |

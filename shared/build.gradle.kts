@@ -66,6 +66,12 @@ kotlin {
         jvmTest.get().dependsOn(jvmAndAndroidTest)
         getByName("androidHostTest").dependsOn(jvmAndAndroidTest)
 
+        // The restore and merge capacity harness, which the desktop JVM and a device both run. It goes in
+        // by directory rather than by a source set that depends on one of these, so that neither inherits it.
+        val capacityTest = "src/capacityTest/kotlin"
+        jvmTest.get().kotlin.srcDir(capacityTest)
+        getByName("androidDeviceTest").kotlin.srcDir(capacityTest)
+
         commonMain.dependencies {
             api(libs.compose.runtime)
             implementation(libs.compose.foundation)
@@ -119,6 +125,20 @@ if (backupReplay.isNotEmpty()) {
     tasks.withType<Test>().configureEach {
         backupReplay.forEach { (property, path) -> systemProperty(property, path) }
         // The files are read by path and checked by the test, so an earlier result never stands in for a replay.
+        outputs.upToDateWhen { false }
+        outputs.cacheIf { false }
+    }
+}
+
+// Capacity runs measure a restore or a merge on a generated library, so they happen only when asked for and
+// never stand in for an earlier measurement.
+providers.gradleProperty("renkan.capacity").orNull?.let { capacity ->
+    tasks.withType<Test>().configureEach {
+        systemProperty("renkan.capacity", capacity)
+        listOf("renkan.capacityRuns", "renkan.capacityHeaps", "renkan.capacityOut", "renkan.capacityMergeAllowanceMiB")
+            .forEach { property ->
+                providers.gradleProperty(property).orNull?.let { value -> systemProperty(property, value) }
+            }
         outputs.upToDateWhen { false }
         outputs.cacheIf { false }
     }
