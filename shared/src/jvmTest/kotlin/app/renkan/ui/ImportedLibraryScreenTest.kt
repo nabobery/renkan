@@ -19,6 +19,7 @@ import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.v2.runComposeUiTest
 import app.renkan.library.LibraryController
 import app.renkan.library.LibraryEdition
+import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.EditionId
@@ -43,6 +44,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import java.nio.file.Files
@@ -138,6 +141,37 @@ class ImportedLibraryScreenTest {
                 waitUntil(timeoutMillis = 5000) { onAllNodesWithText("Nothing here.").fetchSemanticsNodes().isNotEmpty() }
                 onAllNodesWithText("Outside", useUnmergedTree = true).assertCountEquals(0)
                 onAllNodesWithText("Bookmarked", substring = true, useUnmergedTree = true).assertCountEquals(0)
+            }
+        }
+    }
+
+    @Test
+    fun outsideClosesWhileAPrivacyEditIsLoading() = libraryTest { path ->
+        val title = ImportFixture.hiddenNonmember.copy(categories = setOf(0), mustStayHidden = false, shownTitle = "Outside")
+        val counts = mapOf(
+            ImportRecord.Nonmember to 1, ImportRecord.Chapter to 1, ImportRecord.Reading to 1,
+            ImportRecord.Category to 1, ImportRecord.Assignment to 1,
+        ).mapValues { mapOf(ImportOutcome.Stored to it.value) }
+        withLibrary(path) { db ->
+            val restore = ImportFixture.restore(listOf(title), counts, listOf(ImportFixture.open))
+            db.write { it.imports.restoreFresh(ImportFixture.attempt(), restore, ImportFixture.at) }
+        }
+        withController(path) { library ->
+            val read = withTimeout(10_000) { library.state.first { it.categoriesCurrent && it.outside.visible == 1 } }
+            val shown = MutableStateFlow(read)
+            val window = object : LocalLibrary by library {
+                override val state: StateFlow<LibraryState> = shown
+            }
+            runComposeUiTest {
+                setContent { RenkanApp(library = window, darkTheme = false) }
+                onNodeWithText("Outside the library (1 visible, 0 hidden)").performScrollTo().performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Close").fetchSemanticsNodes().isNotEmpty() }
+                shown.value = read.copy(categoriesCurrent = false, updatingPrivacy = true, listingVersion = read.listingVersion + 1)
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Loading…").fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithText("Close").performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Loading…").fetchSemanticsNodes().isEmpty() }
+                onAllNodesWithText("Outside the library", useUnmergedTree = true).assertCountEquals(0)
+                onAllNodesWithText("Close").assertCountEquals(0)
             }
         }
     }

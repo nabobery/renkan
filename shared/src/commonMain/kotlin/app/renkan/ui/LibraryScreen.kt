@@ -258,7 +258,7 @@ fun LibraryScreen(
         } else {
             val actions = key(open) { dialogActions(library, listed.listingVersion) }
             LibraryDialogs(open, state, if (open == LibraryDialog.Outside) library else actions, shownFilter) { next ->
-                if (actions.current()) dialog = next
+                if (open == LibraryDialog.Outside || actions.current()) dialog = next
             }
         }
     }

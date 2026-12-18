@@ -23,6 +23,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
@@ -65,11 +66,20 @@ internal class RestoreFixture(val path: String, val driver: RestoreDriver = Rest
         controller.status.first { it !is RestoreStatus.Loading }
     }
 
-    suspend fun end() {
-        controller.end()
-        assertEquals(0L, controller.reservedBytes)
-        library.close()
+    /** Ends the controller and always closes the library and cancels [scope], even after a timeout, keeping the first failure. */
+    suspend fun end() = withContext(NonCancellable) {
+        val reserved = runCatching {
+            controller.end()
+            controller.reservedBytes
+        }
+        val closed = runCatching { library.close() }
         scope.cancel()
+        reserved.exceptionOrNull()?.let { failure ->
+            closed.exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
+        }
+        closed.getOrThrow()
+        assertEquals(0L, reserved.getOrThrow())
     }
 
     fun window(bytes: ByteArray, declared: Long? = bytes.size.toLong()) = controller.openWindow { entry ->
@@ -434,6 +444,50 @@ class RestoreControllerTest {
         assertEquals(0L, atRead.await())
         controller.status.first { it is RestoreStatus.Imported }
         assertEquals(1, driver.writes)
+    }
+
+    @Test
+    fun closingWaitsForAnAdmittedRestoreWrite() = fixture {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val gate = library.RestoreListing()
+        val write = scope.async {
+            try {
+                gate.write(library.state.value.listingVersion, probe = {}, promote = { true }) {
+                    entered.complete(Unit)
+                    release.await()
+                    runCatching { library.outsideTitles(null, 0) }
+                }
+            } finally {
+                gate.release()
+            }
+        }
+        entered.await()
+        val closing = library.closeInBackground()
+        try {
+            assertEquals(null, withTimeoutOrNull(500) { closing.join() })
+        } finally {
+            release.complete(Unit)
+        }
+        assertTrue(checkNotNull(write.await()).isSuccess)
+        closing.join()
+    }
+
+    @Test
+    fun aRestoreWriteAfterClosingIsRefused() = fixture {
+        val version = library.state.value.listingVersion
+        library.closeInBackground().join()
+        var promoted = false
+        var applied = false
+        val gate = library.RestoreListing()
+        val written = try {
+            gate.write(version, probe = {}, promote = { promoted = true; true }) { applied = true }
+        } finally {
+            gate.release()
+        }
+        assertEquals(null, written)
+        assertFalse(promoted)
+        assertFalse(applied)
     }
 
     @Test

@@ -664,6 +664,46 @@ class RestoreScreenTest {
     }
 
     @Test
+    fun aFinishingRestoreWithholdsDetailsWithoutOfferingARetry() = backDuringCommit(failedRead = false)
+
+    @Test
+    fun aFailedReadAfterARestoreOffersARetry() = backDuringCommit(failedRead = true)
+
+    private fun backDuringCommit(failedRead: Boolean) = withWindow { f ->
+        val w = f.window(proto { category("Private", 1) { varint(900, 1) } })
+        val entered = CompletableDeferred<Unit>()
+        val release = java.util.concurrent.CountDownLatch(1)
+        f.driver.beforeCommit = {
+            entered.complete(Unit)
+            check(release.await(10, java.util.concurrent.TimeUnit.SECONDS))
+            if (failedRead) f.driver.beforeListing = { throw java.io.IOException() }
+        }
+        try {
+            runComposeUiTest {
+                setContent { RenkanApp(library = f.library, backups = w) }
+                onNodeWithText("Check a backup").performClick()
+                w.choose()
+                runBlocking { withTimeout(10_000) { w.review().confirm() } }
+                waitUntil(timeoutMillis = 10_000) { entered.isCompleted }
+                onNodeWithContentDescription("Back to library").performClick()
+                onAllNodes(hasContentDescription("Back to library")).assertCountEquals(0)
+                assertTrue(w.status.value == RestoreStatus.Finishing)
+                f.library.state.value.let { assertTrue(!it.categoriesCurrent && !it.updatingPrivacy) }
+                onAllNodesWithText("Show hidden categories").assertCountEquals(0)
+                onAllNodesWithText("Library out of date · Try again").assertCountEquals(0)
+                release.countDown()
+                waitUntil(timeoutMillis = 10_000) { w.status.value is RestoreStatus.Imported }
+                waitForIdle()
+                onAllNodesWithText("Library out of date · Try again").assertCountEquals(if (failedRead) 1 else 0)
+                onAllNodesWithText("Show hidden categories").assertCountEquals(if (failedRead) 0 else 1)
+            }
+            assertEquals(1, f.driver.writes)
+        } finally {
+            release.countDown()
+        }
+    }
+
+    @Test
     fun rotatingWhileBackWaitsDoesNotBringTheScreenBack() = withWindow { f ->
         val reading = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()

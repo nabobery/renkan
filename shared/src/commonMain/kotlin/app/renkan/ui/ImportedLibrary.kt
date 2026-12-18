@@ -48,7 +48,7 @@ internal fun ImportedHeader(origin: ImportedOrigin) {
 @Composable
 internal fun OutsideButton(state: LibraryState, library: LocalLibrary, open: () -> Unit) {
     val counts = state.outside
-    if (!state.categoriesCurrent && !state.updatingPrivacy && state.writable && state.listingVersion > 0) {
+    if (!state.categoriesCurrent && !state.updatingPrivacy && !state.updatingRestore && state.writable && state.listingVersion > 0) {
         TextButton(onClick = library::retryListing) { Text("Library out of date · Try again") }
     } else if (counts.visible + counts.hidden > 0) {
         OutlinedButton(onClick = open) { Text("Outside the library (${counts.visible} visible, ${counts.hidden} hidden)") }
@@ -69,7 +69,7 @@ internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: ()
         title = { Text("Outside the library") },
         text = {
             when {
-                state.updatingPrivacy -> Text("Loading…")
+                state.updatingPrivacy || state.updatingRestore -> Text("Loading…")
                 !state.categoriesCurrent -> TextButton(onClick = library::retryListing) { Text("Library out of date · Try again") }
                 category != null && state.categories.none { it.hidden && it.id == category } -> SideEffect {
                     selected = null
