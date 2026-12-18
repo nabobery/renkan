@@ -204,6 +204,9 @@ data class LibraryState(
     val readsSources: Boolean = false,
     val categoriesCurrent: Boolean = false,
     val outside: OutsideCounts = OutsideCounts(),
+
+    /** Whether a file or folder on this device is bound to any chapter, including one shown outside the library. */
+    val hasLocalFiles: Boolean = false,
     val listingVersion: Long = 0,
     val updatingPrivacy: Boolean = false,
     val updatingRestore: Boolean = false,

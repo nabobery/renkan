@@ -106,6 +106,24 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
         }
     }
 
+    /** The library's own row of [editionId], or null when the library has no such edition. */
+    internal fun member(editionId: EditionId): Member? {
+        val names = sourceNames(editionId)
+        return list(
+            """
+            SELECT s.title, e.id, e.series_id, e.name, e.favorite, e.removed_at, i.collection_id, i.source_key, $EDITION_ADDED
+            FROM series s JOIN edition e ON e.series_id = s.id $ORIGIN
+            WHERE e.id = ?
+            """,
+            editionId.value,
+        ) {
+            val record = EditionRecord(
+                EditionId(it.getText(1)), SeriesId(it.getText(2)), it.textOrNull(3), it.getLong(4) == 1L, it.time(5), it.getLong(8) == 1L,
+            )
+            Member(it.getText(0), record, it.origin(6, names))
+        }.singleOrNull()
+    }
+
     fun outsideCounts(): OutsideCounts {
         val counts = list(
             """
@@ -175,7 +193,10 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
                 ORDER BY 2 DESC, 3, 4 DESC LIMIT ?
             )
             SELECT c.id, e.id, s.title, e.name, coalesce(r.name, i.name), c.number, c.translation, b.display_name,
-                h.read_at, $HIDDEN, h.imported, i.chapter_id IS NOT NULL
+                h.read_at, $HIDDEN, h.imported,
+                CASE WHEN i.chapter_id IS NOT NULL AND NOT EXISTS (
+                    SELECT 1 FROM manifest_revision m WHERE m.chapter_id = c.id
+                ) THEN 1 ELSE 0 END
             FROM recent h JOIN chapter c ON c.id = h.chapter_id JOIN edition e ON e.id = c.edition_id
             JOIN series s ON s.id = e.series_id LEFT JOIN remote_chapter r ON r.chapter_id = c.id
             LEFT JOIN imported_chapter i ON i.chapter_id = c.id LEFT JOIN local_file_binding b ON b.chapter_id = c.id

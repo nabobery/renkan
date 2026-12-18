@@ -227,7 +227,7 @@ fun LibraryScreen(
                             .padding(horizontal = 16.dp, vertical = 4.dp),
                     )
                     EmptyLibrary(Modifier.weight(1f)) {
-                        AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup)
+                        AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, rescan = state.hasLocalFiles)
                         OutsideButton(state, library) { dialog = LibraryDialog.Outside }
                         if (visibility != null && state.categories.any { it.hidden }) {
                             HiddenChip(showHidden) { showHidden = it }
@@ -448,6 +448,11 @@ private fun LibraryContent(
     modifier: Modifier = Modifier,
 ) {
     val history = state.historyFor(includeHidden = showHidden)
+    // A hidden category is revealed by the filter that chose it. Another listing, filter or reveal ends
+    // what was agreed here, and crossing the two panes keeps it.
+    val revealed = (filter as? LibraryFilter.Category)?.takeIf { it.chosenHidden }?.id
+    val agreement = remember(library, state.listingVersion, filter, showHidden) { Agreement() }
+    DisposableEffect(agreement) { onDispose { agreement.end() } }
     BoxWithConstraints(modifier) {
         val lines = noticeLines(maxHeight)
         val statusHeight = maxHeight / 3
@@ -464,7 +469,10 @@ private fun LibraryContent(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 4.dp),
             )
-            Panes(state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, Modifier.weight(1f))
+            Panes(
+                state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
+                revealed, agreement, Modifier.weight(1f),
+            )
         }
     }
 }
@@ -483,12 +491,14 @@ private fun Panes(
     onRefresh: ((EditionId) -> Unit)?,
     sources: Map<SourceInstanceId, SourceStanding>,
     onCheckBackup: (() -> Unit)?,
+    revealed: CategoryId?,
+    agreement: Agreement,
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(modifier.fillMaxWidth()) {
         if (maxWidth >= TwoPaneWidth) {
             Row(Modifier.fillMaxSize()) {
-                Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, Modifier.weight(1f).fillMaxHeight())
+                Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, revealed, agreement, Modifier.weight(1f).fillMaxHeight())
                 VerticalDivider()
                 History(history, heading = true, onOpen = library::openChapter, modifier = Modifier.width(HistoryWidth).fillMaxHeight())
             }
@@ -501,7 +511,7 @@ private fun Panes(
                     Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Recently read", maxLines = 1, overflow = TextOverflow.Ellipsis) })
                 }
                 if (tab == 0) {
-                    Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, Modifier.weight(1f))
+                    Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, revealed, agreement, Modifier.weight(1f))
                 } else {
                     History(history, heading = false, onOpen = library::openChapter, modifier = Modifier.weight(1f))
                 }
@@ -522,11 +532,13 @@ private fun Editions(
     onRefresh: ((EditionId) -> Unit)?,
     sources: Map<SourceInstanceId, SourceStanding>,
     onCheckBackup: (() -> Unit)?,
+    revealed: CategoryId?,
+    agreement: Agreement,
     modifier: Modifier = Modifier,
 ) {
     if (state.editions.isEmpty()) {
         EmptyLibrary(modifier) {
-            AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup)
+            AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, rescan = state.hasLocalFiles)
             OutsideButton(state, library) { onDialog(LibraryDialog.Outside) }
             if (state.categories.any { it.hidden }) HiddenChip(showHidden, onShowHidden)
         }
@@ -534,10 +546,6 @@ private fun Editions(
     }
     val idle = state.activity == null && state.writable
     val shown = state.editionsFor(filter)
-    // A hidden category is revealed by the filter that chose it, and another listing ends what was agreed here.
-    val revealed = (filter as? LibraryFilter.Category)?.takeIf { it.chosenHidden }?.id
-    val agreement = remember(library, state.listingVersion) { Agreement() }
-    DisposableEffect(agreement) { onDispose { agreement.end() } }
     LazyColumn(
         modifier = modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
@@ -545,7 +553,7 @@ private fun Editions(
     ) {
         item {
             Box(Modifier.widthIn(max = ContentWidth).fillMaxWidth()) {
-                AddButtons(library, enabled = state.canStartAction, centered = false, onCheckBackup, rescan = state.editions.any { it.importedFrom == null })
+                AddButtons(library, enabled = state.canStartAction, centered = false, onCheckBackup, rescan = state.hasLocalFiles)
             }
         }
         item { OutsideButton(state, library) { onDialog(LibraryDialog.Outside) } }

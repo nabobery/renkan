@@ -40,8 +40,14 @@ interface LibraryReader {
     fun localFileBindings(): List<LocalFileBinding>
     fun localFileBinding(accessReference: String): LocalFileBinding?
 
+    /** Whether any file or folder on this device is bound to a chapter, whether or not its title is listed. */
+    fun hasFileBindings(): Boolean
+
     /** The binding of a chapter's file, or null when the chapter has none. */
     fun chapterBinding(chapterId: ChapterId): LocalFileBinding?
+
+    /** The edition of [chapterId], in the library or outside it, or null when the library has no such chapter. */
+    fun chapterEdition(chapterId: ChapterId): EditionId?
 
     /** What the library remembers of reading [chapterId], with generation 0 and nothing else for an unread chapter. */
     fun readingProgress(chapterId: ChapterId): ReadingProgress

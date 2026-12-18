@@ -449,24 +449,37 @@ class LibraryController internal constructor(
         null
     }
 
-    /** Marks [chapter] read as [LocalLibrary.markRead] says, and does nothing once its edition left the library. */
+    /**
+     * Marks [chapter] read as [LocalLibrary.markRead] says, and does nothing once its edition left the
+     * library. The chapter needs no listing here, so one the Outside window shows is marked too.
+     */
     override fun markRead(chapter: LibraryChapter) {
         val revision = chapter.revision ?: return
-        if (state.value.editionOf(chapter.id) == null) return
-        edit { db -> mark(chapter) { db.write { it.markRead(chapter.id, revision, chapter.generation) } } }
+        edit { db ->
+            mark(chapter) {
+                if (db.read { it.canMark(chapter.id) }) db.write { it.markRead(chapter.id, revision, chapter.generation) } else null
+            }
+        }
     }
 
     /** Starts [chapter] over as [LocalLibrary.markUnread] says, and does nothing once its edition left the library. */
     override fun markUnread(chapter: LibraryChapter) {
         val revision = chapter.revision ?: return
-        if (state.value.editionOf(chapter.id) == null) return
         edit { db ->
             mark(chapter) {
+                if (!db.read { it.canMark(chapter.id) }) return@mark null
                 db.write { it.resetReading(chapter.id, chapter.generation, revision) }
                 "Marked “${chapter.title}” unread."
             }
         }
     }
+
+    /**
+     * Whether [chapterId] can be marked: the library holds its edition and the edition was not removed.
+     * A chapter the Outside window shows has its marks the same way one the library lists has.
+     */
+    private fun LibraryReader.canMark(chapterId: ChapterId): Boolean =
+        chapterEdition(chapterId)?.let { edition(it) }?.removedAt == null
 
     override fun removeEdition(editionId: EditionId) {
         val edition = state.value.editions.firstOrNull { it.id == editionId } ?: return
@@ -1252,6 +1265,7 @@ class LibraryController internal constructor(
         updatingRestore = false,
         history = listed.history,
         outside = listed.outside,
+        hasLocalFiles = listed.hasLocalFiles,
         listingVersion = listingVersion + 1,
     )
 
@@ -1403,6 +1417,7 @@ class LibraryController internal constructor(
         val categories: List<LibraryCategory>,
         val history: List<LibraryHistoryEntry>,
         val outside: OutsideCounts,
+        val hasLocalFiles: Boolean,
     )
 
     /** The library, with the edition [unlisted] while it still is not listed. Other editions never added are left unread. */
@@ -1414,6 +1429,7 @@ class LibraryController internal constructor(
             unlisted = unlisted?.let { unlistedEdition(it) },
             categories = categories().map { LibraryCategory(it.id, it.name, it.hidden) },
             outside = display.outsideCounts(),
+            hasLocalFiles = hasFileBindings(),
             history = recentHistory().map { entry ->
                 val title = entry.fileName?.withoutArchiveExtension()
                     ?: entry.name?.takeUnless { entry.disconnected && it.isBlank() }
@@ -1450,10 +1466,15 @@ class LibraryController internal constructor(
         )
     }
 
-    /** The edition [editionId] from a source, or null while the library lists it. */
+    /**
+     * The edition [editionId] as the library shows it while it is not listed there: one from a source
+     * that was never added or is removed, or one from a backup that shows outside the library. A title
+     * from a backup keeps its imported origin, so it reads with its own chapter names and order.
+     */
     private fun LibraryReader.unlistedEdition(editionId: EditionId): LibraryEdition? {
-        val record = edition(editionId)?.takeIf { !it.added || it.removedAt != null } ?: return null
-        return libraryEdition(display.seriesTitle(record.seriesId), record)
+        val member = display.member(editionId) ?: return null
+        if (member.edition.added && member.edition.removedAt == null) return null
+        return libraryEdition(member.title, member.edition, member.origin)
     }
 
     /**

@@ -88,10 +88,16 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
             it.toLocalFileBinding()
         }.singleOrNull()
 
+    override fun hasFileBindings(): Boolean =
+        list("SELECT 1 FROM local_file_binding LIMIT 1") { true }.isNotEmpty()
+
     override fun chapterBinding(chapterId: ChapterId): LocalFileBinding? =
         list("SELECT $BINDING_COLUMNS FROM local_file_binding WHERE chapter_id = ?", chapterId.value) {
             it.toLocalFileBinding()
         }.singleOrNull()
+
+    override fun chapterEdition(chapterId: ChapterId): EditionId? =
+        list("SELECT edition_id FROM chapter WHERE id = ?", chapterId.value) { EditionId(it.getText(0)) }.singleOrNull()
 
     override fun readingProgress(chapterId: ChapterId): ReadingProgress =
         list(
@@ -312,7 +318,7 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
 
     override fun linkChapter(link: ChapterLink): ChapterImportResult = poisonOnFailure {
         val chapter = link.chapter.copy(pages = link.chapter.pages.toList())
-        val editionId = editionOrNull(link.chapterId) ?: stale("The library has no chapter ${link.chapterId}.")
+        val editionId = chapterEdition(link.chapterId) ?: stale("The library has no chapter ${link.chapterId}.")
         if (!hasImportedOrigin(editionId)) stale("The chapter did not come from a backup.")
         val record = edition(editionId) ?: stale("The library has no edition $editionId.")
         if (record.removedAt != null) stale("The edition was removed.")
@@ -670,12 +676,8 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
             ManifestRevisionId(it.getText(0))
         }.single()
 
-    /** The edition of [chapterId], or null when the library has no such chapter. */
-    private fun editionOrNull(chapterId: ChapterId): EditionId? =
-        list("SELECT edition_id FROM chapter WHERE id = ?", chapterId.value) { EditionId(it.getText(0)) }.singleOrNull()
-
     private fun editionOf(chapterId: ChapterId): EditionId =
-        editionOrNull(chapterId) ?: error("The library has no chapter $chapterId.")
+        chapterEdition(chapterId) ?: error("The library has no chapter $chapterId.")
 
     /** Whether [editionId] came from a backup, whose files and names the library keeps apart. */
     private fun hasImportedOrigin(editionId: EditionId): Boolean =
