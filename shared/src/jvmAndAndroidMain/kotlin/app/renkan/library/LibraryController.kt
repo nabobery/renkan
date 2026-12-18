@@ -928,7 +928,8 @@ class LibraryController internal constructor(
      * could not be opened, does nothing.
      *
      * Admitting the action and registering it as the running one are one step, so closing sees every
-     * action it has to wait for. The action ends with its cleanup however it stops, even when it is
+     * action it has to wait for. Launching under [admission] relies on [scope] dispatching the action
+     * rather than running it in place. The action ends with its cleanup however it stops, even when it is
      * cancelled before it starts or while it waits for an earlier action.
      */
     @OptIn(DelicateCoroutinesApi::class)

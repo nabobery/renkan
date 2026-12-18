@@ -17,6 +17,7 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -98,7 +99,8 @@ class LibraryClosingTest {
                     admitting.await()
                     assertEquals(LibraryActivity.Adding, fixture.library.state.value.activity)
                     closing = Thread({ closingJob.complete(fixture.library.closeInBackground()) }, "closing").apply { isDaemon = true; start() }
-                    // Closing waits for the action it admitted, so it does not reach the connection.
+                    // Closing either waits to be admitted while the action registers, or reached the connection without it.
+                    while (closing?.state != Thread.State.BLOCKED && !closed.isCompleted) delay(5)
                     assertNull(withTimeoutOrNull(500) { closed.await() })
                     admitted.countDown()
                     closingJob.await().join()

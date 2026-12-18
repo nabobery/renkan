@@ -19,7 +19,8 @@ import kotlin.time.Instant
  * The library on this device as the interface shows it, with the actions of a platform that can
  * choose local files. One action runs at a time. An action started while another runs, while a
  * removal or restore is being saved, or while a backup is merged, is ignored, so
- * [LibraryState.canStartAction] says when one can start.
+ * [LibraryState.canStartAction] says when one can start. An action is also ignored while a restore
+ * is being written and once the library began closing, which [LibraryState.canStartAction] doesn't show.
  *
  * Changes that organize the library, such as favorites, categories, bookmarks and read marks, run
  * one after another in the order they were asked for, alongside any running action, and the
