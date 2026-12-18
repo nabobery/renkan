@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
@@ -111,7 +112,10 @@ internal fun BackupScreen(
     val names = remember(comparison, frame?.listingVersion) { mutableStateMapOf<Int, String>() }
     // Only the opaque number of the comparison, so that a recreated screen leaves the focus where the person moved it.
     var focusedComparison by rememberSaveable { mutableStateOf<Long?>(null) }
-    LaunchedEffect(comparison) { if (comparison == null) focusedComparison = null }
+    val listState = rememberLazyListState()
+    LaunchedEffect(comparison != null) {
+        if (comparison == null) focusedComparison = null else if (focusedComparison != comparison) listState.scrollToItem(0)
+    }
     Scaffold(
         modifier = modifier,
         topBar = { key(frame) { RepositoryTopBar("Check a backup", "Back to library", onBack, notice = null, onDismissNotice = {}) } },
@@ -133,6 +137,7 @@ internal fun BackupScreen(
                 }
                 LazyColumn(
                     Modifier.weight(1f).fillMaxWidth(),
+                    state = listState,
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,

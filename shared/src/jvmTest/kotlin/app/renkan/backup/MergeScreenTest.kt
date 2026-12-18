@@ -664,4 +664,25 @@ class MergeScreenTest {
             }
         }
     }
+
+    @Test
+    fun aComparisonThatFinishesInOneFrameStillShowsAndFocusesWhatToInclude() = withWindow { f, _ ->
+        val w = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            find("Collection 1").performClick()
+            find("Yes, from the same library").performClick()
+            find("Yes, from the same device").performClick()
+            find("Compare").assertIsEnabled()
+            // Settle Comparing -> Compared before Compose renders Comparing, so the list starts scrolled to Compare.
+            runOnIdle {
+                w.visit().actions(w.frame.value).merge.compare()
+                runBlocking { withTimeout(10_000) { w.frame.first { it.merge?.let { m -> m.stage == MergeStage.Compared && m.isSettled() } == true } } }
+            }
+            waitForIdle()
+            onNodeWithText("What to include").assertIsFocused()
+        }
+    }
 }
