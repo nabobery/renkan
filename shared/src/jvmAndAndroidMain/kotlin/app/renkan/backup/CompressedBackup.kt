@@ -24,10 +24,12 @@ import kotlinx.coroutines.withContext
  */
 class CompressedBackup(private val limits: BackupLimits = BackupLimits()) {
     suspend fun decode(sourceApp: AndroidBackupApp? = null, open: () -> InputStream): BackupDecoding = withContext(Dispatchers.IO) {
-        open().use { stream ->
-            FileBackupInput(stream, limits.maxCompressedBytes).use { input -> AndroidBackupDecoder(limits).decode(input, sourceApp) }
-        }
+        open().use { stream -> decodeOpened(stream, sourceApp) }
     }
+
+    /** Leaves [stream] open and reads it on the caller's thread. */
+    internal suspend fun decodeOpened(stream: InputStream, sourceApp: AndroidBackupApp?): BackupDecoding =
+        FileBackupInput(stream, limits.maxCompressedBytes).use { input -> AndroidBackupDecoder(limits).decode(input, sourceApp) }
 }
 
 /** Reads one gzip member, or the file itself when it has no gzip signature, through one fixed buffer. */

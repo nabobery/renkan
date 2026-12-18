@@ -17,7 +17,10 @@ data class BackupLimits(
     val maxSeriesBytes: Int = 32 * 1024 * 1024,
     /** UTF-8 bytes of one text. */
     val maxTextBytes: Int = 256 * 1024,
-    /** Messages inside one another, counting the backup itself. */
+    /**
+     * Messages inside one another, counting the backup itself. In an Aidoku backup, objects and lists, of
+     * which it allows at most six however high this is.
+     */
     val maxDepth: Int = 4,
 ) {
     init {
@@ -35,6 +38,23 @@ fun interface BackupInput {
 sealed interface BackupDecoding {
     data class Decoded(val snapshot: ImportSnapshot, val report: MappingReport) : BackupDecoding
 
+    /** Show and apply only what [report] does not exclude. */
+    data class AidokuDecoded(val snapshot: AidokuSnapshot, val report: AidokuReport) : BackupDecoding {
+
+        /**
+         * The library row at [position], or null when it is withheld. Its reading dates are null when the
+         * backup hides them, so use this and not [snapshot] to show or apply the row.
+         */
+        fun visibleMembership(position: Int): AidokuMembership? {
+            val row = requireNotNull(snapshot.library)[position]
+            return when {
+                report.excluded(BackupGroup.Library, position).isNotEmpty() -> null
+                report.readingDates.isNotEmpty() -> row.copy(openedAt = null, readAt = null)
+                else -> row
+            }
+        }
+    }
+
     /**
      * The known apps read some of the fields differently. Decode again with the app the person names.
      * [choices] are the apps this file can be decoded as, so offer no other.
@@ -44,6 +64,11 @@ sealed interface BackupDecoding {
     /** Nothing from a refused backup is usable. */
     data class Refused(val problem: BackupProblem) : BackupDecoding
 }
+
+/** What is wrong with a JSON or property list document, whatever it holds. */
+enum class DocumentFault { Syntax, Structure, Truncated, TrailingData, TooDeep, BadText, BadNumber, BadKey, RepeatedKey }
+
+enum class FieldFault { Missing, WrongType, InvalidValue, TextTooLong }
 
 enum class AppEvidence { KomikkuFields, MihonNextUpdate, SyncFields }
 
@@ -58,7 +83,7 @@ sealed interface BackupProblem {
     data object TrailingData : BackupProblem
     data class InflatedTooLarge(val limit: Long) : BackupProblem
 
-    /** Starts like JSON, as the backups of older apps do. */
+    /** Starts like JSON, but is no Aidoku backup. Old versions of Tachiyomi wrote such files. */
     data object Json : BackupProblem
 
     /** Empty, or without a single field a backup defines. */
@@ -66,6 +91,17 @@ sealed interface BackupProblem {
 
     /** The file holds fields the named app would drop, which could show hidden categories. */
     data object AppContradicted : BackupProblem
+
+    /** Starts like XML or HTML, which no supported app exports. */
+    data object UnsupportedMarkup : BackupProblem
+    data object UnsupportedPropertyListVersion : BackupProblem
+
+    /** Starts like JSON or a property list, and the caller does not read Aidoku backups. The rest was not read. */
+    data object AidokuDisabled : BackupProblem
+    data class MalformedDocument(val fault: DocumentFault) : BackupProblem
+
+    /** A field of an Aidoku backup, named by Aidoku's own names and never by text from the file. */
+    data class InvalidField(val record: String, val field: String, val fault: FieldFault) : BackupProblem
     data class TooManyRecords(val limit: Int) : BackupProblem
     data class TooManySeries(val limit: Int) : BackupProblem
 

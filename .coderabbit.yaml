@@ -32,7 +32,8 @@ reviews:
       bytes, and folders listed by third-party document providers. The checks
       that contain it are ZipPreflight, ChapterSources.kt, ReadBudget,
       EntryNames, ComicInfoXml, PageImageCheck, PngStreamCheck, WebpCheck,
-      ArchiveStaging, ResourceBudget, BackupWireReader and CompressedBackup.
+      ArchiveStaging, ResourceBudget, BackupWireReader, CompressedBackup,
+      JsonCursor, PlistCursor and AidokuBackupDecoder.
       High risk: weakening one of these checks, reading or writing outside
       the selected files and Renkan's private directories, running code that
       Renkan did not ship, adding an Android permission, exported component,
@@ -56,6 +57,8 @@ reviews:
         - files: "docs/adr/0006-reading-progress-generations-and-completion.md"
           applyTo: "shared/src/*/kotlin/app/renkan/reader/**,shared/src/*/kotlin/app/renkan/library/**,shared/src/*/kotlin/app/renkan/ui/**"
         - files: "docs/adr/0016-offline-android-backup-decoding.md"
+          applyTo: "shared/src/*/kotlin/app/renkan/backup/**"
+        - files: "docs/adr/0017-offline-aidoku-backup-decoding.md"
           applyTo: "shared/src/*/kotlin/app/renkan/backup/**"
         - files: "docs/building.md"
           applyTo: "shared/**,androidApp/**,desktopApp/**,iosApp/**,gradle/**,**/*.gradle.kts,.github/workflows/**"
