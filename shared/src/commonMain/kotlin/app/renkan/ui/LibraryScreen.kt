@@ -99,6 +99,7 @@ import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.editionsFor
 import app.renkan.library.historyFor
+import app.renkan.library.isHidden
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
@@ -127,7 +128,9 @@ private sealed interface LibraryDialog {
 
     data class RenameCategory(val categoryId: CategoryId) : LibraryDialog
 
-    data class DeleteCategory(val categoryId: CategoryId) : LibraryDialog
+    data object Outside : LibraryDialog
+
+    data class ChangeCategory(val categoryId: CategoryId, val delete: Boolean) : LibraryDialog
 
     data object Removed : LibraryDialog
 }
@@ -139,7 +142,7 @@ private sealed interface LibraryDialog {
  * A wide window shows the editions beside the chapters read most recently. A narrow one shows them
  * on two tabs. Chips choose which editions are listed: all of them, favorites, or one category.
  * An edition in a hidden category is left out of All, Favorites and the chapters read most recently.
- * Choosing any category it belongs to lists it. Show hidden categories adds the chips of hidden
+ * Imported titles require choosing a hidden category to see them there. Show hidden categories adds the chips of hidden
  * categories and includes their editions among the chapters read most recently.
  *
  * [onRepositories] shows the extension repositories and [onSources] the sources set up with their
@@ -161,6 +164,8 @@ fun LibraryScreen(
     var dialog by remember { mutableStateOf<LibraryDialog?>(null) }
     var filter by rememberSaveable(stateSaver = LibraryFilterSaver) { mutableStateOf<LibraryFilter>(LibraryFilter.All) }
     var showHidden by rememberSaveable { mutableStateOf(false) }
+    val shownFilter = state.shownFilter(filter, showHidden)
+    if (state.categoriesCurrent && shownFilter != filter) SideEffect { filter = shownFilter }
     Scaffold(
         modifier = modifier,
         topBar = {
@@ -207,16 +212,20 @@ fun LibraryScreen(
                     )
                     EmptyLibrary(Modifier.weight(1f)) {
                         AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup)
+                        OutsideButton(state, library) { dialog = LibraryDialog.Outside }
                     }
                 }
             }
             else -> LibraryContent(
                 state = state,
                 library = library,
-                filter = state.shownFilter(filter, showHidden),
+                filter = shownFilter,
                 onFilter = { filter = it },
                 showHidden = showHidden,
-                onShowHidden = { showHidden = it },
+                onShowHidden = { reveal ->
+                    showHidden = reveal
+                    if (!reveal && (filter as? LibraryFilter.Category)?.chosenHidden == true) filter = LibraryFilter.All
+                },
                 onDialog = { dialog = it },
                 onRefresh = onRefresh,
                 sources = sources,
@@ -225,7 +234,7 @@ fun LibraryScreen(
             )
         }
     }
-    if (library != null) dialog?.let { LibraryDialogs(it, state, library) { next -> dialog = next } }
+    if (library != null) dialog?.let { LibraryDialogs(it, state, library, shownFilter) { next -> dialog = next } }
     state.question?.let { QuestionDialog(it) }
 }
 
@@ -235,23 +244,28 @@ private val LibraryFilterSaver = Saver<LibraryFilter, String>(
         when (filter) {
             LibraryFilter.All -> "all"
             LibraryFilter.Favorites -> "favorites"
-            is LibraryFilter.Category -> "category:${filter.id.value}"
+            is LibraryFilter.Category -> if (filter.chosenHidden) "hidden:${filter.id.value}" else "category:${filter.id.value}"
         }
     },
     restore = { saved ->
         when {
             saved == "favorites" -> LibraryFilter.Favorites
+            saved.startsWith("hidden:") -> LibraryFilter.Category(CategoryId(saved.removePrefix("hidden:")), chosenHidden = true)
             saved.startsWith("category:") -> LibraryFilter.Category(CategoryId(saved.removePrefix("category:")))
             else -> LibraryFilter.All
         }
     },
 )
 
-/** [filter], or all editions once its category is gone or hidden again. */
+/** An open category becoming hidden needs a new choice, even when hidden chips are already shown. */
 private fun LibraryState.shownFilter(filter: LibraryFilter, showHidden: Boolean): LibraryFilter {
     if (filter !is LibraryFilter.Category) return filter
-    val category = categories.firstOrNull { it.id == filter.id }
-    return if (category != null && (!category.hidden || showHidden)) filter else LibraryFilter.All
+    val category = categories.firstOrNull { it.id == filter.id } ?: return LibraryFilter.All
+    return when {
+        !category.hidden -> LibraryFilter.Category(category.id)
+        filter.chosenHidden && showHidden -> filter
+        else -> LibraryFilter.All
+    }
 }
 
 /** Asks the decision the running action waits for. */
@@ -483,7 +497,11 @@ private fun Editions(
     modifier: Modifier = Modifier,
 ) {
     if (state.editions.isEmpty()) {
-        EmptyLibrary(modifier) { AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup) }
+        EmptyLibrary(modifier) {
+            AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup)
+            OutsideButton(state, library) { onDialog(LibraryDialog.Outside) }
+            if (state.categories.any { it.hidden }) HiddenChip(showHidden, onShowHidden)
+        }
         return
     }
     val idle = state.activity == null && state.writable
@@ -495,9 +513,10 @@ private fun Editions(
     ) {
         item {
             Box(Modifier.widthIn(max = ContentWidth).fillMaxWidth()) {
-                AddButtons(library, enabled = state.canStartAction, centered = false, onCheckBackup, rescan = true)
+                AddButtons(library, enabled = state.canStartAction, centered = false, onCheckBackup, rescan = state.editions.any { it.importedFrom == null })
             }
         }
+        item { OutsideButton(state, library) { onDialog(LibraryDialog.Outside) } }
         item {
             Filters(state, filter, onFilter, showHidden, onShowHidden, Modifier.padding(top = 16.dp).widthIn(max = ContentWidth).fillMaxWidth())
         }
@@ -550,15 +569,20 @@ private fun Filters(
         FilterChip(selected = filter == LibraryFilter.Favorites, onClick = { onFilter(LibraryFilter.Favorites) }, label = { Text("Favorites") })
         state.categories.filterNot { it.hidden }.forEach { CategoryChip(it, filter, onFilter) }
         if (state.categories.any { it.hidden }) {
-            FilterChip(selected = showHidden, onClick = { onShowHidden(!showHidden) }, label = { Text("Show hidden categories") })
+            HiddenChip(showHidden, onShowHidden)
             if (showHidden) state.categories.filter { it.hidden }.forEach { CategoryChip(it, filter, onFilter) }
         }
     }
 }
 
 @Composable
+private fun HiddenChip(showHidden: Boolean, onShowHidden: (Boolean) -> Unit) {
+    FilterChip(selected = showHidden, onClick = { onShowHidden(!showHidden) }, label = { Text("Show hidden categories") })
+}
+
+@Composable
 private fun CategoryChip(category: LibraryCategory, filter: LibraryFilter, onFilter: (LibraryFilter) -> Unit) {
-    val chosen = LibraryFilter.Category(category.id)
+    val chosen = LibraryFilter.Category(category.id, category.hidden)
     FilterChip(selected = filter == chosen, onClick = { onFilter(chosen) }, label = { Text(category.name) })
 }
 
@@ -602,6 +626,7 @@ private fun EditionHeader(
             edition.editionName?.let {
                 Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
+            edition.importedFrom?.let { ImportedHeader(it) }
             edition.sourceName?.let {
                 Text("From $it", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -660,7 +685,7 @@ private fun LibraryEdition.tags(categories: List<LibraryCategory>): String? {
  * used, and a menu to mark it and bookmark it.
  */
 @Composable
-private fun Chapter(chapter: LibraryChapter, editionLabel: String, canOpen: Boolean, writable: Boolean, canRelink: Boolean, library: LocalLibrary) {
+internal fun Chapter(chapter: LibraryChapter, editionLabel: String, canOpen: Boolean, writable: Boolean, canRelink: Boolean, library: LocalLibrary) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -698,6 +723,16 @@ private fun Chapter(chapter: LibraryChapter, editionLabel: String, canOpen: Bool
             ) { Text("Relink") }
         }
         Menu("More actions for ${chapter.title} in $editionLabel", chapter) { chapter, close ->
+            if (chapter.claim != null) {
+                DropdownMenuItem(
+                    text = { Text("Clear imported reading") },
+                    enabled = writable,
+                    onClick = {
+                        close()
+                        library.clearImportedReading(chapter)
+                    },
+                )
+            }
             if (!chapter.read && chapter.revision != null) {
                 DropdownMenuItem(
                     text = { Text("Mark as read") },
@@ -750,6 +785,8 @@ private class Opened<T>(val subject: T)
 
 /** What stays after these editions were removed. Only editions added from files have any on this device. */
 private fun List<LibraryEdition>.whatIsKept(): String = when {
+    any { it.importedFrom != null } ->
+        "Renkan keeps the chapters and reading data. Imported titles have no pages here. Any local files and source connections stay as they are."
     none { it.fromSource } ->
         "Files stay on this device. Renkan keeps access to them and their reading data, so you can restore these editions."
     all { it.fromSource } -> "Renkan keeps their reading data, so you can restore these editions. Nothing changes at their sources."
@@ -758,6 +795,20 @@ private fun List<LibraryEdition>.whatIsKept(): String = when {
 }
 
 private fun LibraryChapter.detail(): String = when (availability) {
+    ChapterAvailability.Disconnected -> buildList {
+        add("Not connected")
+        number?.takeIf { it.isNotBlank() }?.let { add("Chapter $it") }
+        translation?.takeIf { it.isNotBlank() }?.let { add(it) }
+        if (claim?.isRead == true) add("Read in the other app")
+        claim?.lastPage?.takeIf { it > 0 }?.let {
+            add(if (it == Long.MAX_VALUE) "Page index $it in the other app (from 0)" else "Page ${it + 1} in the other app")
+        }
+        if (bookmarked) add("Bookmarked")
+        importedDate?.let {
+            val date = if (it > Clock.System.now()) it.futureDate() else it.utcDate()
+            add("Last read in the other app · $date")
+        }
+    }.joinToString(" · ")
     ChapterAvailability.Unavailable -> "Can't open the file"
     ChapterAvailability.Changed -> "Pages changed. Rescan to update."
     ChapterAvailability.Unresolved -> if (bookmarked) "Pages not loaded · Bookmarked" else "Pages not loaded"
@@ -814,12 +865,19 @@ internal fun History(
                 Modifier
                     .fillMaxWidth()
                     .clip(MaterialTheme.shapes.small)
-                    .clickable(onClickLabel = "Read") { onOpen(entry.chapterId) }
+                    .then(
+                        if (entry.disconnected) Modifier.semantics(mergeDescendants = true) {}
+                        else Modifier.clickable(onClickLabel = "Read") { onOpen(entry.chapterId) },
+                    )
                     .padding(horizontal = 8.dp, vertical = 8.dp),
             ) {
                 Text(entry.chapterTitle, style = MaterialTheme.typography.bodyLarge)
                 Text(
-                    text = "${entry.editionLabel()} · ${readAgo(entry.readAt, now)}",
+                    text = buildString {
+                        append("${entry.editionLabel()} · ${readAgo(entry.readAt, now)}")
+                        if (entry.fromBackup) append(" · In the other app")
+                        if (entry.disconnected) append(" · Not connected")
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -828,8 +886,13 @@ internal fun History(
     }
 }
 
+private fun Instant.utcDate(): String = "${toString().substringBefore('T')} UTC"
+
+private fun Instant.futureDate(): String = "Future date · ${utcDate()}"
+
 /** How long before [now] something was read, in words. */
 internal fun readAgo(readAt: Instant, now: Instant): String {
+    if (readAt > now) return readAt.futureDate()
     val elapsed = now - readAt
     return when {
         elapsed < 1.minutes -> "Just now"
@@ -841,23 +904,28 @@ internal fun readAgo(readAt: Instant, now: Instant): String {
 }
 
 @Composable
-private fun LibraryDialogs(dialog: LibraryDialog, state: LibraryState, library: LocalLibrary, onDialog: (LibraryDialog?) -> Unit) {
+private fun LibraryDialogs(dialog: LibraryDialog, state: LibraryState, library: LocalLibrary, filter: LibraryFilter, onDialog: (LibraryDialog?) -> Unit) {
     val idle = state.activity == null && state.writable
     when (dialog) {
         LibraryDialog.ManageCategories -> ManageCategoriesDialog(state.categories, library, onDialog)
         is LibraryDialog.EditionCategories -> {
             val edition = state.editions.firstOrNull { it.id == dialog.editionId }
-            if (edition == null) SideEffect { onDialog(null) } else EditionCategoriesDialog(edition, state.categories, library) { onDialog(null) }
+                ?.takeIf { it.importedFrom == null || it in state.editionsFor(filter) }
+            if (edition != null) {
+                EditionCategoriesDialog(edition, state.categories, library) { onDialog(null) }
+            } else if (state.categoriesCurrent) {
+                SideEffect { onDialog(null) }
+            }
         }
         is LibraryDialog.RenameCategory -> {
             val category = state.categories.firstOrNull { it.id == dialog.categoryId }
             if (category == null) SideEffect { onDialog(LibraryDialog.ManageCategories) } else RenameCategoryDialog(category, state.categories, library) { onDialog(LibraryDialog.ManageCategories) }
         }
-        is LibraryDialog.DeleteCategory -> {
-            val category = state.categories.firstOrNull { it.id == dialog.categoryId }
-            if (category == null) SideEffect { onDialog(LibraryDialog.ManageCategories) } else DeleteCategoryDialog(category, library) { onDialog(LibraryDialog.ManageCategories) }
+        is LibraryDialog.ChangeCategory -> CategoryChangeDialog(dialog.categoryId, dialog.delete, library) {
+            onDialog(LibraryDialog.ManageCategories)
         }
-        LibraryDialog.Removed -> RemovedDialog(state.removed, enabled = idle, library) { onDialog(null) }
+        LibraryDialog.Outside -> OutsideDialog(state, library) { onDialog(null) }
+        LibraryDialog.Removed -> RemovedDialog(state, enabled = idle, library) { onDialog(null) }
     }
 }
 
@@ -879,8 +947,8 @@ private fun ManageCategoriesDialog(categories: List<LibraryCategory>, library: L
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     "Group editions into categories. Editions in a hidden category are left out of All, Favorites and " +
-                        "Recently read. Choosing any category they belong to lists them, and Show hidden categories " +
-                        "includes them in Recently read.",
+                        "Recently read. Choose a hidden category to see imported titles there. Show hidden categories " +
+                        "includes hidden titles in Recently read.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 categories.forEach { category ->
@@ -916,7 +984,9 @@ private fun CategoryRow(category: LibraryCategory, library: LocalLibrary, onDial
             Row(
                 Modifier
                     .heightIn(min = 48.dp)
-                    .toggleable(value = category.hidden, role = Role.Checkbox) { library.setCategoryHidden(category.id, it) }
+                    .toggleable(value = category.hidden, role = Role.Checkbox) { hidden ->
+                        if (hidden) library.hideCategory(category.id) else onDialog(LibraryDialog.ChangeCategory(category.id, delete = false))
+                    }
                     .semantics { contentDescription = "Hide ${category.name}" }
                     .padding(end = 8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -930,7 +1000,7 @@ private fun CategoryRow(category: LibraryCategory, library: LocalLibrary, onDial
                 modifier = Modifier.semantics { contentDescription = "Rename ${category.name}" },
             ) { Text("Rename") }
             TextButton(
-                onClick = { onDialog(LibraryDialog.DeleteCategory(category.id)) },
+                onClick = { onDialog(LibraryDialog.ChangeCategory(category.id, delete = true)) },
                 modifier = Modifier.semantics { contentDescription = "Delete ${category.name}" },
             ) { Text("Delete") }
         }
@@ -966,22 +1036,6 @@ private fun RenameCategoryDialog(category: LibraryCategory, categories: List<Lib
             LaunchedEffect(focus) { focus.requestFocus() }
         },
         confirmButton = { TextButton(onClick = rename, enabled = name.isNotBlank() && !taken) { Text("Rename") } },
-        dismissButton = { TextButton(onClick = onDone) { Text("Cancel") } },
-    )
-}
-
-@Composable
-private fun DeleteCategoryDialog(category: LibraryCategory, library: LocalLibrary, onDone: () -> Unit) {
-    AlertDialog(
-        onDismissRequest = onDone,
-        title = { NamingTitle("Delete “${category.name}”?") },
-        text = { Text("Its editions stay in your library.") },
-        confirmButton = {
-            TextButton(onClick = {
-                library.deleteCategory(category.id)
-                onDone()
-            }) { Text("Delete") }
-        },
         dismissButton = { TextButton(onClick = onDone) { Text("Cancel") } },
     )
 }
@@ -1025,17 +1079,24 @@ private fun EditionCategoriesDialog(edition: LibraryEdition, categories: List<Li
 
 /** Editions taken out of the library, which keep their files, access and reading data until restored. */
 @Composable
-private fun RemovedDialog(removed: List<LibraryEdition>, enabled: Boolean, library: LocalLibrary, onDone: () -> Unit) {
+private fun RemovedDialog(state: LibraryState, enabled: Boolean, library: LocalLibrary, onDone: () -> Unit) {
+    var reveal by remember { mutableStateOf(false) }
+    val visible = state.removed.filterNot { it.importedFrom != null && state.isHidden(it) }
+    val removed = if (reveal) state.removed else visible
     AlertDialog(
         onDismissRequest = onDone,
         title = { Text("Removed from library") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
-                    removed.whatIsKept(),
+                    state.removed.whatIsKept(),
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                if (removed.isEmpty()) Text("Nothing is removed.", style = MaterialTheme.typography.bodyMedium)
+                if (visible.size != state.removed.size) {
+                    Text("${state.removed.size - visible.size} hidden")
+                    TextButton(onClick = { reveal = !reveal }) { Text(if (reveal) "Hide titles" else "Show hidden titles") }
+                }
+                if (state.removed.isEmpty()) Text("Nothing is removed.", style = MaterialTheme.typography.bodyMedium)
                 removed.forEach { edition ->
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {

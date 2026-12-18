@@ -1,0 +1,195 @@
+package app.renkan.library.storage
+
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteStatement
+import kotlin.time.Instant
+
+data class OutsideCounts(val visible: Int = 0, val hidden: Int = 0)
+
+data class CategoryImpact(val category: CategoryRecord, val assignments: Int, val revealed: Int, val outside: Int, val removed: Int)
+
+data class ImportedOrigin(val sourceKey: String, val label: String?)
+
+data class OutsideTitle(val editionId: EditionId, val seriesTitle: String, val origin: ImportedOrigin)
+
+data class ListingPage<T>(val rows: List<T>, val hasNext: Boolean)
+
+internal class Member(val title: String, val edition: EditionRecord, val origin: ImportedOrigin?)
+
+internal class ListedChapter(
+    val id: ChapterId,
+    val name: String?,
+    val number: String?,
+    val translation: String?,
+    val generation: Long,
+    val bookmark: Boolean,
+    val claim: ImportedReadingFacts?,
+    val readAt: Instant?,
+)
+
+internal class OutsideDetails(val title: OutsideTitle, val chapters: ListingPage<ListedChapter>)
+
+internal class ListedHistory(
+    val chapterId: ChapterId,
+    val editionId: EditionId,
+    val title: String,
+    val editionName: String?,
+    val name: String?,
+    val number: String?,
+    val translation: String?,
+    val fileName: String?,
+    val readAt: Instant,
+    val hidden: Boolean,
+    val fromBackup: Boolean,
+    val disconnected: Boolean,
+)
+
+private const val PAGE_SIZE = 50
+private const val HIDDEN = """
+    EXISTS (SELECT 1 FROM edition_category m JOIN category k ON k.id = m.category_id
+            WHERE m.edition_id = e.id AND k.hidden = 1)
+"""
+private const val ORIGIN = """
+    LEFT JOIN imported_edition i ON i.edition_id = e.id
+    LEFT JOIN imported_source src ON src.collection_id = i.collection_id AND src.source_key = i.source_key
+"""
+private const val OUTSIDE = "i.edition_id IS NOT NULL AND NOT $EDITION_ADDED AND e.removed_at IS NULL"
+
+/** Projections of live assignments and imported facts, confined to a single library transaction. */
+class LibraryDisplay internal constructor(private val connection: SQLiteConnection, private val requireActive: () -> Unit) {
+    internal fun seriesTitle(id: SeriesId): String =
+        list("SELECT title FROM series WHERE id = ?", id.value) { it.getText(0) }.single()
+
+    internal fun members(): List<Member> = list(
+        """
+        SELECT s.title, e.id, e.series_id, e.name, e.favorite, e.removed_at, i.source_key, src.label
+        FROM series s JOIN edition e ON e.series_id = s.id $ORIGIN
+        WHERE $EDITION_ADDED ORDER BY s.rowid, e.rowid
+        """,
+    ) {
+        val record = EditionRecord(EditionId(it.getText(1)), SeriesId(it.getText(2)), it.textOrNull(3), it.getLong(4) == 1L, it.time(5), added = true)
+        Member(it.getText(0), record, it.textOrNull(6)?.let { key -> ImportedOrigin(key, it.textOrNull(7)) })
+    }
+
+    fun outsideCounts(): OutsideCounts {
+        val counts = list(
+            """
+            SELECT $HIDDEN AS concealed, count(*) FROM imported_edition i JOIN edition e ON e.id = i.edition_id
+            WHERE $OUTSIDE GROUP BY concealed
+            """,
+        ) { (it.getLong(0) == 1L) to it.getLong(1).toInt() }.toMap()
+        return OutsideCounts(counts[false] ?: 0, counts[true] ?: 0)
+    }
+
+    fun outsideTitles(hiddenCategory: CategoryId?, page: Int): ListingPage<OutsideTitle> =
+        outside(hiddenCategory, null, page).page()
+
+    internal fun outsideDetails(id: EditionId, hiddenCategory: CategoryId?, page: Int): OutsideDetails? {
+        val title = outside(hiddenCategory, id, 0).singleOrNull() ?: return null
+        return OutsideDetails(title, chapters(id, page).page())
+    }
+
+    private fun outside(hiddenCategory: CategoryId?, id: EditionId?, page: Int): List<OutsideTitle> {
+        val visibility = if (hiddenCategory == null) "NOT $HIDDEN" else """
+            EXISTS (SELECT 1 FROM edition_category m JOIN category k ON k.id = m.category_id
+                    WHERE m.edition_id = e.id AND k.hidden = 1 AND k.id = ?)
+        """
+        val arguments = listOfNotNull(hiddenCategory?.value, id?.value)
+        val selected = if (id == null) "" else "AND e.id = ?"
+        return list(
+            """
+            SELECT e.id, s.title, i.source_key, src.label FROM edition e JOIN series s ON s.id = e.series_id $ORIGIN
+            WHERE $OUTSIDE AND $visibility $selected ORDER BY e.rowid LIMIT ? OFFSET ?
+            """,
+            *arguments.toTypedArray(), PAGE_SIZE + 1, offset(page),
+        ) { OutsideTitle(EditionId(it.getText(0)), it.getText(1), ImportedOrigin(it.getText(2), it.textOrNull(3))) }
+    }
+
+    internal fun chapters(id: EditionId, page: Int? = null): List<ListedChapter> = list(
+        """
+        SELECT c.id, i.name, c.number, c.translation, ifnull(p.generation, 0), b.chapter_id,
+            i.generation, i.read, i.last_page, i.read_at
+        FROM imported_chapter i JOIN chapter c ON c.id = i.chapter_id
+        LEFT JOIN chapter_bookmark b ON b.chapter_id = c.id
+        LEFT JOIN reading_progress p ON p.chapter_id = c.id
+        WHERE i.edition_id = ? ORDER BY i.position LIMIT ? OFFSET ?
+        """,
+        id.value, if (page == null) -1 else PAGE_SIZE + 1, offset(page ?: 0),
+    ) { row ->
+        val generation = row.getLong(4)
+        val facts = ImportedReadingFacts(
+            isRead = if (row.isNull(7)) null else row.getLong(7) == 1L,
+            lastPage = if (row.isNull(8)) null else row.getLong(8),
+        )
+        ListedChapter(
+            ChapterId(row.getText(0)), row.textOrNull(1), row.textOrNull(2), row.textOrNull(3), generation, !row.isNull(5),
+            facts.takeIf { it.isClaim && generation == row.getLong(6) }, row.time(9),
+        )
+    }
+
+    internal fun history(limit: Int, includeHidden: Boolean): List<ListedHistory> {
+        val visible = if (includeHidden) "1" else "NOT $HIDDEN"
+        return list(
+            """
+            WITH recent AS (
+                SELECT h.chapter_id, h.read_at, 0 AS imported, h.rowid AS sequence
+                FROM reading_history h JOIN chapter c ON c.id = h.chapter_id JOIN edition e ON e.id = c.edition_id
+                WHERE e.removed_at IS NULL AND $visible
+                UNION ALL
+                SELECT i.chapter_id, i.read_at, 1, i.rowid FROM imported_chapter i JOIN edition e ON e.id = i.edition_id
+                WHERE i.read_at IS NOT NULL AND e.removed_at IS NULL AND $visible
+                    AND NOT EXISTS (SELECT 1 FROM reading_history h WHERE h.chapter_id = i.chapter_id)
+                ORDER BY 2 DESC, 3, 4 DESC LIMIT ?
+            )
+            SELECT c.id, e.id, s.title, e.name, coalesce(r.name, i.name), c.number, c.translation, b.display_name,
+                h.read_at, $HIDDEN, h.imported, i.chapter_id IS NOT NULL
+            FROM recent h JOIN chapter c ON c.id = h.chapter_id JOIN edition e ON e.id = c.edition_id
+            JOIN series s ON s.id = e.series_id LEFT JOIN remote_chapter r ON r.chapter_id = c.id
+            LEFT JOIN imported_chapter i ON i.chapter_id = c.id LEFT JOIN local_file_binding b ON b.chapter_id = c.id
+            ORDER BY h.read_at DESC, h.imported, h.sequence DESC
+            """,
+            limit,
+        ) {
+            ListedHistory(
+                ChapterId(it.getText(0)), EditionId(it.getText(1)), it.getText(2), it.textOrNull(3), it.textOrNull(4), it.textOrNull(5),
+                it.textOrNull(6), it.textOrNull(7), Instant.fromEpochMilliseconds(it.getLong(8)), it.getLong(9) == 1L, it.getLong(10) == 1L, it.getLong(11) == 1L,
+            )
+        }
+    }
+
+    fun categoryImpact(id: CategoryId): CategoryImpact? = list(
+        """
+        WITH assigned AS (
+            SELECT e.id, e.removed_at, $EDITION_ADDED AS member,
+                NOT EXISTS (SELECT 1 FROM edition_category x JOIN category k ON k.id = x.category_id
+                            WHERE x.edition_id = e.id AND k.hidden = 1 AND k.id <> m.category_id) AS last
+            FROM edition_category m JOIN edition e ON e.id = m.edition_id WHERE m.category_id = ?
+        )
+        SELECT k.name, k.hidden, count(a.id),
+            count(*) FILTER (WHERE k.hidden AND a.last AND a.member AND a.removed_at IS NULL),
+            count(*) FILTER (WHERE k.hidden AND a.last AND NOT a.member),
+            count(*) FILTER (WHERE k.hidden AND a.last AND a.removed_at IS NOT NULL)
+        FROM category k LEFT JOIN assigned a ON 1 WHERE k.id = ? GROUP BY k.id
+        """,
+        id.value, id.value,
+    ) {
+        CategoryImpact(CategoryRecord(id, it.getText(0), it.getLong(1) == 1L), it.getLong(2).toInt(), it.getLong(3).toInt(), it.getLong(4).toInt(), it.getLong(5).toInt())
+    }.singleOrNull()
+
+    private fun offset(page: Int): Long {
+        require(page >= 0)
+        return page.toLong() * PAGE_SIZE
+    }
+
+    private fun <T> List<T>.page() = ListingPage(take(PAGE_SIZE), size > PAGE_SIZE)
+
+    private fun SQLiteStatement.time(index: Int) = if (isNull(index)) null else Instant.fromEpochMilliseconds(getLong(index))
+
+    private fun <T> list(sql: String, vararg arguments: Any?, row: (SQLiteStatement) -> T): List<T> {
+        requireActive()
+        return connection.prepare(sql).use { statement ->
+            statement.bindAll(*arguments)
+            buildList { while (statement.step()) add(row(statement)) }
+        }
+    }
+}

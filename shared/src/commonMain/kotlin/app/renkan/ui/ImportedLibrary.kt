@@ -1,0 +1,225 @@
+package app.renkan.ui
+
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.FilterChip
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
+import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import app.renkan.library.LibraryState
+import app.renkan.library.LocalLibrary
+import app.renkan.library.storage.CategoryId
+import app.renkan.library.storage.CategoryImpact
+import app.renkan.library.storage.ImportedOrigin
+import app.renkan.library.storage.ListingPage
+import app.renkan.library.storage.OutsideTitle
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.ensureActive
+
+@Composable
+internal fun ImportedHeader(origin: ImportedOrigin) {
+    val source = if (origin.sourceKey == "0") "Files on the other device" else origin.label ?: "Source ${origin.sourceKey}"
+    Text("From a backup · $source", style = MaterialTheme.typography.bodyMedium)
+    Text("Not connected · This backup contains no pages.", style = MaterialTheme.typography.bodyMedium)
+}
+
+@Composable
+internal fun OutsideButton(state: LibraryState, library: LocalLibrary, open: () -> Unit) {
+    val counts = state.outside
+    if (!state.categoriesCurrent && state.writable && state.listingVersion > 0) {
+        TextButton(onClick = library::retryListing) { Text("Library out of date · Try again") }
+    } else if (counts.visible + counts.hidden > 0) {
+        OutlinedButton(onClick = open) { Text("Outside the library (${counts.visible} visible, ${counts.hidden} hidden)") }
+    }
+}
+
+@Composable
+internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: () -> Unit) {
+    var reveal by remember(library) { mutableStateOf(false) }
+    var category by remember(library) { mutableStateOf<CategoryId?>(null) }
+    var titlePage by remember(library) { mutableIntStateOf(0) }
+    var selected by remember(library) { mutableStateOf<OutsideTitle?>(null) }
+    var chapterPage by remember(library) { mutableIntStateOf(0) }
+    val title = selected
+    val back = { if (title != null) selected = null else close() }
+    AlertDialog(
+        onDismissRequest = back,
+        title = { Text("Outside the library") },
+        text = {
+            when {
+                !state.categoriesCurrent -> TextButton(onClick = library::retryListing) { Text("Library out of date · Try again") }
+                category != null && state.categories.none { it.hidden && it.id == category } -> SideEffect {
+                    selected = null
+                    category = null
+                    titlePage = 0
+                }
+                else -> key(library, state.listingVersion, category, titlePage, title, chapterPage) {
+                    if (title == null) {
+                        Page(
+                            page = titlePage,
+                            change = { titlePage = it },
+                            load = { library.outsideTitles(category, titlePage) },
+                            id = { it.editionId.value },
+                            header = {
+                                if (state.outside.hidden > 0 || reveal) {
+                                    Text("${state.outside.hidden} hidden")
+                                    FilterChip(selected = reveal, onClick = {
+                                        reveal = !reveal
+                                        category = null
+                                        titlePage = 0
+                                    }, label = { Text("Show hidden categories") })
+                                }
+                            },
+                            filters = {
+                                if (reveal) state.categories.filter { it.hidden }.forEach { hidden ->
+                                    item(key = "category:${hidden.id.value}") {
+                                        FilterChip(selected = hidden.id == category, onClick = {
+                                            category = hidden.id.takeUnless { it == category }
+                                            titlePage = 0
+                                        }, label = { Text(hidden.name) })
+                                    }
+                                }
+                            },
+                        ) { row ->
+                            Text(row.seriesTitle, Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable {
+                                selected = row
+                                chapterPage = 0
+                            }.padding(vertical = 12.dp))
+                        }
+                    } else {
+                        Page(
+                            page = chapterPage,
+                            change = { chapterPage = it },
+                            load = { library.outsideDetails(title.editionId, category, chapterPage) },
+                            onMissing = { selected = null },
+                            id = { it.id.value },
+                            header = {
+                                Text(title.seriesTitle, style = MaterialTheme.typography.titleLarge)
+                                ImportedHeader(title.origin)
+                            },
+                        ) { chapter ->
+                            Chapter(chapter, title.seriesTitle, false, state.writable, false, library)
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = { TextButton(onClick = back) { Text(if (title == null) "Close" else "Back") } },
+    )
+}
+
+@Composable
+private fun <T> Page(
+    page: Int,
+    change: (Int) -> Unit,
+    load: suspend () -> ListingPage<T>?,
+    id: (T) -> String,
+    header: @Composable () -> Unit,
+    filters: LazyListScope.() -> Unit = {},
+    onMissing: () -> Unit = {},
+    row: @Composable (T) -> Unit,
+) {
+    var result by remember { mutableStateOf<ListingPage<T>?>(null) }
+    var failed by remember { mutableStateOf(false) }
+    var retry by remember { mutableIntStateOf(0) }
+    LaunchedEffect(retry) {
+        failed = false
+        val loaded = try {
+            load()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            failed = true
+            return@LaunchedEffect
+        }
+        ensureActive()
+        when {
+            loaded == null -> onMissing()
+            page > 0 && loaded.rows.isEmpty() -> change(0)
+            else -> result = loaded
+        }
+    }
+    val current = result
+    when {
+        failed -> TextButton(onClick = { retry++ }) { Text("Unavailable · Try again") }
+        current == null -> Text("Loading…")
+        else -> LazyColumn {
+            item { Column { header() } }
+            filters()
+            if (page > 0) item { TextButton(onClick = { change(page - 1) }) { Text("Previous page") } }
+            if (current.rows.isEmpty()) item { Text("Nothing here.") }
+            items(current.rows, key = id) { row(it) }
+            if (current.hasNext) item { TextButton(onClick = { change(page + 1) }) { Text("Next page") } }
+        }
+    }
+}
+
+@Composable
+internal fun CategoryChangeDialog(id: CategoryId, delete: Boolean, library: LocalLibrary, done: () -> Unit) {
+    var impact by remember(id, delete, library) { mutableStateOf<CategoryImpact?>(null) }
+    var failed by remember(id, delete, library) { mutableStateOf(false) }
+    LaunchedEffect(id, delete, library) {
+        impact = try {
+            library.categoryImpact(id)
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        }
+        failed = impact == null
+    }
+    val current = impact
+    val action = if (delete) "Delete" else "Unhide"
+    AlertDialog(
+        onDismissRequest = done,
+        title = { Text(current?.let { "$action “${it.category.name}”?" } ?: action, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+        text = {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                when {
+                    failed -> Text("Couldn’t check the category. Close and try again.")
+                    current == null -> Text("Checking…")
+                    else -> {
+                        if (delete) {
+                            Text("Assignments removed · ${current.assignments}")
+                            Text("Titles stay in or outside your library as before.")
+                        }
+                        if (current.category.hidden) {
+                            Text("Titles that will become visible")
+                            Text("Library · ${current.revealed}   Outside the library · ${current.outside}   Removed · ${current.removed}")
+                            Text("Recent reading may reappear. Other hidden categories still protect their titles.")
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            if (current != null && (delete || current.category.hidden)) TextButton(onClick = {
+                library.confirmCategoryChange(current, delete)
+                done()
+            }) { Text(action) }
+        },
+        dismissButton = { TextButton(onClick = done) { Text("Cancel") } },
+    )
+}

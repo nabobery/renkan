@@ -22,6 +22,8 @@ import app.renkan.library.index.TestImages.png
 import app.renkan.library.index.TestZip
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ChapterKind
+import app.renkan.library.storage.ImportFixture
+import app.renkan.library.storage.seedOutside
 import app.renkan.library.storage.contents
 import app.renkan.library.storage.integrityProblems
 import app.renkan.library.storage.rows
@@ -1588,7 +1590,7 @@ class LibraryControllerTest {
         controller.createCategory("  Fixture Hidden ")
         val created = controller.awaitState { it.categories.size == 2 }
         val (reading, hidden) = created.categories.map { it.id }
-        controller.setCategoryHidden(hidden, hidden = true)
+        controller.hideCategory(hidden)
         controller.setCategoryMember(standard, reading, member = true)
         controller.setCategoryMember(collector, hidden, member = true)
         controller.setFavorite(standard, favorite = true)
@@ -1822,7 +1824,7 @@ class LibraryControllerTest {
         controller.createCategory("Also hidden")
         val categories = controller.awaitState { it.categories.size == 2 }.categories
         for (category in categories) {
-            controller.setCategoryHidden(category.id, hidden = true)
+            controller.hideCategory(category.id)
             controller.setCategoryMember(later.id, category.id, member = true)
         }
         controller.awaitState { state -> state.edition("Later").categories.size == 2 }
@@ -1836,6 +1838,138 @@ class LibraryControllerTest {
         assertEquals(50, state.historyFor(includeHidden = true).size)
         assertEquals(50, state.historyFor(includeHidden = true).map { it.chapterId }.toSet().size)
         assertEquals(listOf(earlier.id), state.historyFor(includeHidden = false).map { it.chapterId })
+    }
+
+    @Test
+    fun visibleHistoryStartsBeyondFiftyOneHiddenNonmembers() = library {
+        seedOutside(databasePath)
+        val controller = open()
+        try {
+            val state = controller.idle()
+            assertTrue(state.categoriesCurrent)
+            assertTrue(state.editions.isEmpty() && state.removed.isEmpty())
+            assertEquals((51 downTo 2).map { "Visible $it" }, state.historyFor(false).map { it.seriesTitle })
+            assertEquals((51 downTo 2).map { "Private $it" }, state.historyFor(true).map { it.seriesTitle })
+            assertEquals(100, state.history.map { it.chapterId }.distinct().size)
+            assertTrue(controller.openDatabase().read { it.readingHistory(50).isEmpty() })
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun anOlderLocalTimeWinsEvenWhenItFallsOutsideTheWindow() = library {
+        seedOutside(databasePath)
+        rawExecute(
+            databasePath,
+            "INSERT INTO reading_history (chapter_id, read_at) SELECT chapter_id, -1 FROM imported_chapter WHERE chapter_key = 'v-51'",
+        )
+        val controller = open()
+        try {
+            val state = controller.idle()
+            assertTrue(state.categoriesCurrent)
+            assertEquals((50 downTo 1).map { "Visible $it" }, state.historyFor(false).map { it.seriesTitle })
+            assertEquals(-1L, controller.openDatabase().read { it.readingHistory(50).single().readAt.toEpochMilliseconds() })
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun listingFollowsCurrentPositionsEvenWhenTheChapterRowsHaveTheirOldOrder() = library {
+        withLibrary(databasePath) { db ->
+            db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(), ImportFixture.at) }
+        }
+        rawExecute(
+            databasePath,
+            "UPDATE imported_chapter SET position = 5 WHERE chapter_key = '/2a'",
+            "UPDATE imported_chapter SET position = 1 WHERE chapter_key = '/2b'",
+            "UPDATE imported_chapter SET position = 2 WHERE chapter_key = '/2a'",
+        )
+        val controller = open()
+        try {
+            val state = controller.idle()
+            assertTrue(state.categoriesCurrent)
+            val edition = state.editions.single { it.seriesTitle == "Untitled" }
+            val expected = controller.openDatabase().read { it.imports.chapters(edition.id) }
+            assertEquals(listOf("/1", "/2b", "/2a", "/3", "/4"), expected.map { it.facts.key })
+            assertEquals(expected.map { it.chapterId }, edition.chapters.map { it.id })
+            assertEquals(listOf(false, false, true, false, false), edition.chapters.map { it.bookmarked })
+            assertTrue(edition.chapters.none { state.canOpen(edition, it) || it.read || it.started || it.revision != null })
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun clearingAnImportedClaimRelistsAndRejectsAnOldMenuAfterReopen() = library {
+        withLibrary(databasePath) { db ->
+            db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(), ImportFixture.at) }
+        }
+        val first = open()
+        val claimed = try {
+            val chapter = first.idle().edition("Untitled").chapters[1]
+            assertTrue(chapter.claim?.isRead == true && chapter.bookmarked)
+            first.clearImportedReading(chapter)
+            first.awaitState { it.edition("Untitled").chapters[1].generation == 1L }
+            chapter
+        } finally {
+            first.close()
+        }
+        val second = open()
+        try {
+            val after = second.idle().edition("Untitled").chapters[1]
+            assertTrue(after.claim == null && after.bookmarked && !after.started && !after.read)
+            second.clearImportedReading(claimed)
+            second.awaitState { it.notice?.contains("changed") == true }
+            assertEquals(after, second.state.value.edition("Untitled").chapters[1])
+        } finally {
+            second.close()
+        }
+    }
+
+    @Test
+    fun changedDisclosureCountsRefuseTheOldConfirmation() = library {
+        seedOutside(databasePath)
+        val controller = open()
+        try {
+            val state = controller.idle()
+            val id = state.categories.single { it.hidden }.id
+            val impact = assertNotNull(controller.categoryImpact(id))
+            assertEquals(51, impact.outside)
+            controller.hideCategory(state.categories.single { !it.hidden }.id)
+            controller.awaitState { it.categoriesCurrent && it.categories.all { category -> category.hidden } }
+            controller.confirmCategoryChange(impact, delete = true)
+            val after = controller.awaitState { it.notice?.contains("changed") == true }
+            assertEquals(2, after.categories.size)
+            assertEquals(0, controller.categoryImpact(id)?.outside)
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun failedReloadDropsImportedNamesAndRetryReadsCurrentVisibility() = library {
+        withLibrary(databasePath) { db ->
+            db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(), ImportFixture.at) }
+        }
+        val controller = open()
+        try {
+            val before = controller.idle()
+            assertEquals(2, before.history.size)
+            rawExecute(databasePath, "ALTER TABLE reading_history RENAME TO history_away")
+            controller.hideCategory(before.categories.single { it.name == "Reading" }.id)
+            val after = controller.awaitState { it.listingVersion >= before.listingVersion + 2 }
+            assertTrue(!after.categoriesCurrent && after.history.isEmpty() && after.editions.isEmpty())
+            rawExecute(databasePath, "ALTER TABLE history_away RENAME TO reading_history")
+            controller.retryListing()
+            val refreshed = controller.awaitState { it.categoriesCurrent }
+            assertTrue(refreshed.historyFor(false).isEmpty())
+            assertEquals(2, refreshed.historyFor(true).size)
+            assertEquals(1, refreshed.outside.hidden)
+        } finally {
+            controller.close()
+        }
     }
 
     private suspend fun Library.contentsWhileOpen(controller: LibraryController): List<String> {

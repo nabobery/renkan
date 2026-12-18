@@ -2,10 +2,12 @@ package app.renkan.ui
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.nanoseconds
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
@@ -28,7 +30,9 @@ class ReadAgoTest {
     }
 
     @Test
-    fun aTimeAheadOfTheClockIsJustNow() {
-        assertEquals("Just now", readAgo(now + 5.minutes, now))
+    fun onlyTimesAfterNowAreFutureDates() {
+        assertEquals("Just now", readAgo(now, now))
+        assertEquals("Future date · 2027-01-15 UTC", readAgo(now + 1.nanoseconds, now))
+        assertTrue(readAgo(Instant.fromEpochMilliseconds(Long.MAX_VALUE), now).startsWith("Future date"))
     }
 }
