@@ -206,22 +206,24 @@ private fun LazyListScope.comparison(
 
 private fun LazyListScope.decision(frame: MergeFrame, preview: MergePreview, actions: MergeActions) {
     item(key = "merge decision") {
-        Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            when {
-                !frame.isComplete -> Line("The file may be incomplete. Choose a fresh gzip backup to import.")
-                frame.step == MergeStep.Checking -> TextButton(onClick = actions::withdraw) { Text("Go back") }
-                frame.step == MergeStep.Confirm -> {
-                    Line("Only what is chosen above changes, and what is hidden here only as you agreed.")
-                    Line("Keep the file. An import can't be undone.")
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        Button(onClick = actions::confirm) { Text("Confirm import") }
-                        TextButton(onClick = actions::withdraw) { Text("Go back") }
+        key(actions) {
+            Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                when {
+                    !frame.isComplete -> Line("The file may be incomplete. Choose a fresh gzip backup to import.")
+                    frame.step == MergeStep.Checking -> TextButton(onClick = actions::withdraw) { Text("Go back") }
+                    frame.step == MergeStep.Confirm -> {
+                        Line("Only what is chosen above changes, and what is hidden here only as you agreed.")
+                        Line("Keep the file. An import can't be undone.")
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(onClick = actions::confirm) { Text("Confirm import") }
+                            TextButton(onClick = actions::withdraw) { Text("Go back") }
+                        }
                     }
+                    frame.step == MergeStep.Preparing -> TextButton(onClick = actions::withdraw) { Text("Cancel") }
+                    preview.result == MergeResult.NeedsTitleOrCategory -> {}
+                    preview.result == MergeResult.Changes -> Button(onClick = actions::review, enabled = frame.canReview) { Text("Review import") }
+                    else -> Button(onClick = actions::review, enabled = frame.canReview) { Text("Check again") }
                 }
-                frame.step == MergeStep.Preparing -> TextButton(onClick = actions::withdraw) { Text("Cancel") }
-                preview.result == MergeResult.NeedsTitleOrCategory -> {}
-                preview.result == MergeResult.Changes -> Button(onClick = actions::review, enabled = frame.canReview) { Text("Review import") }
-                else -> Button(onClick = actions::review, enabled = frame.canReview) { Text("Check again") }
             }
         }
     }

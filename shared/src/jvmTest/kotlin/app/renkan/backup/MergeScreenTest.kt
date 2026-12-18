@@ -415,6 +415,86 @@ class MergeScreenTest {
     }
 
     @Test
+    fun aPressHeldOnReviewImportDoesNothingOnTheNextFrame() = withWindow { f, _ ->
+        val w = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            find("Review import").assertIsEnabled().performTouchInput { down(center) }
+            val shown = w.frame.value.merge!!
+            runOnIdle {
+                // The change and its settled frame in one go, so that the button stays composed and enabled in between.
+                w.visit().actions(w.frame.value).merge.change(MergeEdit.Item(MergeItem.Title(0, TitleValue.Title), isAccepted = true))
+                runBlocking { withTimeout(10_000) { w.frame.first { it.merge?.let { m -> m !== shown && m.choices.items.isNotEmpty() && m.canReview && m.isSettled() } == true } } }
+            }
+            waitForIdle()
+            onRoot().performTouchInput { up() }
+            waitForIdle()
+            assertEquals(MergeStep.Choosing, w.frame.value.merge!!.step)
+            find("Review import").performClick()
+            await(w) { it.step == MergeStep.Confirm }
+        }
+        assertEquals(0, f.driver.writes)
+    }
+
+    @Test
+    fun aPressHeldOnConfirmImportDoesNothingOnTheNextFrame() = withWindow { f, _ ->
+        f.driver.seesMerges = true
+        val w = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            find("Review import").performClick()
+            await(w) { it.step == MergeStep.Confirm }
+            find("Confirm import").performTouchInput { down(center) }
+            val shown = w.frame.value.merge!!
+            runOnIdle {
+                // Back and a fresh review in one go, so that the button stays composed in between.
+                w.visit().actions(w.frame.value).merge.withdraw()
+                w.visit().actions(w.frame.value).merge.review()
+                runBlocking { withTimeout(10_000) { w.frame.first { it.merge?.let { m -> m !== shown && m.step == MergeStep.Confirm } == true } } }
+            }
+            waitForIdle()
+            onRoot().performTouchInput { up() }
+            waitForIdle()
+            assertEquals(MergeStep.Confirm, w.frame.value.merge?.step)
+            assertEquals(0, f.driver.writes)
+            find("Confirm import").performClick()
+            waitUntil(timeoutMillis = 10_000) { w.status.value.let { it is RestoreStatus.Imported && it.isMerge } }
+        }
+        assertEquals(1, f.driver.writes)
+    }
+
+    @Test
+    fun aLibraryThatChangedUnseenComparesAgainWithoutWhatWasTyped() = withWindow(before = { category("Word", 1); series(7, "S") { text(3, "Shown") } }) { f, path ->
+        val w = f.window(proto { category("word", 1); series(7, "S") { text(3, "Shown"); varint(17, 1) } })
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            find("Leave out “word”").performClick()
+            await(w) { it.preview?.categories?.singleOrNull()?.isUnanswered == false && it.isSettled() }
+            find("Another name for “word”").performTextInput("typed-stale")
+            assertTrue("typed-stale" in allText())
+            find("Change these answers").requestFocus().assertIsFocused()
+            // Written past the library, so that its listing stays the same.
+            app.renkan.library.storage.rawExecute(path, "UPDATE series SET title = 'Other' WHERE title = 'Shown'")
+            val before = w.frame.value.merge!!
+            val version = w.frame.value.listingVersion
+            find("Check again").assertIsEnabled().performClick()
+            await(w) { it !== before && it.stage == MergeStage.Compared && it.step == MergeStep.Choosing && it.isSettled() }
+            assertEquals(version, w.frame.value.listingVersion)
+            assertFalse("typed-stale" in allText())
+            find("What to include").assertIsFocused()
+        }
+    }
+
+    @Test
     fun aRetainedClickOfAnOptionOrToggleDoesNothingOnTheNextFrame() = withWindow { f, _ ->
         val w = f.window(proto(later))
         runComposeUiTest {

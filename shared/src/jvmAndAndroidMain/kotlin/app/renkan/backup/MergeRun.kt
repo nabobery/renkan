@@ -516,7 +516,7 @@ internal class MergeRun(
                     val request = requests.value
                     if (request.review === review && shows(listing)) {
                         withhold()
-                        requests.value = request.copy(comparison = Comparison(comparison.id, comparison.scope), choices = request.choices.withoutAgreements(), pages = Pages(), review = null)
+                        requests.value = request.copy(comparison = Comparison(nextToken(), comparison.scope), choices = request.choices.withoutAgreements(), pages = Pages(), review = null)
                         show(listing)
                     }
                 }
