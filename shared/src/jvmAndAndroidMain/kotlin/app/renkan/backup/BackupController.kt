@@ -140,11 +140,12 @@ class BackupController internal constructor(
     }
 
     override fun close() {
-        synchronized(lock) {
-            if (session == null) return
-            replace(BackupState.Working(PreviewStep.Closing)) { publish(it, BackupState.Idle()) }
-        }
+        synchronized(lock) { startClosing() }?.cancel()
     }
+
+    /** With [lock] held. Returns the work to cancel once it is let go of, or null when nothing is shown. */
+    private fun startClosing(): Job? =
+        if (session == null) null else swap(BackupState.Working(PreviewStep.Closing)) { publish(it, BackupState.Idle()) }
 
     /** Takes no lock, so it can be asked for while another one is held. */
     override fun current(): PreviewWork = Current(running)
@@ -157,11 +158,11 @@ class BackupController internal constructor(
 
         override suspend fun end() {
             val ending = latest ?: return
-            val closing = synchronized(lock) {
-                if (ending.session == null || ending.session !== session) return@synchronized null
-                close()
-                running.job
+            val (earlier, closing) = synchronized(lock) {
+                if (ending.session == null || ending.session !== session) return@synchronized null to null
+                startClosing() to running.job
             }
+            earlier?.cancel()
             ending.job.join()
             closing?.join()
         }
@@ -169,30 +170,39 @@ class BackupController internal constructor(
 
     /** Closes the preview for good and returns once nothing of it is left. Call before the application quits. */
     suspend fun end() {
-        synchronized(lock) {
-            close()
+        val (earlier, last) = synchronized(lock) {
+            val earlier = startClosing()
             hasEnded = true
-            running.job
-        }.join()
+            earlier to running.job
+        }
+        earlier?.cancel()
+        last.join()
     }
 
     /** Shows [state] at once, then runs [block] after all earlier work has ended with its cleanup. */
-    @OptIn(DelicateCoroutinesApi::class)
     private fun replace(state: BackupState, block: suspend (Session) -> Unit) {
-        synchronized(lock) {
-            if (hasEnded) return
-            val earlier = running.job
-            val next = Session(++results)
-            earlier.cancel()
-            // Started even when it is cancelled first, so whatever waits for it also waits for the work before it.
-            val job = scope.launch(start = CoroutineStart.ATOMIC) {
-                withContext(NonCancellable) { earlier.join() }
-                currentCoroutineContext().ensureActive()
-                block(next)
-            }
-            running = Running(next, job)
-            mutableState.value = state
+        synchronized(lock) { swap(state, block) }?.cancel()
+    }
+
+    /**
+     * With [lock] held. Returns the earlier work, which the caller cancels only once it let go of [lock]:
+     * cancelling runs the earlier work's cancellation handlers at once, and closing a provider's file there
+     * can block. Returns null once the preview has ended.
+     */
+    @OptIn(DelicateCoroutinesApi::class)
+    private fun swap(state: BackupState, block: suspend (Session) -> Unit): Job? {
+        if (hasEnded) return null
+        val earlier = running.job
+        val next = Session(++results)
+        // Started even when it is cancelled first, so whatever waits for it also waits for the work before it.
+        val job = scope.launch(start = CoroutineStart.ATOMIC) {
+            withContext(NonCancellable) { earlier.join() }
+            currentCoroutineContext().ensureActive()
+            block(next)
         }
+        running = Running(next, job)
+        mutableState.value = state
+        return earlier
     }
 
     private fun publish(from: Session, state: BackupState) {

@@ -15,6 +15,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.zip.GZIPOutputStream
 import kotlin.io.path.listDirectoryEntries
 import kotlin.test.AfterTest
@@ -37,6 +38,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -298,6 +300,78 @@ class BackupControllerTest {
             awaitCancellation()
         } finally {
             withContext(NonCancellable) { release.await() }
+        }
+    }
+
+    /** Its cancelling blocks the thread that cancels it until [release], as closing a provider's file can. */
+    private class CancelsSlowly : PickedBackup {
+        val reading = CompletableDeferred<Unit>()
+        val cancelling = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        @Volatile var onCancel: () -> Unit = {}
+
+        override suspend fun <T> read(block: suspend (stream: InputStream, size: Long?) -> T): T = suspendCancellableCoroutine { waiting ->
+            waiting.invokeOnCancellation {
+                cancelling.countDown()
+                onCancel()
+                release.await(10, TimeUnit.SECONDS)
+            }
+            reading.complete(Unit)
+        }
+    }
+
+    @Test
+    fun aCleanupThatBlocksWhoeverCancelsItHoldsUpNoOtherCall() = runBlocking<Unit> {
+        val cancellers = listOf<Pair<String, suspend (BackupController) -> Unit>>(
+            "choosing" to { it.choose() }, "closing" to { it.close() }, "ending the current one" to { it.current().end() }, "quitting" to { it.end() },
+        )
+        for ((name, cancel) in cancellers) {
+            val slow = CancelsSlowly()
+            val backups = controller(slow, null)
+            backups.choose()
+            withTimeout(10_000) { slow.reading.await() }
+            val cancelling = launch(Dispatchers.IO) { cancel(backups) }
+            try {
+                assertTrue(withContext(Dispatchers.IO) { slow.cancelling.await(10, TimeUnit.SECONDS) }, name)
+                val others = launch(Dispatchers.IO) {
+                    backups.readAs(AndroidBackupApp.Mihon)
+                    backups.select(PreviewGroup.Titles, false)
+                    backups.current()
+                    backups.close()
+                }
+                assertNotNull(withTimeoutOrNull(5_000) { others.join() }, "$name holds up the other calls")
+            } finally {
+                slow.release.countDown()
+            }
+            withTimeout(10_000) { cancelling.join() }
+            withTimeout(10_000) { backups.end() }
+            assertEquals(BackupState.Idle(), backups.state.value, name)
+            assertNothingKept()
+        }
+    }
+
+    /** What the first call asks for and what is asked for while it cancels the earlier work, and whether the file is then shown. */
+    private class Overlap(val name: String, val first: (BackupController) -> Unit, val during: (BackupController) -> Unit, val shows: Boolean)
+
+    @Test
+    fun whatIsAskedForWhileTheEarlierWorkIsCancelledComesLast() = runBlocking<Unit> {
+        val overlaps = listOf(
+            Overlap("closing during a choice", first = { it.choose() }, during = { it.close() }, shows = false),
+            Overlap("choosing during closing", first = { it.close() }, during = { it.choose() }, shows = true),
+        )
+        for (overlap in overlaps) {
+            var opened = 0
+            val slow = CancelsSlowly().apply { release.countDown() }
+            val backups = controller(slow, Picked(sample.size.toLong()) { opened++; ByteArrayInputStream(sample) })
+            backups.choose()
+            withTimeout(10_000) { slow.reading.await() }
+            slow.onCancel = { overlap.during(backups) }
+            overlap.first(backups)
+            val ended = backups.await<BackupState> { it is BackupState.Shown || it == BackupState.Idle() }
+            assertEquals(overlap.shows, ended is BackupState.Shown, "${overlap.name}: $ended")
+            withTimeout(10_000) { backups.end() }
+            assertEquals(if (overlap.shows) 1 else 0, opened, overlap.name)
+            assertNothingKept()
         }
     }
 
