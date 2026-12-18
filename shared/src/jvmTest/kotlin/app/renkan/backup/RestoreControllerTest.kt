@@ -13,6 +13,8 @@ import app.renkan.library.storage.ImportRecord
 import app.renkan.library.storage.integrityProblems
 import app.renkan.library.storage.libraryRows
 import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.seed
 import app.renkan.library.storage.withLibrary
 import java.io.InputStream
 import java.nio.file.Path
@@ -23,6 +25,8 @@ import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
@@ -46,25 +50,49 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
-/** Runs what it is given on [Dispatchers.Default], and tells whether any of it is still waiting to run or running. */
+/**
+ * Runs what it is given on [Dispatchers.Default], and tells whether any of it is still waiting to run or running. Between
+ * [hold] and [release] it keeps what it is given, without blocking a thread, and hands it on at [release].
+ */
 internal class CountingDispatcher : CoroutineDispatcher() {
     private val tasks = java.util.concurrent.atomic.AtomicInteger()
+
+    /** What waits for [release], in the order it was given. Guarded by itself. */
+    private val held = mutableListOf<Pair<CoroutineContext, Runnable>>()
+    private var holding = false
 
     /** Called on the dispatching thread before each task is handed on. */
     @Volatile var onDispatch: () -> Unit = {}
 
     val isIdle: Boolean get() = tasks.get() == 0
 
+    fun hold() = synchronized(held) { holding = true }
+
+    fun release() {
+        val waiting = synchronized(held) {
+            holding = false
+            held.toList().also { held.clear() }
+        }
+        for ((context, task) in waiting) Dispatchers.Default.dispatch(context, task)
+    }
+
     override fun dispatch(context: CoroutineContext, block: Runnable) {
         tasks.incrementAndGet()
         onDispatch()
-        Dispatchers.Default.dispatch(context, Runnable {
+        val task = Runnable {
             try {
                 block.run()
             } finally {
                 tasks.decrementAndGet()
             }
-        })
+        }
+        synchronized(held) {
+            if (holding) {
+                held.add(context to task)
+                return
+            }
+        }
+        Dispatchers.Default.dispatch(context, task)
     }
 }
 
@@ -90,13 +118,14 @@ internal suspend fun endingAfter(body: suspend () -> Unit, vararg ends: suspend 
     throw first
 }
 
-/** With [libraryDispatcher], the library runs on a scope of its own that only that dispatcher runs. */
+/** With [libraryDispatcher], the library runs on a scope of its own that only that dispatcher runs. With [reading], it opens chapters. */
 internal class RestoreFixture(
     val path: String,
     val driver: RestoreDriver = RestoreDriver(),
     val available: Long = 128L shl 20,
     merge: MergePolicy? = null,
     val libraryDispatcher: CountingDispatcher? = null,
+    reading: app.renkan.reader.PageReading? = null,
 ) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val libraryScope = libraryDispatcher?.let { CoroutineScope(SupervisorJob() + it) } ?: scope
@@ -104,7 +133,7 @@ internal class RestoreFixture(
     val library = LibraryController(path, PathDocuments(), object : ChapterPicker {
         override suspend fun pickArchive() = pickArchive.invoke()
         override suspend fun pickFolder() = error("Unexpected folder")
-    }, NoGrants, libraryScope, app.renkan.library.index.LocalChapterIndexer(), {},
+    }, NoGrants, libraryScope, app.renkan.library.index.LocalChapterIndexer(), {}, reading,
         open = { app.renkan.library.storage.LibraryDatabase.open(it, driver) })
     val directory = Path.of("$path.stages")
     var afterAdmission: () -> Unit = {}
@@ -167,11 +196,11 @@ internal suspend fun RestoreWindow.review(): RestoreActions {
 }
 
 class RestoreControllerTest {
-    private fun fixture(block: suspend RestoreFixture.() -> Unit) = libraryTest { path -> fixture(path, block) }
+    private fun fixture(block: suspend RestoreFixture.() -> Unit) = libraryTest { path -> fixture(path, block = block) }
 
-    private suspend fun fixture(path: String, block: suspend RestoreFixture.() -> Unit) {
+    private suspend fun fixture(path: String, merge: MergePolicy? = null, available: Long = 128L shl 20, block: suspend RestoreFixture.() -> Unit) {
         withTimeout(15_000) {
-            val f = RestoreFixture(path)
+            val f = RestoreFixture(path, available = available, merge = merge)
             try {
                 f.ready()
                 f.block()
@@ -1240,23 +1269,39 @@ class RestoreControllerTest {
         closed.close()
     }
 
+    /** The second of two commits, whose receipt has the earlier time, so that neither the oldest nor the latest time picks it. */
     @Test
-    fun checkingAgainAfterAFailedStartupReadShowsTheLatestReceipt() = fixture {
-        val a = window(bytes)
-        a.choose()
-        a.review().confirm()
-        val latest = controller.status.first { it is RestoreStatus.Imported } as RestoreStatus.Imported
-        driver.beforeReceipt = { throw java.io.IOException() }
-        starting(library) { starting, _ ->
-            assertTrue(starting.status.first { it != RestoreStatus.Loading } == RestoreStatus.Unknown)
-            val w = starting.openWindow { null }
-            w.checkAgain()
-            assertTrue(starting.status.first { it != RestoreStatus.Loading } == RestoreStatus.Unknown)
-            driver.beforeReceipt = {}
-            w.checkAgain()
-            val shown = starting.status.first { it != RestoreStatus.Loading } as RestoreStatus.Imported
-            assertEquals(latest.at, shown.at)
-            assertEquals(latest.counts, shown.counts)
+    fun checkingAgainAfterAFailedStartupReadShowsTheLatestReceipt() = libraryTest { path ->
+        val one: Fields = {
+            source(7, "Site")
+            series(7, "S") { text(3, "Shown"); chapter("c") { float(9, 1f) } }
+        }
+        seed(path, fields = one)
+        fixture(path, merge = MergeProbe().policy, available = 1L shl 30) {
+            val seeded = assertIs<RestoreStatus.Imported>(controller.status.value)
+            val w = opened {
+                one()
+                series(7, "N") { text(3, "New"); chapter("n") { float(9, 1f) } }
+            }
+            w.comparedWith()
+            w.reviewedMerge().confirm()
+            val merged = assertIs<RestoreStatus.Imported>(w.mergeResult())
+            assertNotEquals(seeded.counts, merged.counts)
+            val earlier = seeded.at.toEpochMilliseconds() - 1
+            rawExecute(path, "UPDATE import_receipt SET applied_at = $earlier WHERE mode = 'merge'")
+            driver.beforeReceipt = { throw java.io.IOException() }
+            starting(library) { starting, _ ->
+                assertTrue(starting.status.first { it != RestoreStatus.Loading } == RestoreStatus.Unknown)
+                val again = starting.openWindow { null }
+                again.checkAgain()
+                assertTrue(starting.status.first { it != RestoreStatus.Loading } == RestoreStatus.Unknown)
+                driver.beforeReceipt = {}
+                again.checkAgain()
+                val shown = starting.status.first { it != RestoreStatus.Loading } as RestoreStatus.Imported
+                assertEquals(kotlin.time.Instant.fromEpochMilliseconds(earlier), shown.at)
+                assertEquals(merged.counts, shown.counts)
+                assertTrue(shown.isMerge)
+            }
         }
     }
 

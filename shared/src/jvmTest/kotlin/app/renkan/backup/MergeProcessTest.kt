@@ -48,7 +48,7 @@ class MergeProcessTest {
                 assertTrue(Files.list(fixture.directory).use { it.findAny().isEmpty })
                 val status = assertIs<RestoreStatus.Imported>(fixture.controller.status.value)
                 assertEquals(committed, status.isMerge, phase)
-                assertTrue(status === fixture.controller.last.value)
+                assertTrue(status === fixture.controller.outcome.value.last)
                 assertEquals(0, fixture.driver.writes)
                 fixture.library.openDatabase().read { reader ->
                     assertEquals(if (committed) 2 else 1, reader.imports.receipts().size)

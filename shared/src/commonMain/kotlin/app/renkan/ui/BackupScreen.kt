@@ -95,8 +95,10 @@ internal fun BackupScreen(
 ) {
     val window = backups as? RestoreWindow
     val frame = window?.frame?.collectAsState()?.value
-    val result = window?.status?.collectAsState()?.value
-    val last = window?.last?.collectAsState()?.value
+    // One state, so that the result and the last receipt shown are always of the same moment.
+    val outcome = window?.outcome?.collectAsState()?.value
+    val result = outcome?.status
+    val last = outcome?.last
     val actions = remember(backups, frame, visit) { if (frame == null) backups else checkNotNull(visit).actions(frame) }
     val shown = frame?.state ?: backups.state.collectAsState().value
     val listing = library?.state?.collectAsState()?.value

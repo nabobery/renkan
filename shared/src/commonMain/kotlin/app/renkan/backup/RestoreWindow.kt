@@ -22,6 +22,9 @@ internal sealed interface RestoreStatus {
     class Imported(val at: Instant, val groups: Set<ImportGroup>, val counts: ImportCounts, val discrepancy: Boolean, val isMerge: Boolean) : RestoreStatus
 }
 
+/** [status] as it is shown, and [last], the last import that the library is known to have a receipt of, whatever [status] says of a later one. */
+internal data class RestoreOutcome(val status: RestoreStatus = RestoreStatus.Loading, val last: RestoreStatus.Imported? = null)
+
 internal enum class MergeRefusal { Stale, TooLarge }
 
 internal enum class RestoreStep { Preview, Checking, Confirm, Preparing, Refused }
@@ -59,8 +62,8 @@ internal interface RestoreWindow : BackupPreviews {
     val frame: StateFlow<RestoreFrame>
     val status: StateFlow<RestoreStatus>
 
-    /** The last import that the library is known to have a receipt of, whatever [status] says of a later one. */
-    val last: StateFlow<RestoreStatus.Imported?>
+    /** [status] and the last receipt, published together. */
+    val outcome: StateFlow<RestoreOutcome>
     fun detachView(replaced: Boolean)
     fun belongsTo(library: LocalLibrary?): Boolean
     fun actions(displayed: RestoreFrame): RestoreActions

@@ -185,7 +185,7 @@ class LibraryController internal constructor(
     /** What changes wait for while a merge writes, or null when none does. Guarded by [admission]. */
     private var claim: CompletableDeferred<Unit>? = null
 
-    /** Set when closing reaches the database, after which no [RestoreListing.write] or [RestoreListing.claim] is accepted. Guarded by [admission]. */
+    /** Set when closing starts, after which no [RestoreListing.write] or [RestoreListing.claim] is accepted. Guarded by [admission]. */
     private var restoreWritesClosed = false
 
     /** Completes when the accepted [RestoreListing] write ends, which closing waits for. Guarded by [admission]. */
@@ -893,30 +893,31 @@ class LibraryController internal constructor(
      * Starts closing the library on its own scope, the first time it is called, and returns that
      * closing. From then on no chapter opens. Closing waits for every chapter to close, including
      * one whose closing started just before, so its last settled place is saved before the library
-     * closes, and for every change to the library's organization asked for before it started. Before
-     * closing the database it stops accepting restore writes or merges and waits for any already
-     * accepted to finish. Later calls return the same job, so an application can quit once it
-     * completes without waiting on its interface thread or closing twice.
+     * closes, and for every change to the library's organization asked for before it started. From
+     * the first call no restore write or merge is accepted, and before closing the database it waits
+     * for any accepted before then to finish. Later calls return the same job, so an application can
+     * quit once it completes without waiting on its interface thread or closing twice.
      */
     @OptIn(DelicateCoroutinesApi::class)
-    fun closeInBackground(): Job = synchronized(sessions) {
-        shutdown ?: scope.launch(start = CoroutineStart.ATOMIC) {
-            withContext(NonCancellable) {
-                closeChapter()
-                synchronized(sessions) { closing }?.join()
-                running?.cancelAndJoin()
-                edits.close()
-                editor.join()
-                synchronized(admission) {
-                    restoreWritesClosed = true
-                    claim ?: activeRestoreWrite
-                }?.await()
-                serial.withLock {
-                    if (database.isCompleted && !database.isCancelled) runCatching { database.await().close() }
-                    database.cancel()
+    fun closeInBackground(): Job {
+        // Not under sessions, so that the two locks are never held together.
+        synchronized(admission) { restoreWritesClosed = true }
+        return synchronized(sessions) {
+            shutdown ?: scope.launch(start = CoroutineStart.ATOMIC) {
+                withContext(NonCancellable) {
+                    closeChapter()
+                    synchronized(sessions) { closing }?.join()
+                    running?.cancelAndJoin()
+                    edits.close()
+                    editor.join()
+                    synchronized(admission) { claim ?: activeRestoreWrite }?.await()
+                    serial.withLock {
+                        if (database.isCompleted && !database.isCancelled) runCatching { database.await().close() }
+                        database.cancel()
+                    }
                 }
-            }
-        }.also { shutdown = it }
+            }.also { shutdown = it }
+        }
     }
 
     /**

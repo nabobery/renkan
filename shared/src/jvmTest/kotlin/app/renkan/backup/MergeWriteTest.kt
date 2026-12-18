@@ -17,12 +17,15 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
+import kotlin.test.assertNotSame
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
 private fun ProtoWriter.search(source: Long, name: String) = message(600) { text(1, name); text(2, "query"); varint(4, source) }
@@ -120,7 +123,7 @@ class MergeWriteTest {
         val probe = MergeProbe()
         merging(probe) {
             val seeded = assertIs<RestoreStatus.Imported>(controller.status.value)
-            assertSame(seeded, controller.last.value)
+            assertSame(seeded, controller.outcome.value.last)
             assertFalse(seeded.isMerge)
             val w = opened(later)
             assertTrue(w.comparedWith().canReview)
@@ -135,7 +138,7 @@ class MergeWriteTest {
             val stored = assertIs<RestoreStatus.Imported>(w.mergeResult())
             assertTrue(stored.isMerge)
             assertFalse(stored.discrepancy)
-            assertSame(stored, w.last.value)
+            assertSame(stored, w.outcome.value.last)
             assertEquals(0L, inUse)
             assertEquals(setOf("Shown", "Kept", "New"), titles())
             assertEquals(1 to 2, driver.writes to receipts())
@@ -260,38 +263,31 @@ class MergeWriteTest {
     }
 
     @Test
-    fun aChangeThatIsNotShownYetTurnsTheImportDown() = merging {
+    fun aChangeThatIsNotShownYetTurnsTheImportDown() = merging(isCounted = true) {
         val w = opened(later)
         w.comparedWith()
         w.merge.change(MergeEdit.Consent(MergeConsent.FileExistingTitles, true))
         w.compared()
         val confirm = w.reviewedMerge()
         val chapter = library.state.value.editions.single { it.seriesTitle == "Kept" }.chapters.single().id
-        val entered = CompletableDeferred<Unit>()
-        val release = CountDownLatch(1)
-        // Only the mark's own transaction is held. The look for the receipt waits behind it.
-        driver.beforeBegin = {
-            driver.beforeBegin = {}
-            entered.complete(Unit)
-            check(release.await(10, SECONDS))
+        val before = library.state.value.listingVersion
+        val tasks = checkNotNull(libraryDispatcher)
+        until { tasks.isIdle }
+        // The mark is accepted and held before it takes the listing or SQLite, so the look for the receipt goes on.
+        tasks.hold()
+        try {
+            library.setBookmark(chapter, true)
+            confirm.confirm()
+            val refused = w.merging { it.problem == MergeProblem.LibraryBusy }
+            assertEquals(MergeStep.Choosing, refused.step)
+            assertEquals(before, library.state.value.listingVersion)
+            assertEquals(0, driver.writes)
+        } finally {
+            tasks.release()
         }
-        // The relist is held, so the mark is stored and not shown when the import is confirmed.
-        val relisting = CompletableDeferred<Unit>()
-        val show = CountDownLatch(1)
-        driver.beforeListing = {
-            driver.beforeListing = {}
-            relisting.complete(Unit)
-            check(show.await(10, SECONDS))
-        }
-        library.setBookmark(chapter, true)
-        entered.await()
-        confirm.confirm()
-        assertEquals(MergeStep.Preparing, w.frame.value.merge!!.step)
-        release.countDown()
-        relisting.await()
-        assertEquals(0, driver.writes)
-        show.countDown()
-        w.merging { it.isSettled() && it.step == MergeStep.Choosing && !it.choices.filesExistingTitles }
+        val version = library.state.first { state -> state.listingVersion > before && state.editions.any { edition -> edition.chapters.any { it.id == chapter && it.bookmarked } } }
+            .listingVersion
+        w.frame.first { it.listingVersion == version && it.merge?.isSettled() == true && it.merge.step == MergeStep.Choosing && !it.merge.choices.filesExistingTitles }
         assertEquals(0, driver.writes)
         assertTrue(library.openDatabase().read { it.isBookmarked(chapter) })
         w.reviewedMerge().confirm()
@@ -434,7 +430,7 @@ class MergeWriteTest {
         val before = libraryRows(path)
         confirm.confirm()
         assertEquals(MergeRefusal.Stale, assertIs<RestoreStatus.NotMerged>(w.mergeResult()).reason)
-        assertSame<RestoreStatus?>(seeded, w.last.value)
+        assertSame<RestoreStatus?>(seeded, w.outcome.value.last)
         assertEquals(before, libraryRows(path))
         assertEquals(1, driver.writes)
         // Another file can be compared and stored afterwards.
@@ -458,7 +454,7 @@ class MergeWriteTest {
     @Test
     fun aCommitThatFailsIsToldApartFromALostAnswer() {
         for (isCommitted in listOf(false, true)) merging {
-            val seeded = controller.last.value
+            val seeded = controller.outcome.value.last
             val w = opened(later)
             w.comparedWith()
             var fired = 0
@@ -468,11 +464,11 @@ class MergeWriteTest {
             val result = w.mergeResult()
             assertEquals(1 to 1, fired to driver.writes)
             if (isCommitted) {
-                assertSame(assertIs<RestoreStatus.Imported>(result), w.last.value)
+                assertSame(assertIs<RestoreStatus.Imported>(result), w.outcome.value.last)
                 assertEquals(setOf("Shown", "Kept", "New"), titles())
             } else {
                 assertSame(RestoreStatus.NotApplied, result)
-                assertSame(seeded, w.last.value)
+                assertSame(seeded, w.outcome.value.last)
                 assertEquals(setOf("Shown", "Kept"), titles())
             }
         }
@@ -480,7 +476,7 @@ class MergeWriteTest {
 
     @Test
     fun anUnreadableResultIsReadAgainByItsIdAndNeverWrittenAgain() = merging { path ->
-        val seeded = controller.last.value
+        val seeded = controller.outcome.value.last
         val w = opened(later)
         w.comparedWith()
         val confirm = w.reviewedMerge()
@@ -490,7 +486,7 @@ class MergeWriteTest {
         }
         confirm.confirm()
         assertSame(RestoreStatus.Unknown, w.mergeResult())
-        assertSame(seeded, w.last.value)
+        assertSame(seeded, w.outcome.value.last)
         assertEquals(0L, controller.reservedBytes)
         val other = window(proto(later))
         other.choose()
@@ -501,7 +497,7 @@ class MergeWriteTest {
         w.checkAgain()
         val stored = assertIs<RestoreStatus.Imported>(w.status.first { it is RestoreStatus.Imported })
         assertTrue(stored.isMerge)
-        assertSame(stored, w.last.value)
+        assertSame(stored, w.outcome.value.last)
         assertEquals(1 to 2, driver.writes to receipts())
     }
 
@@ -541,7 +537,7 @@ class MergeWriteTest {
         driver.beforeReceipt = {}
         checksAgain(w)
         assertSame(RestoreStatus.NotApplied, w.mergeResult())
-        assertSame(latest, w.last.value)
+        assertSame(latest, w.outcome.value.last)
         assertEquals(2 to 2, driver.writes to receipts())
     }
 
@@ -618,16 +614,44 @@ class MergeWriteTest {
                 entered.complete(Unit)
                 check(release.await(10, SECONDS))
             }
-            w.reviewedMerge().confirm()
-            entered.await()
-            assertSame(RestoreStatus.Finishing, other.status.value)
-            leave(w)
-            release.countDown()
+            try {
+                w.reviewedMerge().confirm()
+                entered.await()
+                assertSame(RestoreStatus.Finishing, other.status.value)
+                leave(w)
+            } finally {
+                release.countDown()
+                driver.beforeCommit = {}
+            }
             val stored = other.status.first { it is RestoreStatus.Imported }
-            assertSame<RestoreStatus?>(stored, other.last.value)
+            assertSame<RestoreStatus?>(stored, other.outcome.value.last)
             assertEquals(1, driver.writes)
             assertEquals(setOf("Shown", "Kept", "New"), titles())
         }
+    }
+
+    @Test
+    fun theResultAndTheLastReceiptAreShownTogether() = merging {
+        val seeded = assertIs<RestoreStatus.Imported>(controller.status.value)
+        val w = opened(later)
+        val seen = java.util.concurrent.CopyOnWriteArrayList<RestoreOutcome>()
+        // Unconfined, so that it sees each outcome as it is published.
+        val watching = scope.launch(Dispatchers.Unconfined) { w.outcome.collect { seen.add(it) } }
+        val stored = try {
+            w.comparedWith()
+            w.reviewedMerge().confirm()
+            assertIs<RestoreStatus.Imported>(w.mergeResult()).also { stored -> w.outcome.first { it.status === stored } }
+        } finally {
+            watching.cancel()
+        }
+        assertNotSame(seeded, stored)
+        assertEquals(RestoreOutcome(seeded, seeded), seen.first())
+        assertTrue(seen.any { it.status == RestoreStatus.Finishing && it.last === seeded })
+        for (outcome in seen) {
+            if (outcome.status is RestoreStatus.Imported) assertSame(outcome.status, outcome.last, "$outcome")
+            if (outcome.last === stored) assertSame<RestoreStatus>(stored, outcome.status, "$outcome")
+        }
+        assertEquals(RestoreOutcome(stored, stored), seen.last())
     }
 
     @Test
@@ -637,7 +661,7 @@ class MergeWriteTest {
         driver.afterCommit = { driver.beforeListing = { driver.beforeListing = {}; throw IOException() } }
         w.reviewedMerge().confirm()
         val stored = assertIs<RestoreStatus.Imported>(w.mergeResult())
-        assertSame(stored, w.last.value)
+        assertSame(stored, w.outcome.value.last)
         assertFalse(library.state.value.categoriesCurrent)
         assertTrue(library.state.value.editions.none { it.importedFrom != null })
         library.retryListing()
@@ -657,13 +681,17 @@ class MergeWriteTest {
         }
         val shown = library.state.value.editions.single { it.seriesTitle == "Shown" }
         val open = library.state.value.categories.single()
-        w.reviewedMerge().confirm()
-        entered.await()
-        library.setBookmark(shown.chapters.single().id, true)
-        library.hideCategory(open.id)
-        library.addFile()
-        assertNull(library.state.value.activity)
-        release.countDown()
+        try {
+            w.reviewedMerge().confirm()
+            entered.await()
+            library.setBookmark(shown.chapters.single().id, true)
+            library.hideCategory(open.id)
+            library.addFile()
+            assertNull(library.state.value.activity)
+        } finally {
+            release.countDown()
+            driver.beforeCommit = {}
+        }
         assertIs<RestoreStatus.Imported>(w.mergeResult())
         val after = library.state.first { state -> state.categoriesCurrent && state.categories.single().hidden }
         assertEquals(3, after.editions.size)
@@ -720,9 +748,9 @@ class MergeWriteTest {
             assertEquals(1 to 2, driver.writes to receipts())
             val other = reviewed { searched(); series(7, "N") }
             other.reviewedMerge().confirm()
-            val last = other.last.value
+            val last = other.outcome.value.last
             assertSame(RestoreStatus.Conflict, other.status.first { it == RestoreStatus.Conflict })
-            assertSame(last, other.last.value)
+            assertSame(last, other.outcome.value.last)
             assertEquals(1, driver.writes)
             // After a conflict nothing more is merged until the library is opened again.
             ids = { ImportAttemptId.random() to ImportCollectionId.random() }
@@ -764,18 +792,20 @@ class MergeWriteTest {
             entered.complete(Unit)
             check(release.await(10, SECONDS))
         }
-        confirm.confirm()
-        entered.await()
-        try {
+        val (next, status) = try {
+            confirm.confirm()
+            entered.await()
             library.addFile()
             picking.await()
+            release.countDown()
+            combine(again.frame, controller.status, ::Pair).first { (shown, status) ->
+                status !== stored || shown.merge?.problem != null
+            }
         } finally {
             release.countDown()
+            picked.complete(Unit)
+            driver.beforeReceipt = {}
         }
-        val (next, status) = combine(again.frame, controller.status, ::Pair).first { (shown, status) ->
-            status !== stored || shown.merge?.problem != null
-        }
-        picked.complete(Unit)
         assertSame(stored, status)
         assertEquals(MergeProblem.LibraryBusy, assertNotNull(next.merge).problem)
         assertEquals(1, driver.writes)

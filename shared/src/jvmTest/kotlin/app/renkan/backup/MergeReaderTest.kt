@@ -57,6 +57,10 @@ class MergeReaderTest {
     private class Reading(path: String, root: Path) {
         val driver = RestoreDriver().apply { seesMerges = true }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+        /** Runs the library and its reader, apart from [scope], so that a test sees when nothing of them runs. */
+        val tasks = CountingDispatcher()
+        val libraryScope = CoroutineScope(SupervisorJob() + tasks)
         val file: Path = root.resolve("L.cbz").also { file ->
             Files.write(file, TestZip.archive((1..3).map { TestZip.Entry("$it.png", RealImages.stripedPng(800, 1200, band = 1200, first = it), TestZip.DEFLATED) }))
         }
@@ -67,7 +71,7 @@ class MergeReaderTest {
         @Volatile var beforeReading: () -> suspend () -> Unit = { {} }
         private val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
         val library = LibraryController(
-            path, PathDocuments(), picker, NoGrants, scope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()),
+            path, PathDocuments(), picker, NoGrants, libraryScope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()),
             beforeReading = { beforeReading() }, open = { LibraryDatabase.open(it, driver) },
         )
         val restore = RestoreController(
@@ -111,6 +115,7 @@ class MergeReaderTest {
                 { reading.restore.end() },
                 { reading.library.close() },
                 { reading.scope.cancel() },
+                { reading.libraryScope.cancel() },
             )
         } finally {
             root.toFile().deleteRecursively()
@@ -193,8 +198,10 @@ class MergeReaderTest {
             val writing = restore.current()
             val reader = open()
             assertSame(writing, ended.await())
-            until { reached.isCompleted || reader.view.value != ReaderView.Opening }
-            assertTrue(reached.isCompleted)
+            // Nothing of the library runs, so the loading waits inside the end of the work.
+            until { (reached.isCompleted && tasks.isIdle) || reader.view.value != ReaderView.Opening }
+            assertTrue(reached.isCompleted && tasks.isIdle)
+            assertEquals(ReaderView.Opening, reader.view.value)
             // SQLite is free, so only the import holds the chapter back.
             library.openDatabase().read { }
             assertNull(withTimeoutOrNull(1_000) { reader.view.first { it != ReaderView.Opening } })

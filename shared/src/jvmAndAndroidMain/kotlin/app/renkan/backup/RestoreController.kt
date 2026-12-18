@@ -32,6 +32,7 @@ import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -73,8 +74,10 @@ internal class RestoreController(
     private var refusal: MergeRefusal? = null
     private val mutableStatus = MutableStateFlow<RestoreStatus>(RestoreStatus.Loading)
     val status = mutableStatus.asStateFlow()
-    private val mutableLast = MutableStateFlow<RestoreStatus.Imported?>(null)
-    val last = mutableLast.asStateFlow()
+    private val mutableOutcome = MutableStateFlow(RestoreOutcome())
+
+    /** [status] together with the last import the library is known to have a receipt of, so that the two always agree. */
+    val outcome = mutableOutcome.asStateFlow()
     private var recovery: Job? = null
 
     /** Only the running [Work] uses it, and each waits for the one before. */
@@ -97,9 +100,15 @@ internal class RestoreController(
         runCatching { staging.clear() }
     })
 
-    /** Under [lock]. Keeps [last] with every receipt that is read. */
+    /** Shows [status] and keeps the last receipt in [outcome] as it is. */
+    private fun showStatus(status: RestoreStatus) {
+        mutableOutcome.update { it.copy(status = status) }
+        mutableStatus.value = status
+    }
+
+    /** Under [lock]. Keeps the last receipt in [outcome] with every receipt that is read. */
     private fun settle(result: RestoreStatus) {
-        if (result is RestoreStatus.Imported) mutableLast.value = result
+        mutableOutcome.update { RestoreOutcome(result, if (result is RestoreStatus.Imported) result else it.last) }
         mutableStatus.value = result
     }
 
@@ -128,7 +137,7 @@ internal class RestoreController(
             val prior = pending
             val refused = refusal
             val busy = if (prior == null) RestoreStatus.Loading else RestoreStatus.Finishing
-            mutableStatus.value = busy
+            showStatus(busy)
             recovery = scope.launch(Dispatchers.IO) {
                 val recovered = try {
                     library.openDatabase().recover(prior).unlessRefused(refused)
@@ -196,7 +205,7 @@ internal class RestoreController(
         override val frame = view.asStateFlow()
         override val state = preview.asStateFlow()
         override val status = this@RestoreController.status
-        override val last = this@RestoreController.last
+        override val outcome = this@RestoreController.outcome
         @Volatile private var attachment = Any()
 
         override fun detachView(replaced: Boolean) {
@@ -537,7 +546,7 @@ internal class RestoreController(
                 s.finishing = true
             }
             return withContext(NonCancellable) {
-                mutableStatus.value = RestoreStatus.Finishing
+                showStatus(RestoreStatus.Finishing)
                 s.publish(RestoreFrame())
                 gate.invalidate()
                 existing
@@ -574,7 +583,7 @@ internal class RestoreController(
                 }
             },
         ) {
-            mutableStatus.value = RestoreStatus.Finishing
+            showStatus(RestoreStatus.Finishing)
             s.publish(RestoreFrame())
             reviewed.apply(db, rows)
         }
@@ -640,11 +649,11 @@ internal class RestoreController(
             if (stored != null) {
                 gate.write(version, probe = {}, ::promote) {
                     s.recorded = known.result(stored)
-                    mutableStatus.value = RestoreStatus.Finishing
+                    showStatus(RestoreStatus.Finishing)
                     s.publish(RestoreFrame())
                 }
             } else gate.claim(version, probe, ::promote) {
-                mutableStatus.value = RestoreStatus.Finishing
+                showStatus(RestoreStatus.Finishing)
                 s.publish(RestoreFrame())
                 s.recorded = try {
                     known.result(db.writeMerge(merge, Instant.fromEpochMilliseconds(Clock.System.now().toEpochMilliseconds())))
@@ -705,7 +714,7 @@ internal class RestoreController(
                                     pending = candidate
                                     s.finishing = true
                                 }
-                                mutableStatus.value = RestoreStatus.Finishing
+                                showStatus(RestoreStatus.Finishing)
                                 s.accepted.complete(binding.shown)
                                 return@collectLatest
                             }

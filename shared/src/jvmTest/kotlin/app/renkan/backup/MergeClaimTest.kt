@@ -1,6 +1,9 @@
 package app.renkan.backup
 
 import app.renkan.library.LibraryController
+import app.renkan.library.access.ArchiveStaging
+import app.renkan.library.access.PathDocuments
+import app.renkan.library.index.TestZip
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.LibraryDatabase
@@ -10,7 +13,14 @@ import app.renkan.library.storage.LocalPageImport
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.seed
 import app.renkan.library.storage.withLibrary
+import app.renkan.reader.DesktopPageImaging
+import app.renkan.reader.PageReading
+import app.renkan.reader.ReaderLimits
+import app.renkan.reader.ReaderResources
+import app.renkan.reader.ReaderView
+import app.renkan.reader.RealImages
 import java.io.IOException
+import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.test.Test
@@ -25,14 +35,14 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
 /** What a merge and the changes a person asks for do to each other. */
 class MergeClaimTest {
-    private fun claiming(block: suspend RestoreFixture.(LibraryController.RestoreListing) -> Unit) = libraryTest { path ->
+    /** With [isCounted], the library runs on a [CountingDispatcher] of its own. */
+    private fun claiming(isCounted: Boolean = false, block: suspend RestoreFixture.(LibraryController.RestoreListing) -> Unit) = libraryTest { path ->
         seed(path) {
             category("Open", 1)
             series(7, "S") { text(3, "Shown"); varint(17, 1); chapter("c") { float(9, 1f) } }
@@ -41,7 +51,7 @@ class MergeClaimTest {
             val page = LocalPageImport("1.png", 0, "1".repeat(64))
             db.write { it.importEdition(LocalEditionImport("Local", null, null, listOf(LocalChapterImport("local/L.cbz", "1", null, listOf(page))))) }
         }
-        val fixture = RestoreFixture(path)
+        val fixture = RestoreFixture(path, libraryDispatcher = if (isCounted) CountingDispatcher() else null)
         val gate = fixture.library.RestoreListing()
         endingAfter(
             {
@@ -93,12 +103,13 @@ class MergeClaimTest {
     }
 
     @Test
-    fun changesAskedForDuringTheClaimWaitForItAndThenAllRun() = claiming { gate ->
+    fun changesAskedForDuringTheClaimWaitForItAndThenAllRun() = claiming(isCounted = true) { gate ->
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
         val shown = edition("Shown")
         val kept = edition("Local")
         val category = open
+        val tasks = checkNotNull(libraryDispatcher)
         val claim = scope.async {
             gate.claim(version, probe = {}, promote = { true }) {
                 entered.complete(Unit)
@@ -117,7 +128,8 @@ class MergeClaimTest {
             library.removeEdition(kept.id)
             // What isn't a change of the library's organization only waits for its transaction.
             withTimeout(5_000) { db.write { it.createCategory("Meanwhile") } }
-            delay(200)
+            // Nothing of the library runs, so the first change waits for the claim and the others behind it.
+            until { tasks.isIdle }
             db.read { reader ->
                 assertFalse(reader.isBookmarked(shown.chapters.single().id))
                 assertFalse(reader.categories().single { it.id == category }.hidden)
@@ -127,7 +139,7 @@ class MergeClaimTest {
             release.complete(Unit)
         }
         assertEquals("written", claim.await())
-        delay(100)
+        until { tasks.isIdle }
         assertFalse(db.read { it.isBookmarked(shown.chapters.single().id) })
         gate.release()
         val after = library.state.first { it.removed.isNotEmpty() && it.canStartAction && it.categoriesCurrent }
@@ -288,5 +300,69 @@ class MergeClaimTest {
             gate.release()
         }
         assertFalse(promoted)
+    }
+
+    /**
+     * Closes the library while the open chapter's last settled place waits for its transaction, before closing shows the
+     * closed chapter, and asks for a claim meanwhile. The listing is still the one the claim asks for, and nothing else
+     * holds the library.
+     */
+    @Test
+    fun aClaimWhileClosingWaitsForTheOpenChapterIsRefused() = libraryTest { path ->
+        seed(path) { series(7, "S") { chapter("c") } }
+        val root = Files.createTempDirectory("renkan-merge-claim").toRealPath()
+        try {
+            val file = root.resolve("L.cbz")
+            Files.write(file, TestZip.archive((1..3).map { TestZip.Entry("$it.png", RealImages.stripedPng(800, 1200, band = 1200, first = it), TestZip.DEFLATED) }))
+            val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
+            val fixture = RestoreFixture(path, reading = PageReading(resources, DesktopPageImaging()))
+            fixture.pickArchive = { PathDocuments.describe(file) }
+            val release = CountDownLatch(1)
+            endingAfter(
+                {
+                    withTimeout(30_000) {
+                        with(fixture) {
+                            ready()
+                            library.addFile()
+                            val chapter = library.state.first { state -> state.activity == null && state.editions.any { it.importedFrom == null } }
+                                .editions.single { it.importedFrom == null }.chapters.single()
+                            library.openChapter(chapter.id)
+                            val reader = assertNotNull(library.reader.value)
+                            reader.setViewport(400, 600)
+                            reader.view.first { it is ReaderView.Showing }
+                            val gate = library.RestoreListing()
+                            // Only the save of the settled place is held, so closing the chapter waits for it.
+                            val entered = CompletableDeferred<Unit>()
+                            driver.beforeBegin = {
+                                driver.beforeBegin = {}
+                                entered.complete(Unit)
+                                check(release.await(20, SECONDS))
+                            }
+                            reader.scrollBy(900f)
+                            reader.settle()
+                            entered.await()
+                            val before = version
+                            val closing = library.closeInBackground()
+                            // Closing took the chapter off, and now waits for it to close.
+                            until { library.reader.value == null }
+                            var promoted = false
+                            try {
+                                assertNull(gate.claim(before, probe = {}, promote = { promoted = true; true }) { error("Nothing may be written.") })
+                                assertEquals(before, version)
+                            } finally {
+                                gate.release()
+                                release.countDown()
+                            }
+                            assertFalse(promoted)
+                            closing.join()
+                        }
+                    }
+                },
+                { release.countDown() },
+                { fixture.end() },
+            )
+        } finally {
+            root.toFile().deleteRecursively()
+        }
     }
 }
