@@ -61,17 +61,19 @@ internal fun mergePreviewOf(plan: MergePlan, page: Int, categoryPage: Int = 0): 
 internal fun chapterOffers(plan: MergePlan, title: Int, page: Int): Pair<List<ChapterOffer>, Boolean> {
     require(page >= 0)
     val match = plan.facts.titles.getOrNull(title) as? TitleMatch.Open ?: return emptyList<ChapterOffer>() to false
+    val offered = plan.offeredChapters(title)
     val first = page.toLong() * TitlePage.ROWS
-    if (first >= match.chapters.size) return emptyList<ChapterOffer>() to false
-    val found = match.chapters.asSequence().withIndex().mapNotNull { (position, chapter) ->
-        chapter ?: return@mapNotNull null
+    if (first >= offered.size) return emptyList<ChapterOffer>() to false
+    val end = minOf(offered.size.toLong(), first + TitlePage.ROWS).toInt()
+    val rows = offered.subList(first.toInt(), end).mapNotNull { position ->
+        val chapter = match.chapters[position] ?: return@mapNotNull null
         ChapterOffer(
             position, chapter.shownNumber?.shortened(), chapter.shownTranslation?.shortened(),
             claim = plan.isOffered(MergeItem.Claim(title, position)), bookmark = plan.isOffered(MergeItem.Bookmark(title, position)),
             history = plan.isOffered(MergeItem.History(title, position)),
-        ).takeIf { it.claim || it.bookmark || it.history }
-    }.drop(first.toInt()).take(TitlePage.ROWS + 1).toList()
-    return found.take(TitlePage.ROWS) to (found.size > TitlePage.ROWS)
+        )
+    }
+    return rows to (offered.size > end)
 }
 
 /** What a screen may call a source. */

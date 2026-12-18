@@ -552,13 +552,14 @@ private fun differences(series: ImportedSeries, stored: ImportedTitleFacts): Lis
     text(TitleValue.Artist, series.artist, stored.artist)
     text(TitleValue.Author, series.author, stored.author)
     text(TitleValue.Description, series.description, stored.description)
-    if (series.genres.isNotEmpty() && series.genres.filter(::isWhole) != stored.genres) add(DifferentValue(TitleValue.Genres, stored.genres))
+    val genres = series.genres.filter(::isWhole)
+    if (genres.isNotEmpty() && genres != stored.genres) add(DifferentValue(TitleValue.Genres, stored.genres))
     if (series.status.isWritten && series.status.value != (stored.status ?: 0)) add(DifferentValue(TitleValue.Status, stored.status))
     text(TitleValue.Notes, series.notes.value.takeIf { series.notes.isWritten }, stored.notes)
 }
 
 private fun olderDetails(series: ImportedSeries, stored: ImportedTitleFacts): StoredTitleDetails? {
-    val translators = series.excludedTranslators.filter(::isWhole).takeIf { series.excludedTranslators.isNotEmpty() }
+    val translators = series.excludedTranslators.filter(::isWhole).takeIf { it.isNotEmpty() }
     val incoming = StoredTitleDetails(
         series.addedAt.value.raw.takeIf { series.addedAt.isWritten }, series.membershipChangedAt?.raw, series.changedAt.value.raw.takeIf { series.changedAt.isWritten },
         series.legacyViewer.stated, series.viewerFlags, series.chapterFlags.stated, series.updateStrategy.stated, series.hasDetails.stated, translators,

@@ -32,12 +32,13 @@ internal class FakeLibrary(
     val searches: List<StoredSearch> = emptyList(),
     val format: String? = "android",
     val shown: Set<Pair<String, String>> = emptySet(),
+    val hiddenEditions: Set<EditionId> = emptySet(),
 ) : StoredLibrary {
     override fun hasFormat(collection: ImportCollectionId, format: ImportFormat) = this.format?.let { it == format.code }
     override fun categories() = live
     override fun baselines(collection: ImportCollectionId) = baselines
     override fun title(collection: ImportCollectionId, sourceKey: String, seriesKey: String) = titles[sourceKey to seriesKey]
-    override fun isHidden(edition: EditionId) = false
+    override fun isHidden(edition: EditionId) = edition in hiddenEditions
     override fun source(collection: ImportCollectionId, sourceKey: String) = if (sourceKey in labels) StoredSource(labels[sourceKey]) else null
     override fun searches(collection: ImportCollectionId) = searches
     override fun isShownAnywhere(sourceKey: String, seriesKey: String) = sourceKey to seriesKey in shown
