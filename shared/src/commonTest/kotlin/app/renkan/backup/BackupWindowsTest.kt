@@ -1,10 +1,12 @@
 package app.renkan.backup
 
+import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
@@ -25,6 +27,11 @@ class BackupWindowsTest {
     private val shared = Shared()
     private val windows = BackupWindows(shared)
     private val scope = CoroutineScope(Dispatchers.Unconfined + Job())
+
+    @AfterTest
+    fun tearDown() {
+        scope.cancel()
+    }
 
     private fun StateFlow<BackupState>.isIdle() = value == BackupState.Idle()
 
