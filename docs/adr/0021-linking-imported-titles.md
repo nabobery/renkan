@@ -25,7 +25,7 @@ Renkan keeps a source's editions apart by instance and keys (ADR 0011), and an i
 
 - Linking never adds, removes or restores a title. Linking a source gives its edition the same membership as its import has, and both stay equal.
 - **Add to library** is its own action, for an imported title outside the library that wasn't removed. It makes both the import and any source treat the title as a member. The membership the file stated stays as it was. Like removing and restoring, the action is refused while another action runs, waits for a merge that is being written, and is checked again when it runs.
-- A linked title outside the library is read from where it shows, as a member is. Its chapters with pages, and those its source lists now, open there, and the reader offers the same resume, Mark as unread and Clear imported reading.
+- A linked title outside the library is read from where it shows, as a member is. Its chapters with linked files, and those its source lists now, open there, and the reader offers the same resume, Mark as unread and Clear imported reading.
 - Only Restore brings an imported title back from Removed. ADRs 0004 and 0011 still decide how other titles come back.
 - Adding a source title that has an imported origin leaves it as it is when it is a member that wasn't removed, and says that it is in the library already, without asking about other titles of the same name. Otherwise Add is refused, and the person is pointed to Add to library or Restore. Reading such a title keeps its IDs, membership and removal. Opening may still update its listing, as the chapters below describe.
 - Adding files is refused when one of them is bound to a chapter of an imported edition. This is checked before anything is asked and again in the write, so no container is bound, no chapter is added beside the imported ones, no chapter gets new pages and nothing is restored.
@@ -41,7 +41,7 @@ Renkan keeps a source's editions apart by instance and keys (ADR 0011), and an i
 - From the chapter's place in the library, the person chooses a file or folder for one imported chapter. Nothing is matched by name or path, also for titles from files on the other device. Another chapter of the edition can be linked later in the same way.
 - The chapter must have no pages and no file, the edition no source, and the chosen file or folder no binding of any kind. Its pages become the chapter's first revision.
 - Access is kept as ADR 0004 says: only for committed bindings, checked again after the action. When the outcome can't be read, every grant is kept.
-- Rescan and Relink treat linked chapters like any other chapter with a file. Today Rescan skips every imported title, so it has to start checking linked ones.
+- Rescan and Relink treat linked chapters like any other chapter with a file. Today Rescan skips every imported title, so it has to start checking linked ones, also in titles outside the library that weren't removed.
 
 **Linking a source**
 
