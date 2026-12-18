@@ -148,6 +148,37 @@ class LinkedReadingTest {
         }
 
         /**
+         * A title from a backup, outside the library and visible, filed in a category the test can
+         * hide. It has one chapter that has no pages. Returns its edition and that category.
+         */
+        suspend fun seedOutsideInACategory(): Pair<EditionId, CategoryId> {
+            val title = ImportFixture.title(
+                "/outside-filed", source = "0", added = false, categories = setOf(0),
+                chapters = listOf(ImportFixture.chapter("/o1")),
+            ).copy(shownTitle = "Filed outside title")
+            val counts = mapOf(
+                ImportRecord.Nonmember to 1, ImportRecord.Chapter to 1,
+                ImportRecord.Category to 1, ImportRecord.Assignment to 1,
+            ).mapValues { mapOf(ImportOutcome.Stored to it.value) }
+            withLibrary(databasePath) { db ->
+                db.write {
+                    it.imports.restoreFresh(
+                        ImportFixture.attempt(),
+                        ImportFixture.restore(listOf(title), counts, categories = listOf(ImportFixture.open)),
+                        ImportFixture.at,
+                    )
+                }
+            }
+            return withLibrary(databasePath) { db ->
+                db.read { reader ->
+                    val edition = reader.series().flatMap { series -> reader.editions(series.id) }
+                        .single { reader.chapters(it.id).isNotEmpty() }
+                    edition.id to reader.categories().single().id
+                }
+            }
+        }
+
+        /**
          * A title from a backup, outside the library, kept in a hidden category, with one chapter
          * that has no pages. Returns its edition and the hidden category that reveals it.
          */
@@ -351,5 +382,28 @@ class LinkedReadingTest {
 
         assertTrue(marked.unlisted!!.chapters.single().read)
         assertTrue(library.openDatabase().read { it.readingProgress(chapter.id).completed })
+    }
+
+    @Test
+    fun aLinkedChapterOutsideTheLibraryTakesNoMarkOnceItsTitleIsHidden() = fixture {
+        val (outsideId, categoryId) = seedOutsideInACategory()
+        val chapter = assertNotNull(library.outsideDetails(outsideId, null, 0)).chapters.rows.single()
+        // The title shows outside the library and its chapter has a file, but nothing opened it.
+        link(chapter, archive("Outside.cbz", 1, 2))
+        val linked = assertNotNull(library.outsideDetails(outsideId, null, 0)).chapters.rows.single()
+        assertNotNull(linked.revision)
+        assertNull(idle().unlisted)
+
+        // The category its title is in is hidden, and the library reads that back before the mark.
+        val before = idle().listingVersion
+        library.hideCategory(categoryId)
+        val hidden = library.state.first {
+            it.categoriesCurrent && it.listingVersion > before && it.categories.single().hidden
+        }
+        library.markRead(linked)
+        val after = library.state.first { it.listingVersion > hidden.listingVersion }
+
+        assertEquals(hidden.notice, after.notice)
+        assertTrue(!library.openDatabase().read { it.readingProgress(linked.id).completed })
     }
 }

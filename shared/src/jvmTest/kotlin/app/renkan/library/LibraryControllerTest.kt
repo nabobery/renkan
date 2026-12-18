@@ -2186,6 +2186,35 @@ class LibraryControllerTest {
         assertEquals(0, withLibrary(databasePath) { db -> db.read { it.readingProgress(chapter.id) }.generation })
     }
 
+    @Test
+    fun anOrdinaryTitleInAHiddenCategoryStillTakesAMark() = library {
+        picker.choose(archive("Standard/Ch. 1.cbz", "1"))
+        val controller = open()
+        val listed = controller.run { addFile() }
+        val edition = listed.editions.single()
+        val chapter = edition.chapters.single()
+
+        // The title the library lists is put in a category, and that category is hidden.
+        controller.createCategory("Private")
+        val category = controller.awaitState { it.categories.isNotEmpty() }.categories.single()
+        controller.setCategoryMember(edition.id, category.id, member = true)
+        controller.awaitState { it.editions.single().categories == setOf(category.id) }
+        val before = controller.idle().listingVersion
+        controller.hideCategory(category.id)
+        val hidden = controller.awaitState {
+            it.categoriesCurrent && it.listingVersion > before && it.categories.single().hidden
+        }
+
+        // A title the library lists takes its mark whether or not its category is shown.
+        controller.markRead(chapter)
+        val after = controller.awaitState { it.listingVersion > hidden.listingVersion }
+        controller.close()
+
+        assertTrue(after.editions.single().chapters.single().read)
+        assertEquals(listOf(0L), completionGenerations(chapter.id))
+        assertEquals(hidden.notice, after.notice)
+    }
+
     /** One imported title outside the library and visible, and one hidden in the category named "Private". */
     private suspend fun Library.seedAddable() {
         val visible = ImportFixture.title("/visible", "0", added = false).let {
