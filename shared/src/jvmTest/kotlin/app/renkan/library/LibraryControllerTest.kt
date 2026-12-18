@@ -672,17 +672,21 @@ class LibraryControllerTest {
         withLibrary(databasePath) {}
         keepAway(kept)
         picker.choose(files.resolve("Selected"))
-        val controller = open()
-
+        // Read while no controller holds the database, before it opens and after it closed.
         val before = snapshot("edition", "chapter", "manifest_revision", "page", "local_file_binding", "edition_category")
-        val (state, asked) = controller.runAnswering(true) { addFolder() }
-        controller.close()
+        val controller = open()
+        val (state, asked) = try {
+            controller.idle()
+            controller.runAnswering(true) { addFolder() }
+        } finally {
+            controller.close()
+        }
+        assertEquals(before, snapshot("edition", "chapter", "manifest_revision", "page", "local_file_binding", "edition_category"))
 
         assertEquals(emptyList(), asked)
         assertEquals(KEPT_FILES, state.notice)
         assertFalse("Extras" in state.notice.orEmpty() || "Kept elsewhere" in state.notice.orEmpty())
         assertTrue(state.editions.none { it.seriesTitle == "Selected" })
-        assertEquals(before, snapshot("edition", "chapter", "manifest_revision", "page", "local_file_binding", "edition_category"))
         assertEquals(emptySet<String>(), grants.held)
         assertEquals(listOf("grant-1"), grants.released)
     }
@@ -697,17 +701,21 @@ class LibraryControllerTest {
         keepAway(gone.toString())
         Files.delete(gone)
         picker.choose(files.resolve("Selected"))
-        val controller = open()
-
+        // Read while no controller holds the database, before it opens and after it closed.
         val before = snapshot("edition", "chapter", "manifest_revision", "page", "local_file_binding", "edition_category")
-        val (state, asked) = controller.runAnswering(true) { addFolder() }
-        controller.close()
+        val controller = open()
+        val (state, asked) = try {
+            controller.idle()
+            controller.runAnswering(true) { addFolder() }
+        } finally {
+            controller.close()
+        }
+        assertEquals(before, snapshot("edition", "chapter", "manifest_revision", "page", "local_file_binding", "edition_category"))
 
         assertEquals(emptyList(), asked)
         assertEquals(KEPT_FILES, state.notice)
         assertFalse("Three" in state.notice.orEmpty() || "Kept elsewhere" in state.notice.orEmpty())
         assertTrue(state.editions.none { it.seriesTitle == "Selected" })
-        assertEquals(before, snapshot("edition", "chapter", "manifest_revision", "page", "local_file_binding", "edition_category"))
         assertEquals(emptySet<String>(), grants.held)
         assertEquals(listOf("grant-1"), grants.released)
     }
