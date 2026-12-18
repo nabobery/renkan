@@ -913,7 +913,7 @@ internal fun History(
     }
 }
 
-private fun Instant.utcDate(): String = "${toString().substringBefore('T')} UTC"
+internal fun Instant.utcDate(): String = "${toString().substringBefore('T')} UTC"
 
 private fun Instant.futureDate(): String = "Future date · ${utcDate()}"
 

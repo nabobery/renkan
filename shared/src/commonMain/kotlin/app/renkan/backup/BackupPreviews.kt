@@ -45,6 +45,9 @@ sealed interface BackupState {
     data class AppNeeded(val choices: Set<AndroidBackupApp>) : BackupState
     /** [result] tells what one choice shows from what the next one does, even when both files hold the same. */
     data class Shown(val result: Int, val preview: BackupPreview) : BackupState
+
+    /** The file is compared with a library that has content, as [RestoreFrame.merge] says. */
+    data object Merging : BackupState
 }
 
 enum class PreviewStep { Choosing, Copying, Reading, Closing }

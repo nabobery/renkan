@@ -20,6 +20,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
@@ -36,6 +37,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -61,8 +63,10 @@ import app.renkan.backup.BackupPreviews
 import app.renkan.backup.BackupState
 import app.renkan.backup.BlockReason
 import app.renkan.backup.CategoryConflicts
+import app.renkan.backup.DEVICE_FILES
 import app.renkan.backup.GroupCount
 import app.renkan.backup.LossReason
+import app.renkan.backup.MergeStage
 import app.renkan.backup.Omission
 import app.renkan.backup.PreviewGroup
 import app.renkan.backup.PreviewProblem
@@ -95,12 +99,23 @@ internal fun BackupScreen(
     val listing = library?.state?.collectAsState()?.value
     val state = when {
         isLeaving() -> BackupState.Working(PreviewStep.Closing)
+        frame?.merge != null && listing == null -> BackupState.Working(PreviewStep.Reading)
         frame?.listingVersion != null && listing != null &&
             (!listing.categoriesCurrent || listing.listingVersion != frame.listingVersion) -> BackupState.Working(PreviewStep.Reading)
         else -> shown
     }
     var focusedResult by rememberSaveable { mutableStateOf<Int?>(null) }
     LaunchedEffect(state is BackupState.Shown) { if (state !is BackupState.Shown) focusedResult = null }
+    val merge = frame?.merge?.takeIf { state == BackupState.Merging }
+    val comparison = merge?.comparison?.takeIf { merge.stage != MergeStage.Asking }
+    // What is typed is private, so it is never saved.
+    val names = remember(comparison, frame?.listingVersion) { mutableStateMapOf<Int, String>() }
+    // Only the opaque number of the comparison, so that a recreated screen leaves the focus where the person moved it.
+    var focusedComparison by rememberSaveable { mutableStateOf<Long?>(null) }
+    val listState = rememberLazyListState()
+    LaunchedEffect(comparison != null) {
+        if (comparison == null) focusedComparison = null else if (focusedComparison != comparison) listState.scrollToItem(0)
+    }
     Scaffold(
         modifier = modifier,
         topBar = { key(frame) { RepositoryTopBar("Check a backup", "Back to library", onBack, notice = null, onDismissNotice = {}) } },
@@ -114,14 +129,15 @@ internal fun BackupScreen(
                     Modifier.repositoryContent().heightIn(max = statusHeight).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (state is BackupState.Working) {
+                    if (state is BackupState.Working || merge?.isBusy == true) {
                         CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.size(12.dp))
                     }
-                    Text(if (result == RestoreStatus.Finishing) "Finishing import…" else state.status(), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    Text(if (result == RestoreStatus.Finishing) "Finishing import…" else merge?.status() ?: state.status(), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 }
                 LazyColumn(
                     Modifier.weight(1f).fillMaxWidth(),
+                    state = listState,
                     contentPadding = PaddingValues(16.dp),
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
@@ -144,6 +160,9 @@ internal fun BackupScreen(
                         Explanation("Renkan reads the file you choose and shows what it holds. It imports nothing, and neither the file nor your library changes.")
                     }
                     item { key(frame) { Choices(state, actions, choose = { if (!isLeaving()) actions.choose() }) } }
+                    if (merge != null && actions is RestoreActions) {
+                        mergeSections(merge, actions.merge, names, needsFocus = { comparison != null && focusedComparison != comparison }, onFocused = { focusedComparison = comparison })
+                    }
                     if (state is BackupState.Shown) {
                         if (frame != null && actions is RestoreActions) item { key(frame) { Review(frame, actions, state.preview) } }
                         preview(state, actions, needsFocus = { focusedResult != state.result }, onFocused = { focusedResult = state.result })
@@ -165,7 +184,7 @@ private fun Choices(state: BackupState, backups: BackupPreviews, choose: () -> U
                 state.choices.sorted().forEach { app -> OutlinedButton(onClick = { backups.readAs(app) }) { Text(app.label()) } }
                 TextButton(onClick = backups::close) { Text("Cancel") }
             }
-            is BackupState.Shown -> OutlinedButton(onClick = choose) { Text("Choose another file") }
+            is BackupState.Shown, BackupState.Merging -> OutlinedButton(onClick = choose) { Text("Choose another file") }
         }
     }
 }
@@ -301,7 +320,7 @@ private fun LazyListScope.titles(result: Int, preview: BackupPreview, backups: B
 
 /** Takes the focus once for each result, and not again when it is scrolled back into view. */
 @Composable
-private fun ResultHeading(text: String, needsFocus: () -> Boolean, onFocused: () -> Unit) {
+internal fun ResultHeading(text: String, needsFocus: () -> Boolean, onFocused: () -> Unit) {
     val requester = remember { FocusRequester() }
     val isDue = needsFocus()
     Text(
@@ -317,12 +336,12 @@ private fun ResultHeading(text: String, needsFocus: () -> Boolean, onFocused: ()
 }
 
 @Composable
-private fun Heading(text: String) {
+internal fun Heading(text: String) {
     Text(text, Modifier.repositoryContent().padding(top = 16.dp).semantics { heading() }, style = MaterialTheme.typography.titleMedium)
 }
 
 @Composable
-private fun Line(text: String) {
+internal fun Line(text: String) {
     Text(text, Modifier.repositoryContent(), style = MaterialTheme.typography.bodyMedium)
 }
 
@@ -369,7 +388,7 @@ private fun TitleLine(row: TitleRow) {
     Column(Modifier.repositoryContent().heightIn(min = 48.dp).semantics(mergeDescendants = true) {}) {
         Text(row.title ?: "Untitled", style = MaterialTheme.typography.bodyLarge, maxLines = 3, overflow = TextOverflow.Ellipsis)
         Text(
-            listOfNotNull(row.source ?: "Files on the other device", counted(row.chapters, "chapter"), "not in its library".takeUnless { row.isMember }).joinToString(" · "),
+            listOfNotNull(row.source ?: DEVICE_FILES, counted(row.chapters, "chapter"), "not in its library".takeUnless { row.isMember }).joinToString(" · "),
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -385,6 +404,7 @@ private fun BackupState.status(): String = when (this) {
         PreviewStep.Closing -> "Closing the backup…"
     }
     is BackupState.AppNeeded -> "Apps read parts of this file differently. Choose the app that made it."
+    BackupState.Merging -> "Nothing was imported."
     is BackupState.Shown -> "Nothing was imported. Your choice covers " + listOf(
         counted(preview.included(PreviewGroup.Titles) + preview.nonmembers.included, "title"),
         "reading progress of ${counted(preview.included(PreviewGroup.Reading), "chapter")}",
@@ -419,7 +439,7 @@ private fun BackupPreview.fileLines(): List<String> = listOfNotNull(
     },
 )
 
-private fun PreviewGroup.label(): String = when (this) {
+internal fun PreviewGroup.label(): String = when (this) {
     PreviewGroup.Titles -> "Titles in its library"
     PreviewGroup.Categories -> "Categories"
     PreviewGroup.Reading -> "Read marks, bookmarks and places"

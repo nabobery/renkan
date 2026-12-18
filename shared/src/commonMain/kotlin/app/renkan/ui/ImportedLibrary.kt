@@ -28,6 +28,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.renkan.backup.DEVICE_FILES
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.CategoryId
@@ -40,7 +41,7 @@ import kotlinx.coroutines.ensureActive
 
 @Composable
 internal fun ImportedHeader(origin: ImportedOrigin) {
-    val source = if (origin.sourceKey == "0") "Files on the other device" else origin.label ?: "Source ${origin.sourceKey}"
+    val source = if (origin.sourceKey == "0") DEVICE_FILES else origin.label ?: "Source ${origin.sourceKey}"
     Text("From a backup · $source", style = MaterialTheme.typography.bodyMedium)
     Text("Not connected · This backup contains no pages.", style = MaterialTheme.typography.bodyMedium)
 }

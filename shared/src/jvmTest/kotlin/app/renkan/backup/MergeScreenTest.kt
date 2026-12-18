@@ -1,0 +1,688 @@
+package app.renkan.backup
+
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.runtime.saveable.SaveableStateRegistry
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsNode
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.ComposeUiTest
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotFocused
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isRoot
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onRoot
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollToIndex
+import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.requestFocus
+import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.text.TextLayoutResult
+import app.renkan.catalog.proto
+import app.renkan.library.LocalLibrary
+import app.renkan.library.storage.libraryRows
+import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.seed
+import app.renkan.ui.BackupScreen
+import app.renkan.ui.RenkanApp
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit.SECONDS
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+
+@OptIn(ExperimentalTestApi::class)
+class MergeScreenTest {
+    private val stored: Fields = {
+        category("private-Secret", 1) { varint(900, 1) }
+        category("Open", 2)
+        source(7, "Site")
+        series(7, "S") { text(3, "Shown"); chapter("c") { float(9, 1f); varint(5, 1) } }
+        series(7, "H") { text(3, "private-Title"); varint(17, 1); chapter("h") }
+    }
+
+    private val later: Fields = {
+        category("private-Secret", 1) { varint(900, 1) }
+        category("Open", 2)
+        source(7, "Site")
+        source(8, "Second")
+        source(9, "private-Source")
+        series(7, "S") { text(3, "Renamed"); chapter("c") { float(9, 1f); varint(5, 0); varint(4, 1); varint(6, 2) } }
+        series(7, "H") { text(3, "private-Title"); varint(17, 1); chapter("h") { varint(4, 1) } }
+        series(8, "N") { text(3, "New") }
+        series(9, "P") { text(3, "private-Other"); varint(17, 1) }
+    }
+
+    private fun withWindow(before: Fields = stored, probe: MergeProbe = MergeProbe(), rows: Array<String> = emptyArray(), block: suspend (RestoreFixture, String) -> Unit) = libraryTest { path ->
+        seed(path, fields = before)
+        if (rows.isNotEmpty()) rawExecute(path, *rows)
+        val f = RestoreFixture(path, available = 1L shl 30, merge = probe.policy)
+        try {
+            f.ready()
+            block(f, path)
+        } finally {
+            f.end()
+        }
+    }
+
+    private fun ComposeUiTest.find(text: String): SemanticsNodeInteraction {
+        waitUntil(timeoutMillis = 10_000) { onAllNodes(hasScrollToNodeAction()).fetchSemanticsNodes().isNotEmpty() }
+        onNode(hasScrollToNodeAction()).performScrollToNode(hasText(text, substring = true))
+        return onNodeWithText(text, substring = true)
+    }
+
+    private fun ComposeUiTest.await(w: RestoreWindow, isReached: (MergeFrame) -> Boolean) {
+        waitUntil(timeoutMillis = 10_000) { w.frame.value.merge?.let(isReached) == true }
+        waitForIdle()
+    }
+
+    private fun ComposeUiTest.pick(w: RestoreWindow) {
+        onNodeWithText("Choose a file").performClick()
+        waitUntil(timeoutMillis = 10_000) { w.frame.value.state is BackupState.AppNeeded || w.frame.value.merge?.collections != null }
+        if (w.frame.value.state is BackupState.AppNeeded) onNodeWithText("Komikku").performClick()
+        await(w) { it.collections != null }
+    }
+
+    private fun ComposeUiTest.answerAndCompare(w: RestoreWindow) {
+        find("Collection 1").performClick()
+        find("Yes, from the same library").performClick()
+        find("Yes, from the same device").performClick()
+        find("Compare").performClick()
+        await(w) { it.stage == MergeStage.Compared && it.isSettled() }
+    }
+
+    /** Everything a reader of the screen can get, also from what is merged into a parent. */
+    private fun ComposeUiTest.allText(): String {
+        fun SemanticsNode.texts(): List<String> = listOfNotNull(
+            config.getOrNull(SemanticsProperties.Text)?.joinToString(), config.getOrNull(SemanticsProperties.ContentDescription)?.joinToString(),
+            config.getOrNull(SemanticsProperties.EditableText)?.text, config.getOrNull(SemanticsProperties.StateDescription),
+        ) + children.flatMap { it.texts() }
+        return onAllNodes(isRoot(), useUnmergedTree = true).fetchSemanticsNodes().flatMap { it.texts() }.joinToString("\n")
+    }
+
+    private fun ComposeUiTest.wholeScreen(minimum: Int = 20): String {
+        val list = onNode(hasScrollToNodeAction())
+        val count = list.fetchSemanticsNode().config[SemanticsProperties.CollectionInfo].rowCount
+        val text = StringBuilder(allText())
+        assertTrue(count > minimum)
+        for (at in 0 until count step 2) {
+            list.performScrollToIndex(at)
+            text.append('\n').append(allText())
+        }
+        return text.toString()
+    }
+
+    @Test
+    fun thePersonAnswersComparesAndChoosesWithoutAWrite() = withWindow { f, path ->
+        val before = libraryRows(path)
+        val w = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            onNodeWithText("Nothing was imported. Say where the file belongs.").assertExists()
+            find("Collection 1").assertIsNotSelected()
+            find("A new collection of its own").assertIsNotSelected()
+            find("1 source that no listed title uses").assertExists()
+            find("Compare").assertIsNotEnabled()
+            find("Collection 1").performClick()
+            find("Yes, from the same library")
+            onAllNodesWithText("No, or I don't know")[0].performClick()
+            find("Choose a new collection instead").assertExists()
+            find("Compare").assertIsNotEnabled()
+            find("Yes, from the same library").performClick()
+            find("Compare").assertIsNotEnabled()
+            find("Yes, from the same device").performClick()
+            find("Compare").assertIsEnabled().performClick()
+            await(w) { it.stage == MergeStage.Compared && it.isSettled() }
+            onNodeWithText("This is only a comparison. Nothing was imported.").assertExists()
+            onNodeWithText("What to include").assertIsFocused()
+            find("Your library would change like this.").assertExists()
+            find("Change 1 title hidden here").assertIsOff().performClick()
+            await(w) { it.choices.changesHidden && it.isSettled() }
+            find("Change 1 title hidden here").assertIsOn()
+            find("Use the title in the file: “Renamed”").assertIsOff().performClick()
+            await(w) { it.choices.items.isNotEmpty() && it.isSettled() }
+            find("Show chapters that differ in Shown").performClick()
+            await(w) { it.chapters != null }
+            find("Chapter 1: Mark as read in the other app and set the place to page 3").assertIsOff()
+            find("Chapter 1: Remove the bookmark").assertIsOff().performClick()
+            await(w) { it.choices.items.size == 2 && it.isSettled() }
+            find("Chapter 1: Remove the bookmark").assertIsOn()
+            find("Chapter 1: Mark as read in the other app and set the place to page 3").assertIsOff()
+            assertEquals(setOf<MergeItem>(MergeItem.Title(0, TitleValue.Title), MergeItem.Bookmark(0, 0)), w.frame.value.merge!!.choices.items)
+            assertFalse(Q in w.frame.value.merge!!.choices.groups)
+            assertFalse("private-" in wholeScreen())
+            assertTrue(onAllNodesWithText("Confirm import").fetchSemanticsNodes().isEmpty() && onAllNodesWithText("Review import").fetchSemanticsNodes().isEmpty())
+            find("Change these answers").performClick()
+            find("Yes, from the same device").assertIsSelected()
+            assertTrue(onAllNodesWithText("What would happen").fetchSemanticsNodes().isEmpty())
+        }
+        assertEquals(before, libraryRows(path))
+        assertEquals(0, f.driver.writes)
+    }
+
+    @Test
+    fun theLastCategoryQuestionCanBeReachedAndAnswered() = withWindow(before = { for (at in 1..21) category("Word$at", at.toLong()); series(7, "S") { text(3, "Shown") } }) { f, _ ->
+        val w = f.window(proto { for (at in 1..21) category("word$at", at.toLong()); series(7, "S") { text(3, "Shown"); for (at in 1..21) varint(17, at.toLong()) } })
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            find("21 category names to settle").assertExists()
+            assertEquals(20, w.frame.value.merge!!.preview!!.categories.size)
+            val next = find("Next categories")
+            next.requestFocus()
+            next.performClick()
+            await(w) { it.preview?.categoryPage == 1 }
+            find("Next categories").assertIsNotEnabled()
+            find("Previous categories").assertIsEnabled()
+            find("Not settled").assertExists()
+            find("Another name for “word21”").performTextInput("Word1")
+            find("Use this name").performClick()
+            await(w) { it.choices.categories.isNotEmpty() && it.isSettled() }
+            find("This name can't be used").assertExists()
+            find("Leave out “word21”").performClick()
+            await(w) { it.preview?.categories?.singleOrNull()?.isUnanswered == false }
+            find("Leave out “word21”").assertIsSelected()
+            assertEquals(1, w.frame.value.merge!!.choices.categories.size)
+        }
+    }
+
+    @Test
+    fun thePageButtonKeepsTheFocusAndTheOthersStayWhereTheyAre() = withWindow(before = { for (at in 0..110) series(7, "t$at") { text(3, "Title $at") } }) { f, _ ->
+        val w = f.window(proto { for (at in 0..110) series(7, "t$at") { text(3, "Title $at") } })
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            val next = find("Next titles")
+            next.requestFocus()
+            next.performClick()
+            await(w) { it.preview?.page?.index == 1 }
+            find("Titles 51–100 of 111").assertExists()
+            find("Next titles").assertIsFocused()
+        }
+    }
+
+    @Test
+    fun heldControlsDoNothingAfterBackOrAnotherFrame() = withWindow { f, _ ->
+        val w = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            find("Collection 1").performClick()
+            find("Yes, from the same library").performClick()
+            find("Yes, from the same device").performClick()
+            val compare = find("Compare").retainedClick()
+            find("Site").performClick()
+            assertEquals(setOf(0), w.frame.value.merge!!.answers.excluded)
+            runOnIdle { compare() }
+            assertEquals(MergeStage.Asking, w.frame.value.merge!!.stage)
+            find("Compare").performClick()
+            await(w) { it.stage == MergeStage.Compared && it.isSettled() }
+            val change = find("Change these answers").retainedClick()
+            onNodeWithContentDescription("Back to library").performClick()
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            val fresh = w.frame.value
+            runOnIdle {
+                compare()
+                change()
+            }
+            assertTrue(w.frame.value === fresh)
+        }
+    }
+
+    /** Changes the frame as another part of the screen would, outside the composition. */
+    private fun ComposeUiTest.act(w: RestoreWindow, block: MergeActions.(MergeFrame) -> Unit) = runOnIdle {
+        val frame = w.frame.value
+        w.visit().actions(frame).merge.block(frame.merge!!)
+    }
+
+    private fun SemanticsNodeInteraction.retainedSemanticsClick(): () -> Boolean = fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+
+    @Test
+    fun aPressHeldOnCompareDoesNothingOnTheNextFrame() = withWindow { f, _ ->
+        val w = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            find("Collection 1").performClick()
+            find("Yes, from the same library").performClick()
+            find("Yes, from the same device").performClick()
+            find("Compare").assertIsEnabled().performTouchInput { down(center) }
+            act(w) { answer(it.answers.copy(excluded = setOf(0))) }
+            waitForIdle()
+            onRoot().performTouchInput { up() }
+            waitForIdle()
+            assertEquals(MergeStage.Asking, w.frame.value.merge!!.stage)
+            assertEquals(setOf(0), w.frame.value.merge!!.answers.excluded)
+            find("Compare").performClick()
+            await(w) { it.stage == MergeStage.Compared && it.isSettled() }
+        }
+    }
+
+    @Test
+    fun aPressHeldOnAnotherComparisonsPageButtonTurnsNoPage() = withWindow(before = { for (at in 0..110) series(7, "t$at") { text(3, "Title $at") } }) { f, _ ->
+        val w = f.window(proto { for (at in 0..110) series(7, "t$at") { text(3, "Title $at") } })
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            find("Next titles").performTouchInput { down(center) }
+            val shown = w.frame.value.merge!!
+            runOnIdle {
+                // Both frames in one go, so that the button stays composed in between.
+                w.visit().actions(w.frame.value).merge.reconsider()
+                w.visit().actions(w.frame.value).merge.compare()
+                runBlocking { withTimeout(10_000) { w.frame.first { it.merge?.let { m -> m !== shown && m.stage == MergeStage.Compared && m.isSettled() } == true } } }
+            }
+            waitForIdle()
+            onRoot().performTouchInput { up() }
+            waitForIdle()
+            assertEquals(0, w.frame.value.merge!!.preview!!.page.index)
+            find("Titles 1–50 of 111").assertExists()
+        }
+    }
+
+    @Test
+    fun aRetainedClickOfAnOptionOrToggleDoesNothingOnTheNextFrame() = withWindow { f, _ ->
+        val w = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            find("Collection 1").performClick()
+            find("Yes, from the same library").performClick()
+            val separate = find("A new collection of its own").retainedSemanticsClick()
+            val site = find("Site").retainedSemanticsClick()
+            act(w) { answer(it.answers.copy(isSameDevice = true)) }
+            waitForIdle()
+            val shown = w.frame.value
+            runOnIdle {
+                separate()
+                site()
+            }
+            waitForIdle()
+            assertTrue(w.frame.value === shown)
+            val answers = checkNotNull(shown.merge).answers
+            assertEquals(MergeTarget.Collection(1), answers.target)
+            assertEquals(emptySet(), answers.excluded)
+            find("Site").performClick()
+            assertEquals(setOf(0), w.frame.value.merge!!.answers.excluded)
+        }
+    }
+
+    @Test
+    fun theOtherWindowShowsNothingOfAComparison() = withWindow { f, _ ->
+        val owner = f.window(proto(later))
+        val observer = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = observer) }
+            onNodeWithText("Check a backup").performClick()
+            owner.choose()
+            waitUntil(timeoutMillis = 10_000) { owner.frame.value.merge?.collections != null || owner.frame.value.state is BackupState.AppNeeded }
+            if (owner.frame.value.state is BackupState.AppNeeded) {
+                owner.readAs(AndroidBackupApp.Komikku)
+                await(owner) { it.collections != null }
+            }
+            runBlocking { withTimeout(10_000) { owner.answerCollection(1) } }
+            owner.merge.compare()
+            await(owner) { it.stage == MergeStage.Compared && it.isSettled() }
+            assertTrue(owner.frame.value.merge?.preview != null)
+            waitForIdle()
+            onNodeWithText("Choose a file").assertExists()
+            assertTrue(onAllNodesWithText("Where the file belongs").fetchSemanticsNodes().isEmpty())
+            val shown = allText()
+            for (text in listOf("What to include", "What would happen", "Shown", "Renamed", "New")) assertFalse(text in shown, text)
+            pick(observer)
+            assertEquals(null, owner.frame.value.merge)
+            find("Where the file belongs").assertExists()
+        }
+    }
+
+    @Test
+    fun anOlderListingOrNoLibraryHidesTheComparisonAtOnce() = withWindow { f, _ ->
+        val w = f.window(proto(later))
+        var library by mutableStateOf<LocalLibrary?>(f.library)
+        val visit = w.visit()
+        runComposeUiTest {
+            setContent { BackupScreen(w, onBack = {}, library = library, visit = visit) }
+            pick(w)
+            answerAndCompare(w)
+            find("Use the title in the file").assertExists()
+            library = null
+            waitForIdle()
+            assertFalse("Shown" in allText() || "What to include" in allText())
+            onNodeWithText("Reading the backup…").assertExists()
+            library = f.library
+            waitForIdle()
+            find("What to include").assertExists()
+            val entered = CompletableDeferred<Unit>()
+            val release = CountDownLatch(1)
+            f.driver.beforeListing = {
+                entered.complete(Unit)
+                check(release.await(10, SECONDS))
+            }
+            f.library.hideCategory(f.library.state.value.categories.single { it.name == "Open" }.id)
+            waitUntil(timeoutMillis = 10_000) { entered.isCompleted }
+            waitForIdle()
+            assertFalse("Shown" in allText() || "What to include" in allText())
+            release.countDown()
+            f.driver.beforeListing = {}
+            await(w) { it.stage == MergeStage.Compared && it.isSettled() }
+            find("What to include").assertExists()
+        }
+    }
+
+    @Test
+    fun eachAgreementStandsAloneAlsoWhereOnlyTheRecordOfACategoryIsMissing() = withWindow(
+        before = {
+            category("private-Secret", 1) { varint(900, 1) }
+            category("Open", 2)
+            series(7, "S") { text(3, "Shown"); chapter("c") }
+            series(7, "H") { text(3, "private-Title") }
+        },
+    ) { f, _ ->
+        val state = f.library.state.value
+        f.library.setCategoryMember(state.editions.single { it.seriesTitle == "private-Title" }.id, state.categories.single { it.hidden }.id, true)
+        f.library.state.first { now -> now.categoriesCurrent && now.editions.single { it.seriesTitle == "private-Title" }.categories.isNotEmpty() }
+        val w = f.window(
+            proto {
+                category("private-Secret", 1) { varint(900, 1) }
+                category("Open", 2)
+                category("private-Fresh", 3) { varint(900, 1) }
+                series(7, "S") { text(3, "Shown"); varint(17, 1); chapter("c") { varint(4, 1) } }
+                series(7, "H") { text(3, "private-Title"); varint(17, 1) }
+                series(7, "N") { text(3, "private-New"); varint(17, 3) }
+            },
+        )
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            val agreements = listOf<Pair<String, (MergeChoices) -> Boolean>>(
+                "Fill in reading progress of chapters here" to { it.fillsMissingReading },
+                "File titles that are here already" to { it.filesExistingTitles },
+                "Change 1 title hidden here. For some, only a missing record of the category may be added.\nAdd 1 title to categories that are hidden here." to { it.changesHidden },
+                "Create 1 hidden category." to { it.createsHiddenCategories },
+                "Hide 1 title showing now." to { it.hidesShownTitles },
+            )
+            val numbers = w.frame.value.merge!!.preview!!.hidden
+            for ((text, isGiven) in agreements) {
+                find(text).assertIsOff().performClick()
+                await(w) { isGiven(it.choices) && it.isSettled() }
+                assertEquals(listOf(text), agreements.filter { (_, given) -> given(w.frame.value.merge!!.choices) }.map { it.first })
+                assertEquals(numbers, w.frame.value.merge!!.preview!!.hidden)
+                find(text).assertIsOn().performClick()
+                await(w) { !isGiven(it.choices) && it.isSettled() }
+            }
+            assertFalse("private-" in wholeScreen())
+        }
+    }
+
+    @Test
+    fun aRecreatedScreenShowsTheComparisonAndSavesNoTextOfIt() = withWindow(before = { category("Word", 1); series(7, "S") { text(3, "Shown") } }) { f, _ ->
+        val w = f.window(proto { category("word", 1); series(7, "S") { text(3, "Renamed"); varint(17, 1) } })
+        val visit = w.visit()
+        var kept by mutableStateOf<SaveableStateRegistry?>(SaveableStateRegistry(null) { true })
+        runComposeUiTest {
+            setContent {
+                kept?.let { registry ->
+                    CompositionLocalProvider(LocalSaveableStateRegistry provides registry) { BackupScreen(w, onBack = {}, library = f.library, visit = visit) }
+                }
+            }
+            pick(w)
+            answerAndCompare(w)
+            find("Another name for “word”").performTextInput("typed-Name")
+            val frame = w.frame.value
+            val saved = runOnIdle { kept!!.performSave() }
+            for (text in listOf("typed-Name", "word", "Shown", "Renamed")) assertFalse(text in saved.toString(), text)
+            runOnIdle { kept = null }
+            waitForIdle()
+            runOnIdle { kept = SaveableStateRegistry(saved) { true } }
+            onNodeWithText("This is only a comparison. Nothing was imported.").assertExists()
+            find("Use the title in the file: “Renamed”").assertExists()
+            assertTrue(w.frame.value === frame)
+            assertFalse("typed-Name" in wholeScreen(minimum = 10))
+        }
+    }
+
+    @Test
+    fun aRecreatedScreenLeavesTheFocusWhereItWasMoved() = withWindow(before = { category("Word", 1); series(7, "S") { text(3, "Shown") } }) { f, _ ->
+        val w = f.window(proto { category("word", 1); series(7, "S") { text(3, "Renamed"); varint(17, 1) } })
+        val visit = w.visit()
+        var kept by mutableStateOf<SaveableStateRegistry?>(SaveableStateRegistry(null) { true })
+        runComposeUiTest {
+            setContent {
+                kept?.let { registry ->
+                    CompositionLocalProvider(LocalSaveableStateRegistry provides registry) { BackupScreen(w, onBack = {}, library = f.library, visit = visit) }
+                }
+            }
+            pick(w)
+            answerAndCompare(w)
+            onNodeWithText("What to include").assertIsFocused()
+            find("Another name for “word”").performTextInput("typed-Name")
+            find("Change these answers").requestFocus().assertIsFocused()
+            val saved = runOnIdle { kept!!.performSave() }
+            for (text in listOf("typed-Name", "word", "Shown", "Renamed")) assertFalse(text in saved.toString(), text)
+            runOnIdle { kept = null }
+            waitForIdle()
+            runOnIdle { kept = SaveableStateRegistry(saved) { true } }
+            find("What to include").assertIsNotFocused()
+            find("Change these answers").performClick()
+            find("Compare").performClick()
+            await(w) { it.stage == MergeStage.Compared && it.isSettled() }
+            find("What to include").assertIsFocused()
+        }
+    }
+
+    @Test
+    fun whatIsTypedEndsWithTheListingAlsoWhenNothingShowsInBetween() = withWindow(before = { category("Word", 1); category("Open", 2); series(7, "S") { text(3, "Shown") } }) { f, _ ->
+        val w = f.window(proto { category("word", 1); series(7, "S") { text(3, "Shown"); varint(17, 1) } })
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            find("Another name for “word”").performTextInput("typed")
+            assertTrue("typed" in allText())
+            val shown = w.frame.value
+            runOnIdle {
+                f.library.hideCategory(f.library.state.value.categories.single { it.name == "Open" }.id)
+                runBlocking { withTimeout(10_000) { w.frame.first { it.listingVersion != null && it.listingVersion != shown.listingVersion && it.merge?.isSettled() == true } } }
+            }
+            find("Another name for “word”").assertExists()
+            assertFalse("typed" in allText())
+        }
+    }
+
+    @Test
+    fun theSourcesSayWhatWillBeLeftOut() = withWindow { f, _ ->
+        val w = f.window(proto { source(7, "Files on the other device"); series(7, "S") { text(3, "Shown") }; series(0, "/file") { text(3, "File") } })
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            find("Files on the other device · 7").assertIsOn()
+            find("Collection 1").performClick()
+            find("Yes, from the same library").performClick()
+            val files = { find("Sources in the file"); onNodeWithText("Files on the other device") }
+            files().assertIsOn().assertIsEnabled()
+            find("No, or I don't know. Leave such files out.").performClick()
+            files().assertIsOff().assertIsNotEnabled()
+            find("Yes, from the same device").performClick()
+            files().assertIsOn().assertIsEnabled()
+        }
+    }
+
+    @Test
+    fun sourcesOfHiddenTitlesAreCountedAlsoWhenNoOtherIsThere() = withWindow { f, _ ->
+        val w = f.window(proto { category("private-Secret", 1) { varint(900, 1) }; source(9, "private-Source"); series(9, "P") { text(3, "private-Other"); varint(17, 1) } })
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            find("1 source that no listed title uses").assertExists()
+            assertFalse("private-" in allText())
+        }
+    }
+
+    @Test
+    fun aNameIsNotCalledUsableBeforeItIsChecked() {
+        val probe = MergeProbe()
+        withWindow(before = { category("Word", 1); category("Taken", 2); series(7, "S") { text(3, "Shown") } }, probe) { f, _ ->
+            val w = f.window(proto { category("word", 1); series(7, "S") { text(3, "Shown"); varint(17, 1) } })
+            runComposeUiTest {
+                setContent { RenkanApp(library = f.library, backups = w) }
+                onNodeWithText("Check a backup").performClick()
+                pick(w)
+                answerAndCompare(w)
+                find("Leave out “word”").performClick()
+                await(w) { it.preview?.categories?.singleOrNull()?.isUnanswered == false }
+                val release = CompletableDeferred<Unit>()
+                probe.plan = {
+                    release.await()
+                    6L shl 20
+                }
+                find("Another name for “word”").performTextInput("Taken")
+                find("Use this name").performClick()
+                await(w) { it.choices.categories.values.single() is CategoryChoice.Rename }
+                assertFalse("It would be called" in allText())
+                release.complete(Unit)
+                await(w) { it.isSettled() }
+                find("This name can't be used").assertExists()
+            }
+        }
+    }
+
+    /** Collections 2 to 60 beside the seeded one, so that 51 to 60 are on the second page. */
+    private val sixtyCollections = (2..60).toList().let { others ->
+        arrayOf(
+            "INSERT INTO import_collection SELECT 'c' || value, 'android' FROM json_each('$others')",
+            "INSERT INTO import_receipt (attempt_id, collection_id, content_sha256, adapter_version, applied_at) SELECT 'r' || value, 'c' || value, '${"b".repeat(64)}', 1, 5 FROM json_each('$others')",
+            "INSERT INTO import_commit SELECT value, 'r' || value FROM json_each('$others')",
+        )
+    }
+
+    @Test
+    fun compareWaitsUntilTheChosenCollectionCanBeListedAgain() = withWindow(rows = sixtyCollections) { f, _ ->
+        val w = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            find("Next collections").performClick()
+            await(w) { it.collections?.index == 1 }
+            find("Collection 55").performClick()
+            find("Yes, from the same library").performClick()
+            find("Yes, from the same device").performClick()
+            find("Previous collections").performClick()
+            await(w) { it.collections?.index == 0 }
+            find("You chose collection 55 on another page.").assertExists()
+            find("Compare").assertIsEnabled()
+            f.driver.beforeShownTitles = { throw IOException() }
+            find("Next collections").performClick()
+            await(w) { it.collections == null }
+            find("Your imported collections can't be listed.").assertExists()
+            assertEquals(MergeTarget.Collection(55), w.frame.value.merge!!.answers.target)
+            find("Compare").assertIsNotEnabled()
+            f.driver.beforeShownTitles = {}
+            find("Try again")
+            onNodeWithText("Try again").performClick()
+            await(w) { it.collections != null }
+            assertEquals(1, w.frame.value.merge!!.collections!!.index)
+            find("Collection 55").assertIsSelected()
+            find("Compare").assertIsEnabled().performClick()
+            await(w) { it.stage == MergeStage.Compared && it.isSettled() }
+            find("Change these answers").performClick()
+            await(w) { it.stage == MergeStage.Asking }
+            f.driver.beforeShownTitles = { throw IOException() }
+            find("Previous collections").performClick()
+            await(w) { it.collections == null }
+            find("Compare").assertIsNotEnabled()
+            find("A new collection of its own").performClick()
+            f.driver.beforeShownTitles = {}
+            find("Compare").assertIsEnabled().performClick()
+            await(w) { it.stage == MergeStage.Compared && it.isSettled() }
+            assertTrue(w.frame.value.merge!!.preview != null)
+        }
+    }
+
+    @Test
+    fun matchedTitlesShowEveryLineThatTellsThemApart() {
+        val names = listOf("A\nB\nC\nD1", "A\nB\nC\nD2")
+        withWindow(before = { source(7, "Site"); for ((at, name) in names.withIndex()) series(7, "t$at") { text(3, name); text(5, "Before") } }) { f, _ ->
+            val w = f.window(proto { source(7, "Site"); for ((at, name) in names.withIndex()) series(7, "t$at") { text(3, name); text(5, "After") } })
+            runComposeUiTest {
+                setContent { RenkanApp(library = f.library, backups = w) }
+                onNodeWithText("Check a backup").performClick()
+                pick(w)
+                answerAndCompare(w)
+                assertEquals(names.map { setOf(TitleValue.Author) }, w.frame.value.merge!!.preview!!.page.rows.map { it.offered })
+                for (name in names) {
+                    onNode(hasScrollToNodeAction()).performScrollToNode(hasText(name))
+                    val layouts = ArrayList<TextLayoutResult>()
+                    onNodeWithText(name, useUnmergedTree = true).fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action!!(layouts)
+                    val layout = layouts.single()
+                    // The width of a layout that semantics reports is the room offered, not the width taken, so only the height tells.
+                    assertFalse(layout.didOverflowHeight, name)
+                    assertTrue(layout.lineCount >= 4, "$name: ${layout.lineCount}")
+                }
+            }
+        }
+    }
+
+    @Test
+    fun aComparisonThatFinishesInOneFrameStillShowsAndFocusesWhatToInclude() = withWindow { f, _ ->
+        val w = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            find("Collection 1").performClick()
+            find("Yes, from the same library").performClick()
+            find("Yes, from the same device").performClick()
+            find("Compare").assertIsEnabled()
+            // Settle Comparing -> Compared before Compose renders Comparing, so the list starts scrolled to Compare.
+            runOnIdle {
+                w.visit().actions(w.frame.value).merge.compare()
+                runBlocking { withTimeout(10_000) { w.frame.first { it.merge?.let { m -> m.stage == MergeStage.Compared && m.isSettled() } == true } } }
+            }
+            waitForIdle()
+            onNodeWithText("What to include").assertIsFocused()
+        }
+    }
+}
