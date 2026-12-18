@@ -28,7 +28,6 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.onClick
 import androidx.compose.ui.semantics.semantics
-import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.renkan.backup.CategoryChoice
 import app.renkan.backup.CategoryQuestion
@@ -134,7 +133,7 @@ private fun LazyListScope.questions(frame: MergeFrame, actions: MergeActions) {
         }
     }
     if (frame.unlistedSources > 0) item { Line("${counted(frame.unlistedSources, "source")} that no listed title uses can't be left out here.") }
-    item(key = "merge compare") { key(actions) { Button(onClick = actions::compare, enabled = answers.isComplete) { Text("Compare") } } }
+    item(key = "merge compare") { key(actions) { Button(onClick = actions::compare, enabled = answers.isComplete && (collections != null || answers.target !is MergeTarget.Collection)) { Text("Compare") } } }
 }
 
 private fun LazyListScope.collections(page: CollectionPage, session: Long, answers: MergeAnswers, actions: MergeActions) {
@@ -390,7 +389,7 @@ private fun OfferedClaim.explanation(): String {
 @Composable
 private fun MergedTitle(row: MergeRow) {
     Column(Modifier.repositoryContent().heightIn(min = 48.dp).padding(top = 8.dp)) {
-        Text(row.name ?: "Untitled", style = MaterialTheme.typography.bodyLarge, maxLines = 3, overflow = TextOverflow.Ellipsis)
+        Text(row.name ?: "Untitled", style = MaterialTheme.typography.bodyLarge)
         Text(
             listOf(row.source ?: DEVICE_FILES, if (row.isKnown) "In this collection" else "Not in this collection").joinToString(" · "),
             style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant,

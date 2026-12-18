@@ -85,10 +85,38 @@ internal class MergeRun(
 
     private val contents = file.contents
     private val listedSources = contents.listed.mapTo(LinkedHashSet()) { contents.snapshot.series[it].key.source }.toList()
+
+    /**
+     * Each label as shown differs from every other. A name that two sources share gets the id of each, and again whenever
+     * that makes it the same as another label. The other device's own files keep theirs, so another source takes the id.
+     */
     private val sources = run {
         val names = listedSources.map { if (it.exactText == LOCAL_FILES) null else (contents.nameOf(it) ?: it.exactText).shortened() }
-        val alike = names.groupingBy { it ?: DEVICE_FILES }.eachCount()
-        names.mapIndexed { at, name -> MergeSource(name, listedSources[at].exactText.shortened().takeIf { name != null && alike.getValue(name) > 1 }) }
+        val ids = listedSources.map { it.exactText.shortened() }
+        val withId = BooleanArray(names.size)
+        val groups = HashMap<String, MutableList<Int>>()
+        val pending = ArrayDeque<String>()
+        val queued = HashSet<String>()
+        fun place(at: Int, label: String) {
+            val members = groups.getOrPut(label) { ArrayList(1) }
+            members.add(at)
+            if (members.size > 1 && queued.add(label)) pending.add(label)
+        }
+        for (at in names.indices) place(at, names[at] ?: DEVICE_FILES)
+        while (pending.isNotEmpty()) {
+            val label = pending.removeFirst()
+            queued.remove(label)
+            val members = groups.getValue(label)
+            if (members.size < 2) continue
+            val moving = members.filter { names[it] != null && !withId[it] }
+            if (moving.isEmpty()) continue
+            members.removeAll(moving.toSet())
+            for (at in moving) {
+                withId[at] = true
+                place(at, "${names[at]} · ${ids[at]}")
+            }
+        }
+        names.mapIndexed { at, name -> MergeSource(name, ids[at].takeIf { withId[at] }) }
     }
 
     private val isComplete = contents.evidence.run { isSizeKnown || encoding == BackupEncoding.VerifiedGzip }
@@ -157,7 +185,7 @@ internal class MergeRun(
             null -> return null
             MergeTarget.Separate -> MergeScope(MergeDestination.Separate, isSameProfile = false, isSameDevice = false, excluded)
             is MergeTarget.Collection -> {
-                val collection = found?.listed?.find { it.number == target.number } ?: return null
+                val collection = found?.takeIf { collections != null }?.listed?.find { it.number == target.number } ?: return null
                 val isSameDevice = answers.isSameDevice == true
                 MergeScope(MergeDestination.Existing(collection.id), isSameProfile = true, isSameDevice, if (answers.leavesOutDeviceFiles) excluded + LOCAL_FILES else excluded)
             }

@@ -473,6 +473,21 @@ internal class MergePlan(val facts: MergeFacts, val choices: MergeChoices, priva
         is MergeItem.History -> takesHistory && chapter(item.title, item.chapter)?.history?.let { differs(snapshot.series[item.title].history[it.record], it.facts) } == true
     }
 
+    /** For each title, the chapters that offer something to accept by itself. Each title is looked through once, when first asked about. */
+    private val offeredChapters: List<Lazy<List<Int>>> = snapshot.series.indices.map { title -> lazy { offeredChaptersOf(title) } }
+
+    /** Positions of the chapters of [title] that offer a claim, a bookmark or history, in order. */
+    fun offeredChapters(title: Int): List<Int> = offeredChapters.getOrNull(title)?.value.orEmpty()
+
+    private fun offeredChaptersOf(title: Int): List<Int> {
+        val chapters = open(title)?.chapters ?: return emptyList()
+        return chapters.indices.filter { position ->
+            ensureActive()
+            chapters[position] != null &&
+                (isOffered(MergeItem.Claim(title, position)) || isOffered(MergeItem.Bookmark(title, position)) || isOffered(MergeItem.History(title, position)))
+        }
+    }
+
     private fun open(title: Int) = facts.titles.getOrNull(title) as? TitleMatch.Open
 
     private fun chapter(title: Int, chapter: Int): ChapterMatch? =

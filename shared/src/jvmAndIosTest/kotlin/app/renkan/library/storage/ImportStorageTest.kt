@@ -272,11 +272,24 @@ class ImportStorageTest {
     @Test
     fun repositoriesAndExtensionsDoNotCountAsContentAndStay() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.catalog.addRepository("https://one.example/index.pb") } }
-        val before = withRawConnection(path) { it.rows("SELECT * FROM source_repository") }
+        rawExecute(
+            path,
+            "INSERT INTO extension_version VALUES ('app.one', 'active', (SELECT id FROM source_repository), '${"a".repeat(64)}', 20, '${"b".repeat(64)}')",
+            "INSERT INTO extension_version VALUES ('app.one', 'last_good', NULL, '${"a".repeat(64)}', 19, '${"c".repeat(64)}')",
+            "INSERT INTO extension_probe VALUES ('app.one', (SELECT id FROM source_repository), '${"a".repeat(64)}', 21, '${"d".repeat(64)}')",
+        )
+        fun kept() = withRawConnection(path) { connection ->
+            listOf("source_repository", "extension_version", "extension_probe").map { connection.rows("SELECT * FROM $it ORDER BY rowid") }
+        }
+        val before = kept()
+        assertTrue(before.all { it.isNotEmpty() })
 
-        withLibrary(path) { it.restoreFresh() }
+        withLibrary(path) { db ->
+            assertTrue(db.read { it.imports.isFresh() })
+            db.restoreFresh()
+        }
 
-        assertEquals(before, withRawConnection(path) { it.rows("SELECT * FROM source_repository") })
+        assertEquals(before, kept())
     }
 
     @Test
@@ -423,16 +436,19 @@ class ImportStorageTest {
             db.restoreFresh()
             val edition = db.title("/same", "7").editionId
             val category = db.read { it.categories().first().id }
+            assertFalse(category in db.read { it.categoriesOf(edition) })
             db.write {
                 it.setFavorite(edition, true)
                 it.setCategoryMembership(edition, category, true)
-                it.removeEdition(edition, ImportFixture.at)
             }
+            assertTrue(category in db.read { it.categoriesOf(edition) })
+            db.write { it.removeEdition(edition, ImportFixture.at) }
             assertEquals(ImportFixture.at, db.read { it.edition(edition) }?.removedAt)
             assertFalse(edition in db.read { it.remote.editionsTitled("Same title") })
             db.write { it.restoreEdition(edition) }
             assertEquals(EditionRecord(edition, db.read { it.edition(edition)!!.seriesId }, null, favorite = true), db.read { it.edition(edition) })
             assertEquals(true, db.title("/same", "7").added)
+            assertTrue(category in db.read { it.categoriesOf(edition) })
         }
     }
 

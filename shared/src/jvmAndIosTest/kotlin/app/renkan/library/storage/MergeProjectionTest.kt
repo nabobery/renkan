@@ -243,7 +243,8 @@ class MergeProjectionTest {
             assertEquals(expected, plan.of(ImportRecord.Category), "case $at")
             assertEquals(case.isProtected, assertIs<TitleMatch.Open>(facts.titles[0]).isProtected, "case $at")
             assertTrue(plan.effectsOf<MergeEffect.StoreCategory>().isEmpty())
-            assertTrue(plan.effectsOf<MergeEffect.FileTitle>().all { it.edition == null && case.x == MergeOutcome.Unchanged })
+            val filed = if (case.x == MergeOutcome.Unchanged) listOf(MergeEffect.FileTitle(null, 1, 0, isFiled = false)) else emptyList()
+            assertEquals(filed, plan.effectsOf<MergeEffect.FileTitle>(), "case $at")
             assertEquals(case.x == MergeOutcome.Unchanged, plan.effectsOf<MergeEffect.StoreTitle>().isNotEmpty(), "case $at")
         }
     }

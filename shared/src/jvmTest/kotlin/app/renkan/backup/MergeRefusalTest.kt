@@ -104,9 +104,10 @@ class MergeRefusalTest {
             }
         }.exceptionOrNull()
         // Each end has its own limit, also after the body timed out, and runs even when the one before failed.
-        val ends = listOf(suspend { running?.end() }, suspend { fixture.end() }).mapNotNull { end ->
-            runCatching { withContext(NonCancellable) { withTimeout(5_000) { end() } } }.exceptionOrNull()
-        }
+        val ends = listOfNotNull(
+            runCatching { withContext(NonCancellable) { withTimeout(5_000) { running?.end() } } }.exceptionOrNull(),
+            runCatching { fixture.end(5_000) }.exceptionOrNull(),
+        )
         val first = failure ?: ends.firstOrNull() ?: return@libraryTest
         ends.filter { it !== first }.forEach(first::addSuppressed)
         throw first

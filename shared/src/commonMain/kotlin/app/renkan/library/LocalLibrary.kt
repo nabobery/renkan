@@ -158,6 +158,10 @@ data class OutsideTitleDetails(val title: OutsideTitle, val chapters: ListingPag
  * outside hidden categories. [historyFor] chooses those shown. [readsSources] says whether chapters
  * from a source can be requested here. [categoriesCurrent] is false until the library was first read and
  * during privacy changes and after a failed read. Imported rows are withheld until the next successful read. Neither [loaded] nor [writable] tells that.
+ * [updatingPrivacy] is true while a privacy change is saved and read again, when [categories] and
+ * local [editions] are still those last read. [updatingRestore] is true while a restore finishes,
+ * until the read that follows it settles. Imported rows stay withheld meanwhile, and once both are
+ * false, out-of-date categories mean the read failed and can be tried again.
  */
 data class LibraryState(
     val loaded: Boolean = false,
@@ -177,6 +181,8 @@ data class LibraryState(
     val categoriesCurrent: Boolean = false,
     val outside: OutsideCounts = OutsideCounts(),
     val listingVersion: Long = 0,
+    val updatingPrivacy: Boolean = false,
+    val updatingRestore: Boolean = false,
 ) {
     /** [categories], or null while they may be out of date. */
     val currentCategories: List<LibraryCategory>? get() = categories.takeIf { categoriesCurrent }

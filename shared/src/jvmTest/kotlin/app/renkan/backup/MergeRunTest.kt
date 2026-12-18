@@ -92,6 +92,15 @@ class MergeRunTest {
         "INSERT INTO import_commit VALUES (2, 'r2')",
     )
 
+    /** Collections 2 to 60 beside the seeded one, on two pages. */
+    private val sixtyCollections = (2..60).toList().let { others ->
+        arrayOf(
+            "INSERT INTO import_collection SELECT 'c' || value, 'android' FROM json_each('$others')",
+            "INSERT INTO import_receipt (attempt_id, collection_id, content_sha256, adapter_version, applied_at) SELECT 'r' || value, 'c' || value, '${"b".repeat(64)}', 1, 5 FROM json_each('$others')",
+            "INSERT INTO import_commit SELECT value, 'r' || value FROM json_each('$others')",
+        )
+    }
+
     private fun merging(
         probe: MergeProbe = MergeProbe(), before: Fields? = first, rows: Array<String> = emptyArray(), available: Long = 1L shl 30, block: suspend RestoreFixture.(String) -> Unit,
     ) = libraryTest { path ->
@@ -745,6 +754,61 @@ class MergeRunTest {
             probe.compare = { 6L shl 20 }
             library.retryListing()
             assertNotNull(withTimeoutOrNull(5_000) { w.compared() })
+        }
+    }
+
+    @Test
+    fun eachSourceLabelStaysApartFromEveryOtherAlsoOnceAnIdIsAdded() = merging {
+        val w = opened {
+            source(7, "Site")
+            source(8, "Site")
+            source(9, "Site · 7")
+            source(10, "Site · 7 · 9")
+            source(0, null)
+            source(11, DEVICE_FILES)
+            source(12, "$DEVICE_FILES · 11")
+            for (id in listOf(7L, 8L, 9L, 10L, 0L, 11L, 12L)) series(id, if (id == 0L) "/file" else "s$id") { text(3, "T$id") }
+        }
+        val sources = w.asked().sources
+        assertEquals(
+            listOf(
+                MergeSource("Site", "7"), MergeSource("Site", "8"), MergeSource("Site · 7", "9"), MergeSource("Site · 7 · 9", "10"), MergeSource(null, null),
+                MergeSource(DEVICE_FILES, "11"), MergeSource("$DEVICE_FILES · 11", "12"),
+            ),
+            sources,
+        )
+        val labels = sources.map { listOfNotNull(it.name ?: DEVICE_FILES, it.id).joinToString(" · ") }
+        assertEquals(labels.size, labels.toSet().size, "$labels")
+    }
+
+    @Test
+    fun aChosenCollectionThatCannotBeListedNowIsNotCompared() {
+        val probe = MergeProbe()
+        merging(probe, rows = sixtyCollections) {
+            val w = opened()
+            w.merge.showCollections(1)
+            w.merging { it.collections?.index == 1 }
+            w.answerCollection(55)
+            driver.beforeShownTitles = { throw IOException() }
+            w.merge.showCollections(0)
+            val unlisted = w.merging { it.collections == null }
+            assertEquals(MergeTarget.Collection(55), unlisted.answers.target)
+            w.merge.compare()
+            assertEquals(MergeStage.Asking, w.frame.value.merge!!.stage)
+            val version = library.state.value.listingVersion
+            driver.beforeCollections = { throw IOException() }
+            library.retryListing()
+            val reread = w.frame.first { it.listingVersion != null && it.listingVersion != version && it.merge != null }.merge!!
+            assertNull(reread.collections)
+            assertEquals(MergeTarget.Collection(55), reread.answers.target)
+            w.merge.compare()
+            assertEquals(MergeStage.Asking, w.frame.value.merge!!.stage)
+            assertEquals(emptyList(), probe.phases)
+            driver.beforeShownTitles = {}
+            driver.beforeCollections = {}
+            w.merge.answer(reread.answers.copy(target = MergeTarget.Separate))
+            w.merge.compare()
+            assertNotNull(w.compared().preview)
         }
     }
 }

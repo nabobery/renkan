@@ -185,9 +185,11 @@ class LibraryController internal constructor(
     /** What changes wait for while a merge writes, or null when none does. Guarded by [admission]. */
     private var claim: CompletableDeferred<Unit>? = null
 
-    /** Set once closing waits for the [claim], after which none is made. Guarded by [admission]. */
-    private var claimsClosed = false
+    /** Set when closing reaches the database, after which no [RestoreListing.write] or [RestoreListing.claim] is accepted. Guarded by [admission]. */
+    private var restoreWritesClosed = false
 
+    /** Completes when the accepted [RestoreListing] write ends, which closing waits for. Guarded by [admission]. */
+    private var activeRestoreWrite: CompletableDeferred<Unit>? = null
     @Volatile
     private var running: Job? = null
 
@@ -462,7 +464,7 @@ class LibraryController internal constructor(
 
     private fun privacyEdit(write: (LibraryWriter) -> Unit) = edit { db ->
         listing.withLock {
-            mutableState.update { it.staleListing() }
+            mutableState.update { it.staleListing(updatingPrivacy = true) }
             db.write(write)
         }
         null
@@ -813,7 +815,7 @@ class LibraryController internal constructor(
     internal inner class RestoreListing {
         suspend fun invalidate() {
             listing.lock(this)
-            mutableState.startRestoreLifetime { it.staleListing() }
+            mutableState.startRestoreLifetime { it.staleListing(updatingRestore = true) }
         }
 
         private var claimed: CompletableDeferred<Unit>? = null
@@ -834,7 +836,7 @@ class LibraryController internal constructor(
                 version,
                 probe,
                 admit = {
-                    (!claimsClosed && unshownEdits == 0 && promote()).also { admitted ->
+                    (unshownEdits == 0 && promote()).also { admitted ->
                         if (admitted) {
                             claimed = CompletableDeferred<Unit>().also { claim = it }
                             mutableState.update { it.copy(savingImport = true) }
@@ -847,14 +849,20 @@ class LibraryController internal constructor(
         private suspend fun <T> writeAdmitted(version: Long, probe: suspend () -> Unit, admit: () -> Boolean, apply: suspend () -> T): T? {
             listing.lock(this)
             probe()
-            val accepted = synchronized(admission) {
+            val written = synchronized(admission) {
                 val state = mutableState.value
-                state.loaded && state.categoriesCurrent && state.listingVersion == version && state.canStartAction && admit()
-            }
-            if (!accepted) return null
+                val accepted = !restoreWritesClosed && state.loaded && state.categoriesCurrent &&
+                    state.listingVersion == version && state.canStartAction && admit()
+                if (accepted) CompletableDeferred<Unit>().also { activeRestoreWrite = it } else null
+            } ?: return null
             return withContext(NonCancellable) {
-                mutableState.startRestoreLifetime { it.staleListing() }
-                apply()
+                try {
+                    mutableState.startRestoreLifetime { it.staleListing(updatingRestore = true) }
+                    apply()
+                } finally {
+                    synchronized(admission) { if (activeRestoreWrite === written) activeRestoreWrite = null }
+                    written.complete(Unit)
+                }
             }
         }
 
@@ -881,10 +889,10 @@ class LibraryController internal constructor(
      * Starts closing the library on its own scope, the first time it is called, and returns that
      * closing. From then on no chapter opens. Closing waits for every chapter to close, including
      * one whose closing started just before, so its last settled place is saved before the library
-     * closes, for every change to the library's organization asked for before it started, and for a
-     * merge that is being written. No merge starts writing once it waits. Later
-     * calls return the same job, so an application can quit once it completes without waiting on
-     * its interface thread or closing twice.
+     * closes, and for every change to the library's organization asked for before it started. Before
+     * closing the database it stops accepting restore writes or merges and waits for any already
+     * accepted to finish. Later calls return the same job, so an application can quit once it
+     * completes without waiting on its interface thread or closing twice.
      */
     @OptIn(DelicateCoroutinesApi::class)
     fun closeInBackground(): Job = synchronized(sessions) {
@@ -895,10 +903,12 @@ class LibraryController internal constructor(
                 running?.cancelAndJoin()
                 edits.close()
                 editor.join()
-                synchronized(admission) {
-                    claimsClosed = true
-                    claim
-                }?.await()
+                val (activeWrite, activeClaim) = synchronized(admission) {
+                    restoreWritesClosed = true
+                    activeRestoreWrite to claim
+                }
+                activeWrite?.await()
+                activeClaim?.await()
                 serial.withLock {
                     if (database.isCompleted && !database.isCancelled) runCatching { database.await().close() }
                     database.cancel()
@@ -1114,8 +1124,10 @@ class LibraryController internal constructor(
         }
     }
 
-    private fun LibraryState.staleListing() = copy(
+    private fun LibraryState.staleListing(updatingPrivacy: Boolean = false, updatingRestore: Boolean = false) = copy(
         categoriesCurrent = false,
+        updatingPrivacy = updatingPrivacy,
+        updatingRestore = updatingRestore,
         listingVersion = listingVersion + 1,
         editions = editions.filter { it.importedFrom == null },
         removed = removed.filter { it.importedFrom == null },
@@ -1129,6 +1141,8 @@ class LibraryController internal constructor(
         unlisted = listed.unlisted?.withAvailability(),
         categories = listed.categories,
         categoriesCurrent = true,
+        updatingPrivacy = false,
+        updatingRestore = false,
         history = listed.history,
         outside = listed.outside,
         listingVersion = listingVersion + 1,

@@ -183,6 +183,6 @@ class MergeReadingTest {
         val plan = plan(stored, says(read = true, marked = true), setOf(MergeItem.History(0, 0)), groups = setOf(R, H), time = 3000)
         assertEquals(mapOf(Changed to 1), plan.of(ImportRecord.History))
         assertEquals(mapOf(KeptLocal to 1), plan.of(ImportRecord.Reading))
-        assertEquals(1, plan.effects.size)
+        assertEquals(listOf<MergeEffect>(MergeEffect.StoreHistory(ChapterId("id-c"), 0, 0)), plan.effects)
     }
 }

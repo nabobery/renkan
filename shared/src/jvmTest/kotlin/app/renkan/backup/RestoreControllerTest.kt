@@ -17,10 +17,13 @@ import app.renkan.library.storage.withLibrary
 import java.io.InputStream
 import java.nio.file.Path
 import java.security.MessageDigest
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
@@ -28,10 +31,13 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -64,8 +70,8 @@ internal class CountingDispatcher : CoroutineDispatcher() {
 
 internal fun Any.privateField(name: String): Any? = javaClass.getDeclaredField(name).apply { isAccessible = true }.get(this)
 
-/** Whether closing has decided that no merge is claimed any more. Read under the lock that claims take. */
-internal fun LibraryController.claimsClosed(): Boolean = synchronized(checkNotNull(privateField("admission"))) { privateField("claimsClosed") as Boolean }
+/** Whether closing has decided that no restore write or merge is admitted any more. Read under the lock that claims take. */
+internal fun LibraryController.claimsClosed(): Boolean = synchronized(checkNotNull(privateField("admission"))) { privateField("restoreWritesClosed") as Boolean }
 
 /** Polls [condition] until it holds. The caller's timeout bounds it. */
 internal suspend fun until(condition: () -> Boolean) {
@@ -125,14 +131,25 @@ internal class RestoreFixture(
         controller.status.first { it !is RestoreStatus.Loading }
     }
 
-    /** Each step runs, also when one before it failed. */
-    suspend fun end() = endingAfter(
-        { controller.end() },
-        { assertEquals(0L, controller.reservedBytes) },
-        { library.close() },
-        { scope.cancel() },
-        { libraryScope.cancel() },
-    )
+    /**
+     * Ends the controller and always closes the library and cancels [scope] and [libraryScope], even after a timeout,
+     * keeping the first failure. Each blocking step has [timeoutMillis] of its own, which a caller's timeout can't shorten.
+     */
+    suspend fun end(timeoutMillis: Long = 5_000) = withContext(NonCancellable) {
+        val reserved = runCatching {
+            withTimeout(timeoutMillis) { controller.end() }
+            controller.reservedBytes
+        }
+        val closed = runCatching { withTimeout(timeoutMillis) { library.close() } }
+        scope.cancel()
+        libraryScope.cancel()
+        reserved.exceptionOrNull()?.let { failure ->
+            closed.exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
+        }
+        closed.getOrThrow()
+        assertEquals(0L, reserved.getOrThrow())
+    }
 
     fun window(bytes: ByteArray, declared: Long? = bytes.size.toLong()) = controller.openWindow { entry ->
         if (!entry.claim()) return@openWindow null
@@ -160,6 +177,40 @@ class RestoreControllerTest {
                 f.block()
             } finally {
                 f.end()
+            }
+        }
+    }
+
+    @Test
+    fun anEndThatStallsFailsInTimeAndStillClosesTheLibrary() = libraryTest { path ->
+        val f = RestoreFixture(path)
+        val entered = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val runner = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            withTimeout(15_000) { f.ready() }
+            f.probe = {
+                entered.complete(Unit)
+                // Blocks the thread, so that no cancellation ends the work before it is released.
+                check(release.await(30, SECONDS))
+                null
+            }
+            f.window(bytes).choose()
+            withTimeout(15_000) { entered.await() }
+            val ending = runner.async { runCatching { f.end(timeoutMillis = 200) } }
+            val ended = withTimeoutOrNull(5_000) { ending.await() }
+            assertNotNull(ended, "The end didn't return")
+            val failure = ended.exceptionOrNull()
+            assertTrue(failure is TimeoutCancellationException, "$failure")
+            assertEquals(emptyList(), failure.suppressed.toList())
+            assertFalse(f.scope.isActive)
+        } finally {
+            release.countDown()
+            withContext(NonCancellable) {
+                runCatching { withTimeout(5_000) { f.controller.end() } }
+                runCatching { withTimeout(5_000) { f.library.close() } }
+                f.scope.cancel()
+                runner.cancel()
             }
         }
     }
@@ -498,6 +549,50 @@ class RestoreControllerTest {
         assertEquals(0L, atRead.await())
         controller.status.first { it is RestoreStatus.Imported }
         assertEquals(1, driver.writes)
+    }
+
+    @Test
+    fun closingWaitsForAnAdmittedRestoreWrite() = fixture {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val gate = library.RestoreListing()
+        val write = scope.async {
+            try {
+                gate.write(library.state.value.listingVersion, probe = {}, promote = { true }) {
+                    entered.complete(Unit)
+                    release.await()
+                    runCatching { library.outsideTitles(null, 0) }
+                }
+            } finally {
+                gate.release()
+            }
+        }
+        entered.await()
+        val closing = library.closeInBackground()
+        try {
+            assertEquals(null, withTimeoutOrNull(500) { closing.join() })
+        } finally {
+            release.complete(Unit)
+        }
+        assertTrue(checkNotNull(write.await()).isSuccess)
+        closing.join()
+    }
+
+    @Test
+    fun aRestoreWriteAfterClosingIsRefused() = fixture {
+        val version = library.state.value.listingVersion
+        library.closeInBackground().join()
+        var promoted = false
+        var applied = false
+        val gate = library.RestoreListing()
+        val written = try {
+            gate.write(version, probe = {}, promote = { promoted = true; true }) { applied = true }
+        } finally {
+            gate.release()
+        }
+        assertEquals(null, written)
+        assertFalse(promoted)
+        assertFalse(applied)
     }
 
     @Test
@@ -1073,8 +1168,12 @@ class RestoreControllerTest {
     }
 
     /** Runs [block] with a controller whose own scope can be cancelled while the fixture stays active. */
-    private suspend fun RestoreFixture.starting(from: LibraryController, block: suspend (RestoreController, CoroutineScope) -> Unit) {
-        val own = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private suspend fun RestoreFixture.starting(
+        from: LibraryController,
+        context: kotlin.coroutines.CoroutineContext = kotlin.coroutines.EmptyCoroutineContext,
+        block: suspend (RestoreController, CoroutineScope) -> Unit,
+    ) {
+        val own = CoroutineScope(SupervisorJob() + Dispatchers.Default + context)
         try {
             block(RestoreController(from, directory, 128L shl 20, own, RestoreCapacity { _, _ -> null }), own)
         } finally {
@@ -1111,15 +1210,29 @@ class RestoreControllerTest {
         }
     }
 
+    /** Records each coroutine once it has suspended and left its thread. */
+    private class Suspensions : kotlinx.coroutines.ThreadContextElement<Unit> {
+        val jobs = kotlinx.coroutines.flow.MutableStateFlow(emptySet<kotlinx.coroutines.Job>())
+        override val key = Key
+        override fun updateThreadContext(context: kotlin.coroutines.CoroutineContext) = Unit
+
+        @Synchronized
+        override fun restoreThreadContext(context: kotlin.coroutines.CoroutineContext, oldState: Unit) {
+            jobs.value += context.job
+        }
+
+        companion object Key : kotlin.coroutines.CoroutineContext.Key<Suspensions>
+    }
+
     @Test
     fun cancellingWhileTheLibraryOpensPublishesNoResult() = fixture {
-        val opening = CompletableDeferred<Unit>()
-        val closed = opening {
-            opening.complete(Unit)
-            awaitCancellation()
-        }
-        starting(closed) { starting, own ->
-            opening.await()
+        val closed = opening { awaitCancellation() }
+        val suspensions = Suspensions()
+        starting(closed, suspensions) { starting, own ->
+            starting.current().end()
+            // Only recovery is left, and it can't get past its wait for a library that never opens.
+            val recovery = own.coroutineContext.job.children.single { it.isActive }
+            suspensions.jobs.first { recovery in it }
             own.cancel()
             own.coroutineContext.job.join()
             assertTrue(starting.status.value == RestoreStatus.Loading)
