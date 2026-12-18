@@ -163,6 +163,10 @@ class LibraryScreenTest {
             calls += "restore ${editionId.value}"
         }
 
+        override fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long) {
+            calls += "add ${editionId.value} ${hiddenCategory?.value} $listingVersion"
+        }
+
         override fun createCategory(name: String) {
             calls += "create $name"
         }

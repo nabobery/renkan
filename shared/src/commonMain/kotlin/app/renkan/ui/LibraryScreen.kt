@@ -972,6 +972,11 @@ internal class DialogActions(private val library: LocalLibrary, private val vers
     override fun restoreEdition(editionId: EditionId) {
         if (current()) library.restoreEdition(editionId)
     }
+
+    /** The title is added under the listing this dialog agreed to, which [current] checks. */
+    override fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long) {
+        if (current()) library.addToLibrary(editionId, hiddenCategory, version)
+    }
 }
 
 @Composable

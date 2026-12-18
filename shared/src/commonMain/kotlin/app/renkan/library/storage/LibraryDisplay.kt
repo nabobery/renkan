@@ -51,7 +51,22 @@ internal const val HIDDEN = """
             WHERE m.edition_id = e.id AND k.hidden = 1)
 """
 private const val ORIGIN = "LEFT JOIN imported_edition i ON i.edition_id = e.id"
-private const val OUTSIDE = "i.edition_id IS NOT NULL AND NOT $EDITION_ADDED AND e.removed_at IS NULL"
+
+/** Whether `e` came from an import, is outside the library and was not removed. */
+internal const val OUTSIDE = "i.edition_id IS NOT NULL AND NOT $EDITION_ADDED AND e.removed_at IS NULL"
+
+/**
+ * Whether `e` shows in the listing of outside titles that [hiddenCategory] selects: without one the
+ * visible titles, and with one the members of that live hidden category.
+ */
+internal fun outsideVisibility(hiddenCategory: CategoryId?): String = if (hiddenCategory == null) {
+    "NOT $HIDDEN"
+} else {
+    """
+    EXISTS (SELECT 1 FROM edition_category m JOIN category k ON k.id = m.category_id
+            WHERE m.edition_id = e.id AND k.hidden = 1 AND k.id = ?)
+    """
+}
 
 /** Projections of live assignments and imported facts, confined to a single library transaction. */
 class LibraryDisplay internal constructor(private val connection: SQLiteConnection, private val requireActive: () -> Unit) {
@@ -110,10 +125,7 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
     }
 
     private fun outside(hiddenCategory: CategoryId?, id: EditionId?, page: Int): List<OutsideTitle> {
-        val visibility = if (hiddenCategory == null) "NOT $HIDDEN" else """
-            EXISTS (SELECT 1 FROM edition_category m JOIN category k ON k.id = m.category_id
-                    WHERE m.edition_id = e.id AND k.hidden = 1 AND k.id = ?)
-        """
+        val visibility = outsideVisibility(hiddenCategory)
         val arguments = listOfNotNull(hiddenCategory?.value, id?.value)
         val selected = if (id == null) "" else "AND e.id = ?"
         val names = sourceNames(id)

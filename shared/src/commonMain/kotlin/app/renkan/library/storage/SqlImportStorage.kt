@@ -296,6 +296,19 @@ internal class SqlImportWriter(
         }
     }
 
+    override fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?) = guard.run {
+        val shown = list(
+            """
+            SELECT 1 FROM imported_edition i JOIN edition e ON e.id = i.edition_id
+            WHERE i.edition_id = ? AND $OUTSIDE AND ${outsideVisibility(hiddenCategory)}
+            """,
+            *listOfNotNull(editionId.value, hiddenCategory?.value).toTypedArray(),
+        ) { true }
+        if (shown.isEmpty()) throw LibraryStaleStateException("The title is not outside the library as the listing showed it.")
+        execute("UPDATE imported_edition SET added = 1 WHERE edition_id = ?", editionId.value)
+        execute("UPDATE remote_edition SET added = 1 WHERE edition_id = ?", editionId.value)
+    }
+
     override fun discardReading(chapterId: ChapterId, expectedGeneration: Long): ReadingProgress = guard.run {
         if (library.readingProgress(chapterId).generation != expectedGeneration) throw ReadingStateResetException("The chapter's reading state was started over.")
         if (importedChapters("i.chapter_id = ?", chapterId.value).none { it.hasActiveClaim }) throw LibraryStaleStateException("The chapter has no claim to discard.")

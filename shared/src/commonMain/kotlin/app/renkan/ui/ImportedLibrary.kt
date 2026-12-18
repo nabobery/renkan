@@ -112,6 +112,7 @@ internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: ()
                             }.padding(vertical = 12.dp))
                         }
                     } else {
+                        val actions = dialogActions(library, state.listingVersion)
                         Page(
                             page = chapterPage,
                             change = { chapterPage = it },
@@ -122,6 +123,13 @@ internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: ()
                             header = { details ->
                                 Text(details.title.seriesTitle, style = MaterialTheme.typography.titleLarge)
                                 ImportedHeader(details.title.origin)
+                                TextButton(
+                                    onClick = {
+                                        actions.addToLibrary(chosen, category, state.listingVersion)
+                                        selected = null
+                                    },
+                                    enabled = state.writable && state.canStartAction,
+                                ) { Text("Add to library") }
                             },
                         ) { details, chapter ->
                             Chapter(chapter, details.title.seriesTitle, false, state.writable, false, dialogActions(library, state.listingVersion))

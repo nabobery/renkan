@@ -3,6 +3,7 @@ package app.renkan.ui
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasAnyAncestor
@@ -19,6 +20,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.v2.runComposeUiTest
+import app.renkan.library.LibraryActivity
 import app.renkan.library.LibraryController
 import app.renkan.library.LibraryEdition
 import app.renkan.library.LibraryState
@@ -42,6 +44,7 @@ import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
 import kotlin.test.Test
+import kotlin.test.assertEquals
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -227,6 +230,120 @@ class ImportedLibraryScreenTest {
     }
 
     @Test
+    fun addToLibraryFromTheDetailsUsesTheRevealedCategoryAndTheListing() = libraryTest { path ->
+        seedPrivateTitle(path)
+        withController(path) { library ->
+            val read = withTimeout(10_000) { library.state.first { it.categoriesCurrent && it.outside.hidden == 1 } }
+            val hidden = read.categories.single { it.hidden }
+            val edition = library.outsideTitles(hidden.id, 0).rows.single().editionId
+            val shown = MutableStateFlow(read)
+            val calls = mutableListOf<String>()
+            val window = object : LocalLibrary by library {
+                override val state: StateFlow<LibraryState> = shown
+
+                override fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long) {
+                    calls += "${editionId.value} ${hiddenCategory?.value} $listingVersion"
+                }
+            }
+            runComposeUiTest {
+                setContent { RenkanApp(library = window, darkTheme = false) }
+                onNodeWithText("Outside the library (0 visible, 1 hidden)").performScrollTo().performClick()
+                onNode(hasText("Show hidden categories") and hasAnyAncestor(isDialog())).performClick()
+                onNode(hasText("Private") and hasAnyAncestor(isDialog())).performClick()
+                val row = hasText("Private title") and hasClickAction()
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(row).fetchSemanticsNodes().size == 1 }
+                onNode(row).performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Add to library").fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithText("Add to library").performClick()
+                // Back at the titles the revealed category shows.
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(row).fetchSemanticsNodes().size == 1 }
+                onAllNodesWithText("Add to library").assertCountEquals(0)
+            }
+            assertEquals(listOf("${edition.value} ${hidden.id.value} ${read.listingVersion}"), calls)
+        }
+    }
+
+    @Test
+    fun addToLibraryIsDisabledWhenTheLibraryCannotWrite() = libraryTest { path ->
+        seedPrivateTitle(path)
+        withController(path) { library ->
+            val read = withTimeout(10_000) { library.state.first { it.categoriesCurrent && it.outside.hidden == 1 } }
+            val shown = MutableStateFlow(read.copy(writable = false))
+            val window = object : LocalLibrary by library {
+                override val state: StateFlow<LibraryState> = shown
+            }
+            runComposeUiTest {
+                setContent { RenkanApp(library = window, darkTheme = false) }
+                onNodeWithText("Outside the library (0 visible, 1 hidden)").performScrollTo().performClick()
+                onNode(hasText("Show hidden categories") and hasAnyAncestor(isDialog())).performClick()
+                onNode(hasText("Private") and hasAnyAncestor(isDialog())).performClick()
+                val row = hasText("Private title") and hasClickAction()
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(row).fetchSemanticsNodes().size == 1 }
+                onNode(row).performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Add to library").fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithText("Add to library").assertIsNotEnabled()
+            }
+        }
+    }
+
+    @Test
+    fun addToLibraryIsDisabledWhileAnActionRuns() = libraryTest { path ->
+        seedPrivateTitle(path)
+        withController(path) { library ->
+            val read = withTimeout(10_000) { library.state.first { it.categoriesCurrent && it.outside.hidden == 1 } }
+            val shown = MutableStateFlow(read.copy(activity = LibraryActivity.Adding))
+            val window = object : LocalLibrary by library {
+                override val state: StateFlow<LibraryState> = shown
+            }
+            runComposeUiTest {
+                setContent { RenkanApp(library = window, darkTheme = false) }
+                onNodeWithText("Outside the library (0 visible, 1 hidden)").performScrollTo().performClick()
+                onNode(hasText("Show hidden categories") and hasAnyAncestor(isDialog())).performClick()
+                onNode(hasText("Private") and hasAnyAncestor(isDialog())).performClick()
+                val row = hasText("Private title") and hasClickAction()
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(row).fetchSemanticsNodes().size == 1 }
+                onNode(row).performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Add to library").fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithText("Add to library").assertIsNotEnabled()
+            }
+        }
+    }
+
+    @Test
+    fun aPressAfterTheListingChangedAddsNothing() = libraryTest { path ->
+        seedPrivateTitle(path)
+        withController(path) { library ->
+            val read = withTimeout(10_000) { library.state.first { it.categoriesCurrent && it.outside.hidden == 1 } }
+            val shown = MutableStateFlow(read)
+            val calls = mutableListOf<String>()
+            val window = object : LocalLibrary by library {
+                override val state: StateFlow<LibraryState> = shown
+
+                override fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long) {
+                    calls += "${editionId.value} ${hiddenCategory?.value} $listingVersion"
+                }
+            }
+            runComposeUiTest {
+                setContent { RenkanApp(library = window, darkTheme = false) }
+                onNodeWithText("Outside the library (0 visible, 1 hidden)").performScrollTo().performClick()
+                onNode(hasText("Show hidden categories") and hasAnyAncestor(isDialog())).performClick()
+                onNode(hasText("Private") and hasAnyAncestor(isDialog())).performClick()
+                val row = hasText("Private title") and hasClickAction()
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(row).fetchSemanticsNodes().size == 1 }
+                onNode(row).performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Add to library").fetchSemanticsNodes().isNotEmpty() }
+                val press = onNodeWithText("Add to library").fetchSemanticsNode()
+                    .config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action!!
+                runOnIdle {
+                    shown.value = read.copy(listingVersion = read.listingVersion + 1)
+                    press()
+                }
+            }
+            assertEquals(emptyList(), calls)
+        }
+    }
+
+    @Test
     fun hidingRenamingAndDeletingACategoryKeepCategoriesOpen() = libraryTest { path ->
         withController(path, archive(path, "Moonlit")) { library ->
             library.categorized("Reading")
@@ -273,6 +390,24 @@ class ImportedLibraryScreenTest {
                 } finally {
                     rawExecute(path, "ALTER TABLE history_away RENAME TO reading_history")
                 }
+            }
+        }
+    }
+
+    /** One imported title outside the library, hidden in the category named "Private". */
+    private suspend fun seedPrivateTitle(path: String) {
+        val title = ImportFixture.title("/private", "0", added = false, mustStayHidden = true, categories = setOf(1), chapters = listOf(ImportFixture.chapter("/one")))
+            .copy(shownTitle = "Private title")
+        val counts = mapOf(
+            ImportRecord.Nonmember to 1, ImportRecord.Chapter to 1, ImportRecord.Category to 2, ImportRecord.Assignment to 1,
+        ).mapValues { mapOf(ImportOutcome.Stored to it.value) }
+        withLibrary(path) { db ->
+            db.write {
+                it.imports.restoreFresh(
+                    ImportFixture.attempt(),
+                    ImportFixture.restore(listOf(title), counts, listOf(ImportFixture.open, ImportFixture.hidden)),
+                    ImportFixture.at,
+                )
             }
         }
     }

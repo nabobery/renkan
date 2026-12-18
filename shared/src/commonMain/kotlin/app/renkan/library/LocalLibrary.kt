@@ -107,6 +107,14 @@ interface LocalLibrary {
     /** Brings back an edition from [LibraryState.removed]. Refused while an action runs. */
     fun restoreEdition(editionId: EditionId)
 
+    /**
+     * Makes the imported title [editionId] a member of the library, and with it a source that has
+     * the title, keeping the membership the file stated. [hiddenCategory] is the hidden category the
+     * listing that showed the title reveals, or null when it showed visible titles. Refused while an
+     * action runs, and with a notice once the library changed the listing [listingVersion] showed.
+     */
+    fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long)
+
     fun createCategory(name: String)
 
     fun renameCategory(categoryId: CategoryId, name: String)
