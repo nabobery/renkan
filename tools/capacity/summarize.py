@@ -59,10 +59,10 @@ REQUIRED_TIMINGS = {
     "restore": RESTORE_FIGURES,
     "cold": ["reopen", "integrityCheck", "foreignKeyCheck"],
     "merge": MERGE_FIGURES,
-    "mergeMeasured": MERGE_FIGURES,
+    "mergemeasured": MERGE_FIGURES,
     "rollback": ["importWrite", "reopen", "integrityCheck"],
-    "noCapacity": ["reopen"],
-    "overCap": ["reopen"],
+    "nocapacity": ["reopen"],
+    "overcap": ["reopen"],
 }
 
 PROVISIONAL_MS = {
@@ -85,8 +85,17 @@ LEAST_RUNS = 5
 # No native budget is defined yet, so the gate can qualify nothing and says so rather than claiming a verdict.
 UNDEFINED = "undefined"
 
-# A run that was killed, timed out or crashed, whatever else its line says.
-FAILED_OUTCOMES = ("timedOut", "failed", "processEnded")
+# A run that was killed, timed out or crashed, or whose setup did not leave it a library, whatever else its
+# line says.
+FAILED_OUTCOMES = ("timedout", "failed", "processended", "setupfailed")
+
+# An outcome that ends a group before anything it times was measured, so none of its timing or disk gates apply.
+NO_MEASURE_OUTCOMES = ("refusedbypreviewlimits",)
+
+
+def scenario_of(result):
+    """The scenario as the harness writes it, which is lowercase, so that one scenario has one key."""
+    return str(result["scenario"]).lower()
 
 
 def read_lines(paths):
@@ -109,7 +118,7 @@ def key_of(result):
     return (
         result["platform"],
         int(result["heapClassMiB"]),
-        result["scenario"],
+        scenario_of(result),
         result["shape"],
         int(result["chapters"]),
     )
@@ -224,7 +233,7 @@ def passing_gate(runs):
 def no_failures_gate(runs):
     """No run of the group was killed, timed out, crashed, or recorded a check that did not hold."""
     for run in runs:
-        if not run.get("passed") or run.get("outcome") in FAILED_OUTCOMES:
+        if not run.get("passed") or str(run.get("outcome")).lower() in FAILED_OUTCOMES:
             return False
         if any(held is not True for held in run.get("checks", {}).values()):
             return False
@@ -233,11 +242,17 @@ def no_failures_gate(runs):
 
 def gates_of(runs, memory, heap_bytes):
     """Each provisional gate of one group, as True when every run holds it, False when one does not, or None."""
-    scenario = runs[0]["scenario"]
+    scenario = scenario_of(runs[0])
+    if scenario not in REQUIRED_TIMINGS:
+        raise SystemExit(f"unknown capacity scenario {scenario}: no figure of it is known to gate anything")
+    # A group the preview refused before writing is the refusal its scenario names: it measured none of its
+    # timings and grew no database, so neither a timing gate nor the free-space one has anything to say.
+    before_writing = all(str(run.get("outcome")).lower() in NO_MEASURE_OUTCOMES for run in runs)
     gates = {}
     for name, (timing, limit) in PROVISIONAL_MS.items():
-        gates[name] = timing_gate(runs, timing, limit, scenario)
-    gates["freeSpace"] = all(run.get("diskGate", {}).get("passed", False) for run in runs)
+        gates[name] = None if before_writing else timing_gate(runs, timing, limit, scenario)
+    gates["freeSpace"] = None if before_writing \
+        else all(run.get("diskGate", {}).get("passed", False) for run in runs)
     # A class above the heap the run really had is not modelled, so its headroom has nothing to say.
     java = memory["java"]
     gates["javaHeadroom"] = None if java is None or heap_bytes > max(int(run["maxMemory"]) for run in runs) \

@@ -170,13 +170,13 @@ print(json.dumps(found))
 ' "$1" "$2" "$3"
 }
 
-# One line for a run that left none of its own, in the shape the summariser reads.
-failed_line() {
+# One line that a runner writes itself, in the shape the summariser reads.
+synthetic_line() {
     python3 - "$@" <<'PY'
 import json
 import sys
 
-entry, heap, run, reason = sys.argv[1:5]
+entry, heap, run, outcome, passed, reason = sys.argv[1:7]
 parts = entry.split(":")
 print(json.dumps({
     "platform": "android",
@@ -194,8 +194,8 @@ print(json.dumps({
     "chapters": int(parts[2]),
     "seed": 0,
     "run": int(run),
-    "outcome": "processEnded",
-    "passed": False,
+    "outcome": outcome,
+    "passed": passed == "true",
     "reason": reason,
     "timings": {},
     "memory": {},
@@ -216,9 +216,35 @@ record_line() {
     printf '%s\n' "$1" >>"$RESULTS"
 }
 
+# One line for a run that ended without leaving one of its own, which is what a killed or crashed one leaves.
 record_failed() {
-    printf '%s\n' "$(failed_line "$1" "$2" "$3" "$4")" >>"$RESULTS"
+    line=$(synthetic_line "$1" "$2" "$3" processEnded false "$4") || die "No line could be written for $1 run $3."
+    printf '%s\n' "$line" >>"$RESULTS"
     printf '  %s\n' "$4"
+}
+
+# One line for a cold run whose setup restore was refused by the preview limits, as that restore expected.
+record_refused_by_limits() {
+    reason="its setup restore was refused by the preview limits, as expected"
+    line=$(synthetic_line "$1" "$2" "$3" refusedByPreviewLimits true "$reason") || die "No line could be written for $1 run $3."
+    printf '%s\n' "$line" >>"$RESULTS"
+    printf '  %s\n' "$reason"
+}
+
+# Prints the outcome of a setup line that passed, and fails when the line did not pass at all.
+setup_outcome() {
+    printf '%s' "$1" | python3 -c '
+import json
+import sys
+
+try:
+    found = json.loads(sys.stdin.read())
+except json.JSONDecodeError:
+    sys.exit(1)
+if found.get("passed") is not True:
+    sys.exit(1)
+print(str(found.get("outcome", "")).lower())
+'
 }
 
 # Runs one instrumentation process, and ends it past [limit] seconds so that a stuck run costs one line
@@ -262,29 +288,47 @@ for heap in $HEAPS; do
                 # The library the cold open reads is kept by a restore in a process of its own, and the line
                 # that restore leaves is a precondition only: the cold run is what is recorded, and its
                 # setup's line is dropped before the cold process writes its own.
+                recipe=${entry#*:}
                 instrument "$limit" am instrument -w -r -e class "$CLASS" \
-                    -e renkan.capacity "restore:${entry#*:}" \
+                    -e renkan.capacity "restore:$recipe" \
                     -e renkan.capacityRun "$run" \
                     -e renkan.capacityHeap "$heap" \
                     -e renkan.capacityKeep true \
                     "$RUNNER" || true
-                setup=$(matching_result "restore:${entry#*:}" "$heap" "$run") || setup=""
+                # What the setup had to say, and whether it had to be stopped, is read before the cold process
+                # replaces both the result file and STOPPED with its own.
+                setup_stopped=$STOPPED
+                setup=$(matching_result "restore:$recipe" "$heap" "$run") || setup=""
                 remove_result
-                instrument "$limit" am instrument -w -r -e class "$CLASS" \
-                    -e renkan.capacity "$entry" \
-                    -e renkan.capacityRun "$run" \
-                    -e renkan.capacityHeap "$heap" \
-                    -e renkan.capacityMergeAllowanceMiB "$ALLOWANCE_MIB" \
-                    -e renkan.capacityColdFrom "$KEPT" \
-                    "$RUNNER" || true
-                if [ -z "$setup" ]; then
-                    record_failed "$entry" "$heap" "$run" "its setup restore failed"
-                elif [ "$STOPPED" = "1" ]; then
-                    record_failed "$entry" "$heap" "$run" "it was stopped after $limit seconds"
-                elif line=$(matching_result "$entry" "$heap" "$run"); then
-                    record_line "$line"
+                outcome=""
+                if [ -n "$setup" ]; then
+                    outcome=$(setup_outcome "$setup") || outcome=""
+                fi
+                if [ "$setup_stopped" = "1" ]; then
+                    record_failed "$entry" "$heap" "$run" "its setup restore was stopped after $limit seconds"
+                elif [ -z "$outcome" ]; then
+                    record_failed "$entry" "$heap" "$run" "its setup restore did not pass"
+                elif [ "$outcome" = "refusedbypreviewlimits" ]; then
+                    # A small class refuses the file before its write, so no library was kept to open cold: the
+                    # pair is recorded as that same expected refusal, and no cold process is started.
+                    record_refused_by_limits "$entry" "$heap" "$run"
+                elif [ "$outcome" != "imported" ]; then
+                    record_failed "$entry" "$heap" "$run" "its setup restore ended as $outcome"
                 else
-                    record_failed "$entry" "$heap" "$run" "it wrote no result for this run"
+                    instrument "$limit" am instrument -w -r -e class "$CLASS" \
+                        -e renkan.capacity "$entry" \
+                        -e renkan.capacityRun "$run" \
+                        -e renkan.capacityHeap "$heap" \
+                        -e renkan.capacityMergeAllowanceMiB "$ALLOWANCE_MIB" \
+                        -e renkan.capacityColdFrom "$KEPT" \
+                        "$RUNNER" || true
+                    if [ "$STOPPED" = "1" ]; then
+                        record_failed "$entry" "$heap" "$run" "it was stopped after $limit seconds"
+                    elif line=$(matching_result "$entry" "$heap" "$run"); then
+                        record_line "$line"
+                    else
+                        record_failed "$entry" "$heap" "$run" "it wrote no result for this run"
+                    fi
                 fi
                 ;;
             *)

@@ -6,6 +6,7 @@ import app.renkan.backup.MergeAnswers
 import app.renkan.backup.MergeCapacity
 import app.renkan.backup.MergeEdit
 import app.renkan.backup.MergeFrame
+import app.renkan.backup.MergePhase
 import app.renkan.backup.MergePolicy
 import app.renkan.backup.MergeProblem
 import app.renkan.backup.MergeStage
@@ -81,6 +82,14 @@ fun interface LocalChapterFolder {
 }
 
 /**
+ * Opens the file that an import reads. A check substitutes one that fails, to see how a refusal it did not
+ * expect is recorded, and every run otherwise reads the file the run wrote.
+ */
+fun interface BackupPicker {
+    fun pick(file: Path): PickedBackup
+}
+
+/**
  * The limits a comparison gets from the budget of the whole run. A comparison keeps what it reads beside the
  * preview of the file, and the preview takes as much of the budget as it may, so a budget too small for both
  * refuses the merge rather than the import. The run records that as its own outcome.
@@ -153,6 +162,7 @@ internal suspend fun runCapacity(
     probe: Probe,
     documents: LocalDocuments,
     localChapters: LocalChapterFolder = LocalChapterFolder { null },
+    pick: BackupPicker = BackupPicker(::filePick),
 ): CapacityResult {
     val report = CapacityReport(config, probe)
     val staging = config.workDir.resolve(STAGING)
@@ -172,7 +182,7 @@ internal suspend fun runCapacity(
         sampler.holds(ballast.bytes)
         sampler.start()
         withTimeout(config.timeoutMillis + BACKSTOP_MILLIS) {
-            CapacityRun(config, report, sampler, documents, localChapters, backups).measure()
+            CapacityRun(config, report, sampler, documents, localChapters, pick, backups).measure()
         }
     } catch (timedOut: TimeoutCancellationException) {
         report.fail(CapacityResult.OUTCOME_TIMED_OUT, "it took longer than its limit")
@@ -208,6 +218,12 @@ private fun writeBackup(config: CapacityConfig, spec: CapacitySpec, name: String
     val file = config.workDir.resolve(name)
     Files.newOutputStream(file).use { out -> writeCapacityBackup(spec, out) }
     return file
+}
+
+/** The file as the picker hands it over, which reads it whole and states its size. */
+private fun filePick(file: Path) = object : PickedBackup {
+    override suspend fun <T> read(block: suspend (InputStream, Long?) -> T): T =
+        Files.newInputStream(file).use { stream -> block(stream, Files.size(file)) }
 }
 
 private const val STAGING = "staging"
@@ -336,6 +352,8 @@ private class CapacityRun(
     private val sampler: Sampler,
     private val documents: LocalDocuments,
     private val localChapters: LocalChapterFolder,
+    /** How the run opens the file it reads, which a check may make fail. */
+    private val pick: BackupPicker,
     /** The backups the scenario reads, written before anything was measured. */
     private val backups: Map<String, Path>,
 ) {
@@ -348,6 +366,7 @@ private class CapacityRun(
     private var library: LibraryController? = null
     private var controller: RestoreController? = null
     private var capacity: RecordingCapacity? = null
+    private var mergeCapacity: RecordingMergeCapacity? = null
 
     /** Whether the preview refused the file, which is recorded with its own reason by then. */
     private var refusedByPreview = false
@@ -453,6 +472,11 @@ private class CapacityRun(
         // window is compared and a refusal is recorded as the library names it, with nothing written.
         val merged = mergeImport(library, controller, measured, searches = later.searches > 0, priorReceipts = receipts())
         if (merged !is RestoreStatus.Imported) return
+        // Accounting that leaves a comparison less than the policy asks it to hold must refuse the merge, and
+        // not admit one: what the library came to is recorded, and the run fails rather than claim the refusal.
+        if (config.scenario == Scenario.Merge && comparisonReserve(config.availableBytes) < MIN_MERGE_BYTES) {
+            report.check("smallClassRefused", false)
+        }
         report.outcome = CapacityResult.OUTCOME_MERGED
         report.check("merged", true)
         report.check("searches", receiptsSearches() == report.expected.searches.toLong())
@@ -496,19 +520,29 @@ private class CapacityRun(
         report.outcome = CapacityResult.OUTCOME_NOT_APPLIED
     }
 
+    /**
+     * A file that the library refuses before its write. What refused it decides the outcome, and this run keeps
+     * that: a scenario that expects this exact refusal accepts it, and anything else keeps the failure it recorded.
+     */
     private suspend fun refuse(deny: Boolean) {
         report.expected = importedCounts(config.spec)
         val library = open()
         val controller = restoreController(library, deny = deny)
         awaitReady(library, controller)
         sampler.at("listing")
-        val refused = import(library, controller)
-        report.check("refused", refused !is RestoreStatus.Imported)
+        val status = import(library, controller)
+        report.check("refused", status !is RestoreStatus.Imported)
         report.check("noWrite", driver.writeCount == 0)
+        // Each refusal is accepted only where what had to refuse it did, so a refusal asked nowhere is not one.
+        when (config.scenario) {
+            Scenario.NoCapacity -> report.check("declinedEveryAsk", capacity?.declinedEveryAsk == true)
+            Scenario.OverCap -> report.check("declinedPastCap", capacity?.declinedPastCap == true)
+            else -> Unit
+        }
+        if (!refusedByPreview) refused(status)
         reopen(library, null)
         report.found = rawCounts()
         report.check("fresh", report.found.titles == 0 && report.found.chapters == 0 && receipts() == 0L)
-        report.outcome = CapacityResult.OUTCOME_REFUSED
     }
 
     /** The library, opened on its own path with the driver that times its import. */
@@ -528,13 +562,15 @@ private class CapacityRun(
     private fun restoreController(library: LibraryController, deny: Boolean = false): RestoreController {
         val recorder = RecordingCapacity(report, sampler, config, deny)
         capacity = recorder
+        val merging = RecordingMergeCapacity(report, sampler)
+        mergeCapacity = merging
         return RestoreController(
             library,
             staging,
             config.availableBytes,
             scope,
             recorder,
-            merge = MergePolicy(config.mergeLimits, RecordingMergeCapacity(report, sampler, comparisonReserve(config.availableBytes))),
+            merge = MergePolicy(config.mergeLimits, merging),
         ).also { controller = it }
     }
 
@@ -557,7 +593,7 @@ private class CapacityRun(
         searches: Boolean = false,
     ): RestoreStatus {
         driver.reset()
-        val window = controller.openWindow { entry -> if (!entry.claim()) null else filePick(backups.getValue(name)) }
+        val window = controller.openWindow { entry -> if (!entry.claim()) null else pick.pick(backups.getValue(name)) }
         window.choose()
         val shown = window.frame.first { frame -> frame.state is BackupState.Shown || frame.step == RestoreStep.Refused }
         if (shown.state !is BackupState.Shown) {
@@ -648,7 +684,7 @@ private class CapacityRun(
         priorReceipts: Long,
     ): RestoreStatus? {
         driver.reset()
-        val window = controller.openWindow { entry -> if (!entry.claim()) null else filePick(backup) }
+        val window = controller.openWindow { entry -> if (!entry.claim()) null else pick.pick(backup) }
         window.choose()
         val asked = window.frame.first { frame -> frame.merge?.let { it.stage == MergeStage.Asking && it.collections != null } == true }
         window.actions(asked).merge.answer(MergeAnswers(MergeTarget.Collection(1)))
@@ -665,6 +701,12 @@ private class CapacityRun(
             report.check("noWrite", driver.writeCount == 0)
             report.check("noRefusalReceipt", receipts() == priorReceipts)
             if (problem == MergeProblem.NotEnoughMemory) {
+                // The comparison reached this run's capacity, which answered with the bytes the policy asks
+                // for, so what refused it was the library's own reservation of them.
+                report.check(
+                    "comparisonAsked",
+                    report.mergeUsage.any { it.phase == MergePhase.Compare.name } && (mergeCapacity?.offered ?: 0L) > 0L,
+                )
                 report.fail(CapacityResult.OUTCOME_REFUSED_NO_MERGE_ROOM, "the preview reserved what a comparison needs")
             } else {
                 report.fail(CapacityResult.OUTCOME_FAILED, "the comparison ended with $problem")
@@ -865,11 +907,6 @@ private class CapacityRun(
     /** What is compared is settled once the preview belongs to the choices that are shown. */
     private fun MergeFrame.isSettled(): Boolean = preview?.let { it.revision == choices.revision } == true
 
-    private fun filePick(file: Path) = object : PickedBackup {
-        override suspend fun <T> read(block: suspend (InputStream, Long?) -> T): T =
-            Files.newInputStream(file).use { stream -> block(stream, Files.size(file)) }
-    }
-
     private suspend fun close() {
         withTimeoutOrNull(END_MILLIS) { runCatching { controller?.end() } }
         controller = null
@@ -1000,15 +1037,20 @@ private class RecordingCapacity(
 }
 
 /**
- * Records every ask of the merge capacity, and admits the comparison's half of what the preview left. A
- * budget that leaves the comparison less than it takes at least is declined, as production accounting
- * declines one, so the refusal that a small class gets is the library's answer and not the run's.
+ * Records every ask of the merge capacity, and answers each with what the policy asks a comparison to hold.
+ * Whether those bytes can be held beside the preview is the library's answer and not this run's: it reserves
+ * them itself, and refuses the comparison where they do not fit, so a small class is refused by that
+ * reservation rather than predicted here.
  */
 private class RecordingMergeCapacity(
     private val report: CapacityReport,
     private val sampler: Sampler,
-    private val reserve: Long,
 ) : MergeCapacity {
+
+    /** What the last ask was answered with, which a run compares with the refusal that the library gave. */
+    @Volatile
+    var offered = 0L
+        private set
 
     override suspend fun admit(target: RestoreTarget, usage: MergeUsage): Long? {
         sampler.at("merge.${usage.phase.name}")
@@ -1025,10 +1067,9 @@ private class RecordingMergeCapacity(
             maxTitleBytes = usage.limits.maxTitleBytes,
             maxKeptBytes = usage.limits.maxKeptBytes,
         )
-        // Nothing is left beside what the preview reserved, so the comparison cannot be held at all.
-        if (reserve < MIN_MERGE_BYTES) return null
         // The least the policy allows, which leaves the rest of the budget to what it measures.
-        return usage.limits.maxKeptBytes + usage.limits.maxTitleBytes
+        offered = usage.limits.maxKeptBytes + usage.limits.maxTitleBytes
+        return offered
     }
 }
 

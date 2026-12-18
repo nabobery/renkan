@@ -44,7 +44,7 @@ COLD_TIMINGS = {"reopen": 1200, "integrityCheck": 60, "foreignKeyCheck": 20}
 
 def timings_for(scenario, first_listing, drop=()):
     """What the scenario records, with [first_listing] and without the figures in [drop]."""
-    if scenario in ("merge", "mergeMeasured"):
+    if scenario.lower() in ("merge", "mergemeasured"):
         timings = dict(MERGE_TIMINGS)
     elif scenario == "cold":
         timings = dict(COLD_TIMINGS)
@@ -82,7 +82,7 @@ def result(
         "productionAvailableBytes": 298 * MIB,
         "availableBytes": 298 * MIB,
         "mergeAllowanceBytes": 64 * MIB,
-        "admissibleUnderCurrentAccounting": scenario != "mergeMeasured",
+        "admissibleUnderCurrentAccounting": scenario.lower() != "mergemeasured",
         "ballastBytes": ballast,
         "memoryClassMiB": 256,
         "largeMemoryClassMiB": 512,
@@ -106,6 +106,44 @@ def result(
         "expected": {},
         "found": {},
         "checks": checks if checks is not None else {"importWrite": True, "integrity": True},
+    }
+
+
+COLD_REFUSAL_REASON = "its setup restore was refused by the preview limits, as expected"
+
+
+def runner_line(scenario, run, outcome, passed, reason, platform="desktop", heap=512, chapters=1000):
+    """A line a runner writes itself, in the shape the emulator script and the desktop runner both write."""
+    return {
+        "platform": platform,
+        "heapClassMiB": heap,
+        "maxMemory": 0,
+        "productionAvailableBytes": 0,
+        "availableBytes": 0,
+        "mergeAllowanceBytes": 0,
+        "admissibleUnderCurrentAccounting": True,
+        "ballastBytes": 0,
+        "memoryClassMiB": None,
+        "largeMemoryClassMiB": None,
+        "scenario": scenario,
+        "shape": "uniform",
+        "chapters": chapters,
+        "seed": 0,
+        "run": run,
+        "outcome": outcome,
+        "passed": passed,
+        "reason": reason,
+        "timings": {},
+        "memory": {},
+        "disk": {},
+        "freeBytesDb": 0,
+        "freeBytesStaging": 0,
+        "diskGate": {"freeBytes": 0, "neededBytes": 0, "passed": False},
+        "restoreUsage": [],
+        "mergeUsage": [],
+        "expected": {},
+        "found": {},
+        "checks": {},
     }
 
 
@@ -252,6 +290,41 @@ class SummarizeTest(unittest.TestCase):
         self.assertEqual("undefined", gates["nativeHeadroom"], "native headroom claims a verdict without a budget")
         android = self.sections()["android"]
         self.assertEqual("undefined", self.cells(android, self.header(android, "transaction"), "| 256 | 1000 | merge |")["nativeHeadroom"])
+
+    def test_a_measured_merge_that_missed_a_figure_fails_its_gate(self):
+        # The scenario is named as CapacityResult.toJsonLine writes it, which is lowercase.
+        without = [
+            result("desktop", "mergemeasured", run, 1000, 400 * MIB, 100 * MIB, drop=("firstListing",))
+            for run in range(1, 6)
+        ]
+        gates = gates_of(without)
+        self.assertFalse(gates["firstListing"], "a measured merge held its first listing gate without measuring one")
+        self.assertTrue(gates["transaction"], "the figures that were measured keep their gates")
+
+    def test_an_unknown_scenario_is_an_error(self):
+        with self.assertRaises(SystemExit) as failed:
+            gates_of([runner_line("mystery", 1, "imported", True, None)])
+        self.assertIn("mystery", str(failed.exception))
+
+    def test_a_desktop_failed_line_counts_against_the_no_failure_gate(self):
+        killed = runner_line("restore", 6, "processEnded", False, "it exited with 1 and printed no result")
+        gates = gates_of(FIXTURE[:5] + [killed])
+        self.assertFalse(gates["noFailures"], "a killed desktop run left the group clean")
+        self.assertFalse(gates["passingRuns"], "a group with a killed desktop run passed")
+        self.assertTrue(gates_of(FIXTURE[:5])["noFailures"])
+
+    def test_a_desktop_setup_failure_counts_against_the_no_failure_gate(self):
+        failed = runner_line("cold", 1, "setupFailed", False, "its setup restore did not import the file")
+        self.assertFalse(gates_of([failed])["noFailures"], "a cold run whose setup failed left the group clean")
+
+    def test_a_cold_group_refused_by_the_preview_limits_passes_without_timings(self):
+        refused = [runner_line("cold", run, "refusedByPreviewLimits", True, COLD_REFUSAL_REASON) for run in range(1, 6)]
+        gates = gates_of(refused)
+        self.assertIsNone(gates["transaction"], "a cold open refused before the write was gated on one")
+        self.assertIsNone(gates["coldStart"], "a cold open that never happened was gated on its speed")
+        self.assertIsNone(gates["freeSpace"], "a run that wrote nothing was gated on free space")
+        self.assertTrue(gates["passingRuns"], "a group of expected refusals did not pass")
+        self.assertTrue(gates["noFailures"], "a group of expected refusals recorded a failure")
 
 
 if __name__ == "__main__":

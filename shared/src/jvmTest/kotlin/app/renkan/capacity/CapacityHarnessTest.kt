@@ -2,6 +2,7 @@ package app.renkan.capacity
 
 import app.renkan.backup.PreviewLimits
 import app.renkan.library.access.PathDocuments
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.createDirectories
@@ -163,10 +164,11 @@ class CapacityHarnessTest {
         assertReported(result)
         assertEquals("refusedNoMergeRoom", result.outcome)
         // The library compared the file and refused it, rather than the run predicting the refusal.
-        assertTrue(
-            result.mergeUsage.any { it.phase == "Compare" },
-            "the comparison never reached the library: ${result.mergeUsage.map { it.phase }}",
-        )
+        val compared = result.mergeUsage.filter { it.phase == "Compare" }
+        assertTrue(compared.isNotEmpty(), "the comparison never reached the library: ${result.mergeUsage.map { it.phase }}")
+        // The comparison was asked for bytes that the policy allows, so the library's own reservation refused them.
+        assertEquals(true, result.checks["comparisonAsked"], "the capacity was never asked for the comparison")
+        assertTrue(compared.all { it.maxKeptBytes > 0 && it.maxTitleBytes > 0 }, "the comparison was asked for nothing")
         assertEquals(true, result.checks["noWrite"], "a comparison that refused wrote something")
         assertEquals(true, result.checks["noRefusalReceipt"], "a comparison that refused left a receipt")
         assertEquals(null, result.timings[TimingNames.MixedRescan], "A refused merge rescanned")
@@ -214,6 +216,7 @@ class CapacityHarnessTest {
         val result = runCapacity(config(Scenario.NoCapacity, directory("nocapacity").resolve("library.db")), DesktopProbe(), documents)
         assertReported(result, TimingNames.Reopen)
         assertEquals("refused", result.outcome)
+        assertEquals(true, result.checks["declinedEveryAsk"], "the capacity did not decline every ask")
     }
 
     @Test
@@ -225,6 +228,45 @@ class CapacityHarnessTest {
         )
         assertReported(result, TimingNames.Reopen)
         assertEquals("refused", result.outcome)
+        assertEquals(true, result.checks["declinedPastCap"], "no ask saw the cap, so nothing refused the file")
         assertEquals(null, result.timings[TimingNames.ImportWrite])
+    }
+
+    @Test
+    fun aRefusalOfAnotherProblemThanTheScenarioExpectsFailsTheRun() = runBlocking {
+        // The preview refuses the file for a reason of its own, so no capacity was asked and the refusal the
+        // scenario expects never happened. That failure is what the run keeps, and not the refusal it wanted.
+        val result = runCapacity(
+            config(Scenario.NoCapacity, directory("unavailable").resolve("library.db")),
+            DesktopProbe(),
+            documents,
+            pick = BackupPicker { throw IOException("the file could not be opened") },
+        )
+        assertFalse(result.passed, "a refusal of an unexpected problem passed: ${result.reason}")
+        assertEquals("failed", result.outcome, "the run replaced what the refusal recorded")
+        assertTrue(result.reason.orEmpty().contains("Unavailable"), "the reason does not name the problem: ${result.reason}")
+        assertEquals(false, result.checks["declinedEveryAsk"], "the capacity was never asked, and the run says it was")
+        assertEquals(true, result.checks["noWrite"], "the refused run wrote something")
+    }
+
+    @Test
+    fun aRefusalBeforeTheCapacitySawTheCapFailsTheRun() = runBlocking {
+        // The preview reserves more than this budget holds, so it refuses the file before the capacity is asked
+        // and before any usage can be seen past the cap. That is not the refusal the scenario is measuring.
+        val result = runCapacity(
+            config(
+                Scenario.OverCap,
+                directory("overcapsmall").resolve("library.db"),
+                chapters = 1_001,
+                capChapters = 1_000,
+                available = 1L shl 20,
+            ),
+            DesktopProbe(),
+            documents,
+        )
+        assertFalse(result.passed, "a refusal that no capacity gave passed: ${result.reason}")
+        assertEquals("failed", result.outcome, "the run replaced what the refusal recorded")
+        assertEquals(false, result.checks["declinedPastCap"], "no ask saw past the cap, and the run says one did")
+        assertEquals(true, result.checks["noWrite"], "the refused run wrote something")
     }
 }

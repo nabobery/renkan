@@ -37,15 +37,24 @@ heap and its slower storage, the other a laptop's.
 
 A line is only kept for the entry, heap class and run it was asked for. The emulator script clears the
 app's data and its result file before every run, and records a failed line of its own when a run left none,
-was stopped, or left one for another run. The desktop runner does the same through the child it started.
+was stopped, or left one for another run. The desktop runner does the same through the child it started, and
+writes the same shape of line for an attempt that left none: `processEnded` for a child that was killed,
+timed out, crashed or printed nothing, and `setupFailed` for a cold run whose setup restore did not import
+the file. A failed run is still a failure of the Gradle task, so the measurement and the failure are both
+kept.
 
 ## Cold starts
 
 A cold start opens a library that an earlier restore made, in a process of its own. Both hosts pair two
 processes: one restore that keeps its library, whose line is only a precondition, and then a fresh process
-that opens the kept library and whose line is the one recorded. A cold run whose restore did not pass is
-recorded as failed for that reason. The kept library is removed after the pair, and a runner removes what an
-earlier run that was killed left behind before it starts.
+that opens the kept library and whose line is the one recorded. That precondition has to have passed and to
+have imported the file: a setup that was stopped, failed, or ended another way records the cold run as failed
+with that reason, and no cold process is started. The kept library is removed after the pair, and a runner
+removes what an earlier run that was killed left behind before it starts.
+
+On a small class the preview limits refuse the file before it is written, so there is no library to open
+cold. Where the setup restore was refused by those limits and passed, which is what that class expects, the
+cold run is recorded as that same `refusedByPreviewLimits` refusal with no timing of its own.
 
 ## What each scenario measures
 
@@ -82,12 +91,16 @@ gates on. An outcome is accepted only where the scenario expects that exact outc
 | `merged` | `merge`, `mergeMeasured` |
 | `refusedByPreviewLimits` | `restore`, `cold`, refused with `PreviewProblem.TooLarge` because of the preview limits |
 | `refused` | `noCapacity`, when every ask of the capacity returned null; `overCap`, when an ask saw more chapters than the cap and was declined |
-| `refusedNoMergeRoom` | `merge`, `mergeMeasured`, when the comparison returns `MergeProblem.NotEnoughMemory` |
+| `refusedNoMergeRoom` | `merge`, `mergeMeasured`, when the library's own reservation of the comparison bytes refuses them, which is what a small class does |
 | `notApplied` | `rollback` |
 
-Every refusal also requires that nothing was written. A comparison that refuses is run through the
-library's own window and compared rather than predicted, so its refusal and the figures around it are what
-the library answered; another answer is recorded as it came and fails the run. `outOfMemory` is recorded
+Every refusal also requires that nothing was written, and that what had to refuse it did: `noCapacity`
+requires an ask of the capacity that was declined, `overCap` an ask that saw more chapters than the cap, and
+a comparison requires the ask that the reservation then refused. A refusal of another problem, or one given
+before the capacity was asked, fails the run. A comparison that refuses is run through the library's own
+window and compared rather than predicted, so its refusal and the figures around it are what the library
+answered; another answer is recorded as it came and fails the run. A merge that accounting should have
+refused, and that the library instead admitted, is recorded as it came and fails. `outOfMemory` is recorded
 when the heap runs out, and does not pass. A refusal the scenario does not expect, an out-of-memory, a
 first listing that never arrives, or a check that does not hold each fail the run, with the reason kept.
 
@@ -112,7 +125,11 @@ what the harness measured, not what the app promises.
 
 A timing gate holds only when every run that passed measured its figure, where the scenario records that
 figure at all; the summary keeps, per scenario, the figures a run of it records. A required figure that a
-passing run does not carry fails the gate, and a gate on a figure the scenario does not measure is `n.a.`.
+passing run does not carry fails the gate, and a gate on a figure the scenario does not measure is `n.a.`
+A group the preview refused before writing, and that left no figure and no growth, is `n.a.` for every
+timing gate and for `freeSpace`; `passingRuns` and `noFailures` still say whether the group did what it
+claimed. Scenario names are read as the harness writes them, in lowercase, and a scenario that the summary
+has no figures for is an error rather than a verdict.
 
 `nativeHeadroom` reads `undefined`: the run reports what the native heap took, and no native budget is
 defined yet, so this gate cannot qualify anything. It needs a budget from whoever owns that bound before

@@ -32,9 +32,10 @@ class CapacityDesktopTest {
         // What an earlier run that was killed left behind is removed before this one starts.
         removeEarlierRuns()
         for (heap in heaps) for (entry in entries) for (run in 1..runs) {
+            // Every attempt is kept: one that left no line of its own is recorded as the failure it was, in the
+            // shape the emulator script writes, so that no run is missing from the group it belongs to.
             val line = if (entry.startsWith("cold:")) coldLine(entry, run, heap, allowance, failures)
                 else resultLine(entry, run, heap, allowance, failures)
-            if (line == null) continue
             measured++
             Files.writeString(results, line + "\n", Charsets.UTF_8, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND)
             println(line)
@@ -44,7 +45,7 @@ class CapacityDesktopTest {
         assertEquals(emptyList(), failures)
     }
 
-    /** Runs [entry] once, returns its line, and names what went wrong with it in [failures]. */
+    /** Runs [entry] once, returns the line to keep, and names what went wrong with it in [failures]. */
     private fun resultLine(
         entry: String,
         run: Int,
@@ -52,28 +53,45 @@ class CapacityDesktopTest {
         allowance: Long,
         failures: MutableList<String>,
         extra: List<String> = emptyList(),
-    ): String? {
+    ): String {
         val (exit, printed) = run(entry, run, heap, allowance, extra)
-        if (printed == null || exit != 0) {
-            failures += "$entry run $run at $heap MiB exited with $exit and printed no result"
-            return null
+        if (printed == null) {
+            val reason = if (exit == STOPPED) "it was stopped before it printed a result" else "it printed no result"
+            failures += "$entry run $run at $heap MiB: $reason"
+            return syntheticLine(entry, run, heap, OUTCOME_PROCESS_ENDED, passed = false, reason)
         }
-        if (!printed.contains("\"passed\":true")) failures += "$entry run $run at $heap MiB did not pass: $printed"
+        when {
+            exit != 0 -> failures += "$entry run $run at $heap MiB exited with $exit: $printed"
+            !printed.contains("\"passed\":true") -> failures += "$entry run $run at $heap MiB did not pass: $printed"
+        }
         return printed
     }
 
     /**
      * Opens the library that a restore of this run keeps, in a process of its own, and keeps the cold open's
      * line. The restore's line is a precondition only: a cold run whose library was not restored has failed.
+     * Where that restore was refused by the preview limits, there is no library to open, so the pair is
+     * recorded as that same expected refusal and no cold process is started.
      */
-    private fun coldLine(entry: String, run: Int, heap: Long, allowance: Long, failures: MutableList<String>): String? {
+    private fun coldLine(entry: String, run: Int, heap: Long, allowance: Long, failures: MutableList<String>): String {
         val setup = "restore:${entry.substringAfter(':')}"
+        fun failed(reason: String): String {
+            failures += "$entry run $run at $heap MiB: $reason"
+            return syntheticLine(entry, run, heap, OUTCOME_SETUP_FAILED, passed = false, reason)
+        }
         try {
             val (exit, printed) = run(setup, run, heap, allowance, extra = listOf("true"))
-            if (printed == null || exit != 0 || !printed.contains("\"passed\":true")) {
-                failures += "$entry run $run at $heap MiB: its setup restore failed: ${printed ?: "exit $exit"}"
-                return null
+            if (printed == null) {
+                return failed(
+                    if (exit == STOPPED) "its setup restore was stopped before it printed a result"
+                    else "its setup restore printed no result",
+                )
             }
+            if (exit != 0) return failed("its setup restore exited with $exit")
+            if (!printed.contains("\"passed\":true")) return failed("its setup restore did not pass")
+            val outcome = outcomeOf(printed)
+            if (outcome == CapacityResult.OUTCOME_REFUSED_BY_PREVIEW_LIMITS) return refusedLine(entry, run, heap)
+            if (outcome != CapacityResult.OUTCOME_IMPORTED) return failed("its setup restore ended as $outcome")
             return resultLine(
                 entry, run, heap, allowance, failures,
                 extra = listOf("false", CapacityDesktopChild.keptDatabase().toString()),
@@ -82,6 +100,69 @@ class CapacityDesktopTest {
             // The kept library goes with the pair, whether the cold open ran or not.
             CapacityDesktopChild.keptDirectory().toFile().deleteRecursively()
         }
+    }
+
+    /** The outcome that a child's line names, which tells the refusal it expected from one it did not. */
+    private fun outcomeOf(line: String): String? =
+        Regex("\"outcome\":\"([^\"]*)\"").find(line)?.groupValues?.get(1)
+
+    /**
+     * The line of a cold run whose setup restore the preview limits refused, which is what a small class does
+     * and what the cold run of that class expects.
+     */
+    private fun refusedLine(entry: String, run: Int, heap: Long): String =
+        syntheticLine(entry, run, heap, CapacityResult.OUTCOME_REFUSED_BY_PREVIEW_LIMITS, passed = true, SETUP_REFUSAL_REASON)
+
+    /**
+     * One line for an attempt that a child left none for, in the shape the emulator script writes: the identity
+     * the entry asked for, the outcome, and why it came to that.
+     */
+    private fun syntheticLine(entry: String, run: Int, heap: Long, outcome: String, passed: Boolean, reason: String): String {
+        val parts = entry.split(':')
+        val fields = listOf(
+            "\"platform\":${text(CapacityResult.PLATFORM_DESKTOP)}",
+            "\"heapClassMiB\":$heap",
+            "\"maxMemory\":0",
+            "\"productionAvailableBytes\":0",
+            "\"availableBytes\":0",
+            "\"mergeAllowanceBytes\":0",
+            "\"admissibleUnderCurrentAccounting\":true",
+            "\"ballastBytes\":0",
+            "\"memoryClassMiB\":null",
+            "\"largeMemoryClassMiB\":null",
+            "\"scenario\":${text(parts[0].lowercase())}",
+            "\"shape\":${text(parts[1].lowercase())}",
+            "\"chapters\":${parts[2].toInt()}",
+            "\"seed\":0",
+            "\"run\":$run",
+            "\"outcome\":${text(outcome)}",
+            "\"passed\":$passed",
+            "\"reason\":${text(reason)}",
+            "\"timings\":{}",
+            "\"memory\":{}",
+            "\"disk\":{}",
+            "\"freeBytesDb\":0",
+            "\"freeBytesStaging\":0",
+            "\"diskGate\":{\"freeBytes\":0,\"neededBytes\":0,\"passed\":false}",
+            "\"restoreUsage\":[]",
+            "\"mergeUsage\":[]",
+            "\"expected\":{}",
+            "\"found\":{}",
+            "\"checks\":{}",
+        )
+        return fields.joinToString(",", prefix = "{", postfix = "}")
+    }
+
+    /** [value] as the text of a JSON string. */
+    private fun text(value: String): String = buildString {
+        append('"')
+        for (letter in value) when {
+            letter == '"' -> append("\\\"")
+            letter == '\\' -> append("\\\\")
+            letter < ' ' -> append("\\u").append(letter.code.toString(16).padStart(4, '0'))
+            else -> append(letter)
+        }
+        append('"')
     }
 
     /** Removes the scratch folders and kept libraries that a run which was killed left behind. */
@@ -117,7 +198,7 @@ class CapacityDesktopTest {
         }
         if (!process.waitFor(LIMIT_MINUTES, MINUTES)) {
             process.destroyForcibly()
-            return -1 to null
+            return STOPPED to null
         }
         reader.join(1_000)
         val line = output.lineSequence().firstOrNull { it.startsWith(CapacityDesktopChild.PREFIX) }
@@ -132,5 +213,14 @@ class CapacityDesktopTest {
 
         /** Past the longest limit a run may take, so that a child that hangs is killed rather than waited on. */
         const val LIMIT_MINUTES = 13L
+
+        /** What a child that had to be killed returns, which no exit of its own can. */
+        const val STOPPED = -1
+
+        const val OUTCOME_PROCESS_ENDED = "processEnded"
+        const val OUTCOME_SETUP_FAILED = "setupFailed"
+
+        /** What a cold run's setup restore was refused with, which the cold run of that class expects too. */
+        const val SETUP_REFUSAL_REASON = "its setup restore was refused by the preview limits, as expected"
     }
 }

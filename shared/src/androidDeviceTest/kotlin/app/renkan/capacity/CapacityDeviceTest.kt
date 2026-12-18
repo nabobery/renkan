@@ -52,7 +52,14 @@ class CapacityDeviceTest {
             capChapters = if (scenario == Scenario.OverCap) CAPACITY_CHAPTER_CAP else null,
         )
         val result = try {
-            runBlocking { runCapacity(config, AndroidProbe(), FileDocuments()) { folder -> FileDocuments.describe(folder.toFile()) } }
+            runBlocking {
+                runCapacity(
+                    config,
+                    AndroidProbe(),
+                    FileDocuments(),
+                    localChapters = { folder -> FileDocuments.describe(folder.toFile()) },
+                )
+            }
         } finally {
             work.deleteRecursively()
             if (!keep) root.deleteRecursively()
