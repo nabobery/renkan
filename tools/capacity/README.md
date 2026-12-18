@@ -30,7 +30,9 @@ comments, which both scripts read. Each script takes `RUNS`, `ENTRIES` (a space 
 replaces the matrix) and `HEAPS` (MiB) from the environment, and writes `results.jsonl` and, on a device,
 `device.txt` under `OUT`. The emulator script boots `AVD` headless when no device is attached, installs the
 test APK, and leaves the emulator running; stop it with `$ANDROID_HOME/platform-tools/adb emu kill`.
-Everything a run writes stays under `shared/build/capacity/`, which nothing commits.
+Everything a run writes stays under `shared/build/capacity/`, which nothing commits. Each line carries
+`hostStartedAt` and `hostEndedAt`, the host's UTC times of the process that made it, so that a run's timings
+can be checked against anything else the machine ran then.
 
 The emulator and the desktop are summarised in separate tables and never merged: one measures a phone's
 heap and its slower storage, the other a laptop's.

@@ -11,6 +11,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 
 /** Runs every scenario in this process on a small library, so the measurements and their checks stay honest. */
 class CapacityHarnessTest {
@@ -172,6 +173,23 @@ class CapacityHarnessTest {
         assertEquals(true, result.checks["noWrite"], "a comparison that refused wrote something")
         assertEquals(true, result.checks["noRefusalReceipt"], "a comparison that refused left a receipt")
         assertEquals(null, result.timings[TimingNames.MixedRescan], "A refused merge rescanned")
+        assertEquals(null, result.timings[TimingNames.ImportWrite], "A refused merge timed a write")
+    }
+
+    @Test
+    fun aMergeWhosePreviewIsTooLargeRecordsTheRefusalInsteadOfWaiting() = runBlocking {
+        // The budget fits the earlier tenth of the library but not the file that merges the rest.
+        val result = withTimeout(120_000) {
+            runCapacity(
+                config(Scenario.Merge, directory("toolarge").resolve("library.db"), chapters = 40_000, available = 48L shl 20),
+                DesktopProbe(),
+                documents,
+                localChapters,
+            )
+        }
+        assertReported(result)
+        assertEquals("refusedByPreviewLimits", result.outcome)
+        assertEquals(true, result.checks["noWrite"], "a refused merge wrote something")
         assertEquals(null, result.timings[TimingNames.ImportWrite], "A refused merge timed a write")
     }
 

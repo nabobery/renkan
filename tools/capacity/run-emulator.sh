@@ -212,14 +212,31 @@ print(json.dumps({
 PY
 }
 
+# The host's time in UTC, so that a run can be set beside anything else the machine was doing.
+now() {
+    date -u +%Y-%m-%dT%H:%M:%SZ
+}
+
+# The line with the host times of the process that made it, from the start of that process to its end.
+stamped() {
+    printf '%s' "$1" | python3 -c '
+import json
+import sys
+
+line = json.loads(sys.stdin.read())
+line["hostStartedAt"], line["hostEndedAt"] = sys.argv[1:3]
+print(json.dumps(line))
+' "${STARTED_AT:-}" "${ENDED_AT:-}"
+}
+
 record_line() {
-    printf '%s\n' "$1" >>"$RESULTS"
+    stamped "$1" >>"$RESULTS" || die "No line could be stamped for the run."
 }
 
 # One line for a run that ended without leaving one of its own, which is what a killed or crashed one leaves.
 record_failed() {
     line=$(synthetic_line "$1" "$2" "$3" processEnded false "$4") || die "No line could be written for $1 run $3."
-    printf '%s\n' "$line" >>"$RESULTS"
+    record_line "$line"
     printf '  %s\n' "$4"
 }
 
@@ -227,7 +244,7 @@ record_failed() {
 record_refused_by_limits() {
     reason="its setup restore was refused by the preview limits, as expected"
     line=$(synthetic_line "$1" "$2" "$3" refusedByPreviewLimits true "$reason") || die "No line could be written for $1 run $3."
-    printf '%s\n' "$line" >>"$RESULTS"
+    record_line "$line"
     printf '  %s\n' "$reason"
 }
 
@@ -253,6 +270,7 @@ instrument() {
     limit=$1
     shift
     STOPPED=0
+    STARTED_AT=$(now)
     "$ADB" shell "$@" >"$OUT/instrument.log" 2>&1 &
     watcher=$!
     waited=0
@@ -261,12 +279,14 @@ instrument() {
             kill "$watcher" 2>/dev/null || true
             "$ADB" shell am force-stop "$PACKAGE" >/dev/null 2>&1 || true
             STOPPED=1
+            ENDED_AT=$(now)
             return 1
         fi
         sleep 5
         waited=$((waited + 5))
     done
     wait "$watcher" || true
+    ENDED_AT=$(now)
     return 0
 }
 

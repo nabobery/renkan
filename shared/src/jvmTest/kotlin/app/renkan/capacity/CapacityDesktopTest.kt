@@ -3,6 +3,8 @@ package app.renkan.capacity
 import java.io.File
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.Instant
+import java.time.temporal.ChronoUnit.SECONDS
 import java.util.concurrent.TimeUnit.MINUTES
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -37,7 +39,7 @@ class CapacityDesktopTest {
             val line = if (entry.startsWith("cold:")) coldLine(entry, run, heap, allowance, failures)
                 else resultLine(entry, run, heap, allowance, failures)
             measured++
-            Files.writeString(results, line + "\n", Charsets.UTF_8, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND)
+            Files.writeString(results, stamped(line) + "\n", Charsets.UTF_8, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND)
             println(line)
         }
         assertTrue(measured > 0, "no capacity run happened")
@@ -176,9 +178,20 @@ class CapacityDesktopTest {
         }
     }
 
+    /** When the last child started and ended, by the host's clock in UTC. */
+    private var startedAt: Instant? = null
+    private var endedAt: Instant? = null
+
+    /** [line] with the host times of the child that made it, so that a run can be set beside what else ran. */
+    private fun stamped(line: String): String {
+        val times = ",\"hostStartedAt\":\"${startedAt?.truncatedTo(SECONDS) ?: ""}\",\"hostEndedAt\":\"${endedAt?.truncatedTo(SECONDS) ?: ""}\""
+        return line.trimEnd().removeSuffix("}") + times + "}"
+    }
+
     /** Starts [entry] in a JVM with [heap] MiB of heap, and returns its exit code and its result line. */
     private fun run(entry: String, run: Int, heap: Long, allowance: Long, extra: List<String> = emptyList()): Pair<Int, String?> {
         val java = Path.of(System.getProperty("java.home"), "bin", if (File.separatorChar == '\\') "java.exe" else "java")
+        startedAt = Instant.now()
         val process = ProcessBuilder(
             listOf(
                 java.toString(),
@@ -201,8 +214,10 @@ class CapacityDesktopTest {
         }
         if (!process.waitFor(LIMIT_MINUTES, MINUTES)) {
             process.destroyForcibly()
+            endedAt = Instant.now()
             return STOPPED to null
         }
+        endedAt = Instant.now()
         reader.join(1_000)
         val line = output.lineSequence().firstOrNull { it.startsWith(CapacityDesktopChild.PREFIX) }
             ?.removePrefix(CapacityDesktopChild.PREFIX)

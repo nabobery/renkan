@@ -686,7 +686,15 @@ private class CapacityRun(
         driver.reset()
         val window = controller.openWindow { entry -> if (!entry.claim()) null else pick.pick(backup) }
         window.choose()
-        val asked = window.frame.first { frame -> frame.merge?.let { it.stage == MergeStage.Asking && it.collections != null } == true }
+        val asked = window.frame.first { frame ->
+            frame.step == RestoreStep.Refused ||
+                frame.merge?.let { it.stage == MergeStage.Asking && it.collections != null } == true
+        }
+        if (asked.step == RestoreStep.Refused) {
+            runCatching { window.current().end() }
+            refusedBy(controller, asked)
+            return null
+        }
         window.actions(asked).merge.answer(MergeAnswers(MergeTarget.Collection(1)))
         window.actions(window.frame.value).merge.answer(checkNotNull(window.frame.value.merge).answers.copy(isSameLibrary = true))
         window.actions(window.frame.value).merge.answer(checkNotNull(window.frame.value.merge).answers.copy(isSameDevice = true))
@@ -877,7 +885,7 @@ private class CapacityRun(
      */
     private fun expectedRefusal(problem: PreviewProblem?): String? = when (config.scenario) {
         // A small class reads less of a file than it holds, and the preview says so before the write.
-        Scenario.Restore, Scenario.Cold ->
+        Scenario.Restore, Scenario.Cold, Scenario.Merge, Scenario.MergeMeasured ->
             CapacityResult.OUTCOME_REFUSED_BY_PREVIEW_LIMITS.takeIf { problem == PreviewProblem.TooLarge }
         Scenario.NoCapacity ->
             CapacityResult.OUTCOME_REFUSED.takeIf { problem == PreviewProblem.NotEnoughMemory && capacity?.declinedEveryAsk == true }
