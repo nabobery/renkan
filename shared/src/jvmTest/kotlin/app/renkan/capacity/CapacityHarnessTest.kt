@@ -53,7 +53,7 @@ class CapacityHarnessTest {
         assertTrue(result.checks.values.all { it }, "${result.scenario} checks: ${result.checks}")
         assertTrue(result.maxMemory > 0 && result.availableBytes > 0 && result.heapClassMiB > 0)
         assertTrue(result.memory.getValue("all").javaBytes > 0, "${result.scenario} has no peak")
-        assertTrue(result.initialDbBytes >= 0 && result.freeBytesDb >= 0 && result.freeBytesStaging >= 0)
+        assertTrue(result.initialDbBytes >= 0 && result.freeBytesDb > 0 && result.freeBytesStaging > 0)
         val line = result.toJsonLine()
         for (key in listOf(
             "platform", "heapClassMiB", "maxMemory", "productionAvailableBytes", "availableBytes", "mergeAllowanceBytes",

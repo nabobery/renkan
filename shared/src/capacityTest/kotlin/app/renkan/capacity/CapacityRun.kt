@@ -910,11 +910,8 @@ private class RecordingMergeCapacity(private val report: CapacityReport, private
     }
 }
 
-private fun usableSpace(path: Path?): Long = try {
-    Files.getFileStore(checkNotNull(path)).usableSpace
-} catch (_: Exception) {
-    0L
-}
+/** Android's file system has no file stores, so this asks the file, which both platforms answer. */
+private fun usableSpace(path: Path?): Long = checkNotNull(path).toFile().usableSpace
 
 /** One page, so that a chapter file is a chapter. */
 private fun writeArchive(file: Path) {
