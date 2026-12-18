@@ -452,7 +452,7 @@ class LibraryController internal constructor(
 
     private fun privacyEdit(write: (LibraryWriter) -> Unit) = edit { db ->
         listing.withLock {
-            mutableState.update { it.staleListing() }
+            mutableState.update { it.staleListing(updatingPrivacy = true) }
             db.write(write)
         }
         null
@@ -1058,8 +1058,9 @@ class LibraryController internal constructor(
         }
     }
 
-    private fun LibraryState.staleListing() = copy(
+    private fun LibraryState.staleListing(updatingPrivacy: Boolean = false) = copy(
         categoriesCurrent = false,
+        updatingPrivacy = updatingPrivacy,
         listingVersion = listingVersion + 1,
         editions = editions.filter { it.importedFrom == null },
         removed = removed.filter { it.importedFrom == null },
@@ -1073,6 +1074,7 @@ class LibraryController internal constructor(
         unlisted = listed.unlisted?.withAvailability(),
         categories = listed.categories,
         categoriesCurrent = true,
+        updatingPrivacy = false,
         history = listed.history,
         outside = listed.outside,
         listingVersion = listingVersion + 1,

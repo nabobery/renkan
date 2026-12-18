@@ -3,16 +3,22 @@ package app.renkan.ui
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isHeading
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.v2.runComposeUiTest
 import app.renkan.library.LibraryController
+import app.renkan.library.LibraryEdition
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.EditionId
@@ -21,7 +27,10 @@ import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.withContext
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.NoGrants
+import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.index.TestImages.png
+import app.renkan.library.index.TestZip
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportOutcome
 import app.renkan.library.storage.ImportRecord
@@ -36,6 +45,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
+import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.Paths
 
 @OptIn(ExperimentalTestApi::class)
 class ImportedLibraryScreenTest {
@@ -130,10 +142,79 @@ class ImportedLibraryScreenTest {
         }
     }
 
-    private suspend fun withController(path: String, block: suspend (LibraryController) -> Unit) {
+    @Test
+    fun hidingRenamingAndDeletingACategoryKeepCategoriesOpen() = libraryTest { path ->
+        withController(path, archive(path, "Moonlit")) { library ->
+            library.categorized("Reading")
+            runComposeUiTest {
+                setContent { RenkanApp(library = library, darkTheme = false) }
+                onNodeWithText("Categories").performClick()
+                val before = library.state.value.listingVersion
+                onNodeWithContentDescription("Hide Reading").assertIsOff().performClick()
+                waitUntil(timeoutMillis = 10_000) { library.state.value.let { it.categoriesCurrent && it.listingVersion >= before + 2 } }
+                onNodeWithContentDescription("Hide Reading").assertIsOn()
+                onNodeWithContentDescription("Rename Reading").performClick()
+                onNode(hasSetTextAction()).performTextReplacement("Private")
+                onNodeWithText("Rename").performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(hasContentDescription("Delete Private")).fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithContentDescription("Delete Private").performClick()
+                waitUntil(timeoutMillis = 10_000) {
+                    onAllNodesWithText("Titles stay in or outside your library as before.").fetchSemanticsNodes().isNotEmpty()
+                }
+                onNodeWithText("Delete").performClick()
+                waitUntil(timeoutMillis = 10_000) { library.state.value.let { it.categoriesCurrent && it.categories.isEmpty() } }
+                onAllNodes(hasContentDescription("Hide Private")).assertCountEquals(0)
+                onNodeWithText("Done").performClick()
+                onNode(hasText("Moonlit") and isHeading()).assertIsDisplayed()
+            }
+        }
+    }
+
+    @Test
+    fun aFailedReadAfterHidingClosesCategoriesAndOffersARetry() = libraryTest { path ->
+        withController(path, archive(path, "Moonlit")) { library ->
+            library.categorized("Reading")
+            runComposeUiTest {
+                setContent { RenkanApp(library = library, darkTheme = false) }
+                onNodeWithText("Categories").performClick()
+                val before = library.state.value.listingVersion
+                rawExecute(path, "ALTER TABLE reading_history RENAME TO history_away")
+                try {
+                    onNodeWithContentDescription("Hide Reading").performClick()
+                    waitUntil(timeoutMillis = 10_000) { library.state.value.let { !it.categoriesCurrent && !it.updatingPrivacy && it.listingVersion >= before + 2 } }
+                    onAllNodes(hasContentDescription("Hide Reading")).assertCountEquals(0)
+                    onAllNodesWithText("Reading", useUnmergedTree = true).assertCountEquals(0)
+                    onAllNodesWithText("Moonlit", substring = true, useUnmergedTree = true).assertCountEquals(0)
+                    onNodeWithText("Library out of date · Try again").assertIsDisplayed()
+                } finally {
+                    rawExecute(path, "ALTER TABLE history_away RENAME TO reading_history")
+                }
+            }
+        }
+    }
+
+    /** A one-page CBZ named [title] beside the library at [path]. */
+    private fun archive(path: String, title: String): Path {
+        val file = Paths.get(path).resolveSibling("$title.cbz")
+        Files.write(file, TestZip.archive(listOf(TestZip.Entry("1.png", png(800, 1200, title), TestZip.DEFLATED))))
+        return file
+    }
+
+    /** Adds the one archive the picker offers and puts its edition in a new category named [name]. */
+    private suspend fun LibraryController.categorized(name: String): LibraryEdition = withTimeout(10_000) {
+        state.first { it.loaded && it.activity == null }
+        addFile()
+        val edition = state.first { it.activity == null && it.editions.isNotEmpty() }.editions.single()
+        createCategory(name)
+        val category = state.first { it.categoriesCurrent && it.categories.any { c -> c.name == name } }.categories.single()
+        setCategoryMember(edition.id, category.id, member = true)
+        state.first { it.categoriesCurrent && it.editions.single().categories == setOf(category.id) }.editions.single()
+    }
+
+    private suspend fun withController(path: String, archive: Path? = null, block: suspend (LibraryController) -> Unit) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val picker = object : ChapterPicker {
-            override suspend fun pickArchive() = error("Unexpected file request")
+            override suspend fun pickArchive(): LocalDocument = archive?.let { PathDocuments.describe(it) } ?: error("Unexpected file request")
             override suspend fun pickFolder() = error("Unexpected folder request")
         }
         val library = LibraryController(path, PathDocuments(), picker, NoGrants, scope)

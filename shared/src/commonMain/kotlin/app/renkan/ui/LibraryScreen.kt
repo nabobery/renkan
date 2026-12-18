@@ -168,7 +168,8 @@ fun LibraryScreen(
     val visibility = display?.visibility
     val listed = display?.rows ?: key(library) { library?.state?.collectAsState()?.value ?: LibraryState(loaded = true) }
     val stale = !listed.categoriesCurrent && listed.listingVersion > 0
-    val state = if (!stale) listed else listed.copy(
+    val failedListing = stale && !listed.updatingPrivacy
+    val state = if (!failedListing) listed else listed.copy(
         categories = emptyList(),
         editions = listed.editions.filter { it.categories.isEmpty() && it.importedFrom == null },
         removed = emptyList(),
@@ -186,7 +187,7 @@ fun LibraryScreen(
             TopAppBar(
                 title = { Text("Library") },
                 actions = {
-                    if (library != null && state.loaded && state.writable && !stale) {
+                    if (library != null && state.loaded && state.writable && !failedListing) {
                         if (state.editions.isNotEmpty() || state.categories.isNotEmpty()) {
                             TextButton(onClick = { dialog = LibraryDialog.ManageCategories }) { Text("Categories") }
                         }
@@ -252,7 +253,7 @@ fun LibraryScreen(
         }
     }
     if (library != null) dialog?.let { open ->
-        if (stale && open != LibraryDialog.Outside) {
+        if (failedListing && open != LibraryDialog.Outside) {
             if (open !is LibraryDialog.EditionCategories) SideEffect { dialog = null }
         } else {
             val actions = key(open) { dialogActions(library, listed.listingVersion) }
@@ -938,7 +939,7 @@ internal fun dialogActions(library: LocalLibrary, version: Long): DialogActions 
 
 internal class DialogActions(private val library: LocalLibrary, private val version: Long) : LocalLibrary by library {
     var closed = false
-    fun current() = !closed && state.value.listingVersion == version
+    fun current() = !closed && state.value.listingVersion == version && !state.value.updatingPrivacy
 
     override fun clearImportedReading(chapter: LibraryChapter) {
         if (current()) library.clearImportedReading(chapter)
