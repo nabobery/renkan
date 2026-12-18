@@ -442,14 +442,16 @@ class LibraryController internal constructor(
                 val state = mutableState.value
                 val shown = state.loaded && state.categoriesCurrent && !state.updatingPrivacy && !state.updatingRestore &&
                     state.listingVersion == listingVersion
-                // The window still shows that listing and reveals that category, and closing has not begun.
-                val agreed = agreement.active && synchronized(admission) { !restoreWritesClosed }
-                if (!shown || !agreed) {
+                if (!shown) {
                     false
                 } else {
                     try {
-                        db.write { it.imports.addToLibrary(editionId, hiddenCategory) }
-                        true
+                        db.write { writer ->
+                            // Checked in the transaction, since the window can close while the write waits for the database.
+                            val agreed = agreement.active && synchronized(admission) { !restoreWritesClosed }
+                            if (agreed) writer.imports.addToLibrary(editionId, hiddenCategory)
+                            agreed
+                        }
                     } catch (_: LibraryStaleStateException) {
                         false
                     }
