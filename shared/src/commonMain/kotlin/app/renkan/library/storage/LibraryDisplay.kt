@@ -31,7 +31,13 @@ private const val HAS_FILE = """(
     OR EXISTS (SELECT 1 FROM chapter c JOIN local_file_binding b ON b.chapter_id = c.id WHERE c.edition_id = e.id)
 )"""
 
-internal class Member(val title: String, val edition: EditionRecord, val origin: ImportedOrigin?, val hasFile: Boolean = false)
+internal class Member(
+    val title: String,
+    val edition: EditionRecord,
+    val origin: ImportedOrigin?,
+    val collection: ImportCollectionId?,
+    val hasFile: Boolean,
+)
 
 internal class ListedChapter(
     val id: ChapterId,
@@ -124,7 +130,7 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
             """,
         ) {
             val record = EditionRecord(EditionId(it.getText(1)), SeriesId(it.getText(2)), it.textOrNull(3), it.getLong(4) == 1L, it.time(5), added = true)
-            Member(it.getText(0), record, it.origin(6, names), it.getLong(8) == 1L)
+            Member(it.getText(0), record, it.origin(6, names), it.textOrNull(6)?.let(::ImportCollectionId), it.getLong(8) == 1L)
         }
     }
 
@@ -142,7 +148,7 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
             val record = EditionRecord(
                 EditionId(it.getText(1)), SeriesId(it.getText(2)), it.textOrNull(3), it.getLong(4) == 1L, it.time(5), it.getLong(8) == 1L,
             )
-            Member(it.getText(0), record, it.origin(6, names), it.getLong(9) == 1L)
+            Member(it.getText(0), record, it.origin(6, names), it.textOrNull(6)?.let(::ImportCollectionId), it.getLong(9) == 1L)
         }.singleOrNull()
     }
 

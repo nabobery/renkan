@@ -1,5 +1,9 @@
 package app.renkan.library
 
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteDriver
+import androidx.sqlite.SQLiteStatement
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import app.renkan.activation.ActivePackages
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
@@ -10,6 +14,7 @@ import app.renkan.library.index.TestImages
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.LibraryWriter
 import app.renkan.library.storage.RemoteEdition
 import app.renkan.library.storage.SiteOrigin
@@ -100,7 +105,7 @@ class LinkSourceTest {
         }
     }
 
-    private class Fixture(val root: Path, val links: ((Fixture) -> RemoteLinks)? = null) {
+    private class Fixture(val root: Path, val links: ((Fixture) -> RemoteLinks)?, driver: SQLiteDriver) {
         val databasePath: String = root.resolve("library.db").toString()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val server = ScriptedServer().apply {
@@ -126,6 +131,7 @@ class LinkSourceTest {
             indexer = LocalChapterIndexer(),
             afterCommit = {},
             links = links?.invoke(this) ?: gateway,
+            open = { LibraryDatabase.open(it, driver) },
         )
 
         /** A configured source whose ID the imported title's source key states, and its edition. */
@@ -196,12 +202,16 @@ class LinkSourceTest {
     private var gated: GatedLinks? = null
     private var unreadable: UnreadableLinks? = null
 
-    private fun test(links: ((Fixture) -> RemoteLinks)? = null, body: suspend Fixture.() -> Unit) {
+    private fun test(
+        links: ((Fixture) -> RemoteLinks)? = null,
+        driver: SQLiteDriver = BundledSQLiteDriver(),
+        body: suspend Fixture.() -> Unit,
+    ) {
         val root = Files.createTempDirectory("renkan-link-source").toRealPath()
         try {
             runBlocking {
                 withTimeout(120_000) {
-                    val fixture = Fixture(root, links)
+                    val fixture = Fixture(root, links, driver)
                     try {
                         // The library opens its file once; a second opener waits until it did.
                         fixture.idle()
@@ -402,6 +412,42 @@ class LinkSourceTest {
 
         assertEquals("The source changed, so the title wasn't linked. Try again.", refused.words)
         assertNull(stored(edition))
+    }
+
+    @Test
+    fun eachListingLooksUpTheCollectionOnceEvenBeforeItsFirstLink() {
+        val lookups = AtomicInteger()
+        val driver = object : SQLiteDriver {
+            override fun open(fileName: String): SQLiteConnection {
+                val db = BundledSQLiteDriver().open(fileName)
+                return object : SQLiteConnection by db {
+                    override fun prepare(sql: String): SQLiteStatement {
+                        if ("FROM imported_edition" in sql && "JOIN remote_edition" in sql && "source_instance_id" in sql) {
+                            lookups.incrementAndGet()
+                        }
+                        return db.prepare(sql)
+                    }
+                }
+            }
+        }
+        test(driver = driver) {
+            val source = library.openDatabase().addSource()
+            secrets.kept[source] = "key"
+            val titles = listOf(SourceLinkFixture.series, "/second", "/third").map {
+                SourceLinkFixture.title(seriesKey = it, sourceKey = sourceIds.first().value.toString())
+            }
+            val editions = SourceLinkFixture.restore(databasePath, titles)
+            lookups.set(0)
+            library.showStored(null)
+            assertEquals(1, lookups.get())
+            assertEquals(listOf(null, null, null), idle().editions.map { it.importedSource })
+
+            link(found(editions.getValue(SourceLinkFixture.series)))
+            lookups.set(0)
+            library.showStored(null)
+            assertEquals(1, lookups.get())
+            assertEquals(listOf(source, source, source), idle().editions.map { it.importedSource })
+        }
     }
 
     @Test

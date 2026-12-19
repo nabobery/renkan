@@ -35,7 +35,7 @@ import app.renkan.library.storage.SourceLinkOwnedException
 import app.renkan.library.storage.SourceLinkRequest
 import app.renkan.library.storage.SourceLinkSourceChangedException
 import app.renkan.library.storage.SourceLinkWrite
-import app.renkan.library.storage.ImportedOrigin
+import app.renkan.library.storage.ImportCollectionId
 import app.renkan.library.storage.ListingPage
 import app.renkan.library.storage.OutsideCounts
 import app.renkan.library.storage.ListedChapter
@@ -64,8 +64,7 @@ import app.renkan.library.storage.ManifestRevisionId
 import app.renkan.library.storage.ReadingDirection
 import app.renkan.library.storage.ReadingMode
 import app.renkan.library.storage.ListedHistory
-import app.renkan.library.storage.EditionRecord
-import app.renkan.library.storage.SourceInstance
+import app.renkan.library.storage.Member
 import app.renkan.library.storage.UnsupportedLibraryDatabaseException
 import app.renkan.library.storage.carry
 import app.renkan.library.storage.hasContentOf
@@ -1598,11 +1597,12 @@ class LibraryController internal constructor(
 
     /** The library, with the edition [unlisted] while it still is not listed. Other editions never added are left unread. */
     private fun LibraryReader.listing(unlisted: EditionId?): Listing {
-        val added = display.members().map { libraryEdition(it.title, it.edition, it.origin, hasFile = it.hasFile) }
+        val followed = mutableMapOf<ImportCollectionId, SourceInstanceId?>()
+        val added = display.members().map { libraryEdition(it, followed) }
         return Listing(
             editions = added.filter { it.removedAt == null },
             removed = added.filter { it.removedAt != null }.sortedByDescending { it.removedAt },
-            unlisted = unlisted?.let { unlistedEdition(it) },
+            unlisted = unlisted?.let { unlistedEdition(it, followed) },
             categories = categories().map { LibraryCategory(it.id, it.name, it.hidden) },
             outside = display.outsideCounts(),
             hasLocalFiles = hasFileBindings(),
@@ -1652,10 +1652,13 @@ class LibraryController internal constructor(
      * that was never added or is removed, or one from a backup that shows outside the library. A title
      * from a backup keeps its imported origin, so it reads with its own chapter names and order.
      */
-    private fun LibraryReader.unlistedEdition(editionId: EditionId): LibraryEdition? {
+    private fun LibraryReader.unlistedEdition(
+        editionId: EditionId,
+        followed: MutableMap<ImportCollectionId, SourceInstanceId?> = mutableMapOf(),
+    ): LibraryEdition? {
         val member = display.member(editionId) ?: return null
         if (member.edition.added && member.edition.removedAt == null) return null
-        return libraryEdition(member.title, member.edition, member.origin, hasFile = member.hasFile)
+        return libraryEdition(member, followed)
     }
 
     /**
@@ -1676,45 +1679,50 @@ class LibraryController internal constructor(
      * own entry.
      */
     private fun LibraryReader.libraryEdition(
-        title: String,
-        edition: EditionRecord,
-        origin: ImportedOrigin? = null,
-        source: SourceInstance? = remote.remoteEdition(edition.id)?.let { remote.source(it.sourceId) },
-        hasFile: Boolean = false,
-    ) = LibraryEdition(
-        id = edition.id,
-        seriesTitle = title,
-        importedFrom = origin,
-        editionName = edition.name,
-        chapters = if (origin != null) {
-            // A title linked to a source lists its chapters in three groups; one that is not keeps the backup's order.
-            val listed = if (source == null) display.chapters(edition.id) else display.linkedChapters(edition.id)
-            listed.map { it.listed(this) }
-        } else titledChapters(edition.id).map { (chapter, title) ->
-            val current = manifestRevisions(chapter.id).lastOrNull()
-            val pages = current?.pages.orEmpty()
-            val progress = readingProgress(chapter.id)
-            LibraryChapter(
-                id = chapter.id,
-                title = title,
-                pageCount = pages.size,
-                failedPages = pages.count { it.failure != null },
-                availability = if (current == null) Unresolved else Unchecked,
-                read = progress.completed,
-                bookmarked = isBookmarked(chapter.id),
-                started = progress.position != null,
-                generation = progress.generation,
-                revision = current?.id,
-            )
-        },
-        favorite = edition.favorite,
-        categories = categoriesOf(edition.id).toSet(),
-        removedAt = edition.removedAt,
-        sourceName = source?.displayName,
-        sourceId = source?.id,
-        importedSource = if (origin == null) null else imports.followedSource(edition.id),
-        hasFile = hasFile,
-    )
+        member: Member,
+        followed: MutableMap<ImportCollectionId, SourceInstanceId?>,
+    ): LibraryEdition {
+        val edition = member.edition
+        val source = remote.remoteEdition(edition.id)?.let { remote.source(it.sourceId) }
+        val importedSource = member.collection?.let { collection ->
+            if (collection !in followed) followed[collection] = imports.followedSource(edition.id)
+            followed[collection]
+        }
+        return LibraryEdition(
+            id = edition.id,
+            seriesTitle = member.title,
+            importedFrom = member.origin,
+            editionName = edition.name,
+            chapters = if (member.origin != null) {
+                // A title linked to a source lists its chapters in three groups; one that is not keeps the backup's order.
+                val listed = if (source == null) display.chapters(edition.id) else display.linkedChapters(edition.id)
+                listed.map { it.listed(this) }
+            } else titledChapters(edition.id).map { (chapter, title) ->
+                val current = manifestRevisions(chapter.id).lastOrNull()
+                val pages = current?.pages.orEmpty()
+                val progress = readingProgress(chapter.id)
+                LibraryChapter(
+                    id = chapter.id,
+                    title = title,
+                    pageCount = pages.size,
+                    failedPages = pages.count { it.failure != null },
+                    availability = if (current == null) Unresolved else Unchecked,
+                    read = progress.completed,
+                    bookmarked = isBookmarked(chapter.id),
+                    started = progress.position != null,
+                    generation = progress.generation,
+                    revision = current?.id,
+                )
+            },
+            favorite = edition.favorite,
+            categories = categoriesOf(edition.id).toSet(),
+            removedAt = edition.removedAt,
+            sourceName = source?.displayName,
+            sourceId = source?.id,
+            importedSource = importedSource,
+            hasFile = member.hasFile,
+        )
+    }
 
     /** The chapters of [editionId] with their titles, in the order the library lists them. */
     private fun LibraryReader.titledChapters(editionId: EditionId): List<Pair<ChapterRecord, String>> {
