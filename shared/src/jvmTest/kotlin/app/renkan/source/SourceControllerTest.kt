@@ -1551,7 +1551,7 @@ class SourceControllerTest {
         browsing { it.opened?.link != null }
         sources.confirmLink()
 
-        // This confirmation's own answer, said once its outcome and what Read asked for were settled.
+        // This confirmation's own answer, said only after anything Read asked for was opened.
         assertEquals("Linked “Imported title” to its source.", until { it.notice != null }.notice)
         library { it.activity == null }
         assertNotNull(importedLink(edition))

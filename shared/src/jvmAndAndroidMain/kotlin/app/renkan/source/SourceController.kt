@@ -517,9 +517,7 @@ class SourceController(
     override fun add(allowSameTitle: Boolean) {
         // The question comes first, and what was asked waits for the answer. It is kept before
         // anything runs, so a link chosen straight after is not lost with the work it cancelled.
-        val waits = synchronized(lock) { asksAboutAMatch().also { if (it) askedToAdd = true } }
-        if (waits) return
-        withOpened { listing -> addNow(listing, allowSameTitle) }
+        withOpened(waits = { asksAboutAMatch().also { if (it) askedToAdd = true } }) { listing -> addNow(listing, allowSameTitle) }
     }
 
     /** Adds [listing], which asked about no match, saying what the library made of it. */
@@ -551,9 +549,9 @@ class SourceController(
         // The question comes first, so nothing is stored until the person answered it. The chapter
         // asked for opens where the title is linked, so one step answers both. It is kept before
         // anything runs, so a link chosen straight after is not lost with the work it cancelled.
-        val waits = synchronized(lock) { asksAboutAMatch().also { if (it) askedToRead = chapterKey } }
-        if (waits) return
-        withOpened { listing -> library.openWhileWanted(gateway.keepForReading(listing, chapterKey)) }
+        withOpened(waits = { asksAboutAMatch().also { if (it) askedToRead = chapterKey } }) { listing ->
+            library.openWhileWanted(gateway.keepForReading(listing, chapterKey))
+        }
     }
 
     override fun linkToSource(request: PendingSourceLink) {
@@ -613,9 +611,10 @@ class SourceController(
                 wanted
             }
             val linked = outcome is SourceLinkOutcome.Linked
-            synchronized(lock) { say(if (linked && asked.second) "${outcome.words} Add it to your library with Add to library." else outcome.words) }
             // Only a link that was written opens the chapter or points the person to Add to library.
             if (linked && asked.first != null) library.openImportedChapter(outcome.editionId, asked.first!!)
+            // Said last, so the answer also means that whatever Read asked for has been opened.
+            synchronized(lock) { say(if (linked && asked.second) "${outcome.words} Add it to your library with Add to library." else outcome.words) }
         }
     }
 
@@ -794,9 +793,14 @@ class SourceController(
         sources.any { it.id == source.id && it.connection == source.connection && it.standing.mayGoOn }
 
     /** Runs [action] with the listing shown, until the person leaves it, and says why it failed. */
-    private fun withOpened(action: suspend (TitleListing) -> Unit) {
+    /**
+     * Runs [action] on the opened listing, unless [waits], asked in the same step under [lock], says the
+     * person must answer first, so the listing checked is the one acted on.
+     */
+    private fun withOpened(waits: () -> Boolean = { false }, action: suspend (TitleListing) -> Unit) {
         synchronized(lock) {
             val listing = opened ?: return
+            if (waits()) return
             opening?.cancel()
             scope.launch(work, start = CoroutineStart.LAZY) {
                 answerOf { action(listing) }.onFailure { say(it.sourceProblem().explanation()) }
