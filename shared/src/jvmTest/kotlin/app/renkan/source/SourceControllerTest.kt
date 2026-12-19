@@ -1387,6 +1387,34 @@ class SourceControllerTest {
     }
 
     @Test
+    fun aNewLibraryLinkEndsThePreviousWriteBeforeItsSourceLookup() {
+        val dispatcher = CountingDispatcher()
+        sourcesTest(dispatcher = dispatcher, links = { GatedLinks(it.gateway).also { held -> gated = held } }) {
+            val edition = openMatch()
+            sources.linkMatch(edition)
+            browsing { it.opened?.link != null }
+            val previous = assertNotNull(sources.state.value.link)
+            val gate = assertNotNull(gated)
+            try {
+                sources.confirmLink()
+                withTimeout(20_000) { gate.entered.await() }
+                sources.read("/b/1")
+                dispatcher.hold()
+                val next = previous.copy(agreement = Agreement())
+                sources.linkToSource(next)
+                assertFalse(previous.agreement.active)
+                assertTrue(sources.state.value.link === next)
+            } finally {
+                dispatcher.release()
+                gate.gate.complete(Unit)
+            }
+            library { it.activity == null }
+            assertNull(importedLink(edition))
+            assertNull(library.reader.value)
+        }
+    }
+
+    @Test
     fun closingDuringMatchDiscoveryDoesNotPublishTheListing() = closeDuringLookup(recovering = false)
 
     @Test
@@ -1510,6 +1538,54 @@ class SourceControllerTest {
             val stored = library.openDatabase().read { reader -> reader.series().flatMap { reader.editions(it.id) } }
             assertEquals(listOf(edition), stored.map { it.id })
         }
+    }
+
+    @Test
+    fun aFinishedWritesSourceChangeCannotEndANewLibraryLink() = sourcesTest {
+        val first = openMatch()
+        val source = sources.state.value.sources.single()
+        sources.linkMatch(first)
+        browsing { it.opened?.link != null }
+        sources.confirmLink()
+        until { it.notice != null }
+        assertNotNull(importedLink(first))
+        SourceLinkFixture.addSecondCollection(databasePath, seriesKey = "/s/2", sourceKey = SourceFixture.sourceIds.first().value.toString())
+        checkNextVisitSurvives(source, importedEdition("/s/2"))
+    }
+
+    @Test
+    fun openingAnotherTitleDuringAWriteClearsThePreviousVisit() =
+        sourcesTest(links = { GatedLinks(it.gateway).also { held -> gated = held } }) {
+            val first = openMatch()
+            val source = sources.state.value.sources.single()
+            sources.linkMatch(first)
+            browsing { it.opened?.link != null }
+            val gate = assertNotNull(gated)
+            try {
+                sources.confirmLink()
+                withTimeout(20_000) { gate.entered.await() }
+                sources.open(ListedTitle("/s/2", "Title 2"))
+            } finally {
+                gate.gate.complete(Unit)
+            }
+            until { it.notice != null && it.browsing?.opened?.chapters != null }
+            assertNull(importedLink(first))
+            checkNextVisitSurvives(source, first)
+        }
+
+    private suspend fun Fixture.checkNextVisitSurvives(source: ConfiguredSource, edition: EditionId) {
+        val next = PendingSourceLink(edition, null, library { it.loaded }.listingVersion, Agreement())
+        // Start the next visit as the new connection is published, before the controller checks the previous visit.
+        val started = scope.async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            sources.state.first { it.sources.single().connection != source.connection }
+            sources.linkToSource(next)
+        }
+        library.openDatabase().write { it.remote.setSourceEnabled(source.id, false); it.remote.setSourceEnabled(source.id, true) }
+        extensionsChanged()
+        withTimeout(20_000) { started.await() }
+        val state = until { it.link == null || it.browsing == null }
+        assertTrue(state.link === next)
+        assertTrue(next.agreement.active)
     }
 
     @Test

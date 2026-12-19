@@ -477,6 +477,7 @@ class SourceController(
             // not checked its agreement yet refuses it.
             writingLink?.agreement?.end()
             writingLink = null
+            if (mutableState.value.link == null) linkVisit = null
             if (title == null && browsing.titleOnly) {
                 forget()
                 mutableState.update { it.copy(browsing = null) }
@@ -589,6 +590,7 @@ class SourceController(
 
     override fun linkToSource(request: PendingSourceLink) {
         synchronized(lock) {
+            if (writingLink != null || mutableState.value.link != null) endVisit()
             requested = null
             // A link the library starts outlives the title it was started from, until it is written or cancelled.
             linkFromMatch = false
@@ -638,6 +640,7 @@ class SourceController(
             val asked = synchronized(lock) {
                 if (writingLink !== pending) return@synchronized null
                 writingLink = null
+                linkVisit = null
                 requested.also { requested = null }
             }
             val linked = outcome is SourceLinkOutcome.Linked
