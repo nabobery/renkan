@@ -235,4 +235,88 @@ interface RemoteLibraryWriter : RemoteLibraryReader {
         size: PageSize,
         orientation: PageOrientation,
     ): String
+
+    /**
+     * Links the imported title of [SourceLinkWrite] to the source of its ticket and stores what
+     * [SourceLinkWrite.listing] lists now. The title keeps its ID, its imported origin, every imported
+     * fact, the name the backup gave it and the membership the import stated, which
+     * `remote_edition.added` copies. Chapters the listing names keep their IDs, claims, bookmarks and
+     * history, and chapters it doesn't name get no record of the source.
+     *
+     * Every fact is checked again in this write: the ticket, the collection and its format, the source
+     * ID text, the removal, that it shows in the listing that reveals
+     * [SourceLinkWrite.hiddenCategory], that the title has neither a file nor a source, the source its
+     * collection follows, the exact series key, an exact chapter key when the title has chapters,
+     * that no edition of this source holds the series key under any edition key, and that the chapters
+     * the title and the listing give now are counted as [SourceLinkWrite.counts] says.
+     *
+     * @throws LibraryStaleStateException when the ticket has ended, the listing is of another title,
+     *   the title has a source already, or the counts the person confirmed are not the ones the title
+     *   and the listing give now.
+     * @throws SourceLinkNotEligibleException when the collection's format, the title's source ID, its
+     *   removal, the listing that shows it, its file or its collection's source refuse it.
+     * @throws SourceLinkNoOverlapException when the title has chapters and the listing names none.
+     * @throws SourceLinkOwnedException when an edition of this source already has the series key.
+     */
+    fun linkImportedEdition(link: SourceLinkWrite): SourceLink
 }
+
+/** What a link keeps: which configured source an imported title follows now, and under which keys. */
+data class SourceLink(
+    val editionId: EditionId,
+    val source: SourceInstanceId,
+    val collection: ImportCollectionId,
+    val seriesKey: String,
+    val editionKey: String?,
+)
+
+/**
+ * What one listing would do to the chapters a backup has for a title, by exact key: [matched] are its
+ * chapters whose key is exactly an imported chapter's key, [added] the chapters the backup has no
+ * chapter for, and [missing] the imported chapters the listing doesn't name.
+ */
+data class SourceLinkCounts(val matched: Int, val added: Int, val missing: Int)
+
+/** What [listing] would do to chapters with [importedKeys], compared only for exact equality. */
+fun sourceLinkCounts(importedKeys: Collection<String>, listing: RemoteEditionListing): SourceLinkCounts {
+    val keys = importedKeys.toSet()
+    val listed = HashSet<String>()
+    var matched = 0
+    for (chapter in listing.chapters) {
+        listed += chapter.key
+        if (chapter.key in keys) matched++
+    }
+    return SourceLinkCounts(matched = matched, added = listing.chapters.size - matched, missing = keys.count { it !in listed })
+}
+
+/**
+ * What a person found and agreed to: [listing] as the source of [ticket] lists it now, for the
+ * imported title [editionId] of [collection], with the [counts] they confirmed for it. The membership
+ * the write stores is the one the import states, which no caller supplies.
+ */
+data class SourceLinkWrite(
+    val ticket: SourceTicket,
+    val editionId: EditionId,
+    val collection: ImportCollectionId,
+    val listing: RemoteEditionListing,
+    /** What the person was shown and confirmed. The write refuses the link when the library and the listing now give other counts. */
+    val counts: SourceLinkCounts,
+    /** The hidden category whose listing showed the title, or null for a title in none of them. */
+    val hiddenCategory: CategoryId? = null,
+    val at: Instant,
+)
+
+/** The title can't be linked as the library and its import are now. Nothing is written and nothing is named. */
+class SourceLinkNotEligibleException : LibraryStaleStateException("The title can't be linked to this source.")
+
+/** The title has chapters and none of their keys is a chapter's in this listing. */
+class SourceLinkNoOverlapException : LibraryStaleStateException("No chapter of the source is a chapter of the title.")
+
+/** An edition of this source already holds the series key, under some edition key. */
+class SourceLinkOwnedException : LibraryImportConflictException("The title is kept separately in this library.")
+
+/**
+ * A listing names a key that another chapter of the same edition already holds. Nothing of the
+ * listing is stored, and the chapters stored before stay as they are.
+ */
+class LinkedChapterKeyException : LibraryStaleStateException("A chapter key of this title is another chapter's.")

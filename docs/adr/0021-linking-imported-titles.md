@@ -67,6 +67,7 @@ Renkan keeps a source's editions apart by instance and keys (ADR 0011), and an i
 - When a later listing, from a refresh or from opening, first includes such a chapter's key, the chapter takes its place with the same ID, claims, bookmark and history. Editions without an imported origin keep the behaviour of ADR 0011.
 - A listing that gives an imported chapter's key to another chapter of the same edition is refused as a whole.
 - A source that lists chapters in another order changes only where they are listed. Pages that change inside a chapter are a new revision, which only Use new pages accepts ([ADR 0012](./0012-source-calls-through-a-request-broker.md)).
+- A listing never renames an imported title: the name the backup gave stays.
 
 **Browsing a source**
 

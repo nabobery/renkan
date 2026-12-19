@@ -870,24 +870,28 @@ private fun List<LibraryEdition>.whatIsKept(): String = when {
         "Renkan keeps the reading data of all of them, so you can restore these editions."
 }
 
+/** What the other app said about an imported chapter, and its bookmark here, in the order the details list them. */
+private fun LibraryChapter.claimDetails(): List<String> = buildList {
+    number?.takeIf { it.isNotBlank() }?.let { add("Chapter $it") }
+    translation?.takeIf { it.isNotBlank() }?.let { add(it) }
+    if (claim?.isRead == true) add("Read in the other app")
+    claim?.lastPage?.takeIf { it > 0 }?.let {
+        add(if (it == Long.MAX_VALUE) "Page index $it in the other app (from 0)" else "Page ${it + 1} in the other app")
+    }
+    if (bookmarked) add("Bookmarked")
+    importedDate?.let {
+        val date = if (it > Clock.System.now()) it.futureDate() else it.utcDate()
+        add("Last read in the other app · $date")
+    }
+}
+
 private fun LibraryChapter.detail(): String = when (availability) {
-    ChapterAvailability.Disconnected -> buildList {
-        add("Not connected")
-        number?.takeIf { it.isNotBlank() }?.let { add("Chapter $it") }
-        translation?.takeIf { it.isNotBlank() }?.let { add(it) }
-        if (claim?.isRead == true) add("Read in the other app")
-        claim?.lastPage?.takeIf { it > 0 }?.let {
-            add(if (it == Long.MAX_VALUE) "Page index $it in the other app (from 0)" else "Page ${it + 1} in the other app")
-        }
-        if (bookmarked) add("Bookmarked")
-        importedDate?.let {
-            val date = if (it > Clock.System.now()) it.futureDate() else it.utcDate()
-            add("Last read in the other app · $date")
-        }
-    }.joinToString(" · ")
+    ChapterAvailability.Disconnected -> (listOf("Not connected") + claimDetails()).joinToString(" · ")
     ChapterAvailability.Unavailable -> "Can't open the file"
     ChapterAvailability.Changed -> "Pages changed. Rescan to update."
-    ChapterAvailability.Unresolved -> if (bookmarked) "Pages not loaded · Bookmarked" else "Pages not loaded"
+    ChapterAvailability.Unresolved ->
+        if (imported) (listOf("Pages not loaded") + claimDetails()).joinToString(" · ")
+        else if (bookmarked) "Pages not loaded · Bookmarked" else "Pages not loaded"
     ChapterAvailability.Ready, ChapterAvailability.Unchecked, ChapterAvailability.Unverified -> buildString {
         append(if (pageCount == 1) "1 page" else "$pageCount pages")
         if (failedPages > 0) append(" · $failedPages can't be shown")

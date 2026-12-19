@@ -249,7 +249,7 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
         override fun <T> run(write: () -> T): T = poisonOnFailure(write)
     }
 
-    override val remote: SqlRemoteLibraryWriter = SqlRemoteLibraryWriter(connection, ::requireActive, guard)
+    override val remote: SqlRemoteLibraryWriter = SqlRemoteLibraryWriter(connection, ::requireActive, guard, imports = { imports })
 
     override val imports: ImportWriter = SqlImportWriter(connection, ::requireActive, guard, library = this)
 
@@ -335,7 +335,7 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
         val record = edition(editionId) ?: stale("The library has no edition $editionId.")
         if (record.removedAt != null) stale("The edition was removed.")
         if (remote.remoteEdition(editionId) != null) stale("The edition has a source.")
-        if (!showsInListing(editionId, link.hiddenCategory)) stale("The edition is not in the listing that showed it.")
+        if (!remote.showsInListing(editionId, link.hiddenCategory)) stale("The edition is not in the listing that showed it.")
         if (manifestRevisions(link.chapterId).isNotEmpty()) stale("The chapter has pages.")
         if (chapterBinding(link.chapterId) != null) stale("The chapter has a file.")
         if (readingProgress(link.chapterId).generation != link.expectedGeneration) {
@@ -723,22 +723,6 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
             "SELECT id FROM series WHERE source_id = ? AND source_series_key = ?",
             source.sourceId, source.seriesKey,
         ) { SeriesId(it.getText(0)) }.singleOrNull()
-
-    /**
-     * Whether [editionId] shows in the listing that reveals [hiddenCategory]: the members of that live
-     * hidden category with one, and the editions outside every hidden category without one.
-     */
-    private fun showsInListing(editionId: EditionId, hiddenCategory: CategoryId?): Boolean = if (hiddenCategory == null) {
-        list("SELECT 1 FROM edition e WHERE e.id = ? AND NOT $HIDDEN", editionId.value) { true }.isNotEmpty()
-    } else {
-        list(
-            """
-            SELECT 1 FROM edition e JOIN edition_category m ON m.edition_id = e.id JOIN category k ON k.id = m.category_id
-            WHERE e.id = ? AND k.hidden = 1 AND k.id = ?
-            """,
-            editionId.value, hiddenCategory.value,
-        ) { true }.isNotEmpty()
-    }
 
     private fun conflict(message: String): Nothing {
         throw LibraryImportConflictException(message)

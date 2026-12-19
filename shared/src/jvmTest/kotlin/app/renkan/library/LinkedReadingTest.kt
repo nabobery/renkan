@@ -8,12 +8,19 @@ import app.renkan.library.access.PathDocuments
 import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.index.TestZip
 import app.renkan.library.storage.CategoryId
+import app.renkan.library.storage.ChapterGroup
 import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.ChapterRestore
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportOutcome
 import app.renkan.library.storage.ImportRecord
+import app.renkan.library.storage.ImportedChapterFacts
 import app.renkan.library.storage.ImportedReadingFacts
+import app.renkan.library.storage.RemoteChapterListing
+import app.renkan.library.storage.RemoteEditionListing
+import app.renkan.library.storage.SourceLinkFixture
+import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
 import app.renkan.reader.ChapterReader
 import app.renkan.reader.DesktopPageImaging
@@ -214,6 +221,75 @@ class LinkedReadingTest {
                     edition.id to reader.categories().single { it.hidden }.id
                 }
             }
+        }
+
+        /**
+         * A title from a backup linked to a source that lists its chapter and adds one the backup
+         * never had, with pages recorded for the added chapter. Returns the edition and the id of the
+         * chapter the backup listed.
+         */
+        suspend fun seedLinkedToASource(): Pair<EditionId, ChapterId> {
+            val titles = listOf(
+                SourceLinkFixture.title(
+                    shown = "Imported title",
+                    chapters = listOf(SourceLinkFixture.chapter("/secret", reading = ImportedReadingFacts(isRead = true, lastPage = 1))),
+                ),
+            )
+            val edition = SourceLinkFixture.restore(databasePath, titles).getValue(SourceLinkFixture.series)
+            val source = SourceLinkFixture.addSources(databasePath)[0]
+            withLibrary(databasePath) { db ->
+                val ticket = SourceLinkFixture.ticket(databasePath, source)
+                db.write {
+                    it.remote.linkImportedEdition(
+                        with(SourceLinkFixture) {
+                            it.linkWrite(ticket, edition, ImportFixture.collection, SourceLinkFixture.listing(listOf("/secret", "/added")))
+                        },
+                    )
+                }
+            }
+            val (subject, added) = withLibrary(databasePath) { db ->
+                db.read { reader ->
+                    val chapters = reader.imports.chapters(edition)
+                    val subject = chapters.single { it.facts.key == "/secret" }.chapterId
+                    val added = reader.remote.remoteChapters(edition).single { it.key == "/added" }.chapterId
+                    subject to added
+                }
+            }
+            rawExecute(databasePath, "INSERT INTO manifest_revision (id, chapter_id, revision) VALUES ('added', '${added.value}', 1)")
+            return edition to subject
+        }
+
+        /**
+         * A title from a backup linked to a source, with one chapter read at the same time under each
+         * name of [imported]: the key is the chapter's, and the name is the one the backup gave it
+         * (blank or not). The source lists the chapters of [listed] under names of its own, and numbers.
+         * Returns the chapters by key.
+         */
+        suspend fun seedLinkedAndRead(imported: Map<String, String?>, listed: Set<String> = imported.keys): Map<String, ChapterId> {
+            val chapters = imported.entries.mapIndexed { index, (key, name) ->
+                ChapterRestore(ImportedChapterFacts(key, name = name), shownNumber = (index + 5).toString(), shownTranslation = null)
+            }
+            val edition = SourceLinkFixture.restore(databasePath, listOf(SourceLinkFixture.title(shown = "Imported title", chapters = chapters)))
+                .getValue(SourceLinkFixture.series)
+            val source = SourceLinkFixture.addSources(databasePath)[0]
+            val listing = RemoteEditionListing(
+                SourceLinkFixture.series, "Listed title",
+                imported.keys.filter { it in listed }.mapIndexed { index, key -> RemoteChapterListing(key, "Source name ${index + 1}", (index + 1).toString()) },
+            )
+            withLibrary(databasePath) { db ->
+                val ticket = SourceLinkFixture.ticket(databasePath, source)
+                db.write { it.remote.linkImportedEdition(with(SourceLinkFixture) { it.linkWrite(ticket, edition, ImportFixture.collection, listing) }) }
+            }
+            val ids = withLibrary(databasePath) { db ->
+                db.read { reader -> reader.imports.chapters(edition).associate { it.facts.key to it.chapterId } }
+            }
+            rawExecute(
+                databasePath,
+                *ids.values.mapIndexed { index, id ->
+                    "INSERT INTO reading_history (chapter_id, read_at) VALUES ('${id.value}', ${1_700_000_000_000 + index})"
+                }.toTypedArray(),
+            )
+            return ids
         }
 
         /**
@@ -521,5 +597,76 @@ class LinkedReadingTest {
         // Its pages stay on this device, but a title taken out of the library opens nowhere.
         lookupWithoutOpening(chapter.id)
         assertNull(library.reader.value)
+    }
+
+    @Test
+    fun markNoticesOfAChapterTheSourceAddedNameNeitherItNorItsTitle() = fixture {
+        val (edition, subject) = seedLinkedToASource()
+        val added = assertNotNull(idle().editions.single { it.id == edition }.chapters.singleOrNull { it.id != subject })
+        assertEquals(ChapterGroup.Listed, added.group)
+
+        library.markUnread(added)
+
+        val marked = library.state.first { it.notice?.endsWith(" unread.") == true }
+
+        // The title is removed while a mark waits, so the mark is refused in the same fixed words.
+        rawExecute(databasePath, "UPDATE edition SET removed_at = 1750000000000 WHERE id = '${edition.value}'")
+        library.markUnread(added)
+        val refused = library.state.first { it.notice?.endsWith("Try again.") == true }
+
+        assertEquals("Marked the chapter unread.", marked.notice)
+        assertEquals("The chapter changed since the library showed it, so it wasn't marked. Try again.", refused.notice)
+    }
+
+    @Test
+    fun aLinkedChapterWithoutANameInTheBackupIsNamedByItsNumberInTheHistory() = fixture {
+        val ids = seedLinkedAndRead(mapOf("/blank" to " ", "/named" to "Imported name"))
+
+        val titles = idle().history.associate { it.chapterId to it.chapterTitle }
+
+        // The backup's blank name is not replaced by the source's, and is not shown as nothing.
+        assertEquals("Chapter 5", titles.getValue(ids.getValue("/blank")))
+    }
+
+    @Test
+    fun aLinkedChapterTheBackupGaveNoNameIsNamedByItsNumberInTheHistoryAndTheList() = fixture {
+        val ids = seedLinkedAndRead(mapOf("/unnamed" to null, "/named" to "Imported name"))
+
+        val state = idle()
+        val titles = state.history.associate { it.chapterId to it.chapterTitle }
+
+        // A backup that names no chapter is not named by the source in its place.
+        assertEquals("Chapter 5", titles.getValue(ids.getValue("/unnamed")))
+        assertEquals("Chapter 5", state.editions.single().chapters.single { it.id == ids.getValue("/unnamed") }.title)
+    }
+
+    @Test
+    fun aLinkedChapterNamedInTheBackupKeepsThatNameInTheHistory() = fixture {
+        val ids = seedLinkedAndRead(mapOf("/blank" to " ", "/named" to "Imported name"))
+
+        val state = idle()
+        val titles = state.history.associate { it.chapterId to it.chapterTitle }
+
+        assertEquals("Imported name", titles.getValue(ids.getValue("/named")))
+        // The list names the chapter the same way.
+        assertEquals("Imported name", state.editions.single().chapters.single { it.id == ids.getValue("/named") }.title)
+    }
+
+    @Test
+    fun aListedChapterWithoutPagesIsUnresolvedAndTheOthersWithoutPagesStayDisconnected() = fixture {
+        val ids = seedLinkedAndRead(
+            mapOf("/listed" to "Listed", "/dropped" to "Dropped", "/backup" to "Backup"),
+            listed = setOf("/listed", "/dropped"),
+        )
+        // The source listed this one before and no longer does.
+        rawExecute(databasePath, "UPDATE remote_chapter SET listed = 0 WHERE chapter_id = '${ids.getValue("/dropped").value}'")
+
+        val chapters = idle().editions.single().chapters.associateBy { it.id }
+
+        assertEquals(ChapterAvailability.Unresolved, chapters.getValue(ids.getValue("/listed")).availability)
+        assertEquals(ChapterGroup.NoLongerListed, chapters.getValue(ids.getValue("/dropped")).group)
+        assertEquals(ChapterAvailability.Disconnected, chapters.getValue(ids.getValue("/dropped")).availability)
+        assertEquals(ChapterGroup.FromImportOnly, chapters.getValue(ids.getValue("/backup")).group)
+        assertEquals(ChapterAvailability.Disconnected, chapters.getValue(ids.getValue("/backup")).availability)
     }
 }

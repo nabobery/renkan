@@ -30,6 +30,7 @@ import app.renkan.library.storage.OutsideCounts
 import app.renkan.library.storage.ListedChapter
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.CategoryNameTakenException
+import app.renkan.library.storage.ChapterGroup
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ChapterRecord
 import app.renkan.library.storage.ChapterImportOutcome
@@ -1482,7 +1483,7 @@ class LibraryController internal constructor(
                 // A chapter from a backup keeps its imported name, as the library lists it, after a file is linked.
                 val title = entry.name?.takeIf { entry.imported && it.isNotBlank() }
                     ?: entry.fileName?.withoutArchiveExtension()
-                    ?: entry.name?.takeUnless { entry.disconnected && it.isBlank() }
+                    ?: entry.name?.takeUnless { it.isBlank() }
                     ?: chapterTitle(null, entry.number)
                 LibraryHistoryEntry(
                     entry.chapterId, entry.editionId,
@@ -1497,7 +1498,7 @@ class LibraryController internal constructor(
     private fun ListedChapter.disconnected() = LibraryChapter(
         id, name?.takeIf { it.isNotBlank() } ?: chapterTitle(null, number), pageCount = 0, failedPages = 0,
         availability = ChapterAvailability.Disconnected, bookmarked = bookmark, generation = generation, revision = null,
-        translation = translation, number = number, claim = claim, importedDate = readAt, imported = true,
+        translation = translation, number = number, claim = claim, importedDate = readAt, imported = imported, group = group,
     )
 
     /**
@@ -1505,7 +1506,9 @@ class LibraryController internal constructor(
      * when none is. [reader] reads what the library holds for it now.
      */
     private fun ListedChapter.listed(reader: LibraryReader): LibraryChapter {
-        val current = reader.manifestRevisions(id).lastOrNull() ?: return disconnected()
+        // A chapter the source lists opens through the source, so it is only without pages for now.
+        val current = reader.manifestRevisions(id).lastOrNull()
+            ?: return disconnected().let { if (group == ChapterGroup.Listed) it.copy(availability = Unresolved) else it }
         val progress = reader.readingProgress(id)
         return disconnected().copy(
             pageCount = current.pages.size,
@@ -1549,13 +1552,17 @@ class LibraryController internal constructor(
         title: String,
         edition: EditionRecord,
         origin: ImportedOrigin? = null,
-        source: SourceInstance? = if (origin == null) remote.remoteEdition(edition.id)?.let { remote.source(it.sourceId)!! } else null,
+        source: SourceInstance? = remote.remoteEdition(edition.id)?.let { remote.source(it.sourceId) },
     ) = LibraryEdition(
         id = edition.id,
         seriesTitle = title,
         importedFrom = origin,
         editionName = edition.name,
-        chapters = if (origin != null) display.chapters(edition.id).map { it.listed(this) } else titledChapters(edition.id).map { (chapter, title) ->
+        chapters = if (origin != null) {
+            // A title linked to a source lists its chapters in three groups; one that is not keeps the backup's order.
+            val listed = if (source == null) display.chapters(edition.id) else display.linkedChapters(edition.id)
+            listed.map { it.listed(this) }
+        } else titledChapters(edition.id).map { (chapter, title) ->
             val current = manifestRevisions(chapter.id).lastOrNull()
             val pages = current?.pages.orEmpty()
             val progress = readingProgress(chapter.id)
