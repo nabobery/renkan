@@ -69,9 +69,14 @@ internal fun LinkSourceDialog(choice: SourceLinkChoice, sourceName: String, onCo
  * it came from and when that was first imported; the person links one of them or keeps all apart.
  */
 @Composable
-internal fun SourceMatchDialog(matches: List<SourceLinkMatch>, sourceName: String, onChoose: (SourceLinkMatch) -> Unit, onKeepApart: () -> Unit) {
+internal fun SourceMatchDialog(
+    matches: List<SourceLinkMatch>,
+    onChoose: (SourceLinkMatch) -> Unit,
+    onKeepApart: () -> Unit,
+    onClose: () -> Unit,
+) {
     AlertDialog(
-        onDismissRequest = onKeepApart,
+        onDismissRequest = onClose,
         title = { Text("Link an imported title?") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -97,7 +102,7 @@ internal fun SourceMatchDialog(matches: List<SourceLinkMatch>, sourceName: Strin
             }
         },
         confirmButton = { TextButton(onClick = onKeepApart) { Text("Keep them apart") } },
-        dismissButton = { TextButton(onClick = onKeepApart) { Text("Close") } },
+        dismissButton = { TextButton(onClick = onClose) { Text("Close") } },
     )
 }
 

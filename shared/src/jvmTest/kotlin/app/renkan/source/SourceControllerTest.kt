@@ -1262,6 +1262,48 @@ class SourceControllerTest {
     }
 
     @Test
+    fun readWaitsForTheLibraryLinkAndOpensItsChapter() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported()
+        sources.linkToSource(PendingSourceLink(edition, null, library { it.loaded }.listingVersion, Agreement()))
+        sources.chooseLinkSource(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.link != null }
+
+        sources.read("/b/1")
+        sources.confirmLink()
+
+        until { it.notice != null }
+        assertNotNull(importedLink(edition))
+        val chapter = library { it.unlisted?.id == edition }.unlisted!!.chapters.single { it.title == "Name of /b/1" }
+        assertEquals(chapter.id, withTimeout(20_000) { library.reader.first { it != null } }?.chapterId)
+    }
+
+    @Test
+    fun addWaitsForAChosenMatchWithoutAddingIt() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported()
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+        sources.linkMatch(edition)
+        val pending = until { it.link != null }
+        assertTrue(pending.browsing!!.opened!!.matches.isEmpty())
+        sources.linkMatch(edition)
+        browsing { it.opened?.link != null }
+
+        sources.add()
+        sources.confirmLink()
+
+        val said = until { it.notice != null }.notice
+        assertTrue("Add to library" in said.orEmpty(), said)
+        assertNotNull(importedLink(edition))
+        assertTrue(library { it.activity == null }.editions.isEmpty())
+    }
+
+    @Test
     fun aRunningUnreadableExtensionCanBrowseButCannotOfferAMatch() = sourcesTest {
         val source = setUp()
         seedImported()
@@ -1458,6 +1500,23 @@ class SourceControllerTest {
             assertTrue(shown.matches.isEmpty())
             assertNull(importedLink(edition))
         }
+    }
+
+    @Test
+    fun addingAMatchAlreadyInTheLibraryDoesNotSuggestAddingItAgain() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported(added = true)
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+        sources.add()
+        sources.linkMatch(edition)
+        browsing { it.opened?.link != null }
+        sources.confirmLink()
+        assertEquals("Linked “Imported title” to its source.", until { it.notice != null }.notice)
+        assertNotNull(importedLink(edition))
+        assertEquals(edition, library { it.activity == null }.editions.single().id)
     }
 
     @Test

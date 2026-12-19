@@ -523,7 +523,7 @@ class SourceController(
     override fun add(allowSameTitle: Boolean) {
         // The question comes first, and what was asked waits for the answer. It is kept before
         // anything runs, so a link chosen straight after is not lost with the work it cancelled.
-        withOpened(waits = { asksAboutAMatch().also { if (it) askedToAdd = true } }) { listing -> addNow(listing, allowSameTitle) }
+        withOpened(waits = { waitForLink(chapter = null) }) { listing -> addNow(listing, allowSameTitle) }
     }
 
     /** Adds [listing], which asked about no match, saying what the library made of it. */
@@ -555,7 +555,7 @@ class SourceController(
         // The question comes first, so nothing is stored until the person answered it. The chapter
         // asked for opens where the title is linked, so one step answers both. It is kept before
         // anything runs, so a link chosen straight after is not lost with the work it cancelled.
-        withOpened(waits = { asksAboutAMatch().also { if (it) askedToRead = chapterKey } }) { listing ->
+        withOpened(waits = { waitForLink(chapterKey) }) { listing ->
             library.openWhileWanted(gateway.keepForReading(listing, chapterKey))
         }
     }
@@ -612,10 +612,10 @@ class SourceController(
             val outcome = library.linkSource(
                 requestFor(pending, listed, shown), pending.hiddenCategory, pending.listingVersion, pending.agreement,
             )
-            synchronized(lock) { if (writingLink === pending) writingLink = null }
-            // The visit is over once its link was answered, whoever else watched the agreement.
             pending.agreement.end()
             val asked = synchronized(lock) {
+                if (writingLink !== pending) return@synchronized null to false
+                writingLink = null
                 val wanted = askedToRead to askedToAdd
                 askedToRead = null
                 askedToAdd = false
@@ -624,8 +624,11 @@ class SourceController(
             val linked = outcome is SourceLinkOutcome.Linked
             // Only a link that was written opens the chapter or points the person to Add to library.
             if (linked && asked.first != null) library.openImportedChapter(outcome.editionId, asked.first!!)
+            val rows = library.state.value
+            val suggestAdding = linked && asked.second && rows.categoriesCurrent &&
+                rows.editions.none { it.id == outcome.editionId } && rows.removed.none { it.id == outcome.editionId }
             // Said last, so the answer also means that whatever Read asked for has been opened.
-            synchronized(lock) { say(if (linked && asked.second) "${outcome.words} Add it to your library with Add to library." else outcome.words) }
+            say(if (suggestAdding) "${outcome.words} Add it to your library with Add to library." else outcome.words)
         }
     }
 
@@ -746,10 +749,16 @@ class SourceController(
     private fun SourcesState.readyToLink(source: SourceInstanceId): Boolean =
         sources.any { it.id == source && it.standing == SourceStanding.Ready }
 
-    /** Whether Read or Add waits for the person to answer about a matching imported title. Called holding [lock]. */
-    private fun asksAboutAMatch(): Boolean {
-        val shown = mutableState.value.browsing?.opened ?: return false
-        return !shown.added && shown.matches.isNotEmpty() && !shown.keepsApart
+    /** Holds Read of [chapter], or Add when null, until the link decision. Called under [lock]. */
+    private fun waitForLink(chapter: String?): Boolean {
+        if (writingLink != null) return true
+        val state = mutableState.value
+        val shown = state.browsing?.opened ?: return false
+        if (state.link == null && (shown.added || shown.matches.isEmpty() || shown.keepsApart)) return false
+        shown.linkRefusal?.let { say(it.words) }
+        askedToRead = chapter
+        askedToAdd = chapter == null
+        return true
     }
 
     override fun search(text: String) {

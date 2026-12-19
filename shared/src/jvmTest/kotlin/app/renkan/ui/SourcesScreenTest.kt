@@ -290,6 +290,42 @@ class SourcesScreenTest {
     }
 
     @Test
+    fun closingTheQuestionLetsReadAndAddAskAgain() {
+        val match = SourceLinkMatch(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000))
+        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), matches = listOf(match))
+        test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = opened))) { sources ->
+            onNodeWithText("Close").performClick()
+            assertEquals(emptyList(), sources.calls)
+            onNodeWithText("One").performClick()
+            onNodeWithText("Link an imported title?").assertIsDisplayed()
+            onNodeWithText("Close").performClick()
+            onNodeWithText("Add to library").performClick()
+            onNodeWithText("Imported title", substring = true).performClick()
+            val pending = PendingSourceLink(match.editionId, null, 1, Agreement())
+            val choice = SourceLinkChoice(match.editionId, match.title, match.collectionNumber, match.firstImported, SourceLinkCounts(1, 0, 0))
+            sources.state.update {
+                it.copy(link = pending, browsing = it.browsing?.copy(opened = opened.copy(matches = emptyList(), link = choice)))
+            }
+            onNodeWithText("Link it").performClick()
+            assertEquals(listOf("read /1", "add false", "link match imported", "confirm link"), sources.calls)
+        }
+    }
+
+    @Test
+    fun readAndAddShowThePendingCounts() {
+        val choice = SourceLinkChoice(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000), SourceLinkCounts(1, 0, 0))
+        val pending = PendingSourceLink(choice.editionId, null, 1, Agreement())
+        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), link = choice)
+        for (action in listOf("One", "Add to library")) {
+            test(SourcesState(loaded = true, sources = listOf(ready), link = pending, browsing = Browsing(ready.id, opened = opened))) { sources ->
+                onNodeWithText(action).performClick()
+                onNodeWithText("Link it").performClick()
+                assertEquals(listOf(if (action == "One") "read /1" else "add false", "confirm link"), sources.calls)
+            }
+        }
+    }
+
+    @Test
     fun readOfATitleTheBackupAlsoHasAsksAboutItFirst() {
         val match = SourceLinkMatch(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000))
         val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), matches = listOf(match))

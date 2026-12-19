@@ -478,7 +478,12 @@ private val TitleStatus.label: String
 @Composable
 internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources: Sources, onBack: () -> Unit, modifier: Modifier = Modifier) {
     val name = opened.title.title.ifBlank { opened.title.key }
-    var linking by rememberSaveable { mutableStateOf(false) }
+    var asking by rememberSaveable(opened.title.key) { mutableStateOf(true) }
+    var linking by rememberSaveable(opened.title.key) { mutableStateOf(false) }
+    fun askBeforeStoring() {
+        asking = true
+        linking = state.link != null
+    }
     val source = state.sources.firstOrNull { it.id == state.browsing?.source }
     SourceList(name, if (state.browsing?.titleOnly == true) "Back to the search" else "Back to the list", onBack, state, sources, modifier) {
         val chapters = opened.chapters
@@ -489,11 +494,23 @@ internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources
         if (chapters != null) {
             item(key = "add") {
                 Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (opened.added) Text("In your library", style = MaterialTheme.typography.bodyLarge) else Button(onClick = { sources.add() }) { Text("Add to library") }
+                    if (opened.added) {
+                        Text("In your library", style = MaterialTheme.typography.bodyLarge)
+                    } else {
+                        Button(onClick = {
+                            askBeforeStoring()
+                            sources.add()
+                        }) { Text("Add to library") }
+                    }
                     Text(if (chapters.isEmpty()) "This title has no chapters." else counted(chapters.size, "chapter"), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
                 }
             }
-            items(chapters, key = { "chapter:${it.key}" }) { chapter -> Choice(chapter.label(), "Read") { sources.read(chapter.key) } }
+            items(chapters, key = { "chapter:${it.key}" }) { chapter ->
+                Choice(chapter.label(), "Read") {
+                    askBeforeStoring()
+                    sources.read(chapter.key)
+                }
+            }
             val link = state.link
             if (link != null) {
                 item(key = "link") {
@@ -510,7 +527,7 @@ internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources
     }
     // The numbers, then what the link costs; the person confirms them or goes back to the list.
     val choice = opened.link
-    if (choice != null && linking) {
+    if (state.link != null && choice != null && linking) {
         LinkSourceDialog(choice, source?.name ?: "its source", onConfirm = {
             linking = false
             sources.confirmLink()
@@ -520,8 +537,16 @@ internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources
         })
     }
     // Read or Add waits for this answer, whether a link is being set up or the person only found the title.
-    if (opened.matches.isNotEmpty() && !opened.keepsApart) {
-        SourceMatchDialog(opened.matches, name, onChoose = { sources.linkMatch(it.editionId) }, onKeepApart = sources::keepApart)
+    if (asking && opened.matches.isNotEmpty() && !opened.keepsApart) {
+        SourceMatchDialog(
+            opened.matches,
+            onChoose = {
+                linking = true
+                sources.linkMatch(it.editionId)
+            },
+            onKeepApart = sources::keepApart,
+            onClose = { asking = false },
+        )
     }
     if (opened.asksSameTitle) {
         AlertDialog(
