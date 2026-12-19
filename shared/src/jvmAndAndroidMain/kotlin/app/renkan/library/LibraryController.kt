@@ -1684,6 +1684,7 @@ class LibraryController internal constructor(
         removedAt = edition.removedAt,
         sourceName = source?.displayName,
         sourceId = source?.id,
+        importedSource = if (origin == null) null else imports.followedSource(edition.id),
     )
 
     /** The chapters of [editionId] with their titles, in the order the library lists them. */

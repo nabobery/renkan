@@ -10,7 +10,17 @@ data class CategoryImpact(val category: CategoryRecord, val assignments: Int, va
 
 data class ImportedOrigin(val sourceKey: String, val label: String?)
 
-data class OutsideTitle(val editionId: EditionId, val seriesTitle: String, val origin: ImportedOrigin)
+/**
+ * A title outside the library. [follows] is the source its collection follows, or null when it follows
+ * none yet, and [linked] whether the title itself is linked to a source.
+ */
+data class OutsideTitle(
+    val editionId: EditionId,
+    val seriesTitle: String,
+    val origin: ImportedOrigin,
+    val follows: SourceInstanceId? = null,
+    val linked: Boolean = false,
+)
 
 data class ListingPage<T>(val rows: List<T>, val hasNext: Boolean)
 
@@ -160,11 +170,23 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
         val names = sourceNames(id)
         return list(
             """
-            SELECT e.id, s.title, i.collection_id, i.source_key FROM edition e JOIN series s ON s.id = e.series_id $ORIGIN
+            SELECT e.id, s.title, i.collection_id, i.source_key,
+                (SELECT y.source_instance_id FROM imported_edition x JOIN remote_edition y ON y.edition_id = x.edition_id
+                 WHERE x.collection_id = i.collection_id LIMIT 1),
+                EXISTS (SELECT 1 FROM remote_edition y WHERE y.edition_id = e.id)
+            FROM edition e JOIN series s ON s.id = e.series_id $ORIGIN
             WHERE $OUTSIDE AND $visibility $selected ORDER BY e.rowid LIMIT ? OFFSET ?
             """,
             *arguments.toTypedArray(), PAGE_SIZE + 1, offset(page),
-        ) { OutsideTitle(EditionId(it.getText(0)), it.getText(1), checkNotNull(it.origin(2, names))) }
+        ) {
+            OutsideTitle(
+                EditionId(it.getText(0)),
+                it.getText(1),
+                checkNotNull(it.origin(2, names)),
+                it.textOrNull(4)?.let(::SourceInstanceId),
+                it.getLong(5) == 1L,
+            )
+        }
     }
 
     internal fun chapters(id: EditionId, page: Int? = null): List<ListedChapter> = list(

@@ -317,6 +317,8 @@ data class LibraryEdition(
     val sourceName: String? = null,
     val sourceId: SourceInstanceId? = null,
     val importedFrom: ImportedOrigin? = null,
+    /** The source the title's collection follows, or null when it follows none yet, so its first link picks one. */
+    val importedSource: SourceInstanceId? = null,
 ) {
     val fromSource: Boolean get() = sourceName != null
 }

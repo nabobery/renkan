@@ -158,6 +158,14 @@ class SourceGateway(
     override suspend fun <T> linkFrom(link: SourceLinkRequest, write: (LibraryWriter) -> T): T = accounts.withLock {
         if (accountOf(link.source) != link.account) throw SourceLinkSourceChangedException()
         database().write { writer ->
+            // The source itself, before the title: one connected again, turned off or given another
+            // extension meanwhile is not the one the person found the title with.
+            val current = try {
+                writer.remote.sourceTicket(link.source)
+            } catch (_: LibraryStaleStateException) {
+                throw SourceLinkSourceChangedException()
+            }
+            if (current != link.ticket) throw SourceLinkSourceChangedException()
             if (!writer.remote.siteOrigins(link.source).containsAll(link.sites)) throw SourceLinkSourceChangedException()
             write(writer)
         }

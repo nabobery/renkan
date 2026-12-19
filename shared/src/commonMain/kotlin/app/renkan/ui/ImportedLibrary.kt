@@ -39,6 +39,8 @@ import app.renkan.library.storage.ChapterGroup
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportedOrigin
 import app.renkan.library.storage.ListingPage
+import app.renkan.library.storage.SourceInstanceId
+import app.renkan.source.SourceStanding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 
@@ -48,6 +50,14 @@ internal fun ImportedHeader(origin: ImportedOrigin) {
     Text("From a backup · $source", style = MaterialTheme.typography.bodyMedium)
     Text("Not connected · This backup contains no pages.", style = MaterialTheme.typography.bodyMedium)
 }
+
+/**
+ * Whether a link can be offered for a title whose collection [follows] a source: the one it follows
+ * must be able to answer, and a collection that follows none yet needs any source that can, since the
+ * person picks it.
+ */
+internal fun canLinkToSource(follows: SourceInstanceId?, standings: Map<SourceInstanceId, SourceStanding>): Boolean =
+    if (follows == null) standings.values.any { it == SourceStanding.Ready } else standings[follows] == SourceStanding.Ready
 
 /**
  * How a chapter of a title from a backup is linked, as the window or listing that showed it saw it:
@@ -68,13 +78,15 @@ internal fun OutsideButton(state: LibraryState, library: LocalLibrary, open: () 
 /**
  * The titles outside the library, and the chapters of the one chosen. [onLinkToSource] offers a link to
  * a configured source for the title shown, as [editionId] and the revealed [CategoryId] were seen, or
- * is null where no source can be chosen.
+ * is null where no source can be chosen. [standings] says which sources can answer, so the entry hides
+ * while the one its collection follows can't.
  */
 @Composable
 internal fun OutsideDialog(
     state: LibraryState,
     library: LocalLibrary,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)? = null,
+    standings: Map<SourceInstanceId, SourceStanding> = emptyMap(),
     close: () -> Unit,
 ) {
     var reveal by remember(library) { mutableStateOf(false) }
@@ -152,7 +164,7 @@ internal fun OutsideDialog(
                                     },
                                     enabled = state.writable && state.canStartAction,
                                 ) { Text("Add to library") }
-                                if (onLinkToSource != null) {
+                                if (onLinkToSource != null && !details.title.linked && canLinkToSource(details.title.follows, standings)) {
                                     TextButton(
                                         onClick = { onLinkToSource(chosen, category) },
                                         enabled = state.writable && state.canStartAction,

@@ -262,7 +262,7 @@ fun LibraryScreen(
             if (open !is LibraryDialog.EditionCategories) SideEffect { dialog = null }
         } else {
             val actions = key(open) { dialogActions(library, listed.listingVersion) }
-            LibraryDialogs(open, state, if (open == LibraryDialog.Outside) library else actions, shownFilter, onLinkToSource) { next ->
+            LibraryDialogs(open, state, if (open == LibraryDialog.Outside) library else actions, shownFilter, onLinkToSource, sources) { next ->
                 if (open == LibraryDialog.Outside || actions.current()) dialog = next
             }
         }
@@ -589,7 +589,7 @@ private fun Editions(
                 CardPart(first = true, last = edition.chapters.isEmpty(), Modifier.padding(top = 16.dp)) {
                     EditionHeader(
                         edition, state.categories, state.writable, idle, library, onDialog, onRefresh,
-                        edition.sourceId?.let(sources::get), onLinkToSource, revealed,
+                        edition.sourceId?.let(sources::get), onLinkToSource, revealed, sources,
                     )
                 }
             }
@@ -681,6 +681,7 @@ private fun EditionHeader(
     standing: SourceStanding?,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
     revealed: CategoryId?,
+    sources: Map<SourceInstanceId, SourceStanding>,
 ) {
     Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)) {
         Column(Modifier.weight(1f)) {
@@ -702,7 +703,9 @@ private fun EditionHeader(
             }
         }
         Menu("More actions for ${edition.label()}", edition) { edition, close ->
-            if (onLinkToSource != null && edition.importedFrom != null && !edition.fromSource && edition.removedAt == null) {
+            if (onLinkToSource != null && edition.importedFrom != null && !edition.fromSource && edition.removedAt == null &&
+                canLinkToSource(edition.importedSource, sources)
+            ) {
                 DropdownMenuItem(
                     text = { Text("Link to its source") },
                     enabled = writable,
@@ -1074,6 +1077,7 @@ private fun LibraryDialogs(
     library: LocalLibrary,
     filter: LibraryFilter,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
+    standings: Map<SourceInstanceId, SourceStanding>,
     onDialog: (LibraryDialog?) -> Unit,
 ) {
     val idle = state.activity == null && state.writable
@@ -1095,7 +1099,7 @@ private fun LibraryDialogs(
         is LibraryDialog.ChangeCategory -> CategoryChangeDialog(dialog.categoryId, dialog.delete, library) {
             onDialog(LibraryDialog.ManageCategories)
         }
-        LibraryDialog.Outside -> OutsideDialog(state, library, onLinkToSource) { onDialog(null) }
+        LibraryDialog.Outside -> OutsideDialog(state, library, onLinkToSource, standings) { onDialog(null) }
         LibraryDialog.Removed -> RemovedDialog(state, enabled = idle, library) { onDialog(null) }
     }
 }

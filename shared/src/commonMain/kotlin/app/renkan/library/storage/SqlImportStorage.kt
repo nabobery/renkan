@@ -169,6 +169,15 @@ internal open class SqlImportReader(private val connection: SQLiteConnection, pr
         return found.singleOrNull()
     }
 
+    override fun followedSource(editionId: EditionId): SourceInstanceId? = list(
+        """
+        SELECT (SELECT y.source_instance_id FROM imported_edition x JOIN remote_edition y ON y.edition_id = x.edition_id
+                WHERE x.collection_id = i.collection_id LIMIT 1)
+        FROM imported_edition i WHERE i.edition_id = ?
+        """,
+        editionId.value,
+    ) { it.textOrNull(0)?.let(::SourceInstanceId) }.singleOrNull()
+
     override fun collectionOf(editionId: EditionId): ImportedCollectionFacts? = list(
         """
         WITH firsts AS (

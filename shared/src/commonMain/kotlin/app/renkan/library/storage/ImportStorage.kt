@@ -281,6 +281,12 @@ interface ImportReader {
     /** Null for an edition that did not come from an import. */
     fun title(editionId: EditionId): ImportedTitle?
 
+    /**
+     * The source the collection of [editionId] follows, from the titles of it that are linked, or null
+     * when it follows none yet. Every later link of a collection uses the same source.
+     */
+    fun followedSource(editionId: EditionId): SourceInstanceId?
+
     /** The imported chapters of [editionId] in reading order. */
     fun chapters(editionId: EditionId): List<ImportedChapter>
 
