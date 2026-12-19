@@ -32,4 +32,12 @@ internal fun interface MergeCapacity {
 internal class MergePolicy(val limits: MergeLimits, val capacity: MergeCapacity) {
     /** What has to fit at least, whatever [capacity] answers: the facts and the one title that is read at a time. */
     val leastBytes: Long? = limits.maxKeptBytes.takeIf { it <= Long.MAX_VALUE - limits.maxTitleBytes }?.plus(limits.maxTitleBytes)
+
+    companion object {
+        /** A policy for the comparisons that [shares] leaves room for, which hold two sets of their facts. */
+        fun within(shares: BackupShares, capacity: MergeCapacity): MergePolicy {
+            val limits = checkNotNull(shares.mergeLimits) { "A library that merges needs a share of its own." }
+            return MergePolicy(limits, capacity)
+        }
+    }
 }

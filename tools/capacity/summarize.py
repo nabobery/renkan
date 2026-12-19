@@ -59,7 +59,6 @@ REQUIRED_TIMINGS = {
     "restore": RESTORE_FIGURES,
     "cold": ["reopen", "integrityCheck", "foreignKeyCheck"],
     "merge": MERGE_FIGURES,
-    "mergemeasured": MERGE_FIGURES,
     "rollback": ["importWrite", "reopen", "integrityCheck"],
     "nocapacity": ["reopen"],
     "overcap": ["reopen"],

@@ -79,13 +79,15 @@ data class CapacityResult(
     val platform: String,
     val heapClassMiB: Long,
     val maxMemory: Long,
-    /** The heap the app would have for a library on this class, which is what production accounting reserves from. */
+    /** The heap the app would have for a library on this class, which is what the shares are taken from. */
     val productionAvailableBytes: Long,
     val availableBytes: Long,
-    /** What a measured merge may take beside the preview, which production accounting leaves it none of. */
-    val mergeAllowanceBytes: Long,
-    /** Whether the run uses the production budget rather than a measured-merge allowance. */
-    val usesProductionAccounting: Boolean,
+    /** What the preview and a fresh restore of this run may reserve. */
+    val previewShareBytes: Long,
+    /** What the comparisons of this run may reserve, which is 0 where no merge is offered. */
+    val mergeShareBytes: Long,
+    /** The most that the comparisons held at once, which is less than the share whenever nothing is compared. */
+    val mergeReservedPeakBytes: Long,
     /** What the run took of the heap above its class, and held for its whole length. */
     val ballastBytes: Long,
     /** What the platform names as the heap of a regular and of a large app, or null where it names neither. */
@@ -131,8 +133,9 @@ data class CapacityResult(
             name("maxMemory"); num(maxMemory)
             name("productionAvailableBytes"); num(productionAvailableBytes)
             name("availableBytes"); num(availableBytes)
-            name("mergeAllowanceBytes"); num(mergeAllowanceBytes)
-            name("usesProductionAccounting"); bool(usesProductionAccounting)
+            name("previewShareBytes"); num(previewShareBytes)
+            name("mergeShareBytes"); num(mergeShareBytes)
+            name("mergeReservedPeakBytes"); num(mergeReservedPeakBytes)
             name("ballastBytes"); num(ballastBytes)
             name("memoryClassMiB"); num(memoryClassMiB)
             name("largeMemoryClassMiB"); num(largeMemoryClassMiB)

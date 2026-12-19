@@ -44,7 +44,7 @@ COLD_TIMINGS = {"reopen": 1200, "integrityCheck": 60, "foreignKeyCheck": 20}
 
 def timings_for(scenario, first_listing, drop=()):
     """What the scenario records, with [first_listing] and without the figures in [drop]."""
-    if scenario.lower() in ("merge", "mergemeasured"):
+    if scenario.lower() == "merge":
         timings = dict(MERGE_TIMINGS)
     elif scenario == "cold":
         timings = dict(COLD_TIMINGS)
@@ -81,8 +81,9 @@ def result(
         "maxMemory": 512 * MIB,
         "productionAvailableBytes": 298 * MIB,
         "availableBytes": 298 * MIB,
-        "mergeAllowanceBytes": 64 * MIB,
-        "usesProductionAccounting": scenario.lower() != "mergemeasured",
+        "previewShareBytes": 234 * MIB,
+        "mergeShareBytes": 64 * MIB,
+        "mergeReservedPeakBytes": 24 * MIB if scenario.lower() == "merge" else 0,
         "admitted": (outcome or "imported") in ("imported", "merged"),
         "ballastBytes": ballast,
         "memoryClassMiB": 256,
@@ -121,8 +122,9 @@ def runner_line(scenario, run, outcome, passed, reason, platform="desktop", heap
         "maxMemory": 0,
         "productionAvailableBytes": 0,
         "availableBytes": 0,
-        "mergeAllowanceBytes": 0,
-        "usesProductionAccounting": scenario.lower() != "mergemeasured",
+        "previewShareBytes": 0,
+        "mergeShareBytes": 0,
+        "mergeReservedPeakBytes": 0,
         "admitted": False,
         "ballastBytes": 0,
         "memoryClassMiB": None,
@@ -304,14 +306,14 @@ class SummarizeTest(unittest.TestCase):
         android = self.sections()["android"]
         self.assertEqual("undefined", self.cells(android, self.header(android, "transaction"), "| 256 | 1000 | merge |")["nativeHeadroom"])
 
-    def test_a_measured_merge_that_missed_a_figure_fails_its_gate(self):
+    def test_a_merge_that_missed_a_figure_fails_its_gate(self):
         # The scenario is named as CapacityResult.toJsonLine writes it, which is lowercase.
         without = [
-            result("desktop", "mergemeasured", run, 1000, 400 * MIB, 100 * MIB, drop=("firstListing",))
+            result("desktop", "merge", run, 1000, 400 * MIB, 100 * MIB, drop=("firstListing",))
             for run in range(1, 6)
         ]
         gates = gates_of(without)
-        self.assertFalse(gates["firstListing"], "a measured merge held its first listing gate without measuring one")
+        self.assertFalse(gates["firstListing"], "a merge held its first listing gate without measuring one")
         self.assertTrue(gates["transaction"], "the figures that were measured keep their gates")
 
     def test_an_unknown_scenario_is_an_error(self):

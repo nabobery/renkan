@@ -25,8 +25,9 @@ import kotlinx.coroutines.flow.map
  * the controller. [lock]
  * guards what it shows. The caller holds it for every call but [run], and passes the frame that the call came from.
  *
- * Each comparison holds its own part of [memory] beside the decoded file's, which stays whole, since nothing proves how
- * much of that could be given back. Replacing a comparison ends the earlier one with its facts and its part first.
+ * Each comparison holds its own part of [memory], which is the share that merges may reserve. The decoded file of the
+ * preview reserves from the preview's share, so what it holds whole can never be asked of this one. Replacing a
+ * comparison ends the earlier one with its facts and its part first.
  */
 internal class MergeRun(
     private val file: StagedBackup,
