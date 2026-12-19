@@ -258,6 +258,15 @@ data class Browsing(
     val saved: List<SavedSearch> = emptyList(),
 )
 
+/** Only a completed lookup can establish that a source edition may be stored without asking. */
+sealed interface MatchLookup {
+    val matches: List<SourceLinkMatch> get() = emptyList()
+
+    data object Checking : MatchLookup
+    data class Known(override val matches: List<SourceLinkMatch> = emptyList()) : MatchLookup
+    data class Failed(override val matches: List<SourceLinkMatch> = emptyList()) : MatchLookup
+}
+
 /** One title with its [chapters] in reading order once they are known. */
 data class OpenedTitle(
     val title: ListedTitle,
@@ -274,10 +283,12 @@ data class OpenedTitle(
     /** Why it cannot be linked, when the person asked to, so they hear which it is. */
     val linkRefusal: SourceLinkRefusal? = null,
     /** The imported titles Read or Add would find before storing an edition of this one. */
-    val matches: List<SourceLinkMatch> = emptyList(),
+    val matchLookup: MatchLookup = MatchLookup.Known(),
     /** Whether the person kept this title apart from every match. */
     val keepsApart: Boolean = false,
-)
+) {
+    val matches: List<SourceLinkMatch> get() = matchLookup.matches
+}
 
 /**
  * The title a link is being set up for, and what the window that showed it agreed to.

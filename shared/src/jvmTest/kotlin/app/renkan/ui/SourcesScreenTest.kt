@@ -56,6 +56,7 @@ import app.renkan.source.FilterValue
 import app.renkan.source.IncludeRule
 import app.renkan.source.ListedTitle
 import app.renkan.source.MAX_SEARCH_TEXT
+import app.renkan.source.MatchLookup
 import app.renkan.source.OpenedTitle
 import app.renkan.source.PendingSourceLink
 import app.renkan.source.SearchedSource
@@ -292,7 +293,7 @@ class SourcesScreenTest {
     @Test
     fun anAddedTitleDoesNotAskAboutAnOldMatch() {
         val match = SourceLinkMatch(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000))
-        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), added = true, matches = listOf(match))
+        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), added = true, matchLookup = MatchLookup.Known(listOf(match)))
         test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = opened))) {
             onNodeWithText("In your library").assertIsDisplayed()
             onAllNodesWithText("Link an imported title?").assertCountEquals(0)
@@ -302,7 +303,7 @@ class SourcesScreenTest {
     @Test
     fun closingTheQuestionLetsReadAndAddAskAgain() {
         val match = SourceLinkMatch(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000))
-        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), matches = listOf(match))
+        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), matchLookup = MatchLookup.Known(listOf(match)))
         test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = opened))) { sources ->
             onNodeWithText("Close").performClick()
             assertEquals(emptyList(), sources.calls)
@@ -314,7 +315,7 @@ class SourcesScreenTest {
             val pending = PendingSourceLink(match.editionId, null, 1, Agreement())
             val choice = SourceLinkChoice(match.editionId, match.title, match.collectionNumber, match.firstImported, SourceLinkCounts(1, 0, 0))
             sources.state.update {
-                it.copy(link = pending, browsing = it.browsing?.copy(opened = opened.copy(matches = emptyList(), link = choice)))
+                it.copy(link = pending, browsing = it.browsing?.copy(opened = opened.copy(matchLookup = MatchLookup.Known(), link = choice)))
             }
             onNodeWithText("Link it").performClick()
             assertEquals(listOf("read /1", "add false", "link match imported", "confirm link"), sources.calls)
@@ -338,7 +339,7 @@ class SourcesScreenTest {
     @Test
     fun readOfATitleTheBackupAlsoHasAsksAboutItFirst() {
         val match = SourceLinkMatch(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000))
-        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), matches = listOf(match))
+        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), matchLookup = MatchLookup.Known(listOf(match)))
         // The question comes before anything is read, whether a link is being set up or not.
         test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = opened))) { sources ->
             onNodeWithText("Link an imported title?").assertIsDisplayed()

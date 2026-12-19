@@ -843,16 +843,19 @@ class LibraryController internal constructor(
      * so a chapter the person asked to read opens where the title was linked. The source's own rows
      * come first, since it can list a chapter the backup never had; the backup's follow.
      */
-    internal suspend fun openImportedChapter(editionId: EditionId, chapterKey: String) {
+    internal suspend fun openImportedChapter(editionId: EditionId, chapterKey: String): Boolean {
         val chapter = try {
             database.await().read { reader ->
                 reader.remote.remoteChapters(editionId).firstOrNull { it.key == chapterKey }?.chapterId
                     ?: reader.imports.chapters(editionId).firstOrNull { it.facts.key == chapterKey }?.chapterId
             }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
         } catch (_: Exception) {
             null
-        } ?: return
+        } ?: return false
         openWhileWanted(chapter)
+        return reader.value?.chapterId == chapter
     }
 
     /** Opens [chapterId] as [openChapter] does, unless the caller is cancelled before it is open. */
