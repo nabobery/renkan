@@ -197,7 +197,7 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
      */
     internal fun linkedChapters(id: EditionId, page: Int? = null): List<ListedChapter> = list(
         """
-        SELECT c.id, coalesce(i.name, r.name), c.number, c.translation, ifnull(p.generation, 0), b.chapter_id,
+        SELECT c.id, CASE WHEN i.chapter_id IS NOT NULL THEN i.name ELSE r.name END, c.number, c.translation, ifnull(p.generation, 0), b.chapter_id,
             i.generation, i.read, i.last_page, i.read_at,
             EXISTS (SELECT 1 FROM imported_edition x WHERE x.edition_id = c.edition_id), r.chapter_id IS NOT NULL, r.listed, r.position
         FROM chapter c
@@ -248,7 +248,7 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
                     AND NOT EXISTS (SELECT 1 FROM reading_history h WHERE h.chapter_id = i.chapter_id)
                 ORDER BY 2 DESC, 3, 4 DESC LIMIT ?
             )
-            SELECT c.id, e.id, s.title, e.name, coalesce(i.name, r.name), c.number, c.translation, b.display_name,
+            SELECT c.id, e.id, s.title, e.name, CASE WHEN i.chapter_id IS NOT NULL THEN i.name ELSE r.name END, c.number, c.translation, b.display_name,
                 h.read_at, $HIDDEN, h.imported,
                 CASE
                     WHEN EXISTS (SELECT 1 FROM imported_edition x WHERE x.edition_id = e.id)
