@@ -59,6 +59,7 @@ import app.renkan.library.storage.OutsideTitle
 import app.renkan.library.storage.CategoryRecord
 import app.renkan.library.storage.ImportedReadingFacts
 import app.renkan.library.storage.CategoryId
+import app.renkan.library.storage.ChapterGroup
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ManifestRevisionId
@@ -78,6 +79,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Instant
+import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import app.renkan.source.ConfiguredSource
@@ -588,6 +590,29 @@ class LibraryScreenTest {
             onNodeWithText("Bookmark").performClick()
         }
         assertEquals(listOf("bookmark c1 true"), library.calls)
+    }
+
+    @Test
+    fun aListedChapterOfAnImportedTitleWithoutPagesShowsTheOtherAppsClaimAndNoConnectionState() {
+        val listed = LibraryChapter(
+            ChapterId("listed-chapter"), "Ch. 50", pageCount = 0, failedPages = 0, ChapterAvailability.Unresolved, revision = null,
+            translation = "A", number = "50", claim = ImportedReadingFacts(true, lastPage = 5), importedDate = Clock.System.now() - 3.days, imported = true,
+            group = ChapterGroup.Listed,
+        )
+        val library = FakeLibrary(
+            LibraryState(loaded = true, editions = listOf(standard.copy(chapters = listOf(listed), sourceName = "Komga", importedFrom = ImportedOrigin("0", null)))),
+        )
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+
+            // The chapter says nothing about a connection, and still says what the other app claimed.
+            onAllNodes(hasText("Ch. 50") and hasText("Not connected", substring = true)).assertCountEquals(0)
+            onNode(hasText("Ch. 50") and hasText("Chapter 50", substring = true)).assertIsDisplayed()
+            onNodeWithText("Read in the other app", substring = true).assertIsDisplayed()
+            onNodeWithText("Page 6 in the other app", substring = true).assertIsDisplayed()
+            onNodeWithText("Last read in the other app", substring = true).assertIsDisplayed()
+            onNodeWithText("Pages not loaded", substring = true).assertIsDisplayed()
+        }
     }
 
     @Test

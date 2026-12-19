@@ -141,6 +141,18 @@ internal object SourceLinkFixture {
         return SourceOrigin(repository, signer)
     }
 
+    /** The write of a person who confirmed the counts the library gives for [listing] now. */
+    fun LibraryReader.linkWrite(
+        ticket: SourceTicket,
+        editionId: EditionId,
+        collection: ImportCollectionId,
+        listing: RemoteEditionListing,
+        hiddenCategory: CategoryId? = null,
+        at: Instant = later,
+    ) = SourceLinkWrite(
+        ticket, editionId, collection, listing, sourceLinkCounts(imports.chapters(editionId).map { it.facts.key }, listing), hiddenCategory, at,
+    )
+
     suspend fun ticket(path: String, source: SourceInstanceId): SourceTicket =
         withLibrary(path) { db -> db.read { it.remote.sourceTicket(source) } }
 

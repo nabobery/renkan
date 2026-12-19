@@ -1,6 +1,7 @@
 package app.renkan.library.storage
 
 import app.renkan.library.storage.SourceLinkFixture.book
+import app.renkan.library.storage.SourceLinkFixture.linkWrite
 import app.renkan.library.storage.SourceLinkFixture.later
 import app.renkan.library.storage.SourceLinkFixture.series
 import kotlin.test.Test
@@ -29,7 +30,7 @@ class LinkedListingStorageTest {
         val source = SourceLinkFixture.addSources(path)[0]
         withLibrary(path) { db ->
             val ticket = db.read { it.remote.sourceTicket(source) }
-            db.write { it.remote.linkImportedEdition(SourceLinkWrite(ticket, edition, ImportFixture.collection, listing(*first), at = later)) }
+            db.write { it.remote.linkImportedEdition(it.linkWrite(ticket, edition, ImportFixture.collection, listing(*first))) }
         }
         return edition
     }
@@ -72,9 +73,9 @@ class LinkedListingStorageTest {
             val ticket = db.read { it.remote.sourceTicket(source) }
             db.write { writer ->
                 val collection = ImportFixture.collection
-                writer.remote.linkImportedEdition(SourceLinkWrite(ticket, editions.getValue(series), collection, listing(book("B1")), at = later))
+                writer.remote.linkImportedEdition(writer.linkWrite(ticket, editions.getValue(series), collection, listing(book("B1"))))
                 writer.remote.linkImportedEdition(
-                    SourceLinkWrite(ticket, edition, collection, SourceLinkFixture.listing(first.toList(), seriesKey = outside), at = later),
+                    writer.linkWrite(ticket, edition, collection, SourceLinkFixture.listing(first.toList(), seriesKey = outside)),
                 )
             }
         }

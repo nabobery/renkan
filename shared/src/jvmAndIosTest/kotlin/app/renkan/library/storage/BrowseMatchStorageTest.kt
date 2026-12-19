@@ -3,6 +3,7 @@ package app.renkan.library.storage
 import app.renkan.library.storage.SourceLinkFixture.at
 import app.renkan.library.storage.SourceLinkFixture.book
 import app.renkan.library.storage.SourceLinkFixture.later
+import app.renkan.library.storage.SourceLinkFixture.linkWrite
 import app.renkan.library.storage.SourceLinkFixture.series
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -47,7 +48,7 @@ class BrowseMatchStorageTest {
             val ticket = db.read { it.remote.sourceTicket(sources[0]) }
             db.write {
                 it.remote.linkImportedEdition(
-                    SourceLinkWrite(ticket, edition, ImportFixture.collection, SourceLinkFixture.listing(chapters().map { chapter -> chapter.facts.key }), at = later),
+                    it.linkWrite(ticket, edition, ImportFixture.collection, SourceLinkFixture.listing(chapters().map { chapter -> chapter.facts.key })),
                 )
             }
         }

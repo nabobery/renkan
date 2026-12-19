@@ -3,6 +3,7 @@ package app.renkan.library.storage
 import app.renkan.library.storage.SourceLinkFixture.book
 import app.renkan.library.storage.SourceLinkFixture.last
 import app.renkan.library.storage.SourceLinkFixture.later
+import app.renkan.library.storage.SourceLinkFixture.linkWrite
 import app.renkan.library.storage.SourceLinkFixture.series
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -25,8 +26,13 @@ class SourceLinkStorageTest {
     private fun listing(vararg chapterKeys: String, seriesKey: String = series) =
         SourceLinkFixture.listing(chapterKeys.toList(), seriesKey = seriesKey)
 
-    private suspend fun seeded(path: String, added: Boolean = true, withChapters: Boolean = true): Seeded {
-        val chapters = if (withChapters) chapters() else emptyList()
+    private suspend fun seeded(
+        path: String,
+        added: Boolean = true,
+        withChapters: Boolean = true,
+        imported: List<ChapterRestore> = chapters(),
+    ): Seeded {
+        val chapters = if (withChapters) imported else emptyList()
         val editions = SourceLinkFixture.restore(path, listOf(SourceLinkFixture.title(added = added, chapters = chapters)))
         val edition = editions.getValue(series)
         return Seeded(edition, SourceLinkFixture.addSources(path), chapterIds(path, edition))
@@ -51,7 +57,7 @@ class SourceLinkStorageTest {
         writtenAt: Instant = later,
     ): SourceLink = withLibrary(path) { db ->
         val ticket = db.read { it.remote.sourceTicket(source) }
-        db.write { it.remote.linkImportedEdition(SourceLinkWrite(ticket, editionId, collection, listing, hiddenCategory, writtenAt)) }
+        db.write { it.remote.linkImportedEdition(it.linkWrite(ticket, editionId, collection, listing, hiddenCategory, writtenAt)) }
     }
 
     private suspend fun refresh(path: String, editionId: EditionId, listing: RemoteEditionListing, writtenAt: Instant = later) =
@@ -76,9 +82,15 @@ class SourceLinkStorageTest {
     ): Throwable = withLibrary(path) { db ->
         assertFailsWith<Exception> {
             val ticket = db.read { it.remote.sourceTicket(source) }
-            db.write { it.remote.linkImportedEdition(SourceLinkWrite(ticket, editionId, collection, listing, hiddenCategory, later)) }
+            db.write { it.remote.linkImportedEdition(it.linkWrite(ticket, editionId, collection, listing, hiddenCategory)) }
         }
     }
+
+    /** The number and translation each chapter of [editionId] holds. */
+    private suspend fun chapterFacts(path: String, editionId: EditionId): Map<ChapterId, Pair<String?, String?>> =
+        withLibrary(path) { db ->
+            db.read { reader -> reader.chapters(editionId).associate { it.id to (it.number to it.translation) } }
+        }
 
     private suspend fun storedLink(path: String, editionId: EditionId): SourceLink? =
         withLibrary(path) { db -> db.read { it.imports.importedLink(editionId) } }
@@ -251,6 +263,40 @@ class SourceLinkStorageTest {
         assertEquals(SourceLinkCounts(matched = 2, added = 1, missing = 1), counts)
         assertEquals(SourceLinkCounts(0, 0, 0), sourceLinkCounts(emptyList(), SourceLinkFixture.listing(emptyList())))
         assertEquals(SourceLinkCounts(0, 1, 0), sourceLinkCounts(emptyList(), listing(book("B1"))))
+    }
+
+    @Test
+    fun aLinkIsRefusedWhenTheConfirmedCountsAreNotTheOnesTheLibraryGivesNow() = libraryTest { path ->
+        val seeded = seeded(path)
+        val listing = listing(book("B2"), book("B1"), book("B4"))
+        val given = withLibrary(path) { db ->
+            db.read { reader -> sourceLinkCounts(reader.imports.chapters(seeded.edition).map { it.facts.key }, listing) }
+        }
+        assertEquals(SourceLinkCounts(matched = 2, added = 1, missing = 1), given)
+        val before = SourceLinkFixture.snapshot(path)
+
+        // Each number the person confirmed is checked, so any other one refuses the whole link.
+        val confirmed = listOf(
+            given.copy(matched = given.matched + 1),
+            given.copy(added = given.added - 1),
+            given.copy(missing = given.missing + 1),
+            SourceLinkCounts(matched = 3, added = 0, missing = 0),
+        )
+        for (counts in confirmed) {
+            val failure = withLibrary(path) { db ->
+                val ticket = db.read { it.remote.sourceTicket(seeded.sources[0]) }
+                assertFailsWith<Exception> {
+                    db.write { it.remote.linkImportedEdition(SourceLinkWrite(ticket, seeded.edition, ImportFixture.collection, listing, counts, null, later)) }
+                }
+            }
+
+            assertEquals(LibraryStaleStateException::class, failure::class, "$counts")
+            assertEquals(before, SourceLinkFixture.snapshot(path))
+        }
+        assertNull(storedLink(path, seeded.edition))
+        // The counts the library gives link it.
+        assertEquals(seeded.edition, link(path, seeded.edition, seeded.sources[0], listing).editionId)
+        assertEquals(emptyList(), integrityProblems(path))
     }
 
     @Test
@@ -546,19 +592,36 @@ class SourceLinkStorageTest {
 
     @Test
     fun aReorderedListingChangesOnlyTheOrder() = libraryTest { path ->
-        val seeded = seeded(path)
+        // The backup numbered and translated the chapters one way, and the source says other things.
+        val imported = listOf(
+            ImportFixture.chapter(book("B1"), translation = "EN", shownNumber = "11", reading = ImportedReadingFacts(isRead = true)),
+            ImportFixture.chapter(book("B2"), translation = "FR", shownNumber = "12", reading = ImportedReadingFacts(isBookmarked = true)),
+            ImportFixture.chapter(book("B3"), translation = "DE", shownNumber = "13", history = ImportedHistoryFacts(1_600_000_000_000, null)),
+        )
+        val seeded = seeded(path, imported = imported)
         link(path, seeded.edition, seeded.sources[0], listing(book("B1"), book("B2"), book("B3")))
         val before = remoteChapters(path, seeded.edition).associate { it.key to it.chapterId }
+        val kept = chapterFacts(path, seeded.edition)
+        assertEquals(listOf("11" to "EN", "12" to "FR", "13" to "DE"), seeded.chapters.map { kept.getValue(it) })
 
-        refresh(path, seeded.edition, listing(book("B3"), book("B1"), book("B2")))
+        refresh(
+            path, seeded.edition,
+            RemoteEditionListing(
+                series, "Listed title",
+                listOf(book("B3"), book("B1"), book("B2")).mapIndexed { index, key ->
+                    RemoteChapterListing(key, "Chapter ${index + 1}", number = "9$index", translation = "XX")
+                },
+            ),
+        )
 
         val after = remoteChapters(path, seeded.edition)
         assertEquals(listOf(book("B3"), book("B1"), book("B2")), after.map { it.key })
         assertEquals(before, after.associate { it.key to it.chapterId })
         assertEquals(listOf(0, 1, 2), after.map { it.position })
+        // What the backup said about each chapter stays, including its number and translation.
+        assertEquals(kept, chapterFacts(path, seeded.edition))
         withLibrary(path) { db ->
             db.read { reader ->
-                // What the backup said about each chapter stays, including its number and translation.
                 assertEquals(seeded.chapters, reader.imports.chapters(seeded.edition).map { it.chapterId })
                 assertEquals(listOf(true, null, null), reader.imports.chapters(seeded.edition).map { it.facts.reading?.isRead })
                 assertEquals(emptyList(), reader.readingHistory(10))
