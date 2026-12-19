@@ -1,0 +1,103 @@
+package app.renkan.capacity
+
+import android.app.ActivityManager
+import android.os.Bundle
+import android.util.Log
+import androidx.test.platform.app.InstrumentationRegistry
+import java.io.File
+import kotlin.test.Test
+import kotlin.test.assertTrue
+import kotlinx.coroutines.runBlocking
+
+/**
+ * Runs one capacity scenario on this device, one to a process, and writes what it measured. It does nothing
+ * unless `renkan.capacity` names the scenario, so that an ordinary run measures nothing. The arguments are
+ * the ones `tools/capacity/run-emulator.sh` passes.
+ */
+class CapacityDeviceTest {
+
+    private val instrumentation = InstrumentationRegistry.getInstrumentation()
+    private val arguments = InstrumentationRegistry.getArguments()
+    private val context = instrumentation.targetContext
+
+    @Test
+    fun measuresTheScenarioThatWasAskedFor() {
+        val entry = arguments.getString(ARG_ENTRY) ?: return
+        val parts = entry.split(':')
+        val scenario = Scenario.entries.first { it.name.equals(parts[0], ignoreCase = true) }
+        val shape = Shape.entries.first { it.name.equals(parts[1], ignoreCase = true) }
+        val chapters = parts[2].toInt()
+        val heapMiB = arguments.getString(ARG_HEAP)?.toLong()
+            ?: context.getSystemService(ActivityManager::class.java).memoryClass.toLong()
+        val run = arguments.getString(ARG_RUN)?.toInt() ?: 1
+        val seed = arguments.getString(ARG_SEED)?.toLong() ?: SEED
+        val allowanceMiB = arguments.getString(ARG_ALLOWANCE)?.toLong() ?: DEFAULT_MERGE_ALLOWANCE_BYTES / MIB_BYTES
+        val keep = arguments.getString(ARG_KEEP).toBoolean()
+        val root = File(context.noBackupFilesDir, WORK).apply { mkdirs() }
+        val work = File(root, RUN)
+        // A cold open reads the library that an earlier restore kept, which outlives this run's own directory.
+        val database = arguments.getString(ARG_COLD_FROM)?.let { File(context.noBackupFilesDir, it) }
+            ?: File(if (keep) File(root, KEPT) else root, DATABASE).apply { parentFile?.mkdirs() }
+        val config = CapacityConfig(
+            scenario = scenario,
+            shape = shape,
+            chapters = chapters,
+            seed = seed,
+            run = run,
+            heapClassMiB = heapMiB,
+            productionAvailableBytes = productionAvailableBytes(heapMiB),
+            mergeAllowanceBytes = allowanceMiB * MIB_BYTES,
+            databasePath = database.toPath(),
+            workDir = work.toPath(),
+            capChapters = if (scenario == Scenario.OverCap) CAPACITY_CHAPTER_CAP else null,
+        )
+        val result = try {
+            runBlocking {
+                runCapacity(
+                    config,
+                    AndroidProbe(),
+                    FileDocuments(),
+                    localChapters = { folder -> FileDocuments.describe(folder.toFile()) },
+                )
+            }
+        } finally {
+            work.deleteRecursively()
+            if (!keep) root.deleteRecursively()
+        }
+        val path = write(result.toJsonLine())
+        Log.i(TAG, "the result of $entry run $run at $heapMiB MiB is at ${path.absolutePath}")
+        instrumentation.sendStatus(STATUS_RESULT, Bundle().apply { putString(STATUS_PATH, path.absolutePath) })
+        assertTrue(result.passed, "${result.scenario} did not pass: ${result.reason}; checks ${result.checks}")
+    }
+
+    /** Writes [line] where the host can pull it, and returns the file it went to. */
+    private fun write(line: String): File {
+        val directory = context.getExternalFilesDir(null) ?: context.noBackupFilesDir
+        val file = File(directory, RESULT).apply { parentFile?.mkdirs() }
+        file.appendText(line + "\n")
+        Log.i(TAG, line)
+        return file
+    }
+
+    private companion object {
+        const val TAG = "RenkanCapacity"
+        const val RESULT = "capacity-result.jsonl"
+        const val WORK = "capacity"
+        const val RUN = "run"
+        const val KEPT = "kept"
+        const val DATABASE = "library.db"
+        const val STATUS_RESULT = 2
+        const val STATUS_PATH = "capacityResult"
+
+        const val ARG_ENTRY = "renkan.capacity"
+        const val ARG_RUN = "renkan.capacityRun"
+        const val ARG_HEAP = "renkan.capacityHeap"
+        const val ARG_SEED = "renkan.capacitySeed"
+        const val ARG_ALLOWANCE = "renkan.capacityMergeAllowanceMiB"
+        const val ARG_COLD_FROM = "renkan.capacityColdFrom"
+        const val ARG_KEEP = "renkan.capacityKeep"
+
+        /** The same seed for every run, so that two runs differ only in their heap and their repetition. */
+        const val SEED = 20_240_101L
+    }
+}

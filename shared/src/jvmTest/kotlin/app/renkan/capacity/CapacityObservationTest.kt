@@ -1,0 +1,162 @@
+package app.renkan.capacity
+
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit.SECONDS
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+
+class CapacityObservationTest {
+    @Test
+    fun observationsCrossingAPhaseStayOnlyInOverallPeak() {
+        val dir = Files.createTempDirectory("capacity-observations")
+        val entered = CountDownLatch(2)
+        val release = CountDownLatch(1)
+        val observed = CountDownLatch(2)
+        val probe = object : Probe {
+            override val platform = "test"
+            private fun observe(): Long {
+                entered.countDown()
+                check(release.await(5, SECONDS))
+                observed.countDown()
+                return 123L
+            }
+            private val sampled = java.util.concurrent.atomic.AtomicBoolean()
+            private val paged = java.util.concurrent.atomic.AtomicBoolean()
+            override fun sample() = MemorySample(if (sampled.compareAndSet(false, true)) observe() else 0L)
+            override fun pages() = if (paged.compareAndSet(false, true)) observe() else 0L
+        }
+        val sampler = Sampler(probe, dir.resolve("library.db"), dir)
+        try {
+            sampler.at("before")
+            sampler.start()
+            assertTrue(entered.await(5, SECONDS))
+            sampler.at("after")
+            release.countDown()
+            assertTrue(observed.await(5, SECONDS))
+            sampler.stop()
+            assertEquals(123L, sampler.peaks().getValue("all").javaBytes)
+            assertEquals(123L, sampler.peaks().getValue("all").pssOrRssBytes)
+            assertEquals(0L, sampler.peaks()["after"]?.javaBytes ?: 0L)
+            assertEquals(0L, sampler.peaks()["after"]?.pssOrRssBytes ?: 0L)
+        } finally {
+            release.countDown()
+            sampler.stop()
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun concurrentDesktopRunnerRefusesAndLockCanBeReacquired() {
+        DesktopRunLock.acquire().use {
+            val failure = assertFailsWith<IllegalStateException> { DesktopRunLock.acquire() }
+            assertTrue(failure.message.orEmpty().contains("Another desktop capacity runner"))
+        }
+        DesktopRunLock.acquire().use { }
+    }
+
+    @Test
+    fun aRefusedRunnerInTheSameProcessLeavesTheLockHeldForOtherProcesses() {
+        DesktopRunLock.acquire().use {
+            assertFailsWith<IllegalStateException> { DesktopRunLock.acquire() }
+            assertEquals("BLOCKED", lockFromAnotherProcess())
+        }
+        assertEquals("ACQUIRED", lockFromAnotherProcess())
+    }
+
+    private fun lockFromAnotherProcess(): String {
+        val dir = Files.createTempDirectory("capacity-lock-probe")
+        try {
+            val source = dir.resolve("LockProbe.java")
+            Files.writeString(
+                source,
+                """
+                import java.nio.channels.FileChannel;
+                import java.nio.file.*;
+                public class LockProbe {
+                    public static void main(String[] args) throws Exception {
+                        try (FileChannel c = FileChannel.open(Path.of(args[0]), StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+                            var lock = c.tryLock();
+                            System.out.print(lock == null ? "BLOCKED" : "ACQUIRED");
+                        }
+                    }
+                }
+                """.trimIndent(),
+            )
+            val java = Path.of(System.getProperty("java.home"), "bin", "java").toString()
+            val process = ProcessBuilder(java, source.toString(), DesktopRunLock.path.toString())
+                .redirectErrorStream(true)
+                .start()
+            try {
+                assertTrue(process.waitFor(60, SECONDS), "lock probe did not finish")
+                return process.inputStream.readAllBytes().decodeToString().trim()
+            } finally {
+                process.destroyForcibly()
+            }
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun residentProbeTimesOutBeforeReadingAndClosesStreams() {
+        if (System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true)) return
+        var waited = false
+        var destroyed = false
+        var closed = 0
+        val input = object : java.io.InputStream() {
+            override fun read(): Int = error("read before process exit")
+            override fun close() { closed++ }
+        }
+        val output = object : java.io.OutputStream() {
+            override fun write(value: Int) = Unit
+            override fun close() { closed++ }
+        }
+        val process = object : Process() {
+            override fun getInputStream() = input
+            override fun getErrorStream() = input
+            override fun getOutputStream() = output
+            override fun waitFor(): Int = error("unbounded wait")
+            override fun waitFor(timeout: Long, unit: java.util.concurrent.TimeUnit): Boolean { waited = true; return false }
+            override fun exitValue(): Int = throw IllegalThreadStateException()
+            override fun destroy() { destroyed = true }
+            override fun destroyForcibly(): Process { destroyed = true; return this }
+            override fun isAlive() = true
+        }
+        assertEquals(null, DesktopProbe { process }.pages())
+        assertTrue(waited)
+        assertTrue(destroyed)
+        assertEquals(3, closed)
+    }
+
+    @Test
+    fun failedBeginDoesNotSignalAWrite() {
+        val driver = TimingDriver()
+        var signalled = false
+        driver.onWriteBegun = { signalled = true }
+        driver.open(":memory:").use { db ->
+            db.prepare("BEGIN").use { it.step() }
+            assertFailsWith<Exception> { db.prepare("BEGIN IMMEDIATE").use { it.step() } }
+            assertEquals(0, driver.writeCount)
+            assertFalse(signalled)
+        }
+    }
+
+    @Test
+    fun aConstraintFailureUnderTheCapIsNotFullDisk() {
+        val driver = TimingDriver()
+        driver.capPagesAfterFirstSeriesInsert = true
+        driver.open(":memory:").use { db ->
+            db.prepare("CREATE TABLE series (id INTEGER PRIMARY KEY)").use { it.step() }
+            db.prepare("INSERT INTO series VALUES (1)").use { it.step() }
+            db.prepare("BEGIN IMMEDIATE").use { it.step() }
+            assertFailsWith<Exception> { db.prepare("INSERT INTO series VALUES (1)").use { it.step() } }
+            assertTrue(driver.capApplied)
+            assertFalse(driver.pageCapReached)
+        }
+    }
+}

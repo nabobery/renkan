@@ -1,0 +1,351 @@
+#!/usr/bin/env python3
+"""Checks the summariser's ledgers, its gates and its separation of the platforms."""
+
+import io
+import json
+import os
+import sys
+import tempfile
+import unittest
+from contextlib import redirect_stdout
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+import summarize
+
+MIB = 1024 * 1024
+
+RESTORE_TIMINGS = {
+    "importWrite": 900,
+    "competingSave": 120,
+    "postCommitPublication": 200,
+    "firstListing": 1000,
+    "bookmarkRelist": 400,
+    "rescan": 800,
+    "reopen": 1200,
+    "integrityCheck": 60,
+    "foreignKeyCheck": 20,
+}
+
+MERGE_TIMINGS = {
+    "importWrite": 900,
+    "firstListing": 1000,
+    "mixedRescan": 900,
+    "localOnlyRescan": 300,
+    "controlSetup": 200,
+    "localChapters": 500,
+    "reopen": 1200,
+    "integrityCheck": 60,
+    "foreignKeyCheck": 20,
+}
+
+COLD_TIMINGS = {"reopen": 1200, "integrityCheck": 60, "foreignKeyCheck": 20}
+
+
+def timings_for(scenario, first_listing, drop=()):
+    """What the scenario records, with [first_listing] and without the figures in [drop]."""
+    if scenario.lower() in ("merge", "mergemeasured"):
+        timings = dict(MERGE_TIMINGS)
+    elif scenario == "cold":
+        timings = dict(COLD_TIMINGS)
+    else:
+        timings = dict(RESTORE_TIMINGS)
+    if first_listing is not None and "firstListing" in timings:
+        timings["firstListing"] = first_listing
+    for name in drop:
+        timings.pop(name, None)
+    return timings
+
+
+def result(
+    platform,
+    scenario,
+    run,
+    first_listing,
+    java_peak,
+    ballast,
+    native=None,
+    heap=512,
+    chapters=1000,
+    outcome=None,
+    passed=True,
+    checks=None,
+    drop=(),
+):
+    peak = {"javaPeak": java_peak, "ballastBytes": ballast, "pssOrRssPeak": java_peak + MIB}
+    if native is not None:
+        peak["nativePeak"] = native
+    return {
+        "platform": platform,
+        "heapClassMiB": heap,
+        "maxMemory": 512 * MIB,
+        "productionAvailableBytes": 298 * MIB,
+        "availableBytes": 298 * MIB,
+        "mergeAllowanceBytes": 64 * MIB,
+        "usesProductionAccounting": scenario.lower() != "mergemeasured",
+        "admitted": (outcome or "imported") in ("imported", "merged"),
+        "ballastBytes": ballast,
+        "memoryClassMiB": 256,
+        "largeMemoryClassMiB": 512,
+        "scenario": scenario,
+        "shape": "uniform",
+        "chapters": chapters,
+        "seed": 1,
+        "run": run,
+        "outcome": outcome or ("merged" if scenario.startswith("merge") else "imported"),
+        "passed": passed,
+        "reason": None if passed else "it failed",
+        "timings": timings_for(scenario, first_listing, drop),
+        "memory": {"all": peak},
+        "disk": {"db": MIB, "journal": 0, "wal": 0, "staging": 0, "dbPlusJournal": MIB},
+        "initialDbBytes": 0,
+        "freeBytesDb": 4096 * MIB,
+        "freeBytesStaging": 4096 * MIB,
+        "diskGate": {"freeBytes": 4096 * MIB, "neededBytes": MIB, "passed": True},
+        "restoreUsage": [],
+        "mergeUsage": [],
+        "expected": {},
+        "found": {},
+        "checks": checks if checks is not None else {"importWrite": True, "integrity": True},
+    }
+
+
+COLD_REFUSAL_REASON = "its setup restore was refused by the preview limits, as expected"
+
+
+def runner_line(scenario, run, outcome, passed, reason, platform="desktop", heap=512, chapters=1000):
+    """A line a runner writes itself, in the shape the emulator script and the desktop runner both write."""
+    return {
+        "platform": platform,
+        "heapClassMiB": heap,
+        "maxMemory": 0,
+        "productionAvailableBytes": 0,
+        "availableBytes": 0,
+        "mergeAllowanceBytes": 0,
+        "usesProductionAccounting": scenario.lower() != "mergemeasured",
+        "admitted": False,
+        "ballastBytes": 0,
+        "memoryClassMiB": None,
+        "largeMemoryClassMiB": None,
+        "scenario": scenario,
+        "shape": "uniform",
+        "chapters": chapters,
+        "seed": 0,
+        "run": run,
+        "outcome": outcome,
+        "passed": passed,
+        "reason": reason,
+        "timings": {},
+        "memory": {},
+        "disk": {},
+        "freeBytesDb": 0,
+        "freeBytesStaging": 0,
+        "diskGate": {"freeBytes": 0, "neededBytes": 0, "passed": False},
+        "restoreUsage": [],
+        "mergeUsage": [],
+        "expected": {},
+        "found": {},
+        "checks": {},
+    }
+
+
+FIXTURE = [
+    result("desktop", "restore", run, 3000 if run == 5 else 1000, 400 * MIB, 100 * MIB)
+    for run in range(1, 6)
+] + [result("android", "merge", 1, 1500, 200 * MIB, 0, native=48 * MIB, heap=256)]
+
+
+def gates_of(lines):
+    """The gates of the one group that [lines] hold."""
+    rows = summarize.rows_for(lines)
+    assert len(rows) == 1, rows
+    return rows[0]["gates"]
+
+
+class SummarizeTest(unittest.TestCase):
+
+    def test_historical_publication_key_keeps_its_values_and_gate(self):
+        line = result("desktop", "restore", 1, 1000, 100 * MIB, 0)
+        line["timings"]["competingListing"] = line["timings"].pop("postCommitPublication")
+        row = summarize.rows_for([line])[0]
+        self.assertEqual((200, 200), row["timings"]["postCommitPublication"])
+        self.assertTrue(row["gates"]["postCommitPublication"])
+
+    def test_one_smaller_actual_heap_disqualifies_the_group(self):
+        lines = [dict(FIXTURE[0], maxMemory=256 * MIB), FIXTURE[1]]
+        self.assertIsNone(gates_of(lines)["javaHeadroom"])
+
+    def lines(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as stream:
+            for line in FIXTURE:
+                stream.write(json.dumps(line) + "\n")
+            path = stream.name
+        try:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                summarize.main([path])
+            return out.getvalue().splitlines()
+        finally:
+            os.unlink(path)
+
+    def sections(self):
+        """The lines of each platform's own section, which never holds another platform's runs."""
+        sections = {}
+        current = None
+        for line in self.lines():
+            if line.startswith("## "):
+                current = line[3:].strip()
+                sections[current] = []
+            elif current is not None:
+                sections[current].append(line)
+        return sections
+
+    def header(self, section, column):
+        return next(index for index, line in enumerate(section) if f"| {column} |" in line)
+
+    def cells(self, section, header, prefix):
+        names = [name.strip() for name in section[header].strip("|").split("|")]
+        row = next(line for line in section[header:] if line.startswith(prefix))
+        return dict(zip(names, [cell.strip() for cell in row.strip("|").split("|")]))
+
+    def test_each_platform_gets_its_own_section(self):
+        sections = self.sections()
+        self.assertEqual(["android", "desktop"], sorted(sections))
+        self.assertEqual(3, len([line for line in sections["desktop"] if line.startswith("| 512 | 1000 |")]))
+        self.assertEqual(3, len([line for line in sections["android"] if line.startswith("| 256 | 1000 |")]))
+        self.assertEqual([], [line for line in sections["android"] if line.startswith("| 512 |")])
+
+    def test_a_group_counts_its_runs_and_what_they_ended_as(self):
+        desktop = self.sections()["desktop"]
+        runs = self.cells(desktop, self.header(desktop, "runs"), "| 512 | 1000 | restore |")
+        self.assertEqual("5", runs["runs"])
+        self.assertEqual("5", runs["passed"])
+        self.assertEqual("imported x5", runs["outcomes"])
+
+    def test_a_timing_shows_its_median_and_its_worst(self):
+        desktop = self.sections()["desktop"]
+        metrics = self.cells(desktop, self.header(desktop, "importWrite ms"), "| 512 | 1000 | restore |")
+        self.assertEqual("1000 / 3000", metrics["firstListing ms"])
+        self.assertEqual("900", metrics["importWrite ms"])
+
+    def test_a_gate_holds_only_when_every_run_holds_it(self):
+        desktop = self.sections()["desktop"]
+        gates = self.cells(desktop, self.header(desktop, "transaction"), "| 512 | 1000 | restore |")
+        self.assertEqual("pass", gates["transaction"])
+        self.assertEqual("fail", gates["firstListing"], "one run over the limit fails the gate")
+        self.assertEqual("pass", gates["javaHeadroom"])
+        self.assertEqual("pass", gates["freeSpace"])
+        self.assertEqual("pass", gates["passingRuns"])
+        self.assertEqual("pass", gates["noFailures"])
+
+    def test_the_java_headroom_is_measured_above_the_ballast(self):
+        desktop = self.sections()["desktop"]
+        metrics = self.cells(desktop, self.header(desktop, "importWrite ms"), "| 512 | 1000 | restore |")
+        # 400 MiB of peak less 100 MiB of ballast.
+        self.assertEqual("300.0", metrics["Java - ballast MiB"])
+
+    def test_a_device_figure_carries_the_native_heap(self):
+        android = self.sections()["android"]
+        metrics = self.cells(android, self.header(android, "importWrite ms"), "| 256 | 1000 | merge |")
+        self.assertEqual("48.0", metrics["native MiB"])
+        self.assertEqual("merged x1", self.cells(android, self.header(android, "runs"), "| 256 | 1000 | merge |")["outcomes"])
+
+    def test_a_class_above_the_heap_is_not_gated(self):
+        lines = [dict(FIXTURE[-1], heapClassMiB=1024)]
+        rows = summarize.rows_for(lines)
+        self.assertIsNone(rows[0]["gates"]["javaHeadroom"])
+
+    def test_a_result_it_cannot_read_names_the_line(self):
+        with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as stream:
+            stream.write("{}\n\nnot a result\n")
+            path = stream.name
+        try:
+            with self.assertRaises(SystemExit) as failed:
+                summarize.main([path])
+            self.assertIn(path, str(failed.exception))
+        finally:
+            os.unlink(path)
+
+    def test_a_killed_run_fails_the_gates(self):
+        killed = result(
+            "desktop", "restore", 6, 1000, 400 * MIB, 100 * MIB,
+            outcome="processEnded", passed=False, checks={"importWrite": False},
+        )
+        gates = gates_of(FIXTURE[:5] + [killed])
+        self.assertFalse(gates["noFailures"], "a killed run leaves the group clean")
+        self.assertFalse(gates["passingRuns"], "a group with a killed run passed")
+
+    def test_a_group_without_a_failure_holds_the_no_failure_gate(self):
+        self.assertTrue(gates_of(FIXTURE[:5])["noFailures"])
+
+    def test_a_missing_figure_fails_the_gate_it_feeds(self):
+        without = [result("desktop", "restore", run, 1000, 400 * MIB, 100 * MIB, drop=("firstListing",)) for run in range(1, 6)]
+        gates = gates_of(without)
+        self.assertFalse(gates["firstListing"], "a gate held although no run measured its figure")
+        self.assertTrue(gates["transaction"], "the figures that were measured keep their gates")
+
+    def test_a_figure_a_scenario_does_not_measure_is_not_gated(self):
+        cold = [result("desktop", "cold", run, None, 300 * MIB, 100 * MIB) for run in range(1, 6)]
+        gates = gates_of(cold)
+        self.assertIsNone(gates["transaction"], "a cold open was gated on a transaction it never has")
+        self.assertIsNone(gates["firstListing"])
+        self.assertTrue(gates["coldStart"])
+
+    def test_a_repeated_run_index_counts_once(self):
+        runs = [result("desktop", "restore", run, 1000, 400 * MIB, 100 * MIB) for run in (1, 2, 3, 4, 4)]
+        self.assertFalse(gates_of(runs)["passingRuns"], "a repeated run counted as two")
+        five = [result("desktop", "restore", run, 1000, 400 * MIB, 100 * MIB) for run in (1, 2, 3, 4, 5)]
+        self.assertTrue(gates_of(five)["passingRuns"])
+
+    def test_the_native_headroom_is_undefined_until_a_budget_is_set(self):
+        desktop = self.sections()["desktop"]
+        gates = self.cells(desktop, self.header(desktop, "transaction"), "| 512 | 1000 | restore |")
+        self.assertEqual("undefined", gates["nativeHeadroom"], "native headroom claims a verdict without a budget")
+        android = self.sections()["android"]
+        self.assertEqual("undefined", self.cells(android, self.header(android, "transaction"), "| 256 | 1000 | merge |")["nativeHeadroom"])
+
+    def test_a_measured_merge_that_missed_a_figure_fails_its_gate(self):
+        # The scenario is named as CapacityResult.toJsonLine writes it, which is lowercase.
+        without = [
+            result("desktop", "mergemeasured", run, 1000, 400 * MIB, 100 * MIB, drop=("firstListing",))
+            for run in range(1, 6)
+        ]
+        gates = gates_of(without)
+        self.assertFalse(gates["firstListing"], "a measured merge held its first listing gate without measuring one")
+        self.assertTrue(gates["transaction"], "the figures that were measured keep their gates")
+
+    def test_an_unknown_scenario_is_an_error(self):
+        with self.assertRaises(SystemExit) as failed:
+            gates_of([runner_line("mystery", 1, "imported", True, None)])
+        self.assertIn("mystery", str(failed.exception))
+
+    def test_a_desktop_failed_line_counts_against_the_no_failure_gate(self):
+        killed = runner_line("restore", 6, "processEnded", False, "it exited with 1 and printed no result")
+        gates = gates_of(FIXTURE[:5] + [killed])
+        self.assertFalse(gates["noFailures"], "a killed desktop run left the group clean")
+        self.assertFalse(gates["passingRuns"], "a group with a killed desktop run passed")
+        self.assertTrue(gates_of(FIXTURE[:5])["noFailures"])
+
+    def test_a_desktop_setup_failure_counts_against_the_no_failure_gate(self):
+        failed = runner_line("cold", 1, "setupFailed", False, "its setup restore did not import the file")
+        self.assertFalse(gates_of([failed])["noFailures"], "a cold run whose setup failed left the group clean")
+
+    def test_a_cold_group_refused_by_the_preview_limits_passes_without_timings(self):
+        refused = [runner_line("cold", run, "refusedByPreviewLimits", True, COLD_REFUSAL_REASON) for run in range(1, 6)]
+        gates = gates_of(refused)
+        self.assertIsNone(gates["transaction"], "a cold open refused before the write was gated on one")
+        self.assertIsNone(gates["coldStart"], "a cold open that never happened was gated on its speed")
+        self.assertIsNone(gates["freeSpace"], "a run that wrote nothing was gated on free space")
+        self.assertTrue(gates["passingRuns"], "a group of expected refusals did not pass")
+        self.assertTrue(gates["noFailures"], "a group of expected refusals recorded a failure")
+
+    def test_a_merge_group_refused_for_room_is_not_gated_on_a_write_it_never_made(self):
+        refused = [runner_line("merge", run, "refusedNoMergeRoom", True, "no room") for run in range(1, 6)]
+        gates = gates_of(refused)
+        self.assertIsNone(gates["transaction"], "a merge refused before the write was gated on one")
+        self.assertIsNone(gates["coldStart"], "a merge that never reopened was gated on its speed")
+        self.assertTrue(gates["passingRuns"], "a group of expected refusals did not pass")
+
+
+if __name__ == "__main__":
+    unittest.main()
