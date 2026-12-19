@@ -11,6 +11,7 @@ import app.renkan.library.storage.ClaimedPlace
 import app.renkan.library.storage.ManifestRevision
 import app.renkan.library.storage.ManifestRevisionId
 import app.renkan.library.storage.PageAnchor
+import app.renkan.library.storage.PageFailure
 import app.renkan.library.storage.PageId
 import app.renkan.library.storage.PageOrientation
 import app.renkan.library.storage.PageReference
@@ -65,9 +66,10 @@ class ClaimedPlaceSessionTest {
         directory.toFile().deleteRecursively()
     }
 
-    private fun page(index: Int) = PageReference(PageId("p$index"), index, "$index.png", index, "%064x".format(index), null, PageSize(800, 1200, 1000))
+    private fun page(index: Int, failure: PageFailure? = null) =
+        PageReference(PageId("p$index"), index, "$index.png", index, "%064x".format(index), failure, PageSize(800, 1200, 1000))
 
-    private fun revision() = ManifestRevision(revisionId, chapterId, 1, chapter, null)
+    private fun revision(pages: List<PageReference> = chapter) = ManifestRevision(revisionId, chapterId, 1, pages, null)
 
     private fun resources() = ReaderResources(
         ReaderLimits(decoders = 2, inputBytes = 1L shl 20, pageInMemoryBytes = 1L shl 20, tileBytes = 64L shl 20, tileBytesTarget = 1L shl 20),
@@ -132,6 +134,7 @@ class ClaimedPlaceSessionTest {
     }
 
     private fun session(
+        pages: List<PageReference> = chapter,
         start: PageAnchor? = null,
         atEnd: Boolean = false,
         claimedPlace: ClaimedPlace? = claimed,
@@ -139,6 +142,7 @@ class ClaimedPlaceSessionTest {
         saves: Saves = Saves(),
         mode: ReadingMode = ReadingMode.Continuous,
         direction: ReadingDirection = ReadingDirection.TopToBottom,
+        fromSource: Boolean = false,
         imaging: PageImaging = FakeImaging(),
         chapterPages: ChapterPages = FakePages(),
     ) = ReaderSession(
@@ -149,8 +153,8 @@ class ClaimedPlaceSessionTest {
         scope = scope,
         load = {
             LoadedChapter(
-                chapterId, 3, revision(), start, chapterPages,
-                mode = mode, direction = direction, atEnd = atEnd, claimedPlace = claimedPlace,
+                chapterId, 3, revision(pages), start, chapterPages,
+                mode = mode, direction = direction, atEnd = atEnd, fromSource = fromSource, claimedPlace = claimedPlace,
             )
         },
         save = saves::save,
@@ -169,6 +173,23 @@ class ClaimedPlaceSessionTest {
     /** Waits [millis] for the view to jump, and returns whether it did. Only a negative assertion waits like this. */
     private suspend fun ReaderSession.awaitsJump(millis: Long = 1_000): Boolean =
         withTimeoutOrNull(millis) { view.first { it.jumped() } } != null
+
+    /** Draws the frames the view shows until [done] holds, and returns whether it did within [millis]. */
+    private suspend fun ReaderSession.drawFramesUntil(millis: Long = 5_000, done: () -> Boolean): Boolean =
+        withTimeoutOrNull(millis) {
+            while (!done()) {
+                (view.value as? ReaderView.Showing)?.let { drawn(it.frame) }
+                delay(5)
+            }
+            true
+        } ?: false
+
+    /** Whether the view on show offers the read mark now. */
+    private fun ReaderSession.offersReadMark(): Boolean = (view.value as? ReaderView.Showing)?.offersReadMark == true
+
+    /** Waits until each page on show is drawn, or says why it can't be. */
+    private suspend fun ReaderSession.onShowDrawn(): ReaderView.Showing =
+        showing { shown -> shown.pages.all { it.failure != null || it.tiles.isNotEmpty() } }
 
     @Test
     fun openingOffersThePageTheOtherAppStoppedOnWithoutSaving() = runBlocking {
@@ -297,9 +318,9 @@ class ClaimedPlaceSessionTest {
             session.showing { it.claimedPage == 12 }
 
             session.goToClaimedPlace()
-            val refused = session.showing { it.notice == CHANGED }
+            val refused = session.showing { it.notice == CLAIMED_CHANGED }
 
-            assertEquals(CHANGED, refused.notice)
+            assertEquals(CLAIMED_CHANGED, refused.notice)
             assertNull(refused.claimedPage, "The offer still shows after it was refused.")
             assertEquals(listOf(1), refused.numbers, "The view moved although the place was refused.")
             assertTrue(!session.awaitsJump(300), "The view jumped to a place the library no longer holds.")
@@ -424,7 +445,285 @@ class ClaimedPlaceSessionTest {
         assertEquals(emptyList(), saves.updates)
     }
 
+    @Test
+    fun theFirstForwardTurnAtTheLastSpreadAfterTheJumpDoesNotArriveButTheNextOneDoes() = runBlocking {
+        // Page 6, the last page but one, is the one shown beside page 7 on the chapter's last spread.
+        val saves = Saves()
+        val session = session(
+            pages = (0 until 7).map { page(it) },
+            claimedPlace = ClaimedPlace(revisionId, 3, 5),
+            saves = saves,
+            mode = ReadingMode.TwoPages,
+            direction = ReadingDirection.RightToLeft,
+        )
+        try {
+            session.setViewport(1200, 900)
+            session.showing { it.claimedPage == 6 }
+            session.goToClaimedPlace()
+            val jumped = session.showing { it.pages.size == 2 && it.pages.first().number == 6 }
+            assertEquals(listOf(6, 7), jumped.numbers, "The jump does not show the chapter's last spread.")
+            assertNull(jumped.claimedPage)
+            session.onShowDrawn()
+
+            assertEquals(PageTurn.None, session.turn(forward = true), "A forward turn at the end after the jump arrives there.")
+            assertTrue(!session.drawFramesUntil(1_500) { saves.completions > 0 }, "The first forward turn after the jump completed the chapter.")
+            assertEquals(0, saves.completions, "A save carried the chapter as completed.")
+
+            assertEquals(PageTurn.Arrived, session.turn(forward = true), "The person's own forward turn at the end does not arrive.")
+            assertTrue(session.drawFramesUntil(20_000) { saves.completions > 0 }, "Arriving at the end did not complete the chapter.")
+            assertEquals(PageAnchor(PageId("p5"), 0.0), saves.updates.first { it.completed }.position.anchor, "The completed place is not the page the jump showed.")
+            assertEquals(PageTurn.PastEnd, session.turn(forward = true))
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun theFirstForwardScrollAtTheEndOfTheColumnAfterTheJumpDoesNotArriveButTheNextOneDoes() = runBlocking {
+        // Six pages 1,800 pixels tall: a view 3,600 pixels high stopped at page 5's top shows the last two pages.
+        val saves = Saves()
+        val session = session(pages = (0 until 6).map { page(it) }, claimedPlace = ClaimedPlace(revisionId, 3, 4), saves = saves)
+        try {
+            session.setViewport(1200, 3600)
+            session.showing { it.claimedPage == 5 }
+            session.goToClaimedPlace()
+            val jumped = session.showing { it.pages.first().number == 5 && it.pages.first().top == 0f }
+            assertEquals(listOf(5, 6), jumped.numbers, "The jump does not show the column's last pages.")
+            session.onShowDrawn()
+
+            assertEquals(0f, session.scrollBy(40f))
+            assertTrue(!session.drawFramesUntil(1_500) { saves.completions > 0 }, "The first forward scroll at the end after the jump completed the chapter.")
+            assertEquals(0, saves.completions, "A save carried the chapter as completed.")
+
+            assertEquals(0f, session.scrollBy(40f))
+            assertTrue(session.drawFramesUntil(20_000) { saves.completions > 0 }, "The person's own forward scroll at the end did not complete the chapter.")
+            assertEquals(PageId("p4"), saves.updates.first { it.completed }.position.anchor.pageId, "The completed place is not the page the jump showed.")
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun aSourceChapterOffersNoReadMarkAfterTheFirstForwardScrollAtTheEndAfterTheJump() = runBlocking {
+        // A page that cannot be shown keeps the chapter from completing, so only an arrival offers the read mark.
+        val saves = Saves()
+        val session = session(
+            pages = listOf(page(0, failure = PageFailure.DamagedImage)) + (1 until 6).map { page(it) },
+            claimedPlace = ClaimedPlace(revisionId, 3, 4),
+            saves = saves,
+            fromSource = true,
+        )
+        try {
+            session.setViewport(1200, 3600)
+            session.showing { it.claimedPage == 5 }
+            session.goToClaimedPlace()
+            session.showing { it.pages.first().number == 5 && it.pages.first().top == 0f }
+
+            assertEquals(0f, session.scrollBy(40f))
+            assertTrue(!session.drawFramesUntil(2_000) { session.offersReadMark() }, "The first forward scroll at the end after the jump arrived there.")
+            assertEquals(0, saves.completions, "A save carried the chapter as completed.")
+
+            assertEquals(0f, session.scrollBy(40f))
+            assertTrue(session.drawFramesUntil(10_000) { session.offersReadMark() }, "The person's own forward scroll at the end did not offer the read mark.")
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun closingStraightAfterTheJumpToTheLastSpreadSavesNothing() = runBlocking {
+        val saves = Saves()
+        val session = session(
+            pages = (0 until 7).map { page(it) },
+            claimedPlace = ClaimedPlace(revisionId, 3, 5),
+            saves = saves,
+            mode = ReadingMode.TwoPages,
+            direction = ReadingDirection.RightToLeft,
+        )
+        session.setViewport(1200, 900)
+        session.showing { it.claimedPage == 6 }
+        session.goToClaimedPlace()
+        assertEquals(listOf(6, 7), session.showing { it.pages.size == 2 && it.pages.first().number == 6 }.numbers)
+
+        session.settle()
+        session.close()
+
+        assertEquals(0, saves.attempts.get(), "An unmoved jump to the last spread was saved on close.")
+        assertEquals(emptyList(), saves.updates)
+    }
+
+    @Test
+    fun closingStraightAfterTheJumpToTheEndOfTheColumnSavesNothing() = runBlocking {
+        val saves = Saves()
+        val session = session(pages = (0 until 6).map { page(it) }, claimedPlace = ClaimedPlace(revisionId, 3, 4), saves = saves)
+        session.setViewport(1200, 3600)
+        session.showing { it.claimedPage == 5 }
+        session.goToClaimedPlace()
+        session.showing { it.pages.first().number == 5 && it.pages.first().top == 0f }
+
+        session.settle()
+        session.close()
+
+        assertEquals(0, saves.attempts.get(), "An unmoved jump to the column's end was saved on close.")
+        assertEquals(emptyList(), saves.updates)
+    }
+
+    @Test
+    fun aResetWhileThePlaceIsCheckedDropsTheJumpAndKeepsTheResetNotice() = runBlocking {
+        val barrier = CompletableDeferred<Unit>()
+        val rechecked = CompletableDeferred<Unit>()
+        val saves = Saves()
+        val session = session(
+            saves = saves,
+            recheck = {
+                barrier.await()
+                rechecked.complete(Unit)
+                claimed
+            },
+        )
+        try {
+            session.setViewport(1200, 900)
+            session.showing { it.claimedPage == 12 }
+            session.goToClaimedPlace()
+            session.showing { it.claimedPage == null }
+
+            session.markReset(4)
+            session.showing { it.notice == RESET }
+            barrier.complete(Unit)
+            withTimeout(5_000) { rechecked.await() }
+
+            assertTrue(!session.awaitsJump(), "The view jumped although the library started the reading over.")
+            val stayed = session.showing()
+            assertEquals(RESET, stayed.notice, "The reset notice was replaced.")
+            assertEquals(listOf(1), stayed.numbers, "The view moved although saving had stopped.")
+            assertNull(stayed.claimedPage)
+        } finally {
+            session.close()
+        }
+        assertEquals(0, saves.attempts.get(), "The dropped jump saved something.")
+    }
+
+    @Test
+    fun aChangedChapterWhileThePlaceIsCheckedDropsTheJumpAndKeepsTheChangedNotice() = runBlocking {
+        val barrier = CompletableDeferred<Unit>()
+        val rechecked = CompletableDeferred<Unit>()
+        val saves = Saves()
+        val session = session(
+            saves = saves,
+            recheck = {
+                barrier.await()
+                rechecked.complete(Unit)
+                claimed
+            },
+        )
+        try {
+            session.setViewport(1200, 900)
+            session.showing { it.claimedPage == 12 }
+            session.goToClaimedPlace()
+            session.showing { it.claimedPage == null }
+
+            session.markChanged()
+            session.showing { it.notice == CHANGED }
+            barrier.complete(Unit)
+            withTimeout(5_000) { rechecked.await() }
+
+            assertTrue(!session.awaitsJump(), "The view jumped although saving had stopped.")
+            val stayed = session.showing()
+            assertEquals(CHANGED, stayed.notice, "The changed notice was replaced.")
+            assertEquals(listOf(1), stayed.numbers, "The view moved although saving had stopped.")
+            assertNull(stayed.claimedPage)
+        } finally {
+            session.close()
+        }
+        assertEquals(0, saves.attempts.get(), "The dropped jump saved something.")
+    }
+
+    @Test
+    fun aLayoutChangeThatSavesWithdrawsTheOffer() = runBlocking {
+        val calls = AtomicInteger()
+        val saves = Saves()
+        val session = session(saves = saves, recheck = { calls.incrementAndGet(); claimed })
+        try {
+            session.setViewport(1200, 900)
+            session.showing { it.claimedPage == 12 }
+
+            session.setLayout(ReadingMode.SinglePage, ReadingDirection.RightToLeft)
+            val relaid = session.showing { it.mode == ReadingMode.SinglePage }
+            saves.awaitUpdates(1)
+
+            assertNull(relaid.claimedPage, "The offer still shows after the layout change saved a place.")
+            session.goToClaimedPlace()
+            assertTrue(!session.awaitsJump(), "The view jumped to a withdrawn place.")
+            assertEquals(0, calls.get(), "The library was asked about a withdrawn place.")
+        } finally {
+            session.close()
+        }
+        assertEquals(1, saves.attempts.get(), "The layout change did not save the one place it showed.")
+    }
+
+    @Test
+    fun aLayoutChangeThatSavesDropsAJumpStillBeingChecked() = runBlocking {
+        val barrier = CompletableDeferred<Unit>()
+        val rechecked = CompletableDeferred<Unit>()
+        val calls = AtomicInteger()
+        val saves = Saves()
+        val session = session(
+            saves = saves,
+            recheck = {
+                calls.incrementAndGet()
+                barrier.await()
+                rechecked.complete(Unit)
+                claimed
+            },
+        )
+        try {
+            session.setViewport(1200, 900)
+            session.showing { it.claimedPage == 12 }
+            session.goToClaimedPlace()
+            session.showing { it.claimedPage == null }
+
+            session.setLayout(ReadingMode.SinglePage, ReadingDirection.RightToLeft)
+            session.showing { it.mode == ReadingMode.SinglePage }
+            saves.awaitUpdates(1)
+            barrier.complete(Unit)
+            withTimeout(5_000) { rechecked.await() }
+
+            assertTrue(!session.awaitsJump(), "The view jumped although the layout change saved a place meanwhile.")
+            val stayed = session.showing { it.mode == ReadingMode.SinglePage }
+            assertEquals(listOf(1), stayed.numbers, "The view moved although the jump was dropped.")
+        } finally {
+            session.close()
+        }
+        assertEquals(1, calls.get())
+        assertEquals(1, saves.attempts.get(), "The dropped jump saved another place.")
+        assertTrue(saves.updates.none { it.completed }, "The dropped jump completed the chapter.")
+    }
+
+    @Test
+    fun aPlaceThatCannotBeCheckedSaysSoAndTheViewStays() = runBlocking {
+        val saves = Saves()
+        val session = session(saves = saves, recheck = { throw IllegalStateException("The library is busy.") })
+        try {
+            session.setViewport(1200, 900)
+            session.showing { it.claimedPage == 12 }
+
+            session.goToClaimedPlace()
+            val refused = session.showing { it.notice != null }
+
+            assertEquals(CLAIMED_UNCHECKED, refused.notice)
+            assertNull(refused.claimedPage, "The offer still shows after it could not be checked.")
+            assertEquals(listOf(1), refused.numbers, "The view moved although the place could not be checked.")
+            assertTrue(!session.awaitsJump(300), "The view jumped to a place that could not be checked.")
+        } finally {
+            session.close()
+        }
+        assertEquals(0, saves.attempts.get(), "A place that could not be checked saved something.")
+    }
+
     private companion object {
-        const val CHANGED = "This chapter changed, so Renkan can't go to that page."
+        const val CLAIMED_CHANGED = "This chapter changed, so Renkan can't go to that page."
+        const val CLAIMED_UNCHECKED = "Renkan couldn't check that page, so the view stays here."
+        const val CHANGED = "This chapter changed in your library, so your place isn't saved. Go back and open it again."
+        const val RESET = "Your reading progress for this chapter was reset, so your place isn't saved. Go back and open it again."
     }
 }
