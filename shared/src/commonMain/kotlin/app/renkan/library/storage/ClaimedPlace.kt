@@ -57,3 +57,6 @@ fun ClaimedPlaceFacts.page(): Int? {
 }
 
 private fun translationOrNull(value: String?): String? = value?.takeUnless { it.isBlank() }
+
+/** The page, counted from 0, in revision [revisionId] of a chapter read in [generation]. */
+data class ClaimedPlace(val revisionId: ManifestRevisionId, val generation: Long, val page: Int)

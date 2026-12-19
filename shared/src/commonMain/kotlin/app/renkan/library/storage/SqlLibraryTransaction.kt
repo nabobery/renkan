@@ -24,6 +24,15 @@ internal fun SQLiteStatement.bindAll(vararg arguments: Any?) {
 
 internal fun SQLiteStatement.textOrNull(column: Int): String? = if (isNull(column)) null else getText(column)
 
+/** What the other app said about one chapter, as [SqlLibraryReader.claimedPlace] reads it. */
+private class StoredClaim(
+    val read: Boolean?,
+    val lastPage: Long?,
+    val translation: String?,
+    val generation: Long,
+    val formatCode: String,
+)
+
 internal open class SqlLibraryReader(private val connection: SQLiteConnection) : LibraryReader {
 
     private var active = true
@@ -135,6 +144,71 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
             )
         }.singleOrNull()?.let { it.copy(completed = isCompleted(chapterId, it.generation)) }
             ?: ReadingProgress(chapterId, 0, null, null, null, completed = isCompleted(chapterId, 0))
+
+    override fun claimedPlace(chapterId: ChapterId): ClaimedPlace? {
+        val claim = list(
+            """
+            SELECT i.read, i.last_page, i.translation, i.generation, k.format
+            FROM imported_chapter i JOIN imported_edition e ON e.edition_id = i.edition_id
+                JOIN import_collection k ON k.id = e.collection_id
+            WHERE i.chapter_id = ?
+            """,
+            chapterId.value,
+        ) {
+            StoredClaim(
+                read = if (it.isNull(0)) null else it.getLong(0) == 1L,
+                lastPage = if (it.isNull(1)) null else it.getLong(1),
+                translation = it.textOrNull(2),
+                generation = it.getLong(3),
+                formatCode = it.getText(4),
+            )
+        }.singleOrNull() ?: return null
+        val generation = readingProgress(chapterId).generation
+        val revisions = manifestRevisions(chapterId)
+        val match = claimedMatch(chapterId)
+        val facts = ClaimedPlaceFacts(
+            format = ImportFormat.entries.firstOrNull { format -> format.code == claim.formatCode },
+            storedPage = claim.lastPage,
+            claimedRead = claim.read,
+            claimActive = claim.generation == generation,
+            match = match,
+            importedTranslation = claim.translation,
+            linkedTranslation = if (match == ClaimedMatch.Source) sourceGroups(chapterId) else null,
+            revisions = revisions.map { it.revision },
+            pageCount = revisions.lastOrNull()?.pages?.size ?: 0,
+            readHere = readHere(chapterId),
+        )
+        val page = facts.page() ?: return null
+        return ClaimedPlace(revisions.last().id, generation, page)
+    }
+
+    /** Which chapter the claim is about: the source's chapter, the file chosen for it, or neither. */
+    private fun claimedMatch(chapterId: ChapterId): ClaimedMatch = when {
+        list(
+            """
+            SELECT 1 FROM remote_chapter c JOIN remote_edition e ON e.edition_id = c.edition_id
+            WHERE c.chapter_id = ? AND c.listed = 1
+            """,
+            chapterId.value,
+        ) { true }.isNotEmpty() -> ClaimedMatch.Source
+        list("SELECT 1 FROM local_file_binding WHERE chapter_id = ?", chapterId.value) { true }.isNotEmpty() -> ClaimedMatch.ChosenFile
+        else -> ClaimedMatch.None
+    }
+
+    /** The groups the source names for [chapterId], joined by ", ", or null when it names none. */
+    private fun sourceGroups(chapterId: ChapterId): String? =
+        list("SELECT name FROM remote_chapter_group WHERE chapter_id = ? ORDER BY position", chapterId.value) { it.getText(0) }
+            .joinToString(", ")
+            .ifEmpty { null }
+
+    /** Whether anything was ever read or saved for [chapterId] here, in any generation. */
+    private fun readHere(chapterId: ChapterId): Boolean =
+        list(
+            "SELECT 1 FROM reading_progress WHERE chapter_id = ? AND (page_id IS NOT NULL OR furthest_page_id IS NOT NULL)",
+            chapterId.value,
+        ) { true }.isNotEmpty() ||
+            list("SELECT 1 FROM chapter_completion WHERE chapter_id = ?", chapterId.value) { true }.isNotEmpty() ||
+            list("SELECT 1 FROM reading_history WHERE chapter_id = ?", chapterId.value) { true }.isNotEmpty()
 
     override fun categories(): List<CategoryRecord> =
         list("SELECT id, name, hidden FROM category ORDER BY rowid") {
