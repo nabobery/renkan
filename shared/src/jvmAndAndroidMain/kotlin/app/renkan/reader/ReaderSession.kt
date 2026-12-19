@@ -6,6 +6,7 @@ import app.renkan.library.index.ChapterPages
 import app.renkan.library.index.CheckedImage
 import app.renkan.library.index.PageReadException
 import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.ClaimedPlace
 import app.renkan.library.storage.LibraryStaleStateException
 import app.renkan.library.storage.ManifestRevision
 import app.renkan.library.storage.ManifestRevisionId
@@ -49,7 +50,8 @@ import kotlinx.coroutines.withContext
  * and whether it was [completed] in this [generation]. Saves carry the generation and the revision,
  * so the library refuses them once either is out of date. [mode] and [direction] are the layout to
  * show it in, and [atEnd] opens it at its end instead of at [start]. A chapter [fromSource] has no
- * file, and its pages take the digest of the first image read of them.
+ * file, and its pages take the digest of the first image read of them. [claimedPlace] is the page
+ * the other app stopped on, which the reader may offer to go to.
  */
 internal class LoadedChapter(
     val chapterId: ChapterId,
@@ -62,6 +64,7 @@ internal class LoadedChapter(
     val direction: ReadingDirection = ReadingDirection.TopToBottom,
     val atEnd: Boolean = false,
     val fromSource: Boolean = false,
+    val claimedPlace: ClaimedPlace? = null,
 ) {
     /** Whether [page] can be read at all. A file's page without a digest has nothing to be checked against. */
     fun canRead(page: PageReference): Boolean = page.failure == null && (fromSource || page.contentSha256 != null)
@@ -131,6 +134,7 @@ class ReaderSession internal constructor(
     private val load: suspend () -> LoadedChapter,
     private val save: suspend (ReadingPositionUpdate) -> Unit,
     private val mark: suspend (ChapterId, ManifestRevisionId, Long) -> Unit,
+    private val recheckClaimedPlace: suspend () -> ClaimedPlace? = { null },
     carriedLayout: Pair<ReadingMode, ReadingDirection>? = null,
 ) : ChapterReader {
 
@@ -184,6 +188,15 @@ class ReaderSession internal constructor(
 
     /** The person wants no read mark offered before they reach the end again. */
     private var declinedReadMark = false
+
+    /** The place the other app stopped on, while the person may still go there. */
+    private var claimedOffer: ClaimedPlace? = null
+
+    /** The person took the offered place, and the library is checking that it still holds. */
+    private var acceptingClaim = false
+
+    /** The view jumped to the offered place, and the person has not moved since. */
+    private var jumpedToClaim = false
 
     /** The pages without evidence of a chapter with a file were checked since the person arrived at the end. */
     private var checked = false
@@ -302,6 +315,7 @@ class ReaderSession internal constructor(
                 anchor = layout.anchorAt(to)
                 this.moved = true
                 heldAtEnd = false
+                withdrawClaimedPlace()
             }
             by
         }
@@ -328,7 +342,7 @@ class ReaderSession internal constructor(
             this.direction = shownDirection
             layoutKnown = true
             relayout()
-            val chapter = chapter?.takeIf { saving && !heldAtEnd }
+            val chapter = chapter?.takeIf { saving && !heldAtEnd && !jumpedToClaim }
             if (chapter == null) {
                 null
             } else {
@@ -353,6 +367,7 @@ class ReaderSession internal constructor(
                     heldAtEnd = false
                     if (next == paged.lastScreen && forward) arrived = true else leaveTheEnd()
                     moved = true
+                    withdrawClaimedPlace()
                     PageTurn.Moved to (if (saving) placeToSave(chapter) else null)
                 }
                 !forward -> PageTurn.PastStart to null
@@ -410,6 +425,58 @@ class ReaderSession internal constructor(
         synchronized(lock) {
             if (closed || (state.value as? ReaderView.Showing)?.offersReadMark != true) return
             declinedReadMark = true
+        }
+        refresh()
+    }
+
+    override fun goToClaimedPlace() {
+        val place = synchronized(lock) {
+            val offer = claimedOffer
+            if (closed || offer == null || (state.value as? ReaderView.Showing)?.claimedPage == null) return
+            acceptingClaim = true
+            offer
+        }
+        refresh()
+        work.launch { acceptClaimedPlace(place) }
+    }
+
+    override fun declineClaimedPlace() {
+        synchronized(lock) {
+            if (closed) return
+            claimedOffer = null
+        }
+        refresh()
+    }
+
+    /**
+     * Checks again that the offered [place] still holds and goes there, or says why it can't. The
+     * jump moves only the view: it saves no place and never counts as reaching the chapter's end.
+     * Nothing jumps when the person moved meanwhile, or took the offer back.
+     */
+    private suspend fun acceptClaimedPlace(place: ClaimedPlace) {
+        val again = try {
+            recheckClaimedPlace()
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: Exception) {
+            null
+        }
+        synchronized(lock) {
+            acceptingClaim = false
+            val chapter = chapter ?: return@synchronized
+            if (closed || moved || claimedOffer == null) return@synchronized
+            claimedOffer = null
+            val holds = again == place && place.revisionId == chapter.revision.id &&
+                place.generation == chapter.generation && place.page in chapter.revision.pages.indices
+            if (!holds) {
+                if (saving) notice = CLAIMED_CHANGED
+                return@synchronized
+            }
+            anchor = LayoutAnchor(place.page, 0.0)
+            heldAtEnd = false
+            leaveTheEnd()
+            relayout()
+            jumpedToClaim = true
         }
         refresh()
     }
@@ -599,6 +666,10 @@ class ReaderSession internal constructor(
                 return
             }
             chapter = loaded
+            claimedOffer = loaded.claimedPlace?.takeIf { place ->
+                loaded.start == null && !loaded.atEnd && place.revisionId == loaded.revision.id &&
+                    place.generation == loaded.generation && place.page in loaded.revision.pages.indices
+            }
             if (loaded.generation < libraryGeneration) {
                 saving = false
                 notice = RESET
@@ -928,8 +999,22 @@ class ReaderSession internal constructor(
             val endSettled = arrangement.atEnd && visible.all { index ->
                 !chapter.canRead(chapter.revision.pages[index]) || index in failures || pages[index]?.showsWhatIsVisible(lastOfChapter = index == last) == true
             }
-            state.value = ReaderView.Showing(shown, notice, problem(chapter), ++frame, mode, direction, endSettled && offersReadMark(chapter))
+            state.value = ReaderView.Showing(shown, notice, problem(chapter), ++frame, mode, direction, endSettled && offersReadMark(chapter), claimedPageOffered())
         }
+    }
+
+    /**
+     * The page, counted from 1, the reader offers to go to, and nothing once saving stopped, the
+     * person moved, an acceptance is being checked or the place was taken. Called under lock, which
+     * [refresh] only takes while the session is open.
+     */
+    private fun claimedPageOffered(): Int? =
+        claimedOffer?.takeIf { saving && !moved && !acceptingClaim && !jumpedToClaim }?.page?.plus(1)
+
+    /** Withdraws the offer of the other app's place for good, once the person goes elsewhere. Called under lock. */
+    private fun withdrawClaimedPlace() {
+        claimedOffer = null
+        jumpedToClaim = false
     }
 
     /**
@@ -1545,6 +1630,7 @@ class ReaderSession internal constructor(
         const val RESET = "Your reading progress for this chapter was reset, so your place isn't saved. Go back and open it again."
         const val NOT_SAVED = "Your place couldn't be saved."
         const val NOT_MARKED = "This chapter couldn't be marked as read. Try again."
+        const val CLAIMED_CHANGED = "This chapter changed, so Renkan can't go to that page."
 
         // A very narrow image can fit the byte budget yet lose rows when scaled on the canvas.
         // Limit each band's height in page widths so its cut points stay fixed across resizes.
