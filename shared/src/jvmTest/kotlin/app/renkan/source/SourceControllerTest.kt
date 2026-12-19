@@ -139,10 +139,12 @@ class SourceControllerTest {
         suspend fun found(condition: (SearchState<SearchedSource, ListedTitle>) -> Boolean) = withTimeout(20_000) { sources.found.first(condition) }
         suspend fun library(condition: (LibraryState) -> Boolean): LibraryState = withTimeout(20_000) { library.state.first { it.loaded && condition(it) } }
 
-        /** The link [edition] has now, or null when it has none. */
+        /**
+         * The link [edition] has now, or null when it has none. Read through the library's own
+         * connection, since a second one opened while it writes finds the database locked.
+         */
         suspend fun importedLink(edition: EditionId): SourceLink? =
-            withLibrary(library.databasePath) { db -> db.read { it.imports.importedLink(edition) } }
-
+            library.openDatabase().read { it.imports.importedLink(edition) }
 
         /**
          * A title from a backup that names [index]'s source, with the chapter the scripted source
