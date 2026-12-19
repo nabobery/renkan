@@ -1,0 +1,200 @@
+package app.renkan.backup
+
+import app.renkan.library.storage.READY_TO_BE_KILLED
+import app.renkan.library.storage.SnapshotLimits
+import app.renkan.library.storage.awaitKill
+import app.renkan.library.storage.killChildWhenReady
+import app.renkan.library.storage.libraryTest
+import java.io.FilterOutputStream
+import java.io.IOException
+import java.io.OutputStream
+import java.nio.file.AccessDeniedException
+import java.nio.file.FileSystemException
+import java.nio.file.Files
+import java.nio.file.Path
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+
+private val smallLimits = CopyLimits(4096, 500, SnapshotLimits(10, 1024))
+private const val NEXT = 86_400_000L
+
+class RenkanProcessTest {
+    @Test
+    fun interruptedRunReportsItAndKeepsThePreviousCopy() {
+        for (point in listOf("before", "writing", "verified", "published", "checked")) libraryTest { path ->
+            val state = Path.of(path)
+            val folder = Files.createDirectory(state.resolveSibling("copies"))
+            val writer = DesktopBackups(state, folder, smallLimits)
+            val id = writer.enable(0, 2)
+            assertEquals(CopyResult.Saved, writer.due(0, CopyProtection.Plain) { listOf(seriesRow) })
+            val first = writer.discover().scheduled.getValue(id).single().path
+            val bytes = Files.readAllBytes(first)
+            killChildWhenReady(RenkanWriterChild::class.java, point, path)
+            val restart = DesktopBackups(state, folder, smallLimits)
+            assertEquals(CopyResult.Interrupted, restart.reconcile())
+            val published = point == "published" || point == "checked"
+            assertEquals(if (published) NEXT else 0L, restart.lastSuccess())
+            val expected = if (published) listOf(2L, 1L) else listOf(1L)
+            assertEquals(expected, restart.discover().scheduled.getValue(id).map { it.header.run!!.number })
+            assertContentEquals(bytes, Files.readAllBytes(first))
+            assertEquals(CopyResult.Interrupted, restart.reconcile())
+        }
+    }
+
+    @Test
+    fun interruptionWithNoHardLinksOrAnEncryptedFileDoesNotBlockLaterRuns() {
+        for (point in listOf("fallback", "encrypted", "damaged")) libraryTest { path ->
+            val state = Path.of(path)
+            val folder = Files.createDirectory(state.resolveSibling("copies"))
+            val writer = DesktopBackups(state, folder, smallLimits)
+            val key = RecoverySecret.parse("A".repeat(43))
+            val encrypted = point != "fallback"
+            val protection = if (encrypted) key else CopyProtection.Plain
+            val id = writer.enable(0, 2, encrypted)
+            writer.due(0, protection) { listOf(seriesRow) }
+            killChildWhenReady(RenkanWriterChild::class.java, point, path)
+            val second = writer.discover(key).scheduled.getValue(id).first()
+            assertEquals(2L, second.header.run!!.number)
+            if (point == "damaged") {
+                Files.write(second.path, Files.readAllBytes(second.path).apply { this[lastIndex]++ })
+            } else if (encrypted) {
+                assertEquals(CopyResult.KeyUnavailable, writer.reconcile())
+                assertEquals(CopyResult.KeyUnavailable, writer.reconcile(RecoverySecret.generate()))
+            }
+            assertEquals(CopyResult.Interrupted, writer.reconcile(key))
+            assertEquals(if (point == "damaged") 0L else NEXT, writer.lastSuccess())
+            assertEquals(CopyResult.Saved, writer.due(2 * NEXT, protection) { listOf(seriesRow) })
+            assertEquals(3L, writer.discover(key).scheduled.getValue(id).first().header.run!!.number)
+        }
+    }
+
+    @Test
+    fun missingSizeOrAReplacementEndsTheAttemptWithoutAdoptingTheFile() {
+        for (replace in listOf(false, true)) libraryTest { path ->
+            val state = Path.of(path)
+            val folder = Files.createDirectory(state.resolveSibling("copies"))
+            val writer = DesktopBackups(state, folder, smallLimits)
+            val key = RecoverySecret.parse("A".repeat(43))
+            val id = writer.enable(0, 2, encrypted = true)
+            writer.due(0, key) { listOf(seriesRow) }
+            killChildWhenReady(RenkanWriterChild::class.java, "encrypted", path)
+            val file = writer.discover(key).scheduled.getValue(id).first().path
+            if (replace) {
+                val replacement = Files.copy(file, folder.resolve("replacement"))
+                Files.move(replacement, file, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+            } else {
+                val journal = state.resolve("runs.properties")
+                val props = java.util.Properties()
+                Files.newInputStream(journal).use(props::load)
+                props.remove("size")
+                Files.newOutputStream(journal).use { props.store(it, null) }
+            }
+            assertEquals(CopyResult.Interrupted, writer.reconcile())
+            assertEquals(0L, writer.lastSuccess())
+            assertEquals(CopyResult.Saved, writer.due(2 * NEXT, key) { listOf(seriesRow) })
+            assertEquals(3, writer.discover(key).scheduled.getValue(id).size)
+        }
+    }
+
+    @Test
+    fun killedBetweenDeletionsKeepsSuccessAndRecomputesTheNextCleanup() = libraryTest { path ->
+        val state = Path.of(path)
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val writer = DesktopBackups(state, folder, smallLimits)
+        val id = writer.enable(0, 4)
+        for (day in 0..3) writer.due(day * NEXT, CopyProtection.Plain) { listOf(seriesRow) }
+        writer.retain(2)
+        killChildWhenReady(RenkanWriterChild::class.java, "prune", path)
+        val restart = DesktopBackups(state, folder, smallLimits)
+        assertEquals(CopyResult.CleanupIncomplete, restart.reconcile())
+        assertEquals(4 * NEXT, restart.lastSuccess())
+        assertEquals(listOf(5L, 4L, 3L, 2L), restart.discover().scheduled.getValue(id).map { it.header.run!!.number })
+        restart.protect(2)
+        assertEquals(CopyResult.Saved, restart.due(5 * NEXT, CopyProtection.Plain) { listOf(seriesRow) })
+        assertEquals(listOf(6L, 5L, 2L), restart.discover().scheduled.getValue(id).map { it.header.run!!.number })
+    }
+
+    @Test
+    fun fullDiskRevocationShortWriteAndFailedCloseNeverReplaceTheGoodCopy() {
+        for ((fault, expected) in mapOf(
+            "full" to CopyResult.Full, "revoked" to CopyResult.LostAccess, "read" to CopyResult.LostAccess,
+            "short" to CopyResult.Invalid, "close" to CopyResult.Failed,
+        )) libraryTest { path ->
+            val state = Path.of(path)
+            val folder = Files.createDirectory(state.resolveSibling("copies"))
+            val writer = DesktopBackups(state, folder, smallLimits)
+            val id = writer.enable(0, 2)
+            writer.due(0, CopyProtection.Plain) { listOf(seriesRow) }
+            val first = writer.discover().scheduled.getValue(id).single().path
+            val bytes = Files.readAllBytes(first)
+            val target = object : DesktopDestination(folder) {
+                override fun output(path: Path) = object : FilterOutputStream(super.output(path)) {
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        when (fault) {
+                            "full" -> throw FileSystemException("private", null, "No space left on device")
+                            "revoked" -> throw AccessDeniedException("private")
+                            "short" -> out.write(b, off, len - 1)
+                            else -> out.write(b, off, len)
+                        }
+                    }
+                    override fun close() {
+                        super.close()
+                        if (fault == "close") throw IOException("private")
+                    }
+                }
+                override fun input(path: Path) = if (fault == "read") throw AccessDeniedException("private") else super.input(path)
+            }
+            val failing = DesktopBackups(state, target, smallLimits)
+            assertEquals(expected, failing.due(NEXT, CopyProtection.Plain) { listOf(seriesRow) }, fault)
+            assertEquals(expected, writer.reconcile())
+            assertEquals(0L, writer.lastSuccess())
+            assertContentEquals(bytes, Files.readAllBytes(first))
+            assertEquals(first, writer.discover().scheduled.getValue(id).single().path)
+        }
+    }
+}
+
+object RenkanWriterChild {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        val (point, file) = args
+        val state = Path.of(file)
+        fun reached(stage: String) {
+            if (point == stage) {
+                println(READY_TO_BE_KILLED)
+                awaitKill()
+            }
+        }
+        val target = object : DesktopDestination(state.resolveSibling("copies")) {
+            override fun output(path: Path): OutputStream = object : FilterOutputStream(super.output(path)) {
+                override fun write(b: ByteArray, off: Int, len: Int) {
+                    out.write(b, off, len)
+                    reached("writing")
+                }
+            }
+            override fun link(temp: Path, final: Path) {
+                if (point == "fallback") throw UnsupportedOperationException()
+                super.link(temp, final)
+            }
+            override fun remove(checked: CheckedCopy): Boolean = super.remove(checked).also { reached("prune") }
+            override fun publish(temp: Path, final: Path, onCreate: (String?) -> Unit) {
+                reached("verified")
+                super.publish(temp, final, onCreate)
+                if (point in listOf("fallback", "encrypted", "damaged")) reached(point)
+                reached("published")
+            }
+            override fun input(path: Path) = object : java.io.FilterInputStream(super.input(path)) {
+                override fun close() {
+                    super.close()
+                    if (path.fileName.toString().endsWith(".rkn")) reached("checked")
+                }
+            }
+        }
+        val protection = if (point in listOf("encrypted", "damaged")) RecoverySecret.parse("A".repeat(43)) else CopyProtection.Plain
+        DesktopBackups(state, target, smallLimits).due(if (point == "prune") 4 * NEXT else NEXT, protection) {
+            reached("before")
+            listOf(seriesRow)
+        }
+    }
+}
