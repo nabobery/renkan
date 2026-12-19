@@ -247,15 +247,30 @@ class CapacityDesktopTest {
 }
 
 internal object DesktopRunLock {
+    val path: Path get() = Path.of(System.getProperty("java.io.tmpdir"), "renkan-capacity.lock")
+
+    /**
+     * Refuses a second runner in this process before it opens the file. Closing any channel on the file drops this
+     * process's operating-system lock, so a refused attempt must never open one.
+     */
+    private val heldHere = java.util.concurrent.atomic.AtomicBoolean()
+
     fun acquire(): AutoCloseable {
-        val path = Path.of(System.getProperty("java.io.tmpdir"), "renkan-capacity.lock")
-        val channel = java.nio.channels.FileChannel.open(path, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE)
+        val path = path
+        check(heldHere.compareAndSet(false, true)) { "Another desktop capacity runner holds $path" }
         try {
-            val lock = try { channel.tryLock() } catch (_: java.nio.channels.OverlappingFileLockException) { null }
-            checkNotNull(lock) { "Another desktop capacity runner holds $path" }
-            return AutoCloseable { try { lock.release() } finally { channel.close() } }
+            val channel = java.nio.channels.FileChannel.open(path, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE)
+            try {
+                val lock = checkNotNull(channel.tryLock()) { "Another desktop capacity runner holds $path" }
+                return AutoCloseable {
+                    try { lock.release() } finally { try { channel.close() } finally { heldHere.set(false) } }
+                }
+            } catch (failure: Throwable) {
+                channel.close()
+                throw failure
+            }
         } catch (failure: Throwable) {
-            channel.close()
+            heldHere.set(false)
             throw failure
         }
     }

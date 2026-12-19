@@ -1,6 +1,7 @@
 package app.renkan.capacity
 
 import java.nio.file.Files
+import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import kotlin.test.Test
@@ -56,6 +57,49 @@ class CapacityObservationTest {
             assertTrue(failure.message.orEmpty().contains("Another desktop capacity runner"))
         }
         DesktopRunLock.acquire().use { }
+    }
+
+    @Test
+    fun aRefusedRunnerInTheSameProcessLeavesTheLockHeldForOtherProcesses() {
+        DesktopRunLock.acquire().use {
+            assertFailsWith<IllegalStateException> { DesktopRunLock.acquire() }
+            assertEquals("BLOCKED", lockFromAnotherProcess())
+        }
+        assertEquals("ACQUIRED", lockFromAnotherProcess())
+    }
+
+    private fun lockFromAnotherProcess(): String {
+        val dir = Files.createTempDirectory("capacity-lock-probe")
+        try {
+            val source = dir.resolve("LockProbe.java")
+            Files.writeString(
+                source,
+                """
+                import java.nio.channels.FileChannel;
+                import java.nio.file.*;
+                public class LockProbe {
+                    public static void main(String[] args) throws Exception {
+                        try (FileChannel c = FileChannel.open(Path.of(args[0]), StandardOpenOption.CREATE, StandardOpenOption.WRITE)) {
+                            var lock = c.tryLock();
+                            System.out.print(lock == null ? "BLOCKED" : "ACQUIRED");
+                        }
+                    }
+                }
+                """.trimIndent(),
+            )
+            val java = Path.of(System.getProperty("java.home"), "bin", "java").toString()
+            val process = ProcessBuilder(java, source.toString(), DesktopRunLock.path.toString())
+                .redirectErrorStream(true)
+                .start()
+            try {
+                assertTrue(process.waitFor(60, SECONDS), "lock probe did not finish")
+                return process.inputStream.readAllBytes().decodeToString().trim()
+            } finally {
+                process.destroyForcibly()
+            }
+        } finally {
+            dir.toFile().deleteRecursively()
+        }
     }
 
     @Test
