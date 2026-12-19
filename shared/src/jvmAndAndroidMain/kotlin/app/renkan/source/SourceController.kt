@@ -492,24 +492,29 @@ class SourceController(
                 val answer = answerOf { withKey(browsing.source) { gateway.chapters(browsing.source, title, browsing.connection) } }
                 val found = answer.getOrNull()
                 val offer = if (found != null && pending != null) offerFor(pending, browsing.source, found) else null
-                val matches = if (found != null && pending == null) matchesFor(browsing.source, found) else emptyList()
-                synchronized(lock) {
-                    if (opening !== job) return@synchronized
-                    opened = found
-                    val state = mutableState.value
-                    val source = state.sources.firstOrNull { it.id == browsing.source }
-                    val link = offer.takeIf { state.link === pending }
-                    showTitle {
-                        it.copy(
-                            chapters = found?.listing?.chapters,
-                            details = found?.details?.on(source) ?: it.details,
-                            added = found?.inLibrary == true,
-                            loading = false,
-                            problem = answer.exceptionOrNull()?.sourceProblem(),
-                            link = link?.first,
-                            linkRefusal = link?.second,
-                            matches = if (state.link == null && source?.standing == SourceStanding.Ready) matches else emptyList(),
-                        )
+                // A change to Ready and the first matches for a title must not pass each other.
+                publishing.withLock {
+                    val matches = if (found != null && pending == null) {
+                        matchesFor(found, mutableState.value.sources, allowPartial = true).orEmpty()
+                    } else emptyList()
+                    synchronized(lock) {
+                        if (opening !== job) return@synchronized
+                        opened = found
+                        val state = mutableState.value
+                        val source = state.sources.firstOrNull { it.id == browsing.source }
+                        val link = offer.takeIf { state.link === pending }
+                        showTitle {
+                            it.copy(
+                                chapters = found?.listing?.chapters,
+                                details = found?.details?.on(source) ?: it.details,
+                                added = found?.inLibrary == true,
+                                loading = false,
+                                problem = answer.exceptionOrNull()?.sourceProblem(),
+                                link = link?.first,
+                                linkRefusal = link?.second,
+                                matches = if (state.link == null && source?.standing == SourceStanding.Ready) matches else emptyList(),
+                            )
+                        }
                     }
                 }
             }.also { opening = it }
@@ -723,19 +728,19 @@ class SourceController(
         null to SourceLinkRefusal.NotEligible
     }
 
-    /** The imported titles Read or Add would find for what [listed] shows, or none when they store nothing here. */
-    private suspend fun matchesFor(source: SourceInstanceId, listed: TitleListing): List<SourceLinkMatch> {
-        val state = mutableState.value
-        if (listed.inLibrary || state.link != null || !state.readyToLink(source)) return emptyList()
-        val found = try {
-            library.importedTitlesFor(source, listed.listing.seriesKey)
-        } catch (_: Exception) {
-            return emptyList()
-        }
+    /** A failed lookup returns null. Only a first opening can show a partial choice. */
+    private suspend fun matchesFor(
+        listed: TitleListing,
+        sources: List<ConfiguredSource>,
+        allowPartial: Boolean = false,
+    ): List<SourceLinkMatch>? {
+        val source = listed.ticket.sourceId
+        if (listed.inLibrary || mutableState.value.link != null) return emptyList()
+        if (sources.none { it.id == source && it.connection == listed.ticket.connection && it.standing == SourceStanding.Ready }) return emptyList()
+        val found = answerOf { library.importedTitlesFor(source, listed.listing.seriesKey) }.getOrNull() ?: return null
         return found.mapNotNull { match ->
-            val facts = try {
-                library.importedCollectionOf(match.editionId)
-            } catch (_: Exception) {
+            val facts = answerOf { library.importedCollectionOf(match.editionId) }.getOrElse {
+                if (!allowPartial) return null
                 null
             } ?: return@mapNotNull null
             SourceLinkMatch(match.editionId, facts.title, match.collectionNumber, match.firstImported)
@@ -996,14 +1001,30 @@ class SourceController(
                 if (server == null) WebsiteAccess(sites.getValue(source.id), gateway.asked(source.id), signedIn = source in keys) else null,
             )
         }
+        // Publish Ready together with the rebuilt choice. A title may have been opened while its
+        // extension was unreadable, or its earlier matches may have been withdrawn.
+        val recheck = synchronized(lock) {
+            val state = mutableState.value
+            val shown = state.browsing?.opened
+            opened?.takeIf {
+                shown != null && !shown.added && !shown.keepsApart && state.link == null && writingLink == null &&
+                    !state.readyToLink(it.ticket.sourceId)
+            }
+        }
+        val recovered = recheck?.let { matchesFor(it, sources) }
         synchronized(lock) {
+            val stillOpen = opened === recheck && writingLink == null
             mutableState.update { state ->
                 // At once, so no title is shown with the web page of a site that is no longer allowed.
                 val browsing = state.browsing?.run {
                     val configured = sources.firstOrNull { it.id == source }
                     copy(opened = opened?.copy(
                         details = opened.details.on(configured),
-                        matches = if (configured?.standing == SourceStanding.Ready) opened.matches else emptyList(),
+                        matches = when {
+                            configured?.standing != SourceStanding.Ready || configured.connection != connection -> emptyList()
+                            stillOpen && recovered != null && state.link == null && !opened.added && !opened.keepsApart -> recovered
+                            else -> opened.matches
+                        },
                     ))
                 }
                 state.copy(loaded = true, available = known.available, unread = false, sources = sources, offers = stored.offers, needingUpdate = stored.needingUpdate, browsing = browsing)

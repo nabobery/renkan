@@ -180,6 +180,14 @@ class SourceControllerTest {
                 ),
             ).getValue(seriesKey)
 
+        suspend fun openMatch(): EditionId {
+            setUp()
+            val edition = seedImported()
+            sources.open(ListedTitle("/s/1", "Title 1"))
+            browsing { it.opened?.matches?.isNotEmpty() == true }
+            return edition
+        }
+
         suspend fun startLibraryLink(): PendingSourceLink {
             val pending = PendingSourceLink(seedImported(), null, library { it.loaded }.listingVersion, Agreement())
             sources.linkToSource(pending)
@@ -1314,6 +1322,136 @@ class SourceControllerTest {
             assertEquals(source.id, sources.state.value.browsing?.source)
             assertFalse(sources.state.value.choosingLinkSource)
         }
+    }
+
+    @Test
+    fun closingDuringMatchDiscoveryDoesNotPublishTheListing() = closeDuringLookup(recovering = false)
+
+    @Test
+    fun closingDuringMatchRecoveryDoesNotPublishReady() = closeDuringLookup(recovering = true)
+
+    private fun closeDuringLookup(recovering: Boolean) {
+        val driver = RestoreDriver()
+        sourcesTest(driver = driver) {
+            if (recovering) {
+                openMatch()
+                damageExtension()
+            } else {
+                setUp()
+                seedImported()
+            }
+            val entered = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val reads = AtomicInteger()
+            // The series lookup reads the first receipt, the collection details read the next.
+            val stopAt = if (recovering) 2 else 1
+            driver.beforeReceipt = {
+                if (reads.incrementAndGet() == stopAt) {
+                    entered.complete(Unit)
+                    runBlocking { withTimeout(20_000) { release.await() } }
+                }
+            }
+            try {
+                if (recovering) installed.value = ExtensionsState(loaded = true)
+                else sources.open(ListedTitle("/s/1", "Title 1"))
+                withTimeout(20_000) { entered.await() }
+                val before = sources.state.value
+                val closing = scope.async(start = CoroutineStart.UNDISPATCHED) { sources.close() }
+                release.complete(Unit)
+                withTimeout(20_000) { closing.await() }
+                assertEquals(before, sources.state.value)
+            } finally {
+                release.complete(Unit)
+            }
+        }
+    }
+
+    private suspend fun Fixture.damageExtension(): OpenedTitle {
+        val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
+        installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
+        return until { it.sources.single().standing == SourceStanding.ExtensionDamaged }.browsing!!.opened!!
+    }
+
+    @Test
+    fun openingStillShowsTheMatchesWhoseDetailsCouldBeRead() {
+        val driver = RestoreDriver()
+        sourcesTest(driver = driver) {
+            val first = seedTwoMatches()
+            val reads = AtomicInteger()
+            driver.beforeReceipt = { if (reads.incrementAndGet() == 3) throw IOException("unreadable collection") }
+            sources.open(ListedTitle("/s/1", "Title 1"))
+            val shown = browsing { it.opened?.chapters != null }.opened!!
+            assertEquals(3, reads.get())
+            assertEquals(first, shown.matches.single().editionId)
+        }
+    }
+
+    private suspend fun Fixture.seedTwoMatches(): EditionId {
+        setUp()
+        val first = seedImported()
+        SourceLinkFixture.addSecondCollection(
+            databasePath, seriesKey = "/s/1", chapterKeys = listOf("/b/1"), sourceKey = SourceFixture.sourceIds.first().value.toString(),
+        )
+        return first
+    }
+
+    @Test
+    fun failedMatchRecoveryDoesNotPublishAPartialChoice() {
+        val driver = RestoreDriver()
+        sourcesTest(driver = driver) {
+            seedTwoMatches()
+            sources.open(ListedTitle("/s/1", "Title 1"))
+            assertEquals(2, browsing { it.opened?.chapters != null }.opened!!.matches.size)
+            val withdrawn = damageExtension().matches
+            val reads = AtomicInteger()
+            driver.beforeReceipt = { if (reads.incrementAndGet() == 3) throw IOException("unreadable collection") }
+            installed.value = ExtensionsState(loaded = true)
+            val ready = until { it.sources.single().standing == SourceStanding.Ready }
+            assertEquals(3, reads.get())
+            assertEquals(withdrawn, ready.browsing!!.opened!!.matches)
+        }
+    }
+
+    @Test
+    fun returningToReadyRestoresTheMatchBeforeReadCanStoreTheTitle() = sourcesTest {
+        val edition = openMatch()
+        val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
+        installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
+        assertTrue(until { it.sources.single().standing == SourceStanding.ExtensionDamaged }.browsing!!.opened!!.matches.isEmpty())
+
+        installed.value = ExtensionsState(loaded = true)
+        val ready = until { it.sources.single().standing == SourceStanding.Ready }
+        assertEquals(edition, ready.browsing!!.opened!!.matches.singleOrNull()?.editionId)
+        sources.read("/b/1")
+        sources.linkMatch(edition)
+        browsing { it.opened?.link != null }
+        sources.confirmLink()
+        until { it.notice != null }
+        assertNotNull(importedLink(edition))
+        assertEquals(edition, library.state.value.unlisted?.id)
+    }
+
+    @Test
+    fun aReconnectedSourceCannotStoreAnEditionFromThePreviousConnection() = sourcesTest {
+        val source = setUp()
+        val pending = startLibraryLink()
+        sources.chooseLinkSource(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.link != null }
+        library.openDatabase().write { it.remote.setSourceEnabled(source.id, false); it.remote.setSourceEnabled(source.id, true) }
+        extensionsChanged()
+        until { it.sources.single().connection != source.connection }
+        pending.agreement.awaitInvalidation()
+
+        sources.read("/b/1")
+        until { it.notice == SourceProblem.Unavailable.explanation() }
+        sources.dismissNotice()
+        sources.add()
+        until { it.notice == SourceProblem.Unavailable.explanation() }
+        val stored = library.openDatabase().read { reader -> reader.series().flatMap { reader.editions(it.id) } }
+        assertEquals(listOf(pending.editionId), stored.map { it.id })
+        assertNull(importedLink(pending.editionId))
     }
 
     @Test
