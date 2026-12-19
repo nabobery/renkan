@@ -1299,6 +1299,8 @@ class SourceControllerTest {
 
         // The chapter the person asked to read opens where the title was linked.
         val opening = withTimeout(20_000) { library.reader.first { it != null } }
+        // The writing settles before another connection reads the file.
+        library { it.activity == null }
         assertEquals("/b/1", withLibrary(library.databasePath) { db -> db.read { it.imports.chapters(edition).single().facts.key } })
         assertNotNull(opening)
     }

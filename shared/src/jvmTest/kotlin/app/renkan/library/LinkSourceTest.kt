@@ -119,6 +119,30 @@ class LinkSourceTest {
             return editions.getValue(SourceLinkFixture.series)
         }
 
+        /** Two titles of one collection: an outside one, and a member no link touches. */
+        suspend fun seedTwo(): Pair<EditionId, EditionId> {
+            val source = withLibrary(databasePath) { db -> db.addSource(sourceIds[0]) }
+            secrets.kept[source] = "key"
+            val editions = SourceLinkFixture.restore(
+                databasePath,
+                listOf(
+                    SourceLinkFixture.title(
+                        seriesKey = SourceLinkFixture.series,
+                        sourceKey = sourceIds[0].value.toString(),
+                        added = false,
+                        chapters = listOf(SourceLinkFixture.chapter("/b/1")),
+                    ),
+                    SourceLinkFixture.title(
+                        seriesKey = "${SourceLinkFixture.series}/second",
+                        sourceKey = sourceIds[0].value.toString(),
+                        shown = "Second title",
+                        chapters = listOf(SourceLinkFixture.chapter("/b/2")),
+                    ),
+                ),
+            )
+            return editions.getValue(SourceLinkFixture.series) to editions.getValue("${SourceLinkFixture.series}/second")
+        }
+
         suspend fun source(): SourceInstanceId = withLibrary(databasePath) { db -> db.read { it.remote.sources() } }.single().id
 
         suspend fun chapters(edition: EditionId): List<ChapterId> =
@@ -265,6 +289,35 @@ class LinkSourceTest {
         val refused = withTimeout(20_000) { library.state.first { it.notice != null } }
         assertEquals("The source changed, so the title wasn't linked. Try again.", refused.notice)
         assertNull(stored(edition))
+    }
+
+    @Test
+    fun aReconnectionBetweenTheListingAndTheWriteRefusesTheLink() = test {
+        val edition = seed()
+        val request = found(edition)
+        val shown = idle().listingVersion
+        // The source is connected again, so the listing belongs to the connection before it.
+        withLibrary(databasePath) { db -> db.write { it.remote.endPermission(request.source) } }
+
+        library.linkSource(request, null, shown, Agreement())
+
+        val refused = withTimeout(20_000) { library.state.first { it.notice != null } }
+        assertEquals("The source changed, so the title wasn't linked. Try again.", refused.notice)
+        assertNull(stored(edition))
+    }
+
+    @Test
+    fun aTitleThatIsNotLinkedSaysWhichSourceItsCollectionFollows() = test {
+        val (linked, member) = seedTwo()
+
+        link(found(linked))
+
+        val state = withTimeout(20_000) { library.state.first { it.loaded && it.categoriesCurrent } }
+        assertEquals(source(), state.editions.single { it.id == member }.importedSource)
+        // The title the link wrote says the same, and that it is the linked one.
+        val outside = library.outsideTitles(null, 0).rows.single { it.editionId == linked }
+        assertEquals(source(), outside.follows)
+        assertTrue(outside.linked)
     }
 
     @Test

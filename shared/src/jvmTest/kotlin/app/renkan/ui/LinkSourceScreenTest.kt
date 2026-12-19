@@ -38,6 +38,7 @@ import app.renkan.library.storage.SourceLinkWrite
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.withLibrary
 import app.renkan.source.PendingSourceLink
+import app.renkan.source.SourceStanding
 import app.renkan.source.SourceLinkChoice
 import java.nio.file.Files
 import kotlin.test.Test
@@ -131,10 +132,16 @@ class LinkSourceScreenTest {
             val listed = library.listed()
             var asked: EditionId? = null
             var category: CategoryId? = null
+            // A configured source that can answer, which a collection that follows none can pick.
+            val ready = SourceLinkFixture.addSources(path)[0]
             runComposeUiTest {
                 setContent {
                     RenkanTheme(darkTheme = false) {
-                        OutsideDialog(listed, library, onLinkToSource = { id, hidden -> asked = id; category = hidden }) {}
+                        OutsideDialog(
+                            listed, library,
+                            onLinkToSource = { id, hidden -> asked = id; category = hidden },
+                            standings = mapOf(ready to SourceStanding.Ready),
+                        ) {}
                     }
                 }
                 onNodeWithText("Outside title").performClick()
