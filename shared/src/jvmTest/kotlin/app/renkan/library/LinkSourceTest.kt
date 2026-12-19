@@ -20,8 +20,10 @@ import app.renkan.library.storage.RemoteEdition
 import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceLinkFixture
+import app.renkan.library.storage.SourceLinkOffer
 import app.renkan.library.storage.SourceLinkRefusal
 import app.renkan.library.storage.SourceLinkRequest
+import app.renkan.library.storage.SourceProfileId
 import app.renkan.library.storage.integrityProblems
 import app.renkan.library.storage.sourceLinkCounts
 import app.renkan.library.storage.rawExecute
@@ -35,6 +37,7 @@ import app.renkan.source.ListedTitles
 import app.renkan.source.ScriptedServer
 import app.renkan.source.SourceFixture
 import app.renkan.source.SourceFixture.addSource
+import app.renkan.source.SourceFixture.approveExtension
 import app.renkan.source.SourceFixture.sourceIds
 import app.renkan.source.SourceGateway
 import app.renkan.source.SourcePage
@@ -56,7 +59,6 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.async
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -181,9 +183,9 @@ class LinkSourceTest {
             withLibrary(databasePath) { db -> db.read { reader -> reader.chapters(edition).map { it.id } } }
 
         /** The listing the person found, with the permission, account and sites it was asked under. */
-        suspend fun found(edition: EditionId): SourceLinkRequest {
-            val source = source()
-            val listed = gateway.chapters(source, ListedTitle(SourceLinkFixture.series, "Seed"))
+        suspend fun found(edition: EditionId, instance: SourceInstanceId? = null, series: String = SourceLinkFixture.series): SourceLinkRequest {
+            val source = instance ?: source()
+            val listed = gateway.chapters(source, ListedTitle(series, "Seed"))
             val imported = withLibrary(databasePath) { db -> db.read { reader -> reader.imports.chapters(edition).map { it.facts.key } } }
             return SourceLinkRequest(
                 edition, source, listed.account, listed.sites, listed.ticket, listed.listing, sourceLinkCounts(imported, listed.listing),
@@ -486,32 +488,25 @@ class LinkSourceTest {
     }
 
     @Test
-    fun oneCollectionLinkingTwoSourcesAtOnceLetsOneOfThemThrough() = test {
-        val edition = seed()
-        SourceLinkFixture.addSecondCollection(databasePath, seriesKey = "${SourceLinkFixture.series}/two", chapterKeys = listOf("/b/1"))
-        val other = withLibrary(databasePath) { db ->
-            db.read { reader ->
-                reader.series().flatMap { s -> reader.editions(s.id) }
-                    .single { reader.imports.title(it.id)?.facts?.seriesKey == "${SourceLinkFixture.series}/two" }.id
-            }
-        }
+    fun theFirstLinkDecidesBetweenTwoValidSourcesForOneCollection() = test {
+        val (edition, other) = seedTwo()
         val first = found(edition)
-        val second = first.copy(editionId = other)
-        val shown = idle().listingVersion
-
-        coroutineScope {
-            launch { library.linkSource(first, null, shown, Agreement()) }
-            launch { library.linkSource(second, null, shown, Agreement()) }
+        val another = library.openDatabase().write { writer ->
+            val stored = assertNotNull(writer.remote.source(first.source))
+            writer.remote.addSource(stored.configuration.copy(profile = SourceProfileId("second")), writer.approveExtension(), stored.labels)
+        }
+        secrets.kept[another] = "other key"
+        server.chapters = { ListedChapters("Second", listOf(ListedChapter("/b/2", "Two", 2f))) }
+        val second = found(other, another, "${SourceLinkFixture.series}/second")
+        for (request in listOf(first, second)) {
+            assertIs<SourceLinkOffer.Offer>(library.sourceLinkOffer(request.editionId, request.source, request.listing, null))
         }
 
-        // One collection follows one source, so only one of the two links is written.
-        val ended = withTimeout(20_000) { library.state.first { it.activity == null && it.notice != null } }
-        assertEquals(1, listOfNotNull(stored(edition), stored(other)).size)
-        val notice = ended.notice
-        assertTrue(
-            notice == "Linked “Imported title” to its source." || notice == "The title can't be linked to this source.",
-            notice,
-        )
+        assertIs<SourceLinkOutcome.Linked>(library.linkSource(first, null, idle().listingVersion, Agreement()))
+        assertIs<SourceLinkOutcome.Refused>(library.linkSource(second, null, idle().listingVersion, Agreement()))
+        assertEquals(first.source, stored(edition)?.sourceId)
+        assertEquals(first.source, library.importedCollectionOf(other)?.follows)
+        assertNull(stored(other))
     }
 
     @Test

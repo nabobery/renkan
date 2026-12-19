@@ -648,6 +648,13 @@ class WebsiteControllerTest {
     }
 
     @Test
+    fun aWebsiteListingRecordsItsApprovedSite() = websiteTest {
+        val source = setUp()
+        val listed = gateway.chapters(source.id, ListedTitle("/s/1", "Title"))
+        assertEquals(setOf(site), listed.sites)
+    }
+
+    @Test
     fun removingASiteEndsTheLinkVisit() = websiteTest {
         val source = setUp()
         val edition = seedImported(source)
@@ -664,7 +671,7 @@ class WebsiteControllerTest {
         // The dialog and the offer go with the visit, and so does the agreement behind them.
         assertNull(until { it.browsing?.opened?.link == null }.browsing!!.opened!!.link)
         assertNull(until { it.link == null }.link)
-        assertFalse(chosen.agreement.active)
+        chosen.agreement.awaitInvalidation()
     }
 
     @Test
@@ -683,7 +690,7 @@ class WebsiteControllerTest {
 
         assertNull(until { it.browsing?.opened?.link == null }.browsing!!.opened!!.link)
         assertNull(until { it.link == null }.link)
-        assertFalse(chosen.agreement.active)
+        chosen.agreement.awaitInvalidation()
     }
 
     @Test
@@ -701,6 +708,6 @@ class WebsiteControllerTest {
 
         assertNull(until { it.browsing?.opened?.link == null }.browsing!!.opened!!.link)
         assertNull(until { it.link == null }.link)
-        assertFalse(chosen.agreement.active)
+        chosen.agreement.awaitInvalidation()
     }
 }

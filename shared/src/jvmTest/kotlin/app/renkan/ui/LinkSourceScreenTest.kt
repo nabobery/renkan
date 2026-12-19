@@ -226,6 +226,7 @@ class LinkSourceScreenTest {
             }
             runComposeUiTest {
                 setContent { RenkanTheme(darkTheme = false) { OutsideDialog(listed, recording, onLinkToSource = null) {} } }
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Outside title").fetchSemanticsNodes().isNotEmpty() }
                 onNodeWithText("Outside title").performClick()
                 // The chapter the source lists has no pages, yet it opens; the one only the backup has does not.
                 val listedRow = hasText("Name of /o1") and hasClickAction()
@@ -241,9 +242,10 @@ class LinkSourceScreenTest {
     @Test
     fun aLinkVisitKeepsTheListingAndCategoryItStartedFrom() {
         val agreement = Agreement()
-        var category: CategoryId? = null
+        val category = CategoryId("hidden")
         val visit = PendingSourceLink(EditionId("e"), category, 7, agreement)
 
+        assertEquals(category, visit.hiddenCategory)
         assertEquals(7, visit.listingVersion)
         assertEquals(EditionId("e"), visit.editionId)
         assertEquals(true, visit.agreement.active)

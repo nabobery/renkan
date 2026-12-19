@@ -1558,6 +1558,7 @@ class SourceControllerTest {
         assertEquals(SourceLinkCounts(matched = 1, added = 1, missing = 0), opened.link!!.counts)
         assertEquals(1, opened.link!!.collectionNumber)
         // Nothing is stored until the person confirms.
+        assertNull(importedLink(edition))
         assertEquals(emptyList(), library { it.loaded }.editions)
     }
 
@@ -1842,7 +1843,7 @@ class SourceControllerTest {
         val closed = browsing { it.opened?.link == null }
         assertNull(closed.opened?.link)
         assertNull(until { it.link == null }.link)
-        assertFalse(chosen.agreement.active)
+        chosen.agreement.awaitInvalidation()
     }
 
     @Test
@@ -1863,20 +1864,19 @@ class SourceControllerTest {
         val closed = browsing { it.opened?.link == null }
         assertNull(closed.opened?.link)
         assertNull(until { it.link == null }.link)
-        assertFalse(chosen.agreement.active)
+        chosen.agreement.awaitInvalidation()
     }
 
     @Test
     fun aFailedOfferLookupSaysTheTitleCannotBeLinked() = sourcesTest {
         val source = setUp()
         val edition = seedImported()
+        // Leave collection lookup intact, but break chapter lookup before browsing starts its reads.
+        rawExecute(library.databasePath, "DROP TABLE imported_chapter")
         val version = library { it.loaded }.listingVersion
         sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
-        // The collection reads, and what the link would do cannot be read.
-        rawExecute(library.databasePath, "DROP TABLE imported_chapter")
-
         sources.open(ListedTitle("/s/1", "Title 1"))
 
         // Nothing escapes, and the title says it can't be linked, naming nothing.
@@ -1964,6 +1964,12 @@ class SourceControllerTest {
         val source = setUp()
         val edition = seedImported(added = false)
         rawExecute(library.databasePath, "UPDATE edition SET removed_at = 1 WHERE id = '${edition.value}'")
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        assertTrue(browsing { it.opened?.chapters != null }.opened!!.matches.isEmpty())
+        sources.browse(null)
+
         val version = library { it.loaded }.listingVersion
 
         sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
