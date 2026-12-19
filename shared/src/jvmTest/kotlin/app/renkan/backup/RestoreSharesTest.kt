@@ -153,7 +153,7 @@ class RestoreSharesTest {
                 largestFile = limits.backup.maxCompressedBytes
                 assertEquals(0, controller.mergeReservedBytes, "at $available bytes")
 
-                // The staged copy admits the compressed limit of those limits, and refuses one byte more.
+                // A declared size over the limit is refused before the staging request.
                 val over = window(proto(recordsOf(2)), declared = limits.backup.maxCompressedBytes + 1)
                 over.choose()
                 val refused = over.frame.first { it.step == RestoreStep.Refused || it.state is BackupState.Shown }
@@ -176,6 +176,35 @@ class RestoreSharesTest {
                 assertEquals(0, controller.mergeReservedBytes, "at $available bytes")
                 assertEquals(limits.reservedBytes, controller.reservedBytes, "at $available bytes")
                 full.current().end()
+            }
+        }
+    }
+
+    @Test
+    fun stagingAnUnknownSizeAdmitsTheLastByteAndRefusesTheNextBeforeDecode() {
+        for (available in listOf(112 * MIB, 1L shl 30)) {
+            solo(available) {
+                val limit = PreviewLimits.within(available).backup.maxCompressedBytes
+                largestFile = limit
+                val over = window(ByteArray(limit.toInt() + 1), declared = null)
+                over.choose()
+                val refused = over.frame.first { it.step == RestoreStep.Refused || it.state is BackupState.Shown }
+                assertEquals(RestoreStep.Refused, refused.step)
+                assertEquals(BackupState.Idle(PreviewProblem.TooLarge), refused.state)
+                assertEquals(RestorePhase.Stage, usage.single().phase)
+                assertEquals(limit, usage.single().physicalBytes)
+                over.current().end()
+
+                // Pad a valid backup with an unknown length-delimited field up to the staging limit.
+                val prefix = proto { raw(proto(recordsOf(2))); key(200, 2) }
+                val width = proto { rawVarint(limit) }.size
+                val length = proto { rawVarint(limit - prefix.size - width) }
+                val exact = window((prefix + length).copyOf(limit.toInt()), declared = null)
+                exact.choose()
+                val shown = exact.frame.first { it.state is BackupState.Shown || it.step == RestoreStep.Refused }
+                assertTrue(shown.state is BackupState.Shown, "the staging limit was refused: ${shown.state}")
+                assertEquals(limit, usage.single { it.phase == RestorePhase.BeforeDecode }.physicalBytes)
+                exact.current().end()
             }
         }
     }
