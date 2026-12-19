@@ -12,8 +12,10 @@ import app.renkan.discovery.PageStatus
 import app.renkan.discovery.SearchState
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryController
+import app.renkan.library.RemoteLinks
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.SourceLinkRequest
 import app.renkan.library.storage.SourceLink
 import app.renkan.library.storage.SourceLinkCounts
 import app.renkan.library.storage.SourceLinkFixture
@@ -78,7 +80,22 @@ class SourceControllerTest {
         override suspend fun pickFolder(): LocalDocument? = null
     }
 
-    private class Fixture(val root: Path, extensions: ExtensionsState) {
+    /** Holds a link after it was admitted, until the test lets it go on to the write. */
+    private class GatedLinks(val links: RemoteLinks) : RemoteLinks {
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+
+        override suspend fun <T> linkFrom(link: SourceLinkRequest, write: (LibraryWriter) -> T): T {
+            entered.complete(Unit)
+            gate.await()
+            return links.linkFrom(link, write)
+        }
+    }
+
+    /** A link held before its write, once a test asked for one. */
+    private var gated: GatedLinks? = null
+
+    private class Fixture(val root: Path, extensions: ExtensionsState, links: ((Fixture) -> RemoteLinks)? = null) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val server = ScriptedServer().apply {
             titles = { _, page -> ListedTitles(listOf(ListedTitle("/s/$page", "Title $page")), hasMore = page < 2) }
@@ -102,7 +119,7 @@ class SourceControllerTest {
         val databasePath: String = root.resolve("library.db").toString()
         val library: LibraryController = LibraryController(
             databasePath, PathDocuments(), NoPicker, NoGrants, scope,
-            reading, gateway, links = gateway,
+            reading, gateway, links = links?.invoke(this) ?: gateway,
         )
         val installed = MutableStateFlow(extensions)
         val sources = SourceController({ if (libraryFails) error("closed") else library.openDatabase() }, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), installed, scope)
@@ -162,12 +179,16 @@ class SourceControllerTest {
         }
     }
 
-    private fun sourcesTest(extensions: ExtensionsState = ExtensionsState(loaded = true), test: suspend Fixture.() -> Unit) {
+    private fun sourcesTest(
+        extensions: ExtensionsState = ExtensionsState(loaded = true),
+        links: ((Fixture) -> RemoteLinks)? = null,
+        test: suspend Fixture.() -> Unit,
+    ) {
         val root = Files.createTempDirectory("renkan-sources").toRealPath()
         try {
             runBlocking {
                 withTimeout(60_000) {
-                    val fixture = Fixture(root, extensions)
+                    val fixture = Fixture(root, extensions, links)
                     try {
                         fixture.test()
                     } finally {
@@ -1375,7 +1396,7 @@ class SourceControllerTest {
     }
 
     @Test
-    fun aLinkVisitEndsWhenTheSourceChanges() = sourcesTest {
+    fun aLinkVisitEndsWhenItsSourceGetsAnotherAccount() = sourcesTest {
         val source = setUp()
         val edition = seedImported()
         val version = library { it.loaded }.listingVersion
@@ -1389,10 +1410,102 @@ class SourceControllerTest {
 
         // The visit is over: the person has to ask again, and confirming now writes nothing.
         until { it.link == null }
-        browsing { it.titles.isNotEmpty() }
+        val closed = browsing { it.opened?.link == null }
+        assertNull(closed.opened?.link)
         sources.confirmLink()
         library { it.activity == null }
         assertNull(importedLink(edition))
+    }
+
+    @Test
+    fun leavingATitleEndsTheLinkThatTitleChose() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported()
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+        sources.linkMatch(edition)
+        val chosen = assertNotNull(until { it.link != null }.link)
+        browsing { it.opened?.link != null }
+
+        // Going back to the list leaves the link that was chosen for the title.
+        sources.open(null)
+        until { it.browsing?.opened == null }
+        assertFalse(chosen.agreement.active)
+
+        // So the next title that matches asks about it again, rather than Add storing it beside the first.
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+    }
+
+    @Test
+    fun leavingWhileALinkWaitsToBeWrittenRefusesIt() = sourcesTest(links = { GatedLinks(it.gateway).also { held -> gated = held } }) {
+        val source = setUp()
+        val edition = seedImported()
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+        sources.linkMatch(edition)
+        browsing { it.opened?.link != null }
+        val gate = assertNotNull(gated)
+
+        sources.confirmLink()
+        withTimeout(20_000) { gate.entered.await() }
+        // The person leaves the source while the link waits for the database to take it.
+        sources.browse(null)
+        gate.gate.complete(Unit)
+
+        val said = until { it.notice != null }.notice
+        assertEquals("The library changed, so the title wasn't linked. Try again.", said)
+        library { it.activity == null }
+        assertNull(importedLink(edition))
+    }
+
+    @Test
+    fun theMatchPathsVisitEndsWhenItsSourceIsConnectedAgain() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported()
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+        sources.linkMatch(edition)
+        val chosen = assertNotNull(until { it.link != null }.link)
+        browsing { it.opened?.link != null }
+
+        // Connected again, under a new connection, which the listing was not asked under.
+        library.openDatabase().write { it.remote.setSourceEnabled(source.id, false); it.remote.setSourceEnabled(source.id, true) }
+        extensionsChanged()
+        until { it.sources.single().connection != source.connection }
+
+        // The offer and the dialog go with the visit, and so does the agreement behind them.
+        val closed = browsing { it.opened?.link == null }
+        assertNull(closed.opened?.link)
+        assertNull(until { it.link == null }.link)
+        assertFalse(chosen.agreement.active)
+    }
+
+    @Test
+    fun theMatchPathsVisitEndsWhenItsSourceIsTurnedOff() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported()
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+        sources.linkMatch(edition)
+        val chosen = assertNotNull(until { it.link != null }.link)
+        browsing { it.opened?.link != null }
+
+        sources.setEnabled(source.id, false)
+        until { it.sources.single().standing == SourceStanding.Off }
+
+        val closed = browsing { it.opened?.link == null }
+        assertNull(closed.opened?.link)
+        assertNull(until { it.link == null }.link)
+        assertFalse(chosen.agreement.active)
     }
 
     @Test
