@@ -2,6 +2,7 @@ package app.renkan.library.storage
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -109,6 +110,30 @@ class ImportedListingStorageTest {
             assertEquals(1L, last.readAt?.toEpochMilliseconds())
             assertEquals(last.id, db.read { it.display.history(1, false).single().chapterId })
         }
+    }
+
+    @Test
+    fun aTitleSaysWhetherAFileIsBoundToItOrToOneOfItsChapters() = libraryTest { path ->
+        withLibrary(path) { db -> db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(), ImportFixture.at) } }
+        val (edition, chapter) = withLibrary(path) { db ->
+            db.read { reader ->
+                val members = reader.display.members()
+                // Nothing is bound to any of them yet.
+                assertTrue(members.none { it.hasFile })
+                val member = members.first { reader.display.chapters(it.edition.id).isNotEmpty() }
+                member.edition.id to reader.display.chapters(member.edition.id).first().id
+            }
+        }
+
+        rawExecute(path, "INSERT INTO local_file_binding (id, access_reference, chapter_id) VALUES ('bound', 'local/kept', '${chapter.value}')")
+        withLibrary(path) { db -> assertTrue(db.read { it.display.member(edition)!!.hasFile }) }
+
+        rawExecute(
+            path,
+            "DELETE FROM local_file_binding WHERE id = 'bound'",
+            "INSERT INTO local_file_binding (id, access_reference, edition_id) VALUES ('held', 'local/folder', '${edition.value}')",
+        )
+        withLibrary(path) { db -> assertTrue(db.read { it.display.member(edition)!!.hasFile }) }
     }
 
     @Test

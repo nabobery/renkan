@@ -472,18 +472,16 @@ class LibraryScreenTest {
     @Test
     fun aTitleWithAFileOffersNoLink() {
         val source = SourceInstanceId("source")
-        // An edition file, then a file on one of its chapters: both would be lost by a link.
-        for (hasFile in listOf(true)) {
-            val library = libraryOf(imported(source).copy(hasFile = hasFile))
-            runComposeUiTest {
-                setContent {
-                    RenkanTheme(darkTheme = false) {
-                        LibraryScreen(library, sources = mapOf(source to SourceStanding.Ready), onLinkToSource = { _, _ -> })
-                    }
+        // A file on the edition or on one of its chapters would be lost by a link.
+        val library = libraryOf(imported(source).copy(hasFile = true))
+        runComposeUiTest {
+            setContent {
+                RenkanTheme(darkTheme = false) {
+                    LibraryScreen(library, sources = mapOf(source to SourceStanding.Ready), onLinkToSource = { _, _ -> })
                 }
-                onNodeWithContentDescription("More actions for Backup title").performClick()
-                onAllNodesWithText("Link to its source").assertCountEquals(0)
             }
+            onNodeWithContentDescription("More actions for Backup title").performClick()
+            onAllNodesWithText("Link to its source").assertCountEquals(0)
         }
     }
 
@@ -500,6 +498,13 @@ class LibraryScreenTest {
                     LibraryScreen(library, sources = mapOf(source to SourceStanding.Ready), onLinkToSource = { _, _ -> })
                 }
             }
+            // The list a removed title is shown in, where it can only be restored.
+            onNodeWithText("Removed (1)").performClick()
+            onNodeWithContentDescription("Restore Backup title").assertIsDisplayed()
+            onAllNodesWithText("Link to its source").assertCountEquals(0)
+            onNodeWithText("Close").performClick()
+            // And the menu it would be offered in.
+            onNodeWithContentDescription("More actions for Backup title").performClick()
             onAllNodesWithText("Link to its source").assertCountEquals(0)
         }
     }

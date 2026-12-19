@@ -18,6 +18,7 @@ import app.renkan.library.storage.SourceLinkFixture
 import app.renkan.library.storage.SourceLinkRefusal
 import app.renkan.library.storage.SourceLinkRequest
 import app.renkan.library.storage.integrityProblems
+import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
 import app.renkan.source.FakeRunner
 import app.renkan.source.FakeSecrets
@@ -33,6 +34,7 @@ import app.renkan.source.SourceGateway
 import app.renkan.source.SourcePage
 import app.renkan.source.SourceSessions
 import java.io.IOException
+import java.util.concurrent.atomic.AtomicInteger
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
@@ -70,6 +72,18 @@ class LinkSourceTest {
         override suspend fun <T> linkFrom(link: SourceLinkRequest, write: (LibraryWriter) -> T): T {
             links.linkFrom(link, write)
             throw IOException("The answer was lost.")
+        }
+    }
+
+    /** Writes the link, then leaves a library whose link cannot be read back. */
+    private class UnreadableLinks(val links: RemoteLinks, val databasePath: String) : RemoteLinks {
+        val writes = AtomicInteger()
+
+        override suspend fun <T> linkFrom(link: SourceLinkRequest, write: (LibraryWriter) -> T): T {
+            val written = links.linkFrom(link, write)
+            writes.incrementAndGet()
+            rawExecute(databasePath, "DROP TABLE imported_edition")
+            return written
         }
     }
 
@@ -168,7 +182,6 @@ class LinkSourceTest {
 
         suspend fun idle(): LibraryState = withTimeout(20_000) { library.state.first { it.loaded && it.activity == null } }
 
-        /** Starts a link of [request] and returns the notice once the action ended. */
         /** Links [request] and says what this call did, in the words the library gives it. */
         suspend fun link(request: SourceLinkRequest, hiddenCategory: CategoryId? = null, version: Long? = null): String =
             library.linkSource(request, hiddenCategory, version ?: idle().listingVersion, Agreement()).words
@@ -177,6 +190,7 @@ class LinkSourceTest {
     }
 
     private var gated: GatedLinks? = null
+    private var unreadable: UnreadableLinks? = null
 
     private fun test(links: ((Fixture) -> RemoteLinks)? = null, body: suspend Fixture.() -> Unit) {
         val root = Files.createTempDirectory("renkan-link-source").toRealPath()
@@ -236,6 +250,38 @@ class LinkSourceTest {
         assertIs<SourceLinkOutcome.Linked>(outcome)
         assertEquals("Linked “Imported title” to its source.", outcome.words)
         assertEquals(source(), stored(edition)?.sourceId)
+    }
+
+    @Test
+    fun aLinkWhoseReadBackFailsSaysItCouldNotConfirmAndIsNotTriedAgain() =
+        test(links = { UnreadableLinks(it.gateway, it.databasePath).also { links -> unreadable = links } }) {
+            val edition = seed()
+
+            val outcome = library.linkSource(found(edition), null, idle().listingVersion, Agreement())
+
+            // The write may have happened, and only a later look can tell. It is said, and nothing is tried again.
+            assertIs<SourceLinkOutcome.Unknown>(outcome)
+            assertEquals(
+                "Renkan couldn't confirm whether the title was linked. Check the library before linking again.",
+                outcome.words,
+            )
+            assertEquals(1, assertNotNull(unreadable).writes.get())
+        }
+
+    @Test
+    fun aLinkStoppedBeforeItsWriteSaysThatItDidNotStart() = test {
+        val edition = seed()
+        val request = found(edition)
+        val shown = idle().listingVersion
+
+        // The library stops before the link it admitted reaches its write.
+        scope.cancel()
+        val outcome = library.linkSource(request, null, shown, Agreement())
+
+        assertEquals(SourceLinkOutcome.NotStarted, outcome)
+        // Nothing is written, and the library is left waiting for no action.
+        assertNull(library.state.value.activity)
+        assertNull(stored(edition))
     }
 
     @Test
@@ -407,7 +453,12 @@ class LinkSourceTest {
 
     @Test
     fun everyRefusalKeepsItsOwnWordsAndNamesNothing() {
-        val words = SourceLinkRefusal.entries.map { it.words }
+        val unconfirmed = "Renkan couldn't confirm whether the title was linked. Check the library before linking again."
+        // Every answer a person reads about a link: the offers that refuse it, and what the call itself did.
+        val words = SourceLinkRefusal.entries.map { it.words } + listOf(
+            SourceLinkOutcome.NotStarted.words,
+            SourceLinkOutcome.Unknown(unconfirmed).words,
+        )
 
         assertEquals(words.distinct(), words)
         assertEquals(
@@ -416,6 +467,8 @@ class LinkSourceTest {
                 "No chapter of the source is a chapter of the title.",
                 "The title can't be linked to this source.",
                 "The library changed, so the title wasn't linked. Try again.",
+                "The library is busy with something else, so the title wasn't linked. Try again.",
+                unconfirmed,
             ),
             words,
         )
