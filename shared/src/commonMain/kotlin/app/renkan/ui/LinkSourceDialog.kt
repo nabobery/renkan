@@ -123,13 +123,15 @@ internal fun LinkRefused(refusal: SourceLinkRefusal) {
 internal fun LinkSourceChooser(
     title: String,
     sources: List<ConfiguredSource>,
+    checking: Boolean,
     onChoose: (SourceInstanceId) -> Unit,
     onCancel: () -> Unit,
 ) {
     AlertDialog(
         onDismissRequest = onCancel,
-        title = { Text("Choose this collection's source") },
+        title = { Text(if (checking) "Checking this collection's source…" else "Choose this collection's source") },
         text = {
+            if (checking) return@AlertDialog
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     "Every later link of this collection's source will use the same one. A link can't be undone.",

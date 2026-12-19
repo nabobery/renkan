@@ -660,6 +660,7 @@ class WebsiteControllerTest {
         val edition = seedImported(source)
         val version = withTimeout(20_000) { library.state.first { it.loaded }.listingVersion }
         sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
+        until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         sources.chooseLinkSource(source.id)
         listed()
         sources.open(ListedTitle("/s/1", "Title"))
@@ -680,6 +681,7 @@ class WebsiteControllerTest {
         val edition = seedImported(source)
         val version = withTimeout(20_000) { library.state.first { it.loaded }.listingVersion }
         sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
+        until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         sources.chooseLinkSource(source.id)
         listed()
         sources.open(ListedTitle("/s/1", "Title"))

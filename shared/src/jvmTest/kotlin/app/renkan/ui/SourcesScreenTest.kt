@@ -54,6 +54,7 @@ import app.renkan.source.FilterChoice
 import app.renkan.source.FilterStep
 import app.renkan.source.FilterValue
 import app.renkan.source.IncludeRule
+import app.renkan.source.LinkSourceSelection
 import app.renkan.source.ListedTitle
 import app.renkan.source.MAX_SEARCH_TEXT
 import app.renkan.source.MatchLookup
@@ -319,6 +320,19 @@ class SourcesScreenTest {
             }
             onNodeWithText("Link it").performClick()
             assertEquals(listOf("read /1", "add false", "link match imported", "confirm link"), sources.calls)
+        }
+    }
+
+    @Test
+    fun checkingACollectionDoesNotOfferSourceChoices() {
+        val pending = PendingSourceLink(EditionId("imported"), null, 1, Agreement())
+        val state = SourcesState(loaded = true, sources = listOf(ready, work), link = pending, linkSourceSelection = LinkSourceSelection.Checking)
+        test(state) { sources ->
+            onNodeWithText("Checking this collection's source…").assertIsDisplayed()
+            onNodeWithText("Every later link", substring = true).assertDoesNotExist()
+            sources.state.value = state.copy(linkSourceSelection = LinkSourceSelection.Choosing)
+            onNodeWithText("Choose this collection's source").assertIsDisplayed()
+            onNodeWithText("Every later link", substring = true).assertIsDisplayed()
         }
     }
 

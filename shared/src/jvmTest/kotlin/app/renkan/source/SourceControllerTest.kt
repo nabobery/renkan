@@ -198,7 +198,7 @@ class SourceControllerTest {
         suspend fun startLibraryLink(): PendingSourceLink {
             val pending = PendingSourceLink(seedImported(), null, library { it.loaded }.listingVersion, Agreement())
             sources.linkToSource(pending)
-            until { it.browsing == null }
+            until { it.linkSourceSelection == LinkSourceSelection.Choosing }
             return pending
         }
 
@@ -1281,37 +1281,65 @@ class SourceControllerTest {
         val source = setUp()
         val pending = startLibraryLink()
         val chosen = scope.async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
-            sources.state.first { it.link === pending && !it.choosingLinkSource }
+            sources.state.first { it.link === pending && it.linkSourceSelection == null }
         }
         sources.chooseLinkSource(source.id)
         assertEquals(source.id, withTimeout(20_000) { chosen.await() }.browsing?.source)
     }
 
     @Test
-    fun theCollectionChoiceIsPublishedWithTheSourceItFollows() = sourcesTest {
-        val source = setUp()
-        val titles = listOf("/s/1", "/s/2").map {
-            SourceLinkFixture.title(seriesKey = it, sourceKey = SourceFixture.sourceIds.first().value.toString(), added = false)
+    fun theCollectionChoiceIsPublishedWithTheSourceItFollows() {
+        val driver = RestoreDriver()
+        sourcesTest(driver = driver) {
+            val other = setUp(1)
+            val source = setUp()
+            val titles = listOf("/s/1", "/s/2").map {
+                SourceLinkFixture.title(seriesKey = it, sourceKey = SourceFixture.sourceIds.first().value.toString(), added = false)
+            }
+            val editions = SourceLinkFixture.restore(databasePath, titles)
+            sources.open(ListedTitle("/s/1", "Title 1"))
+            browsing { it.opened?.matches?.isNotEmpty() == true }
+            sources.linkMatch(editions.getValue("/s/1"))
+            browsing { it.opened?.link != null }
+            sources.confirmLink()
+            until { it.notice != null }
+            assertEquals(source.id, importedLink(editions.getValue("/s/1"))?.source)
+            sources.browse(null)
+            val pending = PendingSourceLink(editions.getValue("/s/2"), null, library { it.loaded }.listingVersion, Agreement())
+            val chosen = scope.async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                sources.state.first { it.link === pending && it.linkSourceSelection == null }
+            }
+            val gate = ReadGate()
+            driver.beforeReceipt = gate::hold
+            try {
+                sources.linkToSource(pending)
+                gate.awaitRead()
+                sources.chooseLinkSource(other.id)
+            } finally {
+                gate.release()
+            }
+            assertEquals(source.id, withTimeout(20_000) { chosen.await() }.browsing?.source)
         }
-        val editions = SourceLinkFixture.restore(databasePath, titles)
-        sources.open(ListedTitle("/s/1", "Title 1"))
-        browsing { it.opened?.matches?.isNotEmpty() == true }
-        sources.linkMatch(editions.getValue("/s/1"))
-        browsing { it.opened?.link != null }
-        sources.confirmLink()
-        until { it.notice != null }
-        assertEquals(source.id, importedLink(editions.getValue("/s/1"))?.source)
-        sources.browse(null)
-        val pending = PendingSourceLink(editions.getValue("/s/2"), null, library { it.loaded }.listingVersion, Agreement())
-        val chosen = scope.async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
-            sources.state.first { it.link === pending && !it.choosingLinkSource }
-        }
-        sources.linkToSource(pending)
-        assertEquals(source.id, withTimeout(20_000) { chosen.await() }.browsing?.source)
     }
 
     @Test
-    fun aSourceChosenBeforeTheCollectionLookupFinishesStaysOpen() {
+    fun aFailedCollectionLookupOffersNoSources() {
+        val driver = RestoreDriver()
+        sourcesTest(driver = driver) {
+            setUp()
+            val pending = PendingSourceLink(seedImported(), null, library { it.loaded }.listingVersion, Agreement())
+            driver.refuseReceipt = true
+            sources.linkToSource(pending)
+            pending.agreement.awaitInvalidation()
+            val state = until { it.notice != null }
+            assertNull(state.link)
+            assertNull(state.linkSourceSelection)
+            assertEquals(SourceLinkRefusal.NotEligible.words, state.notice)
+        }
+    }
+
+    @Test
+    fun aFirstSourceCanOnlyBeChosenAfterTheCollectionLookup() {
         val driver = RestoreDriver()
         sourcesTest(driver = driver) {
             val source = setUp()
@@ -1319,21 +1347,20 @@ class SourceControllerTest {
             sources.browse(null)
             val gate = ReadGate()
             driver.beforeReceipt = gate::hold
-            val work = sources.privateField("work") as Job
-            val before = work.children.toSet()
-            val lookup: Job
             try {
                 sources.linkToSource(pending)
                 gate.awaitRead()
-                lookup = work.children.single { it !in before }
+                assertEquals(LinkSourceSelection.Checking, sources.state.value.linkSourceSelection)
                 sources.chooseLinkSource(source.id)
+                assertNull(sources.state.value.browsing)
             } finally {
                 gate.release()
             }
-            withTimeout(20_000) { lookup.join() }
+            until { it.linkSourceSelection == LinkSourceSelection.Choosing }
+            sources.chooseLinkSource(source.id)
             browsing { it.titles.isNotEmpty() }
             assertEquals(source.id, sources.state.value.browsing?.source)
-            assertFalse(sources.state.value.choosingLinkSource)
+            assertNull(sources.state.value.linkSourceSelection)
         }
     }
 
@@ -1506,6 +1533,7 @@ class SourceControllerTest {
         val stored = library { it.editions.isNotEmpty() }.editions.single()
         val pending = PendingSourceLink(imported, null, library.state.value.listingVersion, Agreement())
         sources.linkToSource(pending)
+        until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
         sources.open(title)
@@ -2335,6 +2363,7 @@ class SourceControllerTest {
         val source = setUp()
         val edition = seedImported()
         sources.linkToSource(PendingSourceLink(edition, null, library { it.loaded }.listingVersion, Agreement()))
+        until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
         sources.open(ListedTitle("/s/1", "Title 1"))
@@ -2445,6 +2474,7 @@ class SourceControllerTest {
         val edition = seedImported()
         val pending = PendingSourceLink(edition, null, library { it.loaded }.listingVersion, Agreement())
         sources.linkToSource(pending)
+        until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
         installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
         until { it.sources.single().standing == SourceStanding.ExtensionDamaged }
@@ -2552,6 +2582,7 @@ class SourceControllerTest {
             val edition = seedImported()
             val pending = PendingSourceLink(edition, null, library { it.loaded }.listingVersion, Agreement())
             sources.linkToSource(pending)
+            until { it.linkSourceSelection == LinkSourceSelection.Choosing }
             sources.chooseLinkSource(source.id)
             browsing { it.titles.isNotEmpty() }
             try {
@@ -2618,6 +2649,7 @@ class SourceControllerTest {
         val version = library { it.loaded }.listingVersion
 
         sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
+        until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
         sources.open(ListedTitle("/s/1", "Title 1"))
@@ -2646,6 +2678,7 @@ class SourceControllerTest {
         )
 
         sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
+        until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
         sources.open(ListedTitle("/s/1", "Title 1"))
@@ -2679,6 +2712,7 @@ class SourceControllerTest {
         val edition = seedImported()
         val version = library { it.loaded }.listingVersion
         sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
+        until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
         sources.open(ListedTitle("/s/1", "Title 1"))
@@ -2780,6 +2814,7 @@ class SourceControllerTest {
         val edition = seedImported()
         val version = library { it.loaded }.listingVersion
         sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
+        until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
         sources.open(ListedTitle("/s/1", "Title 1"))
@@ -2944,6 +2979,7 @@ class SourceControllerTest {
         rawExecute(library.databasePath, "DROP TABLE imported_chapter")
         val version = library { it.loaded }.listingVersion
         sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
+        until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
         sources.open(ListedTitle("/s/1", "Title 1"))
@@ -3042,6 +3078,7 @@ class SourceControllerTest {
         val version = library { it.loaded }.listingVersion
 
         sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
+        until { it.linkSourceSelection == LinkSourceSelection.Choosing }
         sources.chooseLinkSource(source.id)
         browsing { it.titles.isNotEmpty() }
         sources.open(ListedTitle("/s/1", "Title 1"))

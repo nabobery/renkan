@@ -27,6 +27,7 @@ import app.renkan.library.Agreement
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.RepositoryId
+import app.renkan.source.LinkSourceSelection
 import app.renkan.source.PendingSourceLink
 import app.renkan.source.Sources
 import kotlinx.coroutines.CoroutineStart
@@ -242,7 +243,7 @@ private fun Sources(
     val leave = {
         when {
             // The link ends where it started, so nothing it agreed to outlives the flow.
-            state.choosingLinkSource -> onBack()
+            state.linkSourceSelection != null -> onBack()
             opened != null -> sources.open(null)
             browsing != null -> sources.browse(null)
             searching -> {
@@ -260,12 +261,13 @@ private fun Sources(
         else -> saved.SaveableStateProvider("list") { SourcesScreen(state, sources, leave, onSearch = { sources.resumeSearch(); onSearching(true) }) }
     }
     val link = state.link
-    if (link != null && state.choosingLinkSource) {
+    if (link != null && state.linkSourceSelection != null) {
         val title = state.browsing?.opened?.let { it.title.title.ifBlank { it.title.key } }
         // The collection's first link picks its source; every later link uses the same one.
         LinkSourceChooser(
             title ?: "this title",
             state.sources,
+            checking = state.linkSourceSelection == LinkSourceSelection.Checking,
             onChoose = sources::chooseLinkSource,
             onCancel = onBack,
         )

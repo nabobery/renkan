@@ -328,7 +328,7 @@ class SourceController(
         covers.forget()
         mutableState.update {
             it.copy(
-                choosingLinkSource = it.choosingLinkSource && source == null,
+                linkSourceSelection = it.linkSourceSelection.takeIf { source == null },
                 browsing = known?.let { source -> Browsing(source.id, connection = source.connection) },
             )
         }
@@ -606,23 +606,28 @@ class SourceController(
             requested = null
             // A link the library starts outlives the title it was started from, until it is written or cancelled.
             linkFromMatch = false
-            mutableState.update { it.copy(link = request, choosingLinkSource = true) }
+            mutableState.update { it.copy(link = request, linkSourceSelection = LinkSourceSelection.Checking) }
         }
         scope.launch(work) {
-            val follows = try {
-                library.importedCollectionOf(request.editionId)?.follows
-            } catch (_: Exception) {
-                null
-            }
+            val collection = answerOf { library.importedCollectionOf(request.editionId) }.getOrNull()
             synchronized(lock) {
                 val current = mutableState.value
-                if (current.link === request && current.choosingLinkSource) browse(follows)
+                if (current.link !== request || current.linkSourceSelection != LinkSourceSelection.Checking) return@launch
+                if (collection == null) {
+                    endVisit()
+                    say(SourceLinkRefusal.NotEligible.words)
+                    return@launch
+                }
+                browse(collection.follows)
+                if (collection.follows == null) {
+                    mutableState.update { if (it.link === request) it.copy(linkSourceSelection = LinkSourceSelection.Choosing) else it }
+                }
             }
         }
     }
 
     override fun chooseLinkSource(source: SourceInstanceId): Unit = synchronized(lock) {
-        if (mutableState.value.choosingLinkSource) browse(source)
+        if (mutableState.value.linkSourceSelection == LinkSourceSelection.Choosing) browse(source)
     }
 
     override fun confirmLink() {
@@ -640,7 +645,7 @@ class SourceController(
             // The agreement stays reachable until the write answered, so leaving can still end it.
             writingLink = pending
             linkFromMatch = false
-            mutableState.update { it.copy(link = null, choosingLinkSource = false) }
+            mutableState.update { it.copy(link = null, linkSourceSelection = null) }
             Triple(pending, listed, shown)
         }
         scope.launch(work) {
@@ -687,7 +692,7 @@ class SourceController(
             linkFromMatch = false
             // Nothing the person asked for before cancelling is honoured afterwards.
             requested = null
-            mutableState.update { it.copy(link = null, choosingLinkSource = false) }
+            mutableState.update { it.copy(link = null, linkSourceSelection = null) }
             showTitle { it.copy(link = null, linkRefusal = null) }
             current
         }
@@ -1053,7 +1058,7 @@ class SourceController(
             linkVisit = null
             linkFromMatch = false
             if (current != null || writing != null) requested = null
-            mutableState.update { it.copy(link = null, choosingLinkSource = false) }
+            mutableState.update { it.copy(link = null, linkSourceSelection = null) }
             showTitle { it.copy(link = null, linkRefusal = null) }
             current to writing
         }

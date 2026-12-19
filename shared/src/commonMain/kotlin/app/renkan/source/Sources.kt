@@ -165,9 +165,11 @@ data class SourcesState(
     val notice: String? = null,
     /** The link being set up from the library, or null when there is none. */
     val link: PendingSourceLink? = null,
-    /** Whether the collection of [link] follows no source yet, so the person still chooses one. */
-    val choosingLinkSource: Boolean = false,
+    val linkSourceSelection: LinkSourceSelection? = null,
 )
+
+/** A choice is available only once the collection is known to follow no source. */
+enum class LinkSourceSelection { Checking, Choosing }
 
 /**
  * A source that [origin]'s version of [packageName] provides. [sites] are the websites its repository
