@@ -241,6 +241,12 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
     suspend fun <T> read(block: (LibraryReader) -> T): T =
         transaction("BEGIN DEFERRED", ::SqlLibraryReader, block)
 
+    /** Reads one commit in insertion order, except for receipts, which have their own commit sequence. */
+    internal suspend fun backupSnapshot(limits: SnapshotLimits, selection: BackupSelection = BackupSelection()): List<BackupRow> {
+        val context = currentCoroutineContext()
+        return read { connection.backupRows(limits, selection) { context.ensureActive() } }
+    }
+
     /**
      * Commits when [block] returns and rolls back when it throws. A failed import prevents
      * further imports and commit, even if [block] catches the exception.
