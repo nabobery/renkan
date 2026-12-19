@@ -26,7 +26,7 @@ enum class Shape {
 /** How much library to write. [overBy] adds chapters past [chapters], as a refusal run needs. */
 data class CapacitySpec(val shape: Shape, val chapters: Int, val seed: Long, val overBy: Int = 0) {
     init {
-        require(chapters > 0 && overBy >= 0)
+        require(chapters > 0 && overBy >= 0 && chapters <= Int.MAX_VALUE - overBy)
     }
 
     val written: Int get() = chapters + overBy
@@ -106,15 +106,15 @@ private fun plans(spec: CapacitySpec): List<TitlePlan> {
         }
         Shape.LargestTitle -> listOf(plan(0, total))
         Shape.Skew -> {
-            val largest = total / 2
+            val largest = maxOf(1, total / 2)
             val rest = total - largest
-            val titles = maxOf(1, total / 100)
-            // Harmonic weights, so each title in the tail holds less than the one before it.
+            val titles = minOf(rest, maxOf(1, total / 100))
             val weights = (0 until titles).map { 1.0 / (it + 1) }
             val sum = weights.sum()
             val tail = weights.map { weight -> (rest * weight / sum).toInt().coerceAtLeast(1) }
             val tailTotal = tail.sum()
-            val tailWithRest = tail.toMutableList().also { it[it.lastIndex] += rest - tailTotal }
+            val tailWithRest = tail.toMutableList()
+            repeat(rest - tailTotal) { at -> tailWithRest[at % tailWithRest.size]++ }
             listOf(plan(0, largest)) + tailWithRest.mapIndexed { at, chapters -> plan(at + 1, chapters) }
         }
     }

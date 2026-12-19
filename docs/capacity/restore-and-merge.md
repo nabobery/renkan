@@ -42,7 +42,7 @@ No other build ran on the machine during the kept runs. An earlier emulator matr
 
 The gates are experiment thresholds, not observed limits or promises. A boundary holds when it has at least five fresh passing runs and no failures, and when every passing run holds every gate:
 
-- the write, each competing wait, and the first listing take at most 2 s, and the bookmark relist at most 1 s
+- the write, competing save, post-commit publication wait, and the first listing take at most 2 s, and the bookmark relist at most 1 s
 - a reopen and a rescan with nothing connected take at most 5 s
 - the Java peak, less the unused allocations, leaves 20% of the class free
 - free space on the database's volume is at least 1.25 times the database's growth plus 32 MiB
@@ -51,9 +51,13 @@ Native headroom has no budget yet. The figures below report native peaks, but th
 
 ## Results
 
+The post-commit publication wait (named `competingListing` in the kept raw results) ends at any newer listing observed after commit, which may come from the restore or competing save rather than the retry request. The tables use overall memory peaks; samples spanning phase changes still count there, while future phase peaks omit them.
+
+The kept rescan timings used an immediate activity read to confirm admission; future runs wait for a newer listing and idle activity so a fast completion cannot cause a false failure. The kept skew backups placed rounding remainder in the last title; future backups distribute it from the start of the tail to preserve non-increasing sizes. These libraries have the same chapter totals but different tail distributions.
+
 ### Emulator
 
-Every figure is the worst of the passing runs. "Save waits" is the competing save, which waited at least as long as the competing listing in all 260 runs that measured both. A refused merge reports the first listing and peaks of the earlier import it needed first.
+Every figure is the worst of the passing runs. "Save waits" is the competing save, which waited at least as long as the post-commit publication wait in all 260 runs that measured both. A refused merge reports the first listing and peaks of the earlier import it needed first.
 
 | Heap class (MiB) | Scenario | Shape | Chapters | Passed | Outcome | Write (ms) | Save waits (ms) | First listing (ms) | Bookmark relist (ms) | Reopen (ms) | Rescan (ms) | Mixed / local-only rescan (ms) | Java peak (MiB) | Native peak (MiB) | PSS or RSS (MiB) | Database + journal (MiB) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -259,6 +263,8 @@ On the desktop:
 - Reopen in a cold run, which leaves out the JVM's own start, takes 150–200 ms even for 1,000 chapters, and at most 997 ms at 200,000.
 
 Both platforms agree on the shape of the cost. Memory is not what limits a large restore or merge here. The limit is the length of the single write transaction, and everything that waits behind it.
+
+The raw results' `admissibleUnderCurrentAccounting` field names the selected budget mode, not admission. Future results call it `usesProductionAccounting` and report `admitted` separately from the observed outcome. The admission statements above follow outcomes. Java headroom qualifies a group only if every run actually had at least the requested heap; a group with any smaller heap is `n.a.`. The tables here retain the measured figures and have not been regenerated.
 
 ## Merge under the current accounting
 

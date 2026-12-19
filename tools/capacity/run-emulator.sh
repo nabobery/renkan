@@ -27,8 +27,8 @@ APK=${APK:-shared/build/outputs/apk/androidTest/shared-androidTest.apk}
 KEPT=capacity/kept/library.db
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-OUT="$root/$OUT"
-APK="$root/$APK"
+case "$OUT" in /*) ;; *) OUT="$root/$OUT" ;; esac
+case "$APK" in /*) ;; *) APK="$root/$APK" ;; esac
 MATRIX="$root/tools/capacity/matrix.txt"
 RESULTS="$OUT/results.jsonl"
 STOPPED=0
@@ -185,7 +185,8 @@ print(json.dumps({
     "productionAvailableBytes": 0,
     "availableBytes": 0,
     "mergeAllowanceBytes": 0,
-    "admissibleUnderCurrentAccounting": True,
+    "usesProductionAccounting": parts[0].lower() != "mergemeasured",
+    "admitted": False,
     "ballastBytes": 0,
     "memoryClassMiB": None,
     "largeMemoryClassMiB": None,
@@ -270,6 +271,7 @@ instrument() {
     limit=$1
     shift
     STOPPED=0
+    INSTRUMENT_FAILED=0
     STARTED_AT=$(now)
     "$ADB" shell "$@" >"$OUT/instrument.log" 2>&1 &
     watcher=$!
@@ -285,7 +287,8 @@ instrument() {
         sleep 5
         waited=$((waited + 5))
     done
-    wait "$watcher" || true
+    if ! wait "$watcher"; then INSTRUMENT_FAILED=1; fi
+    if ! grep -Eq '^OK \([0-9]+ tests?\)' "$OUT/instrument.log"; then INSTRUMENT_FAILED=1; fi
     ENDED_AT=$(now)
     return 0
 }
@@ -318,6 +321,7 @@ for heap in $HEAPS; do
                 # What the setup had to say, and whether it had to be stopped, is read before the cold process
                 # replaces both the result file and STOPPED with its own.
                 setup_stopped=$STOPPED
+                setup_failed=$INSTRUMENT_FAILED
                 setup=$(matching_result "restore:$recipe" "$heap" "$run") || setup=""
                 remove_result
                 outcome=""
@@ -326,6 +330,8 @@ for heap in $HEAPS; do
                 fi
                 if [ "$setup_stopped" = "1" ]; then
                     record_failed "$entry" "$heap" "$run" "its setup restore was stopped after $limit seconds"
+                elif [ "$setup_failed" = "1" ]; then
+                    record_failed "$entry" "$heap" "$run" "its setup instrumentation did not complete successfully"
                 elif [ -z "$outcome" ]; then
                     record_failed "$entry" "$heap" "$run" "its setup restore did not pass"
                 elif [ "$outcome" = "refusedbypreviewlimits" ]; then
@@ -344,6 +350,8 @@ for heap in $HEAPS; do
                         "$RUNNER" || true
                     if [ "$STOPPED" = "1" ]; then
                         record_failed "$entry" "$heap" "$run" "it was stopped after $limit seconds"
+                    elif [ "$INSTRUMENT_FAILED" = "1" ]; then
+                        record_failed "$entry" "$heap" "$run" "instrumentation did not complete successfully"
                     elif line=$(matching_result "$entry" "$heap" "$run"); then
                         record_line "$line"
                     else
@@ -360,6 +368,8 @@ for heap in $HEAPS; do
                     "$RUNNER" || true
                 if [ "$STOPPED" = "1" ]; then
                     record_failed "$entry" "$heap" "$run" "it was stopped after $limit seconds"
+                elif [ "$INSTRUMENT_FAILED" = "1" ]; then
+                    record_failed "$entry" "$heap" "$run" "instrumentation did not complete successfully"
                 elif line=$(matching_result "$entry" "$heap" "$run"); then
                     record_line "$line"
                 else

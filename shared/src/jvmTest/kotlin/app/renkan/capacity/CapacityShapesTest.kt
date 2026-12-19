@@ -7,8 +7,10 @@ import app.renkan.backup.ImportSnapshot
 import java.io.ByteArrayOutputStream
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 
@@ -34,9 +36,24 @@ class CapacityShapesTest {
     )
 
     @Test
+    fun chapterCountCannotOverflow() {
+        assertFailsWith<IllegalArgumentException> { CapacitySpec(Shape.Uniform, Int.MAX_VALUE, 1, overBy = 1) }
+    }
+
+    @Test
+    fun skewTailStaysNonIncreasingWithExactTotal() {
+        val sizes = decoded(CapacitySpec(Shape.Skew, 1_000, 1)).series.map { it.chapters.size }
+        assertEquals(500, sizes.first())
+        assertEquals(1_000, sizes.sum())
+        assertTrue(sizes.zipWithNext().all { (a, b) -> a >= b }, "$sizes")
+    }
+
+    @Test
     fun everyShapeHoldsTheCountsItWasGiven() {
         for (spec in Shape.entries.map { shape -> CapacitySpec(shape, 1_000, seed = 1) }) {
-            assertEquals(expectedCounts(spec), counts(decoded(spec)), "$spec")
+            val found = counts(decoded(spec))
+            assertEquals(expectedCounts(spec), found, "$spec")
+            assertEquals(spec.written, found.chapters, "$spec")
         }
     }
 
@@ -73,6 +90,8 @@ class CapacityShapesTest {
         val spec = CapacitySpec(Shape.WideText, 1_000, seed = 3)
         val snapshot = decoded(spec)
         assertTrue(snapshot.series.any { series -> (series.description?.length ?: 0) > 0 && 'あ' in series.title.value })
-        assertTrue(snapshot.series.all { series -> (series.description?.length ?: 0) * 2 <= BackupLimits().maxTextBytes })
+        val descriptions = snapshot.series.map { assertNotNull(it.description) }
+        assertTrue(descriptions.all { 'あ' in it && it.encodeToByteArray().size > it.length }, "descriptions are not multibyte")
+        assertTrue(descriptions.all { it.encodeToByteArray().size <= BackupLimits().maxTextBytes })
     }
 }

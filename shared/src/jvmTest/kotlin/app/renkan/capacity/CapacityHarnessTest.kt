@@ -60,12 +60,24 @@ class CapacityHarnessTest {
         val line = result.toJsonLine()
         for (key in listOf(
             "platform", "heapClassMiB", "maxMemory", "productionAvailableBytes", "availableBytes", "mergeAllowanceBytes",
-            "admissibleUnderCurrentAccounting", "ballastBytes", "memoryClassMiB", "largeMemoryClassMiB", "scenario", "shape",
+            "usesProductionAccounting", "admitted", "ballastBytes", "memoryClassMiB", "largeMemoryClassMiB", "scenario", "shape",
             "chapters", "seed", "run", "outcome", "passed", "reason", "timings", "memory", "disk", "initialDbBytes",
             "freeBytesDb", "freeBytesStaging", "diskGate", "restoreUsage", "mergeUsage", "expected", "found", "checks",
         )) {
-            assertTrue(line.contains("\"$key\""), "${result.scenario} has no $key in $line")
+            assertTrue(key in topLevelKeys(line), "${result.scenario} has no top-level $key in $line")
         }
+    }
+
+    @Test
+    fun backupSetupFailureIsReportedWithoutSampling() = runBlocking {
+        val dir = directory("setup-failure")
+        val cfg = config(Scenario.Restore, dir.resolve("library.db"))
+        Files.createDirectories(cfg.workDir.resolve("backup.gz"))
+        val result = runCapacity(cfg, DesktopProbe(), documents)
+        assertEquals(CapacityResult.OUTCOME_FAILED, result.outcome)
+        assertFalse(result.passed)
+        assertEquals(0L, result.memory.getValue("all").javaBytes)
+        assertFalse(Files.exists(cfg.workDir))
     }
 
     @Test
@@ -74,7 +86,7 @@ class CapacityHarnessTest {
         val result = runCapacity(config(Scenario.Restore, database), DesktopProbe(), documents)
         assertReported(
             result,
-            TimingNames.ImportWrite, TimingNames.CompetingSave, TimingNames.CompetingListing, TimingNames.FirstListing,
+            TimingNames.ImportWrite, TimingNames.CompetingSave, TimingNames.PostCommitPublication, TimingNames.FirstListing,
             TimingNames.BookmarkRelist, TimingNames.Rescan, TimingNames.Reopen, TimingNames.Integrity, TimingNames.ForeignKeys,
         )
         assertEquals("imported", result.outcome)
@@ -87,7 +99,7 @@ class CapacityHarnessTest {
         // Both requests asked for during the write began inside it, before its commit.
         assertEquals(true, result.checks["saveStartedInWrite"], "the save began outside the write")
         assertEquals(true, result.checks["listingStartedInWrite"], "the listing began outside the write")
-        assertTrue(result.timings.getValue(TimingNames.CompetingListing) > 0, "the listing waited for nothing")
+        assertTrue(result.timings.getValue(TimingNames.PostCommitPublication) > 0, "the listing waited for nothing")
         assertTrue(!result.toJsonLine().contains(database.parent.toString()), "The result names a path")
     }
 
@@ -141,7 +153,7 @@ class CapacityHarnessTest {
             localChapters,
         )
         assertReported(result)
-        assertTrue(!result.admissibleUnderCurrentAccounting, "A measured merge claims production accounting admits it")
+        assertTrue(!result.usesProductionAccounting, "A measured merge claims production accounting admits it")
         assertEquals(112L shl 20, result.productionAvailableBytes)
         assertEquals(DEFAULT_MERGE_ALLOWANCE_BYTES, result.mergeAllowanceBytes)
         assertEquals(
@@ -149,6 +161,7 @@ class CapacityHarnessTest {
             result.availableBytes,
             "A measured merge was given no allowance beside the preview",
         )
+        assertTrue(result.admitted)
         assertEquals("merged", result.outcome, "${result.reason}; checks ${result.checks}")
         assertEquals(result.expected, result.found)
     }
@@ -163,6 +176,8 @@ class CapacityHarnessTest {
             localChapters,
         )
         assertReported(result)
+        assertTrue(result.usesProductionAccounting)
+        assertFalse(result.admitted)
         assertEquals("refusedNoMergeRoom", result.outcome)
         // The library compared the file and refused it, rather than the run predicting the refusal.
         val compared = result.mergeUsage.filter { it.phase == "Compare" }
@@ -301,5 +316,28 @@ class CapacityHarnessTest {
         assertEquals("failed", result.outcome, "the run replaced what the refusal recorded")
         assertEquals(false, result.checks["declinedPastCap"], "no ask saw past the cap, and the run says one did")
         assertEquals(true, result.checks["noWrite"], "the refused run wrote something")
+    }
+
+    /** The keys of the outermost object of [json], so that a key nested deeper doesn't count. */
+    private fun topLevelKeys(json: String): Set<String> {
+        val keys = HashSet<String>()
+        var depth = 0
+        var i = 0
+        while (i < json.length) {
+            when (json[i]) {
+                '{', '[' -> depth++
+                '}', ']' -> depth--
+                '"' -> {
+                    val start = i + 1
+                    i = start
+                    while (json[i] != '"') i += if (json[i] == '\\') 2 else 1
+                    var next = i + 1
+                    while (next < json.length && json[next].isWhitespace()) next++
+                    if (depth == 1 && next < json.length && json[next] == ':') keys += json.substring(start, i)
+                }
+            }
+            i++
+        }
+        return keys
     }
 }

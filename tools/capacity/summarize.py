@@ -16,7 +16,7 @@ MIB = 1024 * 1024
 TIMINGS = [
     "importWrite",
     "competingSave",
-    "competingListing",
+    "postCommitPublication",
     "firstListing",
     "bookmarkRelist",
     "rescan",
@@ -34,7 +34,7 @@ TIMINGS = [
 RESTORE_FIGURES = [
     "importWrite",
     "competingSave",
-    "competingListing",
+    "postCommitPublication",
     "firstListing",
     "bookmarkRelist",
     "rescan",
@@ -68,7 +68,7 @@ REQUIRED_TIMINGS = {
 PROVISIONAL_MS = {
     "transaction": ("importWrite", 2000),
     "competingSave": ("competingSave", 2000),
-    "competingListing": ("competingListing", 2000),
+    "postCommitPublication": ("postCommitPublication", 2000),
     "firstListing": ("firstListing", 2000),
     "bookmarkRelist": ("bookmarkRelist", 1000),
     "coldStart": ("reopen", 5000),
@@ -177,11 +177,18 @@ def outcomes_of(runs):
     return ", ".join(f"{name} x{count}" for name, count in sorted(counts.items()))
 
 
+def timing_of(run, name):
+    timings = run.get("timings", {})
+    if name == "postCommitPublication" and name not in timings:
+        return timings.get("competingListing")
+    return timings.get(name)
+
+
 def measurements(runs):
     """What every run of one group measured: each timing, and the peaks above what the run took itself."""
     timings = {}
     for name in TIMINGS:
-        found = [int(run["timings"][name]) for run in runs if name in run.get("timings", {})]
+        found = [int(timing_of(run, name)) for run in runs if timing_of(run, name) is not None]
         timings[name] = (median_of(found), worst_of(found)) if found else None
     java = []
     native = []
@@ -217,7 +224,7 @@ def timing_gate(runs, timing, limit, scenario):
         return False
     found = []
     for run in passing:
-        value = run.get("timings", {}).get(timing)
+        value = timing_of(run, timing)
         if value is None:
             return False
         found.append(int(value))
@@ -255,7 +262,7 @@ def gates_of(runs, memory, heap_bytes):
         else all(run.get("diskGate", {}).get("passed", False) for run in runs)
     # A class above the heap the run really had is not modelled, so its headroom has nothing to say.
     java = memory["java"]
-    gates["javaHeadroom"] = None if java is None or heap_bytes > max(int(run["maxMemory"]) for run in runs) \
+    gates["javaHeadroom"] = None if java is None or any(heap_bytes > int(run["maxMemory"]) for run in runs) \
         else java[1] <= JAVA_HEADROOM * heap_bytes
     # No native budget is defined yet: the run reports what the native heap took, and the gate says nothing.
     gates["nativeHeadroom"] = UNDEFINED

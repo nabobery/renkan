@@ -11,7 +11,9 @@ import java.util.concurrent.TimeUnit
  * own, since that needs a process of its own on this platform. A figure it cannot read is null, which the
  * result records as such.
  */
-class DesktopProbe : Probe {
+class DesktopProbe(private val residentProcess: () -> Process = {
+    ProcessBuilder("ps", "-o", "rss=", "-p", ProcessHandle.current().pid().toString()).redirectErrorStream(true).start()
+}) : Probe {
 
     override val platform = CapacityResult.PLATFORM_DESKTOP
 
@@ -27,17 +29,21 @@ class DesktopProbe : Probe {
 
     private fun readResident(): Long? {
         if (System.getProperty("os.name").orEmpty().startsWith("Windows", ignoreCase = true)) return null
-        val process = ProcessHandle.current()
+        var started: Process? = null
         return try {
-            val started = ProcessBuilder("ps", "-o", "rss=", "-p", process.pid().toString()).redirectErrorStream(true).start()
+            started = residentProcess()
+            if (!started.waitFor(2, TimeUnit.SECONDS)) return null
             val output = started.inputStream.bufferedReader().use { it.readText() }
-            if (!started.waitFor(2, TimeUnit.SECONDS)) {
-                started.destroyForcibly()
-                return null
-            }
             output.trim().lines().firstOrNull()?.trim()?.toLongOrNull()?.let { it * 1024 }
         } catch (_: Exception) {
             null
+        } finally {
+            started?.let {
+                if (it.isAlive) it.destroyForcibly()
+                runCatching { it.inputStream.close() }
+                runCatching { it.errorStream.close() }
+                runCatching { it.outputStream.close() }
+            }
         }
     }
 }

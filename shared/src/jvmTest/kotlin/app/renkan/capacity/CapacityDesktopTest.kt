@@ -31,20 +31,22 @@ class CapacityDesktopTest {
         val results = out.resolve("results.jsonl")
         val failures = ArrayList<String>()
         var measured = 0
-        // What an earlier run that was killed left behind is removed before this one starts.
-        removeEarlierRuns()
-        for (heap in heaps) for (entry in entries) for (run in 1..runs) {
-            // Every attempt is kept: one that left no line of its own is recorded as the failure it was, in the
-            // shape the emulator script writes, so that no run is missing from the group it belongs to.
-            val line = if (entry.startsWith("cold:")) coldLine(entry, run, heap, allowance, failures)
-                else resultLine(entry, run, heap, allowance, failures)
-            measured++
-            Files.writeString(results, stamped(line) + "\n", Charsets.UTF_8, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND)
-            println(line)
+        DesktopRunLock.acquire().use {
+            // What an earlier run that was killed left behind is removed before this one starts.
+            removeEarlierRuns()
+            for (heap in heaps) for (entry in entries) for (run in 1..runs) {
+                // Every attempt is kept: one that left no line of its own is recorded as the failure it was, in the
+                // shape the emulator script writes, so that no run is missing from the group it belongs to.
+                val line = if (entry.startsWith("cold:")) coldLine(entry, run, heap, allowance, failures)
+                    else resultLine(entry, run, heap, allowance, failures)
+                measured++
+                Files.writeString(results, stamped(line) + "\n", Charsets.UTF_8, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND)
+                println(line)
+            }
+            assertTrue(measured > 0, "no capacity run happened")
+            assertTrue(results.toFile().length() > 0, "no result was kept")
+            assertEquals(emptyList(), failures)
         }
-        assertTrue(measured > 0, "no capacity run happened")
-        assertTrue(results.toFile().length() > 0, "no result was kept")
-        assertEquals(emptyList(), failures)
     }
 
     /** Runs [entry] once, returns the line to keep, and names what went wrong with it in [failures]. */
@@ -131,7 +133,8 @@ class CapacityDesktopTest {
             "\"productionAvailableBytes\":0",
             "\"availableBytes\":0",
             "\"mergeAllowanceBytes\":0",
-            "\"admissibleUnderCurrentAccounting\":true",
+            "\"usesProductionAccounting\":${!entry.startsWith("mergeMeasured:")}",
+            "\"admitted\":false",
             "\"ballastBytes\":0",
             "\"memoryClassMiB\":null",
             "\"largeMemoryClassMiB\":null",
@@ -240,5 +243,20 @@ class CapacityDesktopTest {
 
         /** What a cold run's setup restore was refused with, which the cold run of that class expects too. */
         const val SETUP_REFUSAL_REASON = "its setup restore was refused by the preview limits, as expected"
+    }
+}
+
+internal object DesktopRunLock {
+    fun acquire(): AutoCloseable {
+        val path = Path.of(System.getProperty("java.io.tmpdir"), "renkan-capacity.lock")
+        val channel = java.nio.channels.FileChannel.open(path, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE)
+        try {
+            val lock = try { channel.tryLock() } catch (_: java.nio.channels.OverlappingFileLockException) { null }
+            checkNotNull(lock) { "Another desktop capacity runner holds $path" }
+            return AutoCloseable { try { lock.release() } finally { channel.close() } }
+        } catch (failure: Throwable) {
+            channel.close()
+            throw failure
+        }
     }
 }

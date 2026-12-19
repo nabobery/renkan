@@ -18,7 +18,7 @@ MIB = 1024 * 1024
 RESTORE_TIMINGS = {
     "importWrite": 900,
     "competingSave": 120,
-    "competingListing": 200,
+    "postCommitPublication": 200,
     "firstListing": 1000,
     "bookmarkRelist": 400,
     "rescan": 800,
@@ -82,7 +82,8 @@ def result(
         "productionAvailableBytes": 298 * MIB,
         "availableBytes": 298 * MIB,
         "mergeAllowanceBytes": 64 * MIB,
-        "admissibleUnderCurrentAccounting": scenario.lower() != "mergemeasured",
+        "usesProductionAccounting": scenario.lower() != "mergemeasured",
+        "admitted": (outcome or "imported") in ("imported", "merged"),
         "ballastBytes": ballast,
         "memoryClassMiB": 256,
         "largeMemoryClassMiB": 512,
@@ -121,7 +122,8 @@ def runner_line(scenario, run, outcome, passed, reason, platform="desktop", heap
         "productionAvailableBytes": 0,
         "availableBytes": 0,
         "mergeAllowanceBytes": 0,
-        "admissibleUnderCurrentAccounting": True,
+        "usesProductionAccounting": scenario.lower() != "mergemeasured",
+        "admitted": False,
         "ballastBytes": 0,
         "memoryClassMiB": None,
         "largeMemoryClassMiB": None,
@@ -161,6 +163,17 @@ def gates_of(lines):
 
 
 class SummarizeTest(unittest.TestCase):
+
+    def test_historical_publication_key_keeps_its_values_and_gate(self):
+        line = result("desktop", "restore", 1, 1000, 100 * MIB, 0)
+        line["timings"]["competingListing"] = line["timings"].pop("postCommitPublication")
+        row = summarize.rows_for([line])[0]
+        self.assertEqual((200, 200), row["timings"]["postCommitPublication"])
+        self.assertTrue(row["gates"]["postCommitPublication"])
+
+    def test_one_smaller_actual_heap_disqualifies_the_group(self):
+        lines = [dict(FIXTURE[0], maxMemory=256 * MIB), FIXTURE[1]]
+        self.assertIsNone(gates_of(lines)["javaHeadroom"])
 
     def lines(self):
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as stream:

@@ -1,6 +1,7 @@
 package app.renkan.capacity
 
 import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteException
 import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
@@ -50,7 +51,6 @@ class TimingDriver : SQLiteDriver {
     val writeEndNanos: Long get() = endedNanos
 
     private var writing = false
-    private var isImmediate = false
     private var capped = false
 
     fun reset() {
@@ -67,17 +67,24 @@ class TimingDriver : SQLiteDriver {
         val db = BundledSQLiteDriver().open(fileName)
         return object : SQLiteConnection by db {
             override fun prepare(sql: String): SQLiteStatement {
-                if (sql.startsWith("BEGIN")) {
-                    isImmediate = sql == "BEGIN IMMEDIATE"
-                }
-                if (isImmediate && !writing && writeCount == 0) begin()
                 if (writing && !capped && capPagesAfterFirstSeriesInsert && sql.startsWith("INSERT INTO series ")) applyCap(db)
                 if (sql == "ROLLBACK" && writing) {
                     writing = false
                     endedNanos = System.nanoTime()
                 }
-                val statement = db.prepare(sql)
+                val statement = try {
+                    db.prepare(sql)
+                } catch (failure: Throwable) {
+                    recordFailure(failure)
+                    throw failure
+                }
                 return when {
+                    sql == "BEGIN IMMEDIATE" && !writing && writeCount == 0 -> object : SQLiteStatement by statement {
+                        override fun step(): Boolean {
+                            val started = System.nanoTime()
+                            return statement.step().also { begin(started) }
+                        }
+                    }
                     !writing -> statement
                     sql == "COMMIT" -> object : SQLiteStatement by statement {
                         override fun step(): Boolean = stepOrFail(statement)
@@ -102,14 +109,14 @@ class TimingDriver : SQLiteDriver {
     private fun stepWhileCapped(statement: SQLiteStatement): Boolean = try {
         statement.step()
     } catch (failure: Throwable) {
-        pageCapReached = true
+        recordFailure(failure)
         throw failure
     }
 
-    private fun begin() {
+    private fun begin(started: Long) {
         writing = true
         writeCount++
-        begunNanos = System.nanoTime()
+        begunNanos = started
         onWriteBegun()
     }
 
@@ -119,8 +126,14 @@ class TimingDriver : SQLiteDriver {
             endedNanos = System.nanoTime()
         }
     } catch (failure: Throwable) {
-        if (capPagesAfterFirstSeriesInsert && failure.message.orEmpty().contains("full", ignoreCase = true)) pageCapReached = true
+        recordFailure(failure)
         throw failure
+    }
+
+    private fun recordFailure(failure: Throwable) {
+        if (capped && failure is SQLiteException &&
+            failure.message.orEmpty().startsWith("Error code: 13,")
+        ) pageCapReached = true
     }
 
     private fun SQLiteConnection.long(sql: String): Long = prepare(sql).use { statement ->

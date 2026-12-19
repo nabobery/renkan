@@ -144,8 +144,8 @@ internal data class CapacityConfig(
             else -> productionAvailableBytes
         }
 
-    /** Production accounting reserves the whole budget for the preview here, so a measured merge says so. */
-    val admissibleUnderCurrentAccounting: Boolean get() = scenario != Scenario.MergeMeasured
+    /** Whether the controller receives the production budget. */
+    val usesProductionAccounting: Boolean get() = scenario != Scenario.MergeMeasured
 
     val mergeLimits: MergeLimits get() = mergeLimitsFor(availableBytes)
 }
@@ -166,19 +166,18 @@ internal suspend fun runCapacity(
 ): CapacityResult {
     val report = CapacityReport(config, probe)
     val staging = config.workDir.resolve(STAGING)
-    Files.createDirectories(config.workDir)
-    // Every file the run reads is written first, so that generating it is neither sampled nor charged to the
-    // heap the run measures, and the baseline is taken once what it held is given back.
-    val backups = backupsFor(config)
-    System.gc()
-    report.freeBytesDb = usableSpace(config.databasePath.toAbsolutePath().parent)
-    report.freeBytesStaging = usableSpace(config.workDir)
-    // The sampler is made before the class is taken, since what it holds and the threads it starts need room.
     val sampler = Sampler(probe, config.databasePath, staging)
-    // What the heap has above the class this run models is taken for its whole length, so the figures are that class's.
-    val ballast = Ballast(maxOf(0L, Runtime.getRuntime().maxMemory() - config.heapClassMiB * MIB_BYTES))
-    report.ballastBytes = ballast.bytes
+    var ballast: Ballast? = null
+    var samplingStarted = false
     try {
+        Files.createDirectories(config.workDir)
+        val backups = backupsFor(config)
+        System.gc()
+        report.freeBytesDb = usableSpace(config.databasePath.toAbsolutePath().parent)
+        report.freeBytesStaging = usableSpace(config.workDir)
+        ballast = Ballast(maxOf(0L, Runtime.getRuntime().maxMemory() - config.heapClassMiB * MIB_BYTES))
+        report.ballastBytes = ballast.bytes
+        samplingStarted = true
         sampler.holds(ballast.bytes)
         sampler.start()
         withTimeout(config.timeoutMillis + BACKSTOP_MILLIS) {
@@ -186,17 +185,19 @@ internal suspend fun runCapacity(
         }
     } catch (timedOut: TimeoutCancellationException) {
         report.fail(CapacityResult.OUTCOME_TIMED_OUT, "it took longer than its limit")
+    } catch (_: CloseTimedOut) {
+        report.fail(CapacityResult.OUTCOME_TIMED_OUT, "the library didn't close before it was opened again")
     } catch (cancelled: CancellationException) {
         throw cancelled
     } catch (_: OutOfMemoryError) {
         // The class is too small for the work, which is a result of the run and not a reason to lose it.
-        ballast.drop()
+        ballast?.drop()
         report.fail(CapacityResult.OUTCOME_OUT_OF_MEMORY, "the heap ran out")
     } catch (failure: Throwable) {
         report.fail(CapacityResult.OUTCOME_FAILED, failure::class.simpleName ?: "it failed")
     } finally {
-        sampler.stop()
-        ballast.drop()
+        if (samplingStarted) sampler.stop()
+        ballast?.drop()
         config.workDir.toFile().deleteRecursively()
     }
     return report.build(sampler)
@@ -259,6 +260,9 @@ private const val BACKSTOP_MILLIS = 30_000L
 private const val END_MILLIS = 15_000L
 
 /** Everything one run reports, filled in as it goes. */
+/** The library didn't close in time, so it can't be opened again in the same run. */
+private class CloseTimedOut : Exception()
+
 private class CapacityReport(val config: CapacityConfig, private val probe: Probe) {
     val platform = probe.platform
     val timings = LinkedHashMap<String, Long>()
@@ -300,7 +304,7 @@ private class CapacityReport(val config: CapacityConfig, private val probe: Prob
             productionAvailableBytes = config.productionAvailableBytes,
             availableBytes = config.availableBytes,
             mergeAllowanceBytes = config.mergeAllowanceBytes,
-            admissibleUnderCurrentAccounting = config.admissibleUnderCurrentAccounting,
+            usesProductionAccounting = config.usesProductionAccounting,
             ballastBytes = ballastBytes,
             memoryClassMiB = probe.memoryClasses.memoryClassMiB,
             largeMemoryClassMiB = probe.memoryClasses.largeMemoryClassMiB,
@@ -656,9 +660,9 @@ private class CapacityRun(
         }
         if (competing) {
             withTimeoutOrNull(30_000) { saving.await() }?.let { report.timings[TimingNames.CompetingSave] = it }
-            withTimeoutOrNull(30_000) { listing.await() }?.let { report.timings[TimingNames.CompetingListing] = it }
+            withTimeoutOrNull(30_000) { listing.await() }?.let { report.timings[TimingNames.PostCommitPublication] = it }
             driver.onWriteBegun = {}
-            report.check("competing", report.timings.containsKey(TimingNames.CompetingSave) && report.timings.containsKey(TimingNames.CompetingListing))
+            report.check("competing", report.timings.containsKey(TimingNames.CompetingSave) && report.timings.containsKey(TimingNames.PostCommitPublication))
             report.check("saveStartedInWrite", startedInWrite(saveStartedNanos))
             report.check("listingStartedInWrite", startedInWrite(listingStartedNanos))
             dropCompeting(library)
@@ -793,12 +797,12 @@ private class CapacityRun(
 
     private suspend fun rescan(library: LibraryController, name: String) {
         sampler.at(name)
+        val version = library.state.value.listingVersion
         val started = System.nanoTime()
         library.rescan()
-        val startedNow = library.state.value.activity != null
-        library.state.first { it.activity == null }
+        library.state.first { it.activity == null && it.listingVersion > version }
         report.timings[name] = (System.nanoTime() - started) / 1_000_000
-        report.check(name, startedNow)
+        report.check(name, true)
     }
 
     /**
@@ -842,7 +846,9 @@ private class CapacityRun(
         withContext(NonCancellable) {
             withTimeoutOrNull(END_MILLIS) { runCatching { controller?.end() } }
             controller = null
-            withTimeoutOrNull(END_MILLIS) { runCatching { library.close() } }
+            val closed = withTimeoutOrNull(END_MILLIS) { runCatching { library.close() } } != null
+            // Opening the same file while the earlier library may still hold it would measure the overlap.
+            if (!closed) throw CloseTimedOut()
         }
         this.library = null
         sampler.at("reopen")

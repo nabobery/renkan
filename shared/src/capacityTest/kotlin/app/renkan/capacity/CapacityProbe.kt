@@ -135,7 +135,9 @@ class Sampler(private val probe: Probe, private val database: Path, private val 
 
     /** The phase that a figure belongs to. Every measurement of the recorded capacities sets it. */
     @Volatile
-    private var phase = START
+    private var phase = Phase(START)
+
+    private class Phase(val name: String)
 
     @Volatile
     private var running = false
@@ -162,7 +164,7 @@ class Sampler(private val probe: Probe, private val database: Path, private val 
         }
 
     fun at(name: String) {
-        phase = name
+        phase = Phase(name)
     }
 
     /** Stops sampling. Every caller that started the sampler must reach this. */
@@ -193,12 +195,14 @@ class Sampler(private val probe: Probe, private val database: Path, private val 
 
     private fun sampleUntilStopped() {
         while (running) {
+            val observedPhase = phase
             val sample = runCatching { probe.sample() }.getOrNull()
+            val stayedInPhase = phase === observedPhase
             val sizes = sizes()
             synchronized(lock) {
                 if (sample != null) {
                     overall = overall.higher(sample)
-                    phasePeaks[phase] = (phasePeaks[phase] ?: Peak()).higher(sample)
+                    if (stayedInPhase) phasePeaks[observedPhase.name] = (phasePeaks[observedPhase.name] ?: Peak()).higher(sample)
                 }
                 disk = disk.higher(sizes)
             }
@@ -209,11 +213,13 @@ class Sampler(private val probe: Probe, private val database: Path, private val 
     /** Reads the pages that the process holds, whose reading would otherwise stall the cheap figures. */
     private fun readPagesUntilStopped() {
         while (running) {
+            val observedPhase = phase
             val read = runCatching { probe.pages() }.getOrNull()
+            val stayedInPhase = phase === observedPhase
             if (read != null) {
                 synchronized(lock) {
                     pagesOverall = maxOf(pagesOverall ?: read, read)
-                    phasePages[phase] = maxOf(phasePages[phase] ?: read, read)
+                    if (stayedInPhase) phasePages[observedPhase.name] = maxOf(phasePages[observedPhase.name] ?: read, read)
                 }
             }
             LockSupport.parkNanos(PAGES_INTERVAL_NANOS)

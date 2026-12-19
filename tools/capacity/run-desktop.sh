@@ -16,7 +16,7 @@ OUT=${OUT:-shared/build/capacity/desktop}
 ALLOWANCE_MIB=${ALLOWANCE_MIB:-64}
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
-OUT="$root/$OUT"
+case "$OUT" in /*) ;; *) OUT="$root/$OUT" ;; esac
 MATRIX="$root/tools/capacity/matrix.txt"
 mkdir -p "$OUT"
 
@@ -35,7 +35,7 @@ fi
 
 # The harness reads one comma separated list and one comma separated heap list.
 capacity=$(printf '%s' "$ENTRIES" | tr ' ' ',')
-heaps=$(printf '%s' "$HEAPS" | tr ' ' ',')
+heaps=$(printf '%s' "$HEAPS" | awk '{ for (i = 1; i <= NF; i++) { printf "%s%s", sep, $i; sep = "," } }')
 
 printf 'Measuring %s, at heap classes %s, %s run(s) each\n' "$capacity" "$heaps" "$RUNS"
 

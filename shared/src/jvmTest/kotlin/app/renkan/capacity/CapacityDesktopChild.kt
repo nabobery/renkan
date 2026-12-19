@@ -18,9 +18,9 @@ object CapacityDesktopChild {
     private const val SEED = 20_240_101L
 
     /**
-     * Runs `scenario:Shape:chapters` in a JVM whose heap is [args] `1` MiB, at `2` MiB, with `3` MiB of
-     * allowance for a measured merge, which the default stands in for when it is left out. With `4` true, the
-     * library it makes is kept for a cold open of its own process; `5` is the library such a run reads.
+     * Runs [args] `0`, `scenario:Shape:chapters`, as repetition `1` in a JVM whose heap class is `2` MiB, with
+     * `3` MiB of allowance for a measured merge, which the default stands in for when it is left out. With `4`
+     * true, the library it makes is kept for a cold open of its own process; `5` is the library such a run reads.
      */
     @JvmStatic
     fun main(args: Array<String>) {

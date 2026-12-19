@@ -7,8 +7,8 @@ object TimingNames {
     /** How long a save asked for inside the import's write waits for its listing. */
     const val CompetingSave = "competingSave"
 
-    /** How long a listing asked for inside the import's write waits to be published. */
-    const val CompetingListing = "competingListing"
+    /** From a listing request during the write until any newer listing is published after commit. */
+    const val PostCommitPublication = "postCommitPublication"
 
     /** From the commit of the import's write until the library shows what it imported. */
     const val FirstListing = "firstListing"
@@ -84,8 +84,8 @@ data class CapacityResult(
     val availableBytes: Long,
     /** What a measured merge may take beside the preview, which production accounting leaves it none of. */
     val mergeAllowanceBytes: Long,
-    /** Whether production accounting would admit this run's work, which a measured merge states it would not. */
-    val admissibleUnderCurrentAccounting: Boolean,
+    /** Whether the run uses the production budget rather than a measured-merge allowance. */
+    val usesProductionAccounting: Boolean,
     /** What the run took of the heap above its class, and held for its whole length. */
     val ballastBytes: Long,
     /** What the platform names as the heap of a regular and of a large app, or null where it names neither. */
@@ -111,6 +111,9 @@ data class CapacityResult(
     val checks: Map<String, Boolean>,
 ) {
 
+    /** Whether the requested import or merge committed successfully. */
+    val admitted: Boolean get() = outcome == OUTCOME_IMPORTED || outcome == OUTCOME_MERGED
+
     val initialDbBytes: Long get() = disk.initialDb
 
     /** What the growth of the database may have needed beside it, with room to spare and a fixed reserve. */
@@ -129,7 +132,7 @@ data class CapacityResult(
             name("productionAvailableBytes"); num(productionAvailableBytes)
             name("availableBytes"); num(availableBytes)
             name("mergeAllowanceBytes"); num(mergeAllowanceBytes)
-            name("admissibleUnderCurrentAccounting"); bool(admissibleUnderCurrentAccounting)
+            name("usesProductionAccounting"); bool(usesProductionAccounting)
             name("ballastBytes"); num(ballastBytes)
             name("memoryClassMiB"); num(memoryClassMiB)
             name("largeMemoryClassMiB"); num(largeMemoryClassMiB)
@@ -138,6 +141,7 @@ data class CapacityResult(
             name("chapters"); num(chapters)
             name("seed"); num(seed)
             name("run"); num(run)
+            name("admitted"); bool(admitted)
             name("outcome"); str(outcome)
             name("passed"); bool(passed)
             name("reason"); str(reason)
