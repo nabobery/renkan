@@ -779,7 +779,7 @@ internal fun Chapter(
                 modifier = Modifier.semantics { contentDescription = "Relink ${chapter.title}" },
             ) { Text("Relink") }
         }
-        Menu("More actions for ${chapter.title} in $editionLabel", chapter) { chapter, close ->
+        Menu("More actions for ${chapter.title} in $editionLabel", chapter to link) { (chapter, link), close ->
             if (link != null && chapter.revision == null) {
                 DropdownMenuItem(
                     text = { Text("Link a file…") },
@@ -815,7 +815,7 @@ internal fun Chapter(
                     enabled = writable,
                     onClick = {
                         close()
-                        library.markRead(chapter)
+                        if (link == null) library.markRead(chapter) else library.markRead(chapter, link.hiddenCategory, link.agreement)
                     },
                 )
             }
@@ -825,7 +825,7 @@ internal fun Chapter(
                     enabled = writable,
                     onClick = {
                         close()
-                        library.markUnread(chapter)
+                        if (link == null) library.markUnread(chapter) else library.markUnread(chapter, link.hiddenCategory, link.agreement)
                     },
                 )
             }

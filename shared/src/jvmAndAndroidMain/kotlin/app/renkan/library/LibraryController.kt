@@ -408,26 +408,37 @@ class LibraryController internal constructor(
         // Held while the listing is checked and the link is written, so no other one is published between.
         val notice = listing.withLock {
             val state = mutableState.value
-            val shown = state.loaded && state.categoriesCurrent && state.listingVersion == listingVersion
+            val shown = state.agreesToListing(listingVersion)
             if (!shown) {
                 LINK_CHANGED
             } else {
-                try {
-                    val linked = withContext(NonCancellable) {
+                withContext(NonCancellable) {
+                    try {
                         val written = db.write { writer ->
                             // Checked in the transaction, since the window can close while the write waits for the database.
                             val agreed = agreement.active && synchronized(admission) { !restoreWritesClosed }
                             if (agreed) writer.linkChapter(ChapterLink(chapter.id, chapter.generation, found, hiddenCategory))
                             agreed
                         }
-                        if (written) availability[chapter.id] = found.checkedAvailability()
-                        written
+                        if (!written) return@withContext LINK_CHANGED
+                    } catch (_: LibraryImportConflictException) {
+                        return@withContext LINK_REFUSED
+                    } catch (_: LibraryStaleStateException) {
+                        return@withContext LINK_CHANGED
+                    } catch (_: Exception) {
+                        // Only a new transaction can establish what the library holds after a failed response.
                     }
-                    if (linked) LINKED_FILE else LINK_CHANGED
-                } catch (_: LibraryImportConflictException) {
-                    LINK_REFUSED
-                } catch (_: LibraryStaleStateException) {
-                    LINK_CHANGED
+                    try {
+                        val binding = db.read { it.chapterBinding(chapter.id) }
+                        if (binding?.accessReference == found.fileReference) {
+                            availability[chapter.id] = found.checkedAvailability()
+                            LINKED_FILE
+                        } else {
+                            "The chapter wasn't linked."
+                        }
+                    } catch (_: Exception) {
+                        "Renkan couldn't confirm whether the chapter was linked. Check the library before linking again."
+                    }
                 }
             }
         }
@@ -454,25 +465,30 @@ class LibraryController internal constructor(
      * a title that was not removed and that the person can see. The chapter needs no listing here, so
      * one the Outside window shows is marked too.
      */
-    override fun markRead(chapter: LibraryChapter) {
+    override fun markRead(chapter: LibraryChapter) = markRead(chapter, null, Agreement())
+
+    override fun markRead(chapter: LibraryChapter, hiddenCategory: CategoryId?, agreement: Agreement) {
         val revision = chapter.revision ?: return
         edit { db ->
             mark(chapter) {
                 db.write { writer ->
-                    if (writer.canMark(chapter.id)) writer.markRead(chapter.id, revision, chapter.generation) else null
+                    if (!writer.canMark(chapter.id, hiddenCategory, agreement)) throw LibraryStaleStateException("Chapter is not visible")
+                    writer.markRead(chapter.id, revision, chapter.generation)
                 }
             }
         }
     }
 
     /** Starts [chapter] over as [LocalLibrary.markUnread] says, as [markRead] writes its mark. */
-    override fun markUnread(chapter: LibraryChapter) {
+    override fun markUnread(chapter: LibraryChapter) = markUnread(chapter, null, Agreement())
+
+    override fun markUnread(chapter: LibraryChapter, hiddenCategory: CategoryId?, agreement: Agreement) {
         val revision = chapter.revision ?: return
         edit { db ->
             mark(chapter) {
                 db.write { writer ->
-                    if (!writer.canMark(chapter.id)) {
-                        null
+                    if (!writer.canMark(chapter.id, hiddenCategory, agreement)) {
+                        throw LibraryStaleStateException("Chapter is not visible")
                     } else {
                         writer.resetReading(chapter.id, chapter.generation, revision)
                         markedUnread(chapter)
@@ -493,15 +509,18 @@ class LibraryController internal constructor(
      * Whether [chapterId] can be marked now: the library holds its chapter and its edition, and the
      * edition was not removed. A title the library lists is marked as before, also in a hidden category
      * the person revealed. A title outside the library is marked only when it is in no hidden category
-     * or is the one the Outside window shows. A hiding or a removal that committed while the mark waited
-     * is seen, since it is asked within the write, and so is a chapter the library no longer has.
+     * or belongs to the hidden category the Outside window still reveals. A hiding or a removal that
+     * committed while the mark waited is seen inside the write, as is a chapter the library no longer has.
      */
-    private fun LibraryReader.canMark(chapterId: ChapterId): Boolean {
+    private fun LibraryReader.canMark(chapterId: ChapterId, hiddenCategory: CategoryId?, agreement: Agreement): Boolean {
+        if (!agreement.active) return false
         val editionId = chapterEdition(chapterId) ?: return false
         val record = edition(editionId) ?: return false
         if (record.removedAt != null) return false
         val shown = mutableState.value
-        return shown.editionOf(chapterId) != null || editionId == shown.unlisted?.id || !editionHidden(editionId)
+        if (shown.editions.any { edition -> edition.chapters.any { it.id == chapterId } }) return true
+        if (hiddenCategory == null) return !editionHidden(editionId)
+        return hiddenCategory in categoriesOf(editionId) && categories().any { it.id == hiddenCategory && it.hidden }
     }
 
     override fun removeEdition(editionId: EditionId) {
@@ -535,8 +554,7 @@ class LibraryController internal constructor(
             // Held while the listing and the agreement are checked and the title is written, so no other one is published between.
             val added = listing.withLock {
                 val state = mutableState.value
-                val shown = state.loaded && state.categoriesCurrent && !state.updatingPrivacy && !state.updatingRestore &&
-                    state.listingVersion == listingVersion
+                val shown = state.agreesToListing(listingVersion)
                 if (!shown) {
                     false
                 } else {
@@ -1161,9 +1179,9 @@ class LibraryController internal constructor(
     private suspend fun askToUpdate(count: Int): Boolean = ask(
         title = "Update changed chapters?",
         message = if (count == 1) {
-            "1 chapter already in your library now has different pages. Updating keeps its place in your library."
+            "1 chapter now has different pages."
         } else {
-            "$count chapters already in your library now have different pages. Updating keeps their places in your library."
+            "$count chapters now have different pages."
         },
         confirmLabel = "Update",
         dismissLabel = "Keep current",
@@ -1281,6 +1299,7 @@ class LibraryController internal constructor(
         editions = editions.filter { it.importedFrom == null },
         removed = removed.filter { it.importedFrom == null },
         history = history.filterNot { it.imported },
+        unlisted = unlisted?.takeIf { it.importedFrom == null },
         outside = OutsideCounts(),
     )
 
@@ -1489,7 +1508,7 @@ class LibraryController internal constructor(
         return disconnected().copy(
             pageCount = current.pages.size,
             failedPages = current.pages.count { it.failure != null },
-            availability = ChapterAvailability.Unchecked,
+            availability = availability[id] ?: Unchecked,
             read = progress.completed,
             started = progress.position != null,
             revision = current.id,
@@ -1631,3 +1650,6 @@ class LibraryController internal constructor(
         fun LocalChapterImport.checkedAvailability(): ChapterAvailability = if (pages.all { it.contentSha256 != null }) Ready else Unverified
     }
 }
+
+internal fun LibraryState.agreesToListing(version: Long): Boolean =
+    loaded && categoriesCurrent && !updatingPrivacy && !updatingRestore && listingVersion == version

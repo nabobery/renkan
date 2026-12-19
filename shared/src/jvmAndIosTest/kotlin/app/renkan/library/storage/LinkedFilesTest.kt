@@ -68,6 +68,32 @@ class LinkedFilesTest {
         rows.filterNot { row -> LINKED_TABLES.any { row.startsWith("$it ") } }
 
     @Test
+    fun aHiddenTitleRefusesALinkWithoutItsRevealedCategory() = libraryTest { path ->
+        withLibrary(path) {}
+        keepAway(path, hidden = true)
+        rawExecute(path, "INSERT INTO category (id, name, hidden) VALUES ('other', 'Other private', 1)")
+        val before = snapshot(path)
+        withLibrary(path) { db ->
+            for (category in listOf(null, CategoryId("other"))) {
+                assertFailsWith<LibraryStaleStateException> {
+                    db.write { it.linkChapter(ChapterLink(ChapterId("ch-two"), 0, file(), category)) }
+                }
+            }
+        }
+        assertEquals(before, snapshot(path))
+    }
+
+    @Test
+    fun aHiddenTitleLinksWithItsOwnRevealedCategory() = libraryTest { path ->
+        withLibrary(path) {}
+        keepAway(path, hidden = true)
+        withLibrary(path) { db ->
+            db.write { it.linkChapter(ChapterLink(ChapterId("ch-two"), 0, file(), CategoryId("cat-private"))) }
+            assertNotNull(db.read { it.chapterBinding(ChapterId("ch-two")) })
+        }
+    }
+
+    @Test
     fun linkingAFileGivesAnImportedChapterItsFirstRevision() = libraryTest { path ->
         withLibrary(path) {}
         keepAway(path)

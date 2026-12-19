@@ -393,15 +393,17 @@ class LinkedReadingTest {
         val chapter = assertNotNull(library.outsideDetails(outsideId, hiddenCategory, 0)).chapters.rows.single()
         link(chapter, archive("Outside.cbz", 1, 2), hiddenCategory = hiddenCategory)
 
-        // The title is the one the Outside window shows, so its chapter takes marks there.
-        library.openChapter(chapter.id)
-        withTimeout(20_000) { library.reader.filterNotNull().first() }
-        val shown = library.state.first { it.unlisted != null }
-        library.markRead(shown.unlisted!!.chapters.single())
-        val marked = library.state.first { it.unlisted?.chapters?.single()?.read == true }
-
-        assertTrue(marked.unlisted!!.chapters.single().read)
+        val linked = assertNotNull(library.outsideDetails(outsideId, hiddenCategory, 0)).chapters.rows.single()
+        val before = idle().listingVersion
+        library.markRead(linked, hiddenCategory, Agreement())
+        library.state.first { it.listingVersion > before }
+        assertTrue(assertNotNull(library.outsideDetails(outsideId, hiddenCategory, 0)).chapters.rows.single().read)
         assertTrue(library.openDatabase().read { it.readingProgress(chapter.id).completed })
+        val marked = assertNotNull(library.outsideDetails(outsideId, hiddenCategory, 0)).chapters.rows.single()
+        val readVersion = idle().listingVersion
+        library.markUnread(marked, hiddenCategory, Agreement())
+        library.state.first { it.listingVersion > readVersion }
+        assertEquals(1, library.openDatabase().read { it.readingProgress(chapter.id).generation })
     }
 
     @Test
@@ -423,8 +425,86 @@ class LinkedReadingTest {
         library.markRead(linked)
         val after = library.state.first { it.listingVersion > hidden.listingVersion }
 
-        assertEquals(hidden.notice, after.notice)
+        assertEquals("The chapter changed since the library showed it, so it wasn't marked. Try again.", after.notice)
         assertTrue(!library.openDatabase().read { it.readingProgress(linked.id).completed })
+    }
+
+    @Test
+    fun closingAHiddenOutsideChapterGivesNoPermissionToMarkIt() = fixture {
+        val (id, category) = seedHiddenOutside()
+        val chapter = assertNotNull(library.outsideDetails(id, category, 0)).chapters.rows.single()
+        link(chapter, archive("Outside.cbz", 1, 2), category)
+        library.openChapter(chapter.id)
+        withTimeout(20_000) { library.reader.filterNotNull().first() }
+        val shown = library.state.first { it.unlisted != null }.unlisted!!.chapters.single()
+        close()
+        val before = idle().listingVersion
+        library.markRead(shown)
+        val after = library.state.first { it.listingVersion > before }
+        assertFalse(library.openDatabase().read { it.readingProgress(chapter.id).completed })
+        assertTrue(after.notice!!.contains("wasn't marked"))
+    }
+
+    @Test
+    fun endingTheOutsideAgreementRefusesMarks() = fixture {
+        val (id, category) = seedHiddenOutside()
+        val chapter = assertNotNull(library.outsideDetails(id, category, 0)).chapters.rows.single()
+        link(chapter, archive("Outside.cbz", 1, 2), category)
+        val linked = assertNotNull(library.outsideDetails(id, category, 0)).chapters.rows.single()
+        val agreement = Agreement().also { it.end() }
+        val before = idle().listingVersion
+        library.markRead(linked, category, agreement)
+        val after = library.state.first { it.listingVersion > before }
+        assertFalse(library.openDatabase().read { it.readingProgress(chapter.id).completed })
+        assertTrue(after.notice!!.contains("wasn't marked"))
+    }
+
+    @Test
+    fun aDifferentRevealedCategoryRefusesAnOutsideMark() = fixture {
+        val (id, category) = seedHiddenOutside()
+        val chapter = assertNotNull(library.outsideDetails(id, category, 0)).chapters.rows.single()
+        link(chapter, archive("Outside.cbz", 1, 2), category)
+        val linked = assertNotNull(library.outsideDetails(id, category, 0)).chapters.rows.single()
+        val before = idle().listingVersion
+        library.markRead(linked, CategoryId("other"), Agreement())
+        val after = library.state.first { it.listingVersion > before }
+        assertFalse(library.openDatabase().read { it.readingProgress(chapter.id).completed })
+        assertTrue(after.notice!!.contains("wasn't marked"))
+    }
+
+    @Test
+    fun changingTheRevealedCategoryWhileAMarkWaitsRefusesIt() = fixture {
+        val (id, category) = seedHiddenOutside()
+        val chapter = assertNotNull(library.outsideDetails(id, category, 0)).chapters.rows.single()
+        link(chapter, archive("Outside.cbz", 1, 2), category)
+        val linked = assertNotNull(library.outsideDetails(id, category, 0)).chapters.rows.single()
+        val agreement = Agreement()
+        val before = idle().listingVersion
+        library.openDatabase().read {
+            library.markUnread(linked, category, agreement)
+            agreement.end()
+        }
+        val after = library.state.first { it.listingVersion > before }
+        assertEquals(0, library.openDatabase().read { it.readingProgress(chapter.id).generation })
+        assertTrue(after.notice!!.contains("wasn't marked"))
+    }
+
+    @Test
+    fun aStaleListingDropsTheImportedUnlistedTitle() = fixture {
+        val id = seedOutside()
+        val chapter = assertNotNull(library.outsideDetails(id, null, 0)).chapters.rows.first()
+        link(chapter, archive("Outside.cbz", 1))
+        library.openChapter(chapter.id)
+        withTimeout(20_000) { library.reader.filterNotNull().first() }
+        library.state.first { it.unlisted != null }
+        app.renkan.library.storage.rawExecute(databasePath, "ALTER TABLE series RENAME TO series_away")
+        try {
+            library.retryListing()
+            val stale = library.state.first { !it.categoriesCurrent }
+            assertNull(stale.unlisted)
+        } finally {
+            app.renkan.library.storage.rawExecute(databasePath, "ALTER TABLE series_away RENAME TO series")
+        }
     }
 
     @Test

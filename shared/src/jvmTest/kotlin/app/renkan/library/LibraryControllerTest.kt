@@ -556,7 +556,7 @@ class LibraryControllerTest {
 
         assertEquals("Update changed chapters?", readded.title)
         assertEquals(
-            "1 chapter already in your library now has different pages. Updating keeps its place in your library.",
+            "1 chapter now has different pages.",
             readded.message,
         )
         assertEquals("Update", readded.confirmLabel)
@@ -2153,7 +2153,7 @@ class LibraryControllerTest {
     }
 
     @Test
-    fun markingAChapterTheLibraryDoesNotHaveWritesNothingAndSaysNothing() = library {
+    fun markingAChapterTheLibraryDoesNotHaveWritesNothingAndShowsARefusal() = library {
         picker.choose(archive("Standard/Ch. 1.cbz", "1"))
         val controller = open()
         val listed = controller.run { addFile() }
@@ -2165,8 +2165,7 @@ class LibraryControllerTest {
         val after = controller.awaitState { it.listingVersion > before.listingVersion }
         controller.close()
 
-        // Nothing names a chapter the library does not have, and nothing was marked.
-        assertEquals(listed.notice, after.notice)
+        assertEquals("“${chapter.title}” changed since the library showed it, so it wasn't marked. Try again.", after.notice)
         assertEquals(emptyList(), completionGenerations(missing.id))
         assertEquals(emptyList(), completionGenerations(chapter.id))
     }
@@ -2185,7 +2184,7 @@ class LibraryControllerTest {
         val after = controller.awaitState { it.listingVersion > removed.listingVersion }
         controller.close()
 
-        assertEquals(removed.notice, after.notice)
+        assertEquals("“${chapter.title}” changed since the library showed it, so it wasn't marked. Try again.", after.notice)
         assertEquals(emptyList(), completionGenerations(chapter.id))
         assertEquals(0, withLibrary(databasePath) { db -> db.read { it.readingProgress(chapter.id) }.generation })
     }

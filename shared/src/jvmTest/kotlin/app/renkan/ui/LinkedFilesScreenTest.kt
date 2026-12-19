@@ -189,6 +189,33 @@ class LinkedFilesScreenTest {
         withTimeout(10_000) { state.first { it.loaded && it.categoriesCurrent && it.activity == null } }
 
     @Test
+    fun anOpenChapterMenuKeepsTheListingItOpenedUnder() = libraryTest { path ->
+        seed(path)
+        val file = archive(path, "Linked")
+        withController(path, file) { library ->
+            val listed = library.listed()
+            val chapter = listed.editions.single().chapters.first()
+            val link = mutableStateOf(ChapterLink(null, listed.listingVersion, Agreement()))
+            runComposeUiTest {
+                setContent {
+                    RenkanTheme(darkTheme = false) {
+                        Chapter(chapter, "Member title", false, true, true, library, link.value)
+                    }
+                }
+                onNodeWithContentDescription("More actions for ${chapter.title} in Member title").performClick()
+                runOnIdle { library.retryListing() }
+                waitUntil(timeoutMillis = 10_000) { library.state.value.listingVersion > listed.listingVersion }
+                runOnIdle { link.value = ChapterLink(null, library.state.value.listingVersion, Agreement()) }
+                waitForIdle()
+                onNodeWithText("Link a file…").performClick()
+                waitUntil(timeoutMillis = 10_000) { library.state.value.activity == null && library.state.value.notice != null }
+                assertEquals("The library changed, so the chapter wasn't linked. Try again.", library.state.value.notice)
+            }
+            assertTrue(withLibrary(path) { db -> db.read { it.manifestRevisions(chapter.id) }.isEmpty() })
+        }
+    }
+
+    @Test
     fun theLinkActionsShowOnlyForAnImportedChapterWithoutPagesInATitleWithoutASource() = libraryTest { path ->
         seed(path)
         val ordinary = archive(path, "Ordinary")

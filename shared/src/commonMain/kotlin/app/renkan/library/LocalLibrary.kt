@@ -101,6 +101,9 @@ interface LocalLibrary {
      */
     fun markRead(chapter: LibraryChapter)
 
+    /** Marks from an Outside window while its revealed category and [agreement] still permit it. */
+    fun markRead(chapter: LibraryChapter, hiddenCategory: CategoryId?, agreement: Agreement) = markRead(chapter)
+
     /**
      * Starts reading [chapter], as the library showed it, over: its place, furthest point and read
      * mark are cleared, and its bookmark, history and earlier reads are kept. Refused with a notice
@@ -108,6 +111,9 @@ interface LocalLibrary {
      * for reading stops saving its place and says why.
      */
     fun markUnread(chapter: LibraryChapter)
+
+    /** Resets from an Outside window while its revealed category and [agreement] still permit it. */
+    fun markUnread(chapter: LibraryChapter, hiddenCategory: CategoryId?, agreement: Agreement) = markUnread(chapter)
 
     /**
      * Takes the edition out of the library without touching its files. Its access to them, its
@@ -174,9 +180,10 @@ data class OutsideTitleDetails(val title: OutsideTitle, val chapters: ListingPag
  * [savingImport] is true while a backup is merged into the library.
  *
  * [editions] are the editions in the library, including those of hidden categories, and [removed]
- * those taken out of it, the most recently removed first. [unlisted] is the edition from a source
- * whose chapter was opened last, when it was never added or is removed. Its chapters continue into
- * each other and take marks like those of [editions]. [history] lists chapters of [editions], and
+ * those taken out of it, the most recently removed first. [unlisted] is the edition whose chapter
+ * was opened last: a source edition that was never added or is removed, or an imported title outside
+ * the library. Its chapters continue into each other; showing it grants no permission to change it.
+ * [history] lists chapters of [editions], and
  * of titles kept outside the library, by when they were last read, the most
  * recent first: at least the [HISTORY_LENGTH] most recent, and the [HISTORY_LENGTH] most recent
  * outside hidden categories. [historyFor] chooses those shown. [readsSources] says whether chapters

@@ -191,6 +191,17 @@ class LinkFilesTest {
         idle().editions.single { it.seriesTitle == "Member title" }.chapters
 
     @Test
+    fun aListingBeingUpdatedCannotAuthorizeALink() {
+        val shown = LibraryState(loaded = true, categoriesCurrent = true, listingVersion = 7)
+        assertTrue(shown.agreesToListing(7))
+        assertFalse(shown.copy(updatingPrivacy = true).agreesToListing(7))
+        assertFalse(shown.copy(updatingRestore = true).agreesToListing(7))
+        assertFalse(shown.copy(categoriesCurrent = false).agreesToListing(7))
+        assertFalse(shown.copy(loaded = false).agreesToListing(7))
+        assertFalse(shown.agreesToListing(6))
+    }
+
+    @Test
     fun linkingIsAnActionThatIsRefusedWhileAnotherRuns() = library {
         val seeded = seed()
         val gated = GatedDocuments()
@@ -395,7 +406,7 @@ class LinkFilesTest {
             controller.linkFile(chapter, hiddenCategory = null, controller.state.value.listingVersion, Agreement())
             val after = controller.state.first { it.notice != null }
 
-            assertNotNull(after.notice)
+            assertEquals("Renkan couldn't confirm whether the chapter was linked. Check the library before linking again.", after.notice)
             assertEquals(setOf("grant-1"), grants.held)
             assertEquals(emptyList(), grants.released)
             rawExecute(databasePath, "ALTER TABLE bindings_away RENAME TO local_file_binding")
@@ -404,6 +415,87 @@ class LinkFilesTest {
         } finally {
             controller.close()
         }
+    }
+
+    private class LinkDriver : androidx.sqlite.SQLiteDriver {
+        var failCommit = false
+        var failRead = false
+        var failBeforeCommit = false
+        override fun open(fileName: String): androidx.sqlite.SQLiteConnection {
+            val db = androidx.sqlite.driver.bundled.BundledSQLiteDriver().open(fileName)
+            return object : androidx.sqlite.SQLiteConnection by db {
+                override fun prepare(sql: String): androidx.sqlite.SQLiteStatement {
+                    if (failRead && sql == "BEGIN DEFERRED") throw IOException("Read unavailable")
+                    val statement = db.prepare(sql)
+                    if (sql != "COMMIT" || !failCommit) return statement
+                    failCommit = false
+                    return object : androidx.sqlite.SQLiteStatement by statement {
+                        override fun step(): Boolean {
+                            if (!failBeforeCommit) statement.step()
+                            throw IOException("Commit outcome unavailable")
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    @Test
+    fun aCommitResponseFailureReadsBackTheCommittedLink() = linkWriteFailure(committed = true, unreadable = false)
+
+    @Test
+    fun aWriteFailureReadsBackTheAbsentLink() = linkWriteFailure(committed = false, unreadable = false)
+
+    @Test
+    fun aWriteFailureWithUnreadableOutcomeDoesNotClaimFailure() = linkWriteFailure(committed = true, unreadable = true)
+
+    private fun linkWriteFailure(committed: Boolean, unreadable: Boolean) = library {
+        val seeded = seed()
+        val driver = LinkDriver()
+        val controller = open(database = { LibraryDatabase.open(it, driver) })
+        try {
+            val chapter = controller.memberChapters().first()
+            picker.choose(archive("Linked/Chapter.cbz", "1"))
+            driver.failBeforeCommit = !committed
+            driver.failCommit = true
+            driver.failRead = unreadable
+            controller.linkFile(chapter, null, controller.state.value.listingVersion, Agreement())
+            val after = controller.state.first { it.activity == null && it.notice != null }
+            assertEquals(when {
+                unreadable -> "Renkan couldn't confirm whether the chapter was linked. Check the library before linking again."
+                committed -> "Linked 1 chapter."
+                else -> "The chapter wasn't linked."
+            }, after.notice)
+            assertEquals(if (committed || unreadable) setOf("grant-1") else emptySet(), grants.held)
+            driver.failRead = false
+            assertEquals(committed, controller.openDatabase().read { it.chapterBinding(seeded.chapterIds.first()) != null })
+        } finally {
+            driver.failRead = false
+            controller.close()
+        }
+    }
+
+    @Test
+    fun anUnavailableOutsideChapterCanBeRelinked() = library {
+        val seeded = seed()
+        val file = archive("Linked/Outside.cbz", "1", "2")
+        val replacement = archive("Replacement.cbz", "1", "2")
+        val controller = open()
+        try {
+            val listed = controller.idle()
+            val chapter = assertNotNull(controller.outsideDetails(seeded.outsideId, null, 0)).chapters.rows.single()
+            picker.choose(file)
+            controller.linkFile(chapter, null, listed.listingVersion, Agreement())
+            controller.state.first { it.notice == "Linked 1 chapter." }
+            Files.delete(file)
+            controller.rescan()
+            controller.state.first { it.activity == null && it.notice?.contains("can't be opened") == true }
+            assertEquals(ChapterAvailability.Unavailable, assertNotNull(controller.outsideDetails(seeded.outsideId, null, 0)).chapters.rows.single().availability)
+            picker.choose(replacement)
+            controller.relink(chapter.id)
+            controller.state.first { it.activity == null && it.notice?.startsWith("Relinked") == true }
+            assertEquals(ChapterAvailability.Ready, assertNotNull(controller.outsideDetails(seeded.outsideId, null, 0)).chapters.rows.single().availability)
+        } finally { controller.close() }
     }
 
     @Test

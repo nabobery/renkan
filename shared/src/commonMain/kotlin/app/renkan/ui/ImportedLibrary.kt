@@ -149,7 +149,7 @@ internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: ()
                                 canOpen = chapter.revision != null,
                                 writable = state.writable,
                                 canRelink = state.canStartAction,
-                                library = dialogActions(library, state.listingVersion),
+                                library = actions,
                                 link = ChapterLink(category, state.listingVersion, agreement),
                             )
                         }
