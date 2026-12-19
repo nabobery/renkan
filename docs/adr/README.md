@@ -25,5 +25,6 @@ Architecture decision records capture durable technical choices and their conseq
 | [0019](./0019-imported-titles-without-pages.md) | Imported titles without pages, inactive saved searches, origins and receipts |
 | [0020](./0020-merging-a-backup-into-a-collection.md) | Merging a reviewed backup into a collection, with ordered receipts and refusal on any change |
 | [0021](./0021-linking-imported-titles.md) | Imported titles linked to files or one source on request, keeping their IDs, membership and claims |
+| [0022](./0022-scheduled-backups-in-a-renkan-format.md) | Scheduled backups in a Renkan format and recovery into an empty library |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.
