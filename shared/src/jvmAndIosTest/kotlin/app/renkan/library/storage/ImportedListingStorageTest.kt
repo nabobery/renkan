@@ -112,6 +112,29 @@ class ImportedListingStorageTest {
     }
 
     @Test
+    fun aRemovedTitleIsNotOutsideTheLibrary() = libraryTest { path ->
+        seedOutside(path)
+        val (hidden, visible, private) = withLibrary(path) { db ->
+            val hidden = db.read { it.categories().single { it.hidden }.id }
+            Triple(
+                hidden,
+                db.read { it.display.outsideTitles(hiddenCategory = null, page = 0) }.rows.first().editionId,
+                db.read { it.display.outsideTitles(hiddenCategory = hidden, page = 0) }.rows.first().editionId,
+            )
+        }
+        rawExecute(path, "UPDATE edition SET removed_at = 1700000000000 WHERE id IN ('${visible.value}', '${private.value}')")
+        withLibrary(path) { db ->
+            assertEquals(OutsideCounts(50, 50), db.read { it.display.outsideCounts() })
+            db.read { reader ->
+                assertTrue((0..1).flatMap { reader.display.outsideTitles(null, it).rows }.none { it.editionId == visible })
+                assertTrue((0..1).flatMap { reader.display.outsideTitles(hidden, it).rows }.none { it.editionId == private })
+                assertNull(reader.display.outsideDetails(visible, hiddenCategory = null, page = 0))
+                assertNull(reader.display.outsideDetails(private, hiddenCategory = hidden, page = 0))
+            }
+        }
+    }
+
+    @Test
     fun localDateWinsTiesAndRemovalSuppressesBothKindsOfHistory() = libraryTest { path ->
         withLibrary(path) { db ->
             db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(), ImportFixture.at) }
