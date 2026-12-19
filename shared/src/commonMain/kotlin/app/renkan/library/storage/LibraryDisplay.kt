@@ -27,7 +27,7 @@ internal class ListedChapter(
     val readAt: Instant?,
     /** Which group of a title linked to a source this is, or null for a title that is not linked. */
     val group: ChapterGroup? = null,
-    /** Whether the chapter came from a backup; a chapter the source added to a linked title did not. */
+    /** Whether the edition came from a backup, which every chapter of a linked title shares. */
     val imported: Boolean = true,
 )
 
@@ -144,8 +144,14 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
 
     internal fun outsideDetails(id: EditionId, hiddenCategory: CategoryId?, page: Int): OutsideDetails? {
         val title = outside(hiddenCategory, id, 0).singleOrNull() ?: return null
-        return OutsideDetails(title, chapters(id, page).page())
+        // A title linked to a source shows the chapters it lists now, ones it dropped, and ones only the backup has.
+        val shown = if (hasSource(id)) linkedChapters(id, page) else chapters(id, page)
+        return OutsideDetails(title, shown.page())
     }
+
+    /** Whether [id] follows a source, so its chapters come from that source as much as from the backup. */
+    private fun hasSource(id: EditionId): Boolean =
+        list("SELECT 1 FROM remote_edition WHERE edition_id = ?", id.value) { true }.isNotEmpty()
 
     private fun outside(hiddenCategory: CategoryId?, id: EditionId?, page: Int): List<OutsideTitle> {
         val visibility = outsideVisibility(hiddenCategory)
@@ -193,7 +199,7 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
         """
         SELECT c.id, coalesce(i.name, r.name), c.number, c.translation, ifnull(p.generation, 0), b.chapter_id,
             i.generation, i.read, i.last_page, i.read_at,
-            i.chapter_id IS NOT NULL, r.chapter_id IS NOT NULL, r.listed, r.position
+            EXISTS (SELECT 1 FROM imported_edition x WHERE x.edition_id = c.edition_id), r.chapter_id IS NOT NULL, r.listed, r.position
         FROM chapter c
         LEFT JOIN imported_chapter i ON i.chapter_id = c.id
         LEFT JOIN remote_chapter r ON r.chapter_id = c.id
@@ -244,9 +250,15 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
             )
             SELECT c.id, e.id, s.title, e.name, coalesce(r.name, i.name), c.number, c.translation, b.display_name,
                 h.read_at, $HIDDEN, h.imported,
-                CASE WHEN i.chapter_id IS NOT NULL AND NOT EXISTS (
-                    SELECT 1 FROM manifest_revision m WHERE m.chapter_id = c.id
-                ) THEN 1 ELSE 0 END,
+                CASE
+                    WHEN EXISTS (SELECT 1 FROM imported_edition x WHERE x.edition_id = e.id)
+                        AND EXISTS (SELECT 1 FROM remote_edition v WHERE v.edition_id = e.id)
+                        THEN CASE WHEN r.listed = 1 THEN 0 ELSE 1 END
+                    WHEN i.chapter_id IS NOT NULL AND NOT EXISTS (
+                        SELECT 1 FROM manifest_revision m WHERE m.chapter_id = c.id
+                    ) THEN 1
+                    ELSE 0
+                END,
                 CASE WHEN EXISTS (SELECT 1 FROM imported_edition x WHERE x.edition_id = e.id) THEN 1 ELSE 0 END
             FROM recent h JOIN chapter c ON c.id = h.chapter_id JOIN edition e ON e.id = c.edition_id
             JOIN series s ON s.id = e.series_id LEFT JOIN remote_chapter r ON r.chapter_id = c.id
