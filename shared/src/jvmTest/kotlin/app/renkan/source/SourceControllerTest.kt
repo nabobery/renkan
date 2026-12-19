@@ -1551,6 +1551,8 @@ class SourceControllerTest {
         browsing { it.opened?.link != null }
         sources.confirmLink()
 
+        // This confirmation's own answer, said once its outcome and what Read asked for were settled.
+        assertEquals("Linked “Imported title” to its source.", until { it.notice != null }.notice)
         library { it.activity == null }
         assertNotNull(importedLink(edition))
         // The stale chapter key opened nothing.
