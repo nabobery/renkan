@@ -10,7 +10,13 @@ import app.renkan.activation.Standing
 import app.renkan.catalog.RepositoriesState
 import app.renkan.discovery.PageStatus
 import app.renkan.discovery.SearchState
+import app.renkan.library.Agreement
 import app.renkan.library.LibraryController
+import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.SourceLinkCounts
+import app.renkan.library.storage.SourceLinkFixture
+import app.renkan.library.storage.SourceLinkRefusal
+import app.renkan.library.storage.withLibrary
 import app.renkan.library.LibraryState
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
@@ -94,7 +100,7 @@ class SourceControllerTest {
         val databasePath: String = root.resolve("library.db").toString()
         val library: LibraryController = LibraryController(
             databasePath, PathDocuments(), NoPicker, NoGrants, scope,
-            reading, gateway,
+            reading, gateway, links = gateway,
         )
         val installed = MutableStateFlow(extensions)
         val sources = SourceController({ if (libraryFails) error("closed") else library.openDatabase() }, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), installed, scope)
@@ -113,6 +119,30 @@ class SourceControllerTest {
         suspend fun browsing(condition: (Browsing) -> Boolean): Browsing = until { it.browsing?.let(condition) == true }.browsing!!
         suspend fun found(condition: (SearchState<SearchedSource, ListedTitle>) -> Boolean) = withTimeout(20_000) { sources.found.first(condition) }
         suspend fun library(condition: (LibraryState) -> Boolean): LibraryState = withTimeout(20_000) { library.state.first { it.loaded && condition(it) } }
+
+        /**
+         * A title from a backup that names [index]'s source, with the chapter the scripted source
+         * lists. Returns its edition.
+         */
+        suspend fun seedImported(index: Int = 0, added: Boolean = false, seriesKey: String = "/s/1", chapters: List<String> = listOf("/b/1")): EditionId =
+            SourceLinkFixture.restore(
+                library.databasePath,
+                listOf(
+                    SourceLinkFixture.title(
+                        seriesKey = seriesKey,
+                        sourceKey = SourceFixture.sourceIds[index].value.toString(),
+                        added = added,
+                        chapters = chapters.map { SourceLinkFixture.chapter(it) },
+                    ),
+                ),
+            ).getValue(seriesKey)
+
+        /** The imported title's edition, as the library stored it. */
+        suspend fun importedEdition(seriesKey: String = "/s/1"): EditionId = withLibrary(library.databasePath) { db ->
+            db.read { reader ->
+                reader.series().flatMap { s -> reader.editions(s.id) }.single { reader.imports.title(it.id)?.facts?.seriesKey == seriesKey }.id
+            }
+        }
 
         /** Sets up the source number [index] and waits for what it lists. */
         suspend fun setUp(index: Int = 0): ConfiguredSource {
@@ -1173,5 +1203,104 @@ class SourceControllerTest {
         approve(versionCode = 3, address = address)
         sources.reconnect(offered)
         assertEquals(source.id, until { it.sources.single().standing == SourceStanding.Ready }.sources.single().id)
+    }
+
+    @Test
+    fun aLinkIsOfferedForTheTitleThePersonFound() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported()
+        val version = library { it.loaded }.listingVersion
+
+        sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
+        sources.chooseLinkSource(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+
+        val opened = browsing { it.opened?.link != null }.opened!!
+        assertEquals(edition, opened.link!!.editionId)
+        assertEquals(SourceLinkCounts(matched = 1, added = 1, missing = 0), opened.link!!.counts)
+        assertEquals(1, opened.link!!.collectionNumber)
+        // Nothing is stored until the person confirms.
+        assertEquals(emptyList(), library { it.loaded }.editions)
+    }
+
+    @Test
+    fun aRefusedOfferSaysWhyTheTitleCantBeLinked() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported()
+        val version = library { it.loaded }.listingVersion
+        // The source already has an edition under the series key, so no link could be written.
+        rawExecute(
+            library.databasePath,
+            "INSERT INTO series (id, title) VALUES ('owner-series', 'Owner')",
+            "INSERT INTO edition (id, series_id) VALUES ('owner', 'owner-series')",
+            "INSERT INTO remote_edition (edition_id, source_instance_id, series_key, edition_key, refreshed_at, added) " +
+                "VALUES ('owner', '${source.id.value}', '/s/1', NULL, 1, 1)",
+        )
+
+        sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
+        sources.chooseLinkSource(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+
+        val opened = browsing { it.opened?.linkRefusal != null }.opened!!
+        assertEquals(SourceLinkRefusal.KeptSeparately, opened.linkRefusal)
+        assertNull(opened.link)
+    }
+
+    @Test
+    fun keepingTheTitlesApartLetsAddStoreTheSourceEdition() = sourcesTest {
+        val source = setUp()
+        seedImported()
+        // No link is being set up, so Read or Add asks about the title the backup has.
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+
+        sources.keepApart()
+        sources.add(allowSameTitle = true)
+
+        val stored = library { it.editions.isNotEmpty() }
+        assertEquals(listOf("Title 1"), stored.editions.map { it.seriesTitle })
+        assertTrue(browsing { it.opened?.added == true }.opened!!.added)
+    }
+
+    @Test
+    fun anAccountSwitchMidDialogRefusesTheLink() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported()
+        val version = library { it.loaded }.listingVersion
+        sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
+        sources.chooseLinkSource(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.link != null }
+
+        gateway.changeSecret(source.id, "another")
+        sources.confirmLink()
+
+        assertEquals("The source changed, so the title wasn't linked. Try again.", library { it.notice != null }.notice)
+    }
+
+    @Test
+    fun aHiddenOrRemovedMatchIsNeverMentioned() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported(added = false)
+        rawExecute(library.databasePath, "UPDATE edition SET removed_at = 1 WHERE id = '${edition.value}'")
+        val version = library { it.loaded }.listingVersion
+
+        sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
+        sources.chooseLinkSource(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+
+        val opened = browsing { it.opened?.chapters != null }.opened!!
+        // A removed title is never one of the matches, and nothing said about it names it.
+        assertEquals(emptyList(), opened.matches)
+        assertNull(opened.link)
+        opened.linkRefusal?.let { refusal ->
+            for (named in listOf("/s/1", "/b/1", "Imported title")) assertFalse(named in refusal.words, refusal.words)
+        }
     }
 }

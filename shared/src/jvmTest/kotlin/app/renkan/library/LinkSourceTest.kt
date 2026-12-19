@@ -1,0 +1,338 @@
+package app.renkan.library
+
+import app.renkan.activation.ActivePackages
+import app.renkan.library.access.ChapterPicker
+import app.renkan.library.access.LocalDocument
+import app.renkan.library.access.NoGrants
+import app.renkan.library.access.PathDocuments
+import app.renkan.library.index.LocalChapterIndexer
+import app.renkan.library.index.TestImages
+import app.renkan.library.storage.CategoryId
+import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.LibraryWriter
+import app.renkan.library.storage.RemoteEdition
+import app.renkan.library.storage.SiteOrigin
+import app.renkan.library.storage.SourceInstanceId
+import app.renkan.library.storage.SourceLinkFixture
+import app.renkan.library.storage.SourceLinkRefusal
+import app.renkan.library.storage.SourceLinkRequest
+import app.renkan.library.storage.integrityProblems
+import app.renkan.library.storage.withLibrary
+import app.renkan.source.FakeRunner
+import app.renkan.source.FakeSecrets
+import app.renkan.source.ListedChapter
+import app.renkan.source.ListedChapters
+import app.renkan.source.ListedTitle
+import app.renkan.source.ListedTitles
+import app.renkan.source.ScriptedServer
+import app.renkan.source.SourceFixture
+import app.renkan.source.SourceFixture.addSource
+import app.renkan.source.SourceFixture.sourceIds
+import app.renkan.source.SourceGateway
+import app.renkan.source.SourcePage
+import app.renkan.source.SourceSessions
+import java.nio.file.Files
+import java.nio.file.Path
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+
+/**
+ * Linking a title that came from a backup to a source, as an action of the library: when it may run,
+ * what it checks again in its write, what it says, and what it leaves when it refuses.
+ */
+class LinkSourceTest {
+
+    private object NoPicker : ChapterPicker {
+        override suspend fun pickArchive(): LocalDocument? = null
+        override suspend fun pickFolder(): LocalDocument? = null
+    }
+
+    /** Holds a link after it was admitted, until the test lets it go on to the write. */
+    private class GatedLinks(val links: RemoteLinks) : RemoteLinks {
+        val entered = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+
+        override suspend fun <T> linkFrom(link: SourceLinkRequest, write: (LibraryWriter) -> T): T {
+            entered.complete(Unit)
+            gate.await()
+            return links.linkFrom(link, write)
+        }
+    }
+
+    private class Fixture(val root: Path, val links: ((Fixture) -> RemoteLinks)? = null) {
+        val databasePath: String = root.resolve("library.db").toString()
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val server = ScriptedServer().apply {
+            titles = { _, _ -> ListedTitles(listOf(ListedTitle(SourceLinkFixture.series, "Seed")), hasMore = false) }
+            chapters = { ListedChapters("Seed", listOf(ListedChapter("/b/1", "One", 1f))) }
+            pages = { listOf(SourcePage(0, "/p", null)) }
+            image = { TestImages.png(10, 10) }
+        }
+        val secrets = FakeSecrets()
+        val gateway = SourceGateway(
+            { library.openDatabase() },
+            SourceSessions(FakeRunner { server }, scope),
+            { ActivePackages { _, _ -> SourceFixture.code() } },
+            secrets,
+        )
+
+        val library: LibraryController = LibraryController(
+            databasePath = databasePath,
+            documents = PathDocuments(),
+            picker = NoPicker,
+            grants = NoGrants,
+            scope = scope,
+            indexer = LocalChapterIndexer(),
+            afterCommit = {},
+            links = links?.invoke(this) ?: gateway,
+        )
+
+        /** A configured source whose ID the imported title's source key states, and its edition. */
+        suspend fun seed(): EditionId {
+            val source = withLibrary(databasePath) { db -> db.addSource(sourceIds[0]) }
+            secrets.kept[source] = "key"
+            val editions = SourceLinkFixture.restore(
+                databasePath,
+                listOf(
+                    SourceLinkFixture.title(
+                        seriesKey = SourceLinkFixture.series,
+                        sourceKey = sourceIds[0].value.toString(),
+                        chapters = listOf(SourceLinkFixture.chapter("/b/1")),
+                    ),
+                ),
+            )
+            return editions.getValue(SourceLinkFixture.series)
+        }
+
+        suspend fun source(): SourceInstanceId = withLibrary(databasePath) { db -> db.read { it.remote.sources() } }.single().id
+
+        suspend fun chapters(edition: EditionId): List<ChapterId> =
+            withLibrary(databasePath) { db -> db.read { reader -> reader.chapters(edition).map { it.id } } }
+
+        /** The listing the person found, with the permission, account and sites it was asked under. */
+        suspend fun found(edition: EditionId): SourceLinkRequest {
+            val source = source()
+            val listed = gateway.chapters(source, ListedTitle(SourceLinkFixture.series, "Seed"))
+            return SourceLinkRequest(edition, source, listed.account, listed.sites, listed.ticket, listed.listing)
+        }
+
+        suspend fun idle(): LibraryState = withTimeout(20_000) { library.state.first { it.loaded && it.activity == null } }
+
+        /** Starts a link of [request] and returns the notice once the action ended. */
+        suspend fun link(request: SourceLinkRequest, hiddenCategory: CategoryId? = null, version: Long? = null): String? {
+            library.linkSource(request, hiddenCategory, version ?: idle().listingVersion, Agreement())
+            return withTimeout(20_000) { library.state.first { it.activity == null && it.notice != null } }.notice
+        }
+
+        suspend fun stored(edition: EditionId): RemoteEdition? = withLibrary(databasePath) { db -> db.read { it.remote.remoteEdition(edition) } }
+    }
+
+    private var gated: GatedLinks? = null
+
+    private fun test(links: ((Fixture) -> RemoteLinks)? = null, body: suspend Fixture.() -> Unit) {
+        val root = Files.createTempDirectory("renkan-link-source").toRealPath()
+        try {
+            runBlocking {
+                withTimeout(120_000) {
+                    val fixture = Fixture(root, links)
+                    try {
+                        // The library opens its file once; a second opener waits until it did.
+                        fixture.idle()
+                        fixture.body()
+                    } finally {
+                        fixture.library.close()
+                        fixture.scope.cancel()
+                    }
+                }
+            }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun aLinkStoresWhatThePersonConfirmedAndSaysSo() = test {
+        val edition = seed()
+
+        val notice = link(found(edition))
+
+        assertEquals("Linked “Imported title” to its source.", notice)
+        assertEquals(source(), stored(edition)?.sourceId)
+        assertEquals(emptyList(), integrityProblems(databasePath))
+    }
+
+    @Test
+    fun aLinkRefusesWhenTheListingChangedAfterThePersonAgreed() = test {
+        val edition = seed()
+        val request = found(edition)
+
+        val notice = link(request, version = idle().listingVersion - 1)
+
+        assertEquals("The library changed, so the title wasn't linked. Try again.", notice)
+        assertNull(stored(edition))
+    }
+
+    @Test
+    fun aLinkAskedForAfterClosingBeganIsNotTakenUp() = test {
+        val edition = seed()
+        val request = found(edition)
+        val shown = idle().listingVersion
+        library.closeInBackground().join()
+
+        library.linkSource(request, null, shown, Agreement())
+
+        // Nothing is admitted once closing began, so nothing is written and nothing is said.
+        assertNull(library.state.value.activity)
+        assertNull(stored(edition))
+    }
+
+    @Test
+    fun aSecondLinkIsNotTakenUpWhileOneRuns() = test(links = { GatedLinks(it.gateway).also { gate -> gated = gate } }) {
+        val edition = seed()
+        val request = found(edition)
+        val shown = idle().listingVersion
+        val gate = assertNotNull(gated)
+
+        library.linkSource(request, null, shown, Agreement())
+        withTimeout(20_000) { gate.entered.await() }
+
+        assertEquals(LibraryActivity.Linking, library.state.value.activity)
+        // Asked for while one runs, a link is not taken up behind it.
+        library.linkSource(request, null, shown, Agreement())
+        gate.gate.complete(Unit)
+        withTimeout(20_000) { library.state.first { it.activity == null } }
+
+        assertEquals(source(), stored(edition)?.sourceId)
+    }
+
+    @Test
+    fun closingWaitsForALinkItAdmittedAndRefusesIt() = test(links = { GatedLinks(it.gateway).also { gate -> gated = gate } }) {
+        val edition = seed()
+        val request = found(edition)
+        val shown = idle().listingVersion
+        val gate = assertNotNull(gated)
+        library.linkSource(request, null, shown, Agreement())
+        withTimeout(20_000) { gate.entered.await() }
+
+        val closing = library.closeInBackground()
+
+        // The action is still running, so closing waits for it.
+        assertFalse(closing.isCompleted)
+        gate.gate.complete(Unit)
+        closing.join()
+
+        assertNull(stored(edition))
+        assertEquals("The library changed, so the title wasn't linked. Try again.", library.state.value.notice)
+    }
+
+    @Test
+    fun aLinkSaysThatTheTitleIsKeptSeparatelyWhenThatSourceHasIt() = test {
+        val edition = seed()
+        val request = found(edition)
+        SourceLinkFixture.seedOwner(databasePath, request.source, "member")
+
+        val notice = link(request)
+
+        assertEquals("The title is kept separately in this library.", notice)
+        assertNull(stored(edition))
+    }
+
+    @Test
+    fun anAccountSwitchBetweenTheListingAndTheWriteRefusesTheLink() = test {
+        val edition = seed()
+        val request = found(edition)
+        val shown = idle().listingVersion
+        // Another account ends every session and every listing of this source.
+        gateway.changeSecret(request.source, "another")
+
+        library.linkSource(request, null, shown, Agreement())
+
+        val refused = withTimeout(20_000) { library.state.first { it.notice != null } }
+        assertEquals("The source changed, so the title wasn't linked. Try again.", refused.notice)
+        assertNull(stored(edition))
+    }
+
+    @Test
+    fun aSiteTheListingWasAskedUnderThatIsNoLongerApprovedRefusesTheLink() = test {
+        val edition = seed()
+        val request = found(edition).copy(sites = setOf(SiteOrigin.stored("https://library.example")))
+
+        val notice = link(request)
+
+        assertEquals("The source changed, so the title wasn't linked. Try again.", notice)
+        assertNull(stored(edition))
+    }
+
+    @Test
+    fun aListingRecordsTheSitesItWasAskedUnder() = test {
+        val edition = seed()
+        val source = source()
+
+        // A source on a server uses no site, and its stored sites say so.
+        assertEquals(emptySet(), withLibrary(databasePath) { db -> db.read { it.remote.siteOrigins(source) } })
+        assertEquals(emptySet(), found(edition).sites)
+    }
+
+    @Test
+    fun oneCollectionLinkingTwoSourcesAtOnceLetsOneOfThemThrough() = test {
+        val edition = seed()
+        SourceLinkFixture.addSecondCollection(databasePath, seriesKey = "${SourceLinkFixture.series}/two", chapterKeys = listOf("/b/1"))
+        val other = withLibrary(databasePath) { db ->
+            db.read { reader ->
+                reader.series().flatMap { s -> reader.editions(s.id) }
+                    .single { reader.imports.title(it.id)?.facts?.seriesKey == "${SourceLinkFixture.series}/two" }.id
+            }
+        }
+        val first = found(edition)
+        val second = first.copy(editionId = other)
+        val shown = idle().listingVersion
+
+        coroutineScope {
+            launch { library.linkSource(first, null, shown, Agreement()) }
+            launch { library.linkSource(second, null, shown, Agreement()) }
+        }
+
+        // One collection follows one source, so only one of the two links is written.
+        val ended = withTimeout(20_000) { library.state.first { it.activity == null && it.notice != null } }
+        assertEquals(1, listOfNotNull(stored(edition), stored(other)).size)
+        val notice = ended.notice
+        assertTrue(
+            notice == "Linked “Imported title” to its source." || notice == "The title can't be linked to this source.",
+            notice,
+        )
+    }
+
+    @Test
+    fun everyRefusalKeepsItsOwnWordsAndNamesNothing() {
+        val words = SourceLinkRefusal.entries.map { it.words }
+
+        assertEquals(words.distinct(), words)
+        assertEquals(
+            listOf(
+                "The title is kept separately in this library.",
+                "No chapter of the source is a chapter of the title.",
+                "The title can't be linked to this source.",
+                "The library changed, so the title wasn't linked. Try again.",
+            ),
+            words,
+        )
+        for (word in words) {
+            for (named in listOf(SourceLinkFixture.series, "/b/1", "library.example", "Imported title")) assertFalse(named in word, word)
+        }
+    }
+}

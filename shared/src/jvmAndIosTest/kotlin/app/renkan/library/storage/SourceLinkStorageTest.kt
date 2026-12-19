@@ -98,6 +98,9 @@ class SourceLinkStorageTest {
     private suspend fun remoteChapters(path: String, editionId: EditionId): List<RemoteChapter> =
         withLibrary(path) { db -> db.read { reader -> reader.remote.remoteChapters(editionId) } }
 
+    private suspend fun offer(path: String, editionId: EditionId, source: SourceInstanceId, listing: RemoteEditionListing): SourceLinkOffer =
+        withLibrary(path) { db -> db.read { it.remote.sourceLinkOffer(editionId, source, listing) } }
+
     @Test
     fun onlyAnAndroidCollectionLinksASource() = libraryTest { path ->
         val seeded = seeded(path)
@@ -727,5 +730,105 @@ class SourceLinkStorageTest {
 
         assertEquals(SourceLink(seeded.edition, seeded.sources[0], ImportFixture.collection, series, "color"), stored)
         assertEquals(stored, storedLink(path, seeded.edition))
+    }
+
+    @Test
+    fun theOfferSaysWhatTheListingWouldDo() = libraryTest { path ->
+        val seeded = seeded(path)
+
+        assertEquals(
+            SourceLinkOffer.Offer(SourceLinkCounts(matched = 2, added = 1, missing = 1)),
+            offer(path, seeded.edition, seeded.sources[0], listing(book("B2"), book("B1"), book("B4"))),
+        )
+        // One chapter in common is enough to link, and the rest of the backup is still counted.
+        assertEquals(
+            SourceLinkOffer.Offer(SourceLinkCounts(matched = 1, added = 2, missing = 2)),
+            offer(path, seeded.edition, seeded.sources[0], listing(book("B1"), book("B4"), book("B5"))),
+        )
+        // A listing that holds none of the backup's chapters is refused, since the title has chapters to lose.
+        assertEquals(
+            SourceLinkOffer.Refused(SourceLinkRefusal.NoChapterInCommon),
+            offer(path, seeded.edition, seeded.sources[0], SourceLinkFixture.listing(emptyList())),
+        )
+    }
+
+    @Test
+    fun anOfferForATitleWithNoChaptersSaysEveryChapterIsNew() = libraryTest { path ->
+        val seeded = seeded(path, withChapters = false)
+
+        assertEquals(
+            SourceLinkOffer.Offer(SourceLinkCounts(matched = 0, added = 2, missing = 0)),
+            offer(path, seeded.edition, seeded.sources[0], listing(book("B1"), book("B2"))),
+        )
+    }
+
+    @Test
+    fun anOfferRefusesWhenAnEditionOfThatSourceHasTheSeries() = libraryTest { path ->
+        val seeded = seeded(path)
+        for (state in listOf("member", "only read", "removed", "hidden", "another edition key")) {
+            SourceLinkFixture.seedOwner(path, seeded.sources[0], state)
+
+            val refused = offer(path, seeded.edition, seeded.sources[0], listing(book("B1")))
+
+            assertEquals(SourceLinkOffer.Refused(SourceLinkRefusal.KeptSeparately), refused, state)
+            rawExecute(path, "DELETE FROM remote_edition WHERE edition_id = 'owner'")
+        }
+        assertIs<SourceLinkOffer.Offer>(offer(path, seeded.edition, seeded.sources[0], listing(book("B1"))))
+    }
+
+    @Test
+    fun anOfferRefusesWhatTheWriteWouldRefuse() = libraryTest { path ->
+        val seeded = seeded(path)
+
+        // Another series key shares no chapter with the backup's keys only if none matches.
+        assertEquals(
+            SourceLinkOffer.Refused(SourceLinkRefusal.NoChapterInCommon),
+            offer(path, seeded.edition, seeded.sources[0], listing(book("B9"), book("B8"))),
+        )
+        assertEquals(
+            SourceLinkOffer.Refused(SourceLinkRefusal.NotEligible),
+            offer(path, seeded.edition, seeded.sources[0], listing(book("B1"), seriesKey = "$series/other")),
+        )
+        rawExecute(path, "UPDATE edition SET removed_at = 1700000000000 WHERE id = '${seeded.edition.value}'")
+        assertEquals(SourceLinkOffer.Refused(SourceLinkRefusal.NotEligible), offer(path, seeded.edition, seeded.sources[0], listing(book("B1"))))
+        rawExecute(path, "UPDATE edition SET removed_at = NULL WHERE id = '${seeded.edition.value}'")
+        rawExecute(path, "INSERT INTO local_file_binding (id, access_reference, edition_id) VALUES ('held', 'local/folder', '${seeded.edition.value}')")
+        assertEquals(SourceLinkOffer.Refused(SourceLinkRefusal.NotEligible), offer(path, seeded.edition, seeded.sources[0], listing(book("B1"))))
+    }
+
+    @Test
+    fun anOfferRefusesATitleWhoseCollectionAlreadyFollowsAnotherSource() = libraryTest { path ->
+        val seeded = seeded(path)
+        val second = "$series/second"
+        rawExecute(
+            path,
+            "INSERT INTO series (id, title) VALUES ('second-series', 'Second title')",
+            "INSERT INTO edition (id, series_id) VALUES ('second-edition', 'second-series')",
+            "INSERT INTO imported_edition (edition_id, collection_id, source_key, series_key, added) " +
+                "VALUES ('second-edition', '${ImportFixture.collection.value}', '${SourceLinkFixture.id.value}', '$second', 1)",
+            "INSERT INTO chapter (id, edition_id) VALUES ('second-chapter', 'second-edition')",
+            "INSERT INTO imported_chapter (chapter_id, edition_id, chapter_key, position, generation) " +
+                "VALUES ('second-chapter', 'second-edition', '${book("B1")}', 0, 0)",
+        )
+        link(path, seeded.edition, seeded.sources[0], listing(book("B1")))
+
+        assertEquals(
+            SourceLinkOffer.Refused(SourceLinkRefusal.NotEligible),
+            offer(path, EditionId("second-edition"), seeded.sources[1], SourceLinkFixture.listing(listOf(book("B1")), seriesKey = second)),
+        )
+        assertEquals(
+            SourceLinkRefusal.NotEligible.words,
+            (offer(path, EditionId("second-edition"), seeded.sources[1], SourceLinkFixture.listing(listOf(book("B1")), seriesKey = second)) as SourceLinkOffer.Refused).reason.words,
+        )
+    }
+
+    @Test
+    fun aCollectionSaysWhichSourceItsEarlierLinksFollow() = libraryTest { path ->
+        val seeded = seeded(path)
+        assertNull(withLibrary(path) { db -> db.read { it.imports.collectionOf(seeded.edition) } }?.follows)
+
+        link(path, seeded.edition, seeded.sources[0], listing(book("B1")))
+
+        assertEquals(seeded.sources[0], withLibrary(path) { db -> db.read { it.imports.collectionOf(seeded.edition) } }?.follows)
     }
 }
