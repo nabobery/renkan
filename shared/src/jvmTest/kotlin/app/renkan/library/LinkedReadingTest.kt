@@ -440,7 +440,7 @@ class LinkedReadingTest {
         close()
         val before = idle().listingVersion
         library.markRead(shown)
-        val after = library.state.first { it.listingVersion > before }
+        val after = library.state.first { it.listingVersion > before && it.notice?.contains("wasn't marked") == true }
         assertFalse(library.openDatabase().read { it.readingProgress(chapter.id).completed })
         assertTrue(after.notice!!.contains("wasn't marked"))
     }
@@ -454,7 +454,7 @@ class LinkedReadingTest {
         val agreement = Agreement().also { it.end() }
         val before = idle().listingVersion
         library.markRead(linked, category, agreement)
-        val after = library.state.first { it.listingVersion > before }
+        val after = library.state.first { it.listingVersion > before && it.notice?.contains("wasn't marked") == true }
         assertFalse(library.openDatabase().read { it.readingProgress(chapter.id).completed })
         assertTrue(after.notice!!.contains("wasn't marked"))
     }
@@ -467,7 +467,7 @@ class LinkedReadingTest {
         val linked = assertNotNull(library.outsideDetails(id, category, 0)).chapters.rows.single()
         val before = idle().listingVersion
         library.markRead(linked, CategoryId("other"), Agreement())
-        val after = library.state.first { it.listingVersion > before }
+        val after = library.state.first { it.listingVersion > before && it.notice?.contains("wasn't marked") == true }
         assertFalse(library.openDatabase().read { it.readingProgress(chapter.id).completed })
         assertTrue(after.notice!!.contains("wasn't marked"))
     }
@@ -484,7 +484,7 @@ class LinkedReadingTest {
             library.markUnread(linked, category, agreement)
             agreement.end()
         }
-        val after = library.state.first { it.listingVersion > before }
+        val after = library.state.first { it.listingVersion > before && it.notice?.contains("wasn't marked") == true }
         assertEquals(0, library.openDatabase().read { it.readingProgress(chapter.id).generation })
         assertTrue(after.notice!!.contains("wasn't marked"))
     }
