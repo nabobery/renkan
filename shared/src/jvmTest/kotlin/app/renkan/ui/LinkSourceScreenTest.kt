@@ -35,6 +35,7 @@ import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceLinkCounts
 import app.renkan.library.storage.SourceLinkFixture
 import app.renkan.library.storage.SourceLinkWrite
+import app.renkan.library.storage.sourceLinkCounts
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.withLibrary
 import app.renkan.source.PendingSourceLink
@@ -111,11 +112,12 @@ class LinkSourceScreenTest {
         withLibrary(path) { db ->
             db.write {
                 it.remote.linkImportedEdition(
-                    SourceLinkWrite(
-                        ticket, edition, ImportFixture.collection,
-                        SourceLinkFixture.listing(listOf(keys.first(), "/added"), seriesKey = "/outside"),
-                        at = SourceLinkFixture.later,
-                    ),
+                    SourceLinkFixture.listing(listOf(keys.first(), "/added"), seriesKey = "/outside").let { listing ->
+                        SourceLinkWrite(
+                            ticket, edition, ImportFixture.collection, listing, sourceLinkCounts(keys, listing),
+                            at = SourceLinkFixture.later,
+                        )
+                    },
                 )
             }
         }

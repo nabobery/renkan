@@ -18,6 +18,7 @@ import app.renkan.library.storage.SourceLinkFixture
 import app.renkan.library.storage.SourceLinkRefusal
 import app.renkan.library.storage.SourceLinkRequest
 import app.renkan.library.storage.integrityProblems
+import app.renkan.library.storage.sourceLinkCounts
 import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
 import app.renkan.source.FakeRunner
@@ -177,7 +178,10 @@ class LinkSourceTest {
         suspend fun found(edition: EditionId): SourceLinkRequest {
             val source = source()
             val listed = gateway.chapters(source, ListedTitle(SourceLinkFixture.series, "Seed"))
-            return SourceLinkRequest(edition, source, listed.account, listed.sites, listed.ticket, listed.listing)
+            val imported = withLibrary(databasePath) { db -> db.read { reader -> reader.imports.chapters(edition).map { it.facts.key } } }
+            return SourceLinkRequest(
+                edition, source, listed.account, listed.sites, listed.ticket, listed.listing, sourceLinkCounts(imported, listed.listing),
+            )
         }
 
         suspend fun idle(): LibraryState = withTimeout(20_000) { library.state.first { it.loaded && it.activity == null } }
@@ -222,6 +226,19 @@ class LinkSourceTest {
         assertEquals("Linked “Imported title” to its source.", notice)
         assertEquals(source(), stored(edition)?.sourceId)
         assertEquals(emptyList(), integrityProblems(databasePath))
+    }
+
+    @Test
+    fun aLinkWhoseCountsAreNotTheOnesThePersonConfirmedIsRefused() = test {
+        val edition = seed()
+        val request = found(edition)
+        val shown = request.counts.copy(added = request.counts.added + 1)
+
+        val notice = link(request.copy(counts = shown))
+
+        assertEquals("The library changed, so the title wasn't linked. Try again.", notice)
+        assertEquals(null, stored(edition))
+        assertEquals("Linked “Imported title” to its source.", link(request))
     }
 
     @Test
