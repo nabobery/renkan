@@ -115,6 +115,8 @@ Renkan keeps a source's editions apart by instance and keys (ADR 0011), and an i
 
 People can read imported titles from files or a source they set up, and keep the other app's claims, bookmarks and history on the same chapters.
 
+So far only files can be linked, with Link a file and Link a folder, and titles outside the library can be added with Add to library. Linking a source, the question while browsing a source, and the offer to go near the page where the other app stopped aren't available yet. The apps don't offer restoring or merging a backup yet, so none of this can be reached there.
+
 When the other app used another spelling of a server address, no chapter matches and the title can't be linked to that source. Renkan doesn't guess. Real backups will show how often this happens.
 
 A title that was read or added from a source before the backup was imported can't be linked to it, and the two stay separate. Linking the imported title first, or Renkan's question while browsing, avoids this.
