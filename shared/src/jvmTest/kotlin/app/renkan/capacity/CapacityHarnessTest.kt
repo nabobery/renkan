@@ -396,6 +396,22 @@ class CapacityHarnessTest {
     }
 
     @Test
+    fun aBackgroundMergeComparisonReportsOutOfMemoryBeforeTheRunLimit() = runBlocking {
+        val cfg = config(Scenario.Merge, directory("comparison-oom").resolve("library.db")) { phase ->
+            if (phase == MergePhase.Compare) throw OutOfMemoryError("scripted allocation failure")
+            null
+        }
+        val result = withTimeout(cfg.timeoutMillis / 4) {
+            runCapacity(cfg, DesktopProbe(), documents, localChapters)
+        }
+        assertTrue(result.mergeUsage.any { it.phase == MergePhase.Compare.name })
+        assertEquals(0L, result.ballastBytes)
+        assertEquals(CapacityResult.OUTCOME_OUT_OF_MEMORY, result.outcome, result.reason)
+        assertFalse(result.passed)
+        assertFalse(Files.exists(cfg.workDir), "the failed run left its working directory behind")
+    }
+
+    @Test
     fun aMergeThatRunsOutOfMemoryDoesNotPass() = runBlocking {
         val cfg = config(Scenario.Merge, directory("oom").resolve("library.db"))
         val result = runCapacity(

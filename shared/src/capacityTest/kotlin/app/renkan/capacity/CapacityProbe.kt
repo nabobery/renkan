@@ -62,6 +62,7 @@ class Ballast(bytes: Long) {
     }
 
     /** Lets the heap go, which a run that has run out of it needs before it can record anything. */
+    @Synchronized
     fun drop() {
         blocks.clear()
     }

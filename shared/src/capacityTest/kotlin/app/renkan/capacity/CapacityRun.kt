@@ -46,9 +46,11 @@ import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
@@ -56,6 +58,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -159,7 +162,18 @@ internal suspend fun runCapacity(
         sampler.holds(ballast.bytes)
         sampler.start()
         withTimeout(config.timeoutMillis + BACKSTOP_MILLIS) {
-            CapacityRun(config, report, sampler, documents, localChapters, pick, backups).measure()
+            val workerFailure = Job(coroutineContext.job)
+            val handler = CoroutineExceptionHandler { _, cause ->
+                if (cause is OutOfMemoryError) ballast.drop()
+                workerFailure.completeExceptionally(cause)
+            }
+            val workers = CoroutineScope(SupervisorJob() + Dispatchers.Default + handler)
+            try {
+                CapacityRun(config, report, sampler, documents, localChapters, pick, backups, workers).measure()
+            } finally {
+                workerFailure.complete()
+                workers.cancel()
+            }
         }
     } catch (timedOut: TimeoutCancellationException) {
         report.fail(CapacityResult.OUTCOME_TIMED_OUT, "it took longer than its limit")
@@ -338,10 +352,10 @@ private class CapacityRun(
     private val pick: BackupPicker,
     /** The backups the scenario reads, written before anything was measured. */
     private val backups: Map<String, Path>,
+    private val scope: CoroutineScope,
 ) {
     private val driver = TimingDriver()
     private val picker = FolderPicker()
-    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val staging = config.workDir.resolve(STAGING)
     private val saving = CompletableDeferred<Long>()
     private val listing = CompletableDeferred<Long>()
@@ -921,7 +935,6 @@ private class CapacityRun(
         controller = null
         withTimeoutOrNull(END_MILLIS) { runCatching { library?.close() } }
         library = null
-        scope.cancel()
     }
 
     /** Opens the file on its own connection, as nothing of the library holds it, and says whether it is sound. */
