@@ -41,7 +41,7 @@ Renkan keeps a source's editions apart by instance and keys (ADR 0011), and an i
 - From the chapter's place in the library, the person chooses a file or folder for one imported chapter. Nothing is matched by name or path, also for titles from files on the other device. Another chapter of the edition can be linked later in the same way.
 - The chapter must have no pages and no file, the edition no source, and the chosen file or folder no binding of any kind. Its pages become the chapter's first revision.
 - Access is kept as ADR 0004 says: only for committed bindings, checked again after the action. When the outcome can't be read, every grant is kept.
-- Rescan and Relink treat linked chapters like any other chapter with a file. Today Rescan skips every imported title, so it has to start checking linked ones, also in titles outside the library that weren't removed.
+- Rescan and Relink treat linked chapters like any other chapter with a file. Rescan checks linked chapters too, also in titles outside the library that weren't removed.
 
 **Linking a source**
 
@@ -114,6 +114,8 @@ Renkan keeps a source's editions apart by instance and keys (ADR 0011), and an i
 ## Consequences
 
 People can read imported titles from files or a source they set up, and keep the other app's claims, bookmarks and history on the same chapters.
+
+So far only files can be linked, with Link a file and Link a folder, and titles outside the library that weren't removed can be added with Add to library. Linking a source, Renkan's question while browsing a source, and the offer to go near the page where the other app stopped aren't available yet. The apps don't offer restoring or merging a backup yet, so none of this can be reached in them.
 
 When the other app used another spelling of a server address, no chapter matches and the title can't be linked to that source. Renkan doesn't guess. Real backups will show how often this happens.
 
