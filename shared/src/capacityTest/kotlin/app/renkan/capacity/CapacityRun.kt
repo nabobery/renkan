@@ -638,8 +638,8 @@ private class CapacityRun(
         driver.writeBeginNanos > 0 && at in driver.writeBeginNanos..driver.writeEndNanos
 
     /**
-     * Compares [backup] with the library and imports it. Where nothing is left beside what the preview
-     * reserved, the comparison is refused, which is the answer a small heap class gets. With [searches],
+     * Compares [backup] with the library and imports it. The comparison reserves from the merge share, which
+     * the preview can't use, so a refusal at any step fails the run with the problem it named. With [searches],
      * the file's saved searches are among the groups agreed to, as a person opting in to them does. The
      * receipts of [priorReceipts] are the library's before the comparison, which a refusal leaves as they were.
      * It returns null when the comparison refused, since the library's status is then still the earlier import's.
@@ -1023,9 +1023,9 @@ private class RecordingCapacity(
 
 /**
  * Records every ask of the merge capacity, and answers each with what the policy asks a comparison to hold.
- * Whether those bytes can be held beside the preview is the library's answer and not this run's: it reserves
- * them itself, and refuses the comparison where they do not fit, so a small class is refused by that
- * reservation rather than predicted here.
+ * Whether those bytes fit the merge share is the library's answer and not this run's: it reserves them
+ * itself, and refuses the comparison where they do not fit, so a refusal is what the library answered
+ * rather than predicted here.
  */
 private class RecordingMergeCapacity(
     private val report: CapacityReport,

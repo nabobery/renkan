@@ -236,8 +236,6 @@ data class CapacityResult(
         const val OUTCOME_NOT_APPLIED = "notApplied"
         const val OUTCOME_REFUSED = "refused"
         const val OUTCOME_REFUSED_BY_PREVIEW_LIMITS = "refusedByPreviewLimits"
-
-        /** The library holds the file back because nothing is left beside what the preview reserved. */
         const val OUTCOME_OUT_OF_MEMORY = "outOfMemory"
         const val OUTCOME_FAILED = "failed"
         const val OUTCOME_TIMED_OUT = "timedOut"
