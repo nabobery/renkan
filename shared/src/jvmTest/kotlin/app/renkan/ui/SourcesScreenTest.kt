@@ -38,27 +38,33 @@ import app.renkan.catalog.SourceId
 import app.renkan.discovery.PageStatus
 import app.renkan.discovery.SearchState
 import app.renkan.discovery.SourceResults
+import app.renkan.library.Agreement
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.RemoteChapterListing
 import app.renkan.library.storage.RepositoryId
 import app.renkan.library.storage.SavedSearch
 import app.renkan.library.storage.SavedSearchId
+import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
+import app.renkan.library.storage.SourceLinkCounts
 import app.renkan.library.storage.SourceOrigin
 import app.renkan.source.Browsing
 import app.renkan.source.ConfiguredSource
 import app.renkan.source.FilterChoice
 import app.renkan.source.FilterStep
 import app.renkan.source.FilterValue
-import app.renkan.library.storage.SiteOrigin
 import app.renkan.source.IncludeRule
 import app.renkan.source.ListedTitle
 import app.renkan.source.MAX_SEARCH_TEXT
+import app.renkan.source.MatchLookup
 import app.renkan.source.OpenedTitle
+import app.renkan.source.PendingSourceLink
 import app.renkan.source.SearchedSource
 import app.renkan.source.SourceAbilities
 import app.renkan.source.SourceFailure
 import app.renkan.source.SourceFilter
+import app.renkan.source.SourceLinkChoice
+import app.renkan.source.SourceLinkMatch
 import app.renkan.source.SourceOffer
 import app.renkan.source.SourceProblem
 import app.renkan.source.SourceQuery
@@ -72,6 +78,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Instant
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
@@ -206,6 +213,26 @@ class SourcesScreenTest {
             calls += "read $chapterKey"
         }
 
+        override fun linkMatch(editionId: EditionId) {
+            calls += "link match ${editionId.value}"
+        }
+
+        override fun cancelLink() {
+            calls += "cancel link"
+            state.update { it.copy(link = null) }
+        }
+
+        override fun confirmLink() {
+            calls += "confirm link"
+        }
+
+        override fun keepApart() {
+            calls += "keep apart"
+            state.update { shown ->
+                shown.copy(browsing = shown.browsing?.let { browsing -> browsing.copy(opened = browsing.opened?.copy(keepsApart = true)) })
+            }
+        }
+
         override fun refresh(editionId: EditionId) {
             calls += "refresh ${editionId.value}"
         }
@@ -244,6 +271,87 @@ class SourcesScreenTest {
         onNode(hasSetTextAction() and hasText("API key")).performTextInput("k")
         onNode(hasText("Set up") and hasClickAction()).performClick()
         assertEquals(listOf("set up Komga https://library.example k"), sources.calls)
+    }
+
+    @Test
+    fun theLinkConfirmationClosesWhenItsOfferIsWithdrawn() {
+        val choice = SourceLinkChoice(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000), SourceLinkCounts(1, 0, 0))
+        val pending = PendingSourceLink(EditionId("imported"), null, 1, Agreement())
+        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), link = choice)
+        test(SourcesState(loaded = true, sources = listOf(ready), link = pending, browsing = Browsing(ready.id, opened = opened))) { sources ->
+            onNodeWithText("Link to Home").performClick()
+            onNodeWithText("Link it").assertIsDisplayed()
+
+            // The visit ended under the dialog, so nothing is left to confirm and nothing confirms it.
+            sources.state.update { it.copy(link = null, browsing = it.browsing?.copy(opened = opened.copy(link = null))) }
+            onAllNodesWithText("Link it").assertCountEquals(0)
+            onAllNodesWithText("Link to Home").assertCountEquals(0)
+            assertEquals(emptyList(), sources.calls)
+        }
+    }
+
+    @Test
+    fun anAddedTitleDoesNotAskAboutAnOldMatch() {
+        val match = SourceLinkMatch(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000))
+        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), added = true, matchLookup = MatchLookup.Known(listOf(match)))
+        test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = opened))) {
+            onNodeWithText("In your library").assertIsDisplayed()
+            onAllNodesWithText("Link an imported title?").assertCountEquals(0)
+        }
+    }
+
+    @Test
+    fun closingTheQuestionLetsReadAndAddAskAgain() {
+        val match = SourceLinkMatch(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000))
+        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), matchLookup = MatchLookup.Known(listOf(match)))
+        test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = opened))) { sources ->
+            onNodeWithText("Close").performClick()
+            assertEquals(emptyList(), sources.calls)
+            onNodeWithText("One").performClick()
+            onNodeWithText("Link an imported title?").assertIsDisplayed()
+            onNodeWithText("Close").performClick()
+            onNodeWithText("Add to library").performClick()
+            onNodeWithText("Imported title", substring = true).performClick()
+            val pending = PendingSourceLink(match.editionId, null, 1, Agreement())
+            val choice = SourceLinkChoice(match.editionId, match.title, match.collectionNumber, match.firstImported, SourceLinkCounts(1, 0, 0))
+            sources.state.update {
+                it.copy(link = pending, browsing = it.browsing?.copy(opened = opened.copy(matchLookup = MatchLookup.Known(), link = choice)))
+            }
+            onNodeWithText("Link it").performClick()
+            assertEquals(listOf("read /1", "add false", "link match imported", "confirm link"), sources.calls)
+        }
+    }
+
+    @Test
+    fun readAndAddShowThePendingCounts() {
+        val choice = SourceLinkChoice(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000), SourceLinkCounts(1, 0, 0))
+        val pending = PendingSourceLink(choice.editionId, null, 1, Agreement())
+        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), link = choice)
+        for (action in listOf("One", "Add to library")) {
+            test(SourcesState(loaded = true, sources = listOf(ready), link = pending, browsing = Browsing(ready.id, opened = opened))) { sources ->
+                onNodeWithText(action).performClick()
+                onNodeWithText("Link it").performClick()
+                assertEquals(listOf(if (action == "One") "read /1" else "add false", "confirm link"), sources.calls)
+            }
+        }
+    }
+
+    @Test
+    fun readOfATitleTheBackupAlsoHasAsksAboutItFirst() {
+        val match = SourceLinkMatch(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000))
+        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), matchLookup = MatchLookup.Known(listOf(match)))
+        // The question comes before anything is read, whether a link is being set up or not.
+        test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = opened))) { sources ->
+            onNodeWithText("Link an imported title?").assertIsDisplayed()
+            onNodeWithText("Imported title", substring = true).performClick()
+            assertEquals(listOf("link match imported"), sources.calls)
+        }
+        // Keeping them apart lets Read store the source's edition as usual.
+        test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = opened))) { sources ->
+            onNodeWithText("Keep them apart").performClick()
+            onNodeWithText("One").performClick()
+            assertEquals(listOf("keep apart", "read /1"), sources.calls)
+        }
     }
 
     @Test

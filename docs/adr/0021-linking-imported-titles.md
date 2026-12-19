@@ -97,7 +97,7 @@ Renkan keeps a source's editions apart by instance and keys (ADR 0011), and an i
 - Whether a title came from a backup decides what an outdated listing withholds, not whether it has pages. Every imported title and its history stay hidden then, linked or not.
 - A title that is shown only while it is open gives no permission to change it. A title outside the library in a hidden category can be changed from Outside the library only while that category is revealed there, and the write checks this again.
 - A title linked to a source shows that source's name. The rules of ADR 0020 for imported source names stay.
-- Refusals use fixed words: the library changed, the title is kept separately, no chapter matches, or the title can't be linked. None names a title, key or address.
+- Refusals use fixed words: the library changed, the source changed, the title is kept separately, no chapter matches, or the title can't be linked. None names a title, key or address.
 
 **Writing and closing**
 
@@ -116,7 +116,7 @@ Renkan keeps a source's editions apart by instance and keys (ADR 0011), and an i
 
 People can read imported titles from files or a source they set up, and keep the other app's claims, bookmarks and history on the same chapters.
 
-So far only files can be linked, with Link a file and Link a folder, and titles outside the library that weren't removed can be added with Add to library. Linking a source, Renkan's question while browsing a source, and the offer to go near the page where the other app stopped aren't available yet. The apps don't offer restoring or merging a backup yet, so none of this can be reached in them.
+Files can be linked with Link a file and Link a folder, and an imported title can be linked to a source with Link to its source, from its details or from Outside the library. While browsing a source, a title that matches an imported one offers the link, and Read and Add ask first whether to link it. Titles outside the library that weren't removed can be added with Add to library. The offer to go near the page where the other app stopped isn't available yet. The apps don't offer restoring or merging a backup yet, so none of this can be reached in them.
 
 When the other app used another spelling of a server address, no chapter matches and the title can't be linked to that source. Renkan doesn't guess. Real backups will show how often this happens.
 

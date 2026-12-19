@@ -11,6 +11,7 @@ import app.renkan.catalog.CatalogDecoding
 import app.renkan.catalog.CatalogFixtures
 import app.renkan.catalog.RepositoriesState
 import app.renkan.discovery.SearchState
+import app.renkan.library.Agreement
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
@@ -19,10 +20,13 @@ import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
 import app.renkan.library.index.TestImages
 import app.renkan.library.storage.LibraryWriter
+import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.RepositoryId
 import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
+import app.renkan.library.storage.SourceLinkFixture
 import app.renkan.library.storage.SourceOrigin
+import app.renkan.library.storage.withLibrary
 import app.renkan.library.storage.SourceProfileId
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
@@ -130,6 +134,32 @@ class WebsiteControllerTest {
             sources.setUpWebsite(until { it.offers.isNotEmpty() }.offers.first { it.sites != null }, setOf(site))
             listed()
             return source { it.website != null }
+        }
+
+        /** A title from a backup that names [source], with the chapter the scripted source lists. */
+        suspend fun seedImported(source: ConfiguredSource, seriesKey: String = "/s/1"): EditionId {
+            val stated = withLibrary(library.databasePath) { db ->
+                db.read { it.remote.source(source.id)!!.configuration.sourceId.value.toString() }
+            }
+            return SourceLinkFixture.restore(
+                library.databasePath,
+                listOf(
+                    SourceLinkFixture.title(
+                        seriesKey = seriesKey,
+                        sourceKey = stated,
+                        added = false,
+                        chapters = listOf(SourceLinkFixture.chapter("/b/1")),
+                    ),
+                ),
+            ).getValue(seriesKey)
+        }
+
+        /** The link being set up, once what it would do is shown for the title the person is on. */
+        suspend fun linked(): PendingSourceLink {
+            val shown = until { it.browsing?.opened?.let { title -> title.link != null || title.linkRefusal != null } == true }.browsing!!.opened!!
+            // A refusal says the title can't be linked, and there is no link to set up.
+            assertNull(shown.linkRefusal)
+            return until { it.link != null }.link!!
         }
     }
 
@@ -615,5 +645,69 @@ class WebsiteControllerTest {
         sources.read("/b/1")
         assertEquals("One", withTimeout(20_000) { library.reader.filterNotNull().first() }.title)
         library.closeChapter()
+    }
+
+    @Test
+    fun aWebsiteListingRecordsItsApprovedSite() = websiteTest {
+        val source = setUp()
+        val listed = gateway.chapters(source.id, ListedTitle("/s/1", "Title"))
+        assertEquals(setOf(site), listed.sites)
+    }
+
+    @Test
+    fun removingASiteEndsTheLinkVisit() = websiteTest {
+        val source = setUp()
+        val edition = seedImported(source)
+        val version = withTimeout(20_000) { library.state.first { it.loaded }.listingVersion }
+        sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
+        sources.chooseLinkSource(source.id)
+        listed()
+        sources.open(ListedTitle("/s/1", "Title"))
+        val chosen = assertNotNull(linked())
+
+        // A site the listing was asked under is no longer allowed.
+        sources.removeSite(source.id, site)
+
+        // The dialog and the offer go with the visit, and so does the agreement behind them.
+        assertNull(until { it.browsing?.opened?.link == null }.browsing!!.opened!!.link)
+        assertNull(until { it.link == null }.link)
+        chosen.agreement.awaitInvalidation()
+    }
+
+    @Test
+    fun approvingASiteEndsTheLinkVisit() = websiteTest {
+        val source = setUp()
+        val edition = seedImported(source)
+        val version = withTimeout(20_000) { library.state.first { it.loaded }.listingVersion }
+        sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
+        sources.chooseLinkSource(source.id)
+        listed()
+        sources.open(ListedTitle("/s/1", "Title"))
+        val chosen = assertNotNull(linked())
+
+        // The source may use another site from now on, which the visit was not found with.
+        sources.approveSite(source.id, mirror)
+
+        assertNull(until { it.browsing?.opened?.link == null }.browsing!!.opened!!.link)
+        assertNull(until { it.link == null }.link)
+        chosen.agreement.awaitInvalidation()
+    }
+
+    @Test
+    fun removingASiteEndsTheVisitAChosenMatchStarted() = websiteTest {
+        val source = setUp()
+        val edition = seedImported(source)
+        sources.browse(source.id)
+        listed()
+        sources.open(ListedTitle("/s/1", "Title"))
+        until { it.browsing?.opened?.matches?.isNotEmpty() == true }
+        sources.linkMatch(edition)
+        val chosen = assertNotNull(linked())
+
+        sources.removeSite(source.id, site)
+
+        assertNull(until { it.browsing?.opened?.link == null }.browsing!!.opened!!.link)
+        assertNull(until { it.link == null }.link)
+        chosen.agreement.awaitInvalidation()
     }
 }

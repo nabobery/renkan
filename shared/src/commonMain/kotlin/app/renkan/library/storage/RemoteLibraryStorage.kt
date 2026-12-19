@@ -113,6 +113,14 @@ interface RemoteLibraryReader {
 
     /** The searches kept for [source], in the order they were first saved. */
     fun savedSearches(source: SourceInstanceId): List<SavedSearch>
+
+    /**
+     * What linking [editionId] to [source] with [listing] would do, read without writing: the chapters
+     * that match, are new and are missing, or why it can't be linked. The checks are those
+     * [linkImportedEdition] makes, and [hiddenCategory] is the one hidden category the window that
+     * showed the title reveals.
+     */
+    fun sourceLinkOffer(editionId: EditionId, source: SourceInstanceId, listing: RemoteEditionListing, hiddenCategory: CategoryId? = null): SourceLinkOffer
 }
 
 /** A write that fails rolls back, even when its block catches the exception. */
@@ -290,6 +298,49 @@ fun sourceLinkCounts(importedKeys: Collection<String>, listing: RemoteEditionLis
 }
 
 /**
+ * What linking an imported title to a source would do with the listing the person found: the chapters
+ * that match, are new and are missing, or why it can't be linked. A refusal is never silent, because
+ * the person picked a title and hears which of the four it is.
+ */
+sealed interface SourceLinkOffer {
+    /** The link is possible, with the numbers the person confirms. */
+    data class Offer(val counts: SourceLinkCounts) : SourceLinkOffer
+
+    /** The link would be refused, for [reason]. */
+    data class Refused(val reason: SourceLinkRefusal) : SourceLinkOffer
+}
+
+/** Why a link the person asked for can't be written. Each says only what happened, naming nothing. */
+enum class SourceLinkRefusal(val words: String) {
+    /** Another edition of this source holds the series key, as a member, only read, removed or hidden. */
+    KeptSeparately("The title is kept separately in this library."),
+
+    /** The title has chapters and none of their keys is the listing's. */
+    NoChapterInCommon("No chapter of the source is a chapter of the title."),
+
+    /** The format, the source ID text, the removal, the revealing category, a file, or the collection's source. */
+    NotEligible("The title can't be linked to this source."),
+
+    /** The library changed since the listing the person saw. */
+    LibraryChanged("The library changed, so the title wasn't linked. Try again."),
+}
+
+/**
+ * A listing the person found, offered to link to [editionId]: the source it came from, the account and
+ * the approved sites it was asked with, the permission that found it, what it listed, and the [counts]
+ * the person was shown and confirmed for that listing.
+ */
+data class SourceLinkRequest(
+    val editionId: EditionId,
+    val source: SourceInstanceId,
+    val account: Int,
+    val sites: Set<SiteOrigin>,
+    val ticket: SourceTicket,
+    val listing: RemoteEditionListing,
+    val counts: SourceLinkCounts,
+)
+
+/**
  * What a person found and agreed to: [listing] as the source of [ticket] lists it now, for the
  * imported title [editionId] of [collection], with the [counts] they confirmed for it. The membership
  * the write stores is the one the import states, which no caller supplies.
@@ -308,6 +359,12 @@ data class SourceLinkWrite(
 
 /** The title can't be linked as the library and its import are now. Nothing is written and nothing is named. */
 class SourceLinkNotEligibleException : LibraryStaleStateException("The title can't be linked to this source.")
+
+/**
+ * The source changed since the listing the person found: another account, a permission ended, or a site
+ * it used was taken back. Nothing is written, and the flow asks again from the start.
+ */
+class SourceLinkSourceChangedException : LibraryStaleStateException("The source changed, so the title wasn't linked. Try again.")
 
 /** The title has chapters and none of their keys is a chapter's in this listing. */
 class SourceLinkNoOverlapException : LibraryStaleStateException("No chapter of the source is a chapter of the title.")

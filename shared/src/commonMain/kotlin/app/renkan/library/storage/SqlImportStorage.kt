@@ -169,6 +169,47 @@ internal open class SqlImportReader(private val connection: SQLiteConnection, pr
         return found.singleOrNull()
     }
 
+    override fun followedSource(editionId: EditionId): SourceInstanceId? = list(
+        """
+        SELECT (SELECT y.source_instance_id FROM imported_edition x JOIN remote_edition y ON y.edition_id = x.edition_id
+                WHERE x.collection_id = i.collection_id LIMIT 1)
+        FROM imported_edition i WHERE i.edition_id = ?
+        """,
+        editionId.value,
+    ) { it.textOrNull(0)?.let(::SourceInstanceId) }.singleOrNull()
+
+    override fun collectionOf(editionId: EditionId): ImportedCollectionFacts? = list(
+        """
+        WITH firsts AS (
+            SELECT r.collection_id AS collection_id, min(o.sequence) AS sequence
+            FROM import_receipt r JOIN import_commit o ON o.attempt_id = r.attempt_id GROUP BY r.collection_id
+        ), numbered AS (
+            SELECT a.collection_id,
+                (SELECT count(*) FROM firsts b WHERE b.sequence < a.sequence) + 1 AS number
+            FROM firsts a
+        ), first_day AS (
+            SELECT r.collection_id AS collection_id, r.applied_at AS applied_at
+            FROM import_receipt r JOIN import_commit o ON o.attempt_id = r.attempt_id
+            JOIN firsts f ON f.collection_id = r.collection_id AND f.sequence = o.sequence
+        )
+        SELECT i.collection_id, s.title, n.number, d.applied_at,
+            (SELECT y.source_instance_id FROM imported_edition x JOIN remote_edition y ON y.edition_id = x.edition_id
+             WHERE x.collection_id = i.collection_id LIMIT 1)
+        FROM imported_edition i
+        JOIN edition e ON e.id = i.edition_id
+        JOIN series s ON s.id = e.series_id
+        JOIN numbered n ON n.collection_id = i.collection_id
+        JOIN first_day d ON d.collection_id = i.collection_id
+        WHERE i.edition_id = ?
+        """,
+        editionId.value,
+    ) {
+        ImportedCollectionFacts(
+            editionId, it.getText(1), ImportCollectionId(it.getText(0)), it.getLong(2).toInt(),
+            Instant.fromEpochMilliseconds(it.getLong(3)), it.textOrNull(4)?.let(::SourceInstanceId),
+        )
+    }.singleOrNull()
+
     override fun seriesMatches(source: SourceInstanceId, seriesKey: String): List<ImportedSeriesMatch> {
         // The text the import stored has to be the one this ID writes, so it is compared as text.
         val sourceId = list("SELECT source_id FROM source_instance WHERE id = ?", source.value) { SourceId(it.getLong(0)) }.singleOrNull()

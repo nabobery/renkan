@@ -478,23 +478,75 @@ private val TitleStatus.label: String
 @Composable
 internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources: Sources, onBack: () -> Unit, modifier: Modifier = Modifier) {
     val name = opened.title.title.ifBlank { opened.title.key }
+    var asking by rememberSaveable(opened.title.key) { mutableStateOf(true) }
+    var linking by rememberSaveable(opened.title.key) { mutableStateOf(false) }
+    fun askBeforeStoring() {
+        asking = true
+        linking = state.link != null
+    }
+    val source = state.sources.firstOrNull { it.id == state.browsing?.source }
     SourceList(name, if (state.browsing?.titleOnly == true) "Back to the search" else "Back to the list", onBack, state, sources, modifier) {
         val chapters = opened.chapters
         val cover = opened.details.cover ?: opened.title.cover
-        val source = state.sources.firstOrNull { it.id == state.browsing?.source }
         if (cover != null || opened.details != TitleDetails()) {
             item(key = "details") { Details(state.browsing?.source, state.browsing?.connection, cover, opened.details, source?.website, sources) }
         }
         if (chapters != null) {
             item(key = "add") {
                 Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    if (opened.added) Text("In your library", style = MaterialTheme.typography.bodyLarge) else Button(onClick = { sources.add() }) { Text("Add to library") }
+                    if (opened.added) {
+                        Text("In your library", style = MaterialTheme.typography.bodyLarge)
+                    } else {
+                        Button(onClick = {
+                            askBeforeStoring()
+                            sources.add()
+                        }) { Text("Add to library") }
+                    }
                     Text(if (chapters.isEmpty()) "This title has no chapters." else counted(chapters.size, "chapter"), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
                 }
             }
-            items(chapters, key = { "chapter:${it.key}" }) { chapter -> Choice(chapter.label(), "Read") { sources.read(chapter.key) } }
+            items(chapters, key = { "chapter:${it.key}" }) { chapter ->
+                Choice(chapter.label(), "Read") {
+                    askBeforeStoring()
+                    sources.read(chapter.key)
+                }
+            }
+            val link = state.link
+            if (link != null) {
+                item(key = "link") {
+                    Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        when {
+                            opened.link != null -> Button(onClick = { linking = true }) { Text("Link to ${source?.name ?: "its source"}") }
+                            opened.linkRefusal != null -> LinkRefused(opened.linkRefusal)
+                        }
+                    }
+                }
+            }
         }
         item(key = "end") { ListEnd(opened.loading, opened.problem, source, sources) {} }
+    }
+    // The numbers, then what the link costs; the person confirms them or goes back to the list.
+    val choice = opened.link
+    if (state.link != null && choice != null && linking) {
+        LinkSourceDialog(choice, source?.name ?: "its source", onConfirm = {
+            linking = false
+            sources.confirmLink()
+        }, onCancel = {
+            linking = false
+            sources.cancelLink()
+        })
+    }
+    // Read or Add waits for this answer, whether a link is being set up or the person only found the title.
+    if (asking && !opened.added && opened.matches.isNotEmpty() && !opened.keepsApart) {
+        SourceMatchDialog(
+            opened.matches,
+            onChoose = {
+                linking = true
+                sources.linkMatch(it.editionId)
+            },
+            onKeepApart = sources::keepApart,
+            onClose = { asking = false },
+        )
     }
     if (opened.asksSameTitle) {
         AlertDialog(
