@@ -225,15 +225,17 @@ class CapacityHarnessTest {
 
     @Test
     fun aMeasuredMergeThatRunsOutOfMemoryDoesNotPass() = runBlocking {
-        // The class leaves the run a few MiB of a library that takes far more, so the run runs out of it.
+        val cfg = config(Scenario.MergeMeasured, directory("oom").resolve("library.db"))
         val result = runCapacity(
-            config(Scenario.MergeMeasured, directory("oom").resolve("library.db"), chapters = 20_000, heapClassMiB = 8),
+            cfg,
             DesktopProbe(),
             documents,
-            localChapters,
+            LocalChapterFolder { throw OutOfMemoryError("scripted allocation failure") },
         )
-        assertEquals("outOfMemory", result.outcome, "${result.reason}; checks ${result.checks}")
+        assertEquals(CapacityResult.OUTCOME_OUT_OF_MEMORY, result.outcome, "${result.reason}; checks ${result.checks}")
         assertFalse(result.passed, "a run that ran out of memory passed")
+        assertEquals(true, result.checks["earlier"], "the merge did not reach its local chapter setup")
+        assertFalse(Files.exists(cfg.workDir), "the failed run left its working directory behind")
     }
 
     @Test
