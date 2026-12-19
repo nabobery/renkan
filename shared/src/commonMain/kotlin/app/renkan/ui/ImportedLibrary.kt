@@ -44,11 +44,15 @@ import app.renkan.source.SourceStanding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 
+/** Where a title from a backup came from, and whether a file or a source it was [linked] to gives it pages. */
 @Composable
-internal fun ImportedHeader(origin: ImportedOrigin) {
+internal fun ImportedHeader(origin: ImportedOrigin, linked: Boolean) {
     val source = if (origin.sourceKey == "0") DEVICE_FILES else origin.label ?: "Source ${origin.sourceKey}"
     Text("From a backup · $source", style = MaterialTheme.typography.bodyMedium)
-    Text("Not connected · This backup contains no pages.", style = MaterialTheme.typography.bodyMedium)
+    Text(
+        if (linked) "Linked · The other app's claims stay on its chapters." else "Not connected · This backup contains no pages.",
+        style = MaterialTheme.typography.bodyMedium,
+    )
 }
 
 /**
@@ -156,7 +160,7 @@ internal fun OutsideDialog(
                             id = { it.id.value },
                             header = { details ->
                                 Text(details.title.seriesTitle, style = MaterialTheme.typography.titleLarge)
-                                ImportedHeader(details.title.origin)
+                                ImportedHeader(details.title.origin, linked = details.title.linked || details.title.hasFile)
                                 TextButton(
                                     onClick = {
                                         actions.addToLibrary(chosen, category, state.listingVersion, agreement)

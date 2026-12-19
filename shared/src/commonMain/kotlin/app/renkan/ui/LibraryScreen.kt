@@ -693,7 +693,7 @@ private fun EditionHeader(
             edition.editionName?.let {
                 Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            edition.importedFrom?.let { ImportedHeader(it) }
+            edition.importedFrom?.let { ImportedHeader(it, linked = edition.fromSource || edition.hasFile) }
             edition.sourceName?.let {
                 Text("From $it", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
