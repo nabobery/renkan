@@ -1887,6 +1887,39 @@ class SourceControllerTest {
     }
 
     @Test
+    fun aTitleWithoutAChapterInCommonDoesNotInterruptAdd() = sourcesTest {
+        setUp()
+        val imported = seedImported(chapters = listOf("/b/9"))
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        assertTrue(assertIs<MatchLookup.Known>(awaitOpening().matchLookup).matches.isEmpty())
+        sources.add()
+        browsing { it.opened?.added == true }
+        assertNull(importedLink(imported))
+        assertEquals(2, storedEditions().size)
+    }
+
+    @Test
+    fun aTitleWithoutImportedChaptersCanStillBeChosen() = sourcesTest {
+        setUp()
+        val imported = seedImported(chapters = emptyList())
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        assertEquals(imported, awaitOpening().matches.single().editionId)
+    }
+
+    @Test
+    fun unreadableChapterEligibilityBlocksAdd() = sourcesTest {
+        setUp()
+        val imported = seedImported()
+        rawExecute(databasePath, "DROP TABLE imported_chapter")
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        assertIs<MatchLookup.Failed>(awaitOpening().matchLookup)
+        sources.add()
+        assertIs<MatchLookup.Failed>(awaitOpening().matchLookup)
+        assertEquals(listOf(imported), storedEditions())
+        assertTrue("nothing was stored" in sources.state.value.notice.orEmpty())
+    }
+
+    @Test
     fun aRetryWithNoMatchesResumesTheRequestedRead() {
         val driver = RestoreDriver()
         sourcesTest(driver = driver) {

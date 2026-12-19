@@ -796,7 +796,11 @@ class SourceController(
         val found = answerOf { library.importedTitlesFor(source, listed.listing.seriesKey) }.getOrNull() ?: return MatchLookup.Failed()
         var incomplete = false
         val choices = found.mapNotNull { match ->
-            val facts = answerOf { library.importedCollectionOf(match.editionId) }.getOrElse {
+            val facts = answerOf {
+                if (library.sourceLinkOffer(match.editionId, source, listed.listing) is SourceLinkOffer.Offer) {
+                    library.importedCollectionOf(match.editionId)
+                } else null
+            }.getOrElse {
                 if (!allowPartial) return MatchLookup.Failed()
                 incomplete = true
                 null
