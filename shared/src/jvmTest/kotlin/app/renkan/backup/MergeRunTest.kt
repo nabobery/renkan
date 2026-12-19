@@ -131,6 +131,9 @@ class MergeRunTest {
 
     private val fileBytes = PreviewLimits.within(1L shl 30).reservedBytes
 
+    /** What the comparisons of a budget of 1 GiB may reserve between them. */
+    private val mergeShare = BackupShares.within(1L shl 30, merging = true).mergeBytes
+
     @Test
     fun anEmptyLibraryTakesAFirstImportWithoutAskingTheMergePolicy() {
         val probe = MergeProbe()
@@ -229,7 +232,7 @@ class MergeRunTest {
             w.answerCollection(1)
             val reads = AtomicInteger()
             driver.beforeBegin = { reads.incrementAndGet() }
-            for (bytes in listOf(null, 0L, probe.policy.leastBytes!! - 1, (1L shl 30) - fileBytes + 1, Long.MAX_VALUE, -1L)) {
+            for (bytes in listOf(null, 0L, probe.policy.leastBytes!! - 1, mergeShare + 1, Long.MAX_VALUE, -1L)) {
                 probe.compare = { bytes }
                 w.merge.compare()
                 assertEquals(MergeProblem.NotEnoughMemory, w.refused(), "$bytes")
@@ -240,7 +243,7 @@ class MergeRunTest {
                 w.merge.answer(w.frame.value.merge!!.answers.copy(excluded = if (w.frame.value.merge!!.answers.excluded.isEmpty()) setOf(1) else emptySet()))
                 assertNull(w.frame.value.merge!!.problem)
             }
-            for (bytes in listOf(probe.policy.leastBytes, (1L shl 30) - fileBytes)) {
+            for (bytes in listOf(probe.policy.leastBytes, mergeShare)) {
                 probe.compare = { bytes }
                 probe.plan = { bytes }
                 w.merge.compare()
@@ -313,11 +316,14 @@ class MergeRunTest {
     fun anotherDestinationStartsOverAndHoldsOneReservation() = merging(rows = otherCollection) {
         val w = opened()
         w.compareInto(1)
+        // Each change is acted on from a frame that its recomputation would otherwise replace, so wait for it.
         w.merge.change(MergeEdit.Item(MergeItem.Title(0, TitleValue.Title), true))
+        w.compared()
         w.merge.change(MergeEdit.Consent(MergeConsent.ChangeHidden, true))
         val agreed = w.compared()
         assertTrue(agreed.choices.changesHidden && agreed.choices.items.isNotEmpty())
         w.merge.change(MergeEdit.Group(H, false))
+        w.compared()
         w.merge.reconsider()
         val withheld = w.frame.value.merge!!
         assertEquals(Triple(MergeStage.Asking, null, null), Triple(withheld.stage, withheld.preview, withheld.chapters))
@@ -418,6 +424,7 @@ class MergeRunTest {
         w.merge.showChapters(0)
         assertEquals(0, w.merging { it.chapters != null }.chapters!!.title)
         w.merge.change(MergeEdit.Item(MergeItem.Bookmark(0, 0), true))
+        w.compared()
         w.merge.change(MergeEdit.Category(question.category, CategoryChoice.Rename("Other")))
         val accepted = w.compared()
         assertEquals(setOf<MergeItem>(MergeItem.Bookmark(0, 0)), accepted.choices.items)

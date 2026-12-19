@@ -21,8 +21,6 @@ class CapacityDesktopTest {
         val asked = System.getProperty("renkan.capacity") ?: return
         val runs = System.getProperty("renkan.capacityRuns")?.trim()?.toInt() ?: DEFAULT_RUNS
         val heaps = (System.getProperty("renkan.capacityHeaps") ?: DEFAULT_HEAPS).split(',').map { it.trim().toLong() }
-        val allowance = System.getProperty("renkan.capacityMergeAllowanceMiB")?.trim()?.toLong()
-            ?: DEFAULT_MERGE_ALLOWANCE_BYTES / MIB_BYTES
         val project = Path.of(System.getProperty("user.dir")).toAbsolutePath()
         val out = System.getProperty("renkan.capacityOut")?.let { Path.of(it).toAbsolutePath() }
             ?: CapacityDesktopChild.defaultOutput(project)
@@ -37,8 +35,8 @@ class CapacityDesktopTest {
             for (heap in heaps) for (entry in entries) for (run in 1..runs) {
                 // Every attempt is kept: one that left no line of its own is recorded as the failure it was, in the
                 // shape the emulator script writes, so that no run is missing from the group it belongs to.
-                val line = if (entry.startsWith("cold:")) coldLine(entry, run, heap, allowance, failures)
-                    else resultLine(entry, run, heap, allowance, failures)
+                val line = if (entry.startsWith("cold:")) coldLine(entry, run, heap, failures)
+                    else resultLine(entry, run, heap, failures)
                 measured++
                 Files.writeString(results, stamped(line) + "\n", Charsets.UTF_8, java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.APPEND)
                 println(line)
@@ -54,11 +52,10 @@ class CapacityDesktopTest {
         entry: String,
         run: Int,
         heap: Long,
-        allowance: Long,
         failures: MutableList<String>,
         extra: List<String> = emptyList(),
     ): String {
-        val (exit, printed) = run(entry, run, heap, allowance, extra)
+        val (exit, printed) = run(entry, run, heap, extra)
         if (printed == null) {
             val reason = if (exit == STOPPED) "it was stopped before it printed a result" else "it printed no result"
             failures += "$entry run $run at $heap MiB: $reason"
@@ -80,14 +77,14 @@ class CapacityDesktopTest {
      * Where that restore was refused by the preview limits, there is no library to open, so the pair is
      * recorded as that same expected refusal and no cold process is started.
      */
-    private fun coldLine(entry: String, run: Int, heap: Long, allowance: Long, failures: MutableList<String>): String {
+    private fun coldLine(entry: String, run: Int, heap: Long, failures: MutableList<String>): String {
         val setup = "restore:${entry.substringAfter(':')}"
         fun failed(reason: String): String {
             failures += "$entry run $run at $heap MiB: $reason"
             return syntheticLine(entry, run, heap, OUTCOME_SETUP_FAILED, passed = false, reason)
         }
         try {
-            val (exit, printed) = run(setup, run, heap, allowance, extra = listOf("true"))
+            val (exit, printed) = run(setup, run, heap, extra = listOf("true"))
             if (printed == null) {
                 return failed(
                     if (exit == STOPPED) "its setup restore was stopped before it printed a result"
@@ -100,7 +97,7 @@ class CapacityDesktopTest {
             if (outcome == CapacityResult.OUTCOME_REFUSED_BY_PREVIEW_LIMITS) return refusedLine(entry, run, heap)
             if (outcome != CapacityResult.OUTCOME_IMPORTED) return failed("its setup restore ended as $outcome")
             return resultLine(
-                entry, run, heap, allowance, failures,
+                entry, run, heap, failures,
                 extra = listOf("false", CapacityDesktopChild.keptDatabase().toString()),
             )
         } finally {
@@ -132,8 +129,9 @@ class CapacityDesktopTest {
             "\"maxMemory\":0",
             "\"productionAvailableBytes\":0",
             "\"availableBytes\":0",
-            "\"mergeAllowanceBytes\":0",
-            "\"usesProductionAccounting\":${!entry.startsWith("mergeMeasured:")}",
+            "\"previewShareBytes\":0",
+            "\"mergeShareBytes\":0",
+            "\"mergeReservedPeakBytes\":0",
             "\"admitted\":false",
             "\"ballastBytes\":0",
             "\"memoryClassMiB\":null",
@@ -192,7 +190,7 @@ class CapacityDesktopTest {
     }
 
     /** Starts [entry] in a JVM with [heap] MiB of heap, and returns its exit code and its result line. */
-    private fun run(entry: String, run: Int, heap: Long, allowance: Long, extra: List<String> = emptyList()): Pair<Int, String?> {
+    private fun run(entry: String, run: Int, heap: Long, extra: List<String> = emptyList()): Pair<Int, String?> {
         val java = Path.of(System.getProperty("java.home"), "bin", if (File.separatorChar == '\\') "java.exe" else "java")
         startedAt = Instant.now()
         val process = ProcessBuilder(
@@ -205,7 +203,6 @@ class CapacityDesktopTest {
                 entry,
                 run.toString(),
                 heap.toString(),
-                allowance.toString(),
             ) + extra,
         ).redirectErrorStream(true).start()
         val output = StringBuilder()

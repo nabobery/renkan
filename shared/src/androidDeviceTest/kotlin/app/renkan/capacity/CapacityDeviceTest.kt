@@ -31,7 +31,6 @@ class CapacityDeviceTest {
             ?: context.getSystemService(ActivityManager::class.java).memoryClass.toLong()
         val run = arguments.getString(ARG_RUN)?.toInt() ?: 1
         val seed = arguments.getString(ARG_SEED)?.toLong() ?: SEED
-        val allowanceMiB = arguments.getString(ARG_ALLOWANCE)?.toLong() ?: DEFAULT_MERGE_ALLOWANCE_BYTES / MIB_BYTES
         val keep = arguments.getString(ARG_KEEP).toBoolean()
         val root = File(context.noBackupFilesDir, WORK).apply { mkdirs() }
         val work = File(root, RUN)
@@ -46,7 +45,6 @@ class CapacityDeviceTest {
             run = run,
             heapClassMiB = heapMiB,
             productionAvailableBytes = productionAvailableBytes(heapMiB),
-            mergeAllowanceBytes = allowanceMiB * MIB_BYTES,
             databasePath = database.toPath(),
             workDir = work.toPath(),
             capChapters = if (scenario == Scenario.OverCap) CAPACITY_CHAPTER_CAP else null,
@@ -93,7 +91,6 @@ class CapacityDeviceTest {
         const val ARG_RUN = "renkan.capacityRun"
         const val ARG_HEAP = "renkan.capacityHeap"
         const val ARG_SEED = "renkan.capacitySeed"
-        const val ARG_ALLOWANCE = "renkan.capacityMergeAllowanceMiB"
         const val ARG_COLD_FROM = "renkan.capacityColdFrom"
         const val ARG_KEEP = "renkan.capacityKeep"
 

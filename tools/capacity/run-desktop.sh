@@ -13,7 +13,6 @@ set -eu
 RUNS=${RUNS:-5}
 HEAPS=${HEAPS:-"512 1024 2048"}
 OUT=${OUT:-shared/build/capacity/desktop}
-ALLOWANCE_MIB=${ALLOWANCE_MIB:-64}
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
 case "$OUT" in /*) ;; *) OUT="$root/$OUT" ;; esac
@@ -44,8 +43,7 @@ printf 'Measuring %s, at heap classes %s, %s run(s) each\n' "$capacity" "$heaps"
     -Prenkan.capacity="$capacity" \
     -Prenkan.capacityRuns="$RUNS" \
     -Prenkan.capacityHeaps="$heaps" \
-    -Prenkan.capacityOut="$OUT" \
-    -Prenkan.capacityMergeAllowanceMiB="$ALLOWANCE_MIB"
+    -Prenkan.capacityOut="$OUT"
 
 printf 'Wrote %s\n' "$OUT/results.jsonl"
 printf 'Summarise it with: python3 %s %s\n' "$root/tools/capacity/summarize.py" "$OUT/results.jsonl"

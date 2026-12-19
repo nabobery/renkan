@@ -29,8 +29,8 @@ python3 tools/capacity/summarize.py shared/build/capacity/emulator/results.jsonl
 What is measured is [matrix.txt](matrix.txt): one `scenario:Shape:chapters` entry per line, with `#`
 comments, which both scripts read. Each script takes `RUNS`, `ENTRIES` (a space separated list that
 replaces the matrix) and `HEAPS` (MiB) from the environment, and writes `results.jsonl` and, on a device,
-`device.txt` under `OUT`. The emulator script boots `AVD` headless when no device is attached, installs the
-test APK, and leaves the emulator running; stop it with `$ANDROID_HOME/platform-tools/adb emu kill`.
+`device.txt` under `OUT`. The emulator script boots the virtual device named by `AVD` (default `renkan_capacity`;
+create one with that name or set `AVD=<name>`) headless when no device is attached, installs the test APK, and leaves the emulator running; stop it with `$ANDROID_HOME/platform-tools/adb emu kill`.
 Everything a run writes stays under `shared/build/capacity/`, which nothing commits. Each line carries
 `hostStartedAt` and `hostEndedAt`, the host's UTC times of the process that made it, so that a run's timings
 can be checked against anything else the machine ran then.
@@ -64,8 +64,7 @@ cold run is recorded as that same `refusedByPreviewLimits` refusal with no timin
 | Scenario | What it does | What it costs |
 | --- | --- | --- |
 | `restore` | Imports a generated backup into an empty library, with a save and a listing asked for during the write | The import's one transaction, what those competing requests wait, the first listing after the commit, a bookmark's relist, a rescan, a reopen, and both checks |
-| `merge` | Imports a tenth of the same library, then compares and merges the rest | The merge transaction, first listing, comparison usage, local chapter setup, mixed and local-only rescans, control setup, reopen, integrity and foreign-key checks |
-| `mergeMeasured` | The same merge, given a budget past the usual preview limits that leaves the comparison a 64 MiB allowance (`ALLOWANCE_MIB`), while the ballast keeps the real heap at the class | What a merge really costs, and whether the Java, native and PSS peaks leave headroom |
+| `merge` | Imports a tenth of the same library, then compares and merges the rest | The merge transaction, first listing, comparison usage, both shares, the merge reservation peak, local chapter setup, mixed and local-only rescans, control setup, reopen, integrity and foreign-key checks |
 | `rollback` | Fails the write once the file cannot grow, then applies the same backup where it can | That nothing was left behind, and that the retry works |
 | `cold` | Opens a library that an earlier `restore` made, in a process of its own | A cold start |
 | `noCapacity` | Refuses the file before writing anything | That the refusal comes before the write |
@@ -76,11 +75,12 @@ thread, so that each is measured from where it was asked and not from where disp
 The `postCommitPublication` wait ends at the first newer listing seen after commit, regardless of which request published it. It runs from the request during the write, so includes the remaining write time. Older results name this same observation `competingListing`, which the summary also accepts. A run
 checks that both requests began inside the write, and fails when either began after it.
 
-`mergeMeasured` states `usesProductionAccounting: false`. This field names the budget mode; `admitted` is true only when the requested import or merge commits. Production accounting reserves
-the whole budget for the preview on any class below about 508 MiB of budget. A measured merge is given a
-budget past that, so its preview uses the usual limits and the comparison gets the allowance. Only the
-accounting is lifted: the ballast still holds the real heap at the class, so a merge that does not fit
-records `outOfMemory` and does not pass.
+Every run states the two shares of its budget: `previewShareBytes`, which the decoded file and a fresh
+restore reserve from, and `mergeShareBytes`, which the comparisons of a merge reserve from. A run that
+offers no merge has the whole budget as its preview share and `0` as its merge share. `admitted` is true
+only when the requested import or merge commits. `mergeReservedPeakBytes` is the most the merge share held
+at once, read from the library's own budget rather than sampled, and the kept bytes of a comparison are not
+reported: nothing outside it reads them today.
 If any run had less heap than the requested class, the group does not model that class and its Java headroom is marked `n.a.`.
 
 ## Outcomes
@@ -93,19 +93,16 @@ gates on. An outcome is accepted only where the scenario expects that exact outc
 | Outcome | Accepted for |
 | --- | --- |
 | `imported` | `restore`, `cold` |
-| `merged` | `merge`, `mergeMeasured` |
-| `refusedByPreviewLimits` | `restore`, `cold`, `merge`, `mergeMeasured`, `rollback`, refused with `PreviewProblem.TooLarge` because of the preview limits |
+| `merged` | `merge` |
+| `refusedByPreviewLimits` | `restore`, `cold`, `merge`, `rollback`, refused with `PreviewProblem.TooLarge` because of the preview limits |
 | `refused` | `noCapacity`, when every ask of the capacity returned null; `overCap`, when an ask saw more chapters than the cap and was declined |
-| `refusedNoMergeRoom` | `merge`, `mergeMeasured`, when the library's own reservation of the comparison bytes refuses them, which is what a small class does |
 | `notApplied` | `rollback` |
 
 Every refusal also requires that nothing was written, and that what had to refuse it did: `noCapacity`
-requires an ask of the capacity that was declined, `overCap` an ask that saw more chapters than the cap, and
-a comparison requires the ask that the reservation then refused. A refusal of another problem, or one given
-before the capacity was asked, fails the run. A comparison that refuses is run through the library's own
-window and compared rather than predicted, so its refusal and the figures around it are what the library
-answered; another answer is recorded as it came and fails the run. A merge that accounting should have
-refused, and that the library instead admitted, is recorded as it came and fails. `outOfMemory` is recorded
+requires an ask of the capacity that was declined, and `overCap` an ask that saw more chapters than the cap.
+A refusal of another problem, or one given before the capacity was asked, fails the run. A merge reserves
+from a share of its own, so no merge scenario expects a refusal: a merge the library refuses at any step is
+recorded with the problem it named and fails the run. `outOfMemory` is recorded
 when the heap runs out, and does not pass. A refusal the scenario does not expect, an out-of-memory, a
 first listing that never arrives, or a check that does not hold each fail the run, with the reason kept.
 

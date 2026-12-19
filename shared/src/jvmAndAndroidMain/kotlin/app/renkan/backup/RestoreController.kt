@@ -60,10 +60,12 @@ internal class RestoreController(
     private val merge: MergePolicy? = null,
     private val map: suspend (BackupContents, BackupPreview, BackupLimits) -> FreshRestore = ::freshRestoreOf,
 ) {
-    private val limits = PreviewLimits.within(available)
+    private val shares = BackupShares.within(available, merging = merge != null)
+    private val limits = shares.preview
     private val target = RestoreTarget(Paths.get(library.databasePath), directory)
     private val staging = ArchiveStaging(directory, limits.backup.maxCompressedBytes)
-    private val memory = ResourceBudget(maxOf(available, 1))
+    private val previewMemory = ResourceBudget(maxOf(shares.previewBytes, 1))
+    private val mergeMemory = ResourceBudget(maxOf(shares.mergeBytes, 1))
     private val lock = Any()
     private var ended = false
     private var result = 0
@@ -117,7 +119,16 @@ internal class RestoreController(
         recover()
     }
 
-    internal val reservedBytes: Long get() = memory.inUse
+    /** What the preview, its leases and a fresh restore hold now. */
+    internal val previewReservedBytes: Long get() = previewMemory.inUse
+
+    /** What the comparisons and the reviewed plan of a merge hold now, which is 0 while no merge is offered. */
+    internal val mergeReservedBytes: Long get() = mergeMemory.inUse
+
+    /** The most the comparisons and the reviewed plan of a merge have held at once. */
+    internal val mergeReservedPeakBytes: Long get() = mergeMemory.peak
+
+    internal val reservedBytes: Long get() = previewReservedBytes + mergeReservedBytes
 
     fun current(): PreviewWork = work
 
@@ -450,7 +461,7 @@ internal class RestoreController(
         var read: RestoreStatus? = null
         val problem = try {
             pick(s)?.let { picked ->
-                val leases = RestoreLeases(memory, limits.reservedBytes)
+                val leases = RestoreLeases(previewMemory, limits.reservedBytes)
                 val gate = library.RestoreListing()
                 try {
                     outcome = process(s, picked, leases, gate)
@@ -603,7 +614,7 @@ internal class RestoreController(
             s.publish(RestoreFrame(state, revision = merge?.choices?.revision ?: 0, listingVersion = version, merge = merge))
         }
         val run = MergeRun(
-            file, policy, target, memory, library, db, known, lock, { leases.checkPreview(requireSpace(checkNotNull(file.usage))) }, ::publish, ids, { ++mergeToken },
+            file, policy, target, mergeMemory, library, db, known, lock, { leases.checkPreview(requireSpace(checkNotNull(file.usage))) }, ::publish, ids, { ++mergeToken },
         ) { merge, version, probe, wanted -> write(s, db, gate, merge, version, probe, wanted) }
         synchronized(lock) { s.merge = run }
         run.run()

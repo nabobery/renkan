@@ -1,6 +1,21 @@
 package app.renkan.capacity
 
-import app.renkan.backup.PreviewLimits
+import app.renkan.backup.BackupShares
+import app.renkan.backup.BackupState
+import app.renkan.backup.MergeAnswers
+import app.renkan.backup.MergeChoices
+import app.renkan.backup.MergeFrame
+import app.renkan.backup.MergePhase
+import app.renkan.backup.MergeProblem
+import app.renkan.backup.MergeRefusal
+import app.renkan.backup.MergeStage
+import app.renkan.backup.MergeStep
+import app.renkan.backup.PreviewProblem
+import app.renkan.backup.PreviewRefusal
+import app.renkan.backup.PreviewStep
+import app.renkan.backup.RestoreFrame
+import app.renkan.backup.RestoreStatus
+import app.renkan.backup.RestoreStep
 import app.renkan.library.access.PathDocuments
 import java.io.IOException
 import java.nio.file.Files
@@ -10,6 +25,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Instant
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
@@ -27,6 +44,7 @@ class CapacityHarnessTest {
         capChapters: Int? = null,
         heapClassMiB: Long = heapMiB,
         available: Long = capacity,
+        mergeAnswer: (suspend (MergePhase) -> Long?)? = null,
     ) = CapacityConfig(
         scenario = scenario,
         shape = Shape.Uniform,
@@ -38,9 +56,13 @@ class CapacityHarnessTest {
         databasePath = database,
         workDir = database.resolveSibling("${database.fileName}.work"),
         capChapters = capChapters,
+        mergeAnswer = mergeAnswer,
     )
 
     private fun directory(name: String): Path = Files.createTempDirectory("capacity-$name").also { it.createDirectories() }
+
+    /** How long a run that records a refusal of its own may take, which a run that waits for its limit passes. */
+    private val refusalWithinMillis = 120_000L
 
     private val documents = PathDocuments()
     private val localChapters = LocalChapterFolder { folder -> PathDocuments.describe(folder) }
@@ -59,8 +81,8 @@ class CapacityHarnessTest {
         assertTrue(result.initialDbBytes >= 0 && result.freeBytesDb > 0 && result.freeBytesStaging > 0)
         val line = result.toJsonLine()
         for (key in listOf(
-            "platform", "heapClassMiB", "maxMemory", "productionAvailableBytes", "availableBytes", "mergeAllowanceBytes",
-            "usesProductionAccounting", "admitted", "ballastBytes", "memoryClassMiB", "largeMemoryClassMiB", "scenario", "shape",
+            "platform", "heapClassMiB", "maxMemory", "productionAvailableBytes", "availableBytes", "previewShareBytes",
+            "mergeShareBytes", "mergeReservedPeakBytes", "admitted", "ballastBytes", "memoryClassMiB", "largeMemoryClassMiB", "scenario", "shape",
             "chapters", "seed", "run", "outcome", "passed", "reason", "timings", "memory", "disk", "initialDbBytes",
             "freeBytesDb", "freeBytesStaging", "diskGate", "restoreUsage", "mergeUsage", "expected", "found", "checks",
         )) {
@@ -144,51 +166,201 @@ class CapacityHarnessTest {
     }
 
     @Test
-    fun aMeasuredMergeRecordsWhatThePreviewLeftIt() = runBlocking {
-        // On a phone-sized class the preview reserves all of the production budget, and the measured merge still runs.
-        val result = runCapacity(
-            config(Scenario.MergeMeasured, directory("measured").resolve("library.db"), available = 112L shl 20),
-            DesktopProbe(),
-            documents,
-            localChapters,
-        )
-        assertReported(result)
-        assertTrue(!result.usesProductionAccounting, "A measured merge claims production accounting admits it")
-        assertEquals(112L shl 20, result.productionAvailableBytes)
-        assertEquals(DEFAULT_MERGE_ALLOWANCE_BYTES, result.mergeAllowanceBytes)
-        assertEquals(
-            PreviewLimits.within(Long.MAX_VALUE).reservedBytes + 2 * DEFAULT_MERGE_ALLOWANCE_BYTES,
-            result.availableBytes,
-            "A measured merge was given no allowance beside the preview",
-        )
-        assertTrue(result.admitted)
+    fun aMergeAtTheSmallestClassMergesAndReportsBothShares() = runBlocking {
+        // The 128 MiB class has 74.7 MiB for a library, which the two shares divide between them.
+        val budget = productionAvailableBytes(128)
+        val result = runCapacity(config(Scenario.Merge, directory("small").resolve("library.db"), available = budget), DesktopProbe(), documents, localChapters)
+        assertReported(result, TimingNames.ImportWrite, TimingNames.MixedRescan, TimingNames.LocalChapters)
         assertEquals("merged", result.outcome, "${result.reason}; checks ${result.checks}")
+        assertEquals(budget, result.availableBytes)
+        assertEquals(budget, result.productionAvailableBytes)
+        val shares = BackupShares.within(budget, merging = true)
+        assertEquals(shares.previewBytes, result.previewShareBytes)
+        assertEquals(shares.mergeBytes, result.mergeShareBytes)
+        assertTrue(result.previewShareBytes + result.mergeShareBytes <= budget, "the shares pass the budget")
+        assertTrue(result.mergeReservedPeakBytes > 0, "the comparison reserved nothing")
+        assertTrue(result.mergeReservedPeakBytes <= result.mergeShareBytes, "a comparison reserved past its share")
         assertEquals(result.expected, result.found)
     }
 
     @Test
-    fun aMergeWithNothingBesideThePreviewRecordsThatItWasRefused() = runBlocking {
-        // At the production ratio on a small class, the preview reserves the whole budget of the run.
-        val result = runCapacity(
-            config(Scenario.Merge, directory("noroom").resolve("library.db"), available = 128L shl 20),
-            DesktopProbe(),
-            documents,
-            localChapters,
-        )
-        assertReported(result)
-        assertTrue(result.usesProductionAccounting)
-        assertFalse(result.admitted)
-        assertEquals("refusedNoMergeRoom", result.outcome)
-        // The library compared the file and refused it, rather than the run predicting the refusal.
-        val compared = result.mergeUsage.filter { it.phase == "Compare" }
-        assertTrue(compared.isNotEmpty(), "the comparison never reached the library: ${result.mergeUsage.map { it.phase }}")
-        // The comparison was asked for bytes that the policy allows, so the library's own reservation refused them.
-        assertEquals(true, result.checks["comparisonAsked"], "the capacity was never asked for the comparison")
-        assertTrue(compared.all { it.maxKeptBytes > 0 && it.maxTitleBytes > 0 }, "the comparison was asked for nothing")
-        assertEquals(true, result.checks["noWrite"], "a comparison that refused wrote something")
-        assertEquals(true, result.checks["noRefusalReceipt"], "a comparison that refused left a receipt")
-        assertEquals(null, result.timings[TimingNames.MixedRescan], "A refused merge rescanned")
-        assertEquals(null, result.timings[TimingNames.ImportWrite], "A refused merge timed a write")
+    fun aComparisonAnsweredLessThanItsLimitsRequireFailsInsteadOfWaiting() = runBlocking {
+        // A comparison given a MiB cannot hold what its limits require, so the library refuses it. The run records
+        // that refusal and fails at once, rather than waiting for the limit of the run.
+        val result = withTimeout(refusalWithinMillis) {
+            runCapacity(
+                config(Scenario.Merge, directory("tiny").resolve("library.db"), mergeAnswer = { MIB_BYTES }),
+                DesktopProbe(),
+                documents,
+                localChapters,
+            )
+        }
+        println(result.toJsonLine())
+        assertEquals(CapacityResult.OUTCOME_FAILED, result.outcome, "${result.reason}; checks ${result.checks}")
+        assertFalse(result.passed, "a comparison answered too little passed")
+        assertTrue(result.reason.orEmpty().contains("NotEnoughMemory"), "the reason does not name the refusal: ${result.reason}")
+        assertEquals(true, result.checks["noWrite"], "a refused comparison wrote something")
+        assertEquals(true, result.checks["noRefusalReceipt"], "a refused comparison left a receipt")
+        assertEquals(null, result.timings[TimingNames.ImportWrite], "a refused comparison timed a write")
+    }
+
+    @Test
+    fun aReviewAnsweredPastItsShareFailsInsteadOfWaiting() = runBlocking {
+        // The plan may take the whole share, so nothing is left beside the comparison for the review to hold.
+        val budget = productionAvailableBytes(128)
+        val shares = BackupShares.within(budget, merging = true)
+        val least = checkNotNull(shares.mergeLimits).let { it.maxKeptBytes + it.maxTitleBytes }
+        val result = withTimeout(refusalWithinMillis) {
+            runCapacity(
+                config(
+                    Scenario.Merge,
+                    directory("noroom").resolve("library.db"),
+                    available = budget,
+                    mergeAnswer = { phase -> if (phase == MergePhase.Compare || phase == MergePhase.Plan) least else shares.mergeBytes },
+                ),
+                DesktopProbe(),
+                documents,
+                localChapters,
+            )
+        }
+        println(result.toJsonLine())
+        assertEquals(CapacityResult.OUTCOME_FAILED, result.outcome, "${result.reason}; checks ${result.checks}")
+        assertTrue(result.reason.orEmpty().contains("NoRoomToImport"), "the reason does not name the refusal: ${result.reason}")
+        assertEquals(true, result.checks["noWrite"], "a refused review wrote something")
+        assertEquals(true, result.checks["noRefusalReceipt"], "a refused review left a receipt")
+        // The comparison held its set while the review asked for more, and nothing else was ever held.
+        assertEquals(least, result.mergeReservedPeakBytes, "the reported peak is not what the comparison held")
+    }
+
+    @Test
+    fun aRefusalAtCommitFailsAndNamesTheProblem() = runBlocking {
+        val result = withTimeout(refusalWithinMillis) {
+            runCapacity(
+                config(
+                    Scenario.Merge,
+                    directory("commit").resolve("library.db"),
+                    mergeAnswer = { phase -> if (phase == MergePhase.Commit) MIB_BYTES else null },
+                ),
+                DesktopProbe(),
+                documents,
+                localChapters,
+            )
+        }
+        assertEquals(CapacityResult.OUTCOME_FAILED, result.outcome, result.reason)
+        assertTrue(result.mergeUsage.any { it.phase == MergePhase.Commit.name })
+        assertFalse(result.passed)
+        assertTrue(result.reason.orEmpty().contains("NoRoomToImport"), result.reason)
+        assertEquals(true, result.checks["noWrite"])
+        assertEquals(true, result.checks["noRefusalReceipt"])
+        assertEquals(null, result.timings[TimingNames.ImportWrite])
+    }
+
+    @Test
+    fun aPreviewRefusalAtCommitDoesNotReuseTheEarlierImport() = runBlocking {
+        val cfg = config(Scenario.Merge, directory("preview-at-commit").resolve("library.db")) { phase ->
+            if (phase == MergePhase.Commit) throw PreviewRefusal(PreviewProblem.NotEnoughMemory)
+            null
+        }
+        val result = runCapacity(cfg, DesktopProbe(), documents, localChapters)
+        assertTrue(result.mergeUsage.any { it.phase == MergePhase.Commit.name })
+        assertEquals(CapacityResult.OUTCOME_FAILED, result.outcome, result.reason)
+        assertFalse(result.passed)
+        assertTrue(result.reason.orEmpty().contains("NotEnoughMemory"), result.reason)
+        assertEquals(true, result.checks["refused"])
+        assertEquals(true, result.checks["noWrite"])
+        assertEquals(true, result.checks["noRefusalReceipt"])
+        assertEquals(null, result.timings[TimingNames.ImportWrite])
+    }
+
+    private fun imported(isMerge: Boolean) =
+        RestoreStatus.Imported(Instant.fromEpochMilliseconds(0), emptySet(), emptyMap(), discrepancy = false, isMerge = isMerge)
+
+    private fun comparison(problem: MergeProblem? = null) = MergeFrame(
+        collections = null, sources = emptyList(), unlistedSources = 0, answers = MergeAnswers(),
+        stage = MergeStage.Compared, problem = problem, choices = MergeChoices(emptySet()),
+        preview = null, chapters = null, step = MergeStep.Choosing, isComplete = true,
+    )
+
+    @Test
+    fun aListingRestartAndAnEarlierReceiptCannotFinishAMerge() {
+        val prior = imported(isMerge = true)
+        val current = imported(isMerge = true)
+        val reading = RestoreFrame(BackupState.Working(PreviewStep.Reading))
+        assertFalse(reading.endsMerge(prior, prior))
+        assertFalse(reading.endsMerge(current, prior))
+        val idle = RestoreFrame()
+        assertFalse(idle.endsMerge(prior, prior))
+        assertFalse(idle.endsMerge(RestoreStatus.Finishing, prior))
+        assertTrue(idle.endsMerge(current, prior))
+    }
+
+    @Test
+    fun aMergeStillOnScreenCannotFinishWithANewReceipt() {
+        val prior = imported(isMerge = false)
+        val current = imported(isMerge = true)
+        val active = comparison()
+        assertFalse(RestoreFrame(BackupState.Merging, merge = active).endsMerge(current, prior))
+        assertFalse(RestoreFrame(merge = active).endsMerge(current, prior))
+    }
+
+    @Test
+    fun aRefusalEndsTheWaitEvenWhenTheStatusHasNotChanged() {
+        val prior = imported(isMerge = false)
+        val refused = RestoreFrame(BackupState.Idle(PreviewProblem.NotEnoughMemory), RestoreStep.Refused)
+        val problem = RestoreFrame(BackupState.Merging, merge = comparison(MergeProblem.NoRoomToImport))
+        assertTrue(refused.endsMerge(prior, prior))
+        assertTrue(problem.endsMerge(prior, prior))
+    }
+
+    @Test
+    fun anIdleFrameRequiresANewFinalMergeStatus() {
+        val idle = RestoreFrame()
+        val prior = imported(isMerge = false)
+        assertFalse(idle.endsMerge(prior, prior))
+        assertFalse(idle.endsMerge(RestoreStatus.Loading, prior))
+        assertFalse(idle.endsMerge(RestoreStatus.Empty, prior))
+        assertTrue(idle.endsMerge(RestoreStatus.Unavailable, prior))
+        assertFalse(idle.endsMerge(imported(isMerge = false), prior))
+        assertTrue(idle.endsMerge(RestoreStatus.NotMerged(MergeRefusal.Stale), prior))
+        assertTrue(idle.endsMerge(RestoreStatus.NotApplied, prior))
+        assertTrue(idle.endsMerge(RestoreStatus.Unknown, prior))
+        assertTrue(idle.endsMerge(RestoreStatus.Conflict, prior))
+    }
+
+    @Test
+    fun aStalledCommitReportsTheStepThatTimedOut() = runBlocking {
+        val cfg = config(Scenario.Merge, directory("stalled-commit").resolve("library.db")) { phase ->
+            if (phase == MergePhase.Commit) awaitCancellation()
+            null
+        }
+        val result = withTimeout(refusalWithinMillis) {
+            runCapacity(cfg.copy(timeoutMillis = 2_000), DesktopProbe(), documents, localChapters)
+        }
+        assertTrue(result.mergeUsage.any { it.phase == MergePhase.Commit.name })
+        assertEquals(CapacityResult.OUTCOME_FAILED, result.outcome, result.reason)
+        assertFalse(result.passed)
+        assertEquals("the merge ended with problem null at step Preparing", result.reason)
+        assertEquals(null, result.timings[TimingNames.ImportWrite])
+    }
+
+    @Test
+    fun aComparisonAnsweredPastItsShareFailsAndNamesTheRefusal() = runBlocking {
+        // An answer the share cannot hold is refused by the library, and a merge on its own share has no refusal to expect.
+        val budget = productionAvailableBytes(128)
+        val shares = BackupShares.within(budget, merging = true)
+        val result = withTimeout(refusalWithinMillis) {
+            runCapacity(
+                config(Scenario.Merge, directory("past").resolve("library.db"), available = budget, mergeAnswer = { shares.mergeBytes + 1 }),
+                DesktopProbe(),
+                documents,
+                localChapters,
+            )
+        }
+        println(result.toJsonLine())
+        assertEquals(CapacityResult.OUTCOME_FAILED, result.outcome, "${result.reason}; checks ${result.checks}")
+        assertFalse(result.passed, "a comparison answered past its share passed")
+        assertTrue(result.reason.orEmpty().contains("NotEnoughMemory"), "the reason does not name the refusal: ${result.reason}")
+        assertEquals(true, result.checks["noWrite"], "a refused comparison wrote something")
     }
 
     @Test
@@ -196,7 +368,7 @@ class CapacityHarnessTest {
         // The budget fits the earlier tenth of the library but not the file that merges the rest.
         val result = withTimeout(120_000) {
             runCapacity(
-                config(Scenario.Merge, directory("toolarge").resolve("library.db"), chapters = 40_000, available = 48L shl 20),
+                config(Scenario.Merge, directory("toolarge").resolve("library.db"), chapters = 40_000, available = 80L shl 20),
                 DesktopProbe(),
                 documents,
                 localChapters,
@@ -224,8 +396,8 @@ class CapacityHarnessTest {
     }
 
     @Test
-    fun aMeasuredMergeThatRunsOutOfMemoryDoesNotPass() = runBlocking {
-        val cfg = config(Scenario.MergeMeasured, directory("oom").resolve("library.db"))
+    fun aMergeThatRunsOutOfMemoryDoesNotPass() = runBlocking {
+        val cfg = config(Scenario.Merge, directory("oom").resolve("library.db"))
         val result = runCapacity(
             cfg,
             DesktopProbe(),
