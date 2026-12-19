@@ -106,8 +106,22 @@ class SourceController(
     /** The source the pending link browses, as it was when the person found the title. */
     private var linkVisit: Visit? = null
 
-    /** How the source of a link visit answered when the visit began, so any change ends it. */
-    private class Visit(val source: SourceInstanceId, val connection: Long, val standing: SourceStanding)
+    /** Whether the link being set up was chosen from a match, so the title it was chosen on owns it. */
+    private var linkFromMatch = false
+
+    /** The link on its way to being written, kept until its outcome arrives so leaving can end it. */
+    private var writingLink: PendingSourceLink? = null
+
+    /**
+     * How the source of a link visit answered when the visit began, so any change of it ends the visit:
+     * another connection, another standing, or another set of allowed sites.
+     */
+    private class Visit(
+        val source: SourceInstanceId,
+        val connection: Long,
+        val standing: SourceStanding,
+        val sites: Set<SiteOrigin>,
+    )
     private val refreshing = HashSet<EditionId>()
     private var describing: Job? = null
 
@@ -309,7 +323,7 @@ class SourceController(
         covering = SupervisorJob(work)
         covers.forget()
         // A link visit knows the source it browses, and ends once that source is not the one it was.
-        linkVisit = if (known != null && mutableState.value.link != null) Visit(known.id, known.connection, known.standing) else null
+        if (known != null && mutableState.value.link != null) noteVisit(known.id) else linkVisit = null
         mutableState.update { it.copy(browsing = known?.let { source -> Browsing(source.id, connection = source.connection) }) }
         if (source != null) {
             list(SourceQuery.Popular)
@@ -451,6 +465,8 @@ class SourceController(
     override fun open(title: ListedTitle?) {
         synchronized(lock) {
             val browsing = mutableState.value.browsing ?: return
+            // A link chosen from a match belongs to the title it was chosen on, so leaving it ends it.
+            if (linkFromMatch) endVisit()
             if (title == null && browsing.titleOnly) {
                 forget()
                 mutableState.update { it.copy(browsing = null) }
@@ -538,7 +554,11 @@ class SourceController(
     }
 
     override fun linkToSource(request: PendingSourceLink) {
-        synchronized(lock) { mutableState.update { it.copy(link = request, choosingLinkSource = true) } }
+        synchronized(lock) {
+            // A link the library starts outlives the title it was started from, until it is written or cancelled.
+            linkFromMatch = false
+            mutableState.update { it.copy(link = request, choosingLinkSource = true) }
+        }
         scope.launch(work) {
             val follows = try {
                 library.importedCollectionOf(request.editionId)?.follows
@@ -565,12 +585,20 @@ class SourceController(
     override fun confirmLink() {
         val pending = mutableState.value.link ?: return
         val listed = synchronized(lock) { opened } ?: return
-        synchronized(lock) { mutableState.update { it.copy(link = null, choosingLinkSource = false) } }
+        synchronized(lock) {
+            // The agreement stays reachable until the write answered, so leaving can still end it.
+            writingLink = pending
+            linkFromMatch = false
+            mutableState.update { it.copy(link = null, choosingLinkSource = false) }
+        }
         scope.launch(work) {
             // This call's own outcome, never a notice another action or an earlier one left.
             val outcome = library.linkSource(
                 requestFor(pending, listed), pending.hiddenCategory, pending.listingVersion, pending.agreement,
             )
+            synchronized(lock) { if (writingLink === pending) writingLink = null }
+            // The visit is over once its link was answered, whoever else watched the agreement.
+            pending.agreement.end()
             val asked = synchronized(lock) {
                 val wanted = askedToRead to askedToAdd
                 askedToRead = null
@@ -588,6 +616,7 @@ class SourceController(
         val pending = synchronized(lock) {
             val current = mutableState.value.link
             linkVisit = null
+            linkFromMatch = false
             // Nothing the person asked for before cancelling is honoured afterwards.
             askedToRead = null
             askedToAdd = false
@@ -604,12 +633,23 @@ class SourceController(
         // The match is asked about as the library's own row is: what the link would do, in numbers, and
         // what it costs. Nothing is written until the person answers.
         val pending = PendingSourceLink(editionId, null, library.state.value.listingVersion, Agreement())
-        synchronized(lock) { mutableState.update { it.copy(link = pending) } }
+        synchronized(lock) {
+            linkFromMatch = true
+            // Found with this source as it answers now, so any change of it ends the visit.
+            noteVisit(source)
+            mutableState.update { it.copy(link = pending) }
+        }
         val offer = offerFor(pending, source, listed)
         synchronized(lock) {
             if (mutableState.value.link !== pending) return@synchronized
             showTitle { it.copy(matches = emptyList(), link = offer.first, linkRefusal = offer.second) }
         }
+    }
+
+    /** Records how [source] answers now, so a change of it ends the link being set up with it. Called under [lock]. */
+    private fun noteVisit(source: SourceInstanceId) {
+        val known = mutableState.value.sources.firstOrNull { it.id == source }
+        linkVisit = known?.let { Visit(it.id, it.connection, it.standing, it.website?.sites.orEmpty().toSet()) }
     }
 
     override fun keepApart() = synchronized(lock) {
@@ -827,6 +867,11 @@ class SourceController(
         // What Read or Add asked for belongs to the title that was shown, not to the next one.
         askedToRead = null
         askedToAdd = false
+        // A link reached by choosing a match belongs to the title it was chosen on.
+        if (linkFromMatch) endVisit()
+        // A link on its way to being written has nobody to end it once this flow is left.
+        writingLink?.agreement?.end()
+        writingLink = null
     }
 
     /** Called under [lock]. */
@@ -839,20 +884,24 @@ class SourceController(
         synchronized(lock) { if (opened === listing) showTitle(change) }
 
     /**
-     * Ends the pending link, its offer and the agreement behind it, since the source it was found with
-     * changed. The person asks again from the start.
+     * Ends the pending link, its offer and the agreements behind them, since the source it was found
+     * with changed or the flow is left. The person asks again from the start.
      */
     private fun endVisit() {
-        val pending = synchronized(lock) {
+        val (pending, writing) = synchronized(lock) {
             val current = mutableState.value.link
+            val writing = writingLink
+            writingLink = null
             linkVisit = null
+            linkFromMatch = false
             askedToRead = null
             askedToAdd = false
             mutableState.update { it.copy(link = null, choosingLinkSource = false) }
             showTitle { it.copy(link = null, linkRefusal = null) }
-            current
+            current to writing
         }
         pending?.agreement?.end()
+        writing?.agreement?.end()
     }
 
     /** Ends what is no longer permitted and shows the sources as stored. */
@@ -898,10 +947,15 @@ class SourceController(
                 state.copy(loaded = true, available = known.available, unread = false, sources = sources, offers = stored.offers, needingUpdate = stored.needingUpdate, browsing = browsing)
             }
             search.retain { mutableState.value.mayAsk(it) }
-            // Connected again, turned off or on, or given another extension: the visit's source changed.
+            // Connected again, turned off or on, given another extension, or allowed another site: the
+            // source the visit was found with is not the one that answers now.
             val visit = linkVisit
             val now = visit?.let { source -> sources.firstOrNull { it.id == source.source } }
-            if (visit != null && (now == null || now.connection != visit.connection || now.standing != visit.standing)) endVisit()
+            val changed = visit != null && (
+                now == null || now.connection != visit.connection || now.standing != visit.standing ||
+                    now.website?.sites.orEmpty().toSet() != visit.sites
+                )
+            if (changed) endVisit()
         }
     }
 
