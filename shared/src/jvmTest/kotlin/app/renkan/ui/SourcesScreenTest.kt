@@ -38,29 +38,33 @@ import app.renkan.catalog.SourceId
 import app.renkan.discovery.PageStatus
 import app.renkan.discovery.SearchState
 import app.renkan.discovery.SourceResults
+import app.renkan.library.Agreement
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.RemoteChapterListing
 import app.renkan.library.storage.RepositoryId
 import app.renkan.library.storage.SavedSearch
 import app.renkan.library.storage.SavedSearchId
+import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
+import app.renkan.library.storage.SourceLinkCounts
 import app.renkan.library.storage.SourceOrigin
 import app.renkan.source.Browsing
 import app.renkan.source.ConfiguredSource
 import app.renkan.source.FilterChoice
 import app.renkan.source.FilterStep
 import app.renkan.source.FilterValue
-import app.renkan.library.storage.SiteOrigin
 import app.renkan.source.IncludeRule
 import app.renkan.source.ListedTitle
 import app.renkan.source.MAX_SEARCH_TEXT
 import app.renkan.source.OpenedTitle
+import app.renkan.source.PendingSourceLink
 import app.renkan.source.SearchedSource
 import app.renkan.source.SourceAbilities
 import app.renkan.source.SourceFailure
 import app.renkan.source.SourceFilter
-import app.renkan.source.SourceOffer
+import app.renkan.source.SourceLinkChoice
 import app.renkan.source.SourceLinkMatch
+import app.renkan.source.SourceOffer
 import app.renkan.source.SourceProblem
 import app.renkan.source.SourceQuery
 import app.renkan.source.SourceStanding
@@ -70,10 +74,10 @@ import app.renkan.source.TitleDetails
 import app.renkan.source.TitleStatus
 import app.renkan.source.explanation
 import kotlin.test.Test
-import kotlin.time.Instant
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Instant
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
@@ -212,6 +216,10 @@ class SourcesScreenTest {
             calls += "link match ${editionId.value}"
         }
 
+        override fun confirmLink() {
+            calls += "confirm link"
+        }
+
         override fun keepApart() {
             calls += "keep apart"
             state.update { shown ->
@@ -257,6 +265,23 @@ class SourcesScreenTest {
         onNode(hasSetTextAction() and hasText("API key")).performTextInput("k")
         onNode(hasText("Set up") and hasClickAction()).performClick()
         assertEquals(listOf("set up Komga https://library.example k"), sources.calls)
+    }
+
+    @Test
+    fun theLinkConfirmationClosesWhenItsOfferIsWithdrawn() {
+        val choice = SourceLinkChoice(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000), SourceLinkCounts(1, 0, 0))
+        val pending = PendingSourceLink(EditionId("imported"), null, 1, Agreement())
+        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), link = choice)
+        test(SourcesState(loaded = true, sources = listOf(ready), link = pending, browsing = Browsing(ready.id, opened = opened))) { sources ->
+            onNodeWithText("Link to Home").performClick()
+            onNodeWithText("Link it").assertIsDisplayed()
+
+            // The visit ended under the dialog, so nothing is left to confirm and nothing confirms it.
+            sources.state.update { it.copy(link = null, browsing = it.browsing?.copy(opened = opened.copy(link = null))) }
+            onAllNodesWithText("Link it").assertCountEquals(0)
+            onAllNodesWithText("Link to Home").assertCountEquals(0)
+            assertEquals(emptyList(), sources.calls)
+        }
     }
 
     @Test
