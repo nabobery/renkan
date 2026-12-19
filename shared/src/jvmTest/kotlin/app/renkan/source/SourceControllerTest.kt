@@ -1841,6 +1841,31 @@ class SourceControllerTest {
     }
 
     @Test
+    fun addingAfterABackupCheckRetryClearsItsFailure() = retryAddAfterBackupFailure(otherNotice = false)
+
+    @Test
+    fun aSuccessfulBackupRetryPreservesAnUnrelatedNotice() = retryAddAfterBackupFailure(otherNotice = true)
+
+    private fun retryAddAfterBackupFailure(otherNotice: Boolean) {
+        val driver = RestoreDriver()
+        sourcesTest(driver = driver) {
+            setUp()
+            driver.refuseReceipt = true
+            sources.open(ListedTitle("/s/1", "Title 1"))
+            assertIs<MatchLookup.Failed>(awaitOpening().matchLookup)
+            sources.add()
+            until { it.notice?.contains("nothing was stored") == true }
+            val expected = if (otherNotice) {
+                sources.setUp(sources.state.value.offers.first(), "invalid", "key")
+                assertNotNull(sources.state.value.notice).also { assertTrue("server" in it) }
+            } else null
+            driver.refuseReceipt = false
+            sources.add()
+            assertEquals(expected, until { it.browsing?.opened?.added == true }.notice)
+        }
+    }
+
+    @Test
     fun aRetryWithNoMatchesResumesTheRequestedRead() {
         val driver = RestoreDriver()
         sourcesTest(driver = driver) {

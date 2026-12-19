@@ -96,6 +96,7 @@ class SourceController(
     private var listed = 0
     private var opening: Job? = null
     private var opened: TitleListing? = null
+    private var failedBackupCheck: TitleListing? = null
 
     private sealed interface TitleAction {
         class Read(val chapter: String) : TitleAction
@@ -485,6 +486,7 @@ class SourceController(
             }
             opening?.cancel()
             opened = null
+            failedBackupCheck = null
             requested = null
             show { it.copy(opened = title?.let { title -> OpenedTitle(title, loading = true, matchLookup = MatchLookup.Checking) }) }
             if (title == null) return
@@ -834,15 +836,22 @@ class SourceController(
     /** Under [lock], release a waiting request only for the same title and a completed, empty lookup. */
     private fun afterLookup(listing: TitleListing, skipped: Boolean = false, reportFailure: Boolean = false): Job? {
         val action = requested
-        if (action == null && !reportFailure) return null
         val state = mutableState.value
         val shown = state.browsing?.opened ?: return null
         if (opened !== listing || state.link != null || writingLink != null) return null
+        if (shown.matchLookup is MatchLookup.Known && failedBackupCheck === listing) {
+            failedBackupCheck = null
+            mutableState.update { if (it.notice == BACKUP_CHECK_FAILED) it.copy(notice = null) else it }
+        }
+        if (action == null && !reportFailure) return null
         when (val lookup = shown.matchLookup) {
             MatchLookup.Checking -> return null
             is MatchLookup.Failed -> {
                 requested = null
-                if (!skipped) say("Renkan couldn't check this title against your backups, so nothing was stored. Try again.")
+                if (!skipped) {
+                    failedBackupCheck = listing
+                    say(BACKUP_CHECK_FAILED)
+                }
                 return null
             }
             is MatchLookup.Known -> if (lookup.matches.isNotEmpty()) return null
@@ -1008,6 +1017,7 @@ class SourceController(
         listing = null
         opening = null
         opened = null
+        failedBackupCheck = null
         // What Read or Add asked for belongs to the title that was shown, not to the next one.
         requested = null
         // A link reached by choosing a match belongs to the title it was chosen on.
@@ -1191,6 +1201,8 @@ class SourceController(
     }
 
     private companion object {
+        const val BACKUP_CHECK_FAILED = "Renkan couldn't check this title against your backups, so nothing was stored. Try again."
+
         /** Shown when a title from a backup can't be added as an edition of its source, naming nothing of it. */
         const val KEPT_SEPARATELY =
             "This title is kept separately in your library, so it wasn't added. Use Add to library or Restore where it shows."
