@@ -861,13 +861,14 @@ class LibraryController internal constructor(
     /** Opens [chapterId] as [openChapter] does, unless the caller is cancelled before it is open. */
     internal suspend fun openWhileWanted(chapterId: ChapterId) {
         val reading = reading ?: return
-        currentCoroutineContext().ensureActive()
-        val lookUp = openListed(chapterId, reading) ?: return
+        val caller = currentCoroutineContext()
+        caller.ensureActive()
+        val lookUp = openListed(chapterId, reading, caller[Job]) ?: return
         lookUpAndOpen(chapterId, lookUp, reading)
     }
 
     /** Opens [chapterId] if the library lists it. Otherwise returns the request to look it up with, or null when nothing may open. */
-    private fun openListed(chapterId: ChapterId, reading: PageReading): Any? {
+    private fun openListed(chapterId: ChapterId, reading: PageReading, caller: Job? = null): Any? {
         val edition = state.value.editions.firstOrNull { edition -> edition.chapters.any { it.id == chapterId } }
         val chapter = edition?.chapters?.first { it.id == chapterId }
         val request = Any()
@@ -875,7 +876,7 @@ class LibraryController internal constructor(
             if (shutdown != null || attached != null) return null
             opening = request
             if (chapter == null) return request
-            if (!state.value.canOpen(edition, chapter)) return null
+            if (!state.value.canOpen(edition, chapter) || caller?.isActive == false) return null
             attach(chapter, reading)
         }
         publishSession()

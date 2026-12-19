@@ -1,6 +1,7 @@
 package app.renkan.library
 
 import app.renkan.activation.ActivePackages
+import app.renkan.backup.privateField
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
@@ -50,6 +51,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNotNull
@@ -241,6 +243,30 @@ class SourceReadingTest {
         app.library.closeChapter()
         server.pages = answer
         assertShows(4, app.open(two.id).drawn())
+    }
+
+    @Test
+    fun cancellingWhileAListedChapterWaitsToAttachKeepsItClosed() = sourceTest {
+        val app = app()
+        val chapter = app.addedChapters(app.addSource(secrets)).first().id
+        val started = CompletableDeferred<Thread>()
+        val opening = synchronized(checkNotNull(app.library.privateField("sessions"))) {
+            val job = app.scope.launch {
+                started.complete(Thread.currentThread())
+                app.library.openWhileWanted(chapter)
+            }
+            runBlocking {
+                withTimeout(20_000) {
+                    val worker = started.await()
+                    while (worker.state != Thread.State.BLOCKED) yield()
+                }
+            }
+            job.apply { cancel() }
+        }
+        withTimeout(20_000) { opening.join() }
+        assertNull(app.library.reader.value)
+        app.library.openChapter(chapter)
+        assertEquals(chapter, app.library.reader.value?.chapterId)
     }
 
     @Test
