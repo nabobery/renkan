@@ -467,6 +467,8 @@ class LibraryScreenTest {
         return library
     }
 
+    private val linkedHeader = "Linked · The other app's claims stay on its chapters."
+
     private fun outsideLibrary() = LibraryState(loaded = true, categoriesCurrent = true, outside = OutsideCounts(visible = 1), listingVersion = 1)
 
     @Test
@@ -538,6 +540,48 @@ class LibraryScreenTest {
             onNodeWithText("Outside the library", substring = true).performScrollTo().performClick()
             onNodeWithText("Collector").performClick()
             onAllNodesWithText("Link to its source").assertCountEquals(0)
+        }
+    }
+
+    @Test
+    fun aTitleFromABackupLinkedToASourceDoesNotSayItIsNotConnected() {
+        val linked = standard.copy(sourceName = "Komga", importedFrom = ImportedOrigin("0", null))
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(linked)))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+
+            onNodeWithText("From a backup", substring = true).assertIsDisplayed()
+            onAllNodesWithText("This backup contains no pages", substring = true).assertCountEquals(0)
+            onNodeWithText(linkedHeader).assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun aTitleFromABackupLinkedOutsideTheLibraryDoesNotSayItIsNotConnected() {
+        val source = SourceInstanceId("source")
+        val library = outsideOf(outsideLibrary(), follows = source, linked = true)
+        runComposeUiTest {
+            setContent {
+                RenkanTheme(darkTheme = false) {
+                    LibraryScreen(library, sources = mapOf(source to SourceStanding.Ready), onLinkToSource = { _, _ -> })
+                }
+            }
+            onNodeWithText("Outside the library", substring = true).performScrollTo().performClick()
+            onNodeWithText("Collector").performClick()
+            onAllNodesWithText("This backup contains no pages", substring = true).assertCountEquals(0)
+            onNodeWithText(linkedHeader).assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun aTitleFromABackupWithNoLinkSaysItIsNotConnected() {
+        val library = outsideOf(outsideLibrary(), follows = null)
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { LibraryScreen(library) } }
+            onNodeWithText("Outside the library", substring = true).performScrollTo().performClick()
+            onNodeWithText("Collector").performClick()
+            onNodeWithText("Not connected · This backup contains no pages.").assertIsDisplayed()
+            onAllNodesWithText(linkedHeader).assertCountEquals(0)
         }
     }
 
