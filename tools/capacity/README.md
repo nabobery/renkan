@@ -29,8 +29,8 @@ python3 tools/capacity/summarize.py shared/build/capacity/emulator/results.jsonl
 What is measured is [matrix.txt](matrix.txt): one `scenario:Shape:chapters` entry per line, with `#`
 comments, which both scripts read. Each script takes `RUNS`, `ENTRIES` (a space separated list that
 replaces the matrix) and `HEAPS` (MiB) from the environment, and writes `results.jsonl` and, on a device,
-`device.txt` under `OUT`. The emulator script boots `AVD` headless when no device is attached, installs the
-test APK, and leaves the emulator running; stop it with `$ANDROID_HOME/platform-tools/adb emu kill`.
+`device.txt` under `OUT`. The emulator script boots the virtual device named by `AVD` (default `renkan_capacity`;
+create one with that name or set `AVD=<name>`) headless when no device is attached, installs the test APK, and leaves the emulator running; stop it with `$ANDROID_HOME/platform-tools/adb emu kill`.
 Everything a run writes stays under `shared/build/capacity/`, which nothing commits. Each line carries
 `hostStartedAt` and `hostEndedAt`, the host's UTC times of the process that made it, so that a run's timings
 can be checked against anything else the machine ran then.

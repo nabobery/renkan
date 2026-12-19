@@ -4,7 +4,7 @@
 #   ./gradlew :shared:assembleAndroidDeviceTest
 # first. Each environment variable below is optional.
 #
-#   AVD       the virtual device to boot when none is attached (default renkan_m23b)
+#   AVD       the virtual device to boot when none is attached (default renkan_capacity)
 #   RUNS      how many times each entry runs (default 5)
 #   ENTRIES   a space separated list of scenario:Shape:chapters (default the entries of matrix.txt)
 #   HEAPS     the heap classes to measure, in MiB (default the device's memory class and 128)
@@ -16,7 +16,7 @@ set -eu
 SDK=${ANDROID_HOME:-$HOME/Library/Android/sdk}
 ADB="$SDK/platform-tools/adb"
 EMULATOR="$SDK/emulator/emulator"
-AVD=${AVD:-renkan_m23b}
+AVD=${AVD:-renkan_capacity}
 RUNS=${RUNS:-5}
 OUT=${OUT:-shared/build/capacity/emulator}
 PACKAGE=app.renkan.shared.test
