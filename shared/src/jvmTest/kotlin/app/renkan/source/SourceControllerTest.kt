@@ -1284,6 +1284,46 @@ class SourceControllerTest {
     }
 
     @Test
+    fun aLinkChosenWhileReadingOpensThatChapterInTheLinkedTitle() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported()
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+
+        sources.read("/b/1")
+        // Read stores nothing while the question is open.
+        assertEquals(emptyList(), library { it.loaded }.editions)
+        sources.linkMatch(edition)
+
+        // The chapter the person asked to read opens where the title was linked.
+        val opening = withTimeout(20_000) { library.reader.first { it != null } }
+        assertEquals("/b/1", withLibrary(library.databasePath) { db -> db.read { it.imports.chapters(edition).single().facts.key } })
+        assertNotNull(opening)
+    }
+
+    @Test
+    fun aLinkChosenWhileAddingSaysWhereToAddIt() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported()
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+
+        sources.add(allowSameTitle = true)
+        assertEquals(emptyList(), library { it.loaded }.editions)
+        sources.linkMatch(edition)
+
+        // The add stops, and the person is told where to add the title instead.
+        val said = until { it.notice != null }.notice
+        assertNotNull(said)
+        assertTrue("Add to library" in said, said)
+        assertEquals(emptyList(), library { it.loaded }.editions)
+    }
+
+    @Test
     fun aHiddenOrRemovedMatchIsNeverMentioned() = sourcesTest {
         val source = setUp()
         val edition = seedImported(added = false)
