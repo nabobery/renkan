@@ -1466,6 +1466,30 @@ class SourceControllerTest {
     }
 
     @Test
+    fun openingAnotherTitleWhileALinkWaitsToBeWrittenRefusesIt() = sourcesTest(links = { GatedLinks(it.gateway).also { held -> gated = held } }) {
+        val source = setUp()
+        val edition = seedImported()
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+        sources.linkMatch(edition)
+        browsing { it.opened?.link != null }
+        val gate = assertNotNull(gated)
+
+        sources.confirmLink()
+        withTimeout(20_000) { gate.entered.await() }
+        // The person opens another title before the write checks the agreement, which leaves the window.
+        sources.open(ListedTitle("/s/2", "Title 2"))
+        gate.gate.complete(Unit)
+
+        val said = until { it.notice != null }.notice
+        assertEquals("The library changed, so the title wasn't linked. Try again.", said)
+        library { it.activity == null }
+        assertNull(importedLink(edition))
+    }
+
+    @Test
     fun theMatchPathsVisitEndsWhenItsSourceIsConnectedAgain() = sourcesTest {
         val source = setUp()
         val edition = seedImported()
