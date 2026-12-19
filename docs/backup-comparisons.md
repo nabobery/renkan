@@ -1,6 +1,6 @@
 # Backup comparisons
 
-On 20 December 2026, Renkan [47ca244](https://github.com/nabobery/renkan/commit/47ca24418fd0feb09b43d4450acda48e6d926679) decoded 16 Android backups and refused the truncated one on both the desktop JVM and the Android host. Both also decoded three files from Aidoku's backup code. The reference apps wrote the Android re-exports. Renkan wrote none.
+On 20 December 2026, Renkan [47ca244](https://github.com/nabobery/renkan/commit/47ca24418fd0feb09b43d4450acda48e6d926679) decoded 16 Android backups and refused the truncated one on both the desktop JVM and the Android host. Both also decoded three files from Aidoku's backup code. The reference apps wrote the Android re-exports in this run. [Later checks](#checks-on-other-revisions) used separate revisions of Renkan.
 
 No row has a full app pass. **Partial** records a step that ran. **Blocked** means the main action is unavailable.
 
@@ -8,14 +8,14 @@ At this revision [desktop](../desktopApp/src/main/kotlin/app/renkan/desktop/Main
 
 | Case | Result | What Renkan checked | What remains |
 | --- | --- | --- | --- |
-| B01.1 | Partial | [Modern and legacy inputs](#android-inputs) decoded separately. Only the expanded modern libraries reached SQLite. | After #49 and [Android export](https://github.com/nabobery/renkan/issues/52), import Renkan's output into each target and compare favourites, sources, dates, flags, bookmarks, categories and last page. Legacy output needs a separate writer. |
+| B01.1 | Partial | [Modern and legacy inputs](#android-inputs) decoded separately. Mihon and Komikku also restored a [modern sample from Renkan](#android-export). | Repeat with an expanded library through the app's restore and [export](https://github.com/nabobery/renkan/issues/52) actions once available. Legacy output still needs a writer and a separate round trip. |
 | B01.2 | Blocked | The decoder counted omitted settings without exposing a test secret in its report. Preview excluded generated tracker links. | Selective export of settings and tracker links falls outside #52. Test both choices with dummy values and check that no credentials leave the app. |
 | B02.1 | Partial | The expanded Komikku files kept a hidden category and search filters in separate fresh restores. Three missing names in its re-export resolved using prior labels in memory. | With #49, preview the second import into the same library. Check the names there, then merge and recheck the names, hidden category and filters. |
 | B02.2 | Blocked | Preview marked every generated feed and merged entry unsupported even when selected. The app samples lack both. | Komikku needs samples and export choices for feeds, merges and groups beyond #52. Compare each choice on and off and check that the preview explains every loss before import. |
-| B03.1 | Blocked | [App previews](adr/0017-offline-aidoku-backup-decoding.md) exclude Aidoku backups. | [Aidoku writing](https://github.com/nabobery/renkan/issues/53) and physical release samples are missing. Create, name, rename, import, restore, re-export and delete only an owned synthetic `.aib` copy. Check lists, servers and user settings locally with sensitive settings off and on. |
+| B03.1 | Partial | A named synthetic `.aib` passed the [Aidoku 0.5 lifecycle check](#aidoku-export) on macOS. [App previews](adr/0017-offline-aidoku-backup-decoding.md) still exclude Aidoku backups. | Repeat the [full lifecycle](https://github.com/nabobery/renkan/issues/53) with a release build on a physical device. Check lists, servers and user settings locally with sensitive settings off and on. |
 | B03.2 | Partial | JSON and binary property lists preserved the [tested dates and identities](#aidoku-inputs). | Repeat date and missing-field checks with release exports from a physical device under #53. |
-| B04.1 | Blocked | This revision has no [scheduled backups](https://github.com/nabobery/renkan/issues/54). | Schedule more copies than the retention count, check which survive and recover the latest complete one. |
-| B04.2 | Partial | The in-memory planner kept a reset. Separate SQLite tests found no changes to apply on replay. | After #49, restore fresh, make newer edits, reset a chapter, merge an older file and replay it. Check for duplicate chapters, any reversal of the reset and any tracker posts. |
+| B04.1 | Blocked | [ADR 0022](https://github.com/nabobery/renkan/blob/1a584267bb89940d282e29b4bd41c82a05ff3d98/docs/adr/0022-scheduled-backups-in-a-renkan-format.md) proposes recovery rules. The tested revisions have no scheduler. | Once [scheduled backups](https://github.com/nabobery/renkan/issues/54) exist, exceed the retention count, check which copies survive and recover the latest complete one. |
+| B04.2 | Partial | The in-memory planner kept a reset. Separate SQLite tests found no changes to apply on replay. A [desktop test](#restore-and-preview) combined restore and merge. | After #49, restore fresh, make newer edits, reset a chapter, merge an older file and replay it. Check for duplicate chapters, any reversal of the reset and any tracker posts. |
 | B04.3 | Partial | Withdrawing during review wrote nothing. Leaving during a write let it finish once. | With #49, select one group, cancel during preparation, verify nothing changed and retry to completion. Compare every unselected group before and after. |
 | B04.4 | Partial | The Android decoder returned `CompressedTruncated` for `cut`, with and without an app choice. [Other cuts](#truncated-files) depend on the format. | Through #49 and #53, try truncated Android and Aidoku files and verify that refusal leaves the library and receipts unchanged. |
 
@@ -45,9 +45,31 @@ These tests used generated records on the JVM. They did not monitor tracker traf
 
 [MergeReadingTest](../shared/src/commonTest/kotlin/app/renkan/backup/MergeReadingTest.kt) checked that a reset chapter kept its local state even when the incoming claim was selected. [MergeStorageTest](../shared/src/jvmAndIosTest/kotlin/app/renkan/library/storage/MergeStorageTest.kt) compared database rows for all 31 nonempty group selections and planned a replay after each write. [MergeWriteTest](../shared/src/jvmTest/kotlin/app/renkan/backup/MergeWriteTest.kt) exercised withdrawal during review and departure during a write. [ADR 0020](adr/0020-merging-a-backup-into-a-collection.md) requires a promised merge to finish.
 
-## Reproduce the checks
+## Checks on other revisions
 
-Run at the revision above with Temurin 21 and cached dependencies. Set `ROOT` to the Android fixture directory and `ANDROID_LIST` and `AIDOKU_LIST` to absolute paths to the two [fixture lists](building.md#common-tasks). The files and lists are private. The tests verify the roles and SHA-256 hashes against the lists. Without the properties the replay tests can return successfully without reading a file. [CI](../.github/workflows/ci.yml) omits them.
+Each link below identifies the revision used for that check. These results are separate from the test counts for `47ca244`.
+
+### Android export
+
+For B01.1, [the recipient checks at 69f8d34](https://github.com/nabobery/renkan/blob/69f8d3407afce8e26eb67715c555385c84a43b1e/docs/adr/0023-android-backup-export.md#recipient-checks) used one title and one chapter on an offline Android 16 emulator. Mihon 0.21.3 and Komikku 1.14.2 restored the writer's output and made new backups. Both kept favourite membership, source ID, title and chapter keys, add date, chapter and viewer flags, bookmark, category assignment and last page. Both renumbered the category from 1 to 0. Komikku dropped the uninstalled source's label.
+
+Repeating the import in Komikku left one saved search with filters `[]`. An older add date then replaced the newer one. When the next file omitted the date, Komikku's re-export omitted it too. The writer had no export screen. This check did not exercise the expanded library in B02.1.
+
+### Aidoku export
+
+For B03.1 and B03.2, [the writer at 2ffdde1](https://github.com/nabobery/renkan/blob/2ffdde183d830adb4b269409446b37b6f96dcf15/docs/building.md#common-tasks) created a named JSON backup. A Mac harness running Aidoku 0.5 code renamed a disposable copy, imported it beside a file of the same name and restored it into in-memory Core Data. The harness read the rows after resetting the context. Renkan decoded the binary re-export. Two title IDs, three chapter IDs, one category, both history positions, completion flags and fractional reading dates matched. Deleting the test copies left the original and the other file intact.
+
+The harness used substitutes for database queries, file locations and updates. Neither file contained settings. For B04.4, Aidoku's loader also rejected a copy missing its last byte.
+
+### Restore and preview
+
+For B04.2, [PickedPathTest at 80dba93](https://github.com/nabobery/renkan/blob/80dba93e24a49011e4fd72642b126f6571db2947/shared/src/jvmTest/kotlin/app/renkan/backup/PickedPathTest.kt) restored one title and merged a second into the same collection. It used a simulated desktop dialog, test limits, real files and SQLite. It did not merge over newer reading progress.
+
+For B04.4, [PickedBackupPreviewTest at f38806d](https://github.com/nabobery/renkan/blob/f38806d312a75ddc1c348735279cba682e78939a/shared/src/androidDeviceTest/kotlin/app/renkan/backup/PickedBackupPreviewTest.kt) distinguished a short transfer from an unreadable file missing its final byte on an Android emulator. The test stopped at preview.
+
+## Reproduce the original checks
+
+Run at `47ca244` with Temurin 21 and cached dependencies. Set `ROOT` to the Android fixture directory and `ANDROID_LIST` and `AIDOKU_LIST` to absolute paths to the two [fixture lists](building.md#common-tasks). The files and lists are private. The tests verify the roles and SHA-256 hashes against the lists. Without the properties the replay tests can return successfully without reading a file. [CI](../.github/workflows/ci.yml) omits them.
 
 ```sh
 ./gradlew --offline --max-workers=2 --no-daemon \
