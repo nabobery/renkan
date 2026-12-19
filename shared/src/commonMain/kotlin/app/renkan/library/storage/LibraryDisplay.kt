@@ -248,7 +248,7 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
                     AND NOT EXISTS (SELECT 1 FROM reading_history h WHERE h.chapter_id = i.chapter_id)
                 ORDER BY 2 DESC, 3, 4 DESC LIMIT ?
             )
-            SELECT c.id, e.id, s.title, e.name, coalesce(r.name, i.name), c.number, c.translation, b.display_name,
+            SELECT c.id, e.id, s.title, e.name, coalesce(i.name, r.name), c.number, c.translation, b.display_name,
                 h.read_at, $HIDDEN, h.imported,
                 CASE
                     WHEN EXISTS (SELECT 1 FROM imported_edition x WHERE x.edition_id = e.id)
