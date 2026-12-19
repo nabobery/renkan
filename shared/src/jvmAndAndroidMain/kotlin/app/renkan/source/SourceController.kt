@@ -514,12 +514,18 @@ class SourceController(
         }
     }
 
-    override fun add(allowSameTitle: Boolean) = withOpened { listing ->
-        // The question comes first, and what was asked waits for the answer.
-        if (asksAboutAMatch(listing)) {
+    override fun add(allowSameTitle: Boolean) {
+        // The question comes first, and what was asked waits for the answer. It is kept before
+        // anything runs, so a link chosen straight after is not lost with the work it cancelled.
+        if (asksAboutAMatch()) {
             synchronized(lock) { askedToAdd = true }
-            return@withOpened
+            return
         }
+        withOpened { listing -> addNow(listing, allowSameTitle) }
+    }
+
+    /** Adds [listing], which asked about no match, saying what the library made of it. */
+    private suspend fun addNow(listing: TitleListing, allowSameTitle: Boolean) {
         val title = listing.listing.seriesTitle
         try {
             // Leaving the title meanwhile must not keep what was stored from the library shown.
@@ -543,14 +549,15 @@ class SourceController(
 
     override fun declineSameTitle() = synchronized(lock) { showTitle { it.copy(asksSameTitle = false) } }
 
-    override fun read(chapterKey: String) = withOpened { listing ->
+    override fun read(chapterKey: String) {
         // The question comes first, so nothing is stored until the person answered it. The chapter
-        // asked for opens where the title is linked, so one step answers both.
-        if (asksAboutAMatch(listing)) {
+        // asked for opens where the title is linked, so one step answers both. It is kept before
+        // anything runs, so a link chosen straight after is not lost with the work it cancelled.
+        if (asksAboutAMatch()) {
             synchronized(lock) { askedToRead = chapterKey }
-        } else {
-            library.openWhileWanted(gateway.keepForReading(listing, chapterKey))
+            return
         }
+        withOpened { listing -> library.openWhileWanted(gateway.keepForReading(listing, chapterKey)) }
     }
 
     override fun linkToSource(request: PendingSourceLink) {
@@ -712,9 +719,9 @@ class SourceController(
         SourceLinkRequest(pending.editionId, listed.ticket.sourceId, listed.account, listed.sites, listed.ticket, listed.listing, shown)
 
     /** Whether Read or Add waits for the person to answer about a matching imported title. */
-    private fun asksAboutAMatch(listing: TitleListing): Boolean {
+    private fun asksAboutAMatch(): Boolean {
         val shown = mutableState.value.browsing?.opened ?: return false
-        return !listing.inLibrary && shown.matches.isNotEmpty() && !shown.keepsApart
+        return !shown.added && shown.matches.isNotEmpty() && !shown.keepsApart
     }
 
     override fun search(text: String) {
