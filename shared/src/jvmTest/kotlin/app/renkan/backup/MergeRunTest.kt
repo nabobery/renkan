@@ -316,11 +316,14 @@ class MergeRunTest {
     fun anotherDestinationStartsOverAndHoldsOneReservation() = merging(rows = otherCollection) {
         val w = opened()
         w.compareInto(1)
+        // Each change is acted on from a frame that its recomputation would otherwise replace, so wait for it.
         w.merge.change(MergeEdit.Item(MergeItem.Title(0, TitleValue.Title), true))
+        w.compared()
         w.merge.change(MergeEdit.Consent(MergeConsent.ChangeHidden, true))
         val agreed = w.compared()
         assertTrue(agreed.choices.changesHidden && agreed.choices.items.isNotEmpty())
         w.merge.change(MergeEdit.Group(H, false))
+        w.compared()
         w.merge.reconsider()
         val withheld = w.frame.value.merge!!
         assertEquals(Triple(MergeStage.Asking, null, null), Triple(withheld.stage, withheld.preview, withheld.chapters))
@@ -421,6 +424,7 @@ class MergeRunTest {
         w.merge.showChapters(0)
         assertEquals(0, w.merging { it.chapters != null }.chapters!!.title)
         w.merge.change(MergeEdit.Item(MergeItem.Bookmark(0, 0), true))
+        w.compared()
         w.merge.change(MergeEdit.Category(question.category, CategoryChoice.Rename("Other")))
         val accepted = w.compared()
         assertEquals(setOf<MergeItem>(MergeItem.Bookmark(0, 0)), accepted.choices.items)
