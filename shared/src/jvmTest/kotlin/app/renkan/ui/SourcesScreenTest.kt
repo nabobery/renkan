@@ -290,6 +290,16 @@ class SourcesScreenTest {
     }
 
     @Test
+    fun anAddedTitleDoesNotAskAboutAnOldMatch() {
+        val match = SourceLinkMatch(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000))
+        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), added = true, matches = listOf(match))
+        test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = opened))) {
+            onNodeWithText("In your library").assertIsDisplayed()
+            onAllNodesWithText("Link an imported title?").assertCountEquals(0)
+        }
+    }
+
+    @Test
     fun closingTheQuestionLetsReadAndAddAskAgain() {
         val match = SourceLinkMatch(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000))
         val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), matches = listOf(match))

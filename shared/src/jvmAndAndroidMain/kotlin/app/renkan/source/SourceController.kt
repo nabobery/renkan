@@ -97,11 +97,13 @@ class SourceController(
     private var opening: Job? = null
     private var opened: TitleListing? = null
 
-    /** The chapter the person asked to read while the question about a match was open, if any. */
-    private var askedToRead: String? = null
+    private sealed interface TitleAction {
+        class Read(val chapter: String) : TitleAction
+        class Add(val allowSameTitle: Boolean) : TitleAction
+    }
 
-    /** Whether the person asked to add the title while the question about a match was open. */
-    private var askedToAdd = false
+    /** The last action requested for this title while the person decides or the link is being written. */
+    private var requested: TitleAction? = null
 
     /** The source the pending link browses, as it was when the person found the title. */
     private var linkVisit: Visit? = null
@@ -482,8 +484,7 @@ class SourceController(
             }
             opening?.cancel()
             opened = null
-            askedToRead = null
-            askedToAdd = false
+            requested = null
             show { it.copy(opened = title?.let { title -> OpenedTitle(title, loading = true) }) }
             if (title == null) return
             val pending = mutableState.value.link
@@ -530,11 +531,7 @@ class SourceController(
         }
     }
 
-    override fun add(allowSameTitle: Boolean) {
-        // The question comes first, and what was asked waits for the answer. It is kept before
-        // anything runs, so a link chosen straight after is not lost with the work it cancelled.
-        withOpened(waits = { waitForLink(chapter = null) }) { listing -> addNow(listing, allowSameTitle) }
-    }
+    override fun add(allowSameTitle: Boolean) = request(TitleAction.Add(allowSameTitle))
 
     /** Adds [listing], which asked about no match, saying what the library made of it. */
     private suspend fun addNow(listing: TitleListing, allowSameTitle: Boolean) {
@@ -559,19 +556,40 @@ class SourceController(
         }
     }
 
-    override fun declineSameTitle() = synchronized(lock) { showTitle { it.copy(asksSameTitle = false) } }
+    override fun declineSameTitle() {
+        synchronized(lock) {
+            val shown = mutableState.value.browsing?.opened ?: return
+            if (!shown.asksSameTitle) return
+            if (!shown.keepsApart) return showTitle { it.copy(asksSameTitle = false) }
+            prepareOpening { restoreChoice() }
+        }.start()
+    }
 
-    override fun read(chapterKey: String) {
-        // The question comes first, so nothing is stored until the person answered it. The chapter
-        // asked for opens where the title is linked, so one step answers both. It is kept before
-        // anything runs, so a link chosen straight after is not lost with the work it cancelled.
-        withOpened(waits = { waitForLink(chapterKey) }) { listing ->
-            library.openWhileWanted(gateway.keepForReading(listing, chapterKey))
+    /** Read may have stored the separate edition before it failed to open the chapter. Check again. */
+    private suspend fun restoreChoice() {
+        val job = currentCoroutineContext()[Job]
+        val listing = synchronized(lock) {
+            if (opening !== job || mutableState.value.browsing?.opened?.keepsApart != true) return
+            opened ?: return
+        }
+        publishing.withLock {
+            val matches = matchesFor(listing, mutableState.value.sources)
+            synchronized(lock) {
+                if (opening === job && opened === listing && mutableState.value.link == null) {
+                    showTitle {
+                        if (it.added || !it.keepsApart) it
+                        else it.copy(asksSameTitle = false, keepsApart = false, matches = matches.orEmpty())
+                    }
+                }
+            }
         }
     }
 
+    override fun read(chapterKey: String) = request(TitleAction.Read(chapterKey))
+
     override fun linkToSource(request: PendingSourceLink) {
         synchronized(lock) {
+            requested = null
             // A link the library starts outlives the title it was started from, until it is written or cancelled.
             linkFromMatch = false
             mutableState.update { it.copy(link = request, choosingLinkSource = true) }
@@ -618,18 +636,15 @@ class SourceController(
             )
             pending.agreement.end()
             val asked = synchronized(lock) {
-                if (writingLink !== pending) return@synchronized null to false
+                if (writingLink !== pending) return@synchronized null
                 writingLink = null
-                val wanted = askedToRead to askedToAdd
-                askedToRead = null
-                askedToAdd = false
-                wanted
+                requested.also { requested = null }
             }
             val linked = outcome is SourceLinkOutcome.Linked
             // Only a link that was written opens the chapter or points the person to Add to library.
-            if (linked && asked.first != null) library.openImportedChapter(outcome.editionId, asked.first!!)
+            if (linked && asked is TitleAction.Read) library.openImportedChapter(outcome.editionId, asked.chapter)
             val rows = library.state.value
-            val suggestAdding = linked && asked.second && rows.categoriesCurrent &&
+            val suggestAdding = linked && asked is TitleAction.Add && rows.categoriesCurrent &&
                 rows.editions.none { it.id == outcome.editionId } && rows.removed.none { it.id == outcome.editionId }
             // Said last, so the answer also means that whatever Read asked for has been opened.
             say(if (suggestAdding) "${outcome.words} Add it to your library with Add to library." else outcome.words)
@@ -642,8 +657,7 @@ class SourceController(
             linkVisit = null
             linkFromMatch = false
             // Nothing the person asked for before cancelling is honoured afterwards.
-            askedToRead = null
-            askedToAdd = false
+            requested = null
             mutableState.update { it.copy(link = null, choosingLinkSource = false) }
             showTitle { it.copy(link = null, linkRefusal = null) }
             current
@@ -698,10 +712,18 @@ class SourceController(
         linkVisit = known?.let { Visit(it.id, it.connection, it.standing, it.website?.sites.orEmpty().toSet()) }
     }
 
-    override fun keepApart() = synchronized(lock) {
-        askedToRead = null
-        askedToAdd = false
-        showTitle { it.copy(matches = emptyList(), keepsApart = true) }
+    override fun keepApart() {
+        synchronized(lock) {
+            val listing = opened ?: return
+            val state = mutableState.value
+            val shown = state.browsing?.opened ?: return
+            if (state.link != null || writingLink != null || shown.added || shown.keepsApart || shown.matches.isEmpty()) return
+            val action = requested
+            requested = null
+            val job = action?.let { prepareAction(listing, it) }
+            showTitle { it.copy(matches = emptyList(), keepsApart = true) }
+            job
+        }?.start()
     }
 
     /**
@@ -753,16 +775,26 @@ class SourceController(
     private fun SourcesState.readyToLink(source: SourceInstanceId): Boolean =
         sources.any { it.id == source && it.standing == SourceStanding.Ready }
 
-    /** Holds Read of [chapter], or Add when null, until the link decision. Called under [lock]. */
-    private fun waitForLink(chapter: String?): Boolean {
-        if (writingLink != null) return true
-        val state = mutableState.value
-        val shown = state.browsing?.opened ?: return false
-        if (state.link == null && (shown.added || shown.matches.isEmpty() || shown.keepsApart)) return false
-        shown.linkRefusal?.let { say(it.words) }
-        askedToRead = chapter
-        askedToAdd = chapter == null
-        return true
+    /** Decide and register the action under the same lock, so it belongs to the listing on screen. */
+    private fun request(action: TitleAction) {
+        synchronized(lock) {
+            val listing = opened ?: return
+            val state = mutableState.value
+            val shown = state.browsing?.opened ?: return
+            if (writingLink != null || state.link != null || (!shown.added && shown.matches.isNotEmpty() && !shown.keepsApart)) {
+                requested = action
+                shown.linkRefusal?.let { say(it.words) }
+                return
+            }
+            prepareAction(listing, action)
+        }.start()
+    }
+
+    private fun prepareAction(listing: TitleListing, action: TitleAction) = prepareOpening {
+        when (action) {
+            is TitleAction.Read -> library.openWhileWanted(gateway.keepForReading(listing, action.chapter))
+            is TitleAction.Add -> addNow(listing, action.allowSameTitle)
+        }
     }
 
     override fun search(text: String) {
@@ -837,23 +869,14 @@ class SourceController(
     private fun SourcesState.mayAsk(source: SearchedSource) =
         sources.any { it.id == source.id && it.connection == source.connection && it.standing.mayGoOn }
 
-    /**
-     * Runs [action] on the opened listing, unless [waits], asked in the same step under [lock], says the
-     * person must answer first, so the listing checked is the one acted on.
-     */
-    private fun withOpened(waits: () -> Boolean, action: suspend (TitleListing) -> Unit) {
-        synchronized(lock) {
-            val listing = opened ?: return
-            if (waits()) return
-            prepareOpening { action(listing) }
-        }.start()
-    }
-
     /** Register under [lock] so leaving can cancel the job. Start it after releasing [lock]. */
     private fun prepareOpening(action: suspend () -> Unit): Job {
         opening?.cancel()
         return scope.launch(work, start = CoroutineStart.LAZY) {
-            answerOf { action() }.onFailure { say(it.sourceProblem().explanation()) }
+            answerOf { action() }.onFailure {
+                restoreChoice()
+                say(it.sourceProblem().explanation())
+            }
         }.also { opening = it }
     }
 
@@ -925,8 +948,7 @@ class SourceController(
         opening = null
         opened = null
         // What Read or Add asked for belongs to the title that was shown, not to the next one.
-        askedToRead = null
-        askedToAdd = false
+        requested = null
         // A link reached by choosing a match belongs to the title it was chosen on.
         if (linkFromMatch) endVisit()
         // A link on its way to being written has nobody to end it once this flow is left.
@@ -955,8 +977,7 @@ class SourceController(
             writingLink = null
             linkVisit = null
             linkFromMatch = false
-            askedToRead = null
-            askedToAdd = false
+            requested = null
             mutableState.update { it.copy(link = null, choosingLinkSource = false) }
             showTitle { it.copy(link = null, linkRefusal = null) }
             current to writing

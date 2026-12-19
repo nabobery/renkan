@@ -537,7 +537,7 @@ internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources
         })
     }
     // Read or Add waits for this answer, whether a link is being set up or the person only found the title.
-    if (asking && opened.matches.isNotEmpty() && !opened.keepsApart) {
+    if (asking && !opened.added && opened.matches.isNotEmpty() && !opened.keepsApart) {
         SourceMatchDialog(
             opened.matches,
             onChoose = {

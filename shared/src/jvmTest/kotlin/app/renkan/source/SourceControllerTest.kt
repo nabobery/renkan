@@ -59,6 +59,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -67,9 +68,11 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -1325,6 +1328,65 @@ class SourceControllerTest {
     }
 
     @Test
+    fun keepingApartResumesTheRequestedChapterOnASeparateEdition() = sourcesTest {
+        val imported = openMatch()
+        sources.read("/b/2")
+        sources.keepApart()
+
+        val chapter = withTimeout(20_000) { library.reader.filterNotNull().first() }.chapterId
+        library.openDatabase().read { reader ->
+            val stored = assertNotNull(reader.remote.remoteEditionOf(chapter))
+            assertTrue(stored != imported)
+            assertEquals("/b/2", reader.remote.remoteChapters(stored).single { it.chapterId == chapter }.key)
+        }
+        assertNull(importedLink(imported))
+        assertTrue(library.state.value.editions.isEmpty())
+    }
+
+    @Test
+    fun keepingApartResumesTheRequestedAddOnASeparateEdition() = sourcesTest {
+        val imported = openMatch()
+        sources.add()
+        sources.keepApart()
+
+        val stored = library { it.editions.isNotEmpty() }.editions.single()
+        assertTrue(stored.id != imported)
+        assertTrue(stored.fromSource)
+        assertNull(importedLink(imported))
+    }
+
+    private fun whileWritingMatch(request: Sources.() -> Unit, check: suspend Fixture.(EditionId, String) -> Unit) =
+        sourcesTest(links = { GatedLinks(it.gateway).also { held -> gated = held } }) {
+            val edition = openMatch()
+            sources.linkMatch(edition)
+            browsing { it.opened?.link != null }
+            val gate = assertNotNull(gated)
+            try {
+                sources.confirmLink()
+                withTimeout(20_000) { gate.entered.await() }
+                request(sources)
+            } finally {
+                gate.gate.complete(Unit)
+            }
+            val said = assertNotNull(until { it.notice != null }.notice)
+            assertNotNull(importedLink(edition))
+            assertTrue(library { it.activity == null }.editions.isEmpty())
+            check(edition, said)
+        }
+
+    @Test
+    fun readDuringTheWriteOpensTheRequestedChapterOnceLinked() = whileWritingMatch({ read("/b/2") }) { edition, _ ->
+        val chapter = library.openDatabase().read { it.remote.remoteChapters(edition).single { it.key == "/b/2" } }
+        assertEquals(chapter.chapterId, library.reader.value?.chapterId)
+    }
+
+    @Test
+    fun addDuringTheWritePointsToMembershipWithoutAdding() = whileWritingMatch({ add() }) { _, said ->
+        assertTrue("Add to library" in said, said)
+        assertNull(library.reader.value)
+    }
+
+    @Test
     fun closingDuringMatchDiscoveryDoesNotPublishTheListing() = closeDuringLookup(recovering = false)
 
     @Test
@@ -1396,6 +1458,20 @@ class SourceControllerTest {
     }
 
     @Test
+    fun failingAfterTheSeparateReadWasStoredDoesNotOfferTheMatchAgain() = sourcesTest {
+        val edition = openMatch()
+        val turns = AtomicInteger()
+        beforeLibrary = { if (turns.incrementAndGet() == 2) throw IOException("unreadable chapter") }
+        sources.read("/b/1")
+        sources.keepApart()
+        val shown = until { it.notice != null }.browsing!!.opened!!
+        assertTrue(shown.matches.isEmpty())
+        val stored = library.openDatabase().read { reader -> reader.series().flatMap { reader.editions(it.id) } }
+        assertEquals(2, stored.size)
+        assertNull(importedLink(edition))
+    }
+
+    @Test
     fun failedMatchRecoveryDoesNotPublishAPartialChoice() {
         val driver = RestoreDriver()
         sourcesTest(driver = driver) {
@@ -1410,6 +1486,119 @@ class SourceControllerTest {
             assertEquals(3, reads.get())
             assertEquals(withdrawn, ready.browsing!!.opened!!.matches)
         }
+    }
+
+    @Test
+    fun keepingApartCannotResumeReadAfterALibraryLinkStarts() {
+        val dispatcher = CountingDispatcher()
+        sourcesTest(dispatcher = dispatcher) {
+            val edition = openMatch()
+            val next = PendingSourceLink(edition, null, library { it.loaded }.listingVersion, Agreement())
+            sources.read("/b/1")
+            dispatcher.hold()
+            try {
+                sources.linkToSource(next)
+                sources.keepApart()
+                assertFalse(sources.state.value.browsing!!.opened!!.keepsApart)
+                assertNull(sources.privateField("requested"))
+            } finally {
+                dispatcher.release()
+            }
+            until { it.browsing == null }
+            assertTrue(sources.state.value.link === next)
+            assertNull(library.reader.value)
+            val stored = library.openDatabase().read { reader -> reader.series().flatMap { reader.editions(it.id) } }
+            assertEquals(listOf(edition), stored.map { it.id })
+        }
+    }
+
+    @Test
+    fun failedSeparateReadOffersTheMatchAgain() = sourcesTest {
+        val edition = openMatch()
+        beforeLibrary = { throw IOException("offline") }
+        sources.read("/b/1")
+        sources.keepApart()
+        val shown = until { it.notice != null }.browsing!!.opened!!
+        assertFalse(shown.keepsApart)
+        assertEquals(edition, shown.matches.single().editionId)
+        assertNull(library.reader.value)
+        assertNull(importedLink(edition))
+    }
+
+    private suspend fun Fixture.askAboutSameTitleAfterKeepingApart(): EditionId {
+        setUp()
+        val edition = seedImported()
+        sources.open(ListedTitle("/s/2", "Title 1"))
+        browsing { it.opened?.chapters != null }
+        sources.add()
+        library { it.editions.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+        sources.add()
+        sources.keepApart()
+        browsing { it.opened?.asksSameTitle == true }
+        return edition
+    }
+
+    @Test
+    fun decliningWhileAddingCannotRestoreMatchesAfterTheAdd() {
+        val driver = RestoreDriver()
+        val held = CountingDispatcher()
+        val dispatcher = object : CoroutineDispatcher() {
+            @Volatile var restoring: Job? = null
+
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                val target = if (context[Job] === restoring) held else Dispatchers.Default
+                target.dispatch(context, block)
+            }
+        }
+        sourcesTest(driver = driver, dispatcher = dispatcher) {
+            val edition = askAboutSameTitleAfterKeepingApart()
+            val adding = CompletableDeferred<Unit>()
+            val commit = CompletableDeferred<Unit>()
+            beforeLibrary = {
+                adding.complete(Unit)
+                commit.await()
+            }
+            val lookup = CompletableDeferred<Job>()
+            held.onDispatch = { lookup.complete(checkNotNull(dispatcher.restoring)) }
+            val reads = AtomicInteger()
+            // Pause only the restore after reading the match and its collection, so Add can commit first.
+            driver.beforeReceipt = {
+                if (reads.incrementAndGet() == 2) {
+                    dispatcher.restoring = sources.privateField("opening") as Job
+                }
+            }
+            held.hold()
+            val restoring: Job
+            try {
+                sources.add(allowSameTitle = true)
+                withTimeout(20_000) { adding.await() }
+                sources.declineSameTitle()
+                restoring = withTimeout(20_000) { lookup.await() }
+                commit.complete(Unit)
+                browsing { it.opened?.added == true }
+            } finally {
+                commit.complete(Unit)
+                held.release()
+            }
+            withTimeout(20_000) { restoring.join() }
+            val shown = sources.state.value.browsing!!.opened!!
+            assertTrue(shown.added)
+            assertTrue(shown.matches.isEmpty())
+            assertTrue(shown.keepsApart)
+            assertNull(importedLink(edition))
+        }
+    }
+
+    @Test
+    fun decliningTheSameTitleAfterKeepingApartOffersTheMatchAgain() = sourcesTest {
+        val edition = askAboutSameTitleAfterKeepingApart()
+        sources.declineSameTitle()
+        val shown = browsing { it.opened?.asksSameTitle == false }.opened!!
+        assertFalse(shown.keepsApart)
+        assertEquals(edition, shown.matches.single().editionId)
+        assertNull(importedLink(edition))
     }
 
     @Test
