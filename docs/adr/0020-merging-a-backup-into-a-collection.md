@@ -33,7 +33,7 @@ A comparison is made and confirmed before anything is written. Other saves can h
 - Name a source of the file before the comparison only when a listed title of the file uses it. Give the number of the others.
 - A comparison belongs to one version of the listing. When the library changes, withhold it, the collections and every agreement at once, and compare again. The kinds of records chosen stay.
 - A change of the kinds of records ends the three agreements by number below, because their numbers can change with it. Show no numbers until the new ones are known. Until then accept no answer or single item either, since it would be one for the earlier kinds.
-- Reserve memory for each comparison beside the part that the decoded file holds, from the same budget. Release it when the comparison is refused, replaced or left. The first facts are gone before the next are read.
+- Reserve memory for each comparison from a share of its own, which the decoded file can't use. The decoded file reserves from the rest, so a large file never leaves a comparison without room. Release a comparison's memory when it is refused, replaced or left. The first facts are gone before the next are read.
 
 **Agreeing to what stays hidden**
 
@@ -90,8 +90,8 @@ The names of hidden titles and categories are never shown, so a person agrees to
 
 A change in an unrelated part of a compared title can refuse a whole merge, also when a chapter is replaced in a title that gets new chapters. The person then has to compare again.
 
-The decoded file and two comparisons are in memory during the write, and changes to how the library is organized wait for it. Neither the memory nor the time has been measured, so merging stays unavailable until limits exist.
+The decoded file and two comparisons are in memory during the write, and changes to how the library is organized wait for it. Both are measured on an emulator and on desktop in [Restore and merge capacity](../capacity/restore-and-merge.md), but not yet on a phone, so no build turns merging on.
 
-The part that a decoded file holds grows with the memory there is. On a small heap it can take all of it, and then every comparison is refused. The shares have to be measured before a build turns merging on.
+Because a merge has its own share, a library that can merge reads a smaller backup than one that only restores. On the smallest heap measured, the preview admits about 48,000 records instead of 67,000. That is still well past a 20,000 chapter library.
 
 A crash between the commit and its acknowledgement is safe only if recovery reads the receipt by the attempt's ID. The latest receipt doesn't prove that a certain attempt succeeded.
