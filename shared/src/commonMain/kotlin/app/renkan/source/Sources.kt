@@ -279,7 +279,16 @@ data class OpenedTitle(
     val keepsApart: Boolean = false,
 )
 
-/** The title a link is being set up for, and what the window that showed it agreed to. */
+/**
+ * The title a link is being set up for, and what the window that showed it agreed to.
+ *
+ * Leaving that window ends [agreement]: closing it or leaving the source. Opening another title leaves it
+ * too once the link was confirmed, or when it was chosen from a match on the title shown; a link the
+ * library started stays while the person looks for its title. The write checks [agreement] inside its
+ * transaction. A link left before
+ * that check is refused with fixed words and nothing is written. One left after it is written and read
+ * back, since a link handed to the database finishes.
+ */
 data class PendingSourceLink(
     val editionId: EditionId,
     val hiddenCategory: CategoryId?,

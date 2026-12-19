@@ -467,6 +467,10 @@ class SourceController(
             val browsing = mutableState.value.browsing ?: return
             // A link chosen from a match belongs to the title it was chosen on, so leaving it ends it.
             if (linkFromMatch) endVisit()
+            // Another title, or none, leaves the window the link was confirmed in, so a write that has
+            // not checked its agreement yet refuses it.
+            writingLink?.agreement?.end()
+            writingLink = null
             if (title == null && browsing.titleOnly) {
                 forget()
                 mutableState.update { it.copy(browsing = null) }
