@@ -4,6 +4,8 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.test.ComposeTimeoutException
+import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
@@ -185,6 +187,22 @@ class LinkedFilesScreenTest {
         }
     }
 
+    /** Waits as [ComposeUiTest.waitUntil] does, and on a timeout fails with what the library shows then. */
+    private fun ComposeUiTest.awaitDescribing(library: LibraryController, condition: (LibraryState) -> Boolean) {
+        try {
+            waitUntil(timeoutMillis = 10_000) { condition(library.state.value) }
+        } catch (timeout: ComposeTimeoutException) {
+            throw AssertionError("Timed out; ${library.state.value.described()}", timeout)
+        }
+    }
+
+    private fun LibraryState.described(): String =
+        "notice=$notice activity=$activity listingVersion=$listingVersion canStartAction=$canStartAction " +
+            "savingEditionChange=$savingEditionChange savingImport=$savingImport " +
+            editions.joinToString { edition ->
+                "${edition.seriesTitle}: " + edition.chapters.joinToString { "${it.title} revision=${it.revision} ${it.availability} bookmarked=${it.bookmarked}" }
+            }
+
     private suspend fun LibraryController.listed(): LibraryState =
         withTimeout(10_000) { state.first { it.loaded && it.categoriesCurrent && it.activity == null } }
 
@@ -237,9 +255,10 @@ class LinkedFilesScreenTest {
                 // A chapter of a title from a backup is linked from its own place.
                 onNodeWithContentDescription("More actions for Name of /m1 in Member title").performScrollTo().performClick()
                 onNodeWithText("Link a file…").performClick()
-                waitUntil(timeoutMillis = 10_000) { library.state.value.notice == "Linked 1 chapter." }
-                waitUntil(timeoutMillis = 10_000) {
-                    library.state.value.editions.single { it.seriesTitle == "Member title" }.chapters.first().revision != null
+                awaitDescribing(library) { it.activity == null && it.notice != null }
+                assertEquals("Linked 1 chapter.", library.state.value.notice, library.state.value.described())
+                awaitDescribing(library) { state ->
+                    state.editions.single { it.seriesTitle == "Member title" }.chapters.first().revision != null
                 }
 
                 // The chapter now has pages, so it is read rather than linked, and the other one still links.
