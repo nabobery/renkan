@@ -702,10 +702,10 @@ private fun EditionHeader(
                 Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
+        val canLink = !edition.fromSource && edition.removedAt == null && !edition.hasFile &&
+            edition.importedFrom?.canLinkToSource(edition.importedSource, sources) == true
         Menu("More actions for ${edition.label()}", edition) { edition, close ->
-            if (onLinkToSource != null && edition.importedFrom != null && !edition.fromSource && edition.removedAt == null &&
-                !edition.hasFile && canLinkToSource(edition.importedSource, sources)
-            ) {
+            if (onLinkToSource != null && canLink) {
                 DropdownMenuItem(
                     text = { Text("Link to its source") },
                     enabled = writable,

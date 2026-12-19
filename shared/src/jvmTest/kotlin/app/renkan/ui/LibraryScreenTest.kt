@@ -507,6 +507,38 @@ class LibraryScreenTest {
     private fun outsideLibrary() = LibraryState(loaded = true, categoriesCurrent = true, outside = OutsideCounts(visible = 1), listingVersion = 1)
 
     @Test
+    fun anOpenMenuWithdrawsTheLinkWhenAFileIsAttached() {
+        val source = SourceInstanceId("source")
+        val title = imported(source)
+        val library = libraryOf(title)
+        runComposeUiTest {
+            setContent {
+                RenkanTheme(darkTheme = false) {
+                    LibraryScreen(library, sources = mapOf(source to SourceStanding.Ready), onLinkToSource = { _, _ -> })
+                }
+            }
+            onNodeWithContentDescription("More actions for Backup title").performClick()
+            onNodeWithText("Link to its source").assertIsDisplayed()
+            library.state.value = library.state.value.copy(editions = listOf(title.copy(hasFile = true)))
+            onAllNodesWithText("Link to its source").assertCountEquals(0)
+        }
+    }
+
+    @Test
+    fun filesOnTheOtherDeviceOfferNoSourceLink() {
+        val library = libraryOf(imported(null).copy(importedFrom = ImportedOrigin("0", null)))
+        runComposeUiTest {
+            setContent {
+                RenkanTheme(darkTheme = false) {
+                    LibraryScreen(library, sources = mapOf(SourceInstanceId("source") to SourceStanding.Ready), onLinkToSource = { _, _ -> })
+                }
+            }
+            onNodeWithContentDescription("More actions for Backup title").performClick()
+            onAllNodesWithText("Link to its source").assertCountEquals(0)
+        }
+    }
+
+    @Test
     fun aTitleWithAFileOffersNoLink() {
         val source = SourceInstanceId("source")
         // A file on the edition or on one of its chapters would be lost by a link.

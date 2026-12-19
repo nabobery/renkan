@@ -89,11 +89,10 @@ class LinkSourceScreenTest {
     }
 
     /** An imported title outside the library, in the given collection, with the chapters [keys]. */
-    private suspend fun seed(path: String, keys: List<String> = listOf("/o1")): EditionId {
-        // Its source key is the decimal text of a configured source's ID, as a link needs.
+    private suspend fun seed(path: String, keys: List<String> = listOf("/o1"), source: String = SourceLinkFixture.id.value.toString()): EditionId {
         val title = ImportFixture.title(
             "/outside",
-            source = SourceLinkFixture.id.value.toString(),
+            source = source,
             added = false,
             chapters = keys.map { ImportFixture.chapter(it) },
         ).copy(shownTitle = "Outside title")
@@ -155,6 +154,25 @@ class LinkSourceScreenTest {
                 // The visit starts with the title the window showed, and the category it revealed.
                 assertNotNull(asked)
                 assertEquals(null, category)
+            }
+        }
+    }
+
+    @Test
+    fun outsideDoesNotOfferASourceForFilesOnTheOtherDevice() = libraryTest { path ->
+        seed(path, source = "0")
+        withController(path) { library ->
+            val listed = library.listed()
+            runComposeUiTest {
+                setContent {
+                    RenkanTheme(darkTheme = false) {
+                        OutsideDialog(listed, library, onLinkToSource = { _, _ -> }, standings = mapOf(SourceInstanceId("s") to SourceStanding.Ready)) {}
+                    }
+                }
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Outside title").fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithText("Outside title").performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Name of /o1", substring = true).fetchSemanticsNodes().isNotEmpty() }
+                onAllNodesWithText("Link to its source").assertCountEquals(0)
             }
         }
     }

@@ -30,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.renkan.backup.DEVICE_FILES
+import app.renkan.backup.LOCAL_FILES
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
@@ -47,7 +48,7 @@ import kotlinx.coroutines.ensureActive
 /** Where a title from a backup came from, and whether a file or a source it was [linked] to gives it pages. */
 @Composable
 internal fun ImportedHeader(origin: ImportedOrigin, linked: Boolean) {
-    val source = if (origin.sourceKey == "0") DEVICE_FILES else origin.label ?: "Source ${origin.sourceKey}"
+    val source = if (origin.sourceKey == LOCAL_FILES) DEVICE_FILES else origin.label ?: "Source ${origin.sourceKey}"
     Text("From a backup · $source", style = MaterialTheme.typography.bodyMedium)
     Text(
         if (linked) "Linked · The other app's claims stay on its chapters." else "Not connected · This backup contains no pages.",
@@ -60,8 +61,12 @@ internal fun ImportedHeader(origin: ImportedOrigin, linked: Boolean) {
  * must be able to answer, and a collection that follows none yet needs any source that can, since the
  * person picks it.
  */
-internal fun canLinkToSource(follows: SourceInstanceId?, standings: Map<SourceInstanceId, SourceStanding>): Boolean =
-    if (follows == null) standings.values.any { it == SourceStanding.Ready } else standings[follows] == SourceStanding.Ready
+internal fun ImportedOrigin.canLinkToSource(follows: SourceInstanceId?, standings: Map<SourceInstanceId, SourceStanding>): Boolean =
+    when {
+        sourceKey == LOCAL_FILES -> false
+        follows == null -> SourceStanding.Ready in standings.values
+        else -> standings[follows] == SourceStanding.Ready
+    }
 
 /**
  * How a chapter of a title from a backup is linked, as the window or listing that showed it saw it:
@@ -169,7 +174,7 @@ internal fun OutsideDialog(
                                     enabled = state.writable && state.canStartAction,
                                 ) { Text("Add to library") }
                                 if (onLinkToSource != null && !details.title.linked && !details.title.hasFile &&
-                                    canLinkToSource(details.title.follows, standings)
+                                    details.title.origin.canLinkToSource(details.title.follows, standings)
                                 ) {
                                     TextButton(
                                         onClick = { onLinkToSource(chosen, category) },
