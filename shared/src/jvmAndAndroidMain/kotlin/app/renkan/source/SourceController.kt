@@ -1048,7 +1048,7 @@ class SourceController(
             writingLink = null
             linkVisit = null
             linkFromMatch = false
-            requested = null
+            if (current != null || writing != null) requested = null
             mutableState.update { it.copy(link = null, choosingLinkSource = false) }
             showTitle { it.copy(link = null, linkRefusal = null) }
             current to writing

@@ -1866,6 +1866,27 @@ class SourceControllerTest {
     }
 
     @Test
+    fun anotherSourcesAccountChangePreservesTheRequestedChapter() {
+        Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { dispatcher ->
+            sourcesTest(dispatcher = dispatcher) {
+                val other = setUp(1)
+                val imported = openMatch()
+                sources.read("/b/2")
+                gateway.changeSecret(other.id, "another")
+                withContext(dispatcher) { Unit }
+                sources.keepApart()
+                assertTrue(awaitOpening().keepsApart)
+                val chapter = assertNotNull(library.reader.value).chapterId
+                library.openDatabase().read { reader ->
+                    val stored = assertNotNull(reader.remote.remoteEditionOf(chapter))
+                    assertTrue(stored != imported)
+                    assertEquals("/b/2", reader.remote.remoteChapters(stored).single { it.chapterId == chapter }.key)
+                }
+            }
+        }
+    }
+
+    @Test
     fun aRetryWithNoMatchesResumesTheRequestedRead() {
         val driver = RestoreDriver()
         sourcesTest(driver = driver) {
