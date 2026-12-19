@@ -126,6 +126,22 @@ internal open class SqlRemoteLibraryReader(private val connection: SQLiteConnect
 
     protected fun stale(message: String): Nothing = throw LibraryStaleStateException(message)
 
+    /**
+     * Whether [editionId] shows in the listing that reveals [hiddenCategory]: the members of that live
+     * hidden category with one, and the editions outside every hidden category without one.
+     */
+    internal fun showsInListing(editionId: EditionId, hiddenCategory: CategoryId?): Boolean = if (hiddenCategory == null) {
+        list("SELECT 1 FROM edition e WHERE e.id = ? AND NOT $HIDDEN", editionId.value) { true }.isNotEmpty()
+    } else {
+        list(
+            """
+            SELECT 1 FROM edition e JOIN edition_category m ON m.edition_id = e.id JOIN category k ON k.id = m.category_id
+            WHERE e.id = ? AND k.hidden = 1 AND k.id = ?
+            """,
+            editionId.value, hiddenCategory.value,
+        ) { true }.isNotEmpty()
+    }
+
     private fun SQLiteStatement.toSource() = SourceInstance(
         id = SourceInstanceId(getText(0)),
         configuration = SourceConfiguration(
@@ -357,6 +373,8 @@ internal class SqlRemoteLibraryWriter(
         if (stated == null || stated != source.configuration.sourceId) notEligible()
         val removed = removedOf(link.editionId) ?: notEligible()
         if (removed) notEligible()
+        // A title outside the library changes only while the hidden category that shows it is revealed.
+        if (!showsInListing(link.editionId, link.hiddenCategory)) notEligible()
         if (remoteEdition(link.editionId) != null) stale("The title has a source already.")
         if (editionHasAFile(link.editionId)) notEligible()
         val collectionSource = imports().collectionSource(link.collection)

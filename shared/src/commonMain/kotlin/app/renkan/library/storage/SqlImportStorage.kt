@@ -197,6 +197,8 @@ internal open class SqlImportReader(private val connection: SQLiteConnection, pr
                 AND NOT EXISTS (SELECT 1 FROM edition_category x JOIN category k ON k.id = x.category_id
                     WHERE x.edition_id = e.id AND k.hidden = 1)
                 AND NOT EXISTS (SELECT 1 FROM remote_edition o WHERE o.source_instance_id = ? AND o.series_key = i.series_key)
+                AND NOT EXISTS (SELECT 1 FROM local_file_binding b WHERE b.edition_id = e.id
+                    OR EXISTS (SELECT 1 FROM chapter g WHERE g.id = b.chapter_id AND g.edition_id = e.id))
                 AND (NOT EXISTS (SELECT 1 FROM imported_edition x JOIN remote_edition y ON y.edition_id = x.edition_id
                         WHERE x.collection_id = i.collection_id)
                     OR EXISTS (SELECT 1 FROM imported_edition x JOIN remote_edition y ON y.edition_id = x.edition_id

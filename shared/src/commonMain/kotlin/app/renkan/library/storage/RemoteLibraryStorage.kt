@@ -244,14 +244,15 @@ interface RemoteLibraryWriter : RemoteLibraryReader {
      * history, and chapters it doesn't name get no record of the source.
      *
      * Every fact is checked again in this write: the ticket, the collection and its format, the source
-     * ID text, the removal, that the title has neither a file nor a source, the source its collection
-     * follows, the exact series key, an exact chapter key when the title has chapters, and that no
-     * edition of this source holds the series key under any edition key.
+     * ID text, the removal, that it shows in the listing that reveals
+     * [SourceLinkWrite.hiddenCategory], that the title has neither a file nor a source, the source its
+     * collection follows, the exact series key, an exact chapter key when the title has chapters, and
+     * that no edition of this source holds the series key under any edition key.
      *
      * @throws LibraryStaleStateException when the ticket has ended, the listing is of another title,
      *   or the title has a source already.
      * @throws SourceLinkNotEligibleException when the collection's format, the title's source ID, its
-     *   removal, its file or its collection's source refuse it.
+     *   removal, the listing that shows it, its file or its collection's source refuse it.
      * @throws SourceLinkNoOverlapException when the title has chapters and the listing names none.
      * @throws SourceLinkOwnedException when an edition of this source already has the series key.
      */
