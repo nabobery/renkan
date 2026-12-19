@@ -309,6 +309,13 @@ data class EditionRecord(
  */
 data class CategoryRecord(val id: CategoryId, val name: String, val hidden: Boolean)
 
+/**
+ * Which group of a title linked to a source a chapter belongs to, in the order the library lists them:
+ * the source lists it now and it opens; the source listed it before and no longer does, so it stays
+ * closed until it is listed again; or only the backup has it, so nothing can ask a source about it.
+ */
+enum class ChapterGroup { Listed, NoLongerListed, FromImportOnly }
+
 /** The last time the person read [chapterId] in a reading session. */
 data class ReadingHistoryEntry(val chapterId: ChapterId, val readAt: Instant)
 

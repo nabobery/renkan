@@ -7,6 +7,7 @@ import app.renkan.backup.ValidatedSearch
 import app.renkan.backup.hasFreshContent
 import app.renkan.backup.safeName
 import app.renkan.backup.searchTupleOrder
+import app.renkan.catalog.SourceId
 import kotlin.time.Instant
 
 /**
@@ -144,6 +145,67 @@ internal open class SqlImportReader(private val connection: SQLiteConnection, pr
     }
 
     override fun chapters(editionId: EditionId): List<ImportedChapter> = importedChapters("i.edition_id = ? ORDER BY i.position", editionId.value)
+
+    override fun importedLink(editionId: EditionId): SourceLink? = list(
+        """
+        SELECT m.source_instance_id, i.collection_id, m.series_key, m.edition_key
+        FROM imported_edition i JOIN remote_edition m ON m.edition_id = i.edition_id
+        WHERE i.edition_id = ?
+        """,
+        editionId.value,
+    ) {
+        SourceLink(editionId, SourceInstanceId(it.getText(0)), ImportCollectionId(it.getText(1)), it.getText(2), it.textOrNull(3))
+    }.singleOrNull()
+
+    override fun collectionSource(collection: ImportCollectionId): SourceInstanceId? {
+        val found = list(
+            """
+            SELECT DISTINCT m.source_instance_id FROM imported_edition i JOIN remote_edition m ON m.edition_id = i.edition_id
+            WHERE i.collection_id = ? LIMIT 2
+            """,
+            collection.value,
+        ) { SourceInstanceId(it.getText(0)) }
+        if (found.size > 1) throw LibraryStaleStateException("The titles of the collection follow different sources.")
+        return found.singleOrNull()
+    }
+
+    override fun seriesMatches(source: SourceInstanceId, seriesKey: String): List<ImportedSeriesMatch> {
+        // The text the import stored has to be the one this ID writes, so it is compared as text.
+        val sourceId = list("SELECT source_id FROM source_instance WHERE id = ?", source.value) { SourceId(it.getLong(0)) }.singleOrNull()
+            ?: return emptyList()
+        return list(
+            """
+            WITH firsts AS (
+                SELECT r.collection_id AS collection_id, min(o.sequence) AS sequence
+                FROM import_receipt r JOIN import_commit o ON o.attempt_id = r.attempt_id GROUP BY r.collection_id
+            ), numbered AS (
+                SELECT a.collection_id,
+                    (SELECT count(*) FROM firsts b WHERE b.sequence < a.sequence) + 1 AS number
+                FROM firsts a
+            ), first_day AS (
+                SELECT r.collection_id AS collection_id, r.applied_at AS applied_at
+                FROM import_receipt r JOIN import_commit o ON o.attempt_id = r.attempt_id
+                JOIN firsts f ON f.collection_id = r.collection_id AND f.sequence = o.sequence
+            )
+            SELECT i.edition_id, i.collection_id, n.number, d.applied_at
+            FROM imported_edition i
+            JOIN import_collection c ON c.id = i.collection_id AND c.format = ?
+            JOIN edition e ON e.id = i.edition_id AND e.removed_at IS NULL
+            JOIN numbered n ON n.collection_id = i.collection_id
+            JOIN first_day d ON d.collection_id = i.collection_id
+            WHERE i.series_key = ? AND i.source_key = ?
+                AND NOT EXISTS (SELECT 1 FROM edition_category x JOIN category k ON k.id = x.category_id
+                    WHERE x.edition_id = e.id AND k.hidden = 1)
+                AND NOT EXISTS (SELECT 1 FROM remote_edition o WHERE o.source_instance_id = ? AND o.series_key = i.series_key)
+                AND (NOT EXISTS (SELECT 1 FROM imported_edition x JOIN remote_edition y ON y.edition_id = x.edition_id
+                        WHERE x.collection_id = i.collection_id)
+                    OR EXISTS (SELECT 1 FROM imported_edition x JOIN remote_edition y ON y.edition_id = x.edition_id
+                        WHERE x.collection_id = i.collection_id AND y.source_instance_id = ?))
+            ORDER BY n.number
+            """,
+            ImportFormat.Android.code, seriesKey, sourceId.toString(), source.value, source.value,
+        ) { ImportedSeriesMatch(EditionId(it.getText(0)), ImportCollectionId(it.getText(1)), it.getLong(2).toInt(), Instant.fromEpochMilliseconds(it.getLong(3))) }
+    }
 
     protected fun importedChapters(condition: String, argument: String): List<ImportedChapter> =
         list(

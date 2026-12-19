@@ -25,6 +25,10 @@ internal class ListedChapter(
     val bookmark: Boolean,
     val claim: ImportedReadingFacts?,
     val readAt: Instant?,
+    /** Which group of a title linked to a source this is, or null for a title that is not linked. */
+    val group: ChapterGroup? = null,
+    /** Whether the chapter came from a backup; a chapter the source added to a linked title did not. */
+    val imported: Boolean = true,
 )
 
 internal class OutsideDetails(val title: OutsideTitle, val chapters: ListingPage<ListedChapter>)
@@ -179,6 +183,51 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
         )
     }
 
+    /**
+     * The chapters of [editionId], a title linked to a source, in the one order the library lists and
+     * reads them in: the chapters the source lists now in its order, then the ones it listed before by
+     * their last place and the order they were stored, then the ones only the backup has in the order
+     * it gave them.
+     */
+    internal fun linkedChapters(id: EditionId, page: Int? = null): List<ListedChapter> = list(
+        """
+        SELECT c.id, coalesce(i.name, r.name), c.number, c.translation, ifnull(p.generation, 0), b.chapter_id,
+            i.generation, i.read, i.last_page, i.read_at,
+            i.chapter_id IS NOT NULL, r.chapter_id IS NOT NULL, r.listed, r.position
+        FROM chapter c
+        LEFT JOIN imported_chapter i ON i.chapter_id = c.id
+        LEFT JOIN remote_chapter r ON r.chapter_id = c.id
+        LEFT JOIN reading_progress p ON p.chapter_id = c.id
+        LEFT JOIN chapter_bookmark b ON b.chapter_id = c.id
+        WHERE c.edition_id = ?
+        ORDER BY
+            CASE WHEN r.listed = 1 THEN 0 WHEN r.chapter_id IS NOT NULL THEN 1 ELSE 2 END,
+            CASE WHEN r.listed = 1 THEN r.position END,
+            CASE WHEN r.listed = 0 THEN r.position END,
+            CASE WHEN r.listed = 0 THEN r.rowid END,
+            CASE WHEN r.chapter_id IS NULL THEN i.position END
+        LIMIT ? OFFSET ?
+        """,
+        id.value, if (page == null) -1 else PAGE_SIZE + 1, offset(page ?: 0),
+    ) { row ->
+        val generation = row.getLong(4)
+        val facts = ImportedReadingFacts(
+            isRead = if (row.isNull(7)) null else row.getLong(7) == 1L,
+            lastPage = if (row.isNull(8)) null else row.getLong(8),
+        )
+        val listed = if (row.isNull(12)) null else row.getLong(12) == 1L
+        ListedChapter(
+            ChapterId(row.getText(0)), row.textOrNull(1), row.textOrNull(2), row.textOrNull(3), generation, !row.isNull(5),
+            facts.takeIf { it.isClaim && generation == row.getLong(6) }, row.time(9),
+            group = when {
+                listed == true -> ChapterGroup.Listed
+                row.getLong(11) == 1L -> ChapterGroup.NoLongerListed
+                else -> ChapterGroup.FromImportOnly
+            },
+            imported = row.getLong(10) == 1L,
+        )
+    }
+
     internal fun history(limit: Int, includeHidden: Boolean): List<ListedHistory> {
         val visible = if (includeHidden) "1" else "NOT $HIDDEN"
         return list(
@@ -198,7 +247,7 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
                 CASE WHEN i.chapter_id IS NOT NULL AND NOT EXISTS (
                     SELECT 1 FROM manifest_revision m WHERE m.chapter_id = c.id
                 ) THEN 1 ELSE 0 END,
-                CASE WHEN i.chapter_id IS NOT NULL THEN 1 ELSE 0 END
+                CASE WHEN EXISTS (SELECT 1 FROM imported_edition x WHERE x.edition_id = e.id) THEN 1 ELSE 0 END
             FROM recent h JOIN chapter c ON c.id = h.chapter_id JOIN edition e ON e.id = c.edition_id
             JOIN series s ON s.id = e.series_id LEFT JOIN remote_chapter r ON r.chapter_id = c.id
             LEFT JOIN imported_chapter i ON i.chapter_id = c.id LEFT JOIN local_file_binding b ON b.chapter_id = c.id

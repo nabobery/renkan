@@ -283,7 +283,44 @@ interface ImportReader {
 
     /** The imported chapters of [editionId] in reading order. */
     fun chapters(editionId: EditionId): List<ImportedChapter>
+
+    /**
+     * The link [editionId] has to a configured source, or null when it has none. A link is a title
+     * from a backup and a remote edition of one ID, so nothing else can stand for one.
+     */
+    fun importedLink(editionId: EditionId): SourceLink?
+
+    /**
+     * The source that the titles of [collection] are linked to, or null while none of them is. The
+     * first link of a collection picks it, and every later one uses the same.
+     *
+     * @throws LibraryStaleStateException when two titles of the collection are linked to different
+     *   sources, which only rows stored outside the library can do.
+     */
+    fun collectionSource(collection: ImportCollectionId): SourceInstanceId?
+
+    /**
+     * The imported titles that Read or Add would find before storing a new edition of [seriesKey]
+     * from [source]: in the Android format, whose source key is the exact decimal text of the source's
+     * ID, whose series key is exactly [seriesKey], that show now and were not removed, and whose
+     * collection follows no source yet or follows [source]. While an edition of [source] already
+     * holds the series key, a link would be refused, so nothing is returned then. A title that is
+     * hidden, removed or in a collection that follows another source is left out and named nowhere.
+     */
+    fun seriesMatches(source: SourceInstanceId, seriesKey: String): List<ImportedSeriesMatch>
 }
+
+/**
+ * An imported title Read or Add may offer to link, at most one for each collection.
+ * [collectionNumber] and [firstImported] are how collections are told apart: the number follows the
+ * order of the collections' first imports.
+ */
+data class ImportedSeriesMatch(
+    val editionId: EditionId,
+    val collection: ImportCollectionId,
+    val collectionNumber: Int,
+    val firstImported: Instant,
+)
 
 interface ImportWriter : ImportReader {
     /**

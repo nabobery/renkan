@@ -249,7 +249,7 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
         override fun <T> run(write: () -> T): T = poisonOnFailure(write)
     }
 
-    override val remote: SqlRemoteLibraryWriter = SqlRemoteLibraryWriter(connection, ::requireActive, guard)
+    override val remote: SqlRemoteLibraryWriter = SqlRemoteLibraryWriter(connection, ::requireActive, guard, imports = { imports })
 
     override val imports: ImportWriter = SqlImportWriter(connection, ::requireActive, guard, library = this)
 

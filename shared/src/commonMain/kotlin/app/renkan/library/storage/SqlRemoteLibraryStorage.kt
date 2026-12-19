@@ -168,8 +168,13 @@ internal interface WriteGuard {
     fun <T> run(write: () -> T): T
 }
 
-internal class SqlRemoteLibraryWriter(connection: SQLiteConnection, requireActive: () -> Unit, private val guard: WriteGuard) :
-    SqlRemoteLibraryReader(connection, requireActive), RemoteLibraryWriter {
+internal class SqlRemoteLibraryWriter(
+    connection: SQLiteConnection,
+    requireActive: () -> Unit,
+    private val guard: WriteGuard,
+    /** What was imported, so a title from a backup is linked by the facts the library holds for it. */
+    private val imports: () -> ImportReader,
+) : SqlRemoteLibraryReader(connection, requireActive), RemoteLibraryWriter {
 
     /**
      * Ends the requests of every source whose repository is gone or whose usable extension differs
@@ -340,6 +345,38 @@ internal class SqlRemoteLibraryWriter(connection: SQLiteConnection, requireActiv
         storedEdition(ticket.sourceId, edition)?.id ?: create(ticket.sourceId, edition, added = false, at).second
     }
 
+    override fun linkImportedEdition(link: SourceLinkWrite): SourceLink = guard.run {
+        val listing = link.listing.snapshot()
+        requireCurrent(link.ticket)
+        val imported = imports().title(link.editionId) ?: notEligible()
+        if (imported.collection != link.collection) notEligible()
+        if (importFormatOf(imported.collection) != ImportFormat.Android) notEligible()
+        val source = requireSource(link.ticket.sourceId)
+        // The key the backup holds is compared as text, so another spelling of one ID names no source.
+        val stated = SourceId.parse(imported.facts.sourceKey)
+        if (stated == null || stated != source.configuration.sourceId) notEligible()
+        val removed = removedOf(link.editionId) ?: notEligible()
+        if (removed) notEligible()
+        if (remoteEdition(link.editionId) != null) stale("The title has a source already.")
+        if (editionHasAFile(link.editionId)) notEligible()
+        val collectionSource = imports().collectionSource(link.collection)
+        if (collectionSource != null && collectionSource != link.ticket.sourceId) notEligible()
+        if (listing.seriesKey != imported.facts.seriesKey) stale("The listing is of another title.")
+        if (ownedBy(link.ticket.sourceId, listing.seriesKey, except = link.editionId)) throw SourceLinkOwnedException()
+        val importedKeys = imports().chapters(link.editionId).mapTo(HashSet()) { it.facts.key }
+        if (importedKeys.isNotEmpty() && listing.chapters.none { it.key in importedKeys }) throw SourceLinkNoOverlapException()
+        execute(
+            """
+            INSERT INTO remote_edition (edition_id, source_instance_id, series_key, edition_key, refreshed_at, added)
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            link.editionId.value, link.ticket.sourceId.value, listing.seriesKey, listing.editionKey, link.at.toEpochMilliseconds(),
+            if (imported.added) 1 else 0,
+        )
+        store(link.editionId, listing, link.at)
+        checkNotNull(imports().importedLink(link.editionId)) { "The library lost the link it stored." }
+    }
+
     override fun beginRefresh(editionId: EditionId): EditionRefreshTicket = guard.run {
         val edition = edition(editionId)
         if (edition == null || !edition.added || edition.removed) stale("The edition is not in the library.")
@@ -414,33 +451,52 @@ internal class SqlRemoteLibraryWriter(connection: SQLiteConnection, requireActiv
 
     /** Stores what [listing] says about [editionId], keeping every identity, and ends its earlier refreshes. */
     private fun store(editionId: EditionId, listing: RemoteEditionListing, at: Instant) {
-        execute(
-            "UPDATE series SET title = ? WHERE id = (SELECT series_id FROM edition WHERE id = ?)",
-            listing.seriesTitle, editionId.value,
-        )
-        execute("UPDATE edition SET name = ? WHERE id = ?", listing.editionName, editionId.value)
-        execute("UPDATE remote_edition SET request = request + 1, refreshed_at = ? WHERE edition_id = ?", at.toEpochMilliseconds(), editionId.value)
+        val imported = hasImportedOrigin(editionId)
+        // A title from a backup keeps the name the file gave it, and so does the series it belongs to.
+        if (!seriesCameFromABackup(editionId)) {
+            execute("UPDATE series SET title = ? WHERE id = (SELECT series_id FROM edition WHERE id = ?)", listing.seriesTitle, editionId.value)
+        }
+        if (!imported) execute("UPDATE edition SET name = ? WHERE id = ?", listing.editionName, editionId.value)
         val known = remoteChapters(editionId).associate { it.key to it.chapterId }
+        val fromBackup = if (imported) importedChapterKeys(editionId) else emptyMap()
+        // A key another chapter of this edition already holds is a contradiction, not a rename of one chapter.
+        fromBackup.forEach { (key, chapterId) -> if (known[key] != null && known[key] != chapterId) throw LinkedChapterKeyException() }
+        execute("UPDATE remote_edition SET request = request + 1, refreshed_at = ? WHERE edition_id = ?", at.toEpochMilliseconds(), editionId.value)
         // Positions are unique among listed chapters, so all leave the order before any takes a new place.
         execute("UPDATE remote_chapter SET listed = 0 WHERE edition_id = ?", editionId.value)
         listing.chapters.forEachIndexed { position, chapter ->
-            val chapterId = known[chapter.key]?.value ?: newId()
-            if (chapter.key in known) {
-                execute("UPDATE chapter SET number = ?, translation = ? WHERE id = ?", chapter.number, chapter.translation, chapterId)
-                execute("UPDATE remote_chapter SET name = ?, position = ?, listed = 1 WHERE chapter_id = ?", chapter.name, position, chapterId)
-                execute("DELETE FROM remote_chapter_group WHERE chapter_id = ?", chapterId)
-            } else {
-                execute(
-                    "INSERT INTO chapter (id, edition_id, number, translation) VALUES (?, ?, ?, ?)",
-                    chapterId, editionId.value, chapter.number, chapter.translation,
-                )
-                execute(
-                    "INSERT INTO remote_chapter (chapter_id, edition_id, chapter_key, name, position, listed) VALUES (?, ?, ?, ?, ?, 1)",
-                    chapterId, editionId.value, chapter.key, chapter.name, position,
-                )
+            val listed = known[chapter.key]
+            val reused = listed ?: fromBackup[chapter.key]
+            val chapterId = when {
+                listed != null -> {
+                    // What the backup said about a chapter it has stays as it was.
+                    if (fromBackup[chapter.key] == null) {
+                        execute("UPDATE chapter SET number = ?, translation = ? WHERE id = ?", chapter.number, chapter.translation, listed.value)
+                    }
+                    execute("UPDATE remote_chapter SET name = ?, position = ?, listed = 1 WHERE chapter_id = ?", chapter.name, position, listed.value)
+                    execute("DELETE FROM remote_chapter_group WHERE chapter_id = ?", listed.value)
+                    listed
+                }
+                // The source lists a chapter the backup has, for the first time: it keeps its ID and its facts.
+                reused != null -> {
+                    execute(
+                        "INSERT INTO remote_chapter (chapter_id, edition_id, chapter_key, name, position, listed) VALUES (?, ?, ?, ?, ?, 1)",
+                        reused.value, editionId.value, chapter.key, chapter.name, position,
+                    )
+                    reused
+                }
+                else -> {
+                    val created = ChapterId(newId())
+                    execute("INSERT INTO chapter (id, edition_id, number, translation) VALUES (?, ?, ?, ?)", created.value, editionId.value, chapter.number, chapter.translation)
+                    execute(
+                        "INSERT INTO remote_chapter (chapter_id, edition_id, chapter_key, name, position, listed) VALUES (?, ?, ?, ?, ?, 1)",
+                        created.value, editionId.value, chapter.key, chapter.name, position,
+                    )
+                    created
+                }
             }
             chapter.groups.forEachIndexed { index, group ->
-                execute("INSERT INTO remote_chapter_group (chapter_id, position, name) VALUES (?, ?, ?)", chapterId, index, group)
+                execute("INSERT INTO remote_chapter_group (chapter_id, position, name) VALUES (?, ?, ?)", chapterId.value, index, group)
             }
         }
     }
@@ -527,6 +583,51 @@ internal class SqlRemoteLibraryWriter(connection: SQLiteConnection, requireActiv
         val owner = remoteEditionOf(chapterId)?.let(::remoteEdition)?.sourceId
         if (owner != ticket.sourceId) stale("The chapter is not from this source.")
     }
+
+    /** Whether [editionId] is out of the library, or null when the library has no such edition. */
+    private fun removedOf(editionId: EditionId): Boolean? =
+        list("SELECT removed_at IS NOT NULL FROM edition WHERE id = ?", editionId.value) { it.getLong(0) == 1L }.singleOrNull()
+
+    /** Whether [editionId] came from a backup, whose names and chapters the library keeps apart. */
+    private fun hasImportedOrigin(editionId: EditionId): Boolean =
+        list("SELECT 1 FROM imported_edition WHERE edition_id = ?", editionId.value) { true }.isNotEmpty()
+
+    /** Whether the series of [editionId] has a title from a backup among its editions. */
+    private fun seriesCameFromABackup(editionId: EditionId): Boolean = list(
+        """
+        SELECT 1 FROM imported_edition i JOIN edition e ON e.id = i.edition_id
+        WHERE e.series_id = (SELECT series_id FROM edition WHERE id = ?) LIMIT 1
+        """,
+        editionId.value,
+    ) { true }.isNotEmpty()
+
+    /** The chapter keys [editionId] has from a backup, by the ID of each chapter. */
+    private fun importedChapterKeys(editionId: EditionId): Map<String, ChapterId> =
+        list("SELECT chapter_key, chapter_id FROM imported_chapter WHERE edition_id = ?", editionId.value) {
+            it.getText(0) to ChapterId(it.getText(1))
+        }.toMap()
+
+    /** The format the collection of an import is written in, or null when the library has no such collection. */
+    private fun importFormatOf(collection: ImportCollectionId): ImportFormat? =
+        list("SELECT format FROM import_collection WHERE id = ?", collection.value) { it.getText(0) }.singleOrNull()
+            ?.let { code -> ImportFormat.entries.singleOrNull { it.code == code } }
+
+    /** Whether any file or folder on this device is bound to [editionId] or to one of its chapters. */
+    private fun editionHasAFile(editionId: EditionId): Boolean = list(
+        """
+        SELECT 1 FROM local_file_binding b
+        WHERE b.edition_id = ? OR EXISTS (SELECT 1 FROM chapter c WHERE c.id = b.chapter_id AND c.edition_id = ?) LIMIT 1
+        """,
+        editionId.value, editionId.value,
+    ) { true }.isNotEmpty()
+
+    /** Whether an edition of [source] other than [except] holds [seriesKey], under any edition key. */
+    private fun ownedBy(source: SourceInstanceId, seriesKey: String, except: EditionId): Boolean = list(
+        "SELECT 1 FROM remote_edition WHERE source_instance_id = ? AND series_key = ? AND edition_id <> ? LIMIT 1",
+        source.value, seriesKey, except.value,
+    ) { true }.isNotEmpty()
+
+    private fun notEligible(): Nothing = throw SourceLinkNotEligibleException()
 
     private fun requireSource(id: SourceInstanceId): SourceInstance = source(id) ?: stale("There is no source $id.")
 

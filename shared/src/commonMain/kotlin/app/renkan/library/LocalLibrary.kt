@@ -1,6 +1,7 @@
 package app.renkan.library
 
 import app.renkan.library.storage.CategoryImpact
+import app.renkan.library.storage.ChapterGroup
 import app.renkan.library.storage.ImportedOrigin
 import app.renkan.library.storage.ListingPage
 import app.renkan.library.storage.OutsideCounts
@@ -224,15 +225,30 @@ data class LibraryState(
     /** Whether adding, [LocalLibrary.rescan] or [LocalLibrary.relink] can start now. Asked for otherwise, they are ignored. */
     val canStartAction: Boolean get() = writable && activity == null && !savingEditionChange && !savingImport
 
-    /** The chapter after [chapterId] in its edition when [forward], or the one before it, or null when there is none or it cannot be opened. */
+    /**
+     * The chapter after [chapterId] in its edition when [forward], or the one before it, or null when
+     * there is none or it cannot be opened. A title linked to a source lists chapters that cannot open,
+     * and moving on skips them.
+     */
     fun adjacentChapter(chapterId: ChapterId, forward: Boolean): LibraryChapter? {
         val edition = editionOf(chapterId) ?: return null
         val index = edition.chapters.indexOfFirst { it.id == chapterId }
-        return edition.chapters.getOrNull(if (forward) index + 1 else index - 1)?.takeIf { canOpen(edition, it) }
+        val onwards = if (forward) edition.chapters.drop(index + 1) else edition.chapters.take(index).asReversed()
+        val next = onwards.firstOrNull() ?: return null
+        // Every other edition stops at the chapter that follows; a linked one skips the ones that cannot open.
+        if (next.group == null) return next.takeIf { canOpen(edition, it) }
+        return onwards.firstOrNull { canOpen(edition, it) }
     }
 
-    /** Whether [chapter] of [edition] has known pages, or a source that can be asked for them. */
-    fun canOpen(edition: LibraryEdition, chapter: LibraryChapter): Boolean = chapter.revision != null || (readsSources && edition.fromSource)
+    /**
+     * Whether [chapter] of [edition] has known pages, or a source that can be asked for them. A chapter
+     * its source no longer lists and one only the backup has cannot open, since images from a source are
+     * not kept (ADR 0012), so a stored page count alone doesn't let either of them open.
+     */
+    fun canOpen(edition: LibraryEdition, chapter: LibraryChapter): Boolean = when (chapter.group) {
+        ChapterGroup.NoLongerListed, ChapterGroup.FromImportOnly -> false
+        else -> chapter.revision != null || (readsSources && edition.fromSource)
+    }
 
     /** The edition of [chapterId] in [editions] or [unlisted], or null for another one. */
     fun editionOf(chapterId: ChapterId): LibraryEdition? =
@@ -246,8 +262,10 @@ data class LibraryState(
 
 /**
  * [categories] are those the edition belongs to. [removedAt] is set for an edition in
- * [LibraryState.removed]. [chapters] are in the order they are read in. [sourceName] is the source
- * it was added from. A disconnected edition has only [importedFrom], which grants no access.
+ * [LibraryState.removed]. [chapters] are in the order they are read in, in three groups for a title
+ * linked to a source: those it lists now, those it listed before, and those only the backup has.
+ * [sourceName] is the source it was added from. A disconnected edition has only [importedFrom],
+ * which grants no access.
  */
 data class LibraryEdition(
     val id: EditionId,
@@ -289,7 +307,10 @@ data class LibraryChapter(
     val claim: ImportedReadingFacts? = null,
     val importedDate: Instant? = null,
     val imported: Boolean = false,
+    /** Which group of a linked title's chapters this is, or null for a chapter of an edition that is not linked to a source. */
+    val group: ChapterGroup? = null,
 )
+
 
 data class LibraryCategory(val id: CategoryId, val name: String, val hidden: Boolean)
 
