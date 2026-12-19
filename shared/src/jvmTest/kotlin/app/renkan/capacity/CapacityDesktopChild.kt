@@ -18,9 +18,8 @@ object CapacityDesktopChild {
     private const val SEED = 20_240_101L
 
     /**
-     * Runs [args] `0`, `scenario:Shape:chapters`, as repetition `1` in a JVM whose heap class is `2` MiB, with
-     * `3` MiB of allowance for a measured merge, which the default stands in for when it is left out. With `4`
-     * true, the library it makes is kept for a cold open of its own process; `5` is the library such a run reads.
+     * Runs [args] `0`, `scenario:Shape:chapters`, as repetition `1` in a JVM whose heap class is `2` MiB. With
+     * `3` true, the library it makes is kept for a cold open of its own process; `4` is the library such a run reads.
      */
     @JvmStatic
     fun main(args: Array<String>) {
@@ -30,15 +29,14 @@ object CapacityDesktopChild {
         val chapters = parts[2].toInt()
         val run = args[1].toInt()
         val heapMiB = args[2].toLong()
-        val allowanceMiB = args.getOrNull(3)?.toLong() ?: DEFAULT_MERGE_ALLOWANCE_BYTES / MIB_BYTES
-        val keep = args.getOrNull(4)?.toBoolean() ?: false
+        val keep = args.getOrNull(3)?.toBoolean() ?: false
         val scratch = Files.createTempDirectory(SCRATCH_PREFIX).also { it.toFile().deleteOnExit() }
         try {
             val available = productionAvailableBytes(heapMiB)
             val documents = PathDocuments()
             val localChapters = LocalChapterFolder { folder -> PathDocuments.describe(folder) }
             val database = when {
-                args.getOrNull(5) != null -> Path.of(checkNotNull(args.getOrNull(5)))
+                args.getOrNull(4) != null -> Path.of(checkNotNull(args.getOrNull(4)))
                 keep -> keptDatabase()
                 else -> scratch.resolve(DATABASE)
             }
@@ -51,7 +49,6 @@ object CapacityDesktopChild {
                 run = run,
                 heapClassMiB = heapMiB,
                 productionAvailableBytes = available,
-                mergeAllowanceBytes = allowanceMiB * MIB_BYTES,
                 databasePath = database,
                 workDir = scratch.resolve(WORK),
                 capChapters = if (of == Scenario.OverCap) chapters - 1 else null,

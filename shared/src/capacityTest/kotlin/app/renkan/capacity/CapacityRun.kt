@@ -1,6 +1,7 @@
 package app.renkan.capacity
 
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import app.renkan.backup.BackupShares
 import app.renkan.backup.BackupState
 import app.renkan.backup.MergeAnswers
 import app.renkan.backup.MergeCapacity
@@ -53,6 +54,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -63,13 +65,6 @@ import kotlinx.coroutines.withTimeoutOrNull
 internal enum class Scenario {
     Restore,
     Merge,
-
-    /**
-     * A merge given the preview's reserve plus what the allowance leaves, since production accounting
-     * reserves the whole budget for the preview on a small class. It measures what a merge costs, and
-     * states that production accounting would not have admitted it.
-     */
-    MergeMeasured,
     Rollback,
     NoCapacity,
     OverCap,
@@ -89,28 +84,6 @@ fun interface BackupPicker {
     fun pick(file: Path): PickedBackup
 }
 
-/**
- * The limits a comparison gets from the budget of the whole run. A comparison keeps what it reads beside the
- * preview of the file, and the preview takes as much of the budget as it may, so a budget too small for both
- * refuses the merge rather than the import. The run records that as its own outcome.
- */
-internal fun mergeLimitsFor(availableBytes: Long): MergeLimits {
-    val reserve = comparisonReserve(availableBytes)
-    return MergeLimits(
-        maxQueries = 100_000L + availableBytes / 1_024,
-        maxRows = 1_000_000L + availableBytes / 8,
-        maxTextBytes = 4 * availableBytes,
-        maxTitleBytes = maxOf(MIN_MERGE_BYTES, reserve / 4),
-        maxKeptBytes = maxOf(MIN_MERGE_BYTES, reserve / 2),
-    )
-}
-
-/** What a comparison may take beside the preview of the file, which takes as much of the budget as it may. */
-internal fun comparisonReserve(availableBytes: Long): Long {
-    val preview = PreviewLimits.within(maxOf(availableBytes, 1L)).reservedBytes
-    return maxOf(0L, (availableBytes - preview) / 2)
-}
-
 /** What one run measures, where it keeps its library, and how long it may take. */
 internal data class CapacityConfig(
     val scenario: Scenario,
@@ -119,39 +92,44 @@ internal data class CapacityConfig(
     val seed: Long,
     val run: Int,
     val heapClassMiB: Long,
-    /** The heap the app would have for a library on this class, which is what production accounting reserves from. */
+    /** The heap the app would have for a library on this class, which is what the shares are taken from. */
     val productionAvailableBytes: Long,
-    /** What a measured merge may take beside the preview, which production accounting leaves it none of. */
-    val mergeAllowanceBytes: Long = DEFAULT_MERGE_ALLOWANCE_BYTES,
     val databasePath: Path,
     val workDir: Path,
     /** What the run models as the most chapters its library admits, or null for no cap. */
     val capChapters: Int? = null,
     val localChapterCount: Int = 100,
     val timeoutMillis: Long = 60_000L + chapters * 3L,
+    /**
+     * What the merge capacity answers a phase, or null for the least that a comparison's limits allow. A check
+     * scripts it to see how the library records a refusal, and how it admits what its share holds.
+     */
+    val mergeAnswer: (suspend (MergePhase) -> Long?)? = null,
 ) {
     val spec: CapacitySpec get() = CapacitySpec(shape, chapters, seed)
 
-    /**
-     * What the controller is given. Every scenario but a measured merge gets exactly what the app would have.
-     * Below the usual limits a preview reserves the whole budget, so a measured merge gets a budget past
-     * them, which leaves [mergeAllowanceBytes] to the comparison. Its preview then uses the usual limits,
-     * and the ballast, not the budget, keeps the real heap at [heapClassMiB].
-     */
-    val availableBytes: Long
-        get() = when (scenario) {
-            Scenario.MergeMeasured -> PreviewLimits.within(Long.MAX_VALUE).reservedBytes + 2 * mergeAllowanceBytes
-            else -> productionAvailableBytes
-        }
+    /** What the controller is given, which is exactly what the app would have for a library on this class. */
+    val availableBytes: Long get() = productionAvailableBytes
 
-    /** Whether the controller receives the production budget. */
-    val usesProductionAccounting: Boolean get() = scenario != Scenario.MergeMeasured
+    /** Whether this run offers a merge at all, which is what splits the budget in two. */
+    val merging: Boolean get() = scenario == Scenario.Merge
 
-    val mergeLimits: MergeLimits get() = mergeLimitsFor(availableBytes)
+    val shares: BackupShares get() = BackupShares.within(availableBytes, merging)
 }
 
 /** What the app has for a library on a heap of [heapClassMiB], which a preview reserves all of on a small one. */
 internal fun productionAvailableBytes(heapClassMiB: Long): Long = heapClassMiB * MIB_BYTES * AVAILABLE_SHARE / HEAP_SHARE
+
+/** [prior] is the receipt of the earlier import. */
+internal fun RestoreFrame.endsMerge(status: RestoreStatus, prior: RestoreStatus.Imported): Boolean {
+    if (step == RestoreStep.Refused || merge?.problem != null) return true
+    if (state !is BackupState.Idle || merge != null || status === prior) return false
+    return when (status) {
+        is RestoreStatus.Imported -> status.isMerge
+        is RestoreStatus.NotMerged, RestoreStatus.NotApplied, RestoreStatus.Unknown, RestoreStatus.Conflict, RestoreStatus.Unavailable -> true
+        RestoreStatus.Loading, RestoreStatus.Empty, RestoreStatus.Finishing -> false
+    }
+}
 
 /**
  * Runs the scenario of [config] on [documents], sampling [probe] throughout, and returns what it measured. It
@@ -206,7 +184,7 @@ internal suspend fun runCapacity(
 /** Writes the backups that the scenario of [config] reads, and returns them by the name it asks for them. */
 private fun backupsFor(config: CapacityConfig): Map<String, Path> = when (config.scenario) {
     Scenario.Cold -> emptyMap()
-    Scenario.Merge, Scenario.MergeMeasured -> {
+    Scenario.Merge -> {
         val priorSpec = CapacitySpec(config.shape, maxOf(1, config.chapters / 10), config.seed + 1)
         mapOf(BACKUP to writeBackup(config, config.spec, BACKUP), PRIOR to writeBackup(config, priorSpec, PRIOR))
     }
@@ -232,7 +210,6 @@ private const val LOCAL = "local"
 private const val BACKUP = "backup.gz"
 private const val PRIOR = "prior.gz"
 private const val COMPETING = "Competing"
-private const val MIN_MERGE_BYTES = 1024L * 1024
 
 /** Bytes in one MiB, which every figure of a result is stated in. */
 internal const val MIB_BYTES = 1024L * 1024
@@ -240,9 +217,6 @@ internal const val MIB_BYTES = 1024L * 1024
 /** What the app may grow to with a library, against the heap it may grow to; the ratio a preview reserves at. */
 private const val AVAILABLE_SHARE = 112L
 private const val HEAP_SHARE = 192L
-
-/** What a measured merge may take beside the preview by default. */
-internal const val DEFAULT_MERGE_ALLOWANCE_BYTES = 64L * MIB_BYTES
 
 /** The revision that the first selection of a file's saved searches gives it. */
 private const val SEARCHES_REVISION = 1L
@@ -270,6 +244,9 @@ private class CapacityReport(val config: CapacityConfig, private val probe: Prob
     val mergeUsage = ArrayList<MergeUsageRow>()
     val checks = LinkedHashMap<String, Boolean>()
     val acceptable = LinkedHashSet<String>()
+
+    /** The most each controller of the run reserved for a merge at once, read when the result is built. */
+    val mergePeaks = ArrayList<() -> Long>()
     var expected = ExpectedCounts()
     var found = ExpectedCounts()
     var outcome = CapacityResult.OUTCOME_FAILED
@@ -303,8 +280,9 @@ private class CapacityReport(val config: CapacityConfig, private val probe: Prob
             maxMemory = Runtime.getRuntime().maxMemory(),
             productionAvailableBytes = config.productionAvailableBytes,
             availableBytes = config.availableBytes,
-            mergeAllowanceBytes = config.mergeAllowanceBytes,
-            usesProductionAccounting = config.usesProductionAccounting,
+            previewShareBytes = config.shares.previewBytes,
+            mergeShareBytes = config.shares.mergeBytes,
+            mergeReservedPeakBytes = mergePeaks.maxOfOrNull { it() } ?: 0L,
             ballastBytes = ballastBytes,
             memoryClassMiB = probe.memoryClasses.memoryClassMiB,
             largeMemoryClassMiB = probe.memoryClasses.largeMemoryClassMiB,
@@ -385,8 +363,7 @@ private class CapacityRun(
     suspend fun measure() {
         report.acceptable += when (config.scenario) {
             Scenario.Restore, Scenario.Cold -> setOf(CapacityResult.OUTCOME_IMPORTED)
-            Scenario.Merge, Scenario.MergeMeasured ->
-                setOf(CapacityResult.OUTCOME_MERGED, CapacityResult.OUTCOME_REFUSED_NO_MERGE_ROOM)
+            Scenario.Merge -> setOf(CapacityResult.OUTCOME_MERGED)
             Scenario.Rollback -> setOf(CapacityResult.OUTCOME_NOT_APPLIED)
             Scenario.NoCapacity, Scenario.OverCap -> setOf(CapacityResult.OUTCOME_REFUSED)
         }
@@ -395,7 +372,7 @@ private class CapacityRun(
             when (config.scenario) {
                 Scenario.Restore -> restore()
                 Scenario.Cold -> cold()
-                Scenario.Merge, Scenario.MergeMeasured -> merge()
+                Scenario.Merge -> merge()
                 Scenario.Rollback -> rollback()
                 Scenario.NoCapacity -> refuse(deny = true)
                 Scenario.OverCap -> refuse(deny = false)
@@ -476,11 +453,6 @@ private class CapacityRun(
         // window is compared and a refusal is recorded as the library names it, with nothing written.
         val merged = mergeImport(library, controller, measured, searches = later.searches > 0, priorReceipts = receipts())
         if (merged !is RestoreStatus.Imported) return
-        // Accounting that leaves a comparison less than the policy asks it to hold must refuse the merge, and
-        // not admit one: what the library came to is recorded, and the run fails rather than claim the refusal.
-        if (config.scenario == Scenario.Merge && comparisonReserve(config.availableBytes) < MIN_MERGE_BYTES) {
-            report.check("smallClassRefused", false)
-        }
         report.outcome = CapacityResult.OUTCOME_MERGED
         report.check("merged", true)
         report.check("searches", receiptsSearches() == report.expected.searches.toLong())
@@ -568,16 +540,18 @@ private class CapacityRun(
     private fun restoreController(library: LibraryController, deny: Boolean = false): RestoreController {
         val recorder = RecordingCapacity(report, sampler, config, deny)
         capacity = recorder
-        val merging = RecordingMergeCapacity(report, sampler)
+        val merging = RecordingMergeCapacity(report, sampler, config)
         mergeCapacity = merging
-        return RestoreController(
+        val made = RestoreController(
             library,
             staging,
             config.availableBytes,
             scope,
             recorder,
-            merge = MergePolicy(config.mergeLimits, merging),
+            merge = if (config.merging) MergePolicy.within(config.shares, merging) else null,
         ).also { controller = it }
+        report.mergePeaks += { made.mergeReservedPeakBytes }
+        return made
     }
 
     private suspend fun awaitReady(library: LibraryController, controller: RestoreController) {
@@ -676,8 +650,8 @@ private class CapacityRun(
         driver.writeBeginNanos > 0 && at in driver.writeBeginNanos..driver.writeEndNanos
 
     /**
-     * Compares [backup] with the library and imports it. Where nothing is left beside what the preview
-     * reserved, the comparison is refused, which is the answer a small heap class gets. With [searches],
+     * Compares [backup] with the library and imports it. The comparison reserves from the merge share, which
+     * the preview can't use, so a refusal at any step fails the run with the problem it named. With [searches],
      * the file's saved searches are among the groups agreed to, as a person opting in to them does. The
      * receipts of [priorReceipts] are the library's before the comparison, which a refusal leaves as they were.
      * It returns null when the comparison refused, since the library's status is then still the earlier import's.
@@ -694,13 +668,14 @@ private class CapacityRun(
         window.choose()
         val asked = window.frame.first { frame ->
             frame.step == RestoreStep.Refused ||
-                frame.merge?.let { it.stage == MergeStage.Asking && it.collections != null } == true
+                frame.merge?.let { it.problem != null || (it.stage == MergeStage.Asking && it.collections != null) } == true
         }
         if (asked.step == RestoreStep.Refused) {
             runCatching { window.current().end() }
             refusedBy(controller, asked)
             return null
         }
+        asked.merge?.problem?.let { problem -> return refusedMerge(window, problem, priorReceipts) }
         window.actions(asked).merge.answer(MergeAnswers(MergeTarget.Collection(1)))
         window.actions(window.frame.value).merge.answer(checkNotNull(window.frame.value.merge).answers.copy(isSameLibrary = true))
         window.actions(window.frame.value).merge.answer(checkNotNull(window.frame.value.merge).answers.copy(isSameDevice = true))
@@ -709,49 +684,52 @@ private class CapacityRun(
             val merge = frame.merge
             merge != null && (merge.problem != null || (merge.stage == MergeStage.Compared && merge.isSettled()))
         }
-        compared.merge?.problem?.let { problem ->
-            runCatching { window.current().end() }
-            // A comparison that refuses writes nothing: no transaction of the library's, and no receipt.
-            report.check("noWrite", driver.writeCount == 0)
-            report.check("noRefusalReceipt", receipts() == priorReceipts)
-            if (problem == MergeProblem.NotEnoughMemory) {
-                // The comparison reached this run's capacity, which answered with the bytes the policy asks
-                // for, so what refused it was the library's own reservation of them.
-                report.check(
-                    "comparisonAsked",
-                    report.mergeUsage.any { it.phase == MergePhase.Compare.name } && (mergeCapacity?.offered ?: 0L) > 0L,
-                )
-                report.fail(CapacityResult.OUTCOME_REFUSED_NO_MERGE_ROOM, "the preview reserved what a comparison needs")
-            } else {
-                report.fail(CapacityResult.OUTCOME_FAILED, "the comparison ended with $problem")
-            }
-            return null
-        }
+        compared.merge?.problem?.let { problem -> return refusedMerge(window, problem, priorReceipts) }
         val settled = if (searches) {
             window.actions(compared).merge.change(MergeEdit.Group(PreviewGroup.SavedSearches, true))
-            window.frame.first { frame ->
+            val changed = window.frame.first { frame ->
                 frame.merge?.let { merge ->
-                    merge.problem == null && merge.stage == MergeStage.Compared && merge.isSettled() &&
-                        PreviewGroup.SavedSearches in merge.choices.groups
+                    merge.problem != null || (merge.stage == MergeStage.Compared && merge.isSettled() &&
+                        PreviewGroup.SavedSearches in merge.choices.groups)
                 } == true
             }
+            changed.merge?.problem?.let { problem -> return refusedMerge(window, problem, priorReceipts) }
+            changed
         } else {
             compared
         }
         window.actions(settled).merge.review()
-        val confirm = window.frame.first { it.merge?.step == MergeStep.Confirm }
+        val confirm = window.frame.first { it.merge?.let { merge -> merge.problem != null || merge.step == MergeStep.Confirm } == true }
+        confirm.merge?.problem?.let { problem -> return refusedMerge(window, problem, priorReceipts) }
+        val priorStatus = controller.status.value
+        if (priorStatus !is RestoreStatus.Imported) {
+            report.fail(CapacityResult.OUTCOME_FAILED, "the earlier import has no receipt")
+            runCatching { window.current().end() }
+            return null
+        }
         val listed = scope.async {
             library.state.first { state -> shows(state, report.expected) }
             System.nanoTime()
         }
         window.actions(confirm).merge.confirm()
-        val status = withTimeoutOrNull(config.timeoutMillis) { ended(window) } ?: run {
-            val frame = window.frame.value
-            report.fail(
-                CapacityResult.OUTCOME_FAILED,
-                "the merge ended with problem ${frame.merge?.problem} at step ${frame.merge?.step}",
-            )
-            controller.status.value
+        val (finished, status) = withTimeoutOrNull(config.timeoutMillis) {
+            combine(window.frame, controller.status, ::Pair).first { (frame, result) -> frame.endsMerge(result, priorStatus) }
+        } ?: run {
+            listed.cancel()
+            val merge = window.frame.value.merge
+            report.fail(CapacityResult.OUTCOME_FAILED, "the merge ended with problem ${merge?.problem} at step ${merge?.step}")
+            return null
+        }
+        finished.merge?.problem?.let { problem ->
+            listed.cancel()
+            return refusedMerge(window, problem, priorReceipts)
+        }
+        if (finished.step == RestoreStep.Refused) {
+            listed.cancel()
+            runCatching { window.current().end() }
+            refusedBy(controller, finished)
+            report.check("noRefusalReceipt", receipts() == priorReceipts)
+            return null
         }
         val shown = if (status is RestoreStatus.Imported) withTimeoutOrNull(config.timeoutMillis) { listed.await() } else null
         if (shown == null) {
@@ -767,6 +745,26 @@ private class CapacityRun(
         return status
     }
 
+    /**
+     * Records a merge that the library refused with [problem]. A merge has a share of its own, so no merge scenario
+     * expects a refusal, and every one fails the run with its name.
+     */
+    private suspend fun refusedMerge(window: RestoreWindow, problem: MergeProblem, priorReceipts: Long): Nothing? {
+        runCatching { window.current().end() }
+        // A merge that refuses writes nothing: no transaction of the library's, and no receipt.
+        report.check("noWrite", driver.writeCount == 0)
+        report.check("noRefusalReceipt", receipts() == priorReceipts)
+        val offered = mergeCapacity?.offered ?: 0L
+        val asked = mergeCapacity?.asked ?: 0L
+        val reason = if (problem == MergeProblem.NotEnoughMemory && offered != asked) {
+            "the comparison was refused with $problem, since the capacity answered $offered bytes where the limits require $asked"
+        } else {
+            "the merge ended with $problem"
+        }
+        report.fail(CapacityResult.OUTCOME_FAILED, reason)
+        return null
+    }
+
     /** Removes the category that the competing save made, so that the counts hold only what the import wrote. */
     private suspend fun dropCompeting(library: LibraryController) {
         val category = library.state.value.categories.firstOrNull { it.name == COMPETING } ?: return
@@ -774,10 +772,6 @@ private class CapacityRun(
         library.confirmCategoryChange(impact, delete = true)
         library.state.first { state -> state.categories.none { it.id == category.id } }
     }
-
-    /** Waits until the merge is over: its frame shows none, and what it left is final. */
-    private suspend fun ended(window: RestoreWindow): RestoreStatus =
-        controller!!.status.first { it !is RestoreStatus.Finishing && it !is RestoreStatus.Loading && window.frame.value.merge == null }
 
     /**
      * Bookmarks one chapter that the listing shows and times the listing that carries the mark. The name of the
@@ -893,13 +887,12 @@ private class CapacityRun(
      */
     private fun expectedRefusal(problem: PreviewProblem?): String? = when (config.scenario) {
         // A small class reads less of a file than it holds, and the preview says so before the write.
-        Scenario.Restore, Scenario.Cold, Scenario.Merge, Scenario.MergeMeasured, Scenario.Rollback ->
+        Scenario.Restore, Scenario.Cold, Scenario.Merge, Scenario.Rollback ->
             CapacityResult.OUTCOME_REFUSED_BY_PREVIEW_LIMITS.takeIf { problem == PreviewProblem.TooLarge }
         Scenario.NoCapacity ->
             CapacityResult.OUTCOME_REFUSED.takeIf { problem == PreviewProblem.NotEnoughMemory && capacity?.declinedEveryAsk == true }
         Scenario.OverCap ->
             CapacityResult.OUTCOME_REFUSED.takeIf { problem == PreviewProblem.NotEnoughMemory && capacity?.declinedPastCap == true }
-        else -> null
     }
 
     /**
@@ -1045,27 +1038,34 @@ private class RecordingCapacity(
 
     /** Keeps the preview's share and a scratch share apart, so that a comparison has room of its own. */
     private fun space(): RestoreSpace {
-        val reserved = PreviewLimits.within(maxOf(config.availableBytes, 1L)).reservedBytes
-        val retained = minOf(reserved, config.availableBytes) * 3 / 4
-        val scratch = maxOf(1L, (config.availableBytes - retained) / 8)
+        val share = config.shares.previewBytes
+        val reserved = PreviewLimits.within(maxOf(share, 1L)).reservedBytes
+        val retained = minOf(reserved, share) * 3 / 4
+        val scratch = maxOf(1L, (share - retained) / 8)
         return RestoreSpace(retained, scratch)
     }
 }
 
 /**
  * Records every ask of the merge capacity, and answers each with what the policy asks a comparison to hold.
- * Whether those bytes can be held beside the preview is the library's answer and not this run's: it reserves
- * them itself, and refuses the comparison where they do not fit, so a small class is refused by that
- * reservation rather than predicted here.
+ * Whether those bytes fit the merge share is the library's answer and not this run's: it reserves them
+ * itself, and refuses the comparison where they do not fit, so a refusal is what the library answered
+ * rather than predicted here.
  */
 private class RecordingMergeCapacity(
     private val report: CapacityReport,
     private val sampler: Sampler,
+    private val config: CapacityConfig,
 ) : MergeCapacity {
 
     /** What the last ask was answered with, which a run compares with the refusal that the library gave. */
     @Volatile
     var offered = 0L
+        private set
+
+    /** What the limits of the last ask say a comparison must hold at least, which is what it is measured against. */
+    @Volatile
+    var asked = 0L
         private set
 
     override suspend fun admit(target: RestoreTarget, usage: MergeUsage): Long? {
@@ -1083,8 +1083,9 @@ private class RecordingMergeCapacity(
             maxTitleBytes = usage.limits.maxTitleBytes,
             maxKeptBytes = usage.limits.maxKeptBytes,
         )
-        // The least the policy allows, which leaves the rest of the budget to what it measures.
-        offered = usage.limits.maxKeptBytes + usage.limits.maxTitleBytes
+        // The least the limits allow, which leaves the rest of the share to what a review prepares.
+        asked = usage.limits.maxKeptBytes + usage.limits.maxTitleBytes
+        offered = config.mergeAnswer?.invoke(usage.phase) ?: asked
         return offered
     }
 }

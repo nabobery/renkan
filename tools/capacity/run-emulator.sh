@@ -4,7 +4,7 @@
 #   ./gradlew :shared:assembleAndroidDeviceTest
 # first. Each environment variable below is optional.
 #
-#   AVD       the virtual device to boot when none is attached (default renkan_m23b)
+#   AVD       the virtual device to boot when none is attached (default renkan_capacity)
 #   RUNS      how many times each entry runs (default 5)
 #   ENTRIES   a space separated list of scenario:Shape:chapters (default the entries of matrix.txt)
 #   HEAPS     the heap classes to measure, in MiB (default the device's memory class and 128)
@@ -16,10 +16,9 @@ set -eu
 SDK=${ANDROID_HOME:-$HOME/Library/Android/sdk}
 ADB="$SDK/platform-tools/adb"
 EMULATOR="$SDK/emulator/emulator"
-AVD=${AVD:-renkan_m23b}
+AVD=${AVD:-renkan_capacity}
 RUNS=${RUNS:-5}
 OUT=${OUT:-shared/build/capacity/emulator}
-ALLOWANCE_MIB=${ALLOWANCE_MIB:-64}
 PACKAGE=app.renkan.shared.test
 RUNNER="$PACKAGE/androidx.test.runner.AndroidJUnitRunner"
 CLASS=app.renkan.capacity.CapacityDeviceTest
@@ -184,8 +183,9 @@ print(json.dumps({
     "maxMemory": 0,
     "productionAvailableBytes": 0,
     "availableBytes": 0,
-    "mergeAllowanceBytes": 0,
-    "usesProductionAccounting": parts[0].lower() != "mergemeasured",
+    "previewShareBytes": 0,
+    "mergeShareBytes": 0,
+    "mergeReservedPeakBytes": 0,
     "admitted": False,
     "ballastBytes": 0,
     "memoryClassMiB": None,
@@ -345,7 +345,6 @@ for heap in $HEAPS; do
                         -e renkan.capacity "$entry" \
                         -e renkan.capacityRun "$run" \
                         -e renkan.capacityHeap "$heap" \
-                        -e renkan.capacityMergeAllowanceMiB "$ALLOWANCE_MIB" \
                         -e renkan.capacityColdFrom "$KEPT" \
                         "$RUNNER" || true
                     if [ "$STOPPED" = "1" ]; then
@@ -364,7 +363,6 @@ for heap in $HEAPS; do
                     -e renkan.capacity "$entry" \
                     -e renkan.capacityRun "$run" \
                     -e renkan.capacityHeap "$heap" \
-                    -e renkan.capacityMergeAllowanceMiB "$ALLOWANCE_MIB" \
                     "$RUNNER" || true
                 if [ "$STOPPED" = "1" ]; then
                     record_failed "$entry" "$heap" "$run" "it was stopped after $limit seconds"
