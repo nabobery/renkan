@@ -363,7 +363,9 @@ class SourcesScreenTest {
         // Keeping them apart lets Read store the source's edition as usual.
         test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = opened))) { sources ->
             onNodeWithText("Keep them apart").performClick()
+            onNodeWithText("Link an imported title?").assertDoesNotExist()
             onNodeWithText("One").performClick()
+            onNodeWithText("Link an imported title?").assertDoesNotExist()
             assertEquals(listOf("keep apart", "read /1"), sources.calls)
         }
     }

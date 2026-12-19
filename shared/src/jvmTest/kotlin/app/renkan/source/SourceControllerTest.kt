@@ -3065,10 +3065,23 @@ class SourceControllerTest {
     }
 
     @Test
-    fun aHiddenOrRemovedMatchIsNeverMentioned() = sourcesTest {
+    fun aHiddenMatchIsNeverMentioned() = unavailableMatch(hidden = true)
+
+    @Test
+    fun aRemovedMatchIsNeverMentioned() = unavailableMatch(hidden = false)
+
+    private fun unavailableMatch(hidden: Boolean) = sourcesTest {
         val source = setUp()
         val edition = seedImported(added = false)
-        rawExecute(library.databasePath, "UPDATE edition SET removed_at = 1 WHERE id = '${edition.value}'")
+        if (hidden) {
+            rawExecute(
+                databasePath,
+                "INSERT INTO category (id, name, hidden) VALUES ('private', 'Private', 1)",
+                "INSERT INTO edition_category (edition_id, category_id) VALUES ('${edition.value}', 'private')",
+            )
+        } else {
+            rawExecute(databasePath, "UPDATE edition SET removed_at = 1 WHERE id = '${edition.value}'")
+        }
         sources.browse(source.id)
         browsing { it.titles.isNotEmpty() }
         sources.open(ListedTitle("/s/1", "Title 1"))
@@ -3084,12 +3097,9 @@ class SourceControllerTest {
         sources.open(ListedTitle("/s/1", "Title 1"))
 
         val opened = browsing { it.opened?.chapters != null }.opened!!
-        // A removed title is never one of the matches, and nothing said about it names it.
         assertEquals(emptyList(), opened.matches)
         assertNull(opened.link)
-        opened.linkRefusal?.let { refusal ->
-            for (named in listOf("/s/1", "/b/1", "Imported title")) assertFalse(named in refusal.words, refusal.words)
-        }
+        assertEquals(SourceLinkRefusal.NotEligible, opened.linkRefusal)
     }
 }
 
