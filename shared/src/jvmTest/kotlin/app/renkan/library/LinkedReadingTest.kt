@@ -629,6 +629,18 @@ class LinkedReadingTest {
     }
 
     @Test
+    fun aLinkedChapterTheBackupGaveNoNameIsNamedByItsNumberInTheHistoryAndTheList() = fixture {
+        val ids = seedLinkedAndRead(mapOf("/unnamed" to null, "/named" to "Imported name"))
+
+        val state = idle()
+        val titles = state.history.associate { it.chapterId to it.chapterTitle }
+
+        // A backup that names no chapter is not named by the source in its place.
+        assertEquals("Chapter 5", titles.getValue(ids.getValue("/unnamed")))
+        assertEquals("Chapter 5", state.editions.single().chapters.single { it.id == ids.getValue("/unnamed") }.title)
+    }
+
+    @Test
     fun aLinkedChapterNamedInTheBackupKeepsThatNameInTheHistory() = fixture {
         val ids = seedLinkedAndRead(mapOf("/blank" to " ", "/named" to "Imported name"))
 

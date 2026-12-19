@@ -97,6 +97,8 @@ class LinkedListingStorageTest {
     @Test
     fun chaptersTheSourceDroppedComeNextByTheirLastPlace() = libraryTest { path ->
         val edition = linked(path, book("B1"), book("B2"), book("B3"))
+        // A last order unlike the order they were stored in, so only their last places can give it.
+        refresh(path, edition, book("B3"), book("B1"), book("B2"))
 
         refresh(path, edition, book("B4"))
 
@@ -104,13 +106,13 @@ class LinkedListingStorageTest {
             listOf(ChapterGroup.Listed, ChapterGroup.NoLongerListed, ChapterGroup.NoLongerListed, ChapterGroup.NoLongerListed),
             rows(path, edition).map { it.group },
         )
-        assertEquals(listOf(book("B4"), book("B1"), book("B2"), book("B3")), order(path, edition))
+        assertEquals(listOf(book("B4"), book("B3"), book("B1"), book("B2")), order(path, edition))
         // Each keeps the place it last had.
         withLibrary(path) { db ->
             db.read { reader ->
                 assertEquals(
-                    listOf(0, 1, 2),
-                    reader.remote.remoteChapters(edition).filter { !it.listed }.sortedBy { it.key }.map { it.position },
+                    mapOf(book("B3") to 0, book("B1") to 1, book("B2") to 2),
+                    reader.remote.remoteChapters(edition).filter { !it.listed }.associate { it.key to it.position },
                 )
             }
         }
