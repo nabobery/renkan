@@ -824,6 +824,20 @@ class LibraryController internal constructor(
         scope.launch { lookUpAndOpen(chapterId, lookUp, reading) }
     }
 
+    /**
+     * Opens the chapter of [editionId] that the backup stored under [chapterKey], once that title is
+     * linked to a source, so a chapter the person asked to read opens where the title was linked.
+     * Does nothing when the title has no such chapter.
+     */
+    internal suspend fun openImportedChapter(editionId: EditionId, chapterKey: String) {
+        val chapter = try {
+            database.await().read { reader -> reader.imports.chapters(editionId).firstOrNull { it.facts.key == chapterKey }?.chapterId }
+        } catch (_: Exception) {
+            null
+        } ?: return
+        openWhileWanted(chapter)
+    }
+
     /** Opens [chapterId] as [openChapter] does, unless the caller is cancelled before it is open. */
     internal suspend fun openWhileWanted(chapterId: ChapterId) {
         val reading = reading ?: return

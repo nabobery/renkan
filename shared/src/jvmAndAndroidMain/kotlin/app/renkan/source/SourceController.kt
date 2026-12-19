@@ -95,6 +95,12 @@ class SourceController(
     private var listed = 0
     private var opening: Job? = null
     private var opened: TitleListing? = null
+
+    /** The chapter the person asked to read while the question about a match was open, if any. */
+    private var askedToRead: String? = null
+
+    /** Whether the person asked to add the title while the question about a match was open. */
+    private var askedToAdd = false
     private val refreshing = HashSet<EditionId>()
     private var describing: Job? = null
 
@@ -441,6 +447,8 @@ class SourceController(
             }
             opening?.cancel()
             opened = null
+            askedToRead = null
+            askedToAdd = false
             show { it.copy(opened = title?.let { title -> OpenedTitle(title, loading = true) }) }
             if (title == null) return
             scope.launch(work, start = CoroutineStart.LAZY) {
@@ -480,7 +488,11 @@ class SourceController(
     }
 
     override fun add(allowSameTitle: Boolean) = withOpened { listing ->
-        if (asksAboutAMatch(listing)) return@withOpened
+        // The question comes first, and what was asked waits for the answer.
+        if (asksAboutAMatch(listing)) {
+            synchronized(lock) { askedToAdd = true }
+            return@withOpened
+        }
         val title = listing.listing.seriesTitle
         try {
             // Leaving the title meanwhile must not keep what was stored from the library shown.
@@ -505,8 +517,13 @@ class SourceController(
     override fun declineSameTitle() = synchronized(lock) { showTitle { it.copy(asksSameTitle = false) } }
 
     override fun read(chapterKey: String) = withOpened { listing ->
-        // The question comes first, so nothing is stored until the person answered it.
-        if (!asksAboutAMatch(listing)) library.openWhileWanted(gateway.keepForReading(listing, chapterKey))
+        // The question comes first, so nothing is stored until the person answered it. The chapter
+        // asked for opens where the title is linked, so one step answers both.
+        if (asksAboutAMatch(listing)) {
+            synchronized(lock) { askedToRead = chapterKey }
+        } else {
+            library.openWhileWanted(gateway.keepForReading(listing, chapterKey))
+        }
     }
 
     override fun linkToSource(request: PendingSourceLink) {
@@ -557,14 +574,27 @@ class SourceController(
     }
 
     override fun linkMatch(editionId: EditionId) = withOpened { listed ->
-        val source = mutableState.value.browsing?.source
-        if (source == null) return@withOpened
+        if (mutableState.value.browsing?.source == null) return@withOpened
+        val (chapter, adding) = synchronized(lock) {
+            val wanted = askedToRead to askedToAdd
+            askedToRead = null
+            askedToAdd = false
+            wanted
+        }
+        val match = synchronized(lock) { mutableState.value.browsing?.opened?.matches?.firstOrNull { it.editionId == editionId } }
         val pending = PendingSourceLink(editionId, hiddenCategory = null, library.state.value.listingVersion, Agreement())
         library.linkSource(requestFor(pending, listed), pending.hiddenCategory, pending.listingVersion, pending.agreement)
         synchronized(lock) { showTitle { it.copy(matches = emptyList()) } }
+        if (chapter != null) library.openImportedChapter(editionId, chapter)
+        // The add stops, since the title is now linked: where to add it from is what is left to do.
+        if (adding) say("Linked “${match?.title ?: "the title"}” to its source. Add it to your library with Add to library.")
     }
 
-    override fun keepApart() = synchronized(lock) { showTitle { it.copy(matches = emptyList(), keepsApart = true) } }
+    override fun keepApart() = synchronized(lock) {
+        askedToRead = null
+        askedToAdd = false
+        showTitle { it.copy(matches = emptyList(), keepsApart = true) }
+    }
 
     /** What the title of [pending] would become as a link to what [listed] holds, or why it can't be one. */
     private suspend fun linkChoice(source: SourceInstanceId, listed: TitleListing): Pair<SourceLinkChoice?, SourceLinkRefusal?>? {
