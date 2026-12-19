@@ -246,11 +246,13 @@ interface RemoteLibraryWriter : RemoteLibraryReader {
      * Every fact is checked again in this write: the ticket, the collection and its format, the source
      * ID text, the removal, that it shows in the listing that reveals
      * [SourceLinkWrite.hiddenCategory], that the title has neither a file nor a source, the source its
-     * collection follows, the exact series key, an exact chapter key when the title has chapters, and
-     * that no edition of this source holds the series key under any edition key.
+     * collection follows, the exact series key, an exact chapter key when the title has chapters,
+     * that no edition of this source holds the series key under any edition key, and that the chapters
+     * the title and the listing give now are counted as [SourceLinkWrite.counts] says.
      *
      * @throws LibraryStaleStateException when the ticket has ended, the listing is of another title,
-     *   or the title has a source already.
+     *   the title has a source already, or the counts the person confirmed are not the ones the title
+     *   and the listing give now.
      * @throws SourceLinkNotEligibleException when the collection's format, the title's source ID, its
      *   removal, the listing that shows it, its file or its collection's source refuse it.
      * @throws SourceLinkNoOverlapException when the title has chapters and the listing names none.
@@ -289,14 +291,16 @@ fun sourceLinkCounts(importedKeys: Collection<String>, listing: RemoteEditionLis
 
 /**
  * What a person found and agreed to: [listing] as the source of [ticket] lists it now, for the
- * imported title [editionId] of [collection]. The membership the write stores is the one the import
- * states, which no caller supplies.
+ * imported title [editionId] of [collection], with the [counts] they confirmed for it. The membership
+ * the write stores is the one the import states, which no caller supplies.
  */
 data class SourceLinkWrite(
     val ticket: SourceTicket,
     val editionId: EditionId,
     val collection: ImportCollectionId,
     val listing: RemoteEditionListing,
+    /** What the person was shown and confirmed. The write refuses the link when the library and the listing now give other counts. */
+    val counts: SourceLinkCounts,
     /** The hidden category whose listing showed the title, or null for a title in none of them. */
     val hiddenCategory: CategoryId? = null,
     val at: Instant,

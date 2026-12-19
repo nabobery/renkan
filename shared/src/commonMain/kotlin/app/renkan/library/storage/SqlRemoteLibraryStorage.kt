@@ -383,6 +383,8 @@ internal class SqlRemoteLibraryWriter(
         if (ownedBy(link.ticket.sourceId, listing.seriesKey, except = link.editionId)) throw SourceLinkOwnedException()
         val importedKeys = imports().chapters(link.editionId).mapTo(HashSet()) { it.facts.key }
         if (importedKeys.isNotEmpty() && listing.chapters.none { it.key in importedKeys }) throw SourceLinkNoOverlapException()
+        // The person confirmed these numbers, so a listing or a title that gives others is not what they agreed to.
+        if (sourceLinkCounts(importedKeys, listing) != link.counts) stale("The library changed since the chapters were counted.")
         execute(
             """
             INSERT INTO remote_edition (edition_id, source_instance_id, series_key, edition_key, refreshed_at, added)
