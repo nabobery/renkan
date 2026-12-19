@@ -78,8 +78,9 @@ checks that both requests began inside the write, and fails when either began af
 Every run states the two shares of its budget: `previewShareBytes`, which the decoded file and a fresh
 restore reserve from, and `mergeShareBytes`, which the comparisons of a merge reserve from. A run that
 offers no merge has the whole budget as its preview share and `0` as its merge share. `admitted` is true
-only when the requested import or merge commits. `mergeReservedPeakBytes` is the most the comparisons held
-at once, and the kept bytes of a comparison are not reported: nothing outside it reads them today.
+only when the requested import or merge commits. `mergeReservedPeakBytes` is the most the merge share held
+at once, read from the library's own budget rather than sampled, and the kept bytes of a comparison are not
+reported: nothing outside it reads them today.
 If any run had less heap than the requested class, the group does not model that class and its Java headroom is marked `n.a.`.
 
 ## Outcomes
@@ -95,16 +96,13 @@ gates on. An outcome is accepted only where the scenario expects that exact outc
 | `merged` | `merge` |
 | `refusedByPreviewLimits` | `restore`, `cold`, `merge`, `rollback`, refused with `PreviewProblem.TooLarge` because of the preview limits |
 | `refused` | `noCapacity`, when every ask of the capacity returned null; `overCap`, when an ask saw more chapters than the cap and was declined |
-| `refusedNoMergeRoom` | `merge`, when the library's own reservation of the comparison bytes refuses them, which is what a small class does |
 | `notApplied` | `rollback` |
 
 Every refusal also requires that nothing was written, and that what had to refuse it did: `noCapacity`
-requires an ask of the capacity that was declined, `overCap` an ask that saw more chapters than the cap, and
-a comparison requires the ask that the reservation then refused. A refusal of another problem, or one given
-before the capacity was asked, fails the run. A comparison that refuses is run through the library's own
-window and compared rather than predicted, so its refusal and the figures around it are what the library
-answered; another answer is recorded as it came and fails the run. A merge that accounting should have
-refused, and that the library instead admitted, is recorded as it came and fails. `outOfMemory` is recorded
+requires an ask of the capacity that was declined, and `overCap` an ask that saw more chapters than the cap.
+A refusal of another problem, or one given before the capacity was asked, fails the run. A merge reserves
+from a share of its own, so no merge scenario expects a refusal: a merge the library refuses at any step is
+recorded with the problem it named and fails the run. `outOfMemory` is recorded
 when the heap runs out, and does not pass. A refusal the scenario does not expect, an out-of-memory, a
 first listing that never arrives, or a check that does not hold each fail the run, with the reason kept.
 

@@ -132,8 +132,6 @@ class Sampler(private val probe: Probe, private val database: Path, private val 
     private var pagesOverall: Long? = null
     private var disk = DiskPeaks(initialDb = size(database, null))
     private var ballast = 0L
-    private var watching: (() -> Long)? = null
-    private var watched = 0L
 
     /** The phase that a figure belongs to. Every measurement of the recorded capacities sets it. */
     @Volatile
@@ -184,15 +182,6 @@ class Sampler(private val probe: Probe, private val database: Path, private val 
     /** Says how much of the heap the run holds above its class, so that every peak carries it. */
     fun holds(bytes: Long) = synchronized(lock) { ballast = bytes }
 
-    /** Reads one figure of the run itself with every sample of the heap, and keeps the highest it saw. */
-    fun watch(read: () -> Long) = synchronized(lock) {
-        watching = read
-        watched = 0L
-    }
-
-    /** The highest figure [watch] read, which is 0 while nothing is watched. */
-    fun watched(): Long = synchronized(lock) { watched }
-
     fun peaks(): Map<String, Peak> = synchronized(lock) {
         buildMap {
             put(ALL, overall.higher(ballast).higherPages(pagesOverall))
@@ -210,9 +199,7 @@ class Sampler(private val probe: Probe, private val database: Path, private val 
             val sample = runCatching { probe.sample() }.getOrNull()
             val stayedInPhase = phase === observedPhase
             val sizes = sizes()
-            val figure = synchronized(lock) { watching }?.let { runCatching(it).getOrNull() }
             synchronized(lock) {
-                if (figure != null) watched = maxOf(watched, figure)
                 if (sample != null) {
                     overall = overall.higher(sample)
                     if (stayedInPhase) phasePeaks[observedPhase.name] = (phasePeaks[observedPhase.name] ?: Peak()).higher(sample)

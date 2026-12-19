@@ -232,6 +232,9 @@ private class CapacityReport(val config: CapacityConfig, private val probe: Prob
     val mergeUsage = ArrayList<MergeUsageRow>()
     val checks = LinkedHashMap<String, Boolean>()
     val acceptable = LinkedHashSet<String>()
+
+    /** The most each controller of the run reserved for a merge at once, read when the result is built. */
+    val mergePeaks = ArrayList<() -> Long>()
     var expected = ExpectedCounts()
     var found = ExpectedCounts()
     var outcome = CapacityResult.OUTCOME_FAILED
@@ -267,7 +270,7 @@ private class CapacityReport(val config: CapacityConfig, private val probe: Prob
             availableBytes = config.availableBytes,
             previewShareBytes = config.shares.previewBytes,
             mergeShareBytes = config.shares.mergeBytes,
-            mergeReservedPeakBytes = sampler.watched(),
+            mergeReservedPeakBytes = mergePeaks.maxOfOrNull { it() } ?: 0L,
             ballastBytes = ballastBytes,
             memoryClassMiB = probe.memoryClasses.memoryClassMiB,
             largeMemoryClassMiB = probe.memoryClasses.largeMemoryClassMiB,
@@ -348,8 +351,7 @@ private class CapacityRun(
     suspend fun measure() {
         report.acceptable += when (config.scenario) {
             Scenario.Restore, Scenario.Cold -> setOf(CapacityResult.OUTCOME_IMPORTED)
-            Scenario.Merge ->
-                setOf(CapacityResult.OUTCOME_MERGED, CapacityResult.OUTCOME_REFUSED_NO_MERGE_ROOM)
+            Scenario.Merge -> setOf(CapacityResult.OUTCOME_MERGED)
             Scenario.Rollback -> setOf(CapacityResult.OUTCOME_NOT_APPLIED)
             Scenario.NoCapacity, Scenario.OverCap -> setOf(CapacityResult.OUTCOME_REFUSED)
         }
@@ -536,7 +538,7 @@ private class CapacityRun(
             recorder,
             merge = if (config.merging) MergePolicy.within(config.shares, merging) else null,
         ).also { controller = it }
-        sampler.watch { made.mergeReservedBytes }
+        report.mergePeaks += { made.mergeReservedPeakBytes }
         return made
     }
 
@@ -715,10 +717,8 @@ private class CapacityRun(
     }
 
     /**
-     * Records a merge that the library refused with [problem], which no merge scenario expects of its own accord.
-     * The one answer a smaller heap class gives is a comparison the library's own reservation refused, and that
-     * is accepted only when the capacity answered what the limits require: a policy answered less fails the run,
-     * and so does every other problem, each with its name.
+     * Records a merge that the library refused with [problem]. A merge has a share of its own, so no merge scenario
+     * expects a refusal, and every one fails the run with its name.
      */
     private suspend fun refusedMerge(window: RestoreWindow, problem: MergeProblem, priorReceipts: Long): Nothing? {
         runCatching { window.current().end() }
@@ -727,20 +727,12 @@ private class CapacityRun(
         report.check("noRefusalReceipt", receipts() == priorReceipts)
         val offered = mergeCapacity?.offered ?: 0L
         val asked = mergeCapacity?.asked ?: 0L
-        when {
-            problem != MergeProblem.NotEnoughMemory -> report.fail(CapacityResult.OUTCOME_FAILED, "the merge ended with $problem")
-            offered < asked -> report.fail(
-                CapacityResult.OUTCOME_FAILED,
-                "the comparison was refused with $problem, since the capacity answered $offered bytes " +
-                    "where the limits require $asked",
-            )
-            else -> {
-                // The comparison reached this run's capacity, which answered with the bytes the limits allow,
-                // so what refused it was the library's own reservation of them.
-                report.check("comparisonAsked", report.mergeUsage.any { it.phase == MergePhase.Compare.name } && offered > 0L)
-                report.fail(CapacityResult.OUTCOME_REFUSED_NO_MERGE_ROOM, "the preview reserved what a comparison needs")
-            }
+        val reason = if (problem == MergeProblem.NotEnoughMemory && offered != asked) {
+            "the comparison was refused with $problem, since the capacity answered $offered bytes where the limits require $asked"
+        } else {
+            "the merge ended with $problem"
         }
+        report.fail(CapacityResult.OUTCOME_FAILED, reason)
         return null
     }
 

@@ -212,6 +212,28 @@ class CapacityHarnessTest {
         assertTrue(result.reason.orEmpty().contains("NoRoomToImport"), "the reason does not name the refusal: ${result.reason}")
         assertEquals(true, result.checks["noWrite"], "a refused review wrote something")
         assertEquals(true, result.checks["noRefusalReceipt"], "a refused review left a receipt")
+        // The comparison held its set while the review asked for more, and nothing else was ever held.
+        assertEquals(least, result.mergeReservedPeakBytes, "the reported peak is not what the comparison held")
+    }
+
+    @Test
+    fun aComparisonAnsweredPastItsShareFailsAndNamesTheRefusal() = runBlocking {
+        // An answer the share cannot hold is refused by the library, and a merge on its own share has no refusal to expect.
+        val budget = productionAvailableBytes(128)
+        val shares = BackupShares.within(budget, merging = true)
+        val result = withTimeout(refusalWithinMillis) {
+            runCapacity(
+                config(Scenario.Merge, directory("past").resolve("library.db"), available = budget, mergeAnswer = { shares.mergeBytes + 1 }),
+                DesktopProbe(),
+                documents,
+                localChapters,
+            )
+        }
+        println(result.toJsonLine())
+        assertEquals(CapacityResult.OUTCOME_FAILED, result.outcome, "${result.reason}; checks ${result.checks}")
+        assertFalse(result.passed, "a comparison answered past its share passed")
+        assertTrue(result.reason.orEmpty().contains("NotEnoughMemory"), "the reason does not name the refusal: ${result.reason}")
+        assertEquals(true, result.checks["noWrite"], "a refused comparison wrote something")
     }
 
     @Test

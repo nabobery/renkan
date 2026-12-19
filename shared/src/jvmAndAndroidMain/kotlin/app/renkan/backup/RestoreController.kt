@@ -125,6 +125,9 @@ internal class RestoreController(
     /** What the comparisons and the reviewed plan of a merge hold now, which is 0 while no merge is offered. */
     internal val mergeReservedBytes: Long get() = mergeMemory.inUse
 
+    /** The most the comparisons and the reviewed plan of a merge have held at once. */
+    internal val mergeReservedPeakBytes: Long get() = mergeMemory.peak
+
     internal val reservedBytes: Long get() = previewReservedBytes + mergeReservedBytes
 
     fun current(): PreviewWork = work

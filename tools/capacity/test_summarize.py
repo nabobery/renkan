@@ -341,13 +341,6 @@ class SummarizeTest(unittest.TestCase):
         self.assertTrue(gates["passingRuns"], "a group of expected refusals did not pass")
         self.assertTrue(gates["noFailures"], "a group of expected refusals recorded a failure")
 
-    def test_a_merge_group_refused_for_room_is_not_gated_on_a_write_it_never_made(self):
-        refused = [runner_line("merge", run, "refusedNoMergeRoom", True, "no room") for run in range(1, 6)]
-        gates = gates_of(refused)
-        self.assertIsNone(gates["transaction"], "a merge refused before the write was gated on one")
-        self.assertIsNone(gates["coldStart"], "a merge that never reopened was gated on its speed")
-        self.assertTrue(gates["passingRuns"], "a group of expected refusals did not pass")
-
 
 if __name__ == "__main__":
     unittest.main()
