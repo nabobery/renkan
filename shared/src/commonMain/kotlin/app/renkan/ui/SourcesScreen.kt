@@ -508,19 +508,20 @@ internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources
         }
         item(key = "end") { ListEnd(opened.loading, opened.problem, source, sources) {} }
     }
-    val link = state.link
-    if (link != null) {
-        val choice = opened.link
-        // The numbers, then what the link costs; the person confirms them or goes back to the list.
-        if (choice != null && linking) {
-            LinkSourceDialog(choice, source?.name ?: "its source", onConfirm = {
-                linking = false
-                sources.confirmLink()
-            }, onCancel = { linking = false })
-        }
-        if (opened.matches.isNotEmpty() && !opened.keepsApart) {
-            SourceMatchDialog(opened.matches, name, onChoose = { sources.linkMatch(it.editionId) }, onKeepApart = sources::keepApart)
-        }
+    // The numbers, then what the link costs; the person confirms them or goes back to the list.
+    val choice = opened.link
+    if (choice != null && linking) {
+        LinkSourceDialog(choice, source?.name ?: "its source", onConfirm = {
+            linking = false
+            sources.confirmLink()
+        }, onCancel = {
+            linking = false
+            sources.cancelLink()
+        })
+    }
+    // Read or Add waits for this answer, whether a link is being set up or the person only found the title.
+    if (opened.matches.isNotEmpty() && !opened.keepsApart) {
+        SourceMatchDialog(opened.matches, name, onChoose = { sources.linkMatch(it.editionId) }, onKeepApart = sources::keepApart)
     }
     if (opened.asksSameTitle) {
         AlertDialog(

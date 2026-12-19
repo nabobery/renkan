@@ -704,7 +704,7 @@ private fun EditionHeader(
         }
         Menu("More actions for ${edition.label()}", edition) { edition, close ->
             if (onLinkToSource != null && edition.importedFrom != null && !edition.fromSource && edition.removedAt == null &&
-                canLinkToSource(edition.importedSource, sources)
+                !edition.hasFile && canLinkToSource(edition.importedSource, sources)
             ) {
                 DropdownMenuItem(
                     text = { Text("Link to its source") },

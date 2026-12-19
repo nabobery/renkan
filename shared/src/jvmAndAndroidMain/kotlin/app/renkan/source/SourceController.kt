@@ -12,6 +12,7 @@ import app.renkan.discovery.SearchState
 import app.renkan.discovery.SourceSearch
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryController
+import app.renkan.library.SourceLinkOutcome
 import app.renkan.library.storage.SourceLinkCounts
 import app.renkan.library.storage.SourceLinkOffer
 import app.renkan.library.storage.SourceLinkRefusal
@@ -101,6 +102,12 @@ class SourceController(
 
     /** Whether the person asked to add the title while the question about a match was open. */
     private var askedToAdd = false
+
+    /** The source the pending link browses, as it was when the person found the title. */
+    private var linkVisit: Visit? = null
+
+    /** How the source of a link visit answered when the visit began, so any change ends it. */
+    private class Visit(val source: SourceInstanceId, val connection: Long, val standing: SourceStanding)
     private val refreshing = HashSet<EditionId>()
     private var describing: Job? = null
 
@@ -132,6 +139,8 @@ class SourceController(
             }
         }
         for (changes in listOf(gateway.refusals, gateway.endedSignIns)) scope.launch(work) { changes.drop(1).collect { publish() } }
+        // Another account is not the one that found the title, so the visit that was under way ends.
+        scope.launch(work) { gateway.accountsChanged.drop(1).collect { endVisit() } }
     }
 
     override fun setUp(offer: SourceOffer, address: String, key: String) {
@@ -299,6 +308,8 @@ class SourceController(
         covering.cancel()
         covering = SupervisorJob(work)
         covers.forget()
+        // A link visit knows the source it browses, and ends once that source is not the one it was.
+        linkVisit = if (known != null && mutableState.value.link != null) Visit(known.id, known.connection, known.standing) else null
         mutableState.update { it.copy(browsing = known?.let { source -> Browsing(source.id, connection = source.connection) }) }
         if (source != null) {
             list(SourceQuery.Popular)
@@ -554,19 +565,34 @@ class SourceController(
     override fun confirmLink() {
         val pending = mutableState.value.link ?: return
         val listed = synchronized(lock) { opened } ?: return
-        library.linkSource(requestFor(pending, listed), pending.hiddenCategory, pending.listingVersion, pending.agreement)
         synchronized(lock) { mutableState.update { it.copy(link = null, choosingLinkSource = false) } }
-        // What the library says once the action ended is what the person reads here.
         scope.launch(work) {
-            val notice = withTimeoutOrNull(30_000) { library.state.first { it.activity == null && it.notice != null }.notice }
-            if (notice != null) synchronized(lock) { mutableState.update { it.copy(notice = notice) } }
+            // This call's own outcome, never a notice another action or an earlier one left.
+            val outcome = library.linkSource(
+                requestFor(pending, listed), pending.hiddenCategory, pending.listingVersion, pending.agreement,
+            )
+            val asked = synchronized(lock) {
+                val wanted = askedToRead to askedToAdd
+                askedToRead = null
+                askedToAdd = false
+                wanted
+            }
+            val linked = outcome is SourceLinkOutcome.Linked
+            synchronized(lock) { say(if (linked && asked.second) "${outcome.words} Add it to your library with Add to library." else outcome.words) }
+            // Only a link that was written opens the chapter or points the person to Add to library.
+            if (linked && asked.first != null) library.openImportedChapter(outcome.editionId, asked.first!!)
         }
     }
 
     override fun cancelLink() {
         val pending = synchronized(lock) {
             val current = mutableState.value.link
+            linkVisit = null
+            // Nothing the person asked for before cancelling is honoured afterwards.
+            askedToRead = null
+            askedToAdd = false
             mutableState.update { it.copy(link = null, choosingLinkSource = false) }
+            showTitle { it.copy(link = null, linkRefusal = null) }
             current
         }
         pending?.agreement?.end()
@@ -574,20 +600,16 @@ class SourceController(
     }
 
     override fun linkMatch(editionId: EditionId) = withOpened { listed ->
-        if (mutableState.value.browsing?.source == null) return@withOpened
-        val (chapter, adding) = synchronized(lock) {
-            val wanted = askedToRead to askedToAdd
-            askedToRead = null
-            askedToAdd = false
-            wanted
+        val source = mutableState.value.browsing?.source ?: return@withOpened
+        // The match is asked about as the library's own row is: what the link would do, in numbers, and
+        // what it costs. Nothing is written until the person answers.
+        val pending = PendingSourceLink(editionId, null, library.state.value.listingVersion, Agreement())
+        synchronized(lock) { mutableState.update { it.copy(link = pending) } }
+        val offer = offerFor(pending, source, listed)
+        synchronized(lock) {
+            if (mutableState.value.link !== pending) return@synchronized
+            showTitle { it.copy(matches = emptyList(), link = offer.first, linkRefusal = offer.second) }
         }
-        val match = synchronized(lock) { mutableState.value.browsing?.opened?.matches?.firstOrNull { it.editionId == editionId } }
-        val pending = PendingSourceLink(editionId, hiddenCategory = null, library.state.value.listingVersion, Agreement())
-        library.linkSource(requestFor(pending, listed), pending.hiddenCategory, pending.listingVersion, pending.agreement)
-        synchronized(lock) { showTitle { it.copy(matches = emptyList()) } }
-        if (chapter != null) library.openImportedChapter(editionId, chapter)
-        // The add stops, since the title is now linked: where to add it from is what is left to do.
-        if (adding) say("Linked “${match?.title ?: "the title"}” to its source. Add it to your library with Add to library.")
     }
 
     override fun keepApart() = synchronized(lock) {
@@ -599,15 +621,31 @@ class SourceController(
     /** What the title of [pending] would become as a link to what [listed] holds, or why it can't be one. */
     private suspend fun linkChoice(source: SourceInstanceId, listed: TitleListing): Pair<SourceLinkChoice?, SourceLinkRefusal?>? {
         val pending = mutableState.value.link ?: return null
-        val facts = try {
-            library.importedCollectionOf(pending.editionId)
-        } catch (_: Exception) {
-            null
-        } ?: return null to SourceLinkRefusal.NotEligible
-        return when (val offer = library.sourceLinkOffer(pending.editionId, source, listed.listing, pending.hiddenCategory)) {
-            is SourceLinkOffer.Offer -> SourceLinkChoice(facts.editionId, facts.title, facts.collectionNumber, facts.firstImported, offer.counts) to null
-            is SourceLinkOffer.Refused -> null to offer.reason
+        return offerFor(pending, source, listed)
+    }
+
+    /**
+     * The numbers a link of [pending]'s title would make, or why it can't be written. A read that fails
+     * says the title can't be linked, in words that name nothing, rather than escaping.
+     */
+    private suspend fun offerFor(
+        pending: PendingSourceLink,
+        source: SourceInstanceId,
+        listed: TitleListing,
+    ): Pair<SourceLinkChoice?, SourceLinkRefusal?> = try {
+        val facts = library.importedCollectionOf(pending.editionId)
+        if (facts == null) {
+            null to SourceLinkRefusal.NotEligible
+        } else {
+            when (val offer = library.sourceLinkOffer(pending.editionId, source, listed.listing, pending.hiddenCategory)) {
+                is SourceLinkOffer.Offer -> SourceLinkChoice(facts.editionId, facts.title, facts.collectionNumber, facts.firstImported, offer.counts) to null
+                is SourceLinkOffer.Refused -> null to offer.reason
+            }
         }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null to SourceLinkRefusal.NotEligible
     }
 
     /** The imported titles Read or Add would find for what [listed] shows, or none when they store nothing here. */
@@ -786,6 +824,9 @@ class SourceController(
         listing = null
         opening = null
         opened = null
+        // What Read or Add asked for belongs to the title that was shown, not to the next one.
+        askedToRead = null
+        askedToAdd = false
     }
 
     /** Called under [lock]. */
@@ -796,6 +837,23 @@ class SourceController(
 
     private fun showIfStillOpened(listing: TitleListing, change: (OpenedTitle) -> OpenedTitle) =
         synchronized(lock) { if (opened === listing) showTitle(change) }
+
+    /**
+     * Ends the pending link, its offer and the agreement behind it, since the source it was found with
+     * changed. The person asks again from the start.
+     */
+    private fun endVisit() {
+        val pending = synchronized(lock) {
+            val current = mutableState.value.link
+            linkVisit = null
+            askedToRead = null
+            askedToAdd = false
+            mutableState.update { it.copy(link = null, choosingLinkSource = false) }
+            showTitle { it.copy(link = null, linkRefusal = null) }
+            current
+        }
+        pending?.agreement?.end()
+    }
 
     /** Ends what is no longer permitted and shows the sources as stored. */
     private suspend fun settle() {
@@ -840,6 +898,10 @@ class SourceController(
                 state.copy(loaded = true, available = known.available, unread = false, sources = sources, offers = stored.offers, needingUpdate = stored.needingUpdate, browsing = browsing)
             }
             search.retain { mutableState.value.mayAsk(it) }
+            // Connected again, turned off or on, or given another extension: the visit's source changed.
+            val visit = linkVisit
+            val now = visit?.let { source -> sources.firstOrNull { it.id == source.source } }
+            if (visit != null && (now == null || now.connection != visit.connection || now.standing != visit.standing)) endVisit()
         }
     }
 

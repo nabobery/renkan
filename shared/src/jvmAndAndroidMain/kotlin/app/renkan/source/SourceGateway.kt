@@ -93,6 +93,7 @@ class SourceGateway(
 
     private val siteSessions = SiteSessions(secrets)
     private val mutableRefusals = MutableStateFlow(0L)
+    private val mutableAccounts = MutableStateFlow(0L)
     private val mutableEndedSignIns = MutableStateFlow(0L)
 
     /** What became of each website source's requests, also of those before it last started. */
@@ -255,6 +256,7 @@ class SourceGateway(
      */
     private suspend fun changingAccount(source: SourceInstanceId, change: suspend () -> Unit) = accounts.withLock {
         accountChanges[source] = accountOf(source) + 1
+        mutableAccounts.update { it + 1 }
         try {
             change()
         } finally {
@@ -267,6 +269,9 @@ class SourceGateway(
 
     /** Counts the requests for sites the person did not allow, so [asked] may have changed when it does. */
     val refusals: StateFlow<Long> = mutableRefusals.asStateFlow()
+
+    /** Counts the sources that got another account, so what was found under the one before is not used. */
+    val accountsChanged: StateFlow<Long> = mutableAccounts.asStateFlow()
 
     /** Counts the sign-ins that an answer of their site ended. */
     val endedSignIns: StateFlow<Long> = mutableEndedSignIns.asStateFlow()

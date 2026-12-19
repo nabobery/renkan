@@ -473,8 +473,23 @@ class LibraryController internal constructor(
         hiddenCategory: CategoryId?,
     ): SourceLinkOffer = database.await().read { reader -> reader.remote.sourceLinkOffer(editionId, source, listing, hiddenCategory) }
 
-    override fun linkSource(link: SourceLinkRequest, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) =
-        start(Linking) { linkSourceNow(link, hiddenCategory, listingVersion, agreement) }
+    override suspend fun linkSource(
+        link: SourceLinkRequest,
+        hiddenCategory: CategoryId?,
+        listingVersion: Long,
+        agreement: Agreement,
+    ): SourceLinkOutcome {
+        val answered = CompletableDeferred<SourceLinkOutcome>()
+        // Admission and registration are one step, so closing waits for a link that was admitted.
+        val action = startAction(Linking) {
+            val outcome = linkSourceNow(link, hiddenCategory, listingVersion, agreement)
+            answered.complete(outcome)
+            outcome.words
+        } ?: return SourceLinkOutcome.NotStarted
+        // This action ends even when the library closes under it, and nothing written is abandoned.
+        action.join()
+        return if (answered.isCompleted) answered.getCompleted() else SourceLinkOutcome.NotStarted
+    }
 
     /**
      * Writes the link of [link], a title from a backup and the listing the person found, as [linkFile]
@@ -483,14 +498,14 @@ class LibraryController internal constructor(
      * it found the title with. The link is read back in a new transaction, and an outcome that can't
      * be read is said, never retried.
      */
-    private suspend fun linkSourceNow(link: SourceLinkRequest, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement): String? {
+    private suspend fun linkSourceNow(link: SourceLinkRequest, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement): SourceLinkOutcome {
         val db = database.await()
-        val writer = links ?: return SOURCE_LINK_REFUSED
+        val writer = links ?: return SourceLinkOutcome.Refused(SOURCE_LINK_REFUSED)
         // Held while the listing is checked and the link is written, so no other one is published between.
         return listing.withLock {
-            if (!mutableState.value.agreesToListing(listingVersion)) return@withLock SOURCE_LINK_CHANGED
+            if (!mutableState.value.agreesToListing(listingVersion)) return@withLock SourceLinkOutcome.Refused(SOURCE_LINK_CHANGED)
             withContext(NonCancellable) {
-                val stored = try {
+                try {
                     val agreed = writer.linkFrom(link) { w ->
                         // Checked in the transaction, since the window can close while the write waits for the database.
                         val current = agreement.active && synchronized(admission) { !restoreWritesClosed }
@@ -502,33 +517,33 @@ class LibraryController internal constructor(
                         }
                         current
                     }
-                    if (!agreed) return@withContext SOURCE_LINK_CHANGED
-                    true
+                    if (!agreed) return@withContext SourceLinkOutcome.Refused(SOURCE_LINK_CHANGED)
                 } catch (refused: SourceLinkSourceChangedException) {
-                    return@withContext refused.message
+                    return@withContext SourceLinkOutcome.Refused(refused.message ?: SOURCE_LINK_CHANGED)
                 } catch (refused: SourceLinkOwnedException) {
-                    return@withContext refused.message
+                    return@withContext SourceLinkOutcome.Refused(refused.message ?: SOURCE_LINK_REFUSED)
                 } catch (refused: SourceLinkNoOverlapException) {
-                    return@withContext refused.message
+                    return@withContext SourceLinkOutcome.Refused(refused.message ?: SOURCE_LINK_REFUSED)
                 } catch (refused: SourceLinkNotEligibleException) {
-                    return@withContext refused.message
+                    return@withContext SourceLinkOutcome.Refused(refused.message ?: SOURCE_LINK_REFUSED)
                 } catch (_: LibraryStaleStateException) {
-                    return@withContext SOURCE_LINK_CHANGED
+                    return@withContext SourceLinkOutcome.Refused(SOURCE_LINK_CHANGED)
                 } catch (_: Exception) {
-                    // Only a new transaction can establish what the library holds after a failed response.
-                    false
+                    // The response was lost. Only the read-back can say what the library holds now.
                 }
-                try {
-                    val link = db.read { it.imports.importedLink(link.editionId) }
-                    if (!stored || link == null) {
-                        SOURCE_LINK_UNCONFIRMED
-                    } else {
-                        val title = db.read { it.imports.collectionOf(link.editionId) }?.title
-                        if (title == null) SOURCE_LINKED else "Linked “$title” to its source."
-                    }
+                // A new transaction, which is what turns a lost response into an answer either way.
+                val link = try {
+                    db.read { it.imports.importedLink(link.editionId) }
                 } catch (_: Exception) {
-                    SOURCE_LINK_UNCONFIRMED
+                    return@withContext SourceLinkOutcome.Unknown(SOURCE_LINK_UNCONFIRMED)
                 }
+                if (link == null) return@withContext SourceLinkOutcome.Refused(SOURCE_LINK_REFUSED)
+                val title = try {
+                    db.read { it.imports.collectionOf(link.editionId) }?.title
+                } catch (_: Exception) {
+                    null
+                }
+                SourceLinkOutcome.Linked(link.editionId, if (title == null) SOURCE_LINKED else "Linked “$title” to its source.")
             }
         }
     }
@@ -825,13 +840,16 @@ class LibraryController internal constructor(
     }
 
     /**
-     * Opens the chapter of [editionId] that the backup stored under [chapterKey], once that title is
-     * linked to a source, so a chapter the person asked to read opens where the title was linked.
-     * Does nothing when the title has no such chapter.
+     * Opens the chapter of [editionId] that [chapterKey] names, once that title is linked to a source,
+     * so a chapter the person asked to read opens where the title was linked. The source's own rows
+     * come first, since it can list a chapter the backup never had; the backup's follow.
      */
     internal suspend fun openImportedChapter(editionId: EditionId, chapterKey: String) {
         val chapter = try {
-            database.await().read { reader -> reader.imports.chapters(editionId).firstOrNull { it.facts.key == chapterKey }?.chapterId }
+            database.await().read { reader ->
+                reader.remote.remoteChapters(editionId).firstOrNull { it.key == chapterKey }?.chapterId
+                    ?: reader.imports.chapters(editionId).firstOrNull { it.facts.key == chapterKey }?.chapterId
+            }
         } catch (_: Exception) {
             null
         } ?: return
@@ -1186,11 +1204,20 @@ class LibraryController internal constructor(
      */
     @OptIn(DelicateCoroutinesApi::class)
     private fun start(activity: LibraryActivity, action: suspend () -> String?) {
+        startAction(activity, action)
+    }
+
+    /**
+     * [start], saying which job runs, so a caller that has to report its own action's outcome can wait
+     * for it. Null when nothing was admitted.
+     */
+    @OptIn(DelicateCoroutinesApi::class)
+    private fun startAction(activity: LibraryActivity, action: suspend () -> String?): Job? {
         synchronized(admission) {
-            if (restoreWritesClosed || activeRestoreWrite != null) return
+            if (restoreWritesClosed || activeRestoreWrite != null) return null
             while (true) {
                 val current = mutableState.value
-                if (!current.canStartAction) return
+                if (!current.canStartAction) return null
                 if (mutableState.compareAndSet(current, current.copy(activity = activity, notice = null, undoableRemoval = null))) break
             }
             running = scope.launch(start = CoroutineStart.ATOMIC) {
@@ -1215,6 +1242,7 @@ class LibraryController internal constructor(
                 }
             }
         }
+        return running
     }
 
     /**
@@ -1571,7 +1599,7 @@ class LibraryController internal constructor(
 
     /** The library, with the edition [unlisted] while it still is not listed. Other editions never added are left unread. */
     private fun LibraryReader.listing(unlisted: EditionId?): Listing {
-        val added = display.members().map { libraryEdition(it.title, it.edition, it.origin) }
+        val added = display.members().map { libraryEdition(it.title, it.edition, it.origin, hasFile = it.hasFile) }
         return Listing(
             editions = added.filter { it.removedAt == null },
             removed = added.filter { it.removedAt != null }.sortedByDescending { it.removedAt },
@@ -1628,7 +1656,7 @@ class LibraryController internal constructor(
     private fun LibraryReader.unlistedEdition(editionId: EditionId): LibraryEdition? {
         val member = display.member(editionId) ?: return null
         if (member.edition.added && member.edition.removedAt == null) return null
-        return libraryEdition(member.title, member.edition, member.origin)
+        return libraryEdition(member.title, member.edition, member.origin, hasFile = member.hasFile)
     }
 
     /**
@@ -1653,6 +1681,7 @@ class LibraryController internal constructor(
         edition: EditionRecord,
         origin: ImportedOrigin? = null,
         source: SourceInstance? = remote.remoteEdition(edition.id)?.let { remote.source(it.sourceId) },
+        hasFile: Boolean = false,
     ) = LibraryEdition(
         id = edition.id,
         seriesTitle = title,
@@ -1685,6 +1714,7 @@ class LibraryController internal constructor(
         sourceName = source?.displayName,
         sourceId = source?.id,
         importedSource = if (origin == null) null else imports.followedSource(edition.id),
+        hasFile = hasFile,
     )
 
     /** The chapters of [editionId] with their titles, in the order the library lists them. */

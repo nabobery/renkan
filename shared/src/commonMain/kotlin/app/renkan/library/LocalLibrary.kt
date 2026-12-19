@@ -151,9 +151,13 @@ interface LocalLibrary {
      * Links the imported title of [link] to the source of its ticket, as an action of the library: it
      * waits for another action, checks again in its write the source and account, the approved sites,
      * the listing [listingVersion] showed, [hiddenCategory], [agreement] and the closing, writes
-     * nothing else, and reads the link back in a new transaction. Refused with fixed words.
+     * nothing else, and reads the link back in a new transaction.
+     *
+     * It returns once this call's action ended, with what it did, so a caller never reads another
+     * action's notice or an older one. Refusals use fixed words.
      */
-    fun linkSource(link: SourceLinkRequest, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) = Unit
+    suspend fun linkSource(link: SourceLinkRequest, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement): SourceLinkOutcome =
+        SourceLinkOutcome.NotStarted
 
     /**
      * Takes the edition out of the library without touching its files. Its access to them, its
@@ -319,8 +323,33 @@ data class LibraryEdition(
     val importedFrom: ImportedOrigin? = null,
     /** The source the title's collection follows, or null when it follows none yet, so its first link picks one. */
     val importedSource: SourceInstanceId? = null,
+    /** Whether a file is bound to the edition or to one of its chapters, so linking it a source would lose it. */
+    val hasFile: Boolean = false,
 ) {
     val fromSource: Boolean get() = sourceName != null
+}
+
+/**
+ * What a link did, as the call that asked for it sees it. Nothing else says it: a notice published by
+ * another action, or by an earlier one, is never this link's own outcome.
+ */
+sealed interface SourceLinkOutcome {
+    /** What the library says about this outcome, in fixed words that name no title, key or address. */
+    val words: String
+
+    /** The title is linked, and [words] says so, with the title the library shows. */
+    data class Linked(val editionId: EditionId, override val words: String) : SourceLinkOutcome
+
+    /** Nothing was written, for the reason [words] gives. */
+    data class Refused(override val words: String) : SourceLinkOutcome
+
+    /** Nothing ran, since another action or the closing had the library. */
+    data object NotStarted : SourceLinkOutcome {
+        override val words = "The library is busy with something else, so the title wasn't linked. Try again."
+    }
+
+    /** The write may have happened, and only a later look can tell. Nothing retries. */
+    data class Unknown(override val words: String) : SourceLinkOutcome
 }
 
 /**

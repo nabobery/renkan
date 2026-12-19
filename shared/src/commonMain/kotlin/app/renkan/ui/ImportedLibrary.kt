@@ -164,7 +164,9 @@ internal fun OutsideDialog(
                                     },
                                     enabled = state.writable && state.canStartAction,
                                 ) { Text("Add to library") }
-                                if (onLinkToSource != null && !details.title.linked && canLinkToSource(details.title.follows, standings)) {
+                                if (onLinkToSource != null && !details.title.linked && !details.title.hasFile &&
+                                    canLinkToSource(details.title.follows, standings)
+                                ) {
                                     TextButton(
                                         onClick = { onLinkToSource(chosen, category) },
                                         enabled = state.writable && state.canStartAction,

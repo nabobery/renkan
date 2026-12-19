@@ -20,11 +20,18 @@ data class OutsideTitle(
     val origin: ImportedOrigin,
     val follows: SourceInstanceId? = null,
     val linked: Boolean = false,
+    val hasFile: Boolean = false,
 )
 
 data class ListingPage<T>(val rows: List<T>, val hasNext: Boolean)
 
-internal class Member(val title: String, val edition: EditionRecord, val origin: ImportedOrigin?)
+/** Whether a file is bound to the edition or to one of its chapters, which a link to a source would lose. */
+private const val HAS_FILE = """(
+    EXISTS (SELECT 1 FROM local_file_binding b WHERE b.edition_id = e.id)
+    OR EXISTS (SELECT 1 FROM chapter c JOIN local_file_binding b ON b.chapter_id = c.id WHERE c.edition_id = e.id)
+)"""
+
+internal class Member(val title: String, val edition: EditionRecord, val origin: ImportedOrigin?, val hasFile: Boolean = false)
 
 internal class ListedChapter(
     val id: ChapterId,
@@ -111,13 +118,13 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
         val names = sourceNames()
         return list(
             """
-            SELECT s.title, e.id, e.series_id, e.name, e.favorite, e.removed_at, i.collection_id, i.source_key
+            SELECT s.title, e.id, e.series_id, e.name, e.favorite, e.removed_at, i.collection_id, i.source_key, $HAS_FILE
             FROM series s JOIN edition e ON e.series_id = s.id $ORIGIN
             WHERE $EDITION_ADDED ORDER BY s.rowid, e.rowid
             """,
         ) {
             val record = EditionRecord(EditionId(it.getText(1)), SeriesId(it.getText(2)), it.textOrNull(3), it.getLong(4) == 1L, it.time(5), added = true)
-            Member(it.getText(0), record, it.origin(6, names))
+            Member(it.getText(0), record, it.origin(6, names), it.getLong(8) == 1L)
         }
     }
 
@@ -126,7 +133,7 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
         val names = sourceNames(editionId)
         return list(
             """
-            SELECT s.title, e.id, e.series_id, e.name, e.favorite, e.removed_at, i.collection_id, i.source_key, $EDITION_ADDED
+            SELECT s.title, e.id, e.series_id, e.name, e.favorite, e.removed_at, i.collection_id, i.source_key, $EDITION_ADDED, $HAS_FILE
             FROM series s JOIN edition e ON e.series_id = s.id $ORIGIN
             WHERE e.id = ?
             """,
@@ -135,7 +142,7 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
             val record = EditionRecord(
                 EditionId(it.getText(1)), SeriesId(it.getText(2)), it.textOrNull(3), it.getLong(4) == 1L, it.time(5), it.getLong(8) == 1L,
             )
-            Member(it.getText(0), record, it.origin(6, names))
+            Member(it.getText(0), record, it.origin(6, names), it.getLong(9) == 1L)
         }.singleOrNull()
     }
 
@@ -173,7 +180,8 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
             SELECT e.id, s.title, i.collection_id, i.source_key,
                 (SELECT y.source_instance_id FROM imported_edition x JOIN remote_edition y ON y.edition_id = x.edition_id
                  WHERE x.collection_id = i.collection_id LIMIT 1),
-                EXISTS (SELECT 1 FROM remote_edition y WHERE y.edition_id = e.id)
+                EXISTS (SELECT 1 FROM remote_edition y WHERE y.edition_id = e.id),
+                $HAS_FILE
             FROM edition e JOIN series s ON s.id = e.series_id $ORIGIN
             WHERE $OUTSIDE AND $visibility $selected ORDER BY e.rowid LIMIT ? OFFSET ?
             """,
@@ -185,6 +193,7 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
                 checkNotNull(it.origin(2, names)),
                 it.textOrNull(4)?.let(::SourceInstanceId),
                 it.getLong(5) == 1L,
+                it.getLong(6) == 1L,
             )
         }
     }
