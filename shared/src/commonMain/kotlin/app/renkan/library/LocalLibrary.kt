@@ -43,6 +43,18 @@ interface LocalLibrary {
     /** Asks for the file or folder that now holds [chapterId] and points the chapter at it. */
     fun relink(chapterId: ChapterId)
 
+    /**
+     * Links the chapter file [chapter] of a title from a backup as its pages. [hiddenCategory] is the
+     * hidden category the listing that showed the chapter reveals, or null when it showed visible
+     * chapters, and [listingVersion] and [agreement] are those of that listing or window. Refused
+     * while an action runs, and with a notice, writing nothing, once that listing was replaced, the
+     * agreement ended, the library began closing, or the chapter gained pages or a file.
+     */
+    fun linkFile(chapter: LibraryChapter, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement)
+
+    /** Links a folder of page images [chapter] as its pages, as [linkFile] does. */
+    fun linkFolder(chapter: LibraryChapter, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement)
+
     /** Stops the running action. What it already committed stays. */
     fun cancel()
 
@@ -52,8 +64,9 @@ interface LocalLibrary {
     /**
      * Opens [chapterId] for reading at its saved place, alongside any running action. Does nothing
      * while a chapter is open or when this platform cannot show pages. A chapter from a source also
-     * opens when its edition was never added or is removed, which neither adds nor restores it. The
-     * library looks such a chapter up first, and the next call that opens or closes a chapter ends that.
+     * opens when its edition was never added or is removed, which neither adds nor restores it, and so
+     * does a chapter with a file in a title from a backup that shows outside the library. The library
+     * looks such a chapter up first, and the next call that opens or closes a chapter ends that.
      * A chapter whose pages are not known yet opens when [LibraryState.canOpen] it, and the reader
      * asks its source for them.
      */
@@ -88,6 +101,9 @@ interface LocalLibrary {
      */
     fun markRead(chapter: LibraryChapter)
 
+    /** Marks from an Outside window while its revealed category and [agreement] still permit it. */
+    fun markRead(chapter: LibraryChapter, hiddenCategory: CategoryId?, agreement: Agreement) = markRead(chapter)
+
     /**
      * Starts reading [chapter], as the library showed it, over: its place, furthest point and read
      * mark are cleared, and its bookmark, history and earlier reads are kept. Refused with a notice
@@ -95,6 +111,9 @@ interface LocalLibrary {
      * for reading stops saving its place and says why.
      */
     fun markUnread(chapter: LibraryChapter)
+
+    /** Resets from an Outside window while its revealed category and [agreement] still permit it. */
+    fun markUnread(chapter: LibraryChapter, hiddenCategory: CategoryId?, agreement: Agreement) = markUnread(chapter)
 
     /**
      * Takes the edition out of the library without touching its files. Its access to them, its
@@ -161,9 +180,10 @@ data class OutsideTitleDetails(val title: OutsideTitle, val chapters: ListingPag
  * [savingImport] is true while a backup is merged into the library.
  *
  * [editions] are the editions in the library, including those of hidden categories, and [removed]
- * those taken out of it, the most recently removed first. [unlisted] is the edition from a source
- * whose chapter was opened last, when it was never added or is removed. Its chapters continue into
- * each other and take marks like those of [editions]. [history] lists chapters of [editions], and
+ * those taken out of it, the most recently removed first. [unlisted] is the edition whose chapter
+ * was opened last: a source edition that was never added or is removed, or an imported title outside
+ * the library. Its chapters continue into each other; showing it grants no permission to change it.
+ * [history] lists chapters of [editions], and
  * of titles kept outside the library, by when they were last read, the most
  * recent first: at least the [HISTORY_LENGTH] most recent, and the [HISTORY_LENGTH] most recent
  * outside hidden categories. [historyFor] chooses those shown. [readsSources] says whether chapters
@@ -191,6 +211,9 @@ data class LibraryState(
     val readsSources: Boolean = false,
     val categoriesCurrent: Boolean = false,
     val outside: OutsideCounts = OutsideCounts(),
+
+    /** Whether a file or folder on this device is bound to any chapter, including one shown outside the library. */
+    val hasLocalFiles: Boolean = false,
     val listingVersion: Long = 0,
     val updatingPrivacy: Boolean = false,
     val updatingRestore: Boolean = false,
@@ -247,6 +270,8 @@ data class LibraryEdition(
  * saved place. [revision] is the chapter's current set of pages, and [generation] counts how often
  * its progress started over, so a mark made from this listing is refused once either is out of date.
  * A chapter from a source has no [revision] until its pages are known, and then only takes a bookmark.
+ * [imported] marks a chapter of a title that came from a backup, whose name and title belong to the
+ * app it came from and so are kept out of what Renkan says about it.
  */
 data class LibraryChapter(
     val id: ChapterId,
@@ -263,11 +288,16 @@ data class LibraryChapter(
     val number: String? = null,
     val claim: ImportedReadingFacts? = null,
     val importedDate: Instant? = null,
+    val imported: Boolean = false,
 )
 
 data class LibraryCategory(val id: CategoryId, val name: String, val hidden: Boolean)
 
-/** The last time [chapterId] of [editionId] was read, with the titles to show for it. */
+/**
+ * The last time [chapterId] of [editionId] was read, with the titles to show for it. [imported] is
+ * true for a chapter of a title that came from a backup, whether or not it has a file, and whatever
+ * [fromBackup] says about which of its two histories was the last read.
+ */
 data class LibraryHistoryEntry(
     val chapterId: ChapterId,
     val editionId: EditionId,
@@ -278,6 +308,7 @@ data class LibraryHistoryEntry(
     val hidden: Boolean = false,
     val fromBackup: Boolean = false,
     val disconnected: Boolean = false,
+    val imported: Boolean = false,
 )
 
 enum class ChapterAvailability {
@@ -305,7 +336,7 @@ enum class ChapterAvailability {
     Disconnected,
 }
 
-enum class LibraryActivity { Adding, Checking, Relinking }
+enum class LibraryActivity { Adding, Checking, Relinking, Linking }
 
 /** A decision the running action waits for. [answer] receives true for the confirming choice. */
 class LibraryQuestion(

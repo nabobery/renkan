@@ -108,6 +108,14 @@ class LibraryScreenTest {
             calls += "relink ${chapterId.value}"
         }
 
+        override fun linkFile(chapter: LibraryChapter, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) {
+            calls += "link file ${chapter.id.value} $listingVersion"
+        }
+
+        override fun linkFolder(chapter: LibraryChapter, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) {
+            calls += "link folder ${chapter.id.value} $listingVersion"
+        }
+
         override fun cancel() {
             calls += "cancel"
         }
@@ -917,6 +925,7 @@ class LibraryScreenTest {
             LibraryState(
                 loaded = true,
                 editions = listOf(standard),
+                hasLocalFiles = true,
                 removed = listOf(collector),
                 notice = "Removed “Collector” from your library.",
                 undoableRemoval = collector.id,
@@ -1050,7 +1059,7 @@ class LibraryScreenTest {
 
     @Test
     fun libraryListsChaptersWithTheirStateAndRelinkForUnavailableOnes() {
-        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), notice = "Added 4 chapters."))
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), hasLocalFiles = true, notice = "Added 4 chapters."))
         runComposeUiTest {
             setContent { RenkanApp(library = library, darkTheme = false) }
 
@@ -1071,7 +1080,7 @@ class LibraryScreenTest {
 
     @Test
     fun runningActionCanBeCancelledAndBlocksOtherActions() {
-        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), activity = LibraryActivity.Checking))
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), hasLocalFiles = true, activity = LibraryActivity.Checking))
         runComposeUiTest {
             setContent { RenkanApp(library = library, darkTheme = true) }
 
@@ -1182,7 +1191,7 @@ class LibraryScreenTest {
 
     @Test
     fun choosingAChapterOpensItAndBackReturnsToTheLibrary() {
-        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), activity = LibraryActivity.Checking))
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), hasLocalFiles = true, activity = LibraryActivity.Checking))
         runComposeUiTest {
             setContent { RenkanApp(library = library, darkTheme = false) }
 

@@ -48,6 +48,12 @@ internal fun ImportedHeader(origin: ImportedOrigin) {
     Text("Not connected · This backup contains no pages.", style = MaterialTheme.typography.bodyMedium)
 }
 
+/**
+ * How a chapter of a title from a backup is linked, as the window or listing that showed it saw it:
+ * [hiddenCategory] is the one hidden category it revealed, or null when it showed visible titles.
+ */
+internal class ChapterLink(val hiddenCategory: CategoryId?, val listingVersion: Long, val agreement: Agreement)
+
 @Composable
 internal fun OutsideButton(state: LibraryState, library: LocalLibrary, open: () -> Unit) {
     val counts = state.outside
@@ -137,7 +143,15 @@ internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: ()
                                 ) { Text("Add to library") }
                             },
                         ) { details, chapter ->
-                            Chapter(chapter, details.title.seriesTitle, false, state.writable, false, dialogActions(library, state.listingVersion))
+                            Chapter(
+                                chapter,
+                                details.title.seriesTitle,
+                                canOpen = chapter.revision != null,
+                                writable = state.writable,
+                                canRelink = state.canStartAction,
+                                library = actions,
+                                link = ChapterLink(category, state.listingVersion, agreement),
+                            )
                         }
                     }
                 }

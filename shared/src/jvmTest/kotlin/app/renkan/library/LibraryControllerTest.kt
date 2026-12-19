@@ -556,7 +556,7 @@ class LibraryControllerTest {
 
         assertEquals("Update changed chapters?", readded.title)
         assertEquals(
-            "1 chapter already in your library now has different pages. Updating keeps its place in your library.",
+            "1 chapter now has different pages.",
             readded.message,
         )
         assertEquals("Update", readded.confirmLabel)
@@ -2115,8 +2115,27 @@ class LibraryControllerTest {
         }
         val controller = open()
         try {
-            val before = controller.idle()
+            // A chapter of the imported title that Renkan linked a file to and then read itself, so
+            // its history is one of the library's own rows rather than the other app's.
+            val seeded = controller.idle()
+            val linked = seeded.editions.single { edition -> edition.chapters.isNotEmpty() }
+                .chapters.single { it.title == "Name of /1" }
+            picker.choose(archive("Linked/Ch. 1.cbz", "1"))
+            controller.linkFile(linked, hiddenCategory = null, seeded.listingVersion, Agreement())
+            controller.state.first { it.notice == "Linked 1 chapter." }
+            val linkedListing = controller.state.first { it.notice == "Linked 1 chapter." && it.activity == null }.listingVersion
+            rawExecute(databasePath, "INSERT INTO reading_history (chapter_id, read_at) VALUES ('${linked.id.value}', 1700000000000)")
+            controller.retryListing()
+
+            // The listing that read the row, not the one the link left.
+            val before = controller.awaitState {
+                it.listingVersion > linkedListing && it.categoriesCurrent && it.history.any { entry -> entry.chapterId == linked.id }
+            }
             assertEquals(2, before.history.size)
+            // Nothing about the row tells that its chapter came from a backup, now that it has pages.
+            val linkedEntry = before.history.single { it.chapterId == linked.id }
+            assertTrue(!linkedEntry.fromBackup && !linkedEntry.disconnected)
+
             rawExecute(databasePath, "ALTER TABLE reading_history RENAME TO history_away")
             controller.hideCategory(before.categories.single { it.name == "Reading" }.id)
             val after = controller.awaitState { it.listingVersion >= before.listingVersion + 2 }
@@ -2126,10 +2145,77 @@ class LibraryControllerTest {
             val refreshed = controller.awaitState { it.categoriesCurrent }
             assertTrue(refreshed.historyFor(false).isEmpty())
             assertEquals(2, refreshed.historyFor(true).size)
+            assertTrue(refreshed.historyFor(true).any { it.chapterId == linked.id })
             assertEquals(1, refreshed.outside.hidden)
         } finally {
             controller.close()
         }
+    }
+
+    @Test
+    fun markingAChapterTheLibraryDoesNotHaveWritesNothingAndShowsARefusal() = library {
+        picker.choose(archive("Standard/Ch. 1.cbz", "1"))
+        val controller = open()
+        val listed = controller.run { addFile() }
+        val chapter = listed.editions.single().chapters.single()
+        val missing = chapter.copy(id = ChapterId("missing"))
+
+        val before = controller.idle()
+        controller.markRead(missing)
+        val after = controller.awaitState { it.listingVersion > before.listingVersion }
+        controller.close()
+
+        assertEquals("“${chapter.title}” changed since the library showed it, so it wasn't marked. Try again.", after.notice)
+        assertEquals(emptyList(), completionGenerations(missing.id))
+        assertEquals(emptyList(), completionGenerations(chapter.id))
+    }
+
+    @Test
+    fun markingAChapterOfATitleThatWasRemovedWritesNothing() = library {
+        picker.choose(archive("Standard/Ch. 1.cbz", "1"))
+        val controller = open()
+        val listed = controller.run { addFile() }
+        val edition = listed.editions.single()
+        val chapter = edition.chapters.single()
+
+        controller.removeEdition(edition.id)
+        val removed = controller.awaitState { it.removed.isNotEmpty() }
+        controller.markUnread(chapter)
+        val after = controller.awaitState { it.listingVersion > removed.listingVersion }
+        controller.close()
+
+        assertEquals("“${chapter.title}” changed since the library showed it, so it wasn't marked. Try again.", after.notice)
+        assertEquals(emptyList(), completionGenerations(chapter.id))
+        assertEquals(0, withLibrary(databasePath) { db -> db.read { it.readingProgress(chapter.id) }.generation })
+    }
+
+    @Test
+    fun anOrdinaryTitleInAHiddenCategoryStillTakesAMark() = library {
+        picker.choose(archive("Standard/Ch. 1.cbz", "1"))
+        val controller = open()
+        val listed = controller.run { addFile() }
+        val edition = listed.editions.single()
+        val chapter = edition.chapters.single()
+
+        // The title the library lists is put in a category, and that category is hidden.
+        controller.createCategory("Private")
+        val category = controller.awaitState { it.categories.isNotEmpty() }.categories.single()
+        controller.setCategoryMember(edition.id, category.id, member = true)
+        controller.awaitState { it.editions.single().categories == setOf(category.id) }
+        val before = controller.idle().listingVersion
+        controller.hideCategory(category.id)
+        val hidden = controller.awaitState {
+            it.categoriesCurrent && it.listingVersion > before && it.categories.single().hidden
+        }
+
+        // A title the library lists takes its mark whether or not its category is shown.
+        controller.markRead(chapter)
+        val after = controller.awaitState { it.listingVersion > hidden.listingVersion }
+        controller.close()
+
+        assertTrue(after.editions.single().chapters.single().read)
+        assertEquals(listOf(0L), completionGenerations(chapter.id))
+        assertEquals(hidden.notice, after.notice)
     }
 
     /** One imported title outside the library and visible, and one hidden in the category named "Private". */

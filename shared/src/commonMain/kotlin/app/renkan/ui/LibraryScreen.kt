@@ -227,7 +227,7 @@ fun LibraryScreen(
                             .padding(horizontal = 16.dp, vertical = 4.dp),
                     )
                     EmptyLibrary(Modifier.weight(1f)) {
-                        AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup)
+                        AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, rescan = state.hasLocalFiles)
                         OutsideButton(state, library) { dialog = LibraryDialog.Outside }
                         if (visibility != null && state.categories.any { it.hidden }) {
                             HiddenChip(showHidden) { showHidden = it }
@@ -448,6 +448,11 @@ private fun LibraryContent(
     modifier: Modifier = Modifier,
 ) {
     val history = state.historyFor(includeHidden = showHidden)
+    // A hidden category is revealed by the filter that chose it. Another listing, filter or reveal ends
+    // what was agreed here, and crossing the two panes keeps it.
+    val revealed = (filter as? LibraryFilter.Category)?.takeIf { it.chosenHidden }?.id
+    val agreement = remember(library, state.listingVersion, filter, showHidden) { Agreement() }
+    DisposableEffect(agreement) { onDispose { agreement.end() } }
     BoxWithConstraints(modifier) {
         val lines = noticeLines(maxHeight)
         val statusHeight = maxHeight / 3
@@ -464,7 +469,10 @@ private fun LibraryContent(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 4.dp),
             )
-            Panes(state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, Modifier.weight(1f))
+            Panes(
+                state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
+                revealed, agreement, Modifier.weight(1f),
+            )
         }
     }
 }
@@ -483,12 +491,14 @@ private fun Panes(
     onRefresh: ((EditionId) -> Unit)?,
     sources: Map<SourceInstanceId, SourceStanding>,
     onCheckBackup: (() -> Unit)?,
+    revealed: CategoryId?,
+    agreement: Agreement,
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(modifier.fillMaxWidth()) {
         if (maxWidth >= TwoPaneWidth) {
             Row(Modifier.fillMaxSize()) {
-                Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, Modifier.weight(1f).fillMaxHeight())
+                Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, revealed, agreement, Modifier.weight(1f).fillMaxHeight())
                 VerticalDivider()
                 History(history, heading = true, onOpen = library::openChapter, modifier = Modifier.width(HistoryWidth).fillMaxHeight())
             }
@@ -501,7 +511,7 @@ private fun Panes(
                     Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Recently read", maxLines = 1, overflow = TextOverflow.Ellipsis) })
                 }
                 if (tab == 0) {
-                    Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, Modifier.weight(1f))
+                    Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, revealed, agreement, Modifier.weight(1f))
                 } else {
                     History(history, heading = false, onOpen = library::openChapter, modifier = Modifier.weight(1f))
                 }
@@ -522,11 +532,13 @@ private fun Editions(
     onRefresh: ((EditionId) -> Unit)?,
     sources: Map<SourceInstanceId, SourceStanding>,
     onCheckBackup: (() -> Unit)?,
+    revealed: CategoryId?,
+    agreement: Agreement,
     modifier: Modifier = Modifier,
 ) {
     if (state.editions.isEmpty()) {
         EmptyLibrary(modifier) {
-            AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup)
+            AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, rescan = state.hasLocalFiles)
             OutsideButton(state, library) { onDialog(LibraryDialog.Outside) }
             if (state.categories.any { it.hidden }) HiddenChip(showHidden, onShowHidden)
         }
@@ -541,7 +553,7 @@ private fun Editions(
     ) {
         item {
             Box(Modifier.widthIn(max = ContentWidth).fillMaxWidth()) {
-                AddButtons(library, enabled = state.canStartAction, centered = false, onCheckBackup, rescan = state.editions.any { it.importedFrom == null })
+                AddButtons(library, enabled = state.canStartAction, centered = false, onCheckBackup, rescan = state.hasLocalFiles)
             }
         }
         item { OutsideButton(state, library) { onDialog(LibraryDialog.Outside) } }
@@ -568,7 +580,15 @@ private fun Editions(
             itemsIndexed(edition.chapters, key = { _, chapter -> "chapter:${chapter.id.value}" }, contentType = { _, _ -> "chapter" }) { index, chapter ->
                 CardPart(first = false, last = index == edition.chapters.lastIndex) {
                     if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                    Chapter(chapter, edition.label(), state.canOpen(edition, chapter), state.writable, state.canStartAction, library)
+                    Chapter(
+                        chapter,
+                        edition.label(),
+                        state.canOpen(edition, chapter),
+                        state.writable,
+                        state.canStartAction,
+                        library,
+                        edition.linkFor(state.listingVersion, revealed, agreement),
+                    )
                 }
             }
         }
@@ -710,10 +730,19 @@ private fun LibraryEdition.tags(categories: List<LibraryCategory>): String? {
 
 /**
  * A chapter that opens for reading when chosen if it [canOpen], with a way to relink it when its file cannot be
- * used, and a menu to mark it and bookmark it.
+ * used, a way to give a chapter of a title from a backup a file when [link] is given, and a menu to mark it and
+ * bookmark it.
  */
 @Composable
-internal fun Chapter(chapter: LibraryChapter, editionLabel: String, canOpen: Boolean, writable: Boolean, canRelink: Boolean, library: LocalLibrary) {
+internal fun Chapter(
+    chapter: LibraryChapter,
+    editionLabel: String,
+    canOpen: Boolean,
+    writable: Boolean,
+    canRelink: Boolean,
+    library: LocalLibrary,
+    link: ChapterLink? = null,
+) {
     Row(
         modifier = Modifier
             .fillMaxWidth()
@@ -750,8 +779,27 @@ internal fun Chapter(chapter: LibraryChapter, editionLabel: String, canOpen: Boo
                 modifier = Modifier.semantics { contentDescription = "Relink ${chapter.title}" },
             ) { Text("Relink") }
         }
-        Menu("More actions for ${chapter.title} in $editionLabel", chapter) { chapter, close ->
-            if (chapter.claim != null) {
+        Menu("More actions for ${chapter.title} in $editionLabel", chapter to link) { (chapter, link), close ->
+            if (link != null && chapter.revision == null) {
+                DropdownMenuItem(
+                    text = { Text("Link a file…") },
+                    enabled = canRelink,
+                    onClick = {
+                        close()
+                        library.linkFile(chapter, link.hiddenCategory, link.listingVersion, link.agreement)
+                    },
+                )
+                DropdownMenuItem(
+                    text = { Text("Link a folder…") },
+                    enabled = canRelink,
+                    onClick = {
+                        close()
+                        library.linkFolder(chapter, link.hiddenCategory, link.listingVersion, link.agreement)
+                    },
+                )
+            }
+            // Clear imported reading is for a claim without pages; with pages the claim is what Mark as unread clears.
+            if (chapter.claim != null && chapter.revision == null) {
                 DropdownMenuItem(
                     text = { Text("Clear imported reading") },
                     enabled = writable,
@@ -767,17 +815,17 @@ internal fun Chapter(chapter: LibraryChapter, editionLabel: String, canOpen: Boo
                     enabled = writable,
                     onClick = {
                         close()
-                        library.markRead(chapter)
+                        if (link == null) library.markRead(chapter) else library.markRead(chapter, link.hiddenCategory, link.agreement)
                     },
                 )
             }
-            if (chapter.read || chapter.started) {
+            if (chapter.read || chapter.started || (chapter.claim != null && chapter.revision != null)) {
                 DropdownMenuItem(
                     text = { Text("Mark as unread") },
                     enabled = writable,
                     onClick = {
                         close()
-                        library.markUnread(chapter)
+                        if (link == null) library.markUnread(chapter) else library.markUnread(chapter, link.hiddenCategory, link.agreement)
                     },
                 )
             }
@@ -913,6 +961,13 @@ internal fun History(
         }
     }
 }
+
+/**
+ * The link a chapter of this edition is offered, or null when the edition cannot be linked: only a title
+ * that came from a backup, without a source and not removed, is linked chapter by chapter.
+ */
+private fun LibraryEdition.linkFor(listingVersion: Long, hiddenCategory: CategoryId?, agreement: Agreement): ChapterLink? =
+    if (importedFrom == null || fromSource || removedAt != null) null else ChapterLink(hiddenCategory, listingVersion, agreement)
 
 internal fun Instant.utcDate(): String = "${toString().substringBefore('T')} UTC"
 
@@ -1218,6 +1273,7 @@ internal fun LibraryActivity.label(): String = when (this) {
     LibraryActivity.Adding -> "Adding…"
     LibraryActivity.Checking -> "Checking files…"
     LibraryActivity.Relinking -> "Relinking…"
+    LibraryActivity.Linking -> "Linking…"
 }
 
 /** Three dots, for a button that opens more actions. */

@@ -88,10 +88,28 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
             it.toLocalFileBinding()
         }.singleOrNull()
 
+    override fun hasFileBindings(): Boolean =
+        list("SELECT 1 FROM local_file_binding LIMIT 1") { true }.isNotEmpty()
+
     override fun chapterBinding(chapterId: ChapterId): LocalFileBinding? =
         list("SELECT $BINDING_COLUMNS FROM local_file_binding WHERE chapter_id = ?", chapterId.value) {
             it.toLocalFileBinding()
         }.singleOrNull()
+
+    override fun chapterEdition(chapterId: ChapterId): EditionId? =
+        list("SELECT edition_id FROM chapter WHERE id = ?", chapterId.value) { EditionId(it.getText(0)) }.singleOrNull()
+
+    override fun editionHidden(editionId: EditionId): Boolean =
+        list("SELECT $HIDDEN FROM edition e WHERE e.id = ?", editionId.value) { it.getLong(0) == 1L }.singleOrNull() ?: false
+
+    override fun outsideImportedEdition(chapterId: ChapterId): EditionId? = list(
+        """
+        SELECT e.id FROM chapter c JOIN edition e ON e.id = c.edition_id
+            JOIN imported_edition i ON i.edition_id = e.id
+        WHERE c.id = ? AND e.removed_at IS NULL AND NOT $EDITION_ADDED
+        """,
+        chapterId.value,
+    ) { EditionId(it.getText(0)) }.singleOrNull()
 
     override fun readingProgress(chapterId: ChapterId): ReadingProgress =
         list(
@@ -308,6 +326,31 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
         } else {
             ChapterImportResult(relink.chapterId, insertManifest(relink.chapterId, current.revision + 1, chapter), Revised)
         }
+    }
+
+    override fun linkChapter(link: ChapterLink): ChapterImportResult = poisonOnFailure {
+        val chapter = link.chapter.copy(pages = link.chapter.pages.toList())
+        val editionId = chapterEdition(link.chapterId) ?: stale("The library has no chapter ${link.chapterId}.")
+        if (!hasImportedOrigin(editionId)) stale("The chapter did not come from a backup.")
+        val record = edition(editionId) ?: stale("The library has no edition $editionId.")
+        if (record.removedAt != null) stale("The edition was removed.")
+        if (remote.remoteEdition(editionId) != null) stale("The edition has a source.")
+        if (!showsInListing(editionId, link.hiddenCategory)) stale("The edition is not in the listing that showed it.")
+        if (manifestRevisions(link.chapterId).isNotEmpty()) stale("The chapter has pages.")
+        if (chapterBinding(link.chapterId) != null) stale("The chapter has a file.")
+        if (readingProgress(link.chapterId).generation != link.expectedGeneration) {
+            throw ReadingStateResetException("The chapter's reading state was started over.")
+        }
+        if (localFileBinding(chapter.fileReference) != null) conflict("${chapter.fileReference} is already bound.")
+        bind(
+            chapter.fileReference,
+            chapterId = link.chapterId,
+            fileModifiedAt = chapter.fileModifiedAt,
+            grant = chapter.grantReference,
+            displayName = chapter.displayName,
+            kind = chapter.kind,
+        )
+        ChapterImportResult(link.chapterId, insertManifest(link.chapterId, 1, chapter), Created)
     }
 
     override fun addMissingPageDetails(
@@ -646,7 +689,7 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
         }.single()
 
     private fun editionOf(chapterId: ChapterId): EditionId =
-        list("SELECT edition_id FROM chapter WHERE id = ?", chapterId.value) { EditionId(it.getText(0)) }.single()
+        chapterEdition(chapterId) ?: error("The library has no chapter $chapterId.")
 
     /** Whether [editionId] came from a backup, whose files and names the library keeps apart. */
     private fun hasImportedOrigin(editionId: EditionId): Boolean =
@@ -680,6 +723,22 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
             "SELECT id FROM series WHERE source_id = ? AND source_series_key = ?",
             source.sourceId, source.seriesKey,
         ) { SeriesId(it.getText(0)) }.singleOrNull()
+
+    /**
+     * Whether [editionId] shows in the listing that reveals [hiddenCategory]: the members of that live
+     * hidden category with one, and the editions outside every hidden category without one.
+     */
+    private fun showsInListing(editionId: EditionId, hiddenCategory: CategoryId?): Boolean = if (hiddenCategory == null) {
+        list("SELECT 1 FROM edition e WHERE e.id = ? AND NOT $HIDDEN", editionId.value) { true }.isNotEmpty()
+    } else {
+        list(
+            """
+            SELECT 1 FROM edition e JOIN edition_category m ON m.edition_id = e.id JOIN category k ON k.id = m.category_id
+            WHERE e.id = ? AND k.hidden = 1 AND k.id = ?
+            """,
+            editionId.value, hiddenCategory.value,
+        ) { true }.isNotEmpty()
+    }
 
     private fun conflict(message: String): Nothing {
         throw LibraryImportConflictException(message)

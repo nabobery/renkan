@@ -197,6 +197,18 @@ data class ChapterRelink(
     val allowNewRevision: Boolean,
 )
 
+/**
+ * Gives [chapterId], a chapter of a title that came from a backup, the pages of [chapter]'s file as
+ * its first revision. The caller read [expectedGeneration] when the chapter was shown, in the listing
+ * that reveals [hiddenCategory] or, when that is null, the one that shows visible titles.
+ */
+data class ChapterLink(
+    val chapterId: ChapterId,
+    val expectedGeneration: Long,
+    val chapter: LocalChapterImport,
+    val hiddenCategory: CategoryId? = null,
+)
+
 private fun String.isSha256Hex(): Boolean = length == 64 && all { it in '0'..'9' || it in 'a'..'f' }
 
 /** Why a page of a readable chapter cannot be shown. [code] is the stored form. */

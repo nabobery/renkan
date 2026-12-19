@@ -40,8 +40,23 @@ interface LibraryReader {
     fun localFileBindings(): List<LocalFileBinding>
     fun localFileBinding(accessReference: String): LocalFileBinding?
 
+    /** Whether any file or folder on this device is bound to a chapter, whether or not its title is listed. */
+    fun hasFileBindings(): Boolean
+
     /** The binding of a chapter's file, or null when the chapter has none. */
     fun chapterBinding(chapterId: ChapterId): LocalFileBinding?
+
+    /** The edition of [chapterId], in the library or outside it, or null when the library has no such chapter. */
+    fun chapterEdition(chapterId: ChapterId): EditionId?
+
+    /** Whether the library keeps [editionId] out of its default listing, in a category that is hidden. */
+    fun editionHidden(editionId: EditionId): Boolean
+
+    /**
+     * The edition of [chapterId] when it came from a backup, shows outside the library and was not
+     * removed, or null otherwise. Such a title opens where it shows, as one from a source does.
+     */
+    fun outsideImportedEdition(chapterId: ChapterId): EditionId?
 
     /** What the library remembers of reading [chapterId], with generation 0 and nothing else for an unread chapter. */
     fun readingProgress(chapterId: ChapterId): ReadingProgress
@@ -109,6 +124,19 @@ interface LibraryWriter : LibraryReader {
      *   the pages differ and [ChapterRelink.allowNewRevision] is not set.
      */
     fun relinkChapter(relink: ChapterRelink): ChapterImportResult
+
+    /**
+     * Binds [ChapterLink.chapter]'s file to [ChapterLink.chapterId] and stores its pages as the
+     * chapter's first revision. The edition must have come from a backup, have no source and not be
+     * removed; the chapter must have no pages and no file; the file must have no binding in any role.
+     * Reading progress, the generation, claims, membership and every imported fact stay as they were.
+     *
+     * @throws LibraryStaleStateException when the chapter is not part of an imported edition that is
+     *   not removed and has no source, when the chapter has pages or a file, or when its generation is
+     *   not [ChapterLink.expectedGeneration]. Nothing is written then.
+     * @throws LibraryImportConflictException when the file already has a binding, whichever role it has.
+     */
+    fun linkChapter(link: ChapterLink): ChapterImportResult
 
     /**
      * Records the sizes and orientations [chapter] found for pages of [chapterId]'s current revision
