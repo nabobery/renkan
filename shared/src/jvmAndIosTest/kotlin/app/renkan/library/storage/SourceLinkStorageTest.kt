@@ -47,10 +47,11 @@ class SourceLinkStorageTest {
         source: SourceInstanceId,
         listing: RemoteEditionListing,
         collection: ImportCollectionId = ImportFixture.collection,
+        hiddenCategory: CategoryId? = null,
         writtenAt: Instant = later,
     ): SourceLink = withLibrary(path) { db ->
         val ticket = db.read { it.remote.sourceTicket(source) }
-        db.write { it.remote.linkImportedEdition(SourceLinkWrite(ticket, editionId, collection, listing, writtenAt)) }
+        db.write { it.remote.linkImportedEdition(SourceLinkWrite(ticket, editionId, collection, listing, hiddenCategory, writtenAt)) }
     }
 
     private suspend fun refresh(path: String, editionId: EditionId, listing: RemoteEditionListing, writtenAt: Instant = later) =
@@ -71,10 +72,11 @@ class SourceLinkStorageTest {
         source: SourceInstanceId,
         listing: RemoteEditionListing,
         collection: ImportCollectionId = ImportFixture.collection,
+        hiddenCategory: CategoryId? = null,
     ): Throwable = withLibrary(path) { db ->
         assertFailsWith<Exception> {
             val ticket = db.read { it.remote.sourceTicket(source) }
-            db.write { it.remote.linkImportedEdition(SourceLinkWrite(ticket, editionId, collection, listing, later)) }
+            db.write { it.remote.linkImportedEdition(SourceLinkWrite(ticket, editionId, collection, listing, hiddenCategory, later)) }
         }
     }
 
@@ -171,6 +173,7 @@ class SourceLinkStorageTest {
         val failure = linkRefusal(path, seeded.edition, seeded.sources[0], listing(book("B1"), seriesKey = "$series/"))
 
         assertIs<LibraryStaleStateException>(failure)
+        assertEquals("The listing is of another title.", failure.message)
         assertEquals(before, SourceLinkFixture.snapshot(path))
     }
 
@@ -183,6 +186,7 @@ class SourceLinkStorageTest {
         val failure = linkRefusal(path, seeded.edition, seeded.sources[0], listing(book("B3"), book("B1"), seriesKey = "$series/other"))
 
         assertIs<LibraryStaleStateException>(failure)
+        assertEquals("The listing is of another title.", failure.message)
         assertEquals(before, SourceLinkFixture.snapshot(path))
     }
 
@@ -302,6 +306,38 @@ class SourceLinkStorageTest {
         link(path, seeded.edition, seeded.sources[0], listing(book("B3"), book("B2"), book("B1")))
 
         assertEquals(before, reading())
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun aHiddenTitleNeedsTheOneCategoryThatRevealsIt() = libraryTest { path ->
+        val private = ImportedCategoryFacts("Private", order = 0, id = null, flags = 0, isHidden = true)
+        val other = ImportedCategoryFacts("Other private", order = 1, id = null, flags = 0, isHidden = true)
+        val editions = SourceLinkFixture.restore(
+            path,
+            listOf(SourceLinkFixture.title(added = false, categories = setOf(0), mustStayHidden = true, chapters = chapters())),
+            categories = listOf(private, other),
+        )
+        val edition = editions.getValue(series)
+        val sources = SourceLinkFixture.addSources(path)
+        val categories = withLibrary(path) { db -> db.read { it.categories() } }
+        val reveal = categories.single { it.name == "Private" }.id
+        val wrong = categories.single { it.name == "Other private" }.id
+        val before = SourceLinkFixture.snapshot(path)
+
+        // A hidden title with no category named is refused with the words an absent title gets.
+        val absent = linkRefusal(path, EditionId("missing"), sources[0], listing(book("B1")))
+        val unrevealed = linkRefusal(path, edition, sources[0], listing(book("B1")))
+
+        assertIs<SourceLinkNotEligibleException>(unrevealed)
+        assertEquals(absent.message, unrevealed.message)
+        assertIs<SourceLinkNotEligibleException>(linkRefusal(path, edition, sources[0], listing(book("B1")), hiddenCategory = wrong))
+        assertEquals(before, SourceLinkFixture.snapshot(path))
+        assertNull(storedLink(path, edition))
+
+        link(path, edition, sources[0], listing(book("B1")), hiddenCategory = reveal)
+
+        assertEquals(sources[0], storedLink(path, edition)?.source)
         assertEquals(emptyList(), integrityProblems(path))
     }
 

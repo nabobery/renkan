@@ -29,7 +29,7 @@ class LinkedListingStorageTest {
         val source = SourceLinkFixture.addSources(path)[0]
         withLibrary(path) { db ->
             val ticket = db.read { it.remote.sourceTicket(source) }
-            db.write { it.remote.linkImportedEdition(SourceLinkWrite(ticket, edition, ImportFixture.collection, listing(*first), later)) }
+            db.write { it.remote.linkImportedEdition(SourceLinkWrite(ticket, edition, ImportFixture.collection, listing(*first), at = later)) }
         }
         return edition
     }
@@ -42,13 +42,43 @@ class LinkedListingStorageTest {
     private suspend fun rows(path: String, edition: EditionId): List<ListedChapter> =
         withLibrary(path) { db -> db.read { it.display.linkedChapters(edition) } }
 
-    /** The keys of the chapters as the library lists them, in that order. */
-    private suspend fun order(path: String, edition: EditionId): List<String> = withLibrary(path) { db ->
+    /** The key of each chapter of [edition], by the id the library gives it. */
+    private suspend fun keys(path: String, edition: EditionId): Map<ChapterId, String> = withLibrary(path) { db ->
         db.read { reader ->
-            val keys = reader.remote.remoteChapters(edition).associate { it.chapterId to it.key } +
+            reader.remote.remoteChapters(edition).associate { it.chapterId to it.key } +
                 reader.imports.chapters(edition).associate { it.chapterId to it.facts.key }
-            reader.display.linkedChapters(edition).map { keys.getValue(it.id) }
         }
+    }
+
+    /** The keys of the chapters as the library lists them, in that order. */
+    private suspend fun order(path: String, edition: EditionId): List<String> {
+        val keys = keys(path, edition)
+        return rows(path, edition).map { keys.getValue(it.id) }
+    }
+
+    /** A library of one title inside it and one outside, both linked to one source. */
+    private suspend fun linkedOutside(path: String, vararg first: String): EditionId {
+        val outside = "$series/outside"
+        val editions = SourceLinkFixture.restore(
+            path,
+            listOf(
+                SourceLinkFixture.title(chapters = chapters()),
+                SourceLinkFixture.title(seriesKey = outside, shown = "Outside title", added = false, chapters = chapters()),
+            ),
+        )
+        val edition = editions.getValue(outside)
+        val source = SourceLinkFixture.addSources(path)[0]
+        withLibrary(path) { db ->
+            val ticket = db.read { it.remote.sourceTicket(source) }
+            db.write { writer ->
+                val collection = ImportFixture.collection
+                writer.remote.linkImportedEdition(SourceLinkWrite(ticket, editions.getValue(series), collection, listing(book("B1")), at = later))
+                writer.remote.linkImportedEdition(
+                    SourceLinkWrite(ticket, edition, collection, SourceLinkFixture.listing(first.toList(), seriesKey = outside), at = later),
+                )
+            }
+        }
+        return edition
     }
 
     @Test
@@ -116,15 +146,24 @@ class LinkedListingStorageTest {
     }
 
     @Test
-    fun aChapterTheSourceAddedIsNotImported() = libraryTest { path ->
+    fun aChapterTheSourceAddedHasNoImportedFacts() = libraryTest { path ->
         val edition = linked(path, book("B1"))
         refresh(path, edition, book("B1"), book("B5"))
 
-        val added = rows(path, edition).single { !it.imported }
+        val linked = rows(path, edition)
+        val added = withLibrary(path) { db ->
+            db.read { reader ->
+                val fromBackup = reader.imports.chapters(edition).map { it.chapterId }.toSet()
+                linked.single { it.id !in fromBackup }
+            }
+        }
 
         assertEquals(ChapterGroup.Listed, added.group)
         assertEquals(listOf(book("B1"), book("B5"), book("B2"), book("B3")), order(path, edition))
-        assertEquals(ChapterGroup.Listed, rows(path, edition).first { it.imported }.group)
+        // Every chapter of the title is redacted as the title is, because the backup gave it its origin.
+        assertEquals(listOf(true, true, true, true), linked.map { it.imported })
+        // Only the chapters the backup listed have facts of their own.
+        withLibrary(path) { db -> db.read { reader -> assertNull(reader.imports.chapters(edition).singleOrNull { it.chapterId == added.id }) } }
     }
 
     @Test
@@ -150,5 +189,42 @@ class LinkedListingStorageTest {
         )
         // A chapter only the backup has keeps no record of the source at all.
         assertNull(withLibrary(path) { db -> db.read { reader -> reader.remote.remoteChapters(edition).singleOrNull { it.chapterId == third } } })
+    }
+
+    @Test
+    fun historySaysWhichChaptersCanOpen() = libraryTest { path ->
+        val edition = linked(path, book("B1"), book("B2"))
+        val ids = keys(path, edition)
+        val byKey = ids.entries.associate { (id, key) -> key to id }
+        rawExecute(
+            path,
+            "INSERT INTO reading_history (chapter_id, read_at) VALUES ('${byKey.getValue(book("B1")).value}', 1700000000000)",
+            "INSERT INTO reading_history (chapter_id, read_at) VALUES ('${byKey.getValue(book("B2")).value}', 1650000000000)",
+        )
+        refresh(path, edition, book("B1"))
+        // The chapter the source dropped keeps the page count it had.
+        rawExecute(path, "INSERT INTO manifest_revision (id, chapter_id, revision) VALUES ('kept', '${byKey.getValue(book("B2")).value}', 1)")
+
+        val history = withLibrary(path) { db -> db.read { reader -> reader.display.history(10, includeHidden = true) } }
+
+        assertEquals(listOf(book("B1"), book("B2"), book("B3")), history.map { ids.getValue(it.chapterId) })
+        // The chapter the source lists now opens without pages, and the two that cannot open are named apart.
+        assertEquals(listOf(false, true, true), history.map { it.disconnected })
+        assertEquals(1, withRawConnection(path) { it.long("SELECT count(*) FROM manifest_revision WHERE chapter_id = '${byKey.getValue(book("B2")).value}'") })
+    }
+
+    @Test
+    fun outsideDetailsFollowTheSourcesOrder() = libraryTest { path ->
+        val edition = linkedOutside(path, book("B5"), book("B1"))
+
+        val details = checkNotNull(withLibrary(path) { db -> db.read { reader -> reader.display.outsideDetails(edition, null, 0) } })
+        val ids = keys(path, edition)
+
+        assertEquals(listOf(book("B5"), book("B1"), book("B2"), book("B3")), details.chapters.rows.map { ids.getValue(it.id) })
+        assertEquals(
+            listOf(ChapterGroup.Listed, ChapterGroup.Listed, ChapterGroup.FromImportOnly, ChapterGroup.FromImportOnly),
+            details.chapters.rows.map { it.group },
+        )
+        assertFalse(details.chapters.hasNext)
     }
 }

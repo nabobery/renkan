@@ -296,6 +296,8 @@ data class SourceLinkWrite(
     val editionId: EditionId,
     val collection: ImportCollectionId,
     val listing: RemoteEditionListing,
+    /** The hidden category whose listing showed the title, or null for a title in none of them. */
+    val hiddenCategory: CategoryId? = null,
     val at: Instant,
 )
 

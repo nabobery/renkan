@@ -47,7 +47,7 @@ class BrowseMatchStorageTest {
             val ticket = db.read { it.remote.sourceTicket(sources[0]) }
             db.write {
                 it.remote.linkImportedEdition(
-                    SourceLinkWrite(ticket, edition, ImportFixture.collection, SourceLinkFixture.listing(chapters().map { chapter -> chapter.facts.key }), later),
+                    SourceLinkWrite(ticket, edition, ImportFixture.collection, SourceLinkFixture.listing(chapters().map { chapter -> chapter.facts.key }), at = later),
                 )
             }
         }
@@ -111,5 +111,21 @@ class BrowseMatchStorageTest {
         // The title names 6400, so the source with another ID has no title of its own, and so does another series.
         assertEquals(emptyList(), matches(path, sources[2]))
         assertEquals(emptyList(), matches(path, sources[0], seriesKey = "$series/other"))
+    }
+
+    @Test
+    fun aTitleWithAFileIsNotOffered() = libraryTest { path ->
+        val (edition, sources) = seeded(path)
+        val chapter = withLibrary(path) { db -> db.read { reader -> reader.imports.chapters(edition).first().chapterId } }
+
+        // A link would change the pages of a title read from a file, so Read or Add is offered nothing.
+        rawExecute(path, "INSERT INTO local_file_binding (id, access_reference, chapter_id) VALUES ('bound', 'local/kept', '${chapter.value}')")
+        assertEquals(emptyList(), matches(path, sources[0]))
+
+        rawExecute(path, "DELETE FROM local_file_binding WHERE id = 'bound'")
+        assertEquals(listOf(edition), matches(path, sources[0]).map { it.editionId })
+
+        rawExecute(path, "INSERT INTO local_file_binding (id, access_reference, edition_id) VALUES ('held', 'local/folder', '${edition.value}')")
+        assertEquals(emptyList(), matches(path, sources[0]))
     }
 }

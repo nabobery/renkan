@@ -8,12 +8,16 @@ import app.renkan.library.access.PathDocuments
 import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.index.TestZip
 import app.renkan.library.storage.CategoryId
+import app.renkan.library.storage.ChapterGroup
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportOutcome
 import app.renkan.library.storage.ImportRecord
 import app.renkan.library.storage.ImportedReadingFacts
+import app.renkan.library.storage.SourceLinkFixture
+import app.renkan.library.storage.SourceLinkWrite
+import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
 import app.renkan.reader.ChapterReader
 import app.renkan.reader.DesktopPageImaging
@@ -214,6 +218,43 @@ class LinkedReadingTest {
                     edition.id to reader.categories().single { it.hidden }.id
                 }
             }
+        }
+
+        /**
+         * A title from a backup linked to a source that lists its chapter and adds one the backup
+         * never had, with pages recorded for the added chapter. Returns the edition and the id of the
+         * chapter the backup listed.
+         */
+        suspend fun seedLinkedToASource(): Pair<EditionId, ChapterId> {
+            val titles = listOf(
+                SourceLinkFixture.title(
+                    shown = "Imported title",
+                    chapters = listOf(SourceLinkFixture.chapter("/secret", reading = ImportedReadingFacts(isRead = true, lastPage = 1))),
+                ),
+            )
+            val edition = SourceLinkFixture.restore(databasePath, titles).getValue(SourceLinkFixture.series)
+            val source = SourceLinkFixture.addSources(databasePath)[0]
+            withLibrary(databasePath) { db ->
+                val ticket = SourceLinkFixture.ticket(databasePath, source)
+                db.write {
+                    it.remote.linkImportedEdition(
+                        SourceLinkWrite(
+                            ticket, edition, ImportFixture.collection,
+                            SourceLinkFixture.listing(listOf("/secret", "/added")), at = SourceLinkFixture.later,
+                        ),
+                    )
+                }
+            }
+            val (subject, added) = withLibrary(databasePath) { db ->
+                db.read { reader ->
+                    val chapters = reader.imports.chapters(edition)
+                    val subject = chapters.single { it.facts.key == "/secret" }.chapterId
+                    val added = reader.remote.remoteChapters(edition).single { it.key == "/added" }.chapterId
+                    subject to added
+                }
+            }
+            rawExecute(databasePath, "INSERT INTO manifest_revision (id, chapter_id, revision) VALUES ('added', '${added.value}', 1)")
+            return edition to subject
         }
 
         /**
@@ -521,5 +562,24 @@ class LinkedReadingTest {
         // Its pages stay on this device, but a title taken out of the library opens nowhere.
         lookupWithoutOpening(chapter.id)
         assertNull(library.reader.value)
+    }
+
+    @Test
+    fun markNoticesOfAChapterTheSourceAddedNameNeitherItNorItsTitle() = fixture {
+        val (edition, subject) = seedLinkedToASource()
+        val added = assertNotNull(idle().editions.single { it.id == edition }.chapters.singleOrNull { it.id != subject })
+        assertEquals(ChapterGroup.Listed, added.group)
+
+        library.markUnread(added)
+
+        val marked = library.state.first { it.notice?.endsWith(" unread.") == true }
+
+        // The title is removed while a mark waits, so the mark is refused in the same fixed words.
+        rawExecute(databasePath, "UPDATE edition SET removed_at = 1750000000000 WHERE id = '${edition.value}'")
+        library.markUnread(added)
+        val refused = library.state.first { it.notice?.endsWith("Try again.") == true }
+
+        assertEquals("Marked the chapter unread.", marked.notice)
+        assertEquals("The chapter changed since the library showed it, so it wasn't marked. Try again.", refused.notice)
     }
 }
