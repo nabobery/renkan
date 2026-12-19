@@ -61,6 +61,9 @@ interface LibraryReader {
     /** What the library remembers of reading [chapterId], with generation 0 and nothing else for an unread chapter. */
     fun readingProgress(chapterId: ChapterId): ReadingProgress
 
+    /** Where the other app stopped in [chapterId], when the reader may offer to go there (ADR 0021), else null. */
+    fun claimedPlace(chapterId: ChapterId): ClaimedPlace?
+
     /** Every category in the order it was created. */
     fun categories(): List<CategoryRecord>
 
