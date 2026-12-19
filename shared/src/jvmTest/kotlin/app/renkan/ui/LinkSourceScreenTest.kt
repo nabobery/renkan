@@ -146,7 +146,10 @@ class LinkSourceScreenTest {
                         ) {}
                     }
                 }
+                // The list and the details load from the library, so each is waited for before it is used.
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Outside title").fetchSemanticsNodes().isNotEmpty() }
                 onNodeWithText("Outside title").performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Link to its source").fetchSemanticsNodes().isNotEmpty() }
                 onNodeWithText("Link to its source").performClick()
                 waitForIdle()
                 // The visit starts with the title the window showed, and the category it revealed.
@@ -163,8 +166,10 @@ class LinkSourceScreenTest {
             val listed = library.listed()
             runComposeUiTest {
                 setContent { RenkanTheme(darkTheme = false) { OutsideDialog(listed, library, onLinkToSource = null) {} } }
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Outside title").fetchSemanticsNodes().isNotEmpty() }
                 onNodeWithText("Outside title").performClick()
-                waitForIdle()
+                // Once the details show a chapter, they are loaded, so the missing link means something.
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Name of /o1", substring = true).fetchSemanticsNodes().isNotEmpty() }
                 onAllNodesWithText("Link to its source").assertCountEquals(0)
             }
         }
