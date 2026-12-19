@@ -6,7 +6,7 @@ Proposed.
 
 ## Context
 
-A person who loses a device needs to recover the library from the files in a folder alone. The device that wrote them may have stopped halfway through a copy.
+A person who loses a device needs to recover the library without the original installation. The device that wrote the backup may have stopped halfway through a copy.
 
 A chapter can be marked read without a saved place. Reading it again can move the saved place back while the furthest point stays put. Marking it unread starts a new generation and keeps earlier completions ([ADR 0006](./0006-reading-progress-generations-and-completion.md)). The read flag and last page in a Mihon or Komikku backup can't express those facts. Use those formats only for exports the person asks for.
 
@@ -25,16 +25,31 @@ Keep the following facts together. The table names come from [LibrarySchema.kt](
 | `reading_progress` | Whether a row exists, the unread generation, revision, resume page and offset, mode and direction, and the separate furthest page and offset. |
 | `chapter_completion`, `chapter_bookmark` and `reading_history` | Every completed generation with its revision, the bookmark and the last reading time per chapter. Preserve the order of equal times. Infer none of these from another. |
 | Remote and imported titles | Keep separate origins, chapter listings and order, links, membership as stated and as it stands now, and original category assignments apart from current ones. Keep imported read and bookmark flags, last page, generation, reading time and duration apart from Renkan's own facts. Preserve missing values, explicit zeros, units and number bits. |
+| Import receipts | Always keep every receipt, including its groups and counts, in `import_commit.sequence` order. The clock can go back. |
 
 Keep a cleared claim cleared. Never turn a claim into a completion, move a place to the latest revision, or record a new reading event during recovery. Keep hidden titles out of messages and counts of visible titles.
+
+Leave notes and saved searches out by default. Include each group only when the person chooses it. Keep restored searches inactive, including searches that were live on the original device. Omitting a group leaves the original import receipts intact.
 
 Exclude `local_file_binding`, device paths, document URIs, grants, credentials, source keys, cookies, server configuration, site approvals, extensions and their stores. Keep destinations, schedules and run records on this device. Include no chapter files, images or caches. Restoring the relationships gives no access to files or sources.
 
 With each schema change, classify every new table and column as portable, local or derived. Test that inventory against the actual schema alongside `LibrarySchemaTest`. Fail on an unclassified column. For each portable change, test that a populated library comes back whole, including after an upgrade. For exclusions, check the bytes with distinct private values in the fixture.
 
-### Format and compatibility
+### Disconnected origins
 
-The proposed first container is one uncompressed stream. A header identifies Renkan and gives the format version, copy ID and creation time. Scheduled copies also carry a schedule ID and increasing run number. Lengths delimit typed records. A required final record gives the counts by kind, preceding byte length and SHA-256 of all preceding bytes, including the header. Require exact counts, length, digest and end of file. A file cut between records must fail too.
+[ADR 0021](./0021-linking-imported-titles.md) matches exact keys that can contain private server addresses. The current tables for remote and imported chapters require those keys. Store origins in separate disconnected records with opaque IDs. Preserve which titles and chapters share an origin and which belong to different collections or source instances. Keep each claim with its chapter. Never invent a key to satisfy a constraint or discard a claim because its key is absent.
+
+Reconnecting requires the person to confirm an explicit match. A matching title or an existing source on the new device gives no permission to reconnect.
+
+### Format and privacy
+
+Write one uncompressed stream of length-delimited records. A header identifies Renkan and gives the format version, copy ID and creation time. Scheduled copies also carry a schedule ID and increasing run number. A required final record gives the counts by kind, preceding byte length and SHA-256 of all preceding bytes, including the header. Require exact counts, length, digest and end of file. A file cut between records must fail too.
+
+Copies are unencrypted by default. Before the person sets up the first schedule, warn them in plain words.
+
+> Anyone with an unencrypted copy can read your library, including hidden titles and reading history.
+
+Offer encryption with a recovery secret that works on a new device. Keep the secret out of the file and messages. If encryption was chosen and the run can't encrypt the copy, fail the run. Never fall back to writing an unencrypted copy.
 
 Bound lengths, counts and total bytes before allocation. Refuse duplicate identities, invalid values, broken references and a place on a page of another revision. Use the same checks on read-back and recovery. A checksum detects damage. It gives no authority to trust the writer or delete a file.
 
@@ -58,18 +73,22 @@ Before enabling Android, reconcile all owners by URI and access mode. Serialize 
 
 ### Writing and keeping copies
 
-Keep the chosen interval, retention count, next due time and last successful run locally. Runs are best effort. Check again on foreground entry and catch up if overdue. Serialize manual and scheduled writes to the same destination through pruning. Recheck the schedule and destination after waiting.
+Offer a daily schedule. Keep the chosen interval, retention count, next due time and last successful run locally. Runs are best effort. On foreground entry, check whether a run is overdue. Make one catch-up copy however many intervals were missed. Serialize manual and scheduled writes to the same destination through pruning. Recheck the schedule and destination after waiting.
+
+The minimum retention count is 2 so a fallback remains if the newest copy breaks. Reject smaller counts when setting up or changing a schedule. If the stored count is invalid, skip pruning and report the problem.
 
 1. Record the attempt and its intended destination locally before writing. If that fails, stop and report it. Allocate a unique name and create a new file exclusively. Never replace a file or delete one to make room.
 2. Close the output, reopen it and verify the whole file against the intended copy ID, counts, length and digest. Where atomic publication without replacement is available, write beside the final file, verify, publish atomically and check the published file. Otherwise write directly to the unique destination. Its name or presence proves nothing.
 3. Only after successful read-back at the final destination, record success and ownership locally. Keep the last success and time apart from the latest attempt and its result.
-4. For this schedule, keep the newest configured number of intact copies in run order. Recheck the copies to keep before pruning. Delete an older copy only when its destination, file identity, run and digest still match the local record and it hasn't been marked to keep. Never delete the last verified copy. Leave manual copies, other schedules, replacements and uncertain files alone. If safe deletion can't be established, keep the extra files and say why.
+4. Keep the newest verified copies of this schedule in run order, up to the chosen count. Before each deletion, verify that the full count of newer intact copies will remain, always at least two. Delete an older copy only when its destination, file identity, run and digest still match the local record and it hasn't been marked to keep. Leave manual copies, other schedules, replacements and uncertain files alone. If safe deletion can't be established, keep the extra files and say why.
 
 On restart, reconcile unfinished attempts before another run. Verify the exact published copy again before accepting a success lost after verification. Report the interruption even when the copy was recovered. Leave earlier copies alone if verification fails. If pruning stopped, keep the success, report incomplete cleanup and recompute the candidates before resuming. Never replay a list of deletions.
 
 Report short output, insufficient space, lost access, failed verification and interruption in fixed words. Offer another folder or renewed access when needed. If even status can't be saved, show the failure while open and report any unresolved attempt on restart. Never include provider errors, paths or library contents.
 
 ### Recovery
+
+On a fresh install, an encrypted copy needs only the file and its recovery secret. Decrypt and verify it before offering it as intact. If the secret is missing or wrong, offer another attempt without showing library contents or writing to the library.
 
 Check the chosen folder independently of local records. Group copies by schedule so that two devices with overlapping run numbers stay separate. Within a schedule, offer the newest intact supported copy by run number and identify the next intact fallback by date and run number. Say which newer copies failed and why, or when no fallback exists. Distinguish unreadable and unsupported files from corrupt ones. Never prune during discovery. A fresh install inherits no deletion rights. Confirm the choice against the exact bytes checked, using a bounded private copy.
 
@@ -84,12 +103,5 @@ Write and check all rows and a recovery receipt in that transaction. Roll back o
 ## Consequences
 
 Recovery restores reading facts offline. Reading the pages again needs fresh access. Today's `LibraryController.relink` needs an existing binding and `SqlLibraryWriter.linkChapter` refuses a chapter with revisions. Neither reconnects a restored chapter with revisions and no binding. Automatic reconnection, synchronization, merging, exports to other apps and exact-time background execution are outside this decision.
-
-## Open questions for the owner
-
-- Which container and privacy protection should ship? Prefer the stream above and opt-in encryption with a recovery secret the person can use on a new device. Explain who can read an unencrypted copy, including hidden history, before scheduling.
-- How should disconnected origins be stored? [ADR 0021](./0021-linking-imported-titles.md) relies on exact keys that may contain private addresses. The schema requires keys for remote and imported chapters and an entry name for each page. Prefer opaque IDs and separate disconnected records that preserve relationships without access data. Require an explicit match before reconnecting. Never invent keys or silently discard claims.
-- Which other library data belongs in the file? Prefer keeping import receipts in commit order and retaining notes and saved searches only with an explicit privacy decision. Keep searches inactive.
-- Which intervals and retention counts should be offered? Prefer a daily option, one catch-up run for missed intervals and a minimum of two verified copies. Keeping just one leaves no fallback if that copy later breaks.
 
 See the [implementation plan](../backups/scheduled-plan.md).
