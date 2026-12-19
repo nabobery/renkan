@@ -11,7 +11,8 @@ profile they propose are in [docs/capacity/restore-and-merge.md](../../docs/capa
 - Android: `ANDROID_HOME` pointing at the SDK for the emulator script. It defaults to `$HOME/Library/Android/sdk` and does not read `local.properties`.
 - `python3`, which summarises the results. Nothing else needs installing.
 
-Build the device test once before measuring on a device:
+Build the default device test before measuring on an emulator. For a phone, use the
+[normal-heap build](#normal-heap-android-runs).
 
 ```sh
 ./gradlew :shared:assembleAndroidDeviceTest
@@ -30,13 +31,14 @@ What is measured is [matrix.txt](matrix.txt): one `scenario:Shape:chapters` entr
 comments, which both scripts read. Each script takes `RUNS`, `ENTRIES` (a space separated list that
 replaces the matrix) and `HEAPS` (MiB) from the environment, and writes `results.jsonl` and, on a device,
 `device.txt` under `OUT`. The emulator script boots the virtual device named by `AVD` (default `renkan_capacity`;
-create one with that name or set `AVD=<name>`) headless when no device is attached, installs the test APK, and leaves the emulator running; stop it with `$ANDROID_HOME/platform-tools/adb emu kill`.
+create one with that name or set `AVD=<name>`) headless when no emulator is attached. With several
+emulators, set `ANDROID_SERIAL` to the intended `emulator-<port>`. The script checks the APK package
+with the SDK's `aapt`, installs it on that emulator and prints the command to stop it afterwards.
 Everything a run writes stays under `shared/build/capacity/`, which nothing commits. Each line carries
 `hostStartedAt` and `hostEndedAt`, the host's UTC times of the process that made it, so that a run's timings
 can be checked against anything else the machine ran then.
 
-The emulator and the desktop are summarised in separate tables and never merged: one measures a phone's
-heap and its slower storage, the other a laptop's.
+The emulator and desktop have separate tables. Both use the host's storage.
 
 A line is only kept for the entry, heap class and run it was asked for. The emulator script clears the
 app's data and its result file before every run, and records a failed line of its own when a run left none,
@@ -45,6 +47,67 @@ writes the same shape of line for an attempt that left none: `processEnded` for 
 timed out, crashed or printed nothing, and `setupFailed` for a cold run whose setup restore did not import
 the file. A failed run is still a failure of the Gradle task, so the measurement and the failure are both
 kept.
+
+## Normal-heap Android runs
+
+Use only a designated disposable test device. Before collecting evidence, verify the build reports
+background memory failures as `outOfMemory`. Record the revision, APK digest, model, Android version,
+storage and thermal state. Pick a unique batch name for each device, build and test condition. Keep
+serial numbers out of reports. A normal heap alone says nothing about whether the device is physical.
+
+Build with the switch below. Both builds use the same output path. Check the package name before
+installing and rebuild without the switch for the emulator or the full device suite.
+
+```sh
+./gradlew :shared:assembleAndroidDeviceTest -Prenkan.capacityNormalHeap=true || exit 1
+apk=shared/build/outputs/apk/androidTest/shared-androidTest.apk
+package=app.renkan.shared.capacity
+adb="$ANDROID_HOME/platform-tools/adb"
+git rev-parse HEAD
+shasum -a 256 "$apk"
+"$adb" devices -l
+"$adb" -s "${serial:?set the designated test serial}" shell pm list packages "$package"
+```
+
+Run `aapt dump xmltree "$apk" AndroidManifest.xml` from your SDK build tools. Check that
+`largeHeap` is false and both the package and instrumentation target are `app.renkan.shared.capacity`.
+Check that the package list is empty and the serial matches the designated device.
+Stop if any check fails. Start a fresh batch and run one restore.
+
+```sh
+batch=lab-a-01
+out=shared/build/capacity/$batch
+mkdir -p shared/build/capacity
+mkdir "$out" || exit 1
+"$adb" -s "$serial" install -t "$apk" || exit 1
+entry=restore:Uniform:1000
+run=1
+"$adb" -s "$serial" shell am instrument -w -r \
+    -e class app.renkan.capacity.CapacityDeviceTest \
+    -e renkan.capacityBatch "$batch" -e renkan.capacityRun "$run" -e renkan.capacity "$entry" \
+    "$package/androidx.test.runner.AndroidJUnitRunner" >"$out/$entry-$run.log" 2>&1
+```
+
+Repeat only the instrumentation command. Change `entry` and `run` for each attempt.
+Cover the restore and merge rows of [matrix.txt](matrix.txt) at 1,000 and 20,000 chapters,
+five runs each. Keep every log. Stop on a crash, missing result path or missing `OK (1 test)`.
+Record the attempt as a failure even if Android killed the process before it wrote a line.
+Pull the cumulative file once per batch, using the path printed as `capacityResult`.
+
+```sh
+"$adb" -s "$serial" pull "/sdcard/Android/data/$package/files/capacity-result.jsonl" "$out/results.jsonl"
+python3 -B tools/capacity/summarize.py "$out/results.jsonl"
+```
+
+Match each log to one result by entry and run. A missing line, inaccessible file or failed
+instrumentation disqualifies the batch even if the remaining lines pass. The summary sees only
+the file. It rejects mixed batches, adjusted heaps and passing runs missing Java, native or PSS
+peaks. The three share columns show the maxima among passing runs.
+
+This APK refuses heap overrides and requires the runtime maximum to match the regular memory
+class. That leaves zero bytes for ballast. The harness still budgets 112/192 of the class for
+the experiment. The Android app currently subtracts 48 MiB of reader input and 32 MiB of other
+heap for preview. At 128 MiB those calculations leave 74.7 and 48 MiB respectively.
 
 ## Cold starts
 

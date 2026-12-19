@@ -270,7 +270,32 @@ def gates_of(runs, memory, heap_bytes):
     return gates
 
 
+def validate_normal_heap(results):
+    if not any("normalHeap" in run for run in results):
+        return
+    device = results[0].get("normalHeap")
+    if not isinstance(device, dict) or not all(device.get(key) for key in ("model", "api", "batch")):
+        raise SystemExit("Expected one normal-heap batch with a model and API level")
+    for run in results:
+        if run.get("platform") != "android" or run.get("normalHeap") != device:
+            raise SystemExit("Summarise each normal-heap device and batch separately")
+        heap = run["heapClassMiB"]
+        if (heap <= 0 or run.get("memoryClassMiB") != heap or run.get("maxMemory") != heap * MIB
+                or run.get("ballastBytes") != 0):
+            raise SystemExit(f"Run {run['run']} did not use the regular Android heap")
+        if not run["passed"]:
+            continue
+        peak = run.get("memory", {}).get("all", {})
+        if peak.get("ballastBytes") != 0 or any(
+            (peak.get(key) or 0) <= 0 for key in ("javaPeak", "nativePeak", "pssOrRssPeak")
+        ):
+            raise SystemExit(f"Run {run['run']} needs unadjusted Java, native and PSS peaks")
+        if any(run.get(key) is None for key in ("previewShareBytes", "mergeShareBytes", "mergeReservedPeakBytes")):
+            raise SystemExit(f"Run {run['run']} lacks backup budget measurements")
+
+
 def rows_for(results):
+    validate_normal_heap(results)
     rows = []
     for key, runs in sorted(grouped(results).items()):
         platform, heap, scenario, shape, chapters = key
@@ -301,7 +326,9 @@ def ledger(rows):
             platforms.append(row["platform"])
     for platform in platforms:
         here = [row for row in rows if row["platform"] == platform]
-        out.append(f"## {platform}")
+        device = here[0]["runs"][0].get("normalHeap")
+        label = f" (normal heap, {device['model']}, API {device['api']}, {device['batch']})" if device else ""
+        out.append(f"## {platform}{label}")
         out.append("")
         out.append("| heap MiB | chapters | scenario | shape | runs | passed | outcomes |")
         out.append("| --- | --- | --- | --- | --- | --- | --- |")
@@ -312,13 +339,20 @@ def ledger(rows):
                 f"{len(row['runs'])} | {passed} | {outcomes_of(row['runs'])} |"
             )
         out.append("")
-        out.append("| heap MiB | chapters | scenario | shape | " + " | ".join(f"{name} ms" for name in TIMINGS) +
-                   " | Java - ballast MiB | native MiB | PSS or RSS MiB |")
-        out.append("| --- | --- | --- | --- | " + " | ".join("---" for _ in TIMINGS) + " | --- | --- | --- |")
+        columns = ["heap MiB", "chapters", "scenario", "shape"] + [f"{name} ms" for name in TIMINGS]
+        columns += ["Java - ballast MiB", "native MiB", "PSS or RSS MiB"]
+        if device:
+            columns += ["preview share MiB", "merge share MiB", "merge reserved peak MiB"]
+        out.append("| " + " | ".join(columns) + " |")
+        out.append("| " + " | ".join("---" for _ in columns) + " |")
         for row in here:
             cells = [f"{row['heap']}", f"{row['chapters']}", row["scenario"], row["shape"]]
             cells += [millis(row["timings"][name]) for name in TIMINGS]
             cells += [mebibytes(row["memory"]["java"]), mebibytes(row["memory"]["native"]), mebibytes(row["memory"]["pages"])]
+            if device:
+                for key in ("previewShareBytes", "mergeShareBytes", "mergeReservedPeakBytes"):
+                    values = [run[key] for run in row["runs"] if run["passed"]]
+                    cells.append(f"{max(values) / MIB:.1f}" if values else "-")
             out.append("| " + " | ".join(cells) + " |")
         out.append("")
         gate_names = GATE_NAMES

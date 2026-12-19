@@ -166,7 +166,71 @@ def gates_of(lines):
     return rows[0]["gates"]
 
 
+def normal_heap_run(run=1):
+    line = result("android", "merge", run, 500, 23 * MIB, 0, native=10 * MIB, heap=128)
+    budget = 128 * MIB * 112 // 192
+    line.update(
+        normalHeap={"model": "Test model", "api": 29, "batch": "lab-a"},
+        maxMemory=128 * MIB, memoryClassMiB=128,
+        availableBytes=budget, productionAvailableBytes=budget,
+        previewShareBytes=budget - budget // 4, mergeShareBytes=budget // 4, mergeReservedPeakBytes=14 * MIB,
+    )
+    return line
+
+
 class SummarizeTest(unittest.TestCase):
+
+    def test_normal_heap_ledger_names_the_batch_and_shares_without_claiming_a_reserve(self):
+        lines = [normal_heap_run(i) for i in range(1, 6)]
+        lines[0]["mergeReservedPeakBytes"] = 12 * MIB
+        report = summarize.ledger(summarize.rows_for(lines))
+        self.assertIn("## android (normal heap, Test model, API 29, lab-a)", report)
+        cells = self.cells(report, self.header(report, "native MiB"), "| 128 | 1000 | merge |")
+        self.assertEqual("56.0", cells["preview share MiB"])
+        self.assertEqual("18.7", cells["merge share MiB"])
+        self.assertEqual("14.0", cells["merge reserved peak MiB"])
+        self.assertEqual("undefined", gates_of(lines)["nativeHeadroom"])
+
+    def test_normal_heap_cli_accepts_a_restore_without_a_merge_share(self):
+        line = normal_heap_run()
+        line.update(scenario="restore", outcome="imported", timings=RESTORE_TIMINGS,
+                    previewShareBytes=line["availableBytes"], mergeShareBytes=0, mergeReservedPeakBytes=0)
+        report = self.lines([line])
+        cells = self.cells(report, self.header(report, "native MiB"), "| 128 | 1000 | restore |")
+        self.assertEqual("74.7", cells["preview share MiB"])
+        self.assertEqual("0.0", cells["merge share MiB"])
+        self.assertEqual("0.0", cells["merge reserved peak MiB"])
+
+    def test_normal_heap_data_cannot_pool_with_legacy_or_another_batch_or_device(self):
+        line = normal_heap_run()
+        legacy = normal_heap_run(2)
+        del legacy["normalHeap"]
+        for other in [legacy] + [
+            dict(normal_heap_run(2), normalHeap=dict(line["normalHeap"], **change))
+            for change in (dict(batch="lab-b"), dict(model="Other"), dict(api=30))
+        ]:
+            with self.subTest(other=other.get("normalHeap")), self.assertRaises(SystemExit):
+                summarize.rows_for([line, other])
+
+    def test_normal_heap_measurements_need_a_real_class_zero_ballast_and_complete_peaks(self):
+        for change in (
+            dict(memoryClassMiB=192), dict(maxMemory=256 * MIB), dict(ballastBytes=MIB),
+            dict(normalHeap={}), dict(mergeShareBytes=None), dict(previewShareBytes=None),
+            dict(mergeReservedPeakBytes=None),
+        ):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                summarize.rows_for([normal_heap_run(), dict(normal_heap_run(2), **change)])
+        for name, value in (("nativePeak", None), ("pssOrRssPeak", 0), ("javaPeak", 0), ("ballastBytes", MIB)):
+            line = normal_heap_run(2)
+            line["memory"]["all"][name] = value
+            with self.subTest(name=name), self.assertRaises(SystemExit):
+                summarize.rows_for([normal_heap_run(), line])
+
+    def test_normal_heap_failure_without_samples_still_counts(self):
+        failed = dict(normal_heap_run(6), passed=False, outcome="outOfMemory", memory={})
+        lines = [normal_heap_run(i) for i in range(1, 6)] + [failed]
+        self.assertFalse(gates_of(lines)["passingRuns"])
+        self.assertFalse(gates_of(lines)["noFailures"])
 
     def test_historical_publication_key_keeps_its_values_and_gate(self):
         line = result("desktop", "restore", 1, 1000, 100 * MIB, 0)
@@ -179,9 +243,9 @@ class SummarizeTest(unittest.TestCase):
         lines = [dict(FIXTURE[0], maxMemory=256 * MIB), FIXTURE[1]]
         self.assertIsNone(gates_of(lines)["javaHeadroom"])
 
-    def lines(self):
+    def lines(self, results=FIXTURE):
         with tempfile.NamedTemporaryFile("w", suffix=".jsonl", delete=False, encoding="utf-8") as stream:
-            for line in FIXTURE:
+            for line in results:
                 stream.write(json.dumps(line) + "\n")
             path = stream.name
         try:
