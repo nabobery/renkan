@@ -130,7 +130,7 @@ Every figure is the worst of the passing runs. "Save waits" is the competing sav
 
 ### Desktop
 
-The same figures. Desktop reports no native peak, and its cold start includes starting a JVM.
+The same figures. Desktop reports no native peak. Each cold run is its own JVM, and the Reopen figure starts once that JVM is running and the library is opened, so it leaves out the JVM's own start.
 
 | Heap class (MiB) | Scenario | Shape | Chapters | Passed | Outcome | Write (ms) | Save waits (ms) | First listing (ms) | Bookmark relist (ms) | Reopen (ms) | Rescan (ms) | Mixed / local-only rescan (ms) | Java peak (MiB) | Native peak (MiB) | PSS or RSS (MiB) | Database + journal (MiB) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -256,7 +256,7 @@ On the desktop:
 - Restores of 200,000 chapters fit in memory at every class, with a Java peak of at most 490 MiB, but every one fails the 2 s gates: the write takes 5.3–7.1 s and a save asked for during it waits 5.5–7.5 s. The first listing, relist, reopen and rescan stay under their gates.
 - Under the current accounting, a merge is refused for lack of room at 512 MiB and admitted at 1,024 and 2,048 MiB. It passes every gate at 20,000 chapters, and fails the write gate at 200,000 (6.5–7.2 s).
 - The measured merge passes every gate at 1,000 and 20,000 chapters at every class, and fails only the write gate at 200,000 (5.9–8.5 s).
-- Cold start includes starting the JVM, 150–200 ms even for 1,000 chapters, and at most 997 ms at 200,000.
+- Reopen in a cold run, which leaves out the JVM's own start, takes 150–200 ms even for 1,000 chapters, and at most 997 ms at 200,000.
 
 Both platforms agree on the shape of the cost. Memory is not what limits a large restore or merge here. The limit is the length of the single write transaction, and everything that waits behind it.
 
