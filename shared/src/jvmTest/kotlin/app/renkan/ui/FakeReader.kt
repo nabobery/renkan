@@ -26,6 +26,10 @@ class FakeReader(
         private set
     var declinedReadMarks = 0
         private set
+    var claimedGoes = 0
+        private set
+    var declinedClaimedPlaces = 0
+        private set
     val layouts = mutableListOf<Pair<ReadingMode, ReadingDirection>>()
     val turns = mutableListOf<Boolean>()
 
@@ -68,5 +72,13 @@ class FakeReader(
 
     override fun declineReadMark() {
         declinedReadMarks++
+    }
+
+    override fun goToClaimedPlace() {
+        claimedGoes++
+    }
+
+    override fun declineClaimedPlace() {
+        declinedClaimedPlaces++
     }
 }
