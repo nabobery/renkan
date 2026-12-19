@@ -45,4 +45,5 @@ dependencies {
     implementation(project(":shared"))
     implementation(libs.androidx.activity.compose)
     implementation(libs.kotlinx.coroutines.core)
+    testImplementation(libs.kotlin.junit)
 }

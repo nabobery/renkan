@@ -22,6 +22,7 @@ The Gradle wrapper pins Gradle 9.6.1 and checks the distribution's SHA-256 check
 | Task | Command | Output |
 | --- | --- | --- |
 | Run the shared tests on the JVM, the Android host and, on a Mac, the iOS simulator | `./gradlew :shared:allTests` | `shared/build/reports/tests/` |
+| Test the Android backup picker on the host | `./gradlew :androidApp:testDebugUnitTest` | `androidApp/build/reports/tests/testDebugUnitTest/` |
 | Build the Android debug APK | `./gradlew :androidApp:assembleDebug` | `androidApp/build/outputs/apk/debug/androidApp-debug.apk` |
 | Install on a connected device or emulator | `./gradlew :androidApp:installDebug` | |
 | Run the desktop app | `./gradlew :desktopApp:run` | |
@@ -44,7 +45,7 @@ Tests of the Android backup decoder live in `shared/src/commonTest`, and tests o
 
 The roles are `mihon-` and `komikku-` followed by `seed` for an export of the expanded library, `seed-again` for the export after restoring it, `clean` for a small library, `replay` for that library after an older backup was restored over it, `instances` for it with three sources that share a path, and `later` for another export of that. `instances` alone is the backup with the three sources, and `cut` is the start of it. `early-on`, `early-off` and `early-again` are TachiyomiSY's exports of one library with its history, without it, and with it again. Without both properties the test checks nothing and says so. With one of them, or with a missing or different file, it fails.
 
-What a preview counts and hides is tested in `BackupPreviewTest` and `RestoreDecisionsTest` in `shared/src/commonTest`, and how it copies, cancels and cleans up in `BackupControllerTest` in `shared/src/jvmAndAndroidTest`. `PinnedBackupsTest` previews the 17 files too. On a device, `PickedUriTest` reads from a provider that stalls, fails or gives no size, and `PreviewMemoryTest` previews the costliest files the limits allow while it fills the rest of the heap.
+What a preview counts and hides is tested in `BackupPreviewTest` and `RestoreDecisionsTest` in `shared/src/commonTest`, and how it copies, cancels and cleans up in `BackupControllerTest` in `shared/src/jvmAndAndroidTest`. `PinnedBackupsTest` previews the 17 files too. On a device, `PickedUriTest` reads from a provider that stalls, fails or gives no size. `PickedBackupPreviewTest` checks what the preview shows when the provider denies access, the file changes, a transfer ends early or the backup exceeds the size limit. `PreviewMemoryTest` previews the costliest files the limits allow while it fills the rest of the heap.
 
 Tests of the Aidoku backup decoder are in the same places, and `LargeAidokuBackupTest` measures its large files. `BackupFileTest` covers how a file's first bytes choose its format. `PinnedAidokuBackupsTest` also replays 3 files that Aidoku's own backup code wrote from generated content, when you have them. They are not published. Pass a list with one `<SHA-256>  <role>  <path relative to the list>` per line:
 
