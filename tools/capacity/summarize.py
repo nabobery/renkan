@@ -59,6 +59,7 @@ REQUIRED_TIMINGS = {
     "restore": RESTORE_FIGURES,
     "cold": ["reopen", "integrityCheck", "foreignKeyCheck"],
     "merge": MERGE_FIGURES,
+    "mergemeasured": MERGE_FIGURES,
     "rollback": ["importWrite", "reopen", "integrityCheck"],
     "nocapacity": ["reopen"],
     "overcap": ["reopen"],
@@ -89,7 +90,8 @@ UNDEFINED = "undefined"
 FAILED_OUTCOMES = ("timedout", "failed", "processended", "setupfailed")
 
 # An outcome that ends a group before anything it times was measured, so none of its timing or disk gates apply.
-NO_MEASURE_OUTCOMES = ("refusedbypreviewlimits",)
+# Earlier runs reported refusedNoMergeRoom when the preview left no room for a comparison.
+NO_MEASURE_OUTCOMES = ("refusedbypreviewlimits", "refusednomergeroom")
 
 
 def scenario_of(result):
@@ -251,8 +253,6 @@ def gates_of(runs, memory, heap_bytes):
     scenario = scenario_of(runs[0])
     if scenario not in REQUIRED_TIMINGS:
         raise SystemExit(f"unknown capacity scenario {scenario}: no figure of it is known to gate anything")
-    # A group the preview refused before writing is the refusal its scenario names: it measured none of its
-    # timings and grew no database, so neither a timing gate nor the free-space one has anything to say.
     before_writing = all(str(run.get("outcome")).lower() in NO_MEASURE_OUTCOMES for run in runs)
     gates = {}
     for name, (timing, limit) in PROVISIONAL_MS.items():

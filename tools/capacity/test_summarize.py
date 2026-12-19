@@ -27,6 +27,8 @@ RESTORE_TIMINGS = {
     "foreignKeyCheck": 20,
 }
 
+MERGE_SCENARIOS = ("merge", "mergemeasured")
+
 MERGE_TIMINGS = {
     "importWrite": 900,
     "firstListing": 1000,
@@ -44,7 +46,7 @@ COLD_TIMINGS = {"reopen": 1200, "integrityCheck": 60, "foreignKeyCheck": 20}
 
 def timings_for(scenario, first_listing, drop=()):
     """What the scenario records, with [first_listing] and without the figures in [drop]."""
-    if scenario.lower() == "merge":
+    if scenario.lower() in MERGE_SCENARIOS:
         timings = dict(MERGE_TIMINGS)
     elif scenario == "cold":
         timings = dict(COLD_TIMINGS)
@@ -83,7 +85,7 @@ def result(
         "availableBytes": 298 * MIB,
         "previewShareBytes": 234 * MIB,
         "mergeShareBytes": 64 * MIB,
-        "mergeReservedPeakBytes": 24 * MIB if scenario.lower() == "merge" else 0,
+        "mergeReservedPeakBytes": 24 * MIB if scenario.lower() in MERGE_SCENARIOS else 0,
         "admitted": (outcome or "imported") in ("imported", "merged"),
         "ballastBytes": ballast,
         "memoryClassMiB": 256,
@@ -93,7 +95,7 @@ def result(
         "chapters": chapters,
         "seed": 1,
         "run": run,
-        "outcome": outcome or ("merged" if scenario.startswith("merge") else "imported"),
+        "outcome": outcome or ("merged" if scenario.lower() in MERGE_SCENARIOS else "imported"),
         "passed": passed,
         "reason": None if passed else "it failed",
         "timings": timings_for(scenario, first_listing, drop),
@@ -315,6 +317,24 @@ class SummarizeTest(unittest.TestCase):
         gates = gates_of(without)
         self.assertFalse(gates["firstListing"], "a merge held its first listing gate without measuring one")
         self.assertTrue(gates["transaction"], "the figures that were measured keep their gates")
+
+    def test_historical_merges_keep_their_own_gates(self):
+        current = result("desktop", "merge", 1, 1000, 400 * MIB, 0)
+        historical = result("desktop", "mergemeasured", 1, 3000, 400 * MIB, 0)
+        rows = summarize.rows_for([historical, current])
+        self.assertEqual(["merge", "mergemeasured"], [row["scenario"] for row in rows])
+        self.assertTrue(rows[0]["gates"]["firstListing"])
+        self.assertFalse(rows[1]["gates"]["firstListing"])
+        self.assertIsNone(rows[1]["gates"]["competingSave"])
+        self.assertEqual((900, 900), rows[1]["timings"]["mixedRescan"])
+
+    def test_historical_merge_refusals_have_no_timing_or_space_gates(self):
+        refused = [runner_line("merge", run, "refusedNoMergeRoom", True, None) for run in range(1, 6)]
+        gates = gates_of(refused)
+        for gate in (*summarize.PROVISIONAL_MS, "freeSpace"):
+            self.assertIsNone(gates[gate], gate)
+        self.assertTrue(gates["passingRuns"])
+        self.assertTrue(gates["noFailures"])
 
     def test_an_unknown_scenario_is_an_error(self):
         with self.assertRaises(SystemExit) as failed:
