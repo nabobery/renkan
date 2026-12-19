@@ -330,6 +330,31 @@ class ClaimedPlaceSessionTest {
     }
 
     @Test
+    fun scrollingClearsOnlyTheFailedClaimNotice() = runBlocking {
+        for (notice in listOf(CLAIMED_CHANGED, CLAIMED_UNCHECKED)) {
+            val session = session(recheck = {
+                if (notice == CLAIMED_UNCHECKED) error("The library is busy.")
+                null
+            })
+            try {
+                session.setViewport(1200, 900)
+                session.showing { it.claimedPage == 12 }
+                session.goToClaimedPlace()
+                assertEquals(notice, session.showing { it.notice != null }.notice)
+
+                assertEquals(300f, session.scrollBy(300f))
+                assertNull(session.showing().notice)
+
+                session.markReset(4)
+                assertEquals(300f, session.scrollBy(300f))
+                assertEquals(RESET, session.showing().notice)
+            } finally {
+                session.close()
+            }
+        }
+    }
+
+    @Test
     fun recheckThatRacesAScrollDropsTheJump() = runBlocking {
         val barrier = CompletableDeferred<Unit>()
         val rechecked = CompletableDeferred<Unit>()

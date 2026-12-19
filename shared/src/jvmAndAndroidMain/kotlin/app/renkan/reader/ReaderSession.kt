@@ -1039,6 +1039,7 @@ class ReaderSession internal constructor(
     private fun withdrawClaimedPlace() {
         claimedOffer = null
         jumpedToClaim = false
+        if (notice == CLAIMED_CHANGED || notice == CLAIMED_UNCHECKED) notice = null
     }
 
     /**
