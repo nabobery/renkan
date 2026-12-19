@@ -1,5 +1,9 @@
 package app.renkan.source
 
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteDriver
+import androidx.sqlite.SQLiteStatement
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import app.renkan.activation.ActiveCode
 import app.renkan.activation.ActivePackages
 import app.renkan.activation.ExtensionStatus
@@ -7,6 +11,9 @@ import app.renkan.activation.ExtensionsState
 import app.renkan.activation.PackageApproval
 import app.renkan.activation.RuntimeStatus
 import app.renkan.activation.Standing
+import app.renkan.backup.CountingDispatcher
+import app.renkan.backup.RestoreDriver
+import app.renkan.backup.privateField
 import app.renkan.catalog.RepositoriesState
 import app.renkan.discovery.PageStatus
 import app.renkan.discovery.SearchState
@@ -27,6 +34,8 @@ import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.index.LocalChapterIndexer
+import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.LibraryWriter
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.rawExecute
@@ -72,6 +81,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
+import kotlinx.coroutines.yield
 
 /** Sets up and browses scripted sources with the real gateway, library and database. */
 class SourceControllerTest {
@@ -95,7 +105,13 @@ class SourceControllerTest {
     /** A link held before its write, once a test asked for one. */
     private var gated: GatedLinks? = null
 
-    private class Fixture(val root: Path, extensions: ExtensionsState, links: ((Fixture) -> RemoteLinks)? = null) {
+    private class Fixture(
+        val root: Path,
+        extensions: ExtensionsState,
+        links: ((Fixture) -> RemoteLinks)?,
+        driver: SQLiteDriver,
+        dispatcher: kotlinx.coroutines.CoroutineDispatcher,
+    ) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val server = ScriptedServer().apply {
             titles = { _, page -> ListedTitles(listOf(ListedTitle("/s/$page", "Title $page")), hasMore = page < 2) }
@@ -119,10 +135,11 @@ class SourceControllerTest {
         val databasePath: String = root.resolve("library.db").toString()
         val library: LibraryController = LibraryController(
             databasePath, PathDocuments(), NoPicker, NoGrants, scope,
-            reading, gateway, links = links?.invoke(this) ?: gateway,
+            LocalChapterIndexer(), {}, reading, gateway, links = links?.invoke(this) ?: gateway,
+            open = { LibraryDatabase.open(it, driver) },
         )
         val installed = MutableStateFlow(extensions)
-        val sources = SourceController({ if (libraryFails) error("closed") else library.openDatabase() }, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), installed, scope)
+        val sources = SourceController({ if (libraryFails) error("closed") else library.openDatabase() }, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), installed, CoroutineScope(scope.coroutineContext + dispatcher))
 
         /** Says that the extensions changed, as their controller does. */
         fun extensionsChanged() {
@@ -163,6 +180,13 @@ class SourceControllerTest {
                 ),
             ).getValue(seriesKey)
 
+        suspend fun startLibraryLink(): PendingSourceLink {
+            val pending = PendingSourceLink(seedImported(), null, library { it.loaded }.listingVersion, Agreement())
+            sources.linkToSource(pending)
+            until { it.browsing == null }
+            return pending
+        }
+
         /** The imported title's edition, as the library stored it. */
         suspend fun importedEdition(seriesKey: String = "/s/1"): EditionId = withLibrary(library.databasePath) { db ->
             db.read { reader ->
@@ -184,13 +208,15 @@ class SourceControllerTest {
     private fun sourcesTest(
         extensions: ExtensionsState = ExtensionsState(loaded = true),
         links: ((Fixture) -> RemoteLinks)? = null,
+        driver: SQLiteDriver = BundledSQLiteDriver(),
+        dispatcher: kotlinx.coroutines.CoroutineDispatcher = Dispatchers.Default,
         test: suspend Fixture.() -> Unit,
     ) {
         val root = Files.createTempDirectory("renkan-sources").toRealPath()
         try {
             runBlocking {
                 withTimeout(60_000) {
-                    val fixture = Fixture(root, extensions, links)
+                    val fixture = Fixture(root, extensions, links, driver, dispatcher)
                     try {
                         fixture.test()
                     } finally {
@@ -1236,6 +1262,228 @@ class SourceControllerTest {
     }
 
     @Test
+    fun aRunningUnreadableExtensionCanBrowseButCannotOfferAMatch() = sourcesTest {
+        val source = setUp()
+        seedImported()
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
+        installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Unreadable)))
+        until { it.sources.single().standing == SourceStanding.ExtensionUnreadable }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        assertTrue(browsing { it.opened?.chapters != null }.opened!!.matches.isEmpty())
+    }
+
+    @Test
+    fun aDamagedExtensionWithdrawsAnOpenMatch() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported()
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+        val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
+        installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
+        val changed = until { it.sources.single().standing == SourceStanding.ExtensionDamaged }
+        assertTrue(changed.browsing!!.opened!!.matches.isEmpty())
+        sources.linkMatch(edition)
+        sources.add(allowSameTitle = true)
+        browsing { it.opened?.added == true }
+        assertNull(sources.state.value.link)
+    }
+
+    @Test
+    fun aSearchResultEndsTheLibraryLinkWhenItsSourceIsConnectedAgain() = sourcesTest {
+        val source = setUp()
+        val pending = startLibraryLink()
+        sources.search("Title")
+        val result = found { it.sources.singleOrNull()?.status == PageStatus.More }.sources.single()
+        sources.openFound(result.source, result.entries.single())
+        browsing { it.opened?.link != null }
+
+        library.openDatabase().write { it.remote.setSourceEnabled(source.id, false); it.remote.setSourceEnabled(source.id, true) }
+        extensionsChanged()
+        until { it.sources.single().connection != source.connection }
+        pending.agreement.awaitInvalidation()
+        assertNull(sources.state.value.link)
+        assertNull(sources.state.value.browsing?.opened?.link)
+        sources.confirmLink()
+        assertNull(importedLink(pending.editionId))
+    }
+
+    @Test
+    fun aSearchResultCannotStartALibraryLinkWithADamagedExtension() = sourcesTest {
+        setUp()
+        val pending = startLibraryLink()
+        sources.search("Title")
+        val result = found { it.sources.singleOrNull()?.status == PageStatus.More }.sources.single()
+        val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
+        installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
+        until { it.sources.single().standing == SourceStanding.ExtensionDamaged }
+
+        sources.openFound(result.source, result.entries.single())
+        assertNull(browsing { it.opened?.chapters != null }.opened?.link)
+        assertFalse(pending.agreement.active)
+        assertEquals(SourceLinkRefusal.NotEligible.words, sources.state.value.notice)
+        assertNull(importedLink(pending.editionId))
+    }
+
+    @Test
+    fun aLibraryLinkCannotStartAVisitWithADamagedExtension() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported()
+        val pending = PendingSourceLink(edition, null, library { it.loaded }.listingVersion, Agreement())
+        sources.linkToSource(pending)
+        val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
+        installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
+        until { it.sources.single().standing == SourceStanding.ExtensionDamaged }
+
+        sources.chooseLinkSource(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        val shown = browsing { it.opened?.chapters != null }.opened!!
+        assertNull(shown.link)
+        assertEquals(SourceLinkRefusal.NotEligible.words, sources.state.value.notice)
+        assertFalse(pending.agreement.active)
+        sources.confirmLink()
+        assertNull(importedLink(edition))
+    }
+
+    @Test
+    fun confirmingAsTheExtensionBecomesUnreadableExplainsWhyTheLinkEnded() = sourcesTest {
+        val source = setUp()
+        val pending = startLibraryLink()
+        sources.chooseLinkSource(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.link != null }
+
+        val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
+        // Confirm on the publication itself, before the publisher ends the visit.
+        val confirmation = scope.async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            val changed = sources.state.first { it.sources.single().standing == SourceStanding.ExtensionUnreadable }
+            assertNotNull(changed.link)
+            sources.confirmLink()
+            sources.state.value
+        }
+        installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Unreadable)))
+        val refused = withTimeout(20_000) { confirmation.await() }
+        assertEquals(SourceLinkRefusal.NotEligible.words, refused.notice)
+        assertFalse(pending.agreement.active)
+        assertNull(sources.state.value.link)
+        assertNull(sources.state.value.browsing?.opened?.link)
+        assertNull(importedLink(pending.editionId))
+    }
+
+    @Test
+    fun aLateListingSkipsTheOfferLookupWhenItsExtensionIsUnreadable() {
+        val driver = RestoreDriver()
+        sourcesTest(driver = driver) {
+            val source = setUp()
+            val pending = startLibraryLink()
+            sources.chooseLinkSource(source.id)
+            browsing { it.titles.isNotEmpty() }
+            val listed = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val chapters = server.chapters
+            server.chapters = { title ->
+                val result = chapters(title)
+                listed.complete(Unit)
+                release.await()
+                result
+            }
+            val lookups = AtomicInteger()
+            try {
+                sources.open(ListedTitle("/s/1", "Title 1"))
+                withTimeout(20_000) { listed.await() }
+                val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
+                installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Unreadable)))
+                pending.agreement.awaitInvalidation()
+                driver.beforeReceipt = { lookups.incrementAndGet() }
+            } finally {
+                release.complete(Unit)
+            }
+            val shown = browsing { it.opened?.chapters != null }.opened!!
+            assertEquals(0, lookups.get())
+            assertNull(shown.link)
+            assertNull(shown.linkRefusal)
+            assertNull(importedLink(pending.editionId))
+        }
+    }
+
+    @Test
+    fun anOfferReadBeforeAnAccountChangeCannotReappearAfterIt() {
+        val counted = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val driver = object : SQLiteDriver {
+            override fun open(fileName: String): SQLiteConnection {
+                val db = BundledSQLiteDriver().open(fileName)
+                return object : SQLiteConnection by db {
+                    private var readingChapters = false
+
+                    override fun prepare(sql: String): SQLiteStatement {
+                        if ("FROM imported_chapter i LEFT JOIN reading_progress" in sql) readingChapters = true
+                        val statement = db.prepare(sql)
+                        if (sql != "COMMIT" || !readingChapters) return statement
+                        readingChapters = false
+                        return object : SQLiteStatement by statement {
+                            override fun step() = statement.step().also {
+                                counted.complete(Unit)
+                                runBlocking { withTimeout(20_000) { release.await() } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        sourcesTest(driver = driver) {
+            val source = setUp()
+            val edition = seedImported()
+            val pending = PendingSourceLink(edition, null, library { it.loaded }.listingVersion, Agreement())
+            sources.linkToSource(pending)
+            sources.chooseLinkSource(source.id)
+            browsing { it.titles.isNotEmpty() }
+            try {
+                sources.open(ListedTitle("/s/1", "Title 1"))
+                withTimeout(20_000) { counted.await() }
+                gateway.changeSecret(source.id, "another")
+                pending.agreement.awaitInvalidation()
+            } finally {
+                release.complete(Unit)
+            }
+            val shown = browsing { it.opened?.chapters != null }.opened!!
+            assertNull(sources.state.value.link)
+            assertNull(shown.link)
+            assertNull(shown.linkRefusal)
+            assertTrue(shown.matches.isEmpty())
+            assertNull(importedLink(edition))
+        }
+    }
+
+    @Test
+    fun choosingAMatchDispatchesItsLookupOutsideTheControllerLock() {
+        val dispatcher = CountingDispatcher()
+        sourcesTest(dispatcher = dispatcher) {
+            val source = setUp()
+            val edition = seedImported()
+            sources.browse(source.id)
+            browsing { it.titles.isNotEmpty() }
+            sources.open(ListedTitle("/s/1", "Title 1"))
+            browsing { it.opened?.matches?.isNotEmpty() == true }
+
+            val lock = checkNotNull(sources.privateField("lock"))
+            val caller = Thread.currentThread()
+            val held = CompletableDeferred<Boolean>()
+            dispatcher.onDispatch = {
+                if (Thread.currentThread() === caller) held.complete(Thread.holdsLock(lock))
+            }
+            sources.linkMatch(edition)
+            assertFalse(withTimeout(20_000) { held.await() })
+            browsing { it.opened?.link != null }
+        }
+    }
+
+    @Test
     fun aLinkIsOfferedForTheTitleThePersonFound() = sourcesTest {
         val source = setUp()
         val edition = seedImported()
@@ -1439,6 +1687,31 @@ class SourceControllerTest {
         // So the next title that matches asks about it again, rather than Add storing it beside the first.
         sources.open(ListedTitle("/s/1", "Title 1"))
         browsing { it.opened?.matches?.isNotEmpty() == true }
+    }
+
+    @Test
+    fun browsingAMissingSourceCannotDetachAWriteFromItsVisit() = sourcesTest(links = { GatedLinks(it.gateway).also { held -> gated = held } }) {
+        val source = setUp()
+        val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
+        val pending = startLibraryLink()
+        sources.chooseLinkSource(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.link != null }
+        val gate = assertNotNull(gated)
+        try {
+            sources.confirmLink()
+            withTimeout(20_000) { gate.entered.await() }
+            sources.browse(SourceInstanceId("missing"))
+            assertTrue(pending.agreement.active)
+            installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Unreadable)))
+            until { it.sources.single().standing == SourceStanding.ExtensionUnreadable }
+            pending.agreement.awaitInvalidation()
+        } finally {
+            gate.gate.complete(Unit)
+        }
+        library { it.activity == null }
+        assertNull(importedLink(pending.editionId))
     }
 
     @Test
@@ -1647,4 +1920,8 @@ class SourceControllerTest {
             for (named in listOf("/s/1", "/b/1", "Imported title")) assertFalse(named in refusal.words, refusal.words)
         }
     }
+}
+
+internal suspend fun Agreement.awaitInvalidation() {
+    withTimeout(20_000) { while (active) yield() }
 }

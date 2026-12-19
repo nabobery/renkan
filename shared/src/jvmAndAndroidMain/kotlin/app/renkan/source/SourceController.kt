@@ -315,6 +315,7 @@ class SourceController(
 
     override fun browse(source: SourceInstanceId?): Unit = synchronized(lock) {
         val known = mutableState.value.sources.firstOrNull { it.id == source }
+        enterLinkSource(source)
         if (source != null && known == null) return
         if (source != null) search.stop()
         forget()
@@ -322,8 +323,6 @@ class SourceController(
         covering.cancel()
         covering = SupervisorJob(work)
         covers.forget()
-        // A link visit knows the source it browses, and ends once that source is not the one it was.
-        if (known != null && mutableState.value.link != null) noteVisit(known.id) else linkVisit = null
         mutableState.update { it.copy(browsing = known?.let { source -> Browsing(source.id, connection = source.connection) }) }
         if (source != null) {
             list(SourceQuery.Popular)
@@ -482,16 +481,19 @@ class SourceController(
             askedToAdd = false
             show { it.copy(opened = title?.let { title -> OpenedTitle(title, loading = true) }) }
             if (title == null) return
+            val pending = mutableState.value.link
             scope.launch(work, start = CoroutineStart.LAZY) {
                 val job = coroutineContext[Job]
                 val answer = answerOf { withKey(browsing.source) { gateway.chapters(browsing.source, title, browsing.connection) } }
                 val found = answer.getOrNull()
-                val link = found?.let { linkChoice(browsing.source, it) }
-                val matches = found?.let { matchesFor(browsing.source, it) }.orEmpty()
+                val offer = if (found != null && pending != null) offerFor(pending, browsing.source, found) else null
+                val matches = if (found != null && pending == null) matchesFor(browsing.source, found) else emptyList()
                 synchronized(lock) {
                     if (opening !== job) return@synchronized
                     opened = found
-                    val source = mutableState.value.sources.firstOrNull { it.id == browsing.source }
+                    val state = mutableState.value
+                    val source = state.sources.firstOrNull { it.id == browsing.source }
+                    val link = offer.takeIf { state.link === pending }
                     showTitle {
                         it.copy(
                             chapters = found?.listing?.chapters,
@@ -501,7 +503,7 @@ class SourceController(
                             problem = answer.exceptionOrNull()?.sourceProblem(),
                             link = link?.first,
                             linkRefusal = link?.second,
-                            matches = matches,
+                            matches = if (state.link == null && source?.standing == SourceStanding.Ready) matches else emptyList(),
                         )
                     }
                 }
@@ -593,6 +595,11 @@ class SourceController(
         val (pending, listed, shown) = synchronized(lock) {
             val pending = mutableState.value.link ?: return
             val listed = opened ?: return
+            if (!mutableState.value.readyToLink(listed.ticket.sourceId)) {
+                endVisit()
+                say(SourceLinkRefusal.NotEligible.words)
+                return
+            }
             val shown = mutableState.value.browsing?.opened?.link?.counts ?: return
             // The agreement stays reachable until the write answered, so leaving can still end it.
             writingLink = pending
@@ -638,23 +645,43 @@ class SourceController(
         browse(null)
     }
 
-    override fun linkMatch(editionId: EditionId) = withOpened { listed ->
-        val source = mutableState.value.browsing?.source ?: return@withOpened
-        // The match is asked about as the library's own row is: what the link would do, in numbers, and
-        // what it costs. Nothing is written until the person answers.
-        val pending = PendingSourceLink(editionId, null, library.state.value.listingVersion, Agreement())
+    override fun linkMatch(editionId: EditionId) {
         synchronized(lock) {
+            val state = mutableState.value
+            val browsing = state.browsing ?: return
+            val shown = browsing.opened ?: return
+            val listed = opened ?: return
+            val source = browsing.source
+            if (state.link != null || !state.readyToLink(source)) return
+            if (shown.matches.none { it.editionId == editionId }) return
+
+            val pending = PendingSourceLink(editionId, null, library.state.value.listingVersion, Agreement())
             linkFromMatch = true
-            // Found with this source as it answers now, so any change of it ends the visit.
             noteVisit(source)
-            mutableState.update { it.copy(link = pending) }
-            // No offer shows until this one is counted, so nothing confirms another edition's numbers.
-            showTitle { it.copy(link = null, linkRefusal = null) }
-        }
-        val offer = offerFor(pending, source, listed)
-        synchronized(lock) {
-            if (mutableState.value.link !== pending) return@synchronized
-            showTitle { it.copy(matches = emptyList(), link = offer.first, linkRefusal = offer.second) }
+            val counting = shown.copy(matches = emptyList(), link = null, linkRefusal = null)
+            mutableState.update { it.copy(link = pending, browsing = browsing.copy(opened = counting)) }
+            prepareOpening {
+                val offer = offerFor(pending, source, listed)
+                synchronized(lock) {
+                    if (mutableState.value.link === pending) {
+                        showTitle { it.copy(link = offer.first, linkRefusal = offer.second) }
+                    }
+                }
+            }
+        }.start()
+    }
+
+    /** A library link survives the return to the sources list, where no source is being visited. Called under [lock]. */
+    private fun enterLinkSource(source: SourceInstanceId?) {
+        val state = mutableState.value
+        if (state.link == null) return
+        when {
+            source == null -> linkVisit = null
+            state.readyToLink(source) -> noteVisit(source)
+            else -> {
+                endVisit()
+                say(SourceLinkRefusal.NotEligible.words)
+            }
         }
     }
 
@@ -670,12 +697,6 @@ class SourceController(
         showTitle { it.copy(matches = emptyList(), keepsApart = true) }
     }
 
-    /** What the title of [pending] would become as a link to what [listed] holds, or why it can't be one. */
-    private suspend fun linkChoice(source: SourceInstanceId, listed: TitleListing): Pair<SourceLinkChoice?, SourceLinkRefusal?>? {
-        val pending = mutableState.value.link ?: return null
-        return offerFor(pending, source, listed)
-    }
-
     /**
      * The numbers a link of [pending]'s title would make, or why it can't be written. A read that fails
      * says the title can't be linked, in words that name nothing, rather than escaping.
@@ -685,7 +706,7 @@ class SourceController(
         source: SourceInstanceId,
         listed: TitleListing,
     ): Pair<SourceLinkChoice?, SourceLinkRefusal?> = try {
-        val facts = library.importedCollectionOf(pending.editionId)
+        val facts = if (mutableState.value.readyToLink(source)) library.importedCollectionOf(pending.editionId) else null
         if (facts == null) {
             null to SourceLinkRefusal.NotEligible
         } else {
@@ -702,7 +723,8 @@ class SourceController(
 
     /** The imported titles Read or Add would find for what [listed] shows, or none when they store nothing here. */
     private suspend fun matchesFor(source: SourceInstanceId, listed: TitleListing): List<SourceLinkMatch> {
-        if (listed.inLibrary || mutableState.value.link != null) return emptyList()
+        val state = mutableState.value
+        if (listed.inLibrary || state.link != null || !state.readyToLink(source)) return emptyList()
         val found = try {
             library.importedTitlesFor(source, listed.listing.seriesKey)
         } catch (_: Exception) {
@@ -720,6 +742,9 @@ class SourceController(
 
     private fun requestFor(pending: PendingSourceLink, listed: TitleListing, shown: SourceLinkCounts) =
         SourceLinkRequest(pending.editionId, listed.ticket.sourceId, listed.account, listed.sites, listed.ticket, listed.listing, shown)
+
+    private fun SourcesState.readyToLink(source: SourceInstanceId): Boolean =
+        sources.any { it.id == source && it.standing == SourceStanding.Ready }
 
     /** Whether Read or Add waits for the person to answer about a matching imported title. Called holding [lock]. */
     private fun asksAboutAMatch(): Boolean {
@@ -775,6 +800,7 @@ class SourceController(
             // A source runs alone, so the rest of the search would hold up this title.
             search.stop()
             forget()
+            enterLinkSource(source.id)
             mutableState.update { it.copy(browsing = Browsing(source.id, titleOnly = true, connection = source.connection)) }
             open(title)
         }
@@ -798,20 +824,24 @@ class SourceController(
     private fun SourcesState.mayAsk(source: SearchedSource) =
         sources.any { it.id == source.id && it.connection == source.connection && it.standing.mayGoOn }
 
-    /** Runs [action] with the listing shown, until the person leaves it, and says why it failed. */
     /**
      * Runs [action] on the opened listing, unless [waits], asked in the same step under [lock], says the
      * person must answer first, so the listing checked is the one acted on.
      */
-    private fun withOpened(waits: () -> Boolean = { false }, action: suspend (TitleListing) -> Unit) {
+    private fun withOpened(waits: () -> Boolean, action: suspend (TitleListing) -> Unit) {
         synchronized(lock) {
             val listing = opened ?: return
             if (waits()) return
-            opening?.cancel()
-            scope.launch(work, start = CoroutineStart.LAZY) {
-                answerOf { action(listing) }.onFailure { say(it.sourceProblem().explanation()) }
-            }.also { opening = it }
+            prepareOpening { action(listing) }
         }.start()
+    }
+
+    /** Register under [lock] so leaving can cancel the job. Start it after releasing [lock]. */
+    private fun prepareOpening(action: suspend () -> Unit): Job {
+        opening?.cancel()
+        return scope.launch(work, start = CoroutineStart.LAZY) {
+            answerOf { action() }.onFailure { say(it.sourceProblem().explanation()) }
+        }.also { opening = it }
     }
 
     override fun refresh(editionId: EditionId) {
@@ -889,6 +919,7 @@ class SourceController(
         // A link on its way to being written has nobody to end it once this flow is left.
         writingLink?.agreement?.end()
         writingLink = null
+        if (mutableState.value.link == null) linkVisit = null
     }
 
     /** Called under [lock]. */
@@ -960,7 +991,13 @@ class SourceController(
         synchronized(lock) {
             mutableState.update { state ->
                 // At once, so no title is shown with the web page of a site that is no longer allowed.
-                val browsing = state.browsing?.run { copy(opened = opened?.run { copy(details = details.on(sources.firstOrNull { it.id == source })) }) }
+                val browsing = state.browsing?.run {
+                    val configured = sources.firstOrNull { it.id == source }
+                    copy(opened = opened?.copy(
+                        details = opened.details.on(configured),
+                        matches = if (configured?.standing == SourceStanding.Ready) opened.matches else emptyList(),
+                    ))
+                }
                 state.copy(loaded = true, available = known.available, unread = false, sources = sources, offers = stored.offers, needingUpdate = stored.needingUpdate, browsing = browsing)
             }
             search.retain { mutableState.value.mayAsk(it) }

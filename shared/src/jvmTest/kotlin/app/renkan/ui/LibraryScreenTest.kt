@@ -47,6 +47,7 @@ import app.renkan.library.LibraryCategory
 import app.renkan.library.LibraryChapter
 import app.renkan.library.LibraryEdition
 import app.renkan.library.LibraryHistoryEntry
+import app.renkan.library.LibraryPublications
 import app.renkan.library.LibraryQuestion
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
@@ -76,6 +77,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -83,6 +86,9 @@ import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import app.renkan.source.ConfiguredSource
+import app.renkan.source.Browsing
+import app.renkan.source.PendingSourceLink
+import app.renkan.source.Sources
 import app.renkan.source.SourceStanding
 import app.renkan.source.SourcesState
 
@@ -440,6 +446,35 @@ class LibraryScreenTest {
             }
             onNodeWithContentDescription("More actions for Backup title").performClick()
             onAllNodesWithText("Link to its source").assertCountEquals(0)
+        }
+    }
+
+    @Test
+    fun onlyLeavingSourcesCancelsTheLibraryLink() {
+        val ready = ConfiguredSource(SourceInstanceId("source"), "Home", "https://library.example", SourceStanding.Ready, 3, "app.example")
+        val title = imported(ready.id)
+        val rows = libraryOf(title)
+        val library = object : LocalLibrary by rows {
+            override val state = LibraryPublications(rows.state.value)
+        }
+        val fake = SourcesScreenTest.FakeSources(SourcesState(loaded = true, sources = listOf(ready)))
+        val sources = object : Sources by fake {
+            override fun linkToSource(request: PendingSourceLink) {
+                fake.state.value = fake.state.value.copy(link = request, browsing = Browsing(ready.id))
+            }
+        }
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, sources = sources, darkTheme = false) }
+            onNodeWithContentDescription("More actions for Backup title").performClick()
+            onNodeWithText("Link to its source").performClick()
+            onNodeWithContentDescription("Back to sources").performClick()
+            val pending = assertNotNull(sources.state.value.link)
+            assertEquals(title.id, pending.editionId)
+            assertTrue(pending.agreement.active)
+            onNodeWithContentDescription("Back to library").performClick()
+            waitForIdle()
+            assertEquals(null, sources.state.value.link)
+            assertFalse(pending.agreement.active)
         }
     }
 

@@ -106,9 +106,12 @@ fun RenkanApp(
         }
         // The link being set up, which ends when the person cancels or leaves the flow.
         var linkStarted by remember(library) { mutableStateOf<PendingSourceLink?>(null) }
-        DisposableEffect(linkStarted) {
+        DisposableEffect(sources, linkStarted) {
             val started = linkStarted
-            onDispose { started?.agreement?.end() }
+            onDispose {
+                if (started != null && sources != null && sources.state.value.link === started) sources.cancelLink()
+                started?.agreement?.end()
+            }
         }
         var searching by rememberSaveable { mutableStateOf(false) }
         var prefilled by rememberSaveable { mutableStateOf<String?>(null) }
@@ -179,6 +182,7 @@ fun RenkanApp(
                 Sources(
                     sources, searching, { searching = it }, prefilled, { prefilled = null },
                     onBack = {
+                        if (sources.state.value.link != null) sources.cancelLink()
                         showingSources = false
                         linkStarted = null
                     },
@@ -238,10 +242,7 @@ private fun Sources(
     val leave = {
         when {
             // The link ends where it started, so nothing it agreed to outlives the flow.
-            state.choosingLinkSource -> {
-                sources.cancelLink()
-                onBack()
-            }
+            state.choosingLinkSource -> onBack()
             opened != null -> sources.open(null)
             browsing != null -> sources.browse(null)
             searching -> {
@@ -266,10 +267,7 @@ private fun Sources(
             title ?: "this title",
             state.sources,
             onChoose = sources::chooseLinkSource,
-            onCancel = {
-                sources.cancelLink()
-                onBack()
-            },
+            onCancel = onBack,
         )
     }
 }

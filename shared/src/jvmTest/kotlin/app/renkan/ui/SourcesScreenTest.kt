@@ -216,6 +216,11 @@ class SourcesScreenTest {
             calls += "link match ${editionId.value}"
         }
 
+        override fun cancelLink() {
+            calls += "cancel link"
+            state.update { it.copy(link = null) }
+        }
+
         override fun confirmLink() {
             calls += "confirm link"
         }
