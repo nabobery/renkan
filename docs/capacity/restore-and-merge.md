@@ -301,7 +301,7 @@ This profile proposes limits and does not set them. It admits only shapes that p
 
 | Platform and class | Restore | Merge |
 | --- | --- | --- |
-| Android emulator, 192 MiB | Up to 20,000 chapters | Up to 20,000 chapters; one of five uniform runs wrote in 2.7 s after a slow stretch of the host |
+| Android emulator, 192 MiB | Up to 20,000 chapters | Up to 1,000 chapters for uniform libraries and 20,000 for the other three shapes |
 | Android emulator, 128 MiB | Up to 20,000 chapters | Up to 20,000 chapters |
 | Desktop, 512 MiB | Up to 20,000 chapters | Up to 20,000 chapters |
 | Desktop, 1,024 and 2,048 MiB | Up to 20,000 chapters | Up to 20,000 chapters |
