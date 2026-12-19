@@ -25,7 +25,7 @@ Renkan keeps a source's editions apart by instance and keys (ADR 0011), and an i
 
 - Linking never adds, removes or restores a title. Linking a source gives its edition the same membership as its import has, and both stay equal.
 - **Add to library** is its own action, for an imported title outside the library that wasn't removed. It makes both the import and any source treat the title as a member. The membership the file stated stays as it was. Like removing and restoring, the action is refused while another action runs, waits for a merge that is being written, and is checked again when it runs.
-- A linked title outside the library is read from where it shows, as a member is. Its chapters with linked files, and those its source lists now, open there, and the reader offers the same resume, Mark as unread and Clear imported reading.
+- A linked title outside the library is read from where it shows, as a member is. Its chapters with linked files, and those its source lists now, open there, and the reader offers the same resume, Mark as unread and Clear imported reading that **Reading** describes.
 - Only Restore brings an imported title back from Removed. ADRs 0004 and 0011 still decide how other titles come back.
 - Adding a source title that has an imported origin leaves it as it is when it is a member that wasn't removed, and says that it is in the library already, without asking about other titles of the same name. Otherwise Add is refused, and the person is pointed to Add to library or Restore. Reading such a title keeps its IDs, membership and removal. Opening may still update its listing, as the chapters below describe.
 - Adding files is refused when one of them is bound to a chapter of an imported edition. This is checked before anything is asked and again in the write, so no container is bound, no chapter is added beside the imported ones, no chapter gets new pages and nothing is restored.
@@ -73,7 +73,7 @@ Renkan keeps a source's editions apart by instance and keys (ADR 0011), and an i
 - Before Read or Add stores a new edition, Renkan looks for an imported title with the same source ID and series key, in a collection that has no source yet or has this one.
 - When that title shows now and could be linked, the person chooses to link it or to keep the two apart. Keeping them apart lets Read or Add store the source's edition as usual, and that edition then refuses a later link to that title, as Linking a source says. When Read or Add stores nothing, nothing is kept and the choice is asked again.
 - When more than one such title shows, from different collections, Renkan picks none. The person chooses one of them or keeps all apart. Each is shown with its collection's number and the day of its first import, as ADR 0020 shows collections. Titles not chosen are kept apart too.
-- Otherwise, when the title is hidden, removed or uses another source, Read and Add go on as usual and nothing mentions it.
+- Otherwise, when the matching imported title is hidden, removed or its collection already uses another source, Read and Add go on as usual and nothing mentions it.
 - Neither choice changes an edition that exists already or a chapter that is open.
 - A hidden imported title also counts for nothing when Add asks whether to keep another title of the same name.
 
@@ -94,7 +94,7 @@ Renkan keeps a source's editions apart by instance and keys (ADR 0011), and an i
 **Privacy**
 
 - Whether a title came from a backup decides what an outdated listing withholds, not whether it has pages. Every imported title and its history stay hidden then, linked or not.
-- A title that is shown only while it is open gives no permission to change it.
+- A title that is shown only while it is open gives no permission to change it. A title outside the library in a hidden category can be changed from Outside the library only while that category is revealed there, and the write checks this again.
 - A title linked to a source shows that source's name. The rules of ADR 0020 for imported source names stay.
 - Refusals use fixed words: the library changed, the title is kept separately, no chapter matches, or the title can't be linked. None names a title, key or address.
 
