@@ -323,7 +323,12 @@ class SourceController(
         covering.cancel()
         covering = SupervisorJob(work)
         covers.forget()
-        mutableState.update { it.copy(browsing = known?.let { source -> Browsing(source.id, connection = source.connection) }) }
+        mutableState.update {
+            it.copy(
+                choosingLinkSource = it.choosingLinkSource && source == null,
+                browsing = known?.let { source -> Browsing(source.id, connection = source.connection) },
+            )
+        }
         if (source != null) {
             list(SourceQuery.Popular)
             loadFilters()
@@ -572,21 +577,15 @@ class SourceController(
             } catch (_: Exception) {
                 null
             }
-            // A source the person chose meanwhile ends this, so the collection is not read twice.
-            val stillChoosing = synchronized(lock) {
+            synchronized(lock) {
                 val current = mutableState.value
-                if (current.link !== request || !current.choosingLinkSource) return@synchronized false
-                mutableState.update { it.copy(choosingLinkSource = follows == null) }
-                true
+                if (current.link === request && current.choosingLinkSource) browse(follows)
             }
-            // A collection that already follows a source offers the link there and nowhere else.
-            if (stillChoosing) browse(follows)
         }
     }
 
-    override fun chooseLinkSource(source: SourceInstanceId) {
-        synchronized(lock) { mutableState.update { it.copy(choosingLinkSource = false) } }
-        browse(source)
+    override fun chooseLinkSource(source: SourceInstanceId): Unit = synchronized(lock) {
+        if (mutableState.value.choosingLinkSource) browse(source)
     }
 
     override fun confirmLink() {

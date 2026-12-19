@@ -1262,6 +1262,61 @@ class SourceControllerTest {
     }
 
     @Test
+    fun choosingASourceShowsItsBrowseWithTheChoice() = sourcesTest {
+        val source = setUp()
+        val pending = startLibraryLink()
+        val chosen = scope.async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            sources.state.first { it.link === pending && !it.choosingLinkSource }
+        }
+        sources.chooseLinkSource(source.id)
+        assertEquals(source.id, withTimeout(20_000) { chosen.await() }.browsing?.source)
+    }
+
+    @Test
+    fun theCollectionChoiceIsPublishedWithTheSourceItFollows() = sourcesTest {
+        val source = setUp()
+        val titles = listOf("/s/1", "/s/2").map {
+            SourceLinkFixture.title(seriesKey = it, sourceKey = SourceFixture.sourceIds.first().value.toString(), added = false)
+        }
+        val editions = SourceLinkFixture.restore(databasePath, titles)
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+        sources.linkMatch(editions.getValue("/s/1"))
+        browsing { it.opened?.link != null }
+        sources.confirmLink()
+        until { it.notice != null }
+        assertEquals(source.id, importedLink(editions.getValue("/s/1"))?.source)
+        sources.browse(null)
+        val pending = PendingSourceLink(editions.getValue("/s/2"), null, library { it.loaded }.listingVersion, Agreement())
+        val chosen = scope.async(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+            sources.state.first { it.link === pending && !it.choosingLinkSource }
+        }
+        sources.linkToSource(pending)
+        assertEquals(source.id, withTimeout(20_000) { chosen.await() }.browsing?.source)
+    }
+
+    @Test
+    fun aSourceChosenBeforeTheCollectionLookupFinishesStaysOpen() {
+        val dispatcher = CountingDispatcher()
+        sourcesTest(dispatcher = dispatcher) {
+            val source = setUp()
+            val pending = PendingSourceLink(seedImported(), null, library { it.loaded }.listingVersion, Agreement())
+            sources.browse(null)
+            dispatcher.hold()
+            try {
+                sources.linkToSource(pending)
+                sources.chooseLinkSource(source.id)
+            } finally {
+                dispatcher.release()
+            }
+            browsing { it.titles.isNotEmpty() }
+            withTimeout(20_000) { while (!dispatcher.isIdle) yield() }
+            assertEquals(source.id, sources.state.value.browsing?.source)
+            assertFalse(sources.state.value.choosingLinkSource)
+        }
+    }
+
+    @Test
     fun readWaitsForTheLibraryLinkAndOpensItsChapter() = sourcesTest {
         val source = setUp()
         val edition = seedImported()
