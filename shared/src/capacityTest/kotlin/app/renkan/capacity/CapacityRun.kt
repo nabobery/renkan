@@ -54,6 +54,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -103,7 +104,7 @@ internal data class CapacityConfig(
      * What the merge capacity answers a phase, or null for the least that a comparison's limits allow. A check
      * scripts it to see how the library records a refusal, and how it admits what its share holds.
      */
-    val mergeAnswer: ((MergePhase) -> Long?)? = null,
+    val mergeAnswer: (suspend (MergePhase) -> Long?)? = null,
 ) {
     val spec: CapacitySpec get() = CapacitySpec(shape, chapters, seed)
 
@@ -118,6 +119,17 @@ internal data class CapacityConfig(
 
 /** What the app has for a library on a heap of [heapClassMiB], which a preview reserves all of on a small one. */
 internal fun productionAvailableBytes(heapClassMiB: Long): Long = heapClassMiB * MIB_BYTES * AVAILABLE_SHARE / HEAP_SHARE
+
+/** [prior] is the receipt of the earlier import. */
+internal fun RestoreFrame.endsMerge(status: RestoreStatus, prior: RestoreStatus.Imported): Boolean {
+    if (step == RestoreStep.Refused || merge?.problem != null) return true
+    if (state !is BackupState.Idle || merge != null || status === prior) return false
+    return when (status) {
+        is RestoreStatus.Imported -> status.isMerge
+        is RestoreStatus.NotMerged, RestoreStatus.NotApplied, RestoreStatus.Unknown, RestoreStatus.Conflict, RestoreStatus.Unavailable -> true
+        RestoreStatus.Loading, RestoreStatus.Empty, RestoreStatus.Finishing -> false
+    }
+}
 
 /**
  * Runs the scenario of [config] on [documents], sampling [probe] throughout, and returns what it measured. It
@@ -689,18 +701,35 @@ private class CapacityRun(
         window.actions(settled).merge.review()
         val confirm = window.frame.first { it.merge?.let { merge -> merge.problem != null || merge.step == MergeStep.Confirm } == true }
         confirm.merge?.problem?.let { problem -> return refusedMerge(window, problem, priorReceipts) }
+        val priorStatus = controller.status.value
+        if (priorStatus !is RestoreStatus.Imported) {
+            report.fail(CapacityResult.OUTCOME_FAILED, "the earlier import has no receipt")
+            runCatching { window.current().end() }
+            return null
+        }
         val listed = scope.async {
             library.state.first { state -> shows(state, report.expected) }
             System.nanoTime()
         }
         window.actions(confirm).merge.confirm()
-        val status = withTimeoutOrNull(config.timeoutMillis) { ended(window) } ?: run {
-            val frame = window.frame.value
-            report.fail(
-                CapacityResult.OUTCOME_FAILED,
-                "the merge ended with problem ${frame.merge?.problem} at step ${frame.merge?.step}",
-            )
-            controller.status.value
+        val (finished, status) = withTimeoutOrNull(config.timeoutMillis) {
+            combine(window.frame, controller.status, ::Pair).first { (frame, result) -> frame.endsMerge(result, priorStatus) }
+        } ?: run {
+            listed.cancel()
+            val merge = window.frame.value.merge
+            report.fail(CapacityResult.OUTCOME_FAILED, "the merge ended with problem ${merge?.problem} at step ${merge?.step}")
+            return null
+        }
+        finished.merge?.problem?.let { problem ->
+            listed.cancel()
+            return refusedMerge(window, problem, priorReceipts)
+        }
+        if (finished.step == RestoreStep.Refused) {
+            listed.cancel()
+            runCatching { window.current().end() }
+            refusedBy(controller, finished)
+            report.check("noRefusalReceipt", receipts() == priorReceipts)
+            return null
         }
         val shown = if (status is RestoreStatus.Imported) withTimeoutOrNull(config.timeoutMillis) { listed.await() } else null
         if (shown == null) {
@@ -743,10 +772,6 @@ private class CapacityRun(
         library.confirmCategoryChange(impact, delete = true)
         library.state.first { state -> state.categories.none { it.id == category.id } }
     }
-
-    /** Waits until the merge is over: its frame shows none, and what it left is final. */
-    private suspend fun ended(window: RestoreWindow): RestoreStatus =
-        controller!!.status.first { it !is RestoreStatus.Finishing && it !is RestoreStatus.Loading && window.frame.value.merge == null }
 
     /**
      * Bookmarks one chapter that the listing shows and times the listing that carries the mark. The name of the

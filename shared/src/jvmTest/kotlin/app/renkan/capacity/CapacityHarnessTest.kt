@@ -1,7 +1,21 @@
 package app.renkan.capacity
 
 import app.renkan.backup.BackupShares
+import app.renkan.backup.BackupState
+import app.renkan.backup.MergeAnswers
+import app.renkan.backup.MergeChoices
+import app.renkan.backup.MergeFrame
 import app.renkan.backup.MergePhase
+import app.renkan.backup.MergeProblem
+import app.renkan.backup.MergeRefusal
+import app.renkan.backup.MergeStage
+import app.renkan.backup.MergeStep
+import app.renkan.backup.PreviewProblem
+import app.renkan.backup.PreviewRefusal
+import app.renkan.backup.PreviewStep
+import app.renkan.backup.RestoreFrame
+import app.renkan.backup.RestoreStatus
+import app.renkan.backup.RestoreStep
 import app.renkan.library.access.PathDocuments
 import java.io.IOException
 import java.nio.file.Files
@@ -11,6 +25,8 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Instant
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
@@ -28,7 +44,7 @@ class CapacityHarnessTest {
         capChapters: Int? = null,
         heapClassMiB: Long = heapMiB,
         available: Long = capacity,
-        mergeAnswer: ((MergePhase) -> Long?)? = null,
+        mergeAnswer: (suspend (MergePhase) -> Long?)? = null,
     ) = CapacityConfig(
         scenario = scenario,
         shape = Shape.Uniform,
@@ -214,6 +230,117 @@ class CapacityHarnessTest {
         assertEquals(true, result.checks["noRefusalReceipt"], "a refused review left a receipt")
         // The comparison held its set while the review asked for more, and nothing else was ever held.
         assertEquals(least, result.mergeReservedPeakBytes, "the reported peak is not what the comparison held")
+    }
+
+    @Test
+    fun aRefusalAtCommitFailsAndNamesTheProblem() = runBlocking {
+        val result = withTimeout(refusalWithinMillis) {
+            runCapacity(
+                config(
+                    Scenario.Merge,
+                    directory("commit").resolve("library.db"),
+                    mergeAnswer = { phase -> if (phase == MergePhase.Commit) MIB_BYTES else null },
+                ),
+                DesktopProbe(),
+                documents,
+                localChapters,
+            )
+        }
+        assertEquals(CapacityResult.OUTCOME_FAILED, result.outcome, result.reason)
+        assertTrue(result.mergeUsage.any { it.phase == MergePhase.Commit.name })
+        assertFalse(result.passed)
+        assertTrue(result.reason.orEmpty().contains("NoRoomToImport"), result.reason)
+        assertEquals(true, result.checks["noWrite"])
+        assertEquals(true, result.checks["noRefusalReceipt"])
+        assertEquals(null, result.timings[TimingNames.ImportWrite])
+    }
+
+    @Test
+    fun aPreviewRefusalAtCommitDoesNotReuseTheEarlierImport() = runBlocking {
+        val cfg = config(Scenario.Merge, directory("preview-at-commit").resolve("library.db")) { phase ->
+            if (phase == MergePhase.Commit) throw PreviewRefusal(PreviewProblem.NotEnoughMemory)
+            null
+        }
+        val result = runCapacity(cfg, DesktopProbe(), documents, localChapters)
+        assertTrue(result.mergeUsage.any { it.phase == MergePhase.Commit.name })
+        assertEquals(CapacityResult.OUTCOME_FAILED, result.outcome, result.reason)
+        assertFalse(result.passed)
+        assertTrue(result.reason.orEmpty().contains("NotEnoughMemory"), result.reason)
+        assertEquals(true, result.checks["refused"])
+        assertEquals(true, result.checks["noWrite"])
+        assertEquals(true, result.checks["noRefusalReceipt"])
+        assertEquals(null, result.timings[TimingNames.ImportWrite])
+    }
+
+    private fun imported(isMerge: Boolean) =
+        RestoreStatus.Imported(Instant.fromEpochMilliseconds(0), emptySet(), emptyMap(), discrepancy = false, isMerge = isMerge)
+
+    private fun comparison(problem: MergeProblem? = null) = MergeFrame(
+        collections = null, sources = emptyList(), unlistedSources = 0, answers = MergeAnswers(),
+        stage = MergeStage.Compared, problem = problem, choices = MergeChoices(emptySet()),
+        preview = null, chapters = null, step = MergeStep.Choosing, isComplete = true,
+    )
+
+    @Test
+    fun aListingRestartAndAnEarlierReceiptCannotFinishAMerge() {
+        val prior = imported(isMerge = true)
+        val current = imported(isMerge = true)
+        val reading = RestoreFrame(BackupState.Working(PreviewStep.Reading))
+        assertFalse(reading.endsMerge(prior, prior))
+        assertFalse(reading.endsMerge(current, prior))
+        val idle = RestoreFrame()
+        assertFalse(idle.endsMerge(prior, prior))
+        assertFalse(idle.endsMerge(RestoreStatus.Finishing, prior))
+        assertTrue(idle.endsMerge(current, prior))
+    }
+
+    @Test
+    fun aMergeStillOnScreenCannotFinishWithANewReceipt() {
+        val prior = imported(isMerge = false)
+        val current = imported(isMerge = true)
+        val active = comparison()
+        assertFalse(RestoreFrame(BackupState.Merging, merge = active).endsMerge(current, prior))
+        assertFalse(RestoreFrame(merge = active).endsMerge(current, prior))
+    }
+
+    @Test
+    fun aRefusalEndsTheWaitEvenWhenTheStatusHasNotChanged() {
+        val prior = imported(isMerge = false)
+        val refused = RestoreFrame(BackupState.Idle(PreviewProblem.NotEnoughMemory), RestoreStep.Refused)
+        val problem = RestoreFrame(BackupState.Merging, merge = comparison(MergeProblem.NoRoomToImport))
+        assertTrue(refused.endsMerge(prior, prior))
+        assertTrue(problem.endsMerge(prior, prior))
+    }
+
+    @Test
+    fun anIdleFrameRequiresANewFinalMergeStatus() {
+        val idle = RestoreFrame()
+        val prior = imported(isMerge = false)
+        assertFalse(idle.endsMerge(prior, prior))
+        assertFalse(idle.endsMerge(RestoreStatus.Loading, prior))
+        assertFalse(idle.endsMerge(RestoreStatus.Empty, prior))
+        assertTrue(idle.endsMerge(RestoreStatus.Unavailable, prior))
+        assertFalse(idle.endsMerge(imported(isMerge = false), prior))
+        assertTrue(idle.endsMerge(RestoreStatus.NotMerged(MergeRefusal.Stale), prior))
+        assertTrue(idle.endsMerge(RestoreStatus.NotApplied, prior))
+        assertTrue(idle.endsMerge(RestoreStatus.Unknown, prior))
+        assertTrue(idle.endsMerge(RestoreStatus.Conflict, prior))
+    }
+
+    @Test
+    fun aStalledCommitReportsTheStepThatTimedOut() = runBlocking {
+        val cfg = config(Scenario.Merge, directory("stalled-commit").resolve("library.db")) { phase ->
+            if (phase == MergePhase.Commit) awaitCancellation()
+            null
+        }
+        val result = withTimeout(refusalWithinMillis) {
+            runCapacity(cfg.copy(timeoutMillis = 2_000), DesktopProbe(), documents, localChapters)
+        }
+        assertTrue(result.mergeUsage.any { it.phase == MergePhase.Commit.name })
+        assertEquals(CapacityResult.OUTCOME_FAILED, result.outcome, result.reason)
+        assertFalse(result.passed)
+        assertEquals("the merge ended with problem null at step Preparing", result.reason)
+        assertEquals(null, result.timings[TimingNames.ImportWrite])
     }
 
     @Test
