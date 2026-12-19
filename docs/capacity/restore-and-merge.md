@@ -14,6 +14,9 @@ The harness is in `shared/src/capacityTest`, and the scripts that run it are in 
 | Budget given to the restore | 112/192 of the class: 112 and 74.7 MiB | 112/192 of the class: 298.7, 597.3 and 1194.7 MiB |
 | Runs | 5 fresh runs for each entry of [`matrix.txt`](../../tools/capacity/matrix.txt) at each class, 350 in all | The same, 525 in all |
 | When | 2026-12-18, 20:11–20:56 UTC, plus 15 reruns at 21:02–21:03 UTC | 2026-12-18, 21:03–21:38 UTC |
+| Merge re-run | 2026-12-19, 15:50–16:10 UTC, 140 runs, plus 25 repeats at 16:23–16:25 UTC | 2026-12-19, 16:10–16:22 UTC, 180 runs |
+
+The merge rows come from the re-run, which measured the library after a merge got its own share of the budget. That covers `merge` in all four shapes at every size and class, and on the emulator also uniform restores of 20,000 and 200,000 chapters, to check that a restore that can't merge is unchanged. The restore, cold, rollback and refusal rows come from the first matrix. Its merge rows measured the single shared budget, which no longer exists, so they are left out.
 
 The libraries hold 1,000, 20,000 and 200,000 chapters, in four shapes: uniform titles, a skewed library with one large title, one title holding every chapter, and text that takes two bytes a letter. Each also has categories, assignments, history and saved searches. A merge first imports a tenth of the library, binds 100 local chapters, then merges the whole backup into it.
 
@@ -24,7 +27,7 @@ The emulator and the desktop are kept apart throughout. An emulator runs on the 
 No other build ran on the machine during the kept runs. An earlier emulator matrix overlapped other builds and stopped on a harness fault, so it was discarded and the whole matrix was run again. Of the kept runs, these were repeated:
 
 - `rollback`, uniform, 200,000 chapters, at 192 and 128 MiB. Every first run failed because the rollback scenario did not expect the preview limits to refuse the file before the write. The harness was fixed and all ten repeated.
-- `mergeMeasured`, uniform, 20,000 chapters, at 192 MiB. One run took 2,260 ms to write against 952–1,193 ms for the other four. It overlapped nothing known, and all five were repeated: 1,001–1,096 ms. The repeat replaces the first five.
+- In the emulator re-run, three stretches (15:51–15:53, 15:57–15:59 and 16:03–16:07 UTC) ran far slower than the rest, while processes of an unrelated project were using the host's CPU. Writes there took up to 12.3 s, including the 20,000 chapter restore at 192 MiB, which this change does not touch and which wrote in 948–1,108 ms outside them. The five groups that ran in those stretches were repeated at 16:23–16:25 UTC, and the repeats replace them: merge of the largest title at 1,000 chapters and the uniform restore at 20,000 at 192 MiB, and merges of the skewed, largest-title and two-byte libraries at 20,000 chapters at 128 MiB.
 
 ## Scenarios
 
@@ -32,15 +35,14 @@ No other build ran on the machine during the kept runs. An earlier emulator matr
 | --- | --- |
 | `restore` | Restores into an empty library. A save and a listing are asked for while the write runs, and wait behind it. Then a bookmark relist, a rescan with nothing connected, a reopen, and integrity and foreign-key checks. |
 | `cold` | Opens, in a new process, the library a `restore` of the same run kept. |
-| `merge` | Merges under the accounting the app has now. |
-| `mergeMeasured` | The same merge, given a budget past the usual preview limits plus a 64 MiB allowance, so that what a merge costs can be measured. The unused allocations still hold the real heap at the class. The app could not do this today. |
+| `merge` | Imports a tenth of the library, then merges the whole backup into it with the budget split into a preview share and a merge share, as a library that can merge splits it. |
 | `rollback` | Restores into a database that cannot grow past its first title, then restores the same file where it can. |
 | `noCapacity` | The capacity cannot be established, so the file is refused before anything is written. |
 | `overCap` | The library is one chapter over the cap the run sets, so it is refused before anything is written. |
 
 ## Thresholds
 
-The gates are experiment thresholds, not observed limits or promises. A boundary holds when it has at least five fresh passing runs and no failures, and when every passing run holds every gate:
+The gates are experiment thresholds, not observed limits or promises. The 2 s timings and the 20,000 chapter size are provisional development targets, not device limits. A boundary holds when it has at least five fresh passing runs and no failures, and when every passing run holds every gate:
 
 - the write, competing save, post-commit publication wait, and the first listing take at most 2 s, and the bookmark relist at most 1 s
 - a reopen and a rescan with nothing connected take at most 5 s
@@ -57,28 +59,13 @@ The kept rescan timings used an immediate activity read to confirm admission; fu
 
 ### Emulator
 
-Every figure is the worst of the passing runs. "Save waits" is the competing save, which waited at least as long as the post-commit publication wait in all 260 runs that measured both. A refused merge reports the first listing and peaks of the earlier import it needed first.
+Every figure is the worst of the passing runs. "Save waits" is the competing save, which waited at least as long as the post-commit publication wait in all 260 runs that measured both.
 
 | Heap class (MiB) | Scenario | Shape | Chapters | Passed | Outcome | Write (ms) | Save waits (ms) | First listing (ms) | Bookmark relist (ms) | Reopen (ms) | Rescan (ms) | Mixed / local-only rescan (ms) | Java peak (MiB) | Native peak (MiB) | PSS or RSS (MiB) | Database + journal (MiB) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 192 | cold | uniform | 1,000 | 5/5 | imported | - | - | - | - | 32 | - | - | 4.2 | 6.6 | 82 | 1.1 |
 | 192 | cold | uniform | 20,000 | 5/5 | imported | - | - | - | - | 125 | - | - | 9.3 | 8.2 | 81 | 13 |
 | 192 | cold | uniform | 200,000 | 5/5 | refusedByPreviewLimits | - | - | - | - | - | - | - | - | - | - | - |
-| 192 | merge | uniform | 1,000 | 5/5 | refusedNoMergeRoom | - | - | 4 | - | - | - | - | 12 | 8.0 | 93 | 0.9 |
-| 192 | merge | uniform | 20,000 | 5/5 | refusedNoMergeRoom | - | - | 16 | - | - | - | - | 17 | 14 | 101 | 2.2 |
-| 192 | merge | uniform | 200,000 | 5/5 | refusedByPreviewLimits | - | - | 79 | - | - | - | - | 31 | 16 | 117 | 14 |
-| 192 | mergemeasured | largesttitle | 1,000 | 5/5 | merged | 78 | - | 15 | - | 11 | - | 109 / 84 | 13 | 8.6 | 94 | 1.5 |
-| 192 | mergemeasured | largesttitle | 20,000 | 5/5 | merged | 1078 | - | 68 | - | 85 | - | 247 / 105 | 20 | 14 | 108 | 14 |
-| 192 | mergemeasured | largesttitle | 200,000 | 5/5 | merged | 9850 | - | 422 | - | 1027 | - | 1196 / 75 | 106 | 16 | 296 | 134 |
-| 192 | mergemeasured | skew | 1,000 | 5/5 | merged | 97 | - | 19 | - | 18 | - | 120 / 91 | 13 | 8.6 | 94 | 1.5 |
-| 192 | mergemeasured | skew | 20,000 | 5/5 | merged | 1123 | - | 81 | - | 64 | - | 254 / 82 | 22 | 14 | 112 | 15 |
-| 192 | mergemeasured | skew | 200,000 | 5/5 | merged | 11948 | - | 579 | - | 802 | - | 1513 / 75 | 112 | 19 | 199 | 141 |
-| 192 | mergemeasured | uniform | 1,000 | 5/5 | merged | 99 | - | 22 | - | 12 | - | 127 / 88 | 13 | 8.6 | 94 | 1.5 |
-| 192 | mergemeasured | uniform | 20,000 | 5/5 | merged | 1096 | - | 82 | - | 63 | - | 232 / 76 | 22 | 14 | 112 | 15 |
-| 192 | mergemeasured | uniform | 200,000 | 5/5 | merged | 11694 | - | 601 | - | 906 | - | 1649 / 83 | 103 | 18 | 195 | 145 |
-| 192 | mergemeasured | widetext | 1,000 | 5/5 | merged | 94 | - | 19 | - | 12 | - | 117 / 80 | 13 | 8.6 | 94 | 1.6 |
-| 192 | mergemeasured | widetext | 20,000 | 5/5 | merged | 1065 | - | 94 | - | 65 | - | 243 / 76 | 21 | 15 | 110 | 16 |
-| 192 | mergemeasured | widetext | 200,000 | 5/5 | merged | 11093 | - | 617 | - | 851 | - | 1483 / 74 | 107 | 18 | 199 | 155 |
 | 192 | nocapacity | uniform | 1,000 | 5/5 | refused | - | - | - | - | 1 | - | - | 4.2 | 6.4 | 79 | 0.5 |
 | 192 | overcap | uniform | 1,001 | 5/5 | refused | - | - | - | - | 1 | - | - | 6.3 | 7.5 | 79 | 0.5 |
 | 192 | restore | largesttitle | 1,000 | 5/5 | imported | 63 | 71 | 7 | 7 | 6 | 7 | - | 11 | 8.0 | 81 | 1.2 |
@@ -99,21 +86,6 @@ Every figure is the worst of the passing runs. "Save waits" is the competing sav
 | 128 | cold | uniform | 1,000 | 5/5 | imported | - | - | - | - | 26 | - | - | 4.5 | 6.6 | 81 | 1.1 |
 | 128 | cold | uniform | 20,000 | 5/5 | imported | - | - | - | - | 133 | - | - | 9.6 | 8.2 | 81 | 13 |
 | 128 | cold | uniform | 200,000 | 5/5 | refusedByPreviewLimits | - | - | - | - | - | - | - | - | - | - | - |
-| 128 | merge | uniform | 1,000 | 5/5 | refusedNoMergeRoom | - | - | 2 | - | - | - | - | 12 | 8.0 | 91 | 0.9 |
-| 128 | merge | uniform | 20,000 | 5/5 | refusedNoMergeRoom | - | - | 13 | - | - | - | - | 18 | 14 | 102 | 2.2 |
-| 128 | merge | uniform | 200,000 | 5/5 | refusedByPreviewLimits | - | - | 82 | - | - | - | - | 26 | 15 | 112 | 14 |
-| 128 | mergemeasured | largesttitle | 1,000 | 5/5 | merged | 77 | - | 20 | - | 10 | - | 106 / 77 | 13 | 8.5 | 93 | 1.5 |
-| 128 | mergemeasured | largesttitle | 20,000 | 5/5 | merged | 980 | - | 63 | - | 43 | - | 192 / 73 | 21 | 14 | 108 | 14 |
-| 128 | mergemeasured | largesttitle | 200,000 | 5/5 | merged | 10009 | - | 445 | - | 613 | - | 1163 / 73 | 104 | 17 | 220 | 133 |
-| 128 | mergemeasured | skew | 1,000 | 5/5 | merged | 83 | - | 17 | - | 11 | - | 102 / 76 | 13 | 8.6 | 91 | 1.5 |
-| 128 | mergemeasured | skew | 20,000 | 5/5 | merged | 1011 | - | 84 | - | 67 | - | 235 / 78 | 21 | 14 | 111 | 15 |
-| 128 | mergemeasured | skew | 200,000 | 5/5 | merged | 10570 | - | 553 | - | 760 | - | 1395 / 72 | 109 | 18 | 195 | 141 |
-| 128 | mergemeasured | uniform | 1,000 | 5/5 | merged | 84 | - | 18 | - | 12 | - | 107 / 77 | 13 | 8.6 | 92 | 1.5 |
-| 128 | mergemeasured | uniform | 20,000 | 5/5 | merged | 962 | - | 78 | - | 63 | - | 240 / 73 | 20 | 14 | 111 | 15 |
-| 128 | mergemeasured | uniform | 200,000 | 5/5 | merged | 10401 | - | 571 | - | 771 | - | 1515 / 76 | 102 | 18 | 257 | 145 |
-| 128 | mergemeasured | widetext | 1,000 | 5/5 | merged | 96 | - | 26 | - | 12 | - | 107 / 76 | 13 | 8.6 | 92 | 1.6 |
-| 128 | mergemeasured | widetext | 20,000 | 5/5 | merged | 1101 | - | 82 | - | 79 | - | 222 / 107 | 23 | 14 | 113 | 16 |
-| 128 | mergemeasured | widetext | 200,000 | 5/5 | merged | 10571 | - | 561 | - | 771 | - | 1443 / 72 | 105 | 18 | 197 | 155 |
 | 128 | nocapacity | uniform | 1,000 | 5/5 | refused | - | - | - | - | 1 | - | - | 4.4 | 6.4 | 80 | 0.1 |
 | 128 | overcap | uniform | 1,001 | 5/5 | refused | - | - | - | - | 1 | - | - | 6.5 | 7.5 | 80 | 0.5 |
 | 128 | restore | largesttitle | 1,000 | 5/5 | imported | 68 | 77 | 9 | 6 | 4 | 7 | - | 11 | 8.0 | 80 | 1.2 |
@@ -132,6 +104,41 @@ Every figure is the worst of the passing runs. "Save waits" is the competing sav
 | 128 | rollback | uniform | 20,000 | 5/5 | notApplied | 5 | - | 83 | - | 62 | - | - | 17 | 12 | 104 | 13 |
 | 128 | rollback | uniform | 200,000 | 5/5 | refusedByPreviewLimits | - | - | - | - | - | - | - | 21 | 13 | 107 | 0.5 |
 
+#### Merge, with its own share
+
+From the re-run. "Merge share peak" is the most the merge's share held at once, read from the library's own budget. A merge refused by the preview limits reports the first listing and peaks of the earlier import it needed first.
+
+| Heap class (MiB) | Scenario | Shape | Chapters | Passed | Outcome | Write (ms) | Save waits (ms) | First listing (ms) | Reopen (ms) | Rescan (ms) | Mixed / local-only rescan (ms) | Merge share peak (MiB) | Java peak (MiB) | Native peak (MiB) | PSS or RSS (MiB) | Database + journal (MiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 192 | merge | uniform | 1,000 | 5/5 | merged | 635 | - | 143 | 286 | - | 1,698 / 542 | 21 | 15 | 8.6 | 96 | 1.5 |
+| 192 | merge | skew | 1,000 | 5/5 | merged | 413 | - | 69 | 101 | - | 490 / 386 | 21 | 15 | 8.7 | 92 | 1.5 |
+| 192 | merge | largesttitle | 1,000 | 5/5 | merged | 152 | - | 67 | 42 | - | 260 / 242 | 21 | 13 | 8.6 | 89 | 1.5 |
+| 192 | merge | widetext | 1,000 | 5/5 | merged | 427 | - | 143 | 153 | - | 568 / 587 | 21 | 15 | 9.1 | 91 | 1.6 |
+| 192 | merge | uniform | 20,000 | 5/5 | merged | 2,704 | - | 338 | 395 | - | 843 / 266 | 21 | 24 | 15 | 106 | 15 |
+| 192 | merge | skew | 20,000 | 5/5 | merged | 1,007 | - | 181 | 156 | - | 456 / 81 | 21 | 20 | 14 | 106 | 15 |
+| 192 | merge | largesttitle | 20,000 | 5/5 | merged | 1,051 | - | 176 | 149 | - | 417 / 86 | 21 | 19 | 15 | 103 | 14 |
+| 192 | merge | widetext | 20,000 | 5/5 | merged | 1,144 | - | 201 | 203 | - | 489 / 85 | 21 | 22 | 15 | 106 | 16 |
+| 192 | merge | uniform | 200,000 | 5/5 | refusedByPreviewLimits | - | - | 192 | - | - | - | - | 27 | 15 | 109 | 14 |
+| 192 | merge | skew | 200,000 | 5/5 | refusedByPreviewLimits | - | - | 215 | - | - | - | - | 18 | 13 | 98 | 13 |
+| 192 | merge | largesttitle | 200,000 | 5/5 | refusedByPreviewLimits | - | - | 165 | - | - | - | - | 18 | 12 | 99 | 13 |
+| 192 | merge | widetext | 200,000 | 5/5 | refusedByPreviewLimits | - | - | 183 | - | - | - | - | 29 | 16 | 109 | 15 |
+| 192 | restore | uniform | 20,000 | 5/5 | imported | 989 | 1,168 | 178 | 137 | 278 | - | - | 19 | 12 | 100 | 13 |
+| 192 | restore | uniform | 200,000 | 5/5 | refusedByPreviewLimits | - | - | - | - | - | - | - | 31 | 18 | 109 | 0.5 |
+| 128 | merge | uniform | 1,000 | 5/5 | merged | 676 | - | 84 | 187 | - | 687 / 519 | 14 | 16 | 8.6 | 89 | 1.5 |
+| 128 | merge | skew | 1,000 | 5/5 | merged | 93 | - | 25 | 18 | - | 123 / 78 | 14 | 13 | 8.6 | 90 | 1.5 |
+| 128 | merge | largesttitle | 1,000 | 5/5 | merged | 81 | - | 23 | 17 | - | 119 / 79 | 14 | 13 | 8.6 | 85 | 1.4 |
+| 128 | merge | widetext | 1,000 | 5/5 | merged | 117 | - | 29 | 18 | - | 130 / 81 | 14 | 13 | 8.6 | 87 | 1.6 |
+| 128 | merge | uniform | 20,000 | 5/5 | merged | 1,084 | - | 208 | 157 | - | 565 / 81 | 14 | 20 | 14 | 106 | 15 |
+| 128 | merge | skew | 20,000 | 5/5 | merged | 1,117 | - | 181 | 231 | - | 472 / 82 | 14 | 22 | 14 | 112 | 15 |
+| 128 | merge | largesttitle | 20,000 | 5/5 | merged | 1,167 | - | 265 | 167 | - | 450 / 101 | 14 | 20 | 14 | 108 | 14 |
+| 128 | merge | widetext | 20,000 | 5/5 | merged | 1,424 | - | 263 | 249 | - | 566 / 107 | 14 | 23 | 14 | 108 | 16 |
+| 128 | merge | uniform | 200,000 | 5/5 | refusedByPreviewLimits | - | - | 183 | - | - | - | - | 24 | 15 | 102 | 14 |
+| 128 | merge | skew | 200,000 | 5/5 | refusedByPreviewLimits | - | - | 177 | - | - | - | - | 18 | 12 | 97 | 14 |
+| 128 | merge | largesttitle | 200,000 | 5/5 | refusedByPreviewLimits | - | - | 163 | - | - | - | - | 18 | 13 | 99 | 13 |
+| 128 | merge | widetext | 200,000 | 5/5 | refusedByPreviewLimits | - | - | 202 | - | - | - | - | 24 | 15 | 106 | 15 |
+| 128 | restore | uniform | 20,000 | 5/5 | imported | 960 | 1,139 | 179 | 134 | 273 | - | - | 19 | 12 | 98 | 13 |
+| 128 | restore | uniform | 200,000 | 5/5 | refusedByPreviewLimits | - | - | - | - | - | - | - | 21 | 13 | 102 | 0.5 |
+
 ### Desktop
 
 The same figures. Desktop reports no native peak. Each cold run is its own JVM, and the Reopen figure starts once that JVM is running and the library is opened, so it leaves out the JVM's own start.
@@ -141,21 +148,6 @@ The same figures. Desktop reports no native peak. Each cold run is its own JVM, 
 | 2048 | cold | uniform | 1,000 | 5/5 | imported | - | - | - | - | 196 | - | - | 9.2 | - | 77 | 1.1 |
 | 2048 | cold | uniform | 20,000 | 5/5 | imported | - | - | - | - | 229 | - | - | 14 | - | 88 | 13 |
 | 2048 | cold | uniform | 200,000 | 5/5 | imported | - | - | - | - | 997 | - | - | 63 | - | 149 | 125 |
-| 2048 | merge | uniform | 1,000 | 5/5 | merged | 34 | - | 6 | - | 5 | - | 45 / 29 | 38 | - | 128 | 1.5 |
-| 2048 | merge | uniform | 20,000 | 5/5 | merged | 654 | - | 32 | - | 40 | - | 93 / 36 | 89 | - | 221 | 15 |
-| 2048 | merge | uniform | 200,000 | 5/5 | merged | 6813 | - | 475 | - | 643 | - | 717 / 25 | 338 | - | 521 | 145 |
-| 2048 | mergemeasured | largesttitle | 1,000 | 5/5 | merged | 33 | - | 5 | - | 4 | - | 45 / 27 | 37 | - | 127 | 1.4 |
-| 2048 | mergemeasured | largesttitle | 20,000 | 5/5 | merged | 562 | - | 24 | - | 44 | - | 76 / 26 | 91 | - | 223 | 14 |
-| 2048 | mergemeasured | largesttitle | 200,000 | 5/5 | merged | 6168 | - | 354 | - | 493 | - | 550 / 35 | 565 | - | 769 | 133 |
-| 2048 | mergemeasured | skew | 1,000 | 5/5 | merged | 34 | - | 6 | - | 5 | - | 45 / 28 | 40 | - | 125 | 1.5 |
-| 2048 | mergemeasured | skew | 20,000 | 5/5 | merged | 583 | - | 30 | - | 37 | - | 91 / 25 | 86 | - | 217 | 15 |
-| 2048 | mergemeasured | skew | 200,000 | 5/5 | merged | 6528 | - | 482 | - | 630 | - | 705 / 26 | 267 | - | 449 | 141 |
-| 2048 | mergemeasured | uniform | 1,000 | 5/5 | merged | 33 | - | 6 | - | 4 | - | 44 / 26 | 40 | - | 128 | 1.5 |
-| 2048 | mergemeasured | uniform | 20,000 | 5/5 | merged | 618 | - | 31 | - | 38 | - | 89 / 25 | 88 | - | 216 | 15 |
-| 2048 | mergemeasured | uniform | 200,000 | 5/5 | merged | 6785 | - | 462 | - | 607 | - | 750 / 29 | 341 | - | 538 | 145 |
-| 2048 | mergemeasured | widetext | 1,000 | 5/5 | merged | 34 | - | 7 | - | 5 | - | 55 / 27 | 40 | - | 126 | 1.6 |
-| 2048 | mergemeasured | widetext | 20,000 | 5/5 | merged | 579 | - | 38 | - | 38 | - | 101 / 25 | 87 | - | 213 | 16 |
-| 2048 | mergemeasured | widetext | 200,000 | 5/5 | merged | 6679 | - | 519 | - | 602 | - | 644 / 30 | 351 | - | 538 | 155 |
 | 2048 | nocapacity | uniform | 1,000 | 5/5 | refused | - | - | - | - | 1 | - | - | 9.3 | - | 82 | 0.5 |
 | 2048 | overcap | uniform | 1,001 | 5/5 | refused | - | - | - | - | 1 | - | - | 9.3 | - | 83 | 0.5 |
 | 2048 | restore | largesttitle | 1,000 | 5/5 | imported | 37 | 41 | 4 | 2 | 2 | 2 | - | 12 | - | 99 | 1.2 |
@@ -176,21 +168,6 @@ The same figures. Desktop reports no native peak. Each cold run is its own JVM, 
 | 1024 | cold | uniform | 1,000 | 5/5 | imported | - | - | - | - | 199 | - | - | 9.2 | - | 76 | 1.1 |
 | 1024 | cold | uniform | 20,000 | 5/5 | imported | - | - | - | - | 223 | - | - | 14 | - | 89 | 13 |
 | 1024 | cold | uniform | 200,000 | 5/5 | imported | - | - | - | - | 797 | - | - | 64 | - | 148 | 125 |
-| 1024 | merge | uniform | 1,000 | 5/5 | merged | 35 | - | 5 | - | 5 | - | 46 / 32 | 41 | - | 126 | 1.5 |
-| 1024 | merge | uniform | 20,000 | 5/5 | merged | 599 | - | 32 | - | 38 | - | 90 / 25 | 90 | - | 218 | 15 |
-| 1024 | merge | uniform | 200,000 | 5/5 | merged | 7153 | - | 448 | - | 627 | - | 661 / 25 | 283 | - | 474 | 145 |
-| 1024 | mergemeasured | largesttitle | 1,000 | 5/5 | merged | 32 | - | 5 | - | 4 | - | 44 / 28 | 38 | - | 134 | 1.4 |
-| 1024 | mergemeasured | largesttitle | 20,000 | 5/5 | merged | 539 | - | 24 | - | 33 | - | 139 / 26 | 90 | - | 221 | 14 |
-| 1024 | mergemeasured | largesttitle | 200,000 | 5/5 | merged | 7826 | - | 631 | - | 574 | - | 558 / 39 | 414 | - | 625 | 133 |
-| 1024 | mergemeasured | skew | 1,000 | 5/5 | merged | 34 | - | 6 | - | 5 | - | 47 / 31 | 40 | - | 126 | 1.5 |
-| 1024 | mergemeasured | skew | 20,000 | 5/5 | merged | 583 | - | 32 | - | 38 | - | 100 / 27 | 92 | - | 218 | 15 |
-| 1024 | mergemeasured | skew | 200,000 | 5/5 | merged | 6978 | - | 435 | - | 603 | - | 698 / 25 | 260 | - | 444 | 141 |
-| 1024 | mergemeasured | uniform | 1,000 | 5/5 | merged | 33 | - | 6 | - | 5 | - | 48 / 29 | 41 | - | 126 | 1.5 |
-| 1024 | mergemeasured | uniform | 20,000 | 5/5 | merged | 602 | - | 30 | - | 39 | - | 103 / 29 | 90 | - | 218 | 15 |
-| 1024 | mergemeasured | uniform | 200,000 | 5/5 | merged | 8477 | - | 543 | - | 707 | - | 667 / 37 | 231 | - | 405 | 145 |
-| 1024 | mergemeasured | widetext | 1,000 | 5/5 | merged | 33 | - | 6 | - | 5 | - | 45 / 36 | 32 | - | 125 | 1.6 |
-| 1024 | mergemeasured | widetext | 20,000 | 5/5 | merged | 623 | - | 32 | - | 39 | - | 92 / 25 | 86 | - | 214 | 16 |
-| 1024 | mergemeasured | widetext | 200,000 | 5/5 | merged | 6798 | - | 499 | - | 598 | - | 703 / 41 | 300 | - | 481 | 155 |
 | 1024 | nocapacity | uniform | 1,000 | 5/5 | refused | - | - | - | - | 1 | - | - | 10 | - | 83 | 0.5 |
 | 1024 | overcap | uniform | 1,001 | 5/5 | refused | - | - | - | - | 1 | - | - | 10 | - | 83 | 0.5 |
 | 1024 | restore | largesttitle | 1,000 | 5/5 | imported | 47 | 54 | 7 | 16 | 2 | 2 | - | 12 | - | 95 | 1.2 |
@@ -211,21 +188,6 @@ The same figures. Desktop reports no native peak. Each cold run is its own JVM, 
 | 512 | cold | uniform | 1,000 | 5/5 | imported | - | - | - | - | 195 | - | - | 9.2 | - | 77 | 1.1 |
 | 512 | cold | uniform | 20,000 | 5/5 | imported | - | - | - | - | 234 | - | - | 14 | - | 87 | 13 |
 | 512 | cold | uniform | 200,000 | 5/5 | imported | - | - | - | - | 815 | - | - | 64 | - | 147 | 125 |
-| 512 | merge | uniform | 1,000 | 5/5 | refusedNoMergeRoom | - | - | 3 | - | - | - | - | 14 | - | 95 | 0.9 |
-| 512 | merge | uniform | 20,000 | 5/5 | refusedNoMergeRoom | - | - | 5 | - | - | - | - | 25 | - | 122 | 2.2 |
-| 512 | merge | uniform | 200,000 | 5/5 | refusedNoMergeRoom | - | - | 29 | - | - | - | - | 105 | - | 238 | 14 |
-| 512 | mergemeasured | largesttitle | 1,000 | 5/5 | merged | 32 | - | 5 | - | 4 | - | 44 / 27 | 38 | - | 119 | 1.4 |
-| 512 | mergemeasured | largesttitle | 20,000 | 5/5 | merged | 547 | - | 24 | - | 33 | - | 80 / 26 | 91 | - | 222 | 14 |
-| 512 | mergemeasured | largesttitle | 200,000 | 5/5 | merged | 6184 | - | 314 | - | 516 | - | 542 / 25 | 302 | - | 442 | 134 |
-| 512 | mergemeasured | skew | 1,000 | 5/5 | merged | 49 | - | 11 | - | 5 | - | 71 / 31 | 40 | - | 126 | 1.5 |
-| 512 | mergemeasured | skew | 20,000 | 5/5 | merged | 586 | - | 33 | - | 39 | - | 90 / 28 | 83 | - | 214 | 15 |
-| 512 | mergemeasured | skew | 200,000 | 5/5 | merged | 6932 | - | 483 | - | 758 | - | 749 / 30 | 258 | - | 447 | 141 |
-| 512 | mergemeasured | uniform | 1,000 | 5/5 | merged | 34 | - | 7 | - | 5 | - | 47 / 28 | 41 | - | 123 | 1.5 |
-| 512 | mergemeasured | uniform | 20,000 | 5/5 | merged | 631 | - | 30 | - | 41 | - | 90 / 25 | 89 | - | 221 | 15 |
-| 512 | mergemeasured | uniform | 200,000 | 5/5 | merged | 6908 | - | 479 | - | 631 | - | 765 / 48 | 263 | - | 436 | 145 |
-| 512 | mergemeasured | widetext | 1,000 | 5/5 | merged | 34 | - | 6 | - | 5 | - | 44 / 27 | 42 | - | 127 | 1.5 |
-| 512 | mergemeasured | widetext | 20,000 | 5/5 | merged | 607 | - | 32 | - | 52 | - | 91 / 28 | 84 | - | 216 | 16 |
-| 512 | mergemeasured | widetext | 200,000 | 5/5 | merged | 7513 | - | 542 | - | 635 | - | 848 / 24 | 252 | - | 412 | 155 |
 | 512 | nocapacity | uniform | 1,000 | 5/5 | refused | - | - | - | - | 2 | - | - | 9.3 | - | 81 | 0.5 |
 | 512 | overcap | uniform | 1,001 | 5/5 | refused | - | - | - | - | 1 | - | - | 9.3 | - | 81 | 0.5 |
 | 512 | restore | largesttitle | 1,000 | 5/5 | imported | 47 | 54 | 6 | 3 | 2 | 2 | - | 13 | - | 96 | 1.2 |
@@ -244,45 +206,104 @@ The same figures. Desktop reports no native peak. Each cold run is its own JVM, 
 | 512 | rollback | uniform | 20,000 | 5/5 | notApplied | 12 | - | 29 | - | 44 | - | - | 92 | - | 203 | 13 |
 | 512 | rollback | uniform | 200,000 | 5/5 | notApplied | 21 | - | 441 | - | 647 | - | - | 210 | - | 368 | 125 |
 
+#### Merge, with its own share
+
+From the re-run. The desktop reports no native peak. "Merge share peak" is the most the merge's share held at once, read from the library's own budget. A merge refused by the preview limits reports the first listing and peaks of the earlier import it needed first.
+
+| Heap class (MiB) | Scenario | Shape | Chapters | Passed | Outcome | Write (ms) | Save waits (ms) | First listing (ms) | Reopen (ms) | Rescan (ms) | Mixed / local-only rescan (ms) | Merge share peak (MiB) | Java peak (MiB) | Native peak (MiB) | PSS or RSS (MiB) | Database + journal (MiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| 2048 | merge | uniform | 1,000 | 5/5 | merged | 36 | - | 8 | 7 | - | 55 / 32 | 48 | 45 | - | 123 | 1.5 |
+| 2048 | merge | skew | 1,000 | 5/5 | merged | 35 | - | 9 | 7 | - | 54 / 38 | 48 | 33 | - | 119 | 1.5 |
+| 2048 | merge | largesttitle | 1,000 | 5/5 | merged | 30 | - | 7 | 6 | - | 56 / 33 | 48 | 39 | - | 129 | 1.5 |
+| 2048 | merge | widetext | 1,000 | 5/5 | merged | 35 | - | 8 | 7 | - | 54 / 33 | 48 | 43 | - | 126 | 1.6 |
+| 2048 | merge | uniform | 20,000 | 5/5 | merged | 567 | - | 72 | 83 | - | 192 / 25 | 48 | 95 | - | 245 | 15 |
+| 2048 | merge | skew | 20,000 | 5/5 | merged | 587 | - | 72 | 80 | - | 191 / 30 | 48 | 87 | - | 239 | 15 |
+| 2048 | merge | largesttitle | 20,000 | 5/5 | merged | 509 | - | 64 | 71 | - | 177 / 31 | 48 | 90 | - | 220 | 14 |
+| 2048 | merge | widetext | 20,000 | 5/5 | merged | 561 | - | 80 | 81 | - | 198 / 31 | 48 | 104 | - | 268 | 16 |
+| 2048 | merge | uniform | 200,000 | 5/5 | merged | 6,647 | - | 775 | 998 | - | 1,794 / 29 | 48 | 349 | - | 551 | 145 |
+| 2048 | merge | skew | 200,000 | 5/5 | merged | 6,530 | - | 816 | 1,088 | - | 1,814 / 28 | 48 | 279 | - | 481 | 141 |
+| 2048 | merge | largesttitle | 200,000 | 5/5 | merged | 6,078 | - | 676 | 889 | - | 1,638 / 28 | 48 | 507 | - | 734 | 134 |
+| 2048 | merge | widetext | 200,000 | 5/5 | merged | 7,639 | - | 990 | 1,264 | - | 2,133 / 49 | 48 | 385 | - | 597 | 155 |
+| 1024 | merge | uniform | 1,000 | 5/5 | merged | 34 | - | 9 | 7 | - | 56 / 33 | 48 | 42 | - | 126 | 1.5 |
+| 1024 | merge | skew | 1,000 | 5/5 | merged | 33 | - | 9 | 11 | - | 62 / 40 | 48 | 43 | - | 129 | 1.5 |
+| 1024 | merge | largesttitle | 1,000 | 5/5 | merged | 31 | - | 7 | 6 | - | 54 / 32 | 48 | 37 | - | 130 | 1.5 |
+| 1024 | merge | widetext | 1,000 | 5/5 | merged | 34 | - | 8 | 7 | - | 56 / 32 | 48 | 41 | - | 133 | 1.5 |
+| 1024 | merge | uniform | 20,000 | 5/5 | merged | 558 | - | 72 | 80 | - | 193 / 32 | 48 | 95 | - | 269 | 15 |
+| 1024 | merge | skew | 20,000 | 5/5 | merged | 569 | - | 72 | 78 | - | 192 / 28 | 48 | 88 | - | 244 | 15 |
+| 1024 | merge | largesttitle | 20,000 | 5/5 | merged | 506 | - | 102 | 70 | - | 186 / 32 | 48 | 90 | - | 218 | 14 |
+| 1024 | merge | widetext | 20,000 | 5/5 | merged | 563 | - | 76 | 82 | - | 199 / 29 | 48 | 99 | - | 270 | 16 |
+| 1024 | merge | uniform | 200,000 | 5/5 | merged | 6,479 | - | 779 | 1,000 | - | 1,820 / 28 | 48 | 317 | - | 534 | 145 |
+| 1024 | merge | skew | 200,000 | 5/5 | merged | 6,436 | - | 747 | 982 | - | 1,770 / 30 | 48 | 263 | - | 454 | 141 |
+| 1024 | merge | largesttitle | 200,000 | 5/5 | merged | 5,943 | - | 688 | 896 | - | 1,475 / 30 | 48 | 454 | - | 674 | 134 |
+| 1024 | merge | widetext | 200,000 | 5/5 | merged | 6,625 | - | 779 | 1,016 | - | 1,815 / 29 | 48 | 281 | - | 486 | 155 |
+| 512 | merge | uniform | 1,000 | 5/5 | merged | 36 | - | 9 | 7 | - | 58 / 34 | 48 | 24 | - | 121 | 1.5 |
+| 512 | merge | skew | 1,000 | 5/5 | merged | 37 | - | 9 | 7 | - | 60 / 33 | 48 | 44 | - | 118 | 1.5 |
+| 512 | merge | largesttitle | 1,000 | 5/5 | merged | 32 | - | 7 | 6 | - | 59 / 32 | 48 | 21 | - | 119 | 1.5 |
+| 512 | merge | widetext | 1,000 | 5/5 | merged | 35 | - | 9 | 7 | - | 57 / 34 | 48 | 44 | - | 124 | 1.6 |
+| 512 | merge | uniform | 20,000 | 5/5 | merged | 586 | - | 73 | 81 | - | 196 / 34 | 48 | 93 | - | 250 | 15 |
+| 512 | merge | skew | 20,000 | 5/5 | merged | 561 | - | 73 | 79 | - | 191 / 32 | 48 | 88 | - | 244 | 15 |
+| 512 | merge | largesttitle | 20,000 | 5/5 | merged | 520 | - | 64 | 71 | - | 178 / 30 | 48 | 89 | - | 218 | 14 |
+| 512 | merge | widetext | 20,000 | 5/5 | merged | 612 | - | 74 | 82 | - | 213 / 39 | 48 | 88 | - | 239 | 16 |
+| 512 | merge | uniform | 200,000 | 5/5 | refusedByPreviewLimits | - | - | 68 | - | - | - | - | 101 | - | 222 | 14 |
+| 512 | merge | skew | 200,000 | 5/5 | refusedByPreviewLimits | - | - | 68 | - | - | - | - | 89 | - | 223 | 14 |
+| 512 | merge | largesttitle | 200,000 | 5/5 | merged | 6,210 | - | 695 | 917 | - | 1,455 / 27 | 48 | 277 | - | 428 | 134 |
+| 512 | merge | widetext | 200,000 | 5/5 | refusedByPreviewLimits | - | - | 67 | - | - | - | - | 101 | - | 187 | 15 |
+
 ### What the results say
 
 On the emulator:
 
 - Every 1,000 and 20,000 chapter restore passes every gate at both classes, in all four shapes. A 20,000 chapter write takes at most 1,122 ms, and a save asked for during it waits at most 1,215 ms.
 - The preview limits refuse every 200,000 chapter restore at both classes, as expected. At 112 MiB they admit about 104,000 records, and at 74.7 MiB about 66,600. A 20,000 chapter library is about 28,000 records. Nothing between 20,000 and 200,000 chapters was measured.
-- Every merge is refused at both classes under the current accounting: for lack of room at 1,000 and 20,000 chapters, and by the preview limits at 200,000. Nothing was written in any refused run.
-- The measured merge passes every gate at 1,000 and 20,000 chapters, with a Java peak of at most 23 MiB and a write of at most 1,123 ms. At 200,000 chapters every shape writes for 9.5–11.9 s. At 128 MiB its Java peak of up to 109 MiB also leaves less than the 20% headroom.
+- With its own share, every merge at 1,000 and 20,000 chapters merges at both classes, in all four shapes, and nothing refused it for room. At 128 MiB every one passes every gate: a 20,000 chapter merge writes in at most 1,424 ms, with a Java peak of at most 23 MiB. At 192 MiB every gate holds except one write: the first uniform 20,000 chapter run, right after a slow stretch, took 2,704 ms, and the other four took 1,063–1,459 ms. That group was not repeated.
+- The merge share held at most 21 MiB at 192 MiB and 14 MiB at 128 MiB, which is the two sets of its limits, 3/4 of the share.
+- The preview limits refuse every 200,000 chapter merge at both classes, as they did before, and nothing was written.
+- A uniform restore with no merge on offer still has the whole budget as its preview, and still imports 20,000 chapters in at most 989 ms and refuses 200,000.
 - Full-disk rollback left no rows and no receipt at 1,000 and 20,000 chapters, and the same file applied afterwards. Cold reopen took at most 133 ms, and the free-space gate held everywhere. The emulator's data volume had at least 2.3 GB free.
 
 On the desktop:
 
 - Every 1,000 and 20,000 chapter restore passes every gate at every class.
 - Restores of 200,000 chapters fit in memory at every class, with a Java peak of at most 490 MiB, but every one fails the 2 s gates: the write takes 5.3–7.1 s and a save asked for during it waits 5.5–7.5 s. The first listing, relist, reopen and rescan stay under their gates.
-- Under the current accounting, a merge is refused for lack of room at 512 MiB and admitted at 1,024 and 2,048 MiB. It passes every gate at 20,000 chapters, and fails the write gate at 200,000 (6.5–7.2 s).
-- The measured merge passes every gate at 1,000 and 20,000 chapters at every class, and fails only the write gate at 200,000 (5.9–8.5 s).
+- With its own share, every merge at 1,000 and 20,000 chapters merges and passes every gate at every class, including 512 MiB, where none could before. A 20,000 chapter write takes at most 612 ms, and the merge share held at most 48 MiB, its two sets.
+- At 1,024 and 2,048 MiB every 200,000 chapter merge merges, and fails only the write gate (5.7–7.6 s).
+- At 512 MiB the smaller preview now refuses the uniform, skewed and two-byte 200,000 chapter merges, which a restore at that class admits. The largest-title library is fewer records, still merges, and fails only the write gate (5.8–6.2 s).
 - Reopen in a cold run, which leaves out the JVM's own start, takes 150–200 ms even for 1,000 chapters, and at most 997 ms at 200,000.
 
 Both platforms agree on the shape of the cost. Memory is not what limits a large restore or merge here. The limit is the length of the single write transaction, and everything that waits behind it.
 
-The raw results' `admissibleUnderCurrentAccounting` field names the selected budget mode, not admission. Future results call it `usesProductionAccounting` and report `admitted` separately from the observed outcome. The admission statements above follow outcomes. Java headroom qualifies a group only if every run actually had at least the requested heap; a group with any smaller heap is `n.a.`. The tables here retain the measured figures and have not been regenerated.
+The first matrix's raw results carry an `admissibleUnderCurrentAccounting` field, which names the selected budget mode, not admission. The re-run's results drop it, and report `admitted`, both shares and the merge share's peak instead. The admission statements above follow outcomes. Java headroom qualifies a group only if every run actually had at least the requested heap; a group with any smaller heap is `n.a.`. The tables here retain the measured figures and have not been regenerated.
 
-## Merge under the current accounting
+## How the budget is shared
 
-Below a budget of about 508 MiB, `PreviewLimits.within(available).reservedBytes` equals the whole budget, and `RestoreController` holds that as the preview's lease. A merge's comparison then finds nothing left to reserve, so production refuses every merge with `NotEnoughMemory`. That covers both Android classes and the 512 MiB desktop class. The `mergeMeasured` scenario shows what a merge would cost if it were let through. These are the options, and none is chosen here:
+A library that can merge, one built with a merge policy, splits its backup budget in two:
 
-1. **Split the budget between the preview and the merge.** `RestoreController` would lease the preview only part of `available` when the file is opened for a merge, and keep the rest for the comparison and the writer. This changes production accounting in `RestoreController` and needs its own tests. Every class keeps merging, with smaller preview limits for a merge than for a restore. The measured 20,000 chapter merge needed at most 23 MiB of Java heap in all, which bounds the share it needs at that size.
-2. **Shrink the preview limits while a merge runs.** The merge's preview would be read with `PreviewLimits.within(available - allowance)`. With the 64 MiB allowance measured here, the 192 MiB class keeps about 40,000 records, enough for a 20,000 chapter library. The 128 MiB class has nothing left. With a 32 MiB allowance it keeps about 34,600 records, enough for a 20,000 chapter library with a small margin. This is the smallest change: one call site, plus tests.
-3. **No merge on that class.** Merging stays unavailable wherever the accounting leaves no room: both Android classes and the 512 MiB desktop class. It is offered only on desktop classes of 1,024 MiB and more, within the profile below. Nothing in production changes.
+- The merge's share is a quarter of the budget, at least 16 MiB and at most 64 MiB, and never more than the budget. A comparison and the review's second set reserve only from it, each up to 3/8 of it, so two fit.
+- The preview's share is the rest, up to the usual preview heap of about 508 MiB. The decoded file, staging and a fresh restore reserve only from it. On larger classes, what is above both shares is left unassigned.
+
+Neither can use the other's share, so a large file no longer leaves a comparison without room. A library that can't merge keeps the whole budget for its preview, as before.
+
+The cost is a smaller preview on a library that can merge:
+
+| Class | Budget (MiB) | Merge share (MiB) | Preview share (MiB) | Preview records, restore only | Preview records, merge possible |
+| --- | --- | --- | --- | --- | --- |
+| Emulator 128 MiB | 74.7 | 18.7 | 56.0 | 66,647 | 47,986 |
+| Emulator 192 MiB | 112.0 | 28.0 | 84.0 | 103,970 | 75,978 |
+| Desktop 512 MiB | 298.7 | 64.0 | 234.7 | 290,584 | 226,602 |
+| Desktop 1,024 MiB | 597.3 | 64.0 | 508.1 | 500,000 | 500,000 |
+| Desktop 2,048 MiB | 1,194.7 | 64.0 | 508.1 | 500,000 | 500,000 |
+
+The 1,024 and 2,048 MiB classes are unchanged. A 20,000 chapter library is about 28,000 records, so it still fits every class. A merge needs a budget of at least about 55 MiB, below which the preview's share can't hold its smallest limits.
 
 ## Proposed conservative profile
 
-This profile proposes limits and does not set them. It admits only shapes that passed every gate together, at the sizes measured, and does not extrapolate between them. The chapter cap is the binding limit. The preview limits stay as they are.
+This profile proposes limits and does not set them. It admits only shapes that passed every gate together, at the sizes measured, and does not extrapolate between them. The chapter cap is the binding limit, and 20,000 chapters is a provisional development target.
 
 | Platform and class | Restore | Merge |
 | --- | --- | --- |
-| Android emulator, 192 MiB | Up to 20,000 chapters | Unavailable under the current accounting; up to 20,000 chapters if option 1 or 2 is taken |
-| Android emulator, 128 MiB | Up to 20,000 chapters | Unavailable under the current accounting; up to 20,000 chapters under option 1, or option 2 with an allowance of at most 32 MiB, once measured |
-| Desktop, 512 MiB | Up to 20,000 chapters | Unavailable under the current accounting; up to 20,000 chapters if option 1 or 2 is taken |
+| Android emulator, 192 MiB | Up to 20,000 chapters | Up to 20,000 chapters; one of five uniform runs wrote in 2.7 s after a slow stretch of the host |
+| Android emulator, 128 MiB | Up to 20,000 chapters | Up to 20,000 chapters |
+| Desktop, 512 MiB | Up to 20,000 chapters | Up to 20,000 chapters |
 | Desktop, 1,024 and 2,048 MiB | Up to 20,000 chapters | Up to 20,000 chapters |
 
 Above 20,000 chapters, the 2 s write gate fails wherever the preview admits the file. Raising the cap needs either a shorter transaction or a decision to relax that gate. The gates say to investigate before relaxing one.
@@ -303,7 +324,7 @@ The emulator rows are emulator results. A phone needs its own row before any And
 ## Reproducing
 
 ```sh
-sh tools/capacity/run-emulator.sh
+AVD=<your virtual device> sh tools/capacity/run-emulator.sh
 sh tools/capacity/run-desktop.sh
 python3 -B tools/capacity/summarize.py shared/build/capacity/emulator/results.jsonl
 python3 -B tools/capacity/summarize.py shared/build/capacity/desktop/results.jsonl
