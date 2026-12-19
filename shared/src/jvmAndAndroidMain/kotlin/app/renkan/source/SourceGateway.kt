@@ -21,6 +21,7 @@ import app.renkan.library.storage.LibraryWriter
 import app.renkan.library.storage.ManifestRevisionId
 import app.renkan.library.storage.PageReference
 import app.renkan.library.storage.PageSize
+import app.renkan.library.storage.RemoteAddOutcome
 import app.renkan.library.storage.RemoteAddResult
 import app.renkan.library.storage.RemoteChapterListing
 import app.renkan.library.storage.RemoteEditionListing
@@ -156,11 +157,13 @@ class SourceGateway(
      * Adds [title] to the library.
      *
      * @throws SameTitleException unless [allowSameTitle], when another edition there has its title.
+     *   A title from a backup that is in the library already asks about nothing.
      */
     suspend fun add(title: TitleListing, allowSameTitle: Boolean): RemoteAddResult = storeListed(title) { writer ->
         val others = writer.remote.editionsTitled(title.listing.seriesTitle)
         val added = writer.remote.addEdition(title.ticket, title.listing, Clock.System.now())
-        if (!allowSameTitle && others.any { it != added.editionId }) throw SameTitleException(title.listing.seriesTitle)
+        val known = added.imported && added.outcome == RemoteAddOutcome.AlreadyInLibrary
+        if (!allowSameTitle && !known && others.any { it != added.editionId }) throw SameTitleException(title.listing.seriesTitle)
         added
     }
 

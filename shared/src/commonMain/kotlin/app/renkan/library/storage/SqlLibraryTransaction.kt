@@ -261,9 +261,15 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
         importSnapshot(edition.snapshot())
     }
 
-    override fun importEdition(edition: LocalEditionImport, expectedRevisions: Map<String, ManifestRevisionId?>): EditionImportResult =
+    override fun importEdition(
+        edition: LocalEditionImport,
+        expectedRevisions: Map<String, ManifestRevisionId?>,
+        excluded: Collection<String>,
+    ): EditionImportResult =
         poisonOnFailure {
             val snapshot = edition.snapshot()
+            // Before the comparison, since a chapter of a title from a backup has no revision to compare.
+            refuseKeptFiles(snapshot, excluded)
             for (chapter in snapshot.chapters) {
                 require(chapter.fileReference in expectedRevisions) { "No expected revision for ${chapter.fileReference}." }
                 val current = localFileBinding(chapter.fileReference)?.chapterId?.let(::currentRevisionId)
@@ -485,12 +491,15 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
     private fun importSnapshot(edition: LocalEditionImport): EditionImportResult {
         val containerBinding = edition.containerReference?.let(::localFileBinding)
         val chapterBindings = edition.chapters.map { localFileBinding(it.fileReference) }
+        // Before the roles of the references are judged, so a title from a backup is refused as such.
+        refuseKeptFiles(listOfNotNull(containerBinding) + chapterBindings.filterNotNull())
         if (containerBinding != null && containerBinding.editionId == null) {
             conflict("${containerBinding.accessReference} is bound to a chapter, not an edition.")
         }
         chapterBindings.filterNotNull().firstOrNull { it.chapterId == null }?.let {
             conflict("${it.accessReference} is bound to an edition, not a chapter.")
         }
+
         val boundEditions = buildSet {
             containerBinding?.editionId?.let(::add)
             chapterBindings.forEach { binding -> binding?.chapterId?.let { add(editionOf(it)) } }
@@ -638,6 +647,30 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
 
     private fun editionOf(chapterId: ChapterId): EditionId =
         list("SELECT edition_id FROM chapter WHERE id = ?", chapterId.value) { EditionId(it.getText(0)) }.single()
+
+    /** Whether [editionId] came from a backup, whose files and names the library keeps apart. */
+    private fun hasImportedOrigin(editionId: EditionId): Boolean =
+        list("SELECT 1 FROM imported_edition WHERE edition_id = ?", editionId.value) { true }.isNotEmpty()
+
+    /**
+     * Refuses [edition]'s own references and the [excluded] ones it leaves out of a folder or the
+     * folder no longer lists, when one of them is bound to a title that came from a backup. Such a
+     * title keeps its own files, linked one chapter at a time, so nothing here binds or changes them,
+     * whichever role a reference takes.
+     */
+    private fun refuseKeptFiles(edition: LocalEditionImport, excluded: Collection<String>) {
+        val references = listOfNotNull(edition.containerReference) + edition.chapters.map { it.fileReference } + excluded
+        refuseKeptFiles(references.mapNotNull(::localFileBinding))
+    }
+
+    /** Refuses [bindings] when one of them belongs to a title that came from a backup. */
+    private fun refuseKeptFiles(bindings: Collection<LocalFileBinding>) {
+        val kept = bindings.any { binding ->
+            val edition = binding.editionId ?: binding.chapterId?.let(::editionOf)
+            edition != null && hasImportedOrigin(edition)
+        }
+        if (kept) throw ImportedFilesConflictException()
+    }
 
     private fun seriesOf(editionId: EditionId): SeriesId =
         list("SELECT series_id FROM edition WHERE id = ?", editionId.value) { SeriesId(it.getText(0)) }.single()

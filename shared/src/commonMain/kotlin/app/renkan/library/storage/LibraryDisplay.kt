@@ -45,7 +45,8 @@ internal class ListedHistory(
 )
 
 private const val PAGE_SIZE = 50
-private const val HIDDEN = """
+/** Whether `e` is in a category with `hidden = 1`. */
+internal const val HIDDEN = """
     EXISTS (SELECT 1 FROM edition_category m JOIN category k ON k.id = m.category_id
             WHERE m.edition_id = e.id AND k.hidden = 1)
 """
