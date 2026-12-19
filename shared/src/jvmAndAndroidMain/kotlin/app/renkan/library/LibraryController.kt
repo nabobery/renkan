@@ -891,12 +891,13 @@ class LibraryController internal constructor(
 
     /**
      * Starts closing the library on its own scope, the first time it is called, and returns that
-     * closing. From then on no chapter opens. Closing waits for every chapter to close, including
-     * one whose closing started just before, so its last settled place is saved before the library
-     * closes, and for every change to the library's organization asked for before it started. From
-     * the first call no restore write or merge is accepted, and before closing the database it waits
-     * for any accepted before then to finish. Later calls return the same job, so an application can
-     * quit once it completes without waiting on its interface thread or closing twice.
+     * closing. From then on no chapter opens, no action starts, and no restore write or merge is
+     * accepted. Closing waits for an action admitted before it to end, for every chapter to close,
+     * including one whose closing started just before, so its last settled place is saved before the
+     * library closes, and for every change to the library's organization asked for before it started.
+     * Before closing the database it waits for any restore write or merge accepted before then to
+     * finish. Later calls return the same job, so an application can quit once it completes without
+     * waiting on its interface thread or closing twice.
      */
     @OptIn(DelicateCoroutinesApi::class)
     fun closeInBackground(): Job {
@@ -923,38 +924,42 @@ class LibraryController internal constructor(
     /**
      * Runs [action] after earlier actions once the library is open, then reconciles grants and
      * reloads the library. [action] returns the notice to show, or null for none. Starting while an
-     * action runs, or when the library could not be opened, does nothing.
+     * action runs, while a restore or merge is being written, once closing began, or when the library
+     * could not be opened, does nothing.
      *
-     * The action ends with its cleanup however it stops, even when it is cancelled before it starts
-     * or while it waits for an earlier action.
+     * Admitting the action and registering it as the running one are one step, so closing sees every
+     * action it has to wait for. Launching under [admission] relies on [scope] dispatching the action
+     * rather than running it in place. The action ends with its cleanup however it stops, even when it is
+     * cancelled before it starts or while it waits for an earlier action.
      */
     @OptIn(DelicateCoroutinesApi::class)
     private fun start(activity: LibraryActivity, action: suspend () -> String?) {
         synchronized(admission) {
+            if (restoreWritesClosed || activeRestoreWrite != null) return
             while (true) {
                 val current = mutableState.value
                 if (!current.canStartAction) return
                 if (mutableState.compareAndSet(current, current.copy(activity = activity, notice = null, undoableRemoval = null))) break
             }
-        }
-        running = scope.launch(start = CoroutineStart.ATOMIC) {
-            var notice: String? = null
-            try {
-                serial.withLock {
-                    notice = try {
-                        database.await()
-                        ensureActive()
-                        action()
-                    } catch (failure: Exception) {
-                        if (failure is CancellationException) throw failure
-                        describe(failure)
+            running = scope.launch(start = CoroutineStart.ATOMIC) {
+                var notice: String? = null
+                try {
+                    serial.withLock {
+                        notice = try {
+                            database.await()
+                            ensureActive()
+                            action()
+                        } catch (failure: Exception) {
+                            if (failure is CancellationException) throw failure
+                            describe(failure)
+                        }
                     }
-                }
-            } finally {
-                withContext(NonCancellable) {
-                    serial.withLock { settle() }
-                    // What changes made meanwhile said follows the action's own outcome, with the removal its Undo restores.
-                    mutableState.update { it.copy(activity = null, question = null, notice = listOfNotNull(notice, it.notice).joinToString(" ").ifEmpty { null }) }
+                } finally {
+                    withContext(NonCancellable) {
+                        serial.withLock { settle() }
+                        // What changes made meanwhile said follows the action's own outcome, with the removal its Undo restores.
+                        mutableState.update { it.copy(activity = null, question = null, notice = listOfNotNull(notice, it.notice).joinToString(" ").ifEmpty { null }) }
+                    }
                 }
             }
         }

@@ -38,6 +38,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** What a merge and the changes a person asks for do to each other. */
 class MergeClaimTest {
@@ -180,6 +181,34 @@ class MergeClaimTest {
         assertFalse(library.state.value.canStartAction)
         gate.release()
         library.state.first { state -> state.canStartAction && state.editions.any { edition -> edition.chapters.any { it.bookmarked } } }
+    }
+
+    /** A write that makes no claim still stops actions until it ends and the listing shows it. */
+    @Test
+    fun anActionAskedForWhileARestoreWriteAppliesIsIgnored() = claiming { gate ->
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val write = scope.async {
+            gate.write(version, probe = {}, promote = { true }) {
+                entered.complete(Unit)
+                release.await()
+                "written"
+            }
+        }
+        try {
+            entered.await()
+            library.rescan()
+            assertNull(library.state.value.activity)
+            // Nothing of the action runs while the write applies, so no activity shows.
+            assertNull(withTimeoutOrNull(300) { library.state.first { it.activity != null } })
+        } finally {
+            release.complete(Unit)
+        }
+        assertEquals("written", write.await())
+        gate.release()
+        // The write ended and the listing shows it: an action starts again.
+        library.rescan()
+        library.state.first { state -> state.categoriesCurrent && state.notice != null }
     }
 
     /**
