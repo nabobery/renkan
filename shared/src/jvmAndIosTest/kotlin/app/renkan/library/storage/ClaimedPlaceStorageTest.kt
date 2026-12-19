@@ -254,6 +254,50 @@ class ClaimedPlaceStorageTest {
     }
 
     @Test
+    fun aPositionWithoutHistoryOffersNothing() = libraryTest { path ->
+        val linked = sourceLinked(path)
+
+        // A saved place alone, as reading a chapter here leaves one without any history row.
+        rawExecute(
+            path,
+            "INSERT INTO reading_progress (chapter_id, generation, manifest_revision_id, page_id, page_offset, mode, direction) " +
+                "VALUES ('${linked.chapter.value}', 0, '${linked.revision.id.value}', '${linked.revision.pages[2].id.value}', 0.5, 'continuous', 'top_to_bottom')",
+        )
+
+        assertNull(place(path, linked.chapter))
+    }
+
+    @Test
+    fun aFurthestPositionWithoutAPlaceOrHistoryOffersNothing() = libraryTest { path ->
+        val linked = sourceLinked(path)
+
+        // Rereading from the start keeps where the person got furthest, without a place to resume at.
+        rawExecute(
+            path,
+            "INSERT INTO reading_progress (chapter_id, generation, manifest_revision_id, furthest_page_id, furthest_offset) " +
+                "VALUES ('${linked.chapter.value}', 0, '${linked.revision.id.value}', '${linked.revision.pages[4].id.value}', 0.25)",
+        )
+
+        assertNull(place(path, linked.chapter))
+    }
+
+    @Test
+    fun aCompletionOfAnEarlierGenerationWithoutAPlaceOrHistoryOffersNothing() = libraryTest { path ->
+        val linked = sourceLinked(path)
+
+        // The chapter was read to its end, then started over, as a reset leaves it: no place, no history, and a completion of the generation before.
+        rawExecute(
+            path,
+            "UPDATE imported_chapter SET generation = 1 WHERE chapter_id = '${linked.chapter.value}'",
+            "INSERT INTO reading_progress (chapter_id, generation) VALUES ('${linked.chapter.value}', 1)",
+            "INSERT INTO chapter_completion (chapter_id, generation, manifest_revision_id) " +
+                "VALUES ('${linked.chapter.value}', 0, '${linked.revision.id.value}')",
+        )
+
+        assertNull(place(path, linked.chapter))
+    }
+
+    @Test
     fun readingAClaimWritesNothing() = libraryTest { path ->
         val linked = sourceLinked(path)
         val before = SourceLinkFixture.snapshot(path)

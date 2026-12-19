@@ -306,6 +306,12 @@ class ReaderSession internal constructor(
             val by = to - scroll
             val atEnd = to >= layout.maxScroll - EDGE
             val arriving = delta > 0 && atEnd && !arrived
+            // A jump to the end of the column is no arrival of the person's: a forward scroll that moves
+            // nothing there only ends it, and the next one arrives.
+            if (arriving && by == 0.0 && jumpedToClaim) {
+                withdrawClaimedPlace()
+                return 0f
+            }
             if (arriving) arrived = true
             if (!atEnd) leaveTheEnd()
             if (by == 0.0) {
@@ -347,6 +353,8 @@ class ReaderSession internal constructor(
                 null
             } else {
                 moved = true
+                // The place saved here supersedes the other app's, whether or not the person takes it later.
+                withdrawClaimedPlace()
                 placeToSave(chapter)
             }
         }
@@ -372,6 +380,11 @@ class ReaderSession internal constructor(
                 }
                 !forward -> PageTurn.PastStart to null
                 arrived -> PageTurn.PastEnd to null
+                jumpedToClaim -> {
+                    // A jump to the last screen is no arrival of the person's: this turn only ends it.
+                    withdrawClaimedPlace()
+                    PageTurn.None to null
+                }
                 else -> {
                     arrived = true
                     PageTurn.Arrived to null
@@ -386,6 +399,8 @@ class ReaderSession internal constructor(
     override fun drawn(frame: Long) {
         val update = synchronized(lock) {
             if (closed || !saving || frame != this.frame) return
+            // A jump never completes the chapter, whatever its pages show.
+            if (jumpedToClaim) return
             val chapter = chapter ?: return
             val completion = completion ?: return
             // A chapter read before keeps its completion, so its pages need no checks.
@@ -451,25 +466,28 @@ class ReaderSession internal constructor(
     /**
      * Checks again that the offered [place] still holds and goes there, or says why it can't. The
      * jump moves only the view: it saves no place and never counts as reaching the chapter's end.
-     * Nothing jumps when the person moved meanwhile, or took the offer back.
+     * Nothing jumps when the person moved meanwhile, when saving stopped, or when the person took
+     * the offer back.
      */
     private suspend fun acceptClaimedPlace(place: ClaimedPlace) {
+        var unchecked = false
         val again = try {
             recheckClaimedPlace()
         } catch (failure: CancellationException) {
             throw failure
         } catch (_: Exception) {
+            unchecked = true
             null
         }
         synchronized(lock) {
             acceptingClaim = false
             val chapter = chapter ?: return@synchronized
-            if (closed || moved || claimedOffer == null) return@synchronized
+            if (closed || !saving || moved || claimedOffer == null) return@synchronized
             claimedOffer = null
             val holds = again == place && place.revisionId == chapter.revision.id &&
                 place.generation == chapter.generation && place.page in chapter.revision.pages.indices
             if (!holds) {
-                if (saving) notice = CLAIMED_CHANGED
+                if (saving) notice = if (unchecked) CLAIMED_UNCHECKED else CLAIMED_CHANGED
                 return@synchronized
             }
             anchor = LayoutAnchor(place.page, 0.0)
@@ -674,6 +692,7 @@ class ReaderSession internal constructor(
                 saving = false
                 notice = RESET
                 stale = true
+                withdrawClaimedPlace()
             }
             completion = ChapterCompletion(loaded.revision.pages.size, loaded.completed).also { completion ->
                 loaded.revision.pages.forEachIndexed { index, page -> if (!loaded.canRead(page)) completion.onFailed(index, completion.attempt(index)) }
@@ -798,6 +817,8 @@ class ReaderSession internal constructor(
             stale = true
             failedSave = null
             unreachable = null
+            // A place that can no longer be saved is no longer one the reader may go to.
+            withdrawClaimedPlace()
         }
         refresh()
     }
@@ -1631,6 +1652,7 @@ class ReaderSession internal constructor(
         const val NOT_SAVED = "Your place couldn't be saved."
         const val NOT_MARKED = "This chapter couldn't be marked as read. Try again."
         const val CLAIMED_CHANGED = "This chapter changed, so Renkan can't go to that page."
+        const val CLAIMED_UNCHECKED = "Renkan couldn't check that page, so the view stays here."
 
         // A very narrow image can fit the byte budget yet lose rows when scaled on the canvas.
         // Limit each band's height in page widths so its cut points stay fixed across resizes.
