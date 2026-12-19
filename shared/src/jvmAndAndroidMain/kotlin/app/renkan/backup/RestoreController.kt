@@ -37,16 +37,6 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
-/** Claim once on the picker dispatcher immediately before launching. A refused handoff must do nothing. */
-internal fun interface PickerEntry {
-    fun claim(): Boolean
-}
-
-/** An adapter must carry [PickerEntry] through any queue and discard results from a refused launch. */
-internal fun interface RestorePicker {
-    suspend fun pick(entry: PickerEntry): PickedBackup?
-}
-
 /** Application lifetime. One destination, one staged file, and at most one unresolved write. */
 @OptIn(DelicateCoroutinesApi::class)
 internal class RestoreController(

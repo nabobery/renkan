@@ -4,6 +4,8 @@
 
 Proposed. Decides the linking that [ADR 0019](./0019-imported-titles-without-pages.md) leaves to a later decision. Narrows what ordinary Add and Read from a source do in [ADR 0011](./0011-source-instances-and-remote-editions.md), and what adding files does in [ADR 0004](./0004-device-local-file-access-and-relink.md), for titles that came from a backup.
 
+The library screen offers **Link a file…**, **Link a folder…** and **Add to library** for eligible imported titles. Neither app can create those titles from a backup yet.
+
 ## Context
 
 A title imported from a backup has chapters, claims and history, but no pages. To read it, a person needs either files on this device or a source set up in Renkan. The backup can't say which of these is the same title: it names a source ID and keys from another device, and two libraries can use one source ID and one key for different titles.
@@ -116,7 +118,7 @@ Renkan keeps a source's editions apart by instance and keys (ADR 0011), and an i
 
 People can read imported titles from files or a source they set up, and keep the other app's claims, bookmarks and history on the same chapters.
 
-So far only files can be linked, with Link a file and Link a folder, and titles outside the library that weren't removed can be added with Add to library. Linking a source, Renkan's question while browsing a source, and the offer to go near the page where the other app stopped aren't available yet. The apps don't offer restoring or merging a backup yet, so none of this can be reached in them.
+Storage can link a source. The apps don't yet offer that link, ask about matching titles while browsing a source or offer to go near the page where the other app stopped.
 
 When the other app used another spelling of a server address, no chapter matches and the title can't be linked to that source. Renkan doesn't guess. Real backups will show how often this happens.
 

@@ -4,6 +4,8 @@
 
 Proposed. Narrows one rule of [ADR 0011](./0011-source-instances-and-remote-editions.md), as described below.
 
+The shared screen tests restore a backup into an empty library. Desktop and Android offer preview only. Both still need [measured limits for writes](./0018-backup-previews.md#confirmation-in-an-isolated-library).
+
 ## Context
 
 A backup from another app names titles and chapters and says what was read, but it holds no pages. Its source IDs say which website or server a title came from on the other device. They don't say that Renkan has that source, that the person approved it, or which account was used. Two libraries can use one source ID and one path for different titles.
@@ -61,8 +63,8 @@ Refresh the library separately. A failed refresh leaves the receipt intact. With
 
 A library can keep titles, categories and reading claims without their sources, and can show later what an import did, also after the process ended during it.
 
-An imported chapter can't be opened. Files and sources are linked by a later decision, which also has to say what happens when a key is already linked to another edition.
+An imported chapter needs pages before it can open. [ADR 0021](./0021-linking-imported-titles.md) describes how to link files and sources and what happens when another edition already uses the same key.
 
-A fresh import into a library that has content is refused. ADR 0020 decides how a merge compares both and writes, and no build offers it yet. An emptied library isn't empty in this sense, because removed titles are kept.
+A fresh import into a library that has content is refused. Removing every title still leaves the removed titles in storage. [ADR 0020](./0020-merging-a-backup-into-a-collection.md) describes how a merge compares the file with that library.
 
-One large import is one transaction, so other saves wait for it. A limit has to be measured before an import is offered.
+One large import is one transaction, so other saves wait for it.
