@@ -60,6 +60,7 @@ import app.renkan.source.SourceAbilities
 import app.renkan.source.SourceFailure
 import app.renkan.source.SourceFilter
 import app.renkan.source.SourceOffer
+import app.renkan.source.SourceLinkMatch
 import app.renkan.source.SourceProblem
 import app.renkan.source.SourceQuery
 import app.renkan.source.SourceStanding
@@ -69,6 +70,7 @@ import app.renkan.source.TitleDetails
 import app.renkan.source.TitleStatus
 import app.renkan.source.explanation
 import kotlin.test.Test
+import kotlin.time.Instant
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
@@ -206,6 +208,17 @@ class SourcesScreenTest {
             calls += "read $chapterKey"
         }
 
+        override fun linkMatch(editionId: EditionId) {
+            calls += "link match ${editionId.value}"
+        }
+
+        override fun keepApart() {
+            calls += "keep apart"
+            state.update { shown ->
+                shown.copy(browsing = shown.browsing?.let { browsing -> browsing.copy(opened = browsing.opened?.copy(keepsApart = true)) })
+            }
+        }
+
         override fun refresh(editionId: EditionId) {
             calls += "refresh ${editionId.value}"
         }
@@ -244,6 +257,24 @@ class SourcesScreenTest {
         onNode(hasSetTextAction() and hasText("API key")).performTextInput("k")
         onNode(hasText("Set up") and hasClickAction()).performClick()
         assertEquals(listOf("set up Komga https://library.example k"), sources.calls)
+    }
+
+    @Test
+    fun readOfATitleTheBackupAlsoHasAsksAboutItFirst() {
+        val match = SourceLinkMatch(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000))
+        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), matches = listOf(match))
+        // The question comes before anything is read, whether a link is being set up or not.
+        test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = opened))) { sources ->
+            onNodeWithText("Link an imported title?").assertIsDisplayed()
+            onNodeWithText("Imported title", substring = true).performClick()
+            assertEquals(listOf("link match imported"), sources.calls)
+        }
+        // Keeping them apart lets Read store the source's edition as usual.
+        test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = opened))) { sources ->
+            onNodeWithText("Keep them apart").performClick()
+            onNodeWithText("One").performClick()
+            assertEquals(listOf("keep apart", "read /1"), sources.calls)
+        }
     }
 
     @Test

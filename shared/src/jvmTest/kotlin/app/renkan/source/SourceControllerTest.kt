@@ -12,7 +12,9 @@ import app.renkan.discovery.PageStatus
 import app.renkan.discovery.SearchState
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryController
+import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.SourceLink
 import app.renkan.library.storage.SourceLinkCounts
 import app.renkan.library.storage.SourceLinkFixture
 import app.renkan.library.storage.SourceLinkRefusal
@@ -119,6 +121,11 @@ class SourceControllerTest {
         suspend fun browsing(condition: (Browsing) -> Boolean): Browsing = until { it.browsing?.let(condition) == true }.browsing!!
         suspend fun found(condition: (SearchState<SearchedSource, ListedTitle>) -> Boolean) = withTimeout(20_000) { sources.found.first(condition) }
         suspend fun library(condition: (LibraryState) -> Boolean): LibraryState = withTimeout(20_000) { library.state.first { it.loaded && condition(it) } }
+
+        /** The link [edition] has now, or null when it has none. */
+        suspend fun importedLink(edition: EditionId): SourceLink? =
+            withLibrary(library.databasePath) { db -> db.read { it.imports.importedLink(edition) } }
+
 
         /**
          * A title from a backup that names [index]'s source, with the chapter the scripted source
@@ -1267,7 +1274,7 @@ class SourceControllerTest {
     }
 
     @Test
-    fun anAccountSwitchMidDialogRefusesTheLink() = sourcesTest {
+    fun anAccountSwitchMidDialogEndsTheVisit() = sourcesTest {
         val source = setUp()
         val edition = seedImported()
         val version = library { it.loaded }.listingVersion
@@ -1278,9 +1285,12 @@ class SourceControllerTest {
         browsing { it.opened?.link != null }
 
         gateway.changeSecret(source.id, "another")
-        sources.confirmLink()
 
-        assertEquals("The source changed, so the title wasn't linked. Try again.", library { it.notice != null }.notice)
+        // Another account is not the one that found the title: the visit is over, so nothing links.
+        until { it.link == null }
+        sources.confirmLink()
+        library { it.activity == null }
+        assertNull(importedLink(edition))
     }
 
     @Test
@@ -1297,12 +1307,159 @@ class SourceControllerTest {
         assertEquals(emptyList(), library { it.loaded }.editions)
         sources.linkMatch(edition)
 
+        // Choosing a match asks first: the counts and the notes, then the write on the person's word.
+        val choice = browsing { it.opened?.link != null }.opened!!.link!!
+        assertEquals(SourceLinkCounts(matched = 1, added = 1, missing = 0), choice.counts)
+        assertNull(importedLink(edition))
+        sources.confirmLink()
+
         // The chapter the person asked to read opens where the title was linked.
         val opening = withTimeout(20_000) { library.reader.first { it != null } }
-        // The writing settles before another connection reads the file.
         library { it.activity == null }
-        assertEquals("/b/1", withLibrary(library.databasePath) { db -> db.read { it.imports.chapters(edition).single().facts.key } })
-        assertNotNull(opening)
+        assertNotNull(importedLink(edition))
+        // The title outside the library shows the chapter it opened, under the backup's name.
+        val shown = withTimeout(20_000) { library.state.first { it.unlisted?.id == edition } }.unlisted!!
+        assertEquals(shown.chapters.single { it.title == "Name of /b/1" }.id, opening?.chapterId)
+    }
+
+    @Test
+    fun aChapterOnlyTheSourceListsOpensOnceItsTitleIsLinked() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported()
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+
+        // The backup has /b/1 only, and the source lists /b/1 and /b/2.
+        sources.read("/b/2")
+        sources.linkMatch(edition)
+        browsing { it.opened?.link != null }
+        sources.confirmLink()
+
+        val opening = withTimeout(20_000) { library.reader.first { it != null } }
+        library { it.activity == null }
+        // The chapter the source added has the name the source gave it, and it is what opened.
+        val shown = withTimeout(20_000) { library.state.first { it.unlisted?.id == edition } }.unlisted!!
+        assertEquals(shown.chapters.single { it.title == "Two" }.id, opening?.chapterId)
+    }
+
+    @Test
+    fun aRefusedLinkSaysSoAndOpensNothing() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported()
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+        sources.read("/b/1")
+        sources.linkMatch(edition)
+        browsing { it.opened?.link != null }
+        // Another edition of this source takes the series before the person confirms.
+        rawExecute(
+            library.databasePath,
+            "INSERT INTO series (id, title) VALUES ('owner-series', 'Owner')",
+            "INSERT INTO edition (id, series_id) VALUES ('owner', 'owner-series')",
+            "INSERT INTO remote_edition (edition_id, source_instance_id, series_key, edition_key, refreshed_at, added) " +
+                "VALUES ('owner', '${source.id.value}', '/s/1', NULL, 1, 1)",
+        )
+
+        sources.confirmLink()
+
+        val said = until { it.notice != null }.notice
+        assertEquals("The title is kept separately in this library.", said)
+        assertFalse("Add to library" in said.orEmpty(), said)
+        assertNull(library.reader.value)
+        library { it.activity == null }
+        assertNull(importedLink(edition))
+    }
+
+    @Test
+    fun aLinkVisitEndsWhenTheSourceChanges() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported()
+        val version = library { it.loaded }.listingVersion
+        sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
+        sources.chooseLinkSource(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.link != null }
+
+        gateway.changeSecret(source.id, "another")
+
+        // The visit is over: the person has to ask again, and confirming now writes nothing.
+        until { it.link == null }
+        browsing { it.titles.isNotEmpty() }
+        sources.confirmLink()
+        library { it.activity == null }
+        assertNull(importedLink(edition))
+    }
+
+    @Test
+    fun aFailedOfferLookupSaysTheTitleCannotBeLinked() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported()
+        val version = library { it.loaded }.listingVersion
+        sources.linkToSource(PendingSourceLink(edition, null, version, Agreement()))
+        sources.chooseLinkSource(source.id)
+        browsing { it.titles.isNotEmpty() }
+        // The collection reads, and what the link would do cannot be read.
+        rawExecute(library.databasePath, "DROP TABLE imported_chapter")
+
+        sources.open(ListedTitle("/s/1", "Title 1"))
+
+        // Nothing escapes, and the title says it can't be linked, naming nothing.
+        val opened = browsing { it.opened?.linkRefusal != null }.opened!!
+        assertEquals(SourceLinkRefusal.NotEligible.words, opened.linkRefusal!!.words)
+        assertFalse(opened.loading)
+        assertNull(opened.link)
+    }
+
+    @Test
+    fun leavingATitleForgetsWhatReadAskedFor() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported()
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+        sources.read("/b/1")
+
+        // Leaving the title ends what Read asked for.
+        sources.open(null)
+        until { it.browsing?.opened == null }
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+        sources.linkMatch(edition)
+        browsing { it.opened?.link != null }
+        sources.confirmLink()
+
+        library { it.activity == null }
+        assertNotNull(importedLink(edition))
+        // The stale chapter key opened nothing.
+        assertNull(library.reader.value)
+    }
+
+    @Test
+    fun cancellingTheMatchWritesNothing() = sourcesTest {
+        val source = setUp()
+        val edition = seedImported()
+        sources.browse(source.id)
+        browsing { it.titles.isNotEmpty() }
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.matches?.isNotEmpty() == true }
+        sources.read("/b/1")
+
+        sources.linkMatch(edition)
+        browsing { it.opened?.link != null }
+        sources.cancelLink()
+
+        until { it.link == null }
+        library { it.activity == null }
+        assertNull(importedLink(edition))
+        assertNull(library.reader.value)
     }
 
     @Test
@@ -1317,11 +1474,15 @@ class SourceControllerTest {
         sources.add(allowSameTitle = true)
         assertEquals(emptyList(), library { it.loaded }.editions)
         sources.linkMatch(edition)
+        browsing { it.opened?.link != null }
+        sources.confirmLink()
 
         // The add stops, and the person is told where to add the title instead.
         val said = until { it.notice != null }.notice
         assertNotNull(said)
         assertTrue("Add to library" in said, said)
+        library { it.activity == null }
+        assertNotNull(importedLink(edition))
         assertEquals(emptyList(), library { it.loaded }.editions)
     }
 
