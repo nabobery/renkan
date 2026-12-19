@@ -35,6 +35,7 @@ import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.CategoryImpact
+import app.renkan.library.storage.ChapterGroup
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportedOrigin
 import app.renkan.library.storage.ListingPage
@@ -64,8 +65,18 @@ internal fun OutsideButton(state: LibraryState, library: LocalLibrary, open: () 
     }
 }
 
+/**
+ * The titles outside the library, and the chapters of the one chosen. [onLinkToSource] offers a link to
+ * a configured source for the title shown, as [editionId] and the revealed [CategoryId] were seen, or
+ * is null where no source can be chosen.
+ */
 @Composable
-internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: () -> Unit) {
+internal fun OutsideDialog(
+    state: LibraryState,
+    library: LocalLibrary,
+    onLinkToSource: ((EditionId, CategoryId?) -> Unit)? = null,
+    close: () -> Unit,
+) {
     var reveal by remember(library) { mutableStateOf(false) }
     var category by remember(library) { mutableStateOf<CategoryId?>(null) }
     var titlePage by remember(library) { mutableIntStateOf(0) }
@@ -141,12 +152,24 @@ internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: ()
                                     },
                                     enabled = state.writable && state.canStartAction,
                                 ) { Text("Add to library") }
+                                if (onLinkToSource != null) {
+                                    TextButton(
+                                        onClick = { onLinkToSource(chosen, category) },
+                                        enabled = state.writable && state.canStartAction,
+                                    ) { Text("Link to its source") }
+                                }
                             },
                         ) { details, chapter ->
                             Chapter(
                                 chapter,
                                 details.title.seriesTitle,
-                                canOpen = chapter.revision != null,
+                                // A chapter the source lists opens without pages; one it dropped or never listed does not.
+                                canOpen = when (chapter.group) {
+                                    ChapterGroup.NoLongerListed, ChapterGroup.FromImportOnly -> false
+                                    // The title is linked, since only a linked one has groups, so its source can be asked.
+                                    ChapterGroup.Listed -> state.readsSources
+                                    null -> chapter.revision != null
+                                },
                                 writable = state.writable,
                                 canRelink = state.canStartAction,
                                 library = actions,

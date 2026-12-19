@@ -24,6 +24,17 @@ import app.renkan.library.index.EntryNames
 import app.renkan.library.index.EntryRole
 import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.storage.CategoryImpact
+import app.renkan.library.storage.ImportedCollectionFacts
+import app.renkan.library.storage.ImportedSeriesMatch
+import app.renkan.library.storage.RemoteEditionListing
+import app.renkan.library.storage.SourceInstanceId
+import app.renkan.library.storage.SourceLinkNoOverlapException
+import app.renkan.library.storage.SourceLinkNotEligibleException
+import app.renkan.library.storage.SourceLinkOffer
+import app.renkan.library.storage.SourceLinkOwnedException
+import app.renkan.library.storage.SourceLinkRequest
+import app.renkan.library.storage.SourceLinkSourceChangedException
+import app.renkan.library.storage.SourceLinkWrite
 import app.renkan.library.storage.ImportedOrigin
 import app.renkan.library.storage.ListingPage
 import app.renkan.library.storage.OutsideCounts
@@ -136,6 +147,7 @@ class LibraryController internal constructor(
     private val afterCommit: suspend () -> Unit,
     private val reading: PageReading? = null,
     private val remoteChapters: RemoteChapters? = null,
+    private val links: RemoteLinks? = null,
     private val beforeReading: () -> suspend () -> Unit = { {} },
     open: suspend (String) -> LibraryDatabase = { LibraryDatabase.open(it) },
 ) : LocalLibrary {
@@ -148,8 +160,9 @@ class LibraryController internal constructor(
         scope: CoroutineScope,
         reading: PageReading? = null,
         remoteChapters: RemoteChapters? = null,
+        links: RemoteLinks? = null,
         beforeReading: () -> suspend () -> Unit = { {} },
-    ) : this(databasePath, documents, picker, grants, scope, LocalChapterIndexer(), {}, reading, remoteChapters, beforeReading)
+    ) : this(databasePath, documents, picker, grants, scope, LocalChapterIndexer(), {}, reading, remoteChapters, links, beforeReading)
 
     private val mutableState = LibraryPublications(LibraryState(readsSources = reading != null && remoteChapters != null))
     override val state: StateFlow<LibraryState> = mutableState
@@ -445,6 +458,79 @@ class LibraryController internal constructor(
         }
         if (notice == LINKED_FILE) afterCommit()
         return notice
+    }
+
+    override suspend fun importedTitlesFor(source: SourceInstanceId, seriesKey: String): List<ImportedSeriesMatch> =
+        database.await().read { reader -> reader.imports.seriesMatches(source, seriesKey) }
+
+    override suspend fun importedCollectionOf(editionId: EditionId): ImportedCollectionFacts? =
+        database.await().read { reader -> reader.imports.collectionOf(editionId) }
+
+    override suspend fun sourceLinkOffer(
+        editionId: EditionId,
+        source: SourceInstanceId,
+        listing: RemoteEditionListing,
+        hiddenCategory: CategoryId?,
+    ): SourceLinkOffer = database.await().read { reader -> reader.remote.sourceLinkOffer(editionId, source, listing, hiddenCategory) }
+
+    override fun linkSource(link: SourceLinkRequest, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) =
+        start(Linking) { linkSourceNow(link, hiddenCategory, listingVersion, agreement) }
+
+    /**
+     * Writes the link of [link], a title from a backup and the listing the person found, as [linkFile]
+     * writes a file: the listing is checked under [listing], and the agreement, the closing and the
+     * listing another time are checked in the write, which the source runs under the account and sites
+     * it found the title with. The link is read back in a new transaction, and an outcome that can't
+     * be read is said, never retried.
+     */
+    private suspend fun linkSourceNow(link: SourceLinkRequest, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement): String? {
+        val db = database.await()
+        val writer = links ?: return SOURCE_LINK_REFUSED
+        // Held while the listing is checked and the link is written, so no other one is published between.
+        return listing.withLock {
+            if (!mutableState.value.agreesToListing(listingVersion)) return@withLock SOURCE_LINK_CHANGED
+            withContext(NonCancellable) {
+                val stored = try {
+                    val agreed = writer.linkFrom(link) { w ->
+                        // Checked in the transaction, since the window can close while the write waits for the database.
+                        val current = agreement.active && synchronized(admission) { !restoreWritesClosed }
+                        if (current) {
+                            val collection = w.imports.title(link.editionId)?.collection ?: throw SourceLinkNotEligibleException()
+                            w.remote.linkImportedEdition(
+                                SourceLinkWrite(link.ticket, link.editionId, collection, link.listing, hiddenCategory, Clock.System.now()),
+                            )
+                        }
+                        current
+                    }
+                    if (!agreed) return@withContext SOURCE_LINK_CHANGED
+                    true
+                } catch (refused: SourceLinkSourceChangedException) {
+                    return@withContext refused.message
+                } catch (refused: SourceLinkOwnedException) {
+                    return@withContext refused.message
+                } catch (refused: SourceLinkNoOverlapException) {
+                    return@withContext refused.message
+                } catch (refused: SourceLinkNotEligibleException) {
+                    return@withContext refused.message
+                } catch (_: LibraryStaleStateException) {
+                    return@withContext SOURCE_LINK_CHANGED
+                } catch (_: Exception) {
+                    // Only a new transaction can establish what the library holds after a failed response.
+                    false
+                }
+                try {
+                    val link = db.read { it.imports.importedLink(link.editionId) }
+                    if (!stored || link == null) {
+                        SOURCE_LINK_UNCONFIRMED
+                    } else {
+                        val title = db.read { it.imports.collectionOf(link.editionId) }?.title
+                        if (title == null) SOURCE_LINKED else "Linked “$title” to its source."
+                    }
+                } catch (_: Exception) {
+                    SOURCE_LINK_UNCONFIRMED
+                }
+            }
+        }
     }
 
     override fun cancel() {
@@ -1615,6 +1701,16 @@ class LibraryController internal constructor(
 
         /** Shown when the chapter or the chosen file cannot be linked, naming nothing. */
         const val LINK_REFUSED = "This chapter can't be linked."
+
+        /** Shown once a link was written and read back. The name is the one the backup gave the title. */
+        const val SOURCE_LINKED = "Linked to its source."
+
+        const val SOURCE_LINK_CHANGED = "The library changed, so the title wasn't linked. Try again."
+
+        const val SOURCE_LINK_REFUSED = "The title can't be linked to this source."
+
+        /** Shown when the link was written but could not be read back. Nothing is tried again. */
+        const val SOURCE_LINK_UNCONFIRMED = "Renkan couldn't confirm whether the title was linked. Check the library before linking again."
 
         /** Shown once a chapter from a backup was started over, naming nothing of it or its title. */
         const val IMPORTED_MARKED_UNREAD = "Marked the chapter unread."

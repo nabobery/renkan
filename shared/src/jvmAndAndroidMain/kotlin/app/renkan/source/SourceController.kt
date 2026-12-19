@@ -10,7 +10,12 @@ import app.renkan.catalog.RepositoriesState
 import app.renkan.discovery.SearchReply
 import app.renkan.discovery.SearchState
 import app.renkan.discovery.SourceSearch
+import app.renkan.library.Agreement
 import app.renkan.library.LibraryController
+import app.renkan.library.storage.SourceLinkCounts
+import app.renkan.library.storage.SourceLinkOffer
+import app.renkan.library.storage.SourceLinkRefusal
+import app.renkan.library.storage.SourceLinkRequest
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportedEditionException
 import app.renkan.library.storage.LibraryDatabase
@@ -52,6 +57,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Sets up sources in the library's database and browses them through [gateway].
@@ -440,11 +446,25 @@ class SourceController(
             scope.launch(work, start = CoroutineStart.LAZY) {
                 val job = coroutineContext[Job]
                 val answer = answerOf { withKey(browsing.source) { gateway.chapters(browsing.source, title, browsing.connection) } }
+                val found = answer.getOrNull()
+                val link = found?.let { linkChoice(browsing.source, it) }
+                val matches = found?.let { matchesFor(browsing.source, it) }.orEmpty()
                 synchronized(lock) {
                     if (opening !== job) return@synchronized
-                    opened = answer.getOrNull()
+                    opened = found
                     val source = mutableState.value.sources.firstOrNull { it.id == browsing.source }
-                    showTitle { it.copy(chapters = answer.getOrNull()?.listing?.chapters, details = answer.getOrNull()?.details?.on(source) ?: it.details, added = answer.getOrNull()?.inLibrary == true, loading = false, problem = answer.exceptionOrNull()?.sourceProblem()) }
+                    showTitle {
+                        it.copy(
+                            chapters = found?.listing?.chapters,
+                            details = found?.details?.on(source) ?: it.details,
+                            added = found?.inLibrary == true,
+                            loading = false,
+                            problem = answer.exceptionOrNull()?.sourceProblem(),
+                            link = link?.first,
+                            linkRefusal = link?.second,
+                            matches = matches,
+                        )
+                    }
                 }
             }.also { opening = it }
         }.start()
@@ -460,6 +480,7 @@ class SourceController(
     }
 
     override fun add(allowSameTitle: Boolean) = withOpened { listing ->
+        if (asksAboutAMatch(listing)) return@withOpened
         val title = listing.listing.seriesTitle
         try {
             // Leaving the title meanwhile must not keep what was stored from the library shown.
@@ -483,7 +504,108 @@ class SourceController(
 
     override fun declineSameTitle() = synchronized(lock) { showTitle { it.copy(asksSameTitle = false) } }
 
-    override fun read(chapterKey: String) = withOpened { listing -> library.openWhileWanted(gateway.keepForReading(listing, chapterKey)) }
+    override fun read(chapterKey: String) = withOpened { listing ->
+        // The question comes first, so nothing is stored until the person answered it.
+        if (!asksAboutAMatch(listing)) library.openWhileWanted(gateway.keepForReading(listing, chapterKey))
+    }
+
+    override fun linkToSource(request: PendingSourceLink) {
+        synchronized(lock) { mutableState.update { it.copy(link = request, choosingLinkSource = true) } }
+        scope.launch(work) {
+            val follows = try {
+                library.importedCollectionOf(request.editionId)?.follows
+            } catch (_: Exception) {
+                null
+            }
+            // A source the person chose meanwhile ends this, so the collection is not read twice.
+            val stillChoosing = synchronized(lock) {
+                val current = mutableState.value
+                if (current.link !== request || !current.choosingLinkSource) return@synchronized false
+                mutableState.update { it.copy(choosingLinkSource = follows == null) }
+                true
+            }
+            // A collection that already follows a source offers the link there and nowhere else.
+            if (stillChoosing) browse(follows)
+        }
+    }
+
+    override fun chooseLinkSource(source: SourceInstanceId) {
+        synchronized(lock) { mutableState.update { it.copy(choosingLinkSource = false) } }
+        browse(source)
+    }
+
+    override fun confirmLink() {
+        val pending = mutableState.value.link ?: return
+        val listed = synchronized(lock) { opened } ?: return
+        library.linkSource(requestFor(pending, listed), pending.hiddenCategory, pending.listingVersion, pending.agreement)
+        synchronized(lock) { mutableState.update { it.copy(link = null, choosingLinkSource = false) } }
+        // What the library says once the action ended is what the person reads here.
+        scope.launch(work) {
+            val notice = withTimeoutOrNull(30_000) { library.state.first { it.activity == null && it.notice != null }.notice }
+            if (notice != null) synchronized(lock) { mutableState.update { it.copy(notice = notice) } }
+        }
+    }
+
+    override fun cancelLink() {
+        val pending = synchronized(lock) {
+            val current = mutableState.value.link
+            mutableState.update { it.copy(link = null, choosingLinkSource = false) }
+            current
+        }
+        pending?.agreement?.end()
+        browse(null)
+    }
+
+    override fun linkMatch(editionId: EditionId) = withOpened { listed ->
+        val source = mutableState.value.browsing?.source
+        if (source == null) return@withOpened
+        val pending = PendingSourceLink(editionId, hiddenCategory = null, library.state.value.listingVersion, Agreement())
+        library.linkSource(requestFor(pending, listed), pending.hiddenCategory, pending.listingVersion, pending.agreement)
+        synchronized(lock) { showTitle { it.copy(matches = emptyList()) } }
+    }
+
+    override fun keepApart() = synchronized(lock) { showTitle { it.copy(matches = emptyList(), keepsApart = true) } }
+
+    /** What the title of [pending] would become as a link to what [listed] holds, or why it can't be one. */
+    private suspend fun linkChoice(source: SourceInstanceId, listed: TitleListing): Pair<SourceLinkChoice?, SourceLinkRefusal?>? {
+        val pending = mutableState.value.link ?: return null
+        val facts = try {
+            library.importedCollectionOf(pending.editionId)
+        } catch (_: Exception) {
+            null
+        } ?: return null to SourceLinkRefusal.NotEligible
+        return when (val offer = library.sourceLinkOffer(pending.editionId, source, listed.listing, pending.hiddenCategory)) {
+            is SourceLinkOffer.Offer -> SourceLinkChoice(facts.editionId, facts.title, facts.collectionNumber, facts.firstImported, offer.counts) to null
+            is SourceLinkOffer.Refused -> null to offer.reason
+        }
+    }
+
+    /** The imported titles Read or Add would find for what [listed] shows, or none when they store nothing here. */
+    private suspend fun matchesFor(source: SourceInstanceId, listed: TitleListing): List<SourceLinkMatch> {
+        if (listed.inLibrary || mutableState.value.link != null) return emptyList()
+        val found = try {
+            library.importedTitlesFor(source, listed.listing.seriesKey)
+        } catch (_: Exception) {
+            return emptyList()
+        }
+        return found.mapNotNull { match ->
+            val facts = try {
+                library.importedCollectionOf(match.editionId)
+            } catch (_: Exception) {
+                null
+            } ?: return@mapNotNull null
+            SourceLinkMatch(match.editionId, facts.title, match.collectionNumber, match.firstImported)
+        }
+    }
+
+    private fun requestFor(pending: PendingSourceLink, listed: TitleListing) =
+        SourceLinkRequest(pending.editionId, listed.ticket.sourceId, listed.account, listed.sites, listed.ticket, listed.listing)
+
+    /** Whether Read or Add waits for the person to answer about a matching imported title. */
+    private fun asksAboutAMatch(listing: TitleListing): Boolean {
+        val shown = mutableState.value.browsing?.opened ?: return false
+        return !listing.inLibrary && shown.matches.isNotEmpty() && !shown.keepsApart
+    }
 
     override fun search(text: String) {
         val link = linkIn(text)

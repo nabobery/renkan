@@ -478,10 +478,11 @@ private val TitleStatus.label: String
 @Composable
 internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources: Sources, onBack: () -> Unit, modifier: Modifier = Modifier) {
     val name = opened.title.title.ifBlank { opened.title.key }
+    var linking by rememberSaveable { mutableStateOf(false) }
+    val source = state.sources.firstOrNull { it.id == state.browsing?.source }
     SourceList(name, if (state.browsing?.titleOnly == true) "Back to the search" else "Back to the list", onBack, state, sources, modifier) {
         val chapters = opened.chapters
         val cover = opened.details.cover ?: opened.title.cover
-        val source = state.sources.firstOrNull { it.id == state.browsing?.source }
         if (cover != null || opened.details != TitleDetails()) {
             item(key = "details") { Details(state.browsing?.source, state.browsing?.connection, cover, opened.details, source?.website, sources) }
         }
@@ -493,8 +494,33 @@ internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources
                 }
             }
             items(chapters, key = { "chapter:${it.key}" }) { chapter -> Choice(chapter.label(), "Read") { sources.read(chapter.key) } }
+            val link = state.link
+            if (link != null) {
+                item(key = "link") {
+                    Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        when {
+                            opened.link != null -> Button(onClick = { linking = true }) { Text("Link to ${source?.name ?: "its source"}") }
+                            opened.linkRefusal != null -> LinkRefused(opened.linkRefusal)
+                        }
+                    }
+                }
+            }
         }
         item(key = "end") { ListEnd(opened.loading, opened.problem, source, sources) {} }
+    }
+    val link = state.link
+    if (link != null) {
+        val choice = opened.link
+        // The numbers, then what the link costs; the person confirms them or goes back to the list.
+        if (choice != null && linking) {
+            LinkSourceDialog(choice, source?.name ?: "its source", onConfirm = {
+                linking = false
+                sources.confirmLink()
+            }, onCancel = { linking = false })
+        }
+        if (opened.matches.isNotEmpty() && !opened.keepsApart) {
+            SourceMatchDialog(opened.matches, name, onChoose = { sources.linkMatch(it.editionId) }, onKeepApart = sources::keepApart)
+        }
     }
     if (opened.asksSameTitle) {
         AlertDialog(

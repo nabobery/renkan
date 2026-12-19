@@ -97,7 +97,7 @@ Renkan keeps a source's editions apart by instance and keys (ADR 0011), and an i
 - Whether a title came from a backup decides what an outdated listing withholds, not whether it has pages. Every imported title and its history stay hidden then, linked or not.
 - A title that is shown only while it is open gives no permission to change it. A title outside the library in a hidden category can be changed from Outside the library only while that category is revealed there, and the write checks this again.
 - A title linked to a source shows that source's name. The rules of ADR 0020 for imported source names stay.
-- Refusals use fixed words: the library changed, the title is kept separately, no chapter matches, or the title can't be linked. None names a title, key or address.
+- Refusals use fixed words: the library changed, the source changed, the title is kept separately, no chapter matches, or the title can't be linked. None names a title, key or address.
 
 **Writing and closing**
 

@@ -1,6 +1,10 @@
 package app.renkan.source
 
 import app.renkan.discovery.SearchState
+import app.renkan.library.Agreement
+import app.renkan.library.storage.CategoryId
+import app.renkan.library.storage.SourceLinkCounts
+import app.renkan.library.storage.SourceLinkRefusal
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.RemoteChapterListing
 import app.renkan.library.storage.SavedSearch
@@ -9,6 +13,7 @@ import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceOrigin
 import androidx.compose.ui.graphics.ImageBitmap
 import app.renkan.catalog.SourceId
+import kotlin.time.Instant
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -112,6 +117,29 @@ interface Sources {
     /** Opens a chapter of the title shown for reading, without adding the title to the library. */
     fun read(chapterKey: String)
 
+    /**
+     * Starts a link for [editionId], a title from a backup, as the window that showed it saw it: the
+     * listing [PendingSourceLink.listingVersion] and the one category it revealed. Browse that source
+     * to find the title, then [confirmLink] writes it. The visit ends on [cancelLink], when the person
+     * leaves the flow, or on any change of the source, and the write checks all of it again.
+     */
+    fun linkToSource(request: PendingSourceLink) = Unit
+
+    /** Browses [source] to find the pending link's title, once the person chose the collection's source. */
+    fun chooseLinkSource(source: SourceInstanceId) = Unit
+
+    /** Links the title shown to the pending link's title, after the person confirmed the counts. */
+    fun confirmLink() = Unit
+
+    /** Ends the pending link and what it agreed to, keeping what the source lists. Nothing is stored. */
+    fun cancelLink() = Unit
+
+    /** Links one of [OpenedTitle.matches] to the title shown instead of storing the source's edition. */
+    fun linkMatch(editionId: EditionId) = Unit
+
+    /** Keeps the title shown apart from every match, so Read or Add store the source's edition as usual. */
+    fun keepApart() = Unit
+
     /** Looks for new chapters of [editionId], which is in the library. The library says what was found. */
     fun refresh(editionId: EditionId)
 
@@ -135,6 +163,10 @@ data class SourcesState(
     val needingUpdate: List<String> = emptyList(),
     val browsing: Browsing? = null,
     val notice: String? = null,
+    /** The link being set up from the library, or null when there is none. */
+    val link: PendingSourceLink? = null,
+    /** Whether the collection of [link] follows no source yet, so the person still chooses one. */
+    val choosingLinkSource: Boolean = false,
 )
 
 /**
@@ -237,4 +269,37 @@ data class OpenedTitle(
     val added: Boolean = false,
     /** Whether adding it waits for the person, since the library has another edition of this name. */
     val asksSameTitle: Boolean = false,
+    /** What this title would become as a link to the pending title, when it can be linked. */
+    val link: SourceLinkChoice? = null,
+    /** Why it cannot be linked, when the person asked to, so they hear which it is. */
+    val linkRefusal: SourceLinkRefusal? = null,
+    /** The imported titles Read or Add would find before storing an edition of this one. */
+    val matches: List<SourceLinkMatch> = emptyList(),
+    /** Whether the person kept this title apart from every match. */
+    val keepsApart: Boolean = false,
+)
+
+/** The title a link is being set up for, and what the window that showed it agreed to. */
+data class PendingSourceLink(
+    val editionId: EditionId,
+    val hiddenCategory: CategoryId?,
+    val listingVersion: Long,
+    val agreement: Agreement,
+)
+
+/** What the title being browsed would become if it were linked, with the numbers the person confirms. */
+data class SourceLinkChoice(
+    val editionId: EditionId,
+    val title: String,
+    val collectionNumber: Int,
+    val firstImported: Instant,
+    val counts: SourceLinkCounts,
+)
+
+/** An imported title Read or Add would find before storing the source's edition, with where it came from. */
+data class SourceLinkMatch(
+    val editionId: EditionId,
+    val title: String,
+    val collectionNumber: Int,
+    val firstImported: Instant,
 )

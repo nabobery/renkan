@@ -300,6 +300,12 @@ interface ImportReader {
     fun collectionSource(collection: ImportCollectionId): SourceInstanceId?
 
     /**
+     * The collection [editionId] came from, or null for an edition that didn't come from a backup. Its
+     * name is the one the backup gave the title, which ADR 0019 lets the library show.
+     */
+    fun collectionOf(editionId: EditionId): ImportedCollectionFacts?
+
+    /**
      * The imported titles that Read or Add would find before storing a new edition of [seriesKey]
      * from [source]: in the Android format, whose source key is the exact decimal text of the source's
      * ID, whose series key is exactly [seriesKey], that show now and were not removed, and whose
@@ -315,6 +321,17 @@ interface ImportReader {
  * [collectionNumber] and [firstImported] are how collections are told apart: the number follows the
  * order of the collections' first imports.
  */
+/** Where an imported title came from: its collection, that collection's number, and its first import. */
+data class ImportedCollectionFacts(
+    val editionId: EditionId,
+    val title: String,
+    val collection: ImportCollectionId,
+    val collectionNumber: Int,
+    val firstImported: Instant,
+    /** The source this collection's earlier links follow, or null when it follows none yet. */
+    val follows: SourceInstanceId?,
+)
+
 data class ImportedSeriesMatch(
     val editionId: EditionId,
     val collection: ImportCollectionId,
