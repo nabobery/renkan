@@ -48,6 +48,7 @@ import app.renkan.library.storage.ChapterImportOutcome
 import app.renkan.library.storage.ChapterKind
 import app.renkan.library.storage.ChapterLink
 import app.renkan.library.storage.ChapterRelink
+import app.renkan.library.storage.ClaimedPlace
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportedFilesConflictException
 import app.renkan.library.storage.LibraryDatabase
@@ -981,6 +982,7 @@ class LibraryController internal constructor(
             },
             save = { update -> database.await().write { it.saveReadingPosition(update) } },
             mark = { id, revision, generation -> database.await().write { it.markRead(id, revision, generation) } },
+            recheckClaimedPlace = { database.await().read { it.claimedPlace(chapter.id) } },
             carriedLayout = carried?.layout,
         )
     }
@@ -1020,6 +1022,16 @@ class LibraryController internal constructor(
     }
 
     /**
+     * What one transaction reads before a chapter opens: its reading progress, its revisions and the
+     * page the other app stopped on, or null when the reader may not offer it.
+     */
+    private class StoredChapter(
+        val progress: ReadingProgress,
+        val revisions: List<ManifestRevision>,
+        val claimedPlace: ClaimedPlace?,
+    )
+
+    /**
      * The layout a chapter opened from another one keeps, or null when the other one had none yet and
      * the chapter opens in its own saved layout, and whether it opens at its end instead of its start.
      */
@@ -1034,45 +1046,50 @@ class LibraryController internal constructor(
      */
     private suspend fun loadChapter(chapterId: ChapterId, carried: CarriedLayout?, replacing: ManifestRevisionId?): LoadedChapter {
         val db = database.await()
-        val (binding, progress, revisions) = db.read { reader ->
-            Triple(reader.chapterBinding(chapterId), reader.readingProgress(chapterId), reader.manifestRevisions(chapterId))
+        val (binding, stored) = db.read { reader ->
+            reader.chapterBinding(chapterId) to StoredChapter(reader.readingProgress(chapterId), reader.manifestRevisions(chapterId), reader.claimedPlace(chapterId))
         }
         if (binding != null) {
-            return loadChapter(chapterId, carried, progress, revisions, fromSource = false) {
+            return loadChapter(chapterId, carried, stored, fromSource = false) {
                 documents.openPages(binding.accessReference, binding.grantReference, binding.kind == ChapterKind.Folder, indexer)
             }
         }
         val remote = remoteChapters ?: throw ChapterUnavailableException("The chapter has no file.")
         val pages = remote.open(chapterId, replacing)
         val loaded = try {
-            // Read again, since opening it may have stored its pages.
-            val (current, stored) = db.read { it.readingProgress(chapterId) to it.manifestRevisions(chapterId) }
-            loadChapter(chapterId, carried, current, stored, fromSource = true) { pages }
+            // Read again, since opening it may have stored its pages, and may have made the claim offerable.
+            val reopened = db.read { reader ->
+                StoredChapter(reader.readingProgress(chapterId), reader.manifestRevisions(chapterId), reader.claimedPlace(chapterId))
+            }
+            loadChapter(chapterId, carried, reopened, fromSource = true) { pages }
         } catch (failure: Throwable) {
             pages.close()
             throw failure
         }
-        if (loaded.revision.id != revisions.lastOrNull()?.id) scope.launch { publishListing() }
+        if (loaded.revision.id != stored.revisions.lastOrNull()?.id) scope.launch { publishListing() }
         return loaded
     }
 
     private suspend fun loadChapter(
         chapterId: ChapterId,
         carried: CarriedLayout?,
-        progress: ReadingProgress,
-        revisions: List<ManifestRevision>,
+        stored: StoredChapter,
         fromSource: Boolean,
         open: suspend () -> ChapterPages,
     ): LoadedChapter {
-        val current = revisions.lastOrNull() ?: throw ChapterUnavailableException("The library has no chapter $chapterId.")
+        val progress = stored.progress
+        val current = stored.revisions.lastOrNull() ?: throw ChapterUnavailableException("The library has no chapter $chapterId.")
         val saved = progress.position
-        val start = if (carried == null) saved?.anchor?.let { current.carry(it, revisions) } else null
+        val start = if (carried == null) saved?.anchor?.let { current.carry(it, stored.revisions) } else null
+        // The session checks the revision and the generation again when the person accepts.
+        val claimedPlace = stored.claimedPlace?.takeIf { start == null && carried?.atEnd != true }
         return LoadedChapter(
             chapterId, progress.generation, current, start, open(), progress.completed,
             mode = carried?.layout?.first ?: saved?.mode ?: ReadingMode.Continuous,
             direction = carried?.layout?.second ?: saved?.direction ?: ReadingDirection.TopToBottom,
             atEnd = carried?.atEnd == true,
             fromSource = fromSource,
+            claimedPlace = claimedPlace,
         )
     }
 

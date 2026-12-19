@@ -6,6 +6,7 @@ import app.renkan.library.index.ChapterPages
 import app.renkan.library.index.CheckedImage
 import app.renkan.library.index.PageReadException
 import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.ClaimedPlace
 import app.renkan.library.storage.LibraryStaleStateException
 import app.renkan.library.storage.ManifestRevision
 import app.renkan.library.storage.ManifestRevisionId
@@ -49,7 +50,8 @@ import kotlinx.coroutines.withContext
  * and whether it was [completed] in this [generation]. Saves carry the generation and the revision,
  * so the library refuses them once either is out of date. [mode] and [direction] are the layout to
  * show it in, and [atEnd] opens it at its end instead of at [start]. A chapter [fromSource] has no
- * file, and its pages take the digest of the first image read of them.
+ * file, and its pages take the digest of the first image read of them. [claimedPlace] is the page
+ * the other app stopped on, which the reader may offer to go to.
  */
 internal class LoadedChapter(
     val chapterId: ChapterId,
@@ -62,6 +64,7 @@ internal class LoadedChapter(
     val direction: ReadingDirection = ReadingDirection.TopToBottom,
     val atEnd: Boolean = false,
     val fromSource: Boolean = false,
+    val claimedPlace: ClaimedPlace? = null,
 ) {
     /** Whether [page] can be read at all. A file's page without a digest has nothing to be checked against. */
     fun canRead(page: PageReference): Boolean = page.failure == null && (fromSource || page.contentSha256 != null)
@@ -131,6 +134,7 @@ class ReaderSession internal constructor(
     private val load: suspend () -> LoadedChapter,
     private val save: suspend (ReadingPositionUpdate) -> Unit,
     private val mark: suspend (ChapterId, ManifestRevisionId, Long) -> Unit,
+    private val recheckClaimedPlace: suspend () -> ClaimedPlace? = { null },
     carriedLayout: Pair<ReadingMode, ReadingDirection>? = null,
 ) : ChapterReader {
 
@@ -184,6 +188,15 @@ class ReaderSession internal constructor(
 
     /** The person wants no read mark offered before they reach the end again. */
     private var declinedReadMark = false
+
+    /** The place the other app stopped on, while the person may still go there. */
+    private var claimedOffer: ClaimedPlace? = null
+
+    /** The person took the offered place, and the library is checking that it still holds. */
+    private var acceptingClaim = false
+
+    /** The view jumped to the offered place, and the person has not moved since. */
+    private var jumpedToClaim = false
 
     /** The pages without evidence of a chapter with a file were checked since the person arrived at the end. */
     private var checked = false
@@ -293,7 +306,16 @@ class ReaderSession internal constructor(
             val by = to - scroll
             val atEnd = to >= layout.maxScroll - EDGE
             val arriving = delta > 0 && atEnd && !arrived
-            if (arriving) arrived = true
+            // A jump to the end of the column is no arrival of the person's: a forward scroll that moves
+            // nothing there only ends it, and the next one arrives.
+            if (arriving && by == 0.0 && jumpedToClaim) {
+                withdrawClaimedPlace()
+                return 0f
+            }
+            if (arriving) {
+                arrived = true
+                withdrawClaimedPlace()
+            }
             if (!atEnd) leaveTheEnd()
             if (by == 0.0) {
                 if (!arriving) return 0f
@@ -302,6 +324,7 @@ class ReaderSession internal constructor(
                 anchor = layout.anchorAt(to)
                 this.moved = true
                 heldAtEnd = false
+                withdrawClaimedPlace()
             }
             by
         }
@@ -328,11 +351,13 @@ class ReaderSession internal constructor(
             this.direction = shownDirection
             layoutKnown = true
             relayout()
-            val chapter = chapter?.takeIf { saving && !heldAtEnd }
+            val chapter = chapter?.takeIf { saving && !heldAtEnd && !jumpedToClaim }
             if (chapter == null) {
                 null
             } else {
                 moved = true
+                // The place saved here supersedes the other app's, whether or not the person takes it later.
+                withdrawClaimedPlace()
                 placeToSave(chapter)
             }
         }
@@ -353,10 +378,16 @@ class ReaderSession internal constructor(
                     heldAtEnd = false
                     if (next == paged.lastScreen && forward) arrived = true else leaveTheEnd()
                     moved = true
+                    withdrawClaimedPlace()
                     PageTurn.Moved to (if (saving) placeToSave(chapter) else null)
                 }
                 !forward -> PageTurn.PastStart to null
                 arrived -> PageTurn.PastEnd to null
+                jumpedToClaim -> {
+                    // A jump to the last screen is no arrival of the person's: this turn only ends it.
+                    withdrawClaimedPlace()
+                    PageTurn.None to null
+                }
                 else -> {
                     arrived = true
                     PageTurn.Arrived to null
@@ -371,6 +402,8 @@ class ReaderSession internal constructor(
     override fun drawn(frame: Long) {
         val update = synchronized(lock) {
             if (closed || !saving || frame != this.frame) return
+            // A jump never completes the chapter, whatever its pages show.
+            if (jumpedToClaim) return
             val chapter = chapter ?: return
             val completion = completion ?: return
             // A chapter read before keeps its completion, so its pages need no checks.
@@ -410,6 +443,61 @@ class ReaderSession internal constructor(
         synchronized(lock) {
             if (closed || (state.value as? ReaderView.Showing)?.offersReadMark != true) return
             declinedReadMark = true
+        }
+        refresh()
+    }
+
+    override fun goToClaimedPlace() {
+        val place = synchronized(lock) {
+            val offer = claimedOffer
+            if (closed || offer == null || (state.value as? ReaderView.Showing)?.claimedPage == null) return
+            acceptingClaim = true
+            offer
+        }
+        refresh()
+        work.launch { acceptClaimedPlace(place) }
+    }
+
+    override fun declineClaimedPlace() {
+        synchronized(lock) {
+            if (closed) return
+            claimedOffer = null
+        }
+        refresh()
+    }
+
+    /**
+     * Checks again that the offered [place] still holds and goes there, or says why it can't. The
+     * jump moves only the view: it saves no place and never counts as reaching the chapter's end.
+     * Nothing jumps when the person moved meanwhile, when saving stopped, or when the person took
+     * the offer back.
+     */
+    private suspend fun acceptClaimedPlace(place: ClaimedPlace) {
+        var unchecked = false
+        val again = try {
+            recheckClaimedPlace()
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: Exception) {
+            unchecked = true
+            null
+        }
+        synchronized(lock) {
+            acceptingClaim = false
+            val chapter = chapter ?: return@synchronized
+            if (closed || !saving || moved || claimedOffer == null) return@synchronized
+            claimedOffer = null
+            val holds = again == place && place.revisionId == chapter.revision.id &&
+                place.generation == chapter.generation && place.page in chapter.revision.pages.indices
+            if (!holds) {
+                if (saving) notice = if (unchecked) CLAIMED_UNCHECKED else CLAIMED_CHANGED
+                return@synchronized
+            }
+            anchor = LayoutAnchor(place.page, 0.0)
+            heldAtEnd = false
+            leaveTheEnd()
+            relayout()
+            jumpedToClaim = true
         }
         refresh()
     }
@@ -599,10 +687,15 @@ class ReaderSession internal constructor(
                 return
             }
             chapter = loaded
+            claimedOffer = loaded.claimedPlace?.takeIf { place ->
+                loaded.start == null && !loaded.atEnd && place.revisionId == loaded.revision.id &&
+                    place.generation == loaded.generation && place.page in loaded.revision.pages.indices
+            }
             if (loaded.generation < libraryGeneration) {
                 saving = false
                 notice = RESET
                 stale = true
+                withdrawClaimedPlace()
             }
             completion = ChapterCompletion(loaded.revision.pages.size, loaded.completed).also { completion ->
                 loaded.revision.pages.forEachIndexed { index, page -> if (!loaded.canRead(page)) completion.onFailed(index, completion.attempt(index)) }
@@ -727,6 +820,8 @@ class ReaderSession internal constructor(
             stale = true
             failedSave = null
             unreachable = null
+            // A place that can no longer be saved is no longer one the reader may go to.
+            withdrawClaimedPlace()
         }
         refresh()
     }
@@ -928,8 +1023,22 @@ class ReaderSession internal constructor(
             val endSettled = arrangement.atEnd && visible.all { index ->
                 !chapter.canRead(chapter.revision.pages[index]) || index in failures || pages[index]?.showsWhatIsVisible(lastOfChapter = index == last) == true
             }
-            state.value = ReaderView.Showing(shown, notice, problem(chapter), ++frame, mode, direction, endSettled && offersReadMark(chapter))
+            state.value = ReaderView.Showing(shown, notice, problem(chapter), ++frame, mode, direction, endSettled && offersReadMark(chapter), claimedPageOffered())
         }
+    }
+
+    /**
+     * The page, counted from 1, the reader offers to go to, and nothing once saving stopped, the
+     * person moved, an acceptance is being checked or the place was taken. Called under lock, which
+     * [refresh] only takes while the session is open.
+     */
+    private fun claimedPageOffered(): Int? =
+        claimedOffer?.takeIf { saving && !moved && !acceptingClaim && !jumpedToClaim }?.page?.plus(1)
+
+    /** Withdraws the offer of the other app's place for good, once the person goes elsewhere. Called under lock. */
+    private fun withdrawClaimedPlace() {
+        claimedOffer = null
+        jumpedToClaim = false
     }
 
     /**
@@ -1545,6 +1654,8 @@ class ReaderSession internal constructor(
         const val RESET = "Your reading progress for this chapter was reset, so your place isn't saved. Go back and open it again."
         const val NOT_SAVED = "Your place couldn't be saved."
         const val NOT_MARKED = "This chapter couldn't be marked as read. Try again."
+        const val CLAIMED_CHANGED = "This chapter changed, so Renkan can't go to that page."
+        const val CLAIMED_UNCHECKED = "Renkan couldn't check that page, so the view stays here."
 
         // A very narrow image can fit the byte budget yet lose rows when scaled on the canvas.
         // Limit each band's height in page widths so its cut points stay fixed across resizes.
