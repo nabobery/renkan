@@ -40,6 +40,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.v2.runComposeUiTest
 import app.renkan.activation.Sha256
+import app.renkan.library.Agreement
 import app.renkan.library.ChapterAvailability
 import app.renkan.library.LibraryActivity
 import app.renkan.library.LibraryCategory
@@ -161,6 +162,10 @@ class LibraryScreenTest {
 
         override fun restoreEdition(editionId: EditionId) {
             calls += "restore ${editionId.value}"
+        }
+
+        override fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) {
+            calls += "add ${editionId.value} ${hiddenCategory?.value} $listingVersion"
         }
 
         override fun createCategory(name: String) {

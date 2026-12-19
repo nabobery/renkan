@@ -17,6 +17,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -29,6 +30,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.renkan.backup.DEVICE_FILES
+import app.renkan.library.Agreement
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.CategoryId
@@ -63,6 +65,9 @@ internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: ()
     var titlePage by remember(library) { mutableIntStateOf(0) }
     var selected by remember(library) { mutableStateOf<EditionId?>(null) }
     var chapterPage by remember(library) { mutableIntStateOf(0) }
+    // Held above the details page, because adding a title leaves that page while the window stays open.
+    val agreement = remember(library, reveal, category) { Agreement() }
+    DisposableEffect(agreement) { onDispose { agreement.end() } }
     val chosen = selected
     val back = { if (chosen != null) selected = null else close() }
     AlertDialog(
@@ -112,6 +117,7 @@ internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: ()
                             }.padding(vertical = 12.dp))
                         }
                     } else {
+                        val actions = dialogActions(library, state.listingVersion)
                         Page(
                             page = chapterPage,
                             change = { chapterPage = it },
@@ -122,6 +128,13 @@ internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: ()
                             header = { details ->
                                 Text(details.title.seriesTitle, style = MaterialTheme.typography.titleLarge)
                                 ImportedHeader(details.title.origin)
+                                TextButton(
+                                    onClick = {
+                                        actions.addToLibrary(chosen, category, state.listingVersion, agreement)
+                                        selected = null
+                                    },
+                                    enabled = state.writable && state.canStartAction,
+                                ) { Text("Add to library") }
                             },
                         ) { details, chapter ->
                             Chapter(chapter, details.title.seriesTitle, false, state.writable, false, dialogActions(library, state.listingVersion))

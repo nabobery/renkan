@@ -297,6 +297,17 @@ interface ImportWriter : ImportReader {
     fun restoreFresh(attempt: ImportAttempt, restore: FreshRestore, at: Instant): ImportReceipt
 
     /**
+     * Makes [editionId] a member of the library, as Add to library does, and with it a source that
+     * has the edition. What the file said about the membership, its removal and its categories stay
+     * as they are. [hiddenCategory] is the hidden category a listing reveals, or null for the titles
+     * it shows without one; the edition has to be outside the library and shown by that same choice.
+     *
+     * @throws LibraryStaleStateException when the title is not outside the library as the listing
+     *   showed it: in the library already, removed, never imported, or in another hidden category.
+     */
+    fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?)
+
+    /**
      * Starts reading [chapterId] over, so that what the other app said about reading it no longer
      * counts. Keeps its bookmark and when it was last read. Returns the progress afterwards.
      *

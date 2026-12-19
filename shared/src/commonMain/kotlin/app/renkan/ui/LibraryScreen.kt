@@ -90,6 +90,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import app.renkan.library.Agreement
 import app.renkan.library.ChapterAvailability
 import app.renkan.library.LibraryActivity
 import app.renkan.library.LibraryCategory
@@ -971,6 +972,11 @@ internal class DialogActions(private val library: LocalLibrary, private val vers
 
     override fun restoreEdition(editionId: EditionId) {
         if (current()) library.restoreEdition(editionId)
+    }
+
+    /** The title is added under the listing this dialog agreed to, which [current] checks and [agreement] confirms when it writes. */
+    override fun addToLibrary(editionId: EditionId, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement) {
+        if (current()) library.addToLibrary(editionId, hiddenCategory, version, agreement)
     }
 }
 
