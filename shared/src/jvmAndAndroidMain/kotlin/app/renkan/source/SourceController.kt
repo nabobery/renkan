@@ -585,6 +585,8 @@ class SourceController(
     override fun confirmLink() {
         val pending = mutableState.value.link ?: return
         val listed = synchronized(lock) { opened } ?: return
+        // The numbers the person was shown are the ones the write checks again; without them nothing was confirmed.
+        val shown = synchronized(lock) { mutableState.value.browsing?.opened?.link?.counts } ?: return
         synchronized(lock) {
             // The agreement stays reachable until the write answered, so leaving can still end it.
             writingLink = pending
@@ -594,7 +596,7 @@ class SourceController(
         scope.launch(work) {
             // This call's own outcome, never a notice another action or an earlier one left.
             val outcome = library.linkSource(
-                requestFor(pending, listed), pending.hiddenCategory, pending.listingVersion, pending.agreement,
+                requestFor(pending, listed, shown), pending.hiddenCategory, pending.listingVersion, pending.agreement,
             )
             synchronized(lock) { if (writingLink === pending) writingLink = null }
             // The visit is over once its link was answered, whoever else watched the agreement.
@@ -706,8 +708,8 @@ class SourceController(
         }
     }
 
-    private fun requestFor(pending: PendingSourceLink, listed: TitleListing) =
-        SourceLinkRequest(pending.editionId, listed.ticket.sourceId, listed.account, listed.sites, listed.ticket, listed.listing)
+    private fun requestFor(pending: PendingSourceLink, listed: TitleListing, shown: SourceLinkCounts) =
+        SourceLinkRequest(pending.editionId, listed.ticket.sourceId, listed.account, listed.sites, listed.ticket, listed.listing, shown)
 
     /** Whether Read or Add waits for the person to answer about a matching imported title. */
     private fun asksAboutAMatch(listing: TitleListing): Boolean {

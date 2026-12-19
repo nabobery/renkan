@@ -512,7 +512,7 @@ class LibraryController internal constructor(
                         if (current) {
                             val collection = w.imports.title(link.editionId)?.collection ?: throw SourceLinkNotEligibleException()
                             w.remote.linkImportedEdition(
-                                SourceLinkWrite(link.ticket, link.editionId, collection, link.listing, hiddenCategory, Clock.System.now()),
+                                SourceLinkWrite(link.ticket, link.editionId, collection, link.listing, link.counts, hiddenCategory, Clock.System.now()),
                             )
                         }
                         current

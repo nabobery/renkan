@@ -327,7 +327,8 @@ enum class SourceLinkRefusal(val words: String) {
 
 /**
  * A listing the person found, offered to link to [editionId]: the source it came from, the account and
- * the approved sites it was asked with, the permission that found it, and what it listed.
+ * the approved sites it was asked with, the permission that found it, what it listed, and the [counts]
+ * the person was shown and confirmed for that listing.
  */
 data class SourceLinkRequest(
     val editionId: EditionId,
@@ -336,6 +337,7 @@ data class SourceLinkRequest(
     val sites: Set<SiteOrigin>,
     val ticket: SourceTicket,
     val listing: RemoteEditionListing,
+    val counts: SourceLinkCounts,
 )
 
 /**
