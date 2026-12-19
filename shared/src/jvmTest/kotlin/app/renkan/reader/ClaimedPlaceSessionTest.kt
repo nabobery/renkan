@@ -446,6 +446,57 @@ class ClaimedPlaceSessionTest {
     }
 
     @Test
+    fun reachingTheEndOfAChapterThatFitsOneViewWithdrawsTheOffer() = runBlocking {
+        // Three pages 1,800 pixels tall fill a view 5,400 pixels high, so the chapter's end shows on opening.
+        val saves = Saves()
+        val session = session(pages = (0 until 3).map { page(it) }, claimedPlace = ClaimedPlace(revisionId, 3, 1), saves = saves)
+        try {
+            session.setViewport(1200, 5400)
+            session.showing { it.claimedPage == 2 }
+            session.onShowDrawn()
+
+            assertEquals(0f, session.scrollBy(40f))
+            assertNull(session.showing().claimedPage, "The offer still shows after the person reached the chapter's end.")
+            assertTrue(session.drawFramesUntil(20_000) { saves.completions > 0 }, "Reaching the end did not complete the chapter.")
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
+    fun reachingTheEndWhileThePlaceIsCheckedDropsTheJumpAndKeepsTheArrival() = runBlocking {
+        val barrier = CompletableDeferred<Unit>()
+        val rechecked = CompletableDeferred<Unit>()
+        val place = ClaimedPlace(revisionId, 3, 1)
+        val saves = Saves()
+        val session = session(
+            pages = (0 until 3).map { page(it) },
+            claimedPlace = place,
+            saves = saves,
+            recheck = {
+                barrier.await()
+                rechecked.complete(Unit)
+                place
+            },
+        )
+        try {
+            session.setViewport(1200, 5400)
+            session.showing { it.claimedPage == 2 }
+            session.onShowDrawn()
+            session.goToClaimedPlace()
+            session.showing { it.claimedPage == null }
+
+            assertEquals(0f, session.scrollBy(40f))
+            barrier.complete(Unit)
+            withTimeout(5_000) { rechecked.await() }
+
+            assertTrue(session.drawFramesUntil(20_000) { saves.completions > 0 }, "The jump checked meanwhile undid the person's arrival at the end.")
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
     fun theFirstForwardTurnAtTheLastSpreadAfterTheJumpDoesNotArriveButTheNextOneDoes() = runBlocking {
         // Page 6, the last page but one, is the one shown beside page 7 on the chapter's last spread.
         val saves = Saves()

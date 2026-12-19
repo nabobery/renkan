@@ -312,7 +312,10 @@ class ReaderSession internal constructor(
                 withdrawClaimedPlace()
                 return 0f
             }
-            if (arriving) arrived = true
+            if (arriving) {
+                arrived = true
+                withdrawClaimedPlace()
+            }
             if (!atEnd) leaveTheEnd()
             if (by == 0.0) {
                 if (!arriving) return 0f
