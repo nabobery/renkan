@@ -517,10 +517,8 @@ class SourceController(
     override fun add(allowSameTitle: Boolean) {
         // The question comes first, and what was asked waits for the answer. It is kept before
         // anything runs, so a link chosen straight after is not lost with the work it cancelled.
-        if (asksAboutAMatch()) {
-            synchronized(lock) { askedToAdd = true }
-            return
-        }
+        val waits = synchronized(lock) { asksAboutAMatch().also { if (it) askedToAdd = true } }
+        if (waits) return
         withOpened { listing -> addNow(listing, allowSameTitle) }
     }
 
@@ -553,10 +551,8 @@ class SourceController(
         // The question comes first, so nothing is stored until the person answered it. The chapter
         // asked for opens where the title is linked, so one step answers both. It is kept before
         // anything runs, so a link chosen straight after is not lost with the work it cancelled.
-        if (asksAboutAMatch()) {
-            synchronized(lock) { askedToRead = chapterKey }
-            return
-        }
+        val waits = synchronized(lock) { asksAboutAMatch().also { if (it) askedToRead = chapterKey } }
+        if (waits) return
         withOpened { listing -> library.openWhileWanted(gateway.keepForReading(listing, chapterKey)) }
     }
 
@@ -590,15 +586,17 @@ class SourceController(
     }
 
     override fun confirmLink() {
-        val pending = mutableState.value.link ?: return
-        val listed = synchronized(lock) { opened } ?: return
-        // The numbers the person was shown are the ones the write checks again; without them nothing was confirmed.
-        val shown = synchronized(lock) { mutableState.value.browsing?.opened?.link?.counts } ?: return
-        synchronized(lock) {
+        // The link, the listing and the numbers the person was shown are read together, so they belong to
+        // one title; without numbers on screen nothing was confirmed.
+        val (pending, listed, shown) = synchronized(lock) {
+            val pending = mutableState.value.link ?: return
+            val listed = opened ?: return
+            val shown = mutableState.value.browsing?.opened?.link?.counts ?: return
             // The agreement stays reachable until the write answered, so leaving can still end it.
             writingLink = pending
             linkFromMatch = false
             mutableState.update { it.copy(link = null, choosingLinkSource = false) }
+            Triple(pending, listed, shown)
         }
         scope.launch(work) {
             // This call's own outcome, never a notice another action or an earlier one left.
@@ -718,7 +716,7 @@ class SourceController(
     private fun requestFor(pending: PendingSourceLink, listed: TitleListing, shown: SourceLinkCounts) =
         SourceLinkRequest(pending.editionId, listed.ticket.sourceId, listed.account, listed.sites, listed.ticket, listed.listing, shown)
 
-    /** Whether Read or Add waits for the person to answer about a matching imported title. */
+    /** Whether Read or Add waits for the person to answer about a matching imported title. Called holding [lock]. */
     private fun asksAboutAMatch(): Boolean {
         val shown = mutableState.value.browsing?.opened ?: return false
         return !shown.added && shown.matches.isNotEmpty() && !shown.keepsApart
