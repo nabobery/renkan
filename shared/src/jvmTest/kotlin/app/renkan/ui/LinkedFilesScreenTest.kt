@@ -187,6 +187,17 @@ class LinkedFilesScreenTest {
         }
     }
 
+    /**
+     * Waits until the bookmark on the first chapter of [seriesTitle] is in the listing the screen shows. A chapter
+     * menu keeps the listing it was opened under, so a menu opened before that listing arrives refuses its link as stale.
+     */
+    private fun ComposeUiTest.awaitBookmarked(library: LibraryController, seriesTitle: String) {
+        awaitDescribing(library) { state ->
+            state.activity == null && state.editions.single { it.seriesTitle == seriesTitle }.chapters.first().bookmarked
+        }
+        waitForIdle()
+    }
+
     /** Waits as [ComposeUiTest.waitUntil] does, and on a timeout fails with what the library shows then. */
     private fun ComposeUiTest.awaitDescribing(library: LibraryController, condition: (LibraryState) -> Boolean) {
         try {
@@ -251,6 +262,7 @@ class LinkedFilesScreenTest {
                 onNodeWithContentDescription("More actions for Ordinary in Ordinary").performScrollTo().performClick()
                 onAllNodesWithText("Link a file…").assertCountEquals(0)
                 onNodeWithText("Bookmark").performClick()
+                awaitBookmarked(library, "Ordinary")
 
                 // A chapter of a title from a backup is linked from its own place.
                 onNodeWithContentDescription("More actions for Name of /m1 in Member title").performScrollTo().performClick()
@@ -266,6 +278,7 @@ class LinkedFilesScreenTest {
                 onAllNodesWithText("Link a file…").assertCountEquals(0)
                 onAllNodesWithText("Link a folder…").assertCountEquals(0)
                 onNodeWithText("Bookmark").performClick()
+                awaitBookmarked(library, "Member title")
                 onNodeWithContentDescription("More actions for Name of /m2 in Member title").performScrollTo().performClick()
                 onNodeWithText("Link a file…").assertIsDisplayed()
             }
