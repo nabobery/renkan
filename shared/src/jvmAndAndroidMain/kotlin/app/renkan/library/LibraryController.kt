@@ -1479,7 +1479,9 @@ class LibraryController internal constructor(
             outside = display.outsideCounts(),
             hasLocalFiles = hasFileBindings(),
             history = recentHistory().map { entry ->
-                val title = entry.fileName?.withoutArchiveExtension()
+                // A chapter from a backup keeps its imported name, as the library lists it, after a file is linked.
+                val title = entry.name?.takeIf { entry.imported && it.isNotBlank() }
+                    ?: entry.fileName?.withoutArchiveExtension()
                     ?: entry.name?.takeUnless { entry.disconnected && it.isBlank() }
                     ?: chapterTitle(null, entry.number)
                 LibraryHistoryEntry(

@@ -355,11 +355,13 @@ class LinkedFilesScreenTest {
             runComposeUiTest {
                 setContent { Box(Modifier.size(1000.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
                 onAllNodesWithText("Not connected", substring = true).assertCountEquals(0)
+                // History names the chapter as the library lists it, not after the file it was linked to.
+                onAllNodesWithText("Chapter 1", substring = true).assertCountEquals(0)
                 waitUntil(timeoutMillis = 10_000) {
-                    onAllNodes(hasText("Chapter 1") and hasClickAction()).fetchSemanticsNodes().size == 1
+                    onAllNodes(hasText(chapter.title) and hasClickAction()).fetchSemanticsNodes().size == 1
                 }
 
-                onNode(hasText("Chapter 1") and hasClickAction()).performClick()
+                onNode(hasText(chapter.title) and hasClickAction()).performClick()
 
                 waitUntil(timeoutMillis = 10_000) { library.reader.value?.chapterId == chapter.id }
             }
