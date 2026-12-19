@@ -32,11 +32,13 @@ import app.renkan.source.SourceFixture.sourceIds
 import app.renkan.source.SourceGateway
 import app.renkan.source.SourcePage
 import app.renkan.source.SourceSessions
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -45,6 +47,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
@@ -60,6 +63,14 @@ class LinkSourceTest {
     private object NoPicker : ChapterPicker {
         override suspend fun pickArchive(): LocalDocument? = null
         override suspend fun pickFolder(): LocalDocument? = null
+    }
+
+    /** Runs the write as the source would, then loses the answer, as a response that never arrives. */
+    private class LostResponse(val links: RemoteLinks) : RemoteLinks {
+        override suspend fun <T> linkFrom(link: SourceLinkRequest, write: (LibraryWriter) -> T): T {
+            links.linkFrom(link, write)
+            throw IOException("The answer was lost.")
+        }
     }
 
     /** Holds a link after it was admitted, until the test lets it go on to the write. */
@@ -158,10 +169,9 @@ class LinkSourceTest {
         suspend fun idle(): LibraryState = withTimeout(20_000) { library.state.first { it.loaded && it.activity == null } }
 
         /** Starts a link of [request] and returns the notice once the action ended. */
-        suspend fun link(request: SourceLinkRequest, hiddenCategory: CategoryId? = null, version: Long? = null): String? {
-            library.linkSource(request, hiddenCategory, version ?: idle().listingVersion, Agreement())
-            return withTimeout(20_000) { library.state.first { it.activity == null && it.notice != null } }.notice
-        }
+        /** Links [request] and says what this call did, in the words the library gives it. */
+        suspend fun link(request: SourceLinkRequest, hiddenCategory: CategoryId? = null, version: Long? = null): String =
+            library.linkSource(request, hiddenCategory, version ?: idle().listingVersion, Agreement()).words
 
         suspend fun stored(edition: EditionId): RemoteEdition? = withLibrary(databasePath) { db -> db.read { it.remote.remoteEdition(edition) } }
     }
@@ -201,6 +211,34 @@ class LinkSourceTest {
     }
 
     @Test
+    fun aLinkAskedForWhileAnotherRunsSaysThatItDidNotStart() = test(links = { GatedLinks(it.gateway).also { gate -> gated = gate } }) {
+        val edition = seed()
+        val request = found(edition)
+        val shown = idle().listingVersion
+        val gate = assertNotNull(gated)
+
+        val first = scope.async { library.linkSource(request, null, shown, Agreement()) }
+        withTimeout(20_000) { gate.entered.await() }
+
+        // The second call is its own answer, not the first one's notice.
+        assertEquals(SourceLinkOutcome.NotStarted, library.linkSource(request, null, shown, Agreement()))
+        gate.gate.complete(Unit)
+        assertIs<SourceLinkOutcome.Linked>(first.await())
+    }
+
+    @Test
+    fun aLinkSaysItIsLinkedWhenTheAnswerWasLostAfterTheWrite() = test(links = { LostResponse(it.gateway) }) {
+        val edition = seed()
+
+        val outcome = library.linkSource(found(edition), null, idle().listingVersion, Agreement())
+
+        // The read-back is what decides, so a lost answer still says the title is linked.
+        assertIs<SourceLinkOutcome.Linked>(outcome)
+        assertEquals("Linked “Imported title” to its source.", outcome.words)
+        assertEquals(source(), stored(edition)?.sourceId)
+    }
+
+    @Test
     fun aLinkRefusesWhenTheListingChangedAfterThePersonAgreed() = test {
         val edition = seed()
         val request = found(edition)
@@ -218,10 +256,8 @@ class LinkSourceTest {
         val shown = idle().listingVersion
         library.closeInBackground().join()
 
-        library.linkSource(request, null, shown, Agreement())
-
-        // Nothing is admitted once closing began, so nothing is written and nothing is said.
-        assertNull(library.state.value.activity)
+        // Nothing is admitted once closing began, and the call says so rather than waiting for a notice.
+        assertEquals(SourceLinkOutcome.NotStarted, library.linkSource(request, null, shown, Agreement()))
         assertNull(stored(edition))
     }
 
@@ -232,14 +268,14 @@ class LinkSourceTest {
         val shown = idle().listingVersion
         val gate = assertNotNull(gated)
 
-        library.linkSource(request, null, shown, Agreement())
+        val running = scope.launch { library.linkSource(request, null, shown, Agreement()) }
         withTimeout(20_000) { gate.entered.await() }
 
         assertEquals(LibraryActivity.Linking, library.state.value.activity)
         // Asked for while one runs, a link is not taken up behind it.
-        library.linkSource(request, null, shown, Agreement())
+        assertEquals(SourceLinkOutcome.NotStarted, library.linkSource(request, null, shown, Agreement()))
         gate.gate.complete(Unit)
-        withTimeout(20_000) { library.state.first { it.activity == null } }
+        running.join()
 
         assertEquals(source(), stored(edition)?.sourceId)
     }
@@ -250,7 +286,7 @@ class LinkSourceTest {
         val request = found(edition)
         val shown = idle().listingVersion
         val gate = assertNotNull(gated)
-        library.linkSource(request, null, shown, Agreement())
+        val running = scope.async { library.linkSource(request, null, shown, Agreement()) }
         withTimeout(20_000) { gate.entered.await() }
 
         val closing = library.closeInBackground()
@@ -260,8 +296,9 @@ class LinkSourceTest {
         gate.gate.complete(Unit)
         closing.join()
 
+        // Closing after the person agreed refuses the link, and says what this call did.
+        assertEquals("The library changed, so the title wasn't linked. Try again.", running.await().words)
         assertNull(stored(edition))
-        assertEquals("The library changed, so the title wasn't linked. Try again.", library.state.value.notice)
     }
 
     @Test
@@ -284,10 +321,9 @@ class LinkSourceTest {
         // Another account ends every session and every listing of this source.
         gateway.changeSecret(request.source, "another")
 
-        library.linkSource(request, null, shown, Agreement())
+        val refused = library.linkSource(request, null, shown, Agreement())
 
-        val refused = withTimeout(20_000) { library.state.first { it.notice != null } }
-        assertEquals("The source changed, so the title wasn't linked. Try again.", refused.notice)
+        assertEquals("The source changed, so the title wasn't linked. Try again.", refused.words)
         assertNull(stored(edition))
     }
 
@@ -299,10 +335,9 @@ class LinkSourceTest {
         // The source is connected again, so the listing belongs to the connection before it.
         withLibrary(databasePath) { db -> db.write { it.remote.endPermission(request.source) } }
 
-        library.linkSource(request, null, shown, Agreement())
+        val refused = library.linkSource(request, null, shown, Agreement())
 
-        val refused = withTimeout(20_000) { library.state.first { it.notice != null } }
-        assertEquals("The source changed, so the title wasn't linked. Try again.", refused.notice)
+        assertEquals("The source changed, so the title wasn't linked. Try again.", refused.words)
         assertNull(stored(edition))
     }
 
