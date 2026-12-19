@@ -1213,14 +1213,14 @@ class LibraryController internal constructor(
      */
     @OptIn(DelicateCoroutinesApi::class)
     private fun startAction(activity: LibraryActivity, action: suspend () -> String?): Job? {
-        synchronized(admission) {
+        return synchronized(admission) {
             if (restoreWritesClosed || activeRestoreWrite != null) return null
             while (true) {
                 val current = mutableState.value
                 if (!current.canStartAction) return null
                 if (mutableState.compareAndSet(current, current.copy(activity = activity, notice = null, undoableRemoval = null))) break
             }
-            running = scope.launch(start = CoroutineStart.ATOMIC) {
+            scope.launch(start = CoroutineStart.ATOMIC) {
                 var notice: String? = null
                 try {
                     serial.withLock {
@@ -1240,9 +1240,8 @@ class LibraryController internal constructor(
                         mutableState.update { it.copy(activity = null, question = null, notice = listOfNotNull(notice, it.notice).joinToString(" ").ifEmpty { null }) }
                     }
                 }
-            }
+            }.also { running = it }
         }
-        return running
     }
 
     /**
