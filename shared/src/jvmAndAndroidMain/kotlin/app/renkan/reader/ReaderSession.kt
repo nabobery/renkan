@@ -304,11 +304,12 @@ class ReaderSession internal constructor(
             val layout = layout() ?: return 0f
             val to = (scroll + delta).coerceIn(0.0, layout.maxScroll)
             val by = to - scroll
-            val atEnd = to >= layout.maxScroll - EDGE
+            val endThreshold = layout.maxScroll - EDGE
+            val atEnd = to >= endThreshold
             val arriving = delta > 0 && atEnd && !arrived
-            // A jump to the end of the column is no arrival of the person's: a forward scroll that moves
-            // nothing there only ends it, and the next one arrives.
-            if (arriving && by == 0.0 && jumpedToClaim) {
+            // A jump within EDGE of maxScroll already shows the end. The first forward scroll
+            // only ends the jump, and the next one counts as reaching the end.
+            if (arriving && jumpedToClaim && scroll >= endThreshold) {
                 withdrawClaimedPlace()
                 return 0f
             }

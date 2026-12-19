@@ -580,6 +580,34 @@ class ClaimedPlaceSessionTest {
     }
 
     @Test
+    fun aJumpWithinAFractionOfTheEndNeedsTwoForwardScrollsToArrive() = runBlocking {
+        val pages = listOf(500, 501, 500).mapIndexed { index, height ->
+            page(index).copy(size = PageSize(500, height, 1000))
+        }
+        val saves = Saves()
+        val session = session(pages = pages, claimedPlace = ClaimedPlace(revisionId, 3, 1), saves = saves)
+        try {
+            session.setViewport(100, 200)
+            session.showing { it.claimedPage == 2 }
+            session.goToClaimedPlace()
+            session.showing { it.numbers == listOf(2, 3) && it.pages.first().top == 0f }
+            session.onShowDrawn()
+
+            assertEquals(0f, session.scrollBy(40f))
+            session.settle()
+            assertTrue(!session.drawFramesUntil(1_500) { saves.attempts.get() > 0 }, "The first scroll saved a place or completed the chapter.")
+
+            assertEquals(0.2f, session.scrollBy(40f), 0.0001f)
+            assertTrue(session.drawFramesUntil(20_000) { saves.completions > 0 }, "The second scroll did not complete the chapter.")
+            val anchor = saves.updates.first { it.completed }.position.anchor
+            assertEquals(PageId("p1"), anchor.pageId)
+            assertEquals(0.2 / 100.2, anchor.offset, 1e-9)
+        } finally {
+            session.close()
+        }
+    }
+
+    @Test
     fun aSourceChapterOffersNoReadMarkAfterTheFirstForwardScrollAtTheEndAfterTheJump() = runBlocking {
         // A page that cannot be shown keeps the chapter from completing, so only an arrival offers the read mark.
         val saves = Saves()
