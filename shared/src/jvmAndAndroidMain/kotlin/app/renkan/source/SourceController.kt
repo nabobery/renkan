@@ -644,6 +644,8 @@ class SourceController(
             // Found with this source as it answers now, so any change of it ends the visit.
             noteVisit(source)
             mutableState.update { it.copy(link = pending) }
+            // No offer shows until this one is counted, so nothing confirms another edition's numbers.
+            showTitle { it.copy(link = null, linkRefusal = null) }
         }
         val offer = offerFor(pending, source, listed)
         synchronized(lock) {

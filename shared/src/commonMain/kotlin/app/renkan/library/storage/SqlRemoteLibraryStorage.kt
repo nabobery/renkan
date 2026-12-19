@@ -183,7 +183,7 @@ internal open class SqlRemoteLibraryReader(private val connection: SQLiteConnect
         if (ownedBy(source, snapshot.seriesKey, except = editionId)) return SourceLinkOffer.Refused(SourceLinkRefusal.KeptSeparately)
         val keys = imports.chapters(editionId).map { it.facts.key }
         if (keys.isNotEmpty() && snapshot.chapters.none { it.key in keys }) return SourceLinkOffer.Refused(SourceLinkRefusal.NoChapterInCommon)
-        return SourceLinkOffer.Offer(sourceLinkCounts(keys, listing))
+        return SourceLinkOffer.Offer(sourceLinkCounts(keys, snapshot))
     }
 
     /**
