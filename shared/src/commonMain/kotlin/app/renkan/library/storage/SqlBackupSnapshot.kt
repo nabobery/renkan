@@ -53,6 +53,9 @@ private fun BackupTable.query(selection: BackupSelection): String {
     val bytes = columns.indices.filter { columns[it].type == BackupType.Text }
         .joinToString(" + ") { "ifnull(octet_length(${expressions[it]}), 0)" }
     val ordered = when {
+        this == BackupTable.Series ->
+            "LEFT JOIN (SELECT source_id, min(rowid) AS origin FROM series WHERE source_id IS NOT NULL GROUP BY source_id) o " +
+                "ON o.source_id = r.source_id ORDER BY r.rowid"
         this == BackupTable.ImportedSource && !selection.searches ->
             "WHERE EXISTS (SELECT 1 FROM imported_edition e WHERE e.collection_id = r.collection_id AND e.source_key = r.source_key) ORDER BY r.rowid"
         this == BackupTable.Receipt -> "LEFT JOIN import_commit c ON c.attempt_id = r.attempt_id ORDER BY c.sequence"
@@ -62,7 +65,7 @@ private fun BackupTable.query(selection: BackupSelection): String {
 }
 
 private fun BackupTable.originExpression() = when (this) {
-    BackupTable.Series -> "(SELECT min(s.rowid) FROM series s WHERE s.source_id = r.source_id)"
+    BackupTable.Series -> "o.origin"
     BackupTable.RemoteEdition, BackupTable.Search -> "(SELECT s.rowid FROM source_instance s WHERE s.id = r.source_instance_id)"
     BackupTable.ImportedSource -> "r.rowid"
     BackupTable.ImportedEdition, BackupTable.ImportedSearch ->

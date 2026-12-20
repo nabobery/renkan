@@ -24,12 +24,26 @@ class RenkanCompatibilityTest {
     }
 
     @Test
-    fun validDigestDoesNotExcuseAnUnknownKindBadUtf8OrInvalidNullMarker() {
-        for (index in listOf(37, 51, 54)) {
+    fun validDigestDoesNotExcuseAnUnknownKindOrBadUtf8() {
+        for (index in listOf(37, 51)) {
             val bytes = v1.copyOf()
             bytes[index] = -1
             MessageDigest.getInstance("SHA-256").digest(bytes.copyOf(55)).copyInto(bytes, bytes.size - 32)
             assertFailsWith<InvalidCopy> { format.read(ByteInput(bytes)) }
         }
+    }
+
+    @Test
+    fun rejectsAnInvalidPresenceMarkerWithTheOriginPayloadIntact() {
+        val series = seriesRow.copy(values = listOf("s", "本", 7L))
+        val copy = RenkanCopy(manual, listOf(series))
+        val bytes = format.bytesOf(copy)
+        assertEquals(copy, format.read(ByteInput(bytes)))
+        val marker = 54
+        assertEquals(1, bytes[marker].toInt())
+        bytes[marker] = -1
+        val end = marker + 1 + Long.SIZE_BYTES
+        MessageDigest.getInstance("SHA-256").digest(bytes.copyOf(end)).copyInto(bytes, bytes.size - 32)
+        assertFailsWith<InvalidCopy> { format.read(ByteInput(bytes)) }
     }
 }

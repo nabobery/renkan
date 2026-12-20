@@ -143,6 +143,40 @@ class BackupSnapshotTest {
     }
 
     @Test
+    fun seriesOriginsUseTheFirstRowPerSourceWithoutACorrelatedLookup() = libraryTest { path ->
+        withLibrary(path) {}
+        rawExecute(
+            path,
+            """
+            INSERT INTO series (rowid, id, title, source_id, source_series_key) VALUES
+                (7, 'a', 'Title', 'first', 'z'),
+                (9, 'b', 'Title', NULL, NULL),
+                (12, 'c', 'Title', 'second', 'z'),
+                (21, 'd', 'Title', 'first', 'a'),
+                (28, 'e', 'Title', 'second', 'a')
+            """.trimIndent(),
+        )
+        withRawConnection(path) { connection ->
+            val plan = mutableListOf<String>()
+            val traced = object : SQLiteConnection by connection {
+                override fun prepare(sql: String): SQLiteStatement {
+                    if ("FROM series r " in sql) {
+                        connection.prepare("EXPLAIN QUERY PLAN $sql").use { row ->
+                            while (row.step()) plan.add(row.getText(3))
+                        }
+                    }
+                    return connection.prepare(sql)
+                }
+            }
+            val series = traced.backupRows(limits, BackupSelection()) {}.from("series")
+            assertEquals(listOf("a", "b", "c", "d", "e"), series.map { it["id"] })
+            assertEquals(listOf(7L, null, 12L, 7L, 12L), series.map { it["origin"] })
+            assertTrue(plan.isNotEmpty())
+            assertFalse(plan.any { "CORRELATED" in it }, plan.joinToString())
+        }
+    }
+
+    @Test
     fun equalReadingTimesKeepTheirInsertionOrder() = libraryTest { path ->
         withLibrary(path) {}
         rawExecute(
