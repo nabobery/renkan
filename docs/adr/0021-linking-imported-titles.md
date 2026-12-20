@@ -99,7 +99,7 @@ Renkan keeps a source's editions apart by instance and keys (ADR 0011), and an i
 - Whether a title came from a backup decides what an outdated listing withholds, not whether it has pages. Every imported title and its history stay hidden then, linked or not.
 - A title that is shown only while it is open gives no permission to change it. A title outside the library in a hidden category can be changed from Outside the library only while that category is revealed there, and the write checks this again.
 - A title linked to a source shows that source's name. The rules of ADR 0020 for imported source names stay.
-- Refusals use fixed words: the library changed, the title is kept separately, no chapter matches, or the title can't be linked. None names a title, key or address.
+- Refusals use fixed words: the library changed, the source changed, the title is kept separately, no chapter matches, or the title can't be linked. None names a title, key or address.
 
 **Writing and closing**
 
@@ -118,7 +118,7 @@ Renkan keeps a source's editions apart by instance and keys (ADR 0011), and an i
 
 People can read imported titles from files or a source they set up, and keep the other app's claims, bookmarks and history on the same chapters.
 
-Storage can link a source. The apps don't yet offer that link, ask about matching titles while browsing a source or offer to go near the page where the other app stopped.
+On Android, eligible titles offer **Link to its source** in the **More actions** menu or in their details under **Outside the library**. When a title in a source matches an imported title, Renkan offers to link them. **Read** and **Add** ask about the link first. The reader can offer to go near the page where the other app stopped, as **Reading** describes.
 
 When the other app used another spelling of a server address, no chapter matches and the title can't be linked to that source. Renkan doesn't guess. Real backups will show how often this happens.
 

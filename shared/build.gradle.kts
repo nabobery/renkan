@@ -1,3 +1,4 @@
+import com.android.build.api.variant.KotlinMultiplatformAndroidComponentsExtension
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeSimulatorTest
 
@@ -7,6 +8,17 @@ plugins {
     alias(libs.plugins.android.lint)
     alias(libs.plugins.compose.multiplatform)
     alias(libs.plugins.compose.compiler)
+}
+
+val capacityNormalHeap = providers.gradleProperty("renkan.capacityNormalHeap").orNull?.toBooleanStrict() ?: false
+
+extensions.configure<KotlinMultiplatformAndroidComponentsExtension> {
+    onVariants { variant ->
+        variant.deviceTests.values.forEach { test ->
+            if (capacityNormalHeap) test.applicationId.set("app.renkan.shared.capacity")
+            test.manifestPlaceholders.put("testLargeHeap", (!capacityNormalHeap).toString())
+        }
+    }
 }
 
 kotlin {
@@ -80,6 +92,9 @@ kotlin {
             implementation(libs.androidx.sqlite)
             implementation(libs.androidx.sqlite.bundled)
             implementation(libs.kotlinx.coroutines.core)
+        }
+        jvmMain.dependencies {
+            implementation(libs.jna)
         }
         androidMain.dependencies {
             implementation(libs.androidx.webkit)

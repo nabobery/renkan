@@ -2,7 +2,9 @@ package app.renkan.source
 
 import app.renkan.activation.ActivePackages
 import app.renkan.activation.Sha256
+import app.renkan.library.Agreement
 import app.renkan.library.RemoteChapters
+import app.renkan.library.RemoteLinks
 import app.renkan.library.index.ChapterChangedException
 import app.renkan.library.index.ChapterIndexLimits
 import app.renkan.library.index.ChapterPages
@@ -12,6 +14,7 @@ import app.renkan.library.index.PageSink
 import app.renkan.library.index.RemotePageImage
 import app.renkan.library.index.RemotePageSource
 import app.renkan.library.index.RemotePages
+import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.LibraryDatabase
@@ -21,11 +24,14 @@ import app.renkan.library.storage.LibraryWriter
 import app.renkan.library.storage.ManifestRevisionId
 import app.renkan.library.storage.PageReference
 import app.renkan.library.storage.PageSize
+import app.renkan.library.storage.ReconnectionResult
 import app.renkan.library.storage.RemoteAddOutcome
 import app.renkan.library.storage.RemoteAddResult
 import app.renkan.library.storage.RemoteChapterListing
 import app.renkan.library.storage.RemoteEditionListing
 import app.renkan.library.storage.SiteOrigin
+import app.renkan.library.storage.SourceLinkRequest
+import app.renkan.library.storage.SourceLinkSourceChangedException
 import app.renkan.library.storage.SourceInstance
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceTicket
@@ -49,7 +55,15 @@ import kotlinx.coroutines.withContext
  * A title's chapters as [ticket]'s source listed them, ready to be stored while that permission lasts
  * and the source keeps its [account].
  */
-class TitleListing internal constructor(val ticket: SourceTicket, val listing: RemoteEditionListing, internal val account: Int, val details: TitleDetails = TitleDetails(), val inLibrary: Boolean = false)
+class TitleListing internal constructor(
+    val ticket: SourceTicket,
+    val listing: RemoteEditionListing,
+    internal val account: Int,
+    val details: TitleDetails = TitleDetails(),
+    val inLibrary: Boolean = false,
+    /** The sites the source was allowed to use when it was asked, which a link checks again. */
+    val sites: Set<SiteOrigin> = emptySet(),
+)
 
 /** The library has another edition titled [title], which may be the same one from elsewhere. */
 class SameTitleException(val title: String) : Exception("The library has another edition with this title.")
@@ -70,7 +84,7 @@ class SourceGateway(
     private val packages: () -> ActivePackages,
     private val secrets: SourceSecrets,
     private val limits: ChapterIndexLimits = ChapterIndexLimits(),
-) : RemoteChapters {
+) : RemoteChapters, RemoteLinks {
     /**
      * Held while a source gets another account, until the one before can answer nothing more, and while
      * storing what an account sent. So that is stored before such a change begins, or not at all.
@@ -82,6 +96,7 @@ class SourceGateway(
 
     private val siteSessions = SiteSessions(secrets)
     private val mutableRefusals = MutableStateFlow(0L)
+    private val mutableAccounts = MutableStateFlow(0L)
     private val mutableEndedSignIns = MutableStateFlow(0L)
 
     /** What became of each website source's requests, also of those before it last started. */
@@ -133,7 +148,51 @@ class SourceGateway(
 
     /** The chapters of [title]. Stores nothing. */
     suspend fun chapters(source: SourceInstanceId, title: ListedTitle, connection: Long? = null): TitleListing = listing(source, title, permission = null, connection).let { found ->
-        TitleListing(found.ticket, found.listing, found.account, found.details, load { it.remote.isInLibrary(source, found.listing.seriesKey, found.listing.editionKey) })
+        TitleListing(
+            found.ticket, found.listing, found.account, found.details,
+            load { it.remote.isInLibrary(source, found.listing.seriesKey, found.listing.editionKey) },
+            sites(source),
+        )
+    }
+
+    internal suspend fun reviewReconnection(
+        title: TitleListing,
+        edition: EditionId,
+        keys: Map<ChapterId, String>,
+        agreement: Agreement,
+        hiddenCategory: CategoryId? = null,
+    ): Reconnection = accounts.withLock {
+        requireAccount(title.ticket.sourceId, title.account)
+        val library = database()
+        val match = permitted {
+            library.reviewReconnection(edition, title.ticket, title.listing, keys, agreement, hiddenCategory, title.sites)
+        }
+        Reconnection(agreement) {
+            accounts.withLock {
+                requireAccount(title.ticket.sourceId, title.account)
+                permitted { database().confirmReconnection(match) }
+            }
+        }
+    }
+
+    /**
+     * Runs [write] in one library write, under the account and the sites [link] was found with, so a
+     * link stores nothing once the source got another account or lost a site it used meanwhile.
+     */
+    override suspend fun <T> linkFrom(link: SourceLinkRequest, write: (LibraryWriter) -> T): T = accounts.withLock {
+        if (accountOf(link.source) != link.account) throw SourceLinkSourceChangedException()
+        database().write { writer ->
+            // The source itself, before the title: one connected again, turned off or given another
+            // extension meanwhile is not the one the person found the title with.
+            val current = try {
+                writer.remote.sourceTicket(link.source)
+            } catch (_: LibraryStaleStateException) {
+                throw SourceLinkSourceChangedException()
+            }
+            if (current != link.ticket) throw SourceLinkSourceChangedException()
+            if (!writer.remote.siteOrigins(link.source).containsAll(link.sites)) throw SourceLinkSourceChangedException()
+            write(writer)
+        }
     }
 
     /**
@@ -220,6 +279,7 @@ class SourceGateway(
      */
     private suspend fun changingAccount(source: SourceInstanceId, change: suspend () -> Unit) = accounts.withLock {
         accountChanges[source] = accountOf(source) + 1
+        mutableAccounts.update { it + 1 }
         try {
             change()
         } finally {
@@ -232,6 +292,9 @@ class SourceGateway(
 
     /** Counts the requests for sites the person did not allow, so [asked] may have changed when it does. */
     val refusals: StateFlow<Long> = mutableRefusals.asStateFlow()
+
+    /** Counts the sources that got another account, so what was found under the one before is not used. */
+    val accountsChanged: StateFlow<Long> = mutableAccounts.asStateFlow()
 
     /** Counts the sign-ins that an answer of their site ended. */
     val endedSignIns: StateFlow<Long> = mutableEndedSignIns.asStateFlow()
@@ -535,4 +598,9 @@ class SourceGateway(
             else -> toString()
         }
     }
+}
+
+internal class Reconnection(private val agreement: Agreement, private val connect: suspend () -> ReconnectionResult) {
+    fun cancel() = agreement.end()
+    suspend fun confirm() = connect()
 }

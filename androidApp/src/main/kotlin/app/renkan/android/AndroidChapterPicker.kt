@@ -78,6 +78,11 @@ class AndroidChapterPicker(private val resolver: ContentResolver, private val do
     fun backupsFrom(activity: ComponentActivity): RestorePicker =
         ownerOf(activity).backupFiles(Dispatchers.Main.immediate, Uri::getScheme) { PickedUri(resolver, it) }
 
+    /** The choice stays temporary until a schedule is confirmed. */
+    internal suspend fun pickBackupTree(): String? = launch(Launcher.Folder)
+        ?.takeIf { it.scheme == ContentResolver.SCHEME_CONTENT && DocumentsContract.isTreeUri(it) }
+        ?.toString()
+
     override suspend fun pickArchive(): LocalDocument? = pick(isTree = false)
 
     override suspend fun pickFolder(): LocalDocument? = pick(isTree = true)

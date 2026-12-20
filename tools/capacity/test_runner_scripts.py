@@ -15,6 +15,68 @@ def shell_function(script, name):
 
 
 class RunnerScriptsTest(unittest.TestCase):
+    def emulator_target(self, devices, package="app.renkan.shared.test", selected="", aapt_status=0):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            adb = root / "platform-tools" / "adb"
+            adb.parent.mkdir()
+            adb.write_text("""#!/bin/sh
+if [ "$1" = devices ]; then
+    printf '%s\\n' "$DEVICES"
+else
+    printf '%s %s\\n' "$ANDROID_SERIAL" "$*" >> "$OUT/calls"
+fi
+""")
+            adb.chmod(0o755)
+            aapt = root / "build-tools" / "36.0.0" / "aapt"
+            aapt.parent.mkdir(parents=True)
+            aapt.write_text("""#!/bin/sh
+printf "package: name='%s' versionCode='1'\\n" "$APK_PACKAGE"
+exit "$AAPT_STATUS"
+""")
+            aapt.chmod(0o755)
+            (root / "calls").touch()
+            result = subprocess.run(
+                ["sh", str(HERE / "run-emulator.sh")], capture_output=True, text=True,
+                env=dict(os.environ, ANDROID_HOME=directory, ANDROID_SERIAL=selected, APK=str(adb), APK_PACKAGE=package,
+                         AAPT_STATUS=str(aapt_status), DEVICES=devices, OUT=directory, HEAPS="128", RUNS="0"),
+            )
+            return result, (root / "calls").read_text().splitlines()
+
+    def test_emulator_runner_does_not_use_an_attached_phone(self):
+        result, calls = self.emulator_target("phone\tdevice")
+        self.assertEqual([], calls)
+        self.assertNotEqual(0, result.returncode)
+
+    def test_emulator_runner_refuses_a_normal_heap_apk_even_with_an_emulator(self):
+        result, calls = self.emulator_target("emulator-5554\tdevice", package="app.renkan.shared.capacity")
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual([], calls)
+
+    def test_emulator_runner_rejects_partial_badging_output(self):
+        result, calls = self.emulator_target("emulator-5554\tdevice", aapt_status=1)
+        self.assertNotEqual(0, result.returncode)
+        self.assertEqual([], calls)
+
+    def test_a_serial_selects_one_of_two_emulators(self):
+        result, calls = self.emulator_target("emulator-5554\tdevice\nemulator-5556\tdevice", selected="emulator-5556")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertTrue(any(" install " in call for call in calls))
+        self.assertTrue(all(call.startswith("emulator-5556 ") for call in calls), calls)
+
+    def test_emulator_runner_refuses_an_ambiguous_or_conflicting_target(self):
+        for devices, selected in (("emulator-5554\tdevice\nemulator-5556\tdevice", ""),
+                                  ("phone\tdevice\nemulator-5554\tdevice", "phone")):
+            result, calls = self.emulator_target(devices, selected=selected)
+            self.assertNotEqual(0, result.returncode)
+            self.assertEqual([], calls)
+
+    def test_emulator_runner_pins_all_device_commands_to_the_selected_emulator(self):
+        result, calls = self.emulator_target("phone\tdevice\nemulator-5554\tdevice")
+        self.assertEqual(0, result.returncode, result.stderr)
+        self.assertTrue(any(" install " in call for call in calls))
+        self.assertTrue(all(call.startswith("emulator-5554 ") for call in calls), calls)
+
     def test_desktop_heaps_normalize_whitespace(self):
         script = (HERE / "run-desktop.sh").read_text()
         line = next(line for line in script.splitlines() if line.startswith("heaps="))
