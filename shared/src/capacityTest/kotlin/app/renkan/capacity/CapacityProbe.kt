@@ -40,6 +40,9 @@ class Ballast(bytes: Long) {
     var bytes: Long = 0
         private set
 
+    @get:Synchronized
+    internal val heldBytes: Long get() = blocks.size * BLOCK_BYTES
+
     init {
         var taken = 0L
         while (taken + BLOCK_BYTES <= bytes) {

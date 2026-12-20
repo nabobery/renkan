@@ -20,6 +20,7 @@ import app.renkan.library.access.PathDocuments
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.io.path.createDirectories
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -397,15 +398,17 @@ class CapacityHarnessTest {
 
     @Test
     fun aBackgroundMergeComparisonReportsOutOfMemoryBeforeTheRunLimit() = runBlocking {
-        val cfg = config(Scenario.Merge, directory("comparison-oom").resolve("library.db")) { phase ->
+        val cfg = config(Scenario.Merge, directory("comparison-oom").resolve("library.db"), heapClassMiB = heapMiB - 1) { phase ->
             if (phase == MergePhase.Compare) throw OutOfMemoryError("scripted allocation failure")
             null
         }
+        val heldAtFailure = AtomicLong(-1)
         val result = withTimeout(cfg.timeoutMillis / 4) {
-            runCapacity(cfg, DesktopProbe(), documents, localChapters)
+            runCapacity(cfg, DesktopProbe(), documents, localChapters, onWorkerOutOfMemory = heldAtFailure::set)
         }
         assertTrue(result.mergeUsage.any { it.phase == MergePhase.Compare.name })
-        assertEquals(0L, result.ballastBytes)
+        assertEquals(MIB_BYTES, result.ballastBytes)
+        assertEquals(0L, heldAtFailure.get(), "the worker still held ballast when it reported the failure")
         assertEquals(CapacityResult.OUTCOME_OUT_OF_MEMORY, result.outcome, result.reason)
         assertFalse(result.passed)
         assertFalse(Files.exists(cfg.workDir), "the failed run left its working directory behind")

@@ -144,6 +144,7 @@ internal suspend fun runCapacity(
     documents: LocalDocuments,
     localChapters: LocalChapterFolder = LocalChapterFolder { null },
     pick: BackupPicker = BackupPicker(::filePick),
+    onWorkerOutOfMemory: ((heldBallastBytes: Long) -> Unit)? = null,
 ): CapacityResult {
     val report = CapacityReport(config, probe)
     val staging = config.workDir.resolve(STAGING)
@@ -164,7 +165,10 @@ internal suspend fun runCapacity(
         withTimeout(config.timeoutMillis + BACKSTOP_MILLIS) {
             val workerFailure = Job(coroutineContext.job)
             val handler = CoroutineExceptionHandler { _, cause ->
-                if (cause is OutOfMemoryError) ballast.drop()
+                if (cause is OutOfMemoryError) {
+                    ballast.drop()
+                    onWorkerOutOfMemory?.invoke(ballast.heldBytes)
+                }
                 workerFailure.completeExceptionally(cause)
             }
             val workers = CoroutineScope(SupervisorJob() + Dispatchers.Default + handler)
