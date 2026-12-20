@@ -2,6 +2,7 @@ package app.renkan.backup
 
 import app.renkan.reader.ResourceBudget
 import java.io.IOException
+import java.nio.file.DirectoryNotEmptyException
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.listDirectoryEntries
@@ -12,8 +13,10 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.test.fail
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancelAndJoin
@@ -181,6 +184,37 @@ class AidokuBackupEncoderTest {
         }
         val collision = chapter.copy(history = AidokuExportHistory(-62_135_769_600_000L, -1, 0, false))
         refused(export.copy(books = listOf(book.copy(chapters = listOf(collision)))))
+    }
+
+    @Test
+    fun deletionFailureIsSuppressedOnFailureAndCancellation() = decoding {
+        for (primary in listOf(IOException("handoff"), CancellationException("cancelled"))) {
+            val thrown = assertFailsWith<Exception> { stageWithBlockedDeletion { throw primary } }
+            assertEquals(primary::class, thrown::class)
+            assertSame(primary, thrown.cause ?: thrown)
+            assertIs<DirectoryNotEmptyException>(primary.suppressedExceptions.single())
+        }
+    }
+
+    @Test
+    fun deletionFailurePropagatesAfterSuccessfulHandoff() = decoding {
+        assertFailsWith<DirectoryNotEmptyException> { stageWithBlockedDeletion {} }
+    }
+
+    private suspend fun stageWithBlockedDeletion(handoff: () -> Unit) {
+        var marker: Path? = null
+        try {
+            encoder.stage(export) { path, _ ->
+                Files.delete(path)
+                marker = Files.createFile(Files.createDirectory(path).resolve("marker"))
+                handoff()
+            }
+        } finally {
+            marker?.let {
+                Files.delete(it)
+                Files.delete(it.parent)
+            }
+        }
     }
 
     @Test

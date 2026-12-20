@@ -1,5 +1,6 @@
 package app.renkan.backup
 
+import app.renkan.library.access.StagedFile
 import app.renkan.reader.ResourceBudget
 import java.io.OutputStream
 import java.io.Writer
@@ -59,7 +60,7 @@ internal class AidokuBackupEncoder(private val directory: Path, private val memo
         val reservation = memory.reserve(memory.capacity)
         try {
             val path = Files.createTempFile(directory, "renkan-", ".aib")
-            try {
+            StagedFile(path).use {
                 Files.newOutputStream(path).use { stream ->
                     val bounded = BoundedOutput(stream, minOf(limits.maxCompressedBytes, limits.maxInflatedBytes, Int.MAX_VALUE.toLong()))
                     bounded.bufferedWriter().use { AidokuJson(it, limits, coroutineContext).write(export) }
@@ -75,8 +76,6 @@ internal class AidokuBackupEncoder(private val directory: Path, private val memo
                     require(sources.getOrPut(JavaCanonicalText.nfc(source)) { source } == source)
                 }
                 use(path, Files.size(path))
-            } finally {
-                Files.deleteIfExists(path)
             }
         } finally {
             reservation.release()
