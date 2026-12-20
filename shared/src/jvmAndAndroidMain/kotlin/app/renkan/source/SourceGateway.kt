@@ -24,6 +24,7 @@ import app.renkan.library.storage.LibraryWriter
 import app.renkan.library.storage.ManifestRevisionId
 import app.renkan.library.storage.PageReference
 import app.renkan.library.storage.PageSize
+import app.renkan.library.storage.ReconnectionResult
 import app.renkan.library.storage.RemoteAddOutcome
 import app.renkan.library.storage.RemoteAddResult
 import app.renkan.library.storage.RemoteChapterListing
@@ -599,7 +600,7 @@ class SourceGateway(
     }
 }
 
-internal class Reconnection(private val agreement: Agreement, private val connect: suspend () -> Unit) {
+internal class Reconnection(private val agreement: Agreement, private val connect: suspend () -> ReconnectionResult) {
     fun cancel() = agreement.end()
     suspend fun confirm() = connect()
 }

@@ -15,6 +15,7 @@ import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.ManifestRevision
+import app.renkan.library.storage.ReconnectionResult
 import app.renkan.library.storage.RecoveryAttempt
 import app.renkan.library.storage.RecoveryResult
 import app.renkan.library.storage.RemoteAddOutcome
@@ -120,6 +121,9 @@ class SourceGatewayTest {
         assertEquals(RecoveryResult.Applied, db.recover(attempt, RenkanCopy(manual, rows), limits, ImportFixture.at))
         val chapter = db.read { it.chapters(edition).single().id }
         assertTrue(runner.started.isEmpty())
+        val requests = AtomicInteger()
+        val chapters = server.chapters
+        server.chapters = { requests.incrementAndGet(); chapters(it) }
         val found = gateway.chapters(source, title)
         val chosen = mapOf(chapter to "/b/2")
         val stale = gateway.reviewReconnection(found, edition, chosen, Agreement())
@@ -127,12 +131,18 @@ class SourceGatewayTest {
         assertProblem(SourceProblem.Unavailable) { stale.confirm() }
         assertNull(db.read { it.remote.remoteEdition(edition) })
         val current = gateway.chapters(source, title)
+        val confirmedRequests = requests.get()
+        assertEquals(2, confirmedRequests)
         val cancelled = gateway.reviewReconnection(current, edition, chosen, Agreement())
         cancelled.cancel()
         assertProblem(SourceProblem.Unavailable) { cancelled.confirm() }
         assertNull(db.read { it.remote.remoteEdition(edition) })
-        gateway.reviewReconnection(current, edition, chosen, Agreement()).confirm()
+        val confirmed = gateway.reviewReconnection(current, edition, chosen, Agreement())
+        assertEquals(ReconnectionResult.Reconnected, confirmed.confirm())
+        assertEquals(ReconnectionResult.AlreadyReconnected, confirmed.confirm())
+        assertEquals(confirmedRequests, requests.get())
         assertEquals(chapter, gateway.keepForReading(current, "/b/2"))
+        assertEquals(confirmedRequests, requests.get())
         assertEquals(edition, db.read { it.remote.remoteEditionOf(chapter) })
         assertEquals(listOf(chapter), db.read { it.chapters(edition).map { chapter -> chapter.id } })
         assertEquals(0, listings.get())
@@ -140,6 +150,7 @@ class SourceGatewayTest {
         val pages = server.pages
         server.pages = { asked.complete(it); pages(it) }
         gateway.open(chapter, replacing = null).close()
+        assertEquals(confirmedRequests, requests.get())
         assertEquals(ListedChapter("/b/2", "", 2.5f, listOf("Group, Inc", "Other")), asked.await())
     }
 

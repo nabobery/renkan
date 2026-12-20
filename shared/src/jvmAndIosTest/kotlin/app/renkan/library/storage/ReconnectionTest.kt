@@ -107,8 +107,15 @@ class ReconnectionTest {
             keys.clear()
             assertEquals(before, stored(path))
             val rows = db.backupSnapshot(limits, selection)
-            db.confirmReconnection(chosen)
-            assertFailsWith<LibraryStaleStateException> { db.confirmReconnection(chosen) }
+            val different = db.reviewReconnection(seed.edition, seed.source, listing, seed.match.mapValues { (_, key) ->
+                if (key == "/new/a") "/new/b" else "/new/a"
+            }, Agreement())
+            assertEquals(ReconnectionResult.Reconnected, db.confirmReconnection(chosen))
+            val connected = stored(path)
+            assertEquals(ReconnectionResult.AlreadyReconnected, db.confirmReconnection(chosen))
+            assertFailsWith<LibraryStaleStateException> { db.confirmReconnection(different) }
+            assertFailsWith<LibraryStaleStateException> { db.confirmReconnection(abandoned) }
+            assertEquals(connected, stored(path))
             rows
         }
         withLibrary(path) { db ->
@@ -352,6 +359,92 @@ class ReconnectionTest {
             assertFailsWith<CancellationException> { withContext(job) { db.confirmReconnection(match) } }
             assertTrue(job.isCancelled)
             assertEquals(before, stored(path))
+        }
+    }
+
+    @Test
+    fun cancellationAtCommitStillReportsTheStoredMatch() = libraryTest { path ->
+        val seed = recover(path)
+        val job = Job()
+        val agreement = Agreement()
+        val driver = CommitDriver()
+        LibraryDatabase.open(path, driver).useThenClose { db ->
+            val match = db.reviewReconnection(seed.edition, seed.source, listing, seed.match, agreement)
+            driver.atCommit = {
+                job.cancel()
+                agreement.end()
+            }
+            var returned: ReconnectionResult? = null
+            try {
+                withContext(job) {
+                    returned = db.confirmReconnection(match)
+                }
+            } catch (cancelled: CancellationException) {
+                assertTrue(job.isCancelled)
+            }
+            assertTrue(job.isCancelled)
+            assertFalse(agreement.active)
+            assertEquals(seed.match, db.read { it.remote.remoteChapters(seed.edition).associate { c -> c.chapterId to c.key } })
+            assertEquals(ReconnectionResult.Reconnected, returned)
+            assertEquals(ReconnectionResult.AlreadyReconnected, db.confirmReconnection(match))
+        }
+    }
+
+    @Test
+    fun aLostCommitAnswerIsReadBackWithoutRepeatingTheTransfer() = libraryTest { path ->
+        val seed = recover(path)
+        val driver = CommitDriver()
+        LibraryDatabase.open(path, driver).useThenClose { db ->
+            val match = db.reviewReconnection(seed.edition, seed.source, listing, seed.match, Agreement())
+            driver.afterCommit = { error("Lost answer") }
+            assertEquals(ReconnectionResult.Reconnected, db.confirmReconnection(match))
+            assertNull(driver.afterCommit)
+            assertEquals(seed.match, db.read { it.remote.remoteChapters(seed.edition).associate { c -> c.chapterId to c.key } })
+        }
+    }
+
+    @Test
+    fun aFailedReadBackLeavesOnlyTheOutcomeToCheck() = libraryTest { path ->
+        val seed = recover(path)
+        val driver = CommitDriver()
+        LibraryDatabase.open(path, driver).useThenClose { db ->
+            val match = db.reviewReconnection(seed.edition, seed.source, listing, seed.match, Agreement())
+            driver.writes = 0
+            driver.afterCommit = { driver.failNextRead = true }
+            assertEquals(ReconnectionResult.Unknown, db.confirmReconnection(match))
+            assertEquals(ReconnectionResult.AlreadyReconnected, db.confirmReconnection(match))
+            assertEquals(1, driver.writes)
+            assertEquals(seed.match, db.read { it.remote.remoteChapters(seed.edition).associate { c -> c.chapterId to c.key } })
+        }
+    }
+
+    private class CommitDriver : SQLiteDriver {
+        var writes = 0
+        var failNextRead = false
+        var atCommit: (() -> Unit)? = null
+        var afterCommit: (() -> Unit)? = null
+
+        override fun open(fileName: String): SQLiteConnection {
+            val connection = BundledSQLiteDriver().open(fileName)
+            return object : SQLiteConnection by connection {
+                override fun prepare(sql: String): SQLiteStatement {
+                    if (sql == "BEGIN IMMEDIATE") writes++
+                    if (sql == "BEGIN DEFERRED" && failNextRead) {
+                        failNextRead = false
+                        error("Read unavailable")
+                    }
+                    val statement = connection.prepare(sql)
+                    if (sql != "COMMIT") return statement
+                    return object : SQLiteStatement by statement {
+                        override fun step(): Boolean {
+                            atCommit?.also { atCommit = null }?.invoke()
+                            val result = statement.step()
+                            afterCommit?.also { afterCommit = null }?.invoke()
+                            return result
+                        }
+                    }
+                }
+            }
         }
     }
 

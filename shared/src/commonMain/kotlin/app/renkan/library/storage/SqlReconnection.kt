@@ -3,6 +3,8 @@ package app.renkan.library.storage
 import androidx.sqlite.SQLiteConnection
 import app.renkan.library.Agreement
 
+internal enum class ReconnectionResult { Reconnected, AlreadyReconnected, Unknown }
+
 /** Only an explicit pairing of every formerly remote chapter can give the edition live keys. */
 internal class ReviewedReconnection private constructor(
     private val database: SQLiteConnection,
@@ -54,8 +56,26 @@ internal class ReviewedReconnection private constructor(
         }
     }
 
-    fun confirm(connection: SQLiteConnection, remote: SqlRemoteLibraryWriter, ensureActive: () -> Unit) {
+    private var submitted = false
+
+    fun submittedTo(connection: SQLiteConnection): Boolean {
         requireMatch(connection === database)
+        return submitted
+    }
+
+    fun stored(remote: RemoteLibraryReader): Boolean {
+        val live = remote.remoteEdition(edition) ?: return false
+        if (live.sourceId != source || live.seriesKey != listing.seriesKey || live.editionKey != listing.editionKey) return false
+        database.prepare("SELECT origin FROM reconnected_edition WHERE edition_id = ?").use {
+            it.bindText(1, id)
+            if (!it.step() || it.getLong(0) != origin) return false
+        }
+        val chapters = remote.remoteChapters(edition)
+        return chapters.size == keys.size && chapters.all { keys[it.chapterId] == it.key }
+    }
+
+    fun confirm(connection: SQLiteConnection, remote: SqlRemoteLibraryWriter, ensureActive: () -> Unit) {
+        requireMatch(!submittedTo(connection))
         checkCurrent(remote)
         requireMatch(generations() == reviewed)
         execute(
@@ -95,6 +115,7 @@ internal class ReviewedReconnection private constructor(
         execute("DELETE FROM disconnected_remote_edition WHERE edition_id = ?", id, expected = 1)
         requireMatch(agreement.active)
         ensureActive()
+        submitted = true
     }
 
     private fun execute(sql: String, vararg arguments: Any?, expected: Int? = null) {
