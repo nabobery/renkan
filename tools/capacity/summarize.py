@@ -271,12 +271,17 @@ def gates_of(runs, memory, heap_bytes):
 
 
 def validate_normal_heap(results):
-    if not any("normalHeap" in run for run in results):
-        return
-    device = results[0].get("normalHeap")
+    labelled = next((run for run in results if "normalHeap" in run), None)
+    if labelled is None:
+        return None
+    device = labelled["normalHeap"]
     if not isinstance(device, dict) or not all(device.get(key) for key in ("model", "api", "batch")):
         raise SystemExit("Expected one normal-heap batch with a model and API level")
     for run in results:
+        if "normalHeap" not in run and run.get("platform") == "android" and run.get("passed") is False:
+            if run.get("memory") or run.get("timings"):
+                raise SystemExit("Measurements need the normal-heap device and batch")
+            continue
         if run.get("platform") != "android" or run.get("normalHeap") != device:
             raise SystemExit("Summarise each normal-heap device and batch separately")
         heap = run["heapClassMiB"]
@@ -292,10 +297,11 @@ def validate_normal_heap(results):
             raise SystemExit(f"Run {run['run']} needs unadjusted Java, native and PSS peaks")
         if any(run.get(key) is None for key in ("previewShareBytes", "mergeShareBytes", "mergeReservedPeakBytes")):
             raise SystemExit(f"Run {run['run']} lacks backup budget measurements")
+    return device
 
 
 def rows_for(results):
-    validate_normal_heap(results)
+    device = validate_normal_heap(results)
     rows = []
     for key, runs in sorted(grouped(results).items()):
         platform, heap, scenario, shape, chapters = key
@@ -304,6 +310,7 @@ def rows_for(results):
         rows.append(
             {
                 "platform": platform,
+                "normalHeap": device,
                 "heap": heap,
                 "scenario": scenario,
                 "shape": shape,
@@ -326,7 +333,7 @@ def ledger(rows):
             platforms.append(row["platform"])
     for platform in platforms:
         here = [row for row in rows if row["platform"] == platform]
-        device = here[0]["runs"][0].get("normalHeap")
+        device = here[0]["normalHeap"]
         label = f" (normal heap, {device['model']}, API {device['api']}, {device['batch']})" if device else ""
         out.append(f"## {platform}{label}")
         out.append("")

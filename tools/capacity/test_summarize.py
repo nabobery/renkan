@@ -232,6 +232,34 @@ class SummarizeTest(unittest.TestCase):
         self.assertFalse(gates_of(lines)["passingRuns"])
         self.assertFalse(gates_of(lines)["noFailures"])
 
+    def test_normal_heap_counts_a_killed_attempt_in_either_order(self):
+        killed = runner_line("merge", 6, "processEnded", False, "killed", platform="android", heap=128)
+        passed = [normal_heap_run(i) for i in range(1, 6)]
+        for position in (0, len(passed)):
+            with self.subTest(position=position):
+                lines = passed.copy()
+                lines.insert(position, killed)
+                report = self.lines(lines)
+                self.assertIn("## android (normal heap, Test model, API 29, lab-a)", report)
+                prefix = "| 128 | 1000 | merge |"
+                counts = self.cells(report, self.header(report, "runs"), prefix)
+                self.assertEqual("merged x5, processEnded x1", counts["outcomes"])
+                metrics = self.cells(report, self.header(report, "native MiB"), prefix)
+                self.assertEqual("18.7", metrics["merge share MiB"])
+                gates = self.cells(report, self.header(report, "passingRuns"), prefix)
+                self.assertEqual("fail", gates["passingRuns"])
+                self.assertEqual("fail", gates["noFailures"])
+
+    def test_normal_heap_rejects_foreign_or_invalid_failure_records(self):
+        killed = runner_line("merge", 2, "processEnded", False, "killed", platform="android", heap=128)
+        for change in (
+            dict(platform="desktop"), dict(passed=None), dict(normalHeap=None),
+            dict(normalHeap=normal_heap_run()["normalHeap"]),
+            dict(memory=normal_heap_run()["memory"]), dict(timings=MERGE_TIMINGS),
+        ):
+            with self.subTest(change=change), self.assertRaises(SystemExit):
+                summarize.rows_for([dict(killed, **change), normal_heap_run()])
+
     def test_historical_publication_key_keeps_its_values_and_gate(self):
         line = result("desktop", "restore", 1, 1000, 100 * MIB, 0)
         line["timings"]["competingListing"] = line["timings"].pop("postCommitPublication")
