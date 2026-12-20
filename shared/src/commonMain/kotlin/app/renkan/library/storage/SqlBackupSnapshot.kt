@@ -87,6 +87,7 @@ private fun BackupTable.query(selection: BackupSelection, from: String): String 
     val separate = when {
         this == BackupTable.Series -> "d.origin IS NOT NULL"
         disconnected -> "1"
+        this == BackupTable.RemoteEdition -> "x.origin IS NOT NULL"
         else -> "0"
     }
     val ordered = when {
@@ -94,6 +95,9 @@ private fun BackupTable.query(selection: BackupSelection, from: String): String 
             "LEFT JOIN disconnected_series d ON d.series_id = r.id " +
                 "LEFT JOIN (SELECT source_id, min(rowid) AS origin FROM series WHERE source_id IS NOT NULL GROUP BY source_id) o " +
                 "ON o.source_id = r.source_id ORDER BY r.rowid"
+        this == BackupTable.RemoteEdition && !disconnected ->
+            "LEFT JOIN reconnected_edition x ON x.edition_id = r.edition_id " +
+                "JOIN source_instance s ON s.id = r.source_instance_id ORDER BY r.rowid"
         this == BackupTable.ImportedSource && !selection.searches -> {
             val edition = if (disconnected) "disconnected_imported_edition" else "imported_edition"
             val key = if (disconnected) "origin" else "source_key"
@@ -107,7 +111,8 @@ private fun BackupTable.query(selection: BackupSelection, from: String): String 
 
 private fun BackupTable.originExpression() = when (this) {
     BackupTable.Series -> "coalesce(d.origin, o.origin)"
-    BackupTable.RemoteEdition, BackupTable.Search -> "(SELECT s.rowid FROM source_instance s WHERE s.id = r.source_instance_id)"
+    BackupTable.RemoteEdition -> "coalesce(x.origin, s.rowid)"
+    BackupTable.Search -> "(SELECT s.rowid FROM source_instance s WHERE s.id = r.source_instance_id)"
     BackupTable.ImportedSource -> "r.rowid"
     BackupTable.ImportedEdition, BackupTable.ImportedSearch ->
         "(SELECT s.rowid FROM imported_source s WHERE s.collection_id = r.collection_id AND s.source_key = r.source_key)"
