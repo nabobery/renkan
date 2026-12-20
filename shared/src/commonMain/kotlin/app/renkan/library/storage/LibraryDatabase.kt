@@ -6,7 +6,10 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
 import app.renkan.backup.MergeCheck
 import app.renkan.backup.MergeResult
+import app.renkan.backup.RenkanCopy
 import app.renkan.backup.ReviewedMerge
+import app.renkan.backup.copyTextBytes
+import app.renkan.backup.validateRows
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
@@ -245,6 +248,34 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
     internal suspend fun backupSnapshot(limits: SnapshotLimits, selection: BackupSelection = BackupSelection()): List<BackupRow> {
         val context = currentCoroutineContext()
         return read { connection.backupRows(limits, selection) { context.ensureActive() } }
+    }
+
+    /** After an uncertain commit, query only the receipt. A null result means this attempt has no receipt. */
+    internal suspend fun recoveryResult(attempt: RecoveryAttempt): RecoveryResult? = read { connection.recoveryResult(attempt) }
+
+    internal suspend fun checkRecovery(attempt: RecoveryAttempt): RecoveryResult? = read { it.checkRecovery(attempt) }
+
+    private fun LibraryReader.checkRecovery(attempt: RecoveryAttempt): RecoveryResult? =
+        connection.recoveryResult(attempt) ?: if (imports.isFresh() && !connection.hasRecoveredSearches()) null else RecoveryResult.Occupied
+
+    internal suspend fun recover(attempt: RecoveryAttempt, copy: RenkanCopy, limits: SnapshotLimits, at: Instant): RecoveryResult {
+        val context = currentCoroutineContext()
+        return write { writer ->
+            writer.checkRecovery(attempt)?.let { return@write it }
+            if (copy.rows.size > limits.rows) throw SnapshotTooLargeException()
+            var remaining = limits.textBytes
+            for (row in copy.rows) {
+                context.ensureActive()
+                for (value in row.values) if (value is String) {
+                    remaining -= copyTextBytes(value)
+                    if (remaining < 0) throw SnapshotTooLargeException()
+                }
+            }
+            validateRows(copy.rows)
+            if (connection.conflictsWithSearches(copy.rows)) return@write RecoveryResult.Occupied
+            connection.restoreRows(attempt, copy.rows, at, limits) { context.ensureActive() }
+            RecoveryResult.Applied
+        }
     }
 
     /**

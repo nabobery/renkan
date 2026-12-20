@@ -171,26 +171,31 @@ private class CopyBudget(private val limits: CopyLimits) {
     }
 }
 
+internal fun copyTextBytes(value: String): Long {
+    var length = 0L
+    var i = 0
+    while (i < value.length) {
+        val ch = value[i++]
+        length += when {
+            ch.code < 128 -> 1
+            ch.code < 2048 -> 2
+            ch.isHighSurrogate() -> {
+                valid(i < value.length && value[i++].isLowSurrogate())
+                4
+            }
+            ch.isLowSurrogate() -> throw InvalidCopy()
+            else -> 3
+        }
+    }
+    return length
+}
+
 private fun BackupRow.payloadSize(budget: CopyBudget): Int {
     var size = 0L
     values.forEachIndexed { index, value ->
         if (kind.columns[index].nullable) size++
         if (value is String) {
-            var length = 0L
-            var i = 0
-            while (i < value.length) {
-                val ch = value[i++]
-                length += when {
-                    ch.code < 128 -> 1
-                    ch.code < 2048 -> 2
-                    ch.isHighSurrogate() -> {
-                        valid(i < value.length && value[i++].isLowSurrogate())
-                        4
-                    }
-                    ch.isLowSurrogate() -> throw InvalidCopy()
-                    else -> 3
-                }
-            }
+            val length = copyTextBytes(value)
             budget.text(length)
             size += 4 + length
         } else if (value != null) size += 8

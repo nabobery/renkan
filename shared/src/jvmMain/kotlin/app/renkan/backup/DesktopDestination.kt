@@ -218,12 +218,22 @@ internal open class DesktopDestination(val folder: Path) {
         }
     }
 
-    fun checkFile(path: Path, files: RenkanFiles, secret: RecoverySecret?): CheckedCopy {
+    fun checkFile(path: Path, files: RenkanFiles, secret: RecoverySecret?): CheckedCopy =
+        readChecked(path, files, secret).first
+
+    fun readSelected(choice: CheckedCopy, files: RenkanFiles, secret: RecoverySecret?): RenkanCopy {
+        valid(choice.path.parent == folder)
+        val (checked, copy) = readChecked(choice.path, files, secret)
+        valid(checked.header == choice.header && checked.digest == choice.digest)
+        return copy
+    }
+
+    private fun readChecked(path: Path, files: RenkanFiles, secret: RecoverySecret?): Pair<CheckedCopy, RenkanCopy> {
         val before = identity(path)
         val digest = MessageDigest.getInstance("SHA-256")
-        val header = DigestInputStream(input(path), digest).use { files.read(it, secret).header }
+        val copy = DigestInputStream(input(path), digest).use { files.read(it, secret) }
         valid(before == identity(path))
-        return CheckedCopy(path, header, digest.digest().toHexString(), before)
+        return CheckedCopy(path, copy.header, digest.digest().toHexString(), before) to copy
     }
 
     open fun identity(path: Path): String? {
