@@ -59,6 +59,7 @@ class BackupSnapshotTest {
             assertEquals(listOf(chapter.value, ImportFixture.at.toEpochMilliseconds()), rows.from("reading_history").single().values)
             assertEquals(chapter.value, rows.from("chapter_bookmark").single()["chapter_id"])
             assertEquals(ImportFixture.at.toEpochMilliseconds(), rows.from("edition").single()["removed_at"])
+            verifyRecovery(path, rows)
             assertFalse(rows.flatMap { it.values }.joinToString().contains("private-"))
         }
     }
@@ -133,6 +134,7 @@ class BackupSnapshotTest {
             val format = RenkanFormat(CopyLimits(100_000, 2_000, limits), ::TestDecisionHash)
             val copy = RenkanCopy(manual, rows)
             assertEquals(copy, format.read(ByteInput(format.bytesOf(copy))))
+            verifyRecovery(path, rows)
             assertEquals(
                 rows.from("imported_chapter").map { it["chapter_id"] },
                 rows.from("remote_chapter").filter { it["edition_id"] == edition.value }.map { it["chapter_id"] },
@@ -170,9 +172,31 @@ class BackupSnapshotTest {
             }
             val series = traced.backupRows(limits, BackupSelection()) {}.from("series")
             assertEquals(listOf("a", "b", "c", "d", "e"), series.map { it["id"] })
-            assertEquals(listOf(7L, null, 12L, 7L, 12L), series.map { it["origin"] })
+            val raw = traced.backupRows(limits, BackupSelection(), recoveredOnly = true) {}.from("series")
+            assertEquals(listOf(7L, null, 12L, 7L, 12L), raw.map { it["origin"] })
+            assertEquals(listOf(1L, null, 2L, 1L, 2L), series.map { it["origin"] })
             assertTrue(plan.isNotEmpty())
             assertFalse(plan.any { "CORRELATED" in it }, plan.joinToString())
+        }
+    }
+
+    private suspend fun verifyRecovery(path: String, rows: List<BackupRow>) {
+        val target = "$path-recovered"
+        val attempt = RecoveryAttempt("recover", app.renkan.activation.Sha256("a".repeat(64)))
+        withLibrary(target) { db ->
+            assertEquals(RecoveryResult.Applied, db.recover(attempt, RenkanCopy(manual, rows), limits, ImportFixture.at))
+        }
+        withLibrary(target) { db ->
+            assertEquals(rows, db.backupSnapshot(limits, BackupSelection(true, true)))
+            for (remote in rows.from("remote_edition")) {
+                val restored = db.read { it.edition(EditionId(remote["edition_id"] as String)) }
+                assertEquals(remote["added"] == 1L, restored?.added)
+            }
+        }
+        withRawConnection(target) { db ->
+            for (table in listOf("source_instance", "remote_edition", "saved_search", "local_file_binding")) {
+                assertEquals(0, db.long("SELECT count(*) FROM $table"), table)
+            }
         }
     }
 

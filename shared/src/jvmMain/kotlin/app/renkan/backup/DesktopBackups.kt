@@ -1,6 +1,10 @@
 package app.renkan.backup
 
+import app.renkan.activation.Sha256
 import app.renkan.library.storage.BackupRow
+import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.RecoveryAttempt
+import app.renkan.library.storage.RecoveryResult
 import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.file.AccessDeniedException
@@ -13,8 +17,11 @@ import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.WRITE
 import java.util.Properties
+import kotlin.time.Instant
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 
 internal enum class CopyResult { NotDue, Saved, CleanupIncomplete, Interrupted, KeyUnavailable, Full, LostAccess, Invalid, Failed }
 
@@ -22,7 +29,7 @@ private const val DAY = 86_400_000L
 private val writers = Any()
 
 /** [state] is a private, per-destination directory outside the folder containing the copies. */
-internal class DesktopBackups(private val state: Path, private val destination: DesktopDestination, limits: CopyLimits) {
+internal class DesktopBackups(private val state: Path, private val destination: DesktopDestination, private val limits: CopyLimits) {
     constructor(state: Path, folder: Path, limits: CopyLimits) : this(state, DesktopDestination(folder), limits)
 
     private val files = RenkanFiles(limits)
@@ -62,6 +69,13 @@ internal class DesktopBackups(private val state: Path, private val destination: 
     }
 
     fun discover(secret: RecoverySecret? = null) = destination.scan(files, secret)
+
+    suspend fun recover(database: LibraryDatabase, copy: CheckedCopy, attemptId: String, secret: RecoverySecret?, at: Instant): RecoveryResult {
+        val attempt = RecoveryAttempt(attemptId, Sha256(copy.digest))
+        database.checkRecovery(attempt)?.let { return it }
+        val checked = withContext(Dispatchers.IO) { destination.readSelected(copy, files, secret) }
+        return database.recover(attempt, checked, limits.snapshot, at)
+    }
 
     /** Leaves the file unowned if the key needed to check an interrupted attempt is no longer available. */
     fun abandonInterruptedAttempt() = reportFailures {

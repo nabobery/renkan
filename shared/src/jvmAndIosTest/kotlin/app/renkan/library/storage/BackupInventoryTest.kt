@@ -29,13 +29,6 @@ class BackupInventoryTest {
         "imported_saved_search" to "source_key",
     )
 
-    private val disconnected = listOf(
-        BackupTable.RemoteEdition, BackupTable.RemoteChapter, BackupTable.RemoteGroup,
-        BackupTable.ImportedSource, BackupTable.ImportedEdition, BackupTable.ImportedText,
-        BackupTable.ImportedChapter, BackupTable.ImportedMembership, BackupTable.ImportedSearch,
-        BackupTable.Search, BackupTable.Filter, BackupTable.FilterStep,
-    )
-
     private fun SQLiteConnection.columns() = texts(
         """
         SELECT t.name || '.' || c.name FROM pragma_table_list t, pragma_table_xinfo(t.name) c
@@ -50,8 +43,9 @@ class BackupInventoryTest {
         val portable = BackupTable.entries.flatMap { table ->
             table.columns.filterNot { it.derived }.map { "${table.table}.${it.name}" }
         }
-        val recovered = listOf("disconnected_series.series_id", "disconnected_series.origin") + disconnected.flatMap { table ->
-            table.columns.map { "disconnected_${table.table}.${it.name}" }
+        val recovered = listOf("disconnected_series.series_id", "disconnected_series.origin") + BackupTable.entries.flatMap { table ->
+            val name = table.disconnectedTable ?: return@flatMap emptyList()
+            table.columns.map { "$name.${it.name}" }
         }
         val classified = (local + portable + recovered).toSet()
         assertEquals(local.size + portable.size + recovered.size, classified.size)

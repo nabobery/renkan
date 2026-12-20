@@ -98,7 +98,10 @@ internal open class SqlRemoteLibraryReader(private val connection: SQLiteConnect
             """
             SELECT e.id, s.title FROM edition e JOIN series s ON s.id = e.series_id
             WHERE e.removed_at IS NULL AND $EDITION_ADDED
-                AND NOT (EXISTS (SELECT 1 FROM imported_edition i WHERE i.edition_id = e.id) AND $HIDDEN)
+                AND NOT ($HIDDEN AND (
+                    EXISTS (SELECT 1 FROM imported_edition i WHERE i.edition_id = e.id)
+                    OR EXISTS (SELECT 1 FROM disconnected_imported_edition i WHERE i.edition_id = e.id)
+                ))
             ORDER BY e.rowid
             """,
         ) { EditionId(it.getText(0)) to it.getText(1) }.filter { it.second.comparable() == wanted }.map { it.first }

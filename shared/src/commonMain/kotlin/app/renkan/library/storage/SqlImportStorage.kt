@@ -17,7 +17,9 @@ import kotlin.time.Instant
 internal const val EDITION_ADDED =
     """
     (NOT EXISTS (SELECT 1 FROM remote_edition WHERE edition_id = e.id AND added = 0)
-        AND NOT EXISTS (SELECT 1 FROM imported_edition WHERE edition_id = e.id AND added = 0))
+        AND NOT EXISTS (SELECT 1 FROM imported_edition WHERE edition_id = e.id AND added = 0)
+        AND NOT EXISTS (SELECT 1 FROM disconnected_remote_edition WHERE edition_id = e.id AND added = 0)
+        AND NOT EXISTS (SELECT 1 FROM disconnected_imported_edition WHERE edition_id = e.id AND added = 0))
     """
 
 /** Reads what was imported within a transaction. [requireActive] throws once the transaction has ended. */
