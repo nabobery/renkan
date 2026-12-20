@@ -127,7 +127,9 @@ class ReaderLibraryActions(
  * back button or Escape returns to the library. Problems with the chapter, wherever its pages are,
  * offer what can be done about them, with [library] for the actions the library takes. The end of a
  * chapter that does not count as read by itself offers **Mark as read** over the pages until the
- * person dismisses it or leaves the end. The pages keep the keyboard after every button, menu and dialog.
+ * person dismisses it or leaves the end. The start of an unread chapter that another app stopped in
+ * also offers to go near that page, unless **Mark as read** offers itself instead. The pages keep
+ * the keyboard after every button, menu and dialog.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -200,6 +202,18 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
                             focus.requestFocus()
                         },
                     )
+                } else shown?.claimedPage?.let { page ->
+                    ClaimedPlaceOffer(
+                        page = page,
+                        onGo = {
+                            reader.goToClaimedPlace()
+                            focus.requestFocus()
+                        },
+                        onDismiss = {
+                            reader.declineClaimedPlace()
+                            focus.requestFocus()
+                        },
+                    )
                 }
                 shown?.notice?.let { Bar { Text(it, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite }) } }
                 library?.activity?.let { activity ->
@@ -256,6 +270,24 @@ private fun ReadMarkOffer(onMarkRead: () -> Unit, onDismiss: () -> Unit) {
             )
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = onMarkRead) { Text("Mark as read", color = MaterialTheme.colorScheme.inversePrimary) }
+                TextButton(onClick = onDismiss) { Text("Not now", color = MaterialTheme.colorScheme.inversePrimary) }
+            }
+        }
+    }
+}
+
+/** Says where the other app stopped in the chapter, with a button that goes near that page and one that leaves it. */
+@Composable
+private fun ClaimedPlaceOffer(page: Int, onGo: () -> Unit, onDismiss: () -> Unit) {
+    Bar {
+        Column {
+            Text(
+                "The other app stopped on page $page.",
+                style = MaterialTheme.typography.bodyMedium,
+                modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+            )
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TextButton(onClick = onGo) { Text("Go to page $page", color = MaterialTheme.colorScheme.inversePrimary) }
                 TextButton(onClick = onDismiss) { Text("Not now", color = MaterialTheme.colorScheme.inversePrimary) }
             }
         }

@@ -420,9 +420,14 @@ class ImportedLibraryScreenTest {
                 }
             }
             runComposeUiTest {
+                val reveal = hasText("Show hidden categories") and hasAnyAncestor(isDialog())
+                fun toggleHiddenCategories() {
+                    waitUntil(timeoutMillis = 10_000) { onAllNodes(reveal).fetchSemanticsNodes().size == 1 }
+                    onNode(reveal).performClick()
+                }
                 setContent { RenkanApp(library = window, darkTheme = false) }
                 onNodeWithText("Outside the library (0 visible, 1 hidden)").performScrollTo().performClick()
-                onNode(hasText("Show hidden categories") and hasAnyAncestor(isDialog())).performClick()
+                toggleHiddenCategories()
                 onNode(hasText("Private") and hasAnyAncestor(isDialog())).performClick()
                 val row = hasText("Private title") and hasClickAction()
                 val hiddenChip = hasText("Private") and hasAnyAncestor(isDialog())
@@ -431,9 +436,9 @@ class ImportedLibraryScreenTest {
                 waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Add to library").fetchSemanticsNodes().isNotEmpty() }
                 onNodeWithText("Add to library").performClick()
                 waitUntil(timeoutMillis = 10_000) { onAllNodes(row).fetchSemanticsNodes().size == 1 }
-                onNode(hasText("Show hidden categories") and hasAnyAncestor(isDialog())).performClick()
+                toggleHiddenCategories()
                 waitUntil(timeoutMillis = 10_000) { agreements.singleOrNull()?.active == false }
-                onNode(hasText("Show hidden categories") and hasAnyAncestor(isDialog())).performClick()
+                toggleHiddenCategories()
                 waitUntil(timeoutMillis = 10_000) { onAllNodes(hiddenChip).fetchSemanticsNodes().size == 1 }
                 onNode(hiddenChip).performClick()
                 waitUntil(timeoutMillis = 10_000) { onAllNodes(row).fetchSemanticsNodes().size == 1 }

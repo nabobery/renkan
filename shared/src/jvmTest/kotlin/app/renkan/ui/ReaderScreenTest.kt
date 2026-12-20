@@ -511,6 +511,79 @@ class ReaderScreenTest {
     }
 
     @Test
+    fun thePlaceTheOtherAppStoppedOnIsOfferedAtTheStartOfAChapter() {
+        val reader = FakeReader("Ch. 7", paged(ReadingDirection.RightToLeft).copy(claimedPage = 6))
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+            waitForIdle()
+            onNodeWithText("The other app stopped on page 6.").assertIsDisplayed()
+            onNodeWithText("Go to page 6").assertIsDisplayed()
+            onNodeWithText("Not now").assertIsDisplayed()
+        }
+        assertEquals(0, reader.claimedGoes)
+        assertEquals(0, reader.declinedClaimedPlaces)
+    }
+
+    @Test
+    fun goingToTheClaimedPageGoesThereAndGivesTheKeyboardBackToThePages() {
+        val reader = FakeReader("Ch. 7", paged(ReadingDirection.RightToLeft).copy(claimedPage = 6))
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+            waitForIdle()
+            onNodeWithText("Go to page 6").performClick()
+            waitForIdle()
+            onRoot().performKeyInput { pressKey(Key.PageDown) }
+            waitForIdle()
+        }
+        assertEquals(1, reader.claimedGoes)
+        assertEquals(0, reader.declinedClaimedPlaces)
+        assertEquals(listOf(true), reader.turns)
+    }
+
+    @Test
+    fun decliningTheClaimedPageTakesTheOfferAwayAndGivesTheKeyboardBackToThePages() {
+        val offered = paged(ReadingDirection.TopToBottom).copy(claimedPage = 6)
+        val reader = FakeReader("Ch. 7", offered)
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+            waitForIdle()
+            onNodeWithText("Not now").performClick()
+            waitForIdle()
+            assertEquals(1, reader.declinedClaimedPlaces)
+            reader.view.value = offered.copy(claimedPage = null, frame = 1)
+            onAllNodesWithText("The other app stopped on page 6.").assertCountEquals(0)
+            onRoot().performKeyInput { pressKey(Key.PageDown) }
+            waitForIdle()
+        }
+        assertEquals(0, reader.claimedGoes)
+        assertEquals(listOf(true), reader.turns)
+    }
+
+    @Test
+    fun aChapterWithoutAClaimedPageOffersNothingOfTheSort() {
+        val reader = FakeReader("Ch. 7", paged(ReadingDirection.TopToBottom))
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+            waitForIdle()
+            onAllNodesWithText("The other app stopped on page 6.").assertCountEquals(0)
+            onAllNodesWithText("Go to page 6").assertCountEquals(0)
+            onAllNodesWithText("Not now").assertCountEquals(0)
+        }
+    }
+
+    @Test
+    fun theReadMarkOfferWinsWhenTheClaimedPageCouldBeOfferedToo() {
+        val reader = FakeReader("Ch. 7", paged(ReadingDirection.TopToBottom).copy(offersReadMark = true, claimedPage = 6))
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+            waitForIdle()
+            onNodeWithText("Mark as read").assertIsDisplayed()
+            onAllNodesWithText("The other app stopped on page 6.").assertCountEquals(0)
+            onAllNodesWithText("Go to page 6").assertCountEquals(0)
+        }
+    }
+
+    @Test
     fun labelsOfASpreadSitOverTheirOwnPagesInAnInterfaceReadRightToLeft() {
         for (direction in listOf(ReadingDirection.RightToLeft, ReadingDirection.LeftToRight)) {
             val spread = ReaderView.Showing(

@@ -593,4 +593,26 @@ class ImportStorageTest {
         }
         assertEquals(emptyList(), integrityProblems(path))
     }
+
+    @Test
+    fun aTitleSaysTheCollectionItCameFromAndWhenThatWasFirstImported() = libraryTest { path ->
+        withLibrary(path) { it.restoreFresh() }
+
+        withLibrary(path) { db ->
+            db.read { reader ->
+                val title = reader.imported().first()
+                val facts = reader.imports.collectionOf(title.editionId)
+
+                assertEquals(title.collection, facts?.collection)
+                // The title the library shows, which a link names once, in the words it was stored with.
+                val shown = reader.series().single { series -> reader.editions(series.id).any { it.id == title.editionId } }
+                assertEquals(shown.title, facts?.title)
+                assertEquals(1, facts?.collectionNumber)
+                assertEquals(ImportFixture.at, facts?.firstImported)
+                // No link yet, so the collection follows no source.
+                assertNull(facts?.follows)
+                assertNull(reader.imports.collectionOf(EditionId("missing")))
+            }
+        }
+    }
 }
