@@ -1,0 +1,399 @@
+package app.renkan.backup
+
+import app.renkan.library.storage.BackupSelection
+import app.renkan.library.storage.ImportFixture
+import app.renkan.library.storage.RecoveryResult
+import app.renkan.library.storage.SnapshotLimits
+import app.renkan.library.storage.killChildWhenReady
+import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.withLibrary
+import app.renkan.reader.ResourceBudget
+import java.io.ByteArrayOutputStream
+import java.nio.file.Files
+import java.nio.file.Path
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertNotNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+
+class DesktopScheduleTest {
+    private val day = 86_400_000L
+    private val limits = CopyLimits(100_000, 10_000, SnapshotLimits(500, 50_000))
+    private val capacity = CopyCapacity(limits, heapBytes = 1024, recoveryBytes = 200_000, maxFiles = 10)
+
+    @Test
+    fun theWriteAllowanceIncludesBothStagingAndAnEncryptedFinalCopy() {
+        val files = RenkanFiles(limits)
+        val copy = RenkanCopy(manual, listOf(seriesRow))
+        fun bytes(protection: CopyProtection) = ByteArrayOutputStream().apply { files.write(copy, protection, this) }.size()
+        val overhead = bytes(RecoverySecret.generate()) - bytes(CopyProtection.Plain)
+        assertEquals(2 * (limits.totalBytes + overhead), capacity.writeBytes)
+    }
+
+    @Test
+    fun setupNeedsConsentAndKeepsEncryptionNotesAndSearchesIndependent() = libraryTest { path ->
+        withLibrary(path) { db ->
+            db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(), ImportFixture.at) }
+            rawExecute(
+                path,
+                "INSERT INTO imported_source (collection_id, source_key, label) VALUES ('library-1','42','Search only label')",
+                "INSERT INTO imported_saved_search VALUES ('search','library-1','42',1,'Secret search','Query','Filters')",
+            )
+            assertEquals("Anyone with an unencrypted copy can read your library, including hidden titles and reading history.", DailyOptions.warning)
+            assertEquals(DailyOptions(2, false, BackupSelection(false, false)), DailyOptions(2))
+            assertFailsWith<IllegalArgumentException> { DailyOptions(1) }
+            val choices = listOf(false, true)
+            for (encrypted in choices) for (notes in choices) for (searches in choices) {
+                val folder = Files.createDirectory(Path.of("$path-$encrypted-$notes-$searches"))
+                val state = Path.of("$folder-state")
+                val secret = if (encrypted) RecoverySecret.generate() else null
+                val options = DailyOptions(2, encrypted, BackupSelection(notes, searches))
+                fun open(key: RecoverySecret?) = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { 0L }, { key })
+                assertFailsWith<IllegalArgumentException> { open(secret).confirm(options, 0, acknowledged = false) }
+                assertNull(open(secret).status())
+                val id = open(secret).confirm(options, 0, acknowledged = true)
+                if (secret != null) {
+                    assertEquals(CopyResult.KeyUnavailable, open(null).onForeground(db))
+                    assertEquals(CopyResult.KeyUnavailable, open(RecoverySecret.generate()).onForeground(db))
+                    assertFalse(Files.readString(state.resolve("runs.properties")).contains(secret.export()))
+                    assertEquals(0, Files.list(folder).use { it.count() })
+                }
+                val status = assertNotNull(open(secret).status())
+                assertEquals(options.retention, status.retention)
+                assertEquals(options.encrypted, status.encrypted)
+                assertEquals(options.selection, status.selection)
+                assertEquals(CopyResult.Saved, open(secret).onForeground(db))
+                val copy = open(secret).discover().scheduled.getValue(id).single()
+                val rows = DesktopDestination(folder).readSelected(copy, RenkanFiles(limits), secret).rows
+                assertEquals(db.backupSnapshot(limits.snapshot, options.selection), rows)
+                assertEquals(notes, "A note" in rows.joinToString())
+                assertEquals(searches, "Secret search" in rows.joinToString())
+            }
+        }
+    }
+
+    @Test
+    fun plainScheduleResumesAfterAnInterruptedEncryptedManualCopy() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val key = RecoverySecret.parse("A".repeat(43))
+        fun open(now: Long) = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { now }, { key })
+        val id = open(0).confirm(DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            assertEquals(CopyResult.Saved, open(0).onForeground(db))
+            killChildWhenReady(RenkanWriterChild::class.java, "manualEncrypted", state.toString())
+            val locked = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { day })
+            assertEquals(CopyResult.KeyUnavailable, locked.onForeground(db))
+            val pending = assertNotNull(open(day).status())
+            assertTrue(pending.unfinished)
+            assertEquals(CopyResult.KeyUnavailable, pending.result)
+            assertEquals(0L, pending.lastSuccess)
+            assertEquals(CopyResult.Interrupted, open(day).onForeground(db))
+            val status = assertNotNull(open(day).status())
+            assertFalse(status.unfinished)
+            assertEquals(0L, status.lastSuccess)
+            assertEquals(day, status.nextDue)
+            assertEquals(CopyResult.Saved, open(day).onForeground(db))
+            val scan = DesktopBackups(state, folder, limits).discover()
+            assertEquals(listOf(2L, 1L), scan.scheduled.getValue(id).map { it.header.run!!.number })
+            assertEquals(CopyProblem.Locked, scan.problems.values.single())
+            assertEquals(1, open(day).discover().manual.size)
+        }
+    }
+
+    @Test
+    fun inconsistentEncryptionSettingsCannotDowngradeAProtectedSchedule() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val key = RecoverySecret.generate()
+        val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { 0L }, { key })
+        schedule.confirm(DailyOptions(2, encrypted = true), 0, true)
+        val journal = state.resolve("runs.properties")
+        val settings = java.util.Properties()
+        Files.newInputStream(journal).use(settings::load)
+        settings.setProperty("encrypted", "false")
+        Files.newOutputStream(journal).use { settings.store(it, null) }
+        withLibrary(path) { db ->
+            assertEquals(CopyResult.KeyUnavailable, schedule.onForeground(db))
+            assertEquals(0, Files.list(folder).use { it.count() })
+            assertNull(schedule.status()!!.lastSuccess)
+        }
+    }
+
+    @Test
+    fun timerReportsOneCatchUpAndShutdownWakesItsWait() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { 10 * day })
+        val id = schedule.confirm(DailyOptions(2), 0, true)
+        val saved = CompletableDeferred<CopyResult>()
+        withLibrary(path) { db ->
+            withTimeout(10_000) {
+                val timer = launch { schedule.runWhileOpen(db) { saved.complete(it) } }
+                assertEquals(CopyResult.Saved, saved.await())
+                schedule.close()
+                timer.join()
+            }
+        }
+        val reopened = DesktopSchedule(state, folder, ResourceBudget(1024), capacity)
+        assertEquals(11 * day, reopened.status()!!.nextDue)
+        assertEquals(1, reopened.discover().scheduled.getValue(id).size)
+    }
+
+    @Test
+    fun twoWindowsCatchUpOnceAndALaterFailureDoesNotReplaceSuccess() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val memory = ResourceBudget(2048)
+        var now = day * 4
+        var available: Long? = Long.MAX_VALUE
+        fun open() = DesktopSchedule(state, folder, memory, capacity, { now }, space = { available })
+        val id = open().confirm(DailyOptions(2), 0, acknowledged = true)
+        withLibrary(path) { db ->
+            val outcomes = coroutineScope { List(2) { async { open().onForeground(db) } }.map { it.await() } }
+            assertEquals(setOf(CopyResult.NotDue, CopyResult.Saved), outcomes.toSet())
+            assertEquals(5 * day, open().status()!!.nextDue)
+            assertEquals(1, open().discover().scheduled.getValue(id).size)
+            now += day
+            available = null
+            assertEquals(CopyResult.CapacityUnavailable, open().onForeground(db))
+            available = capacity.writeBytes - 1
+            assertEquals(CopyResult.Full, open().onForeground(db))
+            val status = open().status()!!
+            assertEquals(CopyResult.Full, status.result)
+            assertEquals(day * 4, status.lastSuccess)
+            assertEquals(0L, memory.inUse)
+            assertEquals(1, open().discover().scheduled.getValue(id).size)
+        }
+    }
+
+    @Test
+    fun checksHeapBeforeSnapshotAndDiskAgainBeforeWritingAndRestoring() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val memory = ResourceBudget(1024)
+        var reads = 0
+        val schedule = DesktopSchedule(state, folder, memory, capacity, { 0L }, space = {
+            assertEquals(1024, memory.inUse)
+            if (++reads == 2) 0L else Long.MAX_VALUE
+        })
+        val id = schedule.confirm(DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            val held = checkNotNull(memory.tryReserve(1))
+            assertEquals(CopyResult.CapacityUnavailable, schedule.onForeground(db))
+            assertEquals(0, reads)
+            held.release()
+            assertEquals(CopyResult.Full, schedule.onForeground(db))
+            assertEquals(0, Files.list(folder).use { it.count() })
+            assertEquals(0L, memory.inUse)
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+        }
+        val file = schedule.discover().scheduled.getValue(id).single()
+        val target = "$path-target"
+        withLibrary(target) { db ->
+            reads = 0
+            assertFailsWith<CopyRefused> { schedule.recover(db, Path.of(target), file, "one") }
+            assertNull(db.read { it.series().firstOrNull() })
+            assertEquals(0, memory.inUse)
+            assertEquals(RecoveryResult.Applied, schedule.recover(db, Path.of(target), file, "one"))
+        }
+    }
+
+    @Test
+    fun anAcknowledgementRetryNeedsNeitherTheFileNorAnotherMemoryReservation() = libraryTest { path ->
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val memory = ResourceBudget(1024)
+        val schedule = DesktopSchedule(Path.of("$path-state"), folder, memory, capacity, { 0L })
+        val id = schedule.confirm(DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(), ImportFixture.at) }
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+        }
+        val file = schedule.discover().scheduled.getValue(id).single()
+        val target = "$path-target"
+        withLibrary(target) { db ->
+            assertEquals(RecoveryResult.Applied, schedule.recover(db, Path.of(target), file, "one"))
+            Files.delete(file.path)
+            val held = assertNotNull(memory.tryReserve(1024))
+            try {
+                assertEquals(RecoveryResult.Applied, schedule.recover(db, Path.of(target), file, "one"))
+                assertEquals(RecoveryResult.Occupied, schedule.recover(db, Path.of(target), file, "other"))
+            } finally {
+                held.release()
+            }
+        }
+    }
+
+    @Test
+    fun snapshotAndFolderLimitsNeverDropRowsOrReturnPartialResults() = libraryTest { path ->
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val memory = ResourceBudget(1024)
+        val state = Path.of("$path-state")
+        fun open(rows: Int) = DesktopSchedule(
+            state, folder, memory, CopyCapacity(limits.copy(snapshot = SnapshotLimits(rows, 50_000)), 1024, 200_000, 1), { 0L },
+        )
+        val id = open(1).confirm(DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(), ImportFixture.at) }
+            val count = db.backupSnapshot(limits.snapshot).size
+            assertEquals(CopyResult.TooLarge, open(count - 1).onForeground(db))
+            assertEquals(0, Files.list(folder).use { it.count() })
+            assertEquals(CopyResult.Saved, open(count).onForeground(db))
+            val first = open(count).discover().scheduled.getValue(id).single()
+            val bytes = Files.readAllBytes(first.path)
+            Files.writeString(folder.resolve("second.rkn"), "unreadable")
+            assertEquals(CopyResult.TooLarge, assertFailsWith<CopyRefused> { open(count).discover() }.reason)
+            assertTrue(bytes.contentEquals(Files.readAllBytes(first.path)))
+            assertEquals(0L, memory.inUse)
+        }
+    }
+
+    @Test
+    fun theTimerStopsAfterAStatusFailureWithoutLeakingThePath() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { 0L })
+        schedule.confirm(DailyOptions(2), 0, true)
+        Files.writeString(state.resolve("runs.properties"), "destination=private-folder")
+        val results = mutableListOf<CopyResult>()
+        withLibrary(path) { db ->
+            withTimeout(5_000) { schedule.runWhileOpen(db) { results.add(it) } }
+            assertEquals(listOf(CopyResult.Failed), results)
+            assertEquals(0, Files.list(folder).use { it.count() })
+        }
+    }
+
+    @Test
+    fun aRefusalInAnotherWindowDoesNotCancelTheRunHoldingTheOnlyLease() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val memory = ResourceBudget(capacity.heapBytes)
+        val key = RecoverySecret.generate()
+        val other = DesktopSchedule(state, folder, memory, capacity, { 0L }, { key })
+        val id = other.confirm(DailyOptions(2, encrypted = true), 0, true)
+        val reserved = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val first = DesktopSchedule(state, folder, memory, capacity, { 0L }, {
+            reserved.complete(Unit)
+            resume.await()
+            key
+        })
+        withLibrary(path) { db ->
+            withTimeout(10_000) {
+                val tick = async { first.onForeground(db) }
+                reserved.await()
+                assertEquals(CopyResult.CapacityUnavailable, other.onForeground(db))
+                resume.complete(Unit)
+                assertEquals(CopyResult.Saved, tick.await())
+            }
+        }
+        val status = assertNotNull(other.status())
+        assertEquals(day, status.nextDue)
+        assertEquals(CopyResult.Saved, status.result)
+        assertEquals(1, other.discover().scheduled.getValue(id).size)
+    }
+
+    @Test
+    fun invalidStoredRetentionDisablesOnlyDeletion() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        var now = 0L
+        val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { now })
+        val id = schedule.confirm(DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            repeat(3) {
+                assertEquals(CopyResult.Saved, schedule.onForeground(db))
+                now += day
+            }
+            fun runs(scan: CopyScan) = scan.scheduled.getValue(id).map { it.header.run!!.number }
+            assertEquals(listOf(3L, 2L), runs(schedule.discover()))
+            val journal = state.resolve("runs.properties")
+            for (bad in listOf("1", "broken")) {
+                val settings = java.util.Properties()
+                Files.newInputStream(journal).use(settings::load)
+                settings.setProperty("keep", bad)
+                Files.newOutputStream(journal).use { settings.store(it, null) }
+                assertEquals(CopyResult.CleanupIncomplete, schedule.onForeground(db))
+                assertNull(schedule.status()!!.retention)
+                assertEquals(now, schedule.status()!!.lastSuccess)
+                now += day
+            }
+            assertEquals(listOf(5L, 4L, 3L, 2L), runs(schedule.discover()))
+        }
+    }
+
+    @Test
+    fun encryptionAndKeyIdentityMustAgreeBeforeSavingSettings() = libraryTest { path ->
+        val writer = DesktopBackups(Path.of("$path-state"), Files.createDirectory(Path.of("$path-folder")), limits)
+        assertFailsWith<IllegalArgumentException> { writer.enable(0L, DailyOptions(2, encrypted = true), null) }
+        assertFailsWith<IllegalArgumentException> { writer.enable(0L, DailyOptions(2), "unexpected") }
+        assertNull(writer.status())
+    }
+
+    @Test
+    fun closingFromTheResultStopsTheTimerBeforeAnotherJournalRead() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { 0L })
+        schedule.confirm(DailyOptions(2), 0, true)
+        val results = mutableListOf<CopyResult>()
+        withLibrary(path) { db ->
+            withTimeout(10_000) {
+                schedule.runWhileOpen(db) {
+                    results.add(it)
+                    launch(start = CoroutineStart.UNDISPATCHED) { schedule.close() }
+                    Files.writeString(state.resolve("runs.properties"), "destination=gone")
+                }
+            }
+        }
+        assertEquals(listOf(CopyResult.Saved), results)
+    }
+
+    @Test
+    fun closeWaitsForAnActiveRunAndRefusesLaterTicks() = libraryTest { path ->
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val memory = ResourceBudget(1024)
+        val entered = CompletableDeferred<Unit>()
+        val resume = CompletableDeferred<Unit>()
+        val key = RecoverySecret.generate()
+        val schedule = DesktopSchedule(Path.of("$path-state"), folder, memory, capacity, { 0L }, {
+            entered.complete(Unit)
+            resume.await()
+            key
+        })
+        withLibrary(path) { db ->
+            withTimeout(15_000) {
+                val setup = async { schedule.confirm(DailyOptions(2, encrypted = true), 0, true) }
+                entered.await()
+                resume.complete(Unit)
+                setup.await()
+                val started = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                val running = DesktopSchedule(Path.of("$path-state"), folder, memory, capacity, { 0L }, {
+                    started.complete(Unit)
+                    release.await()
+                    key
+                })
+                val tick = async { running.onForeground(db) }
+                started.await()
+                val closing = launch(start = CoroutineStart.UNDISPATCHED) { running.close() }
+                assertFalse(closing.isCompleted)
+                release.complete(Unit)
+                assertEquals(CopyResult.Saved, tick.await())
+                closing.join()
+                assertEquals(0L, memory.inUse)
+                assertEquals(CopyResult.NotDue, running.onForeground(db))
+            }
+        }
+    }
+}
