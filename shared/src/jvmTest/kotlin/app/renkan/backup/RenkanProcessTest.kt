@@ -226,9 +226,9 @@ class RenkanProcessTest {
         val folder = Files.createDirectory(state.resolveSibling("copies"))
         val unavailable = object : DesktopDestination(folder) {
             var published = false
-            override fun syncDirectory() {
-                super.syncDirectory()
-                published = true
+            override fun syncDirectory(directory: Path) {
+                super.syncDirectory(directory)
+                if (directory == folder) published = true
             }
             override fun identity(path: Path) =
                 if (published && path.toString().endsWith(".partial")) null else super.identity(path)

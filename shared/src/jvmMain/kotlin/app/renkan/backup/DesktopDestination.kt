@@ -79,10 +79,10 @@ internal open class DesktopDestination(val folder: Path) {
         FileChannel.open(path, WRITE, NOFOLLOW_LINKS).use { it.force(true) }
     }
 
-    open fun syncDirectory() {
+    open fun syncDirectory(directory: Path = folder) {
         if (System.getProperty("os.name").startsWith("Windows")) return
         try {
-            FileChannel.open(folder).use { it.force(true) }
+            FileChannel.open(directory).use { it.force(true) }
         } catch (_: UnsupportedOperationException) {
             // The provider has no directory channel.
         }

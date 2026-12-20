@@ -144,7 +144,8 @@ class RenkanFolderTest {
                     super.link(temp, final)
                 }
 
-                override fun syncDirectory() {
+                override fun syncDirectory(directory: Path) {
+                    if (directory != folder) return super.syncDirectory(directory)
                     assertEquals(1, Files.newDirectoryStream(folder, "*.rkn").use { it.count() })
                     throw java.io.IOException("private")
                 }
@@ -154,6 +155,52 @@ class RenkanFolderTest {
             assertEquals(CopyResult.Failed, writer.due(0, CopyProtection.Plain) { listOf(seriesRow) })
             assertEquals(null, writer.lastSuccess())
         }
+    }
+
+    @Test
+    fun firstJournalWaitsForTheStateParentToSync() = libraryTest { path ->
+        val state = Path.of(path)
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val target = object : DesktopDestination(folder) {
+            override fun syncDirectory(directory: Path) {
+                if (directory == state.parent) {
+                    assertTrue(Files.isDirectory(state))
+                    throw java.io.IOException("private")
+                }
+                super.syncDirectory(directory)
+            }
+        }
+        val writer = DesktopBackups(state, target, limits)
+        repeat(2) {
+            assertFailsWith<java.io.IOException> { writer.enable(0, 2) }
+            assertTrue(Files.notExists(state.resolve("runs.properties")))
+        }
+        DesktopBackups(state, folder, limits).enable(0, 2)
+    }
+
+    @Test
+    fun failedSyncAfterJournalReplacementStopsPruning() = libraryTest { path ->
+        val state = Path.of(path)
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val writer = DesktopBackups(state, folder, limits)
+        val id = writer.enable(0, 2)
+        for (d in 0..1) assertEquals(CopyResult.Saved, writer.due(d * day, CopyProtection.Plain) { listOf(seriesRow) })
+        val target = object : DesktopDestination(folder) {
+            override fun syncDirectory(directory: Path) {
+                if (directory == state) {
+                    val journal = java.util.Properties()
+                    Files.newInputStream(state.resolve("runs.properties")).use(journal::load)
+                    if (journal.getProperty("success") == (2 * day).toString()) throw java.io.IOException("private")
+                }
+                super.syncDirectory(directory)
+            }
+        }
+        val failing = DesktopBackups(state, target, limits)
+        assertEquals(CopyResult.Failed, failing.due(2 * day, CopyProtection.Plain) { listOf(seriesRow) })
+        assertEquals(listOf(3L, 2L, 1L), writer.discover().scheduled.getValue(id).map { it.header.run!!.number })
+        assertEquals(CopyResult.CleanupIncomplete, writer.reconcile())
+        assertEquals(CopyResult.Saved, writer.due(3 * day, CopyProtection.Plain) { listOf(seriesRow) })
+        assertEquals(listOf(4L, 3L), writer.discover().scheduled.getValue(id).map { it.header.run!!.number })
     }
 
     @Test

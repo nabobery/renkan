@@ -309,6 +309,7 @@ internal class DesktopBackups(private val state: Path, private val destination: 
                     Files.newInputStream(journal).use(records::load)
                     check(records.getProperty("destination") == folder)
                 } catch (_: NoSuchFileException) {
+                    state.toAbsolutePath().parent?.let(destination::syncDirectory)
                     records.setProperty("destination", folder)
                 }
                 records.block()
@@ -326,6 +327,7 @@ internal class DesktopBackups(private val state: Path, private val destination: 
             runCatching { Files.deleteIfExists(pending) }.exceptionOrNull()?.let(failure::addSuppressed)
             throw failure
         }
+        destination.syncDirectory(state)
     }
 
     private fun reportFailures(block: () -> CopyResult) = try {
