@@ -156,6 +156,22 @@ class RenkanFolderTest {
     }
 
     @Test
+    fun cancellationRemovesOwnedStagingBeforeRestart() = libraryTest { path ->
+        val state = Path.of(path)
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val destination = object : DesktopDestination(folder) {
+            override fun link(temp: Path, final: Path) = throw kotlinx.coroutines.CancellationException()
+        }
+        val writer = DesktopBackups(state, destination, limits)
+        writer.enable(0, 2)
+        assertFailsWith<kotlinx.coroutines.CancellationException> {
+            writer.due(0, CopyProtection.Plain) { listOf(seriesRow) }
+        }
+        assertEquals(0L, Files.list(folder).use { it.count() })
+        assertEquals(CopyResult.Interrupted, DesktopBackups(state, folder, limits).reconcile())
+    }
+
+    @Test
     fun directoriesAreUnreadableAndNeverPrunedAsFiles() = libraryTest { path ->
         val state = Path.of(path)
         val folder = Files.createDirectory(state.resolveSibling("copies"))

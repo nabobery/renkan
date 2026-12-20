@@ -67,7 +67,6 @@ internal class DesktopBackups(private val state: Path, private val destination: 
     fun abandonInterruptedAttempt() = reportFailures {
         locked {
             check(containsKey("attempt"))
-            discardStaging(Uuid.parse(getProperty("attempt")))
             finish(CopyResult.Interrupted)
         }
     }
@@ -116,20 +115,15 @@ internal class DesktopBackups(private val state: Path, private val destination: 
                 if (failure is CancellationException) throw failure
                 return@locked finish(resultOf(failure))
             }
-            success(checked)
-            if (run != null) prune(secret) else CopyResult.Saved
+            val result = success(checked)
+            if (run != null && result == CopyResult.Saved) prune(secret) else result
         }
-    }
-
-    private fun Properties.discardStaging(id: Uuid) {
-        getProperty("stagingIdentity")?.let { destination.discardStaging(id, it) }
     }
 
     private fun Properties.recover(secret: RecoverySecret?): CopyResult {
         val attempt = getProperty("attempt")
         if (attempt != null) {
             val id = Uuid.parse(attempt)
-            discardStaging(id)
             val expected = getProperty("expected") ?: return finish(CopyResult.Interrupted)
             val size = getProperty("size")?.toLongOrNull()?.takeIf { it > 0 } ?: return finish(CopyResult.Interrupted)
             val identity = getProperty("identity") ?: return finish(CopyResult.Interrupted)
@@ -152,8 +146,7 @@ internal class DesktopBackups(private val state: Path, private val destination: 
                 copy.identity == identity
             ) {
                 destination.syncDirectory()
-                success(copy, interrupted = true)
-                return CopyResult.Interrupted
+                return success(copy, interrupted = true)
             }
             return finish(CopyResult.Interrupted)
         }
@@ -168,7 +161,7 @@ internal class DesktopBackups(private val state: Path, private val destination: 
         return getProperty("result")?.let(CopyResult::valueOf) ?: CopyResult.NotDue
     }
 
-    private fun Properties.success(checked: CheckedCopy, interrupted: Boolean = false) {
+    private fun Properties.success(checked: CheckedCopy, interrupted: Boolean = false): CopyResult {
         val run = checked.header.run
         if (run != null) {
             setProperty("success", checked.header.createdAtMillis.toString())
@@ -177,15 +170,19 @@ internal class DesktopBackups(private val state: Path, private val destination: 
             setProperty("digest.${run.number}", checked.digest)
             checked.identity?.let { setProperty("key.${run.number}", it) }
         }
-        finish(if (interrupted) CopyResult.Interrupted else CopyResult.Saved, pruning = run != null && !interrupted)
+        return finish(if (interrupted) CopyResult.Interrupted else CopyResult.Saved, pruning = run != null && !interrupted)
     }
 
     private fun Properties.finish(result: CopyResult, pruning: Boolean = false): CopyResult {
+        val staging = getProperty("stagingIdentity")
+        val needsCleanup = result == CopyResult.Saved || result == CopyResult.Interrupted
+        val cleaned = !needsCleanup || staging == null || destination.discardStaging(Uuid.parse(getProperty("attempt")), staging)
+        val outcome = if (cleaned) result else CopyResult.CleanupIncomplete
         for (key in listOf("attempt", "time", "run", "expected", "identity", "stagingIdentity", "size", "deleting")) remove(key)
-        if (pruning) setProperty("pruning", "true") else remove("pruning")
-        setProperty("result", result.name)
+        if (pruning && cleaned) setProperty("pruning", "true") else remove("pruning")
+        setProperty("result", outcome.name)
         save()
-        return result
+        return outcome
     }
 
     private fun Properties.forget(number: Long) {

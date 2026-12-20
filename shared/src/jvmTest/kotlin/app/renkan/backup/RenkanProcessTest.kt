@@ -101,6 +101,46 @@ class RenkanProcessTest {
     }
 
     @Test
+    fun recoveryRestoresAFileSwappedAfterTheStagingCheck() = swapDuringCleanup(occupied = false)
+
+    @Test
+    fun recoveryKeepsBothReplacementsWhenTheOriginalNameIsTaken() = swapDuringCleanup(occupied = true)
+
+    private fun swapDuringCleanup(occupied: Boolean) = libraryTest { path ->
+        val state = Path.of(path)
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val writer = DesktopBackups(state, folder, smallLimits)
+        val id = writer.enable(0, 2)
+        writer.due(0, CopyProtection.Plain) { listOf(seriesRow) }
+        killChildWhenReady(RenkanWriterChild::class.java, "published", path)
+        val partial = staging(folder).single()
+        val other = Files.writeString(folder.resolve("other"), "first")
+        val destination = object : DesktopDestination(folder) {
+            override fun identity(path: Path): String? = super.identity(path).also {
+                if (path == partial && Files.exists(other)) {
+                    Files.move(other, partial, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+                }
+            }
+
+            override fun link(temp: Path, final: Path) {
+                if (occupied && final == partial) Files.writeString(partial, "second", java.nio.file.StandardOpenOption.CREATE_NEW)
+                super.link(temp, final)
+            }
+        }
+        val result = DesktopBackups(state, destination, smallLimits).reconcile()
+        assertEquals(if (occupied) CopyResult.CleanupIncomplete else CopyResult.Interrupted, result)
+        assertEquals(if (occupied) "second" else "first", Files.readString(partial))
+        val retained = Files.walk(folder).use { paths ->
+            paths.filter { Files.isRegularFile(it) && it != partial && !it.toString().endsWith(".rkn") }.toList()
+        }
+        if (occupied) assertEquals("first", Files.readString(retained.single())) else assertTrue(retained.isEmpty())
+        assertEquals(result, writer.reconcile())
+        assertEquals(NEXT, writer.lastSuccess())
+        assertEquals(listOf(2L, 1L), writer.discover().scheduled.getValue(id).map { it.header.run!!.number })
+        assertEquals(CopyResult.Saved, writer.due(2 * NEXT, CopyProtection.Plain) { listOf(seriesRow) })
+    }
+
+    @Test
     fun interruptedRunReportsItAndKeepsThePreviousCopy() {
         for (point in listOf("before", "writing", "verified", "published", "checked")) libraryTest { path ->
             val state = Path.of(path)

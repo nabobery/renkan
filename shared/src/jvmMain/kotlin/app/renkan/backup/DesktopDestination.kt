@@ -9,6 +9,7 @@ import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
@@ -59,7 +60,7 @@ internal open class DesktopDestination(val folder: Path) {
     private fun discard(path: Path, created: String?) {
         if (created == null) return
         try {
-            if (identity(path) == created) Files.delete(path)
+            removeOwned(path, created)
         } catch (_: IOException) {
             // Cleanup cannot change the outcome of publication.
         } catch (_: SecurityException) {
@@ -80,25 +81,48 @@ internal open class DesktopDestination(val folder: Path) {
         }
     }
 
-    open fun remove(checked: CheckedCopy): Boolean {
-        if (checked.identity == null || identity(checked.path) != checked.identity) return false
-        Files.delete(checked.path)
-        return true
+    open fun remove(checked: CheckedCopy): Boolean =
+        checked.identity != null && removeOwned(checked.path, checked.identity)
+
+    private fun removeOwned(path: Path, expected: String): Boolean {
+        try {
+            if (identity(path) != expected) return false
+        } catch (_: NoSuchFileException) {
+            return false
+        } catch (_: NonRegularCopy) {
+            return false
+        }
+        val directory = Files.createTempDirectory(folder, ".renkan-cleanup-")
+        val claimed = directory.resolve(path.fileName)
+        try {
+            Files.move(path, claimed, ATOMIC_MOVE)
+            val owned = try {
+                identity(claimed) == expected
+            } catch (_: NonRegularCopy) {
+                false
+            }
+            // Restore a concurrent replacement exclusively. A rename back can overwrite a newer arrival.
+            if (!owned) link(claimed, path)
+            Files.delete(claimed)
+            return owned
+        } catch (failure: UnsupportedOperationException) {
+            throw IOException("Cleanup unavailable", failure)
+        } finally {
+            if (Files.notExists(claimed, NOFOLLOW_LINKS)) Files.delete(directory)
+        }
     }
 
     fun path(id: Uuid): Path = folder.resolve("renkan-$id.rkn")
 
     private fun stagingPath(id: Uuid): Path = folder.resolve(".$id.partial")
 
-    fun discardStaging(id: Uuid, expected: String) {
-        val temp = stagingPath(id)
-        try {
-            if (identity(temp) == expected) Files.delete(temp)
-        } catch (_: NoSuchFileException) {
-            // Already removed before the interruption.
-        } catch (_: NonRegularCopy) {
-            // A replacement belongs to someone else.
-        }
+    fun discardStaging(id: Uuid, expected: String): Boolean = try {
+        removeOwned(stagingPath(id), expected)
+        true
+    } catch (_: IOException) {
+        false
+    } catch (_: SecurityException) {
+        false
     }
 
     fun write(
@@ -134,8 +158,9 @@ internal open class DesktopDestination(val folder: Path) {
             return checkFile(target, files, secret).also {
                 valid(it.header == copy.header && it.digest == expected && it.identity == expectedIdentity)
             }
-        } finally {
+        } catch (failure: Throwable) {
             discard(temp, created)
+            throw failure
         }
     }
 
@@ -147,7 +172,7 @@ internal open class DesktopDestination(val folder: Path) {
         return CheckedCopy(path, header, digest.digest().toHexString(), before)
     }
 
-    fun identity(path: Path): String? {
+    open fun identity(path: Path): String? {
         val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
         if (!attributes.isRegularFile) throw NonRegularCopy()
         val key = attributes.fileKey() ?: return windowsFileKey(path)
