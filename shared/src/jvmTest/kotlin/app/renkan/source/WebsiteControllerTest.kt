@@ -26,7 +26,6 @@ import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceLinkFixture
 import app.renkan.library.storage.SourceOrigin
-import app.renkan.library.storage.withLibrary
 import app.renkan.library.storage.SourceProfileId
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
@@ -138,11 +137,10 @@ class WebsiteControllerTest {
 
         /** A title from a backup that names [source], with the chapter the scripted source lists. */
         suspend fun seedImported(source: ConfiguredSource, seriesKey: String = "/s/1"): EditionId {
-            val stated = withLibrary(library.databasePath) { db ->
-                db.read { it.remote.source(source.id)!!.configuration.sourceId.value.toString() }
-            }
+            val db = library.openDatabase()
+            val stated = db.read { it.remote.source(source.id)!!.configuration.sourceId.value.toString() }
             return SourceLinkFixture.restore(
-                library.databasePath,
+                db,
                 listOf(
                     SourceLinkFixture.title(
                         seriesKey = seriesKey,

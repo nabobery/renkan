@@ -27,7 +27,6 @@ import app.renkan.library.storage.SourceLink
 import app.renkan.library.storage.SourceLinkCounts
 import app.renkan.library.storage.SourceLinkFixture
 import app.renkan.library.storage.SourceLinkRefusal
-import app.renkan.library.storage.withLibrary
 import app.renkan.library.LibraryState
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
@@ -176,7 +175,7 @@ class SourceControllerTest {
          */
         suspend fun seedImported(index: Int = 0, added: Boolean = false, seriesKey: String = "/s/1", chapters: List<String> = listOf("/b/1")): EditionId =
             SourceLinkFixture.restore(
-                library.databasePath,
+                library.openDatabase(),
                 listOf(
                     SourceLinkFixture.title(
                         seriesKey = seriesKey,
@@ -203,10 +202,8 @@ class SourceControllerTest {
         }
 
         /** The imported title's edition, as the library stored it. */
-        suspend fun importedEdition(seriesKey: String = "/s/1"): EditionId = withLibrary(library.databasePath) { db ->
-            db.read { reader ->
-                reader.series().flatMap { s -> reader.editions(s.id) }.single { reader.imports.title(it.id)?.facts?.seriesKey == seriesKey }.id
-            }
+        suspend fun importedEdition(seriesKey: String = "/s/1"): EditionId = library.openDatabase().read { reader ->
+            reader.series().flatMap { s -> reader.editions(s.id) }.single { reader.imports.title(it.id)?.facts?.seriesKey == seriesKey }.id
         }
 
         /** Sets up the source number [index] and waits for what it lists. */
@@ -1296,7 +1293,7 @@ class SourceControllerTest {
             val titles = listOf("/s/1", "/s/2").map {
                 SourceLinkFixture.title(seriesKey = it, sourceKey = SourceFixture.sourceIds.first().value.toString(), added = false)
             }
-            val editions = SourceLinkFixture.restore(databasePath, titles)
+            val editions = SourceLinkFixture.restore(library.openDatabase(), titles)
             sources.open(ListedTitle("/s/1", "Title 1"))
             browsing { it.opened?.matches?.isNotEmpty() == true }
             sources.linkMatch(editions.getValue("/s/1"))
