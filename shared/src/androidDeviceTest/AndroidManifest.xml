@@ -17,7 +17,9 @@
         <provider
             android:name="app.renkan.backup.PickedFileProvider"
             android:authorities="${applicationId}.picked"
-            android:exported="false" />
+            android:exported="false">
+            <grant-uri-permission android:pathPrefix="/tree/" />
+        </provider>
         <service
             android:name="app.renkan.activation.TrialService"
             android:exported="false"
