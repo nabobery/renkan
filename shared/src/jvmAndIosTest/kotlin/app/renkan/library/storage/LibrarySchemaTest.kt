@@ -17,20 +17,146 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(15, connection.long("PRAGMA user_version"))
+            assertEquals(16, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf(
                     "catalog_choice", "catalog_package", "catalog_source", "catalog_source_mirror", "category", "chapter", "chapter_bookmark",
-                    "chapter_completion", "edition", "edition_category", "extension_probe", "extension_version", "import_collection", "import_commit", "import_receipt",
+                    "chapter_completion", "disconnected_imported_chapter", "disconnected_imported_edition", "disconnected_imported_edition_category",
+                    "disconnected_imported_edition_text", "disconnected_imported_saved_search", "disconnected_imported_source",
+                    "disconnected_remote_chapter", "disconnected_remote_chapter_group", "disconnected_remote_edition", "disconnected_saved_search",
+                    "disconnected_saved_search_filter", "disconnected_saved_search_filter_step", "disconnected_series",
+                    "edition", "edition_category", "extension_probe", "extension_version", "import_collection", "import_commit", "import_receipt",
                     "import_receipt_count", "import_receipt_group", "imported_category", "imported_chapter", "imported_edition", "imported_edition_category",
                     "imported_edition_text", "imported_saved_search", "imported_source", "local_file_binding",
-                    "manifest_revision", "page", "reading_history", "reading_progress", "remote_chapter", "remote_chapter_group", "remote_edition", "repository_approved_origin",
+                    "manifest_revision", "page", "reading_history", "reading_progress", "recovery_receipt", "remote_chapter", "remote_chapter_group", "remote_edition", "repository_approved_origin",
                     "saved_search", "saved_search_filter", "saved_search_filter_step", "series", "source_instance", "source_origin", "source_repository",
                 ),
                 connection.texts("SELECT name FROM pragma_table_list WHERE schema = 'main' AND strict = 1 ORDER BY name"),
             )
         }
+    }
+
+    @Test
+    fun disconnectedRecordsKeepRelationshipsWithoutConnectingToASource() = libraryTest { path ->
+        withLibrary(path) {}
+        val digest = "f".repeat(64)
+        val valid = listOf(
+            "INSERT INTO series (id, title) VALUES ('s', 'Series')",
+            "INSERT INTO edition (id, series_id) VALUES ('e', 's'), ('f', 's'), ('g', 's')",
+            "INSERT INTO chapter (id, edition_id) VALUES ('c', 'e'), ('d', 'e'), ('b', 'f'), ('a', 'g')",
+            "INSERT INTO disconnected_series VALUES ('s', 1)",
+            "INSERT INTO disconnected_remote_edition VALUES ('e', 9, 100, 1), ('f', 9, 200, 0)",
+            "INSERT INTO disconnected_remote_chapter VALUES ('c', 'e', 'Chapter', 0, 1), ('d', 'e', NULL, 0, 0)",
+            "INSERT INTO disconnected_remote_chapter_group VALUES ('c', 0, 'Group')",
+            "INSERT INTO disconnected_saved_search VALUES ('q', 9, 'Name', ''), ('r', 10, 'Name', '')",
+            "INSERT INTO disconnected_saved_search_filter VALUES ('q', 0, 'sort', 'Date', 0, 1, 0)",
+            "INSERT INTO disconnected_saved_search_filter_step VALUES ('q', 0, 0, 'Date', 0, 1)",
+            "INSERT INTO import_collection VALUES ('i', 'android'), ('j', 'android')",
+            "INSERT INTO imported_category (id, collection_id, name) VALUES ('k', 'i', 'Shelf'), ('m', 'j', 'Shelf')",
+            "INSERT INTO disconnected_imported_source VALUES ('i', 7, 'Label', 'Label'), ('j', 8, NULL, NULL)",
+            "INSERT INTO disconnected_imported_edition (edition_id, collection_id, origin, added) VALUES ('e', 'i', 7, 1), ('f', 'i', 7, 0)",
+            "INSERT INTO disconnected_imported_edition_text VALUES ('e', 'genre', 0, 'Mystery')",
+            "INSERT INTO disconnected_imported_edition_category VALUES ('i', 'e', 'k')",
+            "INSERT INTO disconnected_imported_chapter (chapter_id, edition_id, position, generation) VALUES ('c', 'e', 0, 0)",
+            "INSERT INTO disconnected_imported_saved_search VALUES ('q', 'i', 7, 0, 'First', NULL, NULL), ('r', 'i', 7, 1, 'Next', '', '[]')",
+            "INSERT INTO recovery_receipt VALUES ('attempt', '$digest', 1), ('again', '$digest', 2)",
+        )
+        val invalid = listOf(
+            "INSERT INTO disconnected_series VALUES ('s', 2)",
+            "INSERT INTO disconnected_series VALUES ('missing', 2)",
+            "INSERT INTO disconnected_remote_edition VALUES ('e', 4, 10, 0)",
+            "INSERT INTO disconnected_remote_edition VALUES ('missing', 4, 10, 0)",
+            "UPDATE disconnected_remote_edition SET added = 2",
+            "INSERT INTO disconnected_remote_chapter VALUES ('c', 'e', NULL, 2, 0)",
+            "INSERT INTO disconnected_remote_chapter VALUES ('b', 'e', NULL, 2, 0)",
+            "INSERT INTO disconnected_remote_chapter VALUES ('a', 'g', NULL, 2, 0)",
+            "UPDATE disconnected_remote_chapter SET listed = 1 WHERE chapter_id = 'd'",
+            "UPDATE disconnected_remote_chapter SET listed = -1",
+            "UPDATE disconnected_remote_chapter SET name = ''",
+            "UPDATE disconnected_remote_chapter SET position = -1",
+            "INSERT INTO disconnected_remote_chapter_group VALUES ('c', 0, 'Other')",
+            "INSERT INTO disconnected_remote_chapter_group VALUES ('b', 0, 'Other')",
+            "UPDATE disconnected_remote_chapter_group SET position = -1",
+            "UPDATE disconnected_remote_chapter_group SET name = ''",
+            "INSERT INTO disconnected_saved_search VALUES ('q', 10, 'Other', '')",
+            "INSERT INTO disconnected_saved_search VALUES ('x', 9, 'Name', '')",
+            "UPDATE disconnected_saved_search SET name = ' '",
+            "UPDATE disconnected_saved_search SET name = ''",
+            "INSERT INTO disconnected_saved_search_filter VALUES ('q', 0, 'text', '', NULL, NULL, NULL)",
+            "INSERT INTO disconnected_saved_search_filter VALUES ('x', 0, 'text', '', NULL, NULL, NULL)",
+            "UPDATE disconnected_saved_search_filter SET position = -1",
+            "UPDATE disconnected_saved_search_filter SET kind = 'unknown', label = NULL, ascending = NULL, among = NULL",
+            "UPDATE disconnected_saved_search_filter SET label = NULL",
+            "UPDATE disconnected_saved_search_filter SET number = -1",
+            "UPDATE disconnected_saved_search_filter SET number = NULL",
+            "UPDATE disconnected_saved_search_filter SET among = 0",
+            "UPDATE disconnected_saved_search_filter SET among = NULL",
+            "UPDATE disconnected_saved_search_filter SET ascending = 2",
+            "UPDATE disconnected_saved_search_filter SET ascending = NULL",
+            "INSERT INTO disconnected_saved_search_filter VALUES ('q', 1, 'include', NULL, 3, NULL, NULL)",
+            "INSERT INTO disconnected_saved_search_filter VALUES ('q', 1, 'toggle', NULL, 2, NULL, NULL)",
+            "INSERT INTO disconnected_saved_search_filter_step VALUES ('q', 0, 0, 'Other', 0, 1)",
+            "INSERT INTO disconnected_saved_search_filter_step VALUES ('q', 1, 0, 'Other', 0, 1)",
+            "UPDATE disconnected_saved_search_filter_step SET depth = -1",
+            "UPDATE disconnected_saved_search_filter_step SET earlier = -1",
+            "UPDATE disconnected_saved_search_filter_step SET among = 0",
+            "INSERT INTO disconnected_imported_source VALUES ('i', 7, NULL, NULL)",
+            "INSERT INTO disconnected_imported_source VALUES ('missing', 7, NULL, NULL)",
+            "UPDATE disconnected_imported_source SET label = '', shown_label = NULL",
+            "UPDATE disconnected_imported_source SET label = 'a' || char(0), shown_label = NULL",
+            "UPDATE disconnected_imported_source SET shown_label = 'Other'",
+            "INSERT INTO disconnected_imported_edition (edition_id, collection_id, origin, added) VALUES ('e', 'j', 8, 1)",
+            "INSERT INTO disconnected_imported_edition (edition_id, collection_id, origin, added) VALUES ('missing', 'j', 8, 1)",
+            "UPDATE disconnected_imported_edition SET origin = 8",
+            "UPDATE disconnected_imported_edition SET added = 2",
+            "UPDATE disconnected_imported_edition SET has_details = 2",
+            "UPDATE disconnected_imported_edition SET in_library = 2",
+            "INSERT INTO disconnected_imported_edition_text VALUES ('g', 'genre', 1, 'Novel')",
+            "INSERT INTO disconnected_imported_edition_text VALUES ('e', 'genre', 0, 'Novel')",
+            "UPDATE disconnected_imported_edition_text SET kind = 'unknown'",
+            "UPDATE disconnected_imported_edition_text SET position = -1",
+            "INSERT INTO disconnected_imported_edition_category VALUES ('i', 'e', 'k')",
+            "INSERT INTO disconnected_imported_edition_category VALUES ('j', 'e', 'm')",
+            "INSERT INTO disconnected_imported_edition_category VALUES ('i', 'e', 'm')",
+            "INSERT INTO disconnected_imported_chapter (chapter_id, edition_id, position, generation) VALUES ('c', 'e', 1, 0)",
+            "INSERT INTO disconnected_imported_chapter (chapter_id, edition_id, position, generation) VALUES ('d', 'e', 0, 0)",
+            "INSERT INTO disconnected_imported_chapter (chapter_id, edition_id, position, generation) VALUES ('a', 'g', 0, 0)",
+            "INSERT INTO disconnected_imported_chapter (chapter_id, edition_id, position, generation) VALUES ('b', 'e', 1, 0)",
+            "UPDATE disconnected_imported_chapter SET position = -1",
+            "UPDATE disconnected_imported_chapter SET generation = -1",
+            "UPDATE disconnected_imported_chapter SET number_bits = 2147483648",
+            "UPDATE disconnected_imported_chapter SET read = 2",
+            "UPDATE disconnected_imported_chapter SET bookmarked = 2",
+            "UPDATE disconnected_imported_chapter SET read_duration_ms = 1",
+            "UPDATE disconnected_imported_saved_search SET id = 'r' WHERE id = 'q'",
+            "UPDATE disconnected_imported_saved_search SET id = '' WHERE id = 'q'",
+            "UPDATE disconnected_imported_saved_search SET id = 'a' || char(0) WHERE id = 'q'",
+            "UPDATE disconnected_imported_saved_search SET origin = 8",
+            "UPDATE disconnected_imported_saved_search SET source_written = 2",
+            "UPDATE disconnected_imported_saved_search SET name = ''",
+            "UPDATE disconnected_imported_saved_search SET name = 'a' || char(0)",
+            "UPDATE disconnected_imported_saved_search SET query = 'a' || char(0)",
+            "UPDATE disconnected_imported_saved_search SET filters = 'a' || char(0)",
+            "INSERT INTO recovery_receipt VALUES ('attempt', '${"c".repeat(64)}', 3)",
+            "INSERT INTO recovery_receipt VALUES ('', '$digest', 3)",
+            "INSERT INTO recovery_receipt VALUES ('a' || char(0), '$digest', 3)",
+            "INSERT INTO recovery_receipt VALUES ('next', 'ffff', 3)",
+            "INSERT INTO recovery_receipt VALUES ('next', '${"G".repeat(64)}', 3)",
+            "INSERT INTO recovery_receipt VALUES ('next', '${digest.take(63)}' || char(0), 3)",
+        )
+        withRawConnection(path) { connection ->
+            connection.execSQL("PRAGMA foreign_keys = ON")
+            valid.forEach(connection::execSQL)
+            for (sql in invalid) {
+                val failure = assertFailsWith<SQLiteException>(sql) { connection.execSQL(sql) }
+                assertTrue("constraint failed" in failure.message.orEmpty(), "$sql: ${failure.message}")
+            }
+            for (table in listOf("source_instance", "remote_edition", "saved_search", "imported_source", "import_receipt")) {
+                assertEquals(0, connection.long("SELECT count(*) FROM $table"))
+            }
+        }
+        assertEquals(emptyList(), integrityProblems(path))
     }
 
     @Test
@@ -567,16 +693,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 16")
+        rawExecute(path, "PRAGMA user_version = 17")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 16. This build supports version 15.", failure.message)
+        assertEquals("The library uses schema version 17. This build supports version 16.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(16, connection.long("PRAGMA user_version"))
+            assertEquals(17, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 15")
+        rawExecute(path, "PRAGMA user_version = 16")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 
