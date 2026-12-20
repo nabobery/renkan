@@ -10,6 +10,7 @@ import app.renkan.backup.RenkanCopy
 import app.renkan.backup.ReviewedMerge
 import app.renkan.backup.copyTextBytes
 import app.renkan.backup.validateRows
+import app.renkan.library.Agreement
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
@@ -248,6 +249,52 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
     internal suspend fun backupSnapshot(limits: SnapshotLimits, selection: BackupSelection = BackupSelection()): List<BackupRow> {
         val context = currentCoroutineContext()
         return read { connection.backupRows(limits, selection) { context.ensureActive() } }
+    }
+
+    internal suspend fun reviewReconnection(
+        edition: EditionId,
+        ticket: SourceTicket,
+        listing: RemoteEditionListing,
+        keys: Map<ChapterId, String>,
+        agreement: Agreement,
+        hiddenCategory: CategoryId? = null,
+        sites: Set<SiteOrigin> = emptySet(),
+    ): ReviewedReconnection = transaction("BEGIN DEFERRED", ::SqlLibraryReader) { reader ->
+        ReviewedReconnection.review(connection, reader.remote, edition, ticket, listing, keys, agreement, hiddenCategory, sites)
+    }
+
+    /**
+     * Cancellation and withdrawal can stop the transfer through its final check. After that, finish
+     * the commit and read the stored match even if the caller is cancelled or the answer is lost.
+     */
+    internal suspend fun confirmReconnection(review: ReviewedReconnection): ReconnectionResult {
+        val caller = currentCoroutineContext()
+        return withContext(NonCancellable) {
+            withContext(confinement) {
+                caller.ensureActive()
+                val retry = review.submittedTo(connection)
+                val failure = if (retry) null else try {
+                    transaction("BEGIN IMMEDIATE", ::SqlLibraryWriter) {
+                        review.confirm(connection, it.remote) { caller.ensureActive() }
+                    }
+                    null
+                } catch (failure: Exception) {
+                    if (!review.submittedTo(connection)) throw failure
+                    failure
+                }
+                val stored = try {
+                    read { review.stored(it.remote) }
+                } catch (_: Exception) {
+                    null
+                }
+                when {
+                    stored == null -> ReconnectionResult.Unknown
+                    !stored -> throw failure ?: LibraryStaleStateException("The title or source no longer matches.")
+                    retry -> ReconnectionResult.AlreadyReconnected
+                    else -> ReconnectionResult.Reconnected
+                }
+            }
+        }
     }
 
     /** After an uncertain commit, query only the receipt. A null result means this attempt has no receipt. */

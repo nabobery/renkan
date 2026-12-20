@@ -7,6 +7,7 @@ import kotlin.test.assertEquals
 
 class BackupInventoryTest {
     private val deviceOnly = mapOf(
+        "reconnected_edition" to "edition_id origin",
         "recovery_receipt" to "attempt_id content_sha256 applied_at",
         "local_file_binding" to "id access_reference edition_id chapter_id file_modified_at grant_reference display_name kind",
         "source_repository" to "id address enabled request snapshot name badge_label signing_key website discord icon_url separate_list_url refreshed_at failure failed_at",

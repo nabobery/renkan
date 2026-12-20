@@ -2,6 +2,7 @@ package app.renkan.source
 
 import app.renkan.activation.ActivePackages
 import app.renkan.activation.Sha256
+import app.renkan.library.Agreement
 import app.renkan.library.RemoteChapters
 import app.renkan.library.RemoteLinks
 import app.renkan.library.index.ChapterChangedException
@@ -13,6 +14,7 @@ import app.renkan.library.index.PageSink
 import app.renkan.library.index.RemotePageImage
 import app.renkan.library.index.RemotePageSource
 import app.renkan.library.index.RemotePages
+import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.LibraryDatabase
@@ -22,6 +24,7 @@ import app.renkan.library.storage.LibraryWriter
 import app.renkan.library.storage.ManifestRevisionId
 import app.renkan.library.storage.PageReference
 import app.renkan.library.storage.PageSize
+import app.renkan.library.storage.ReconnectionResult
 import app.renkan.library.storage.RemoteAddOutcome
 import app.renkan.library.storage.RemoteAddResult
 import app.renkan.library.storage.RemoteChapterListing
@@ -150,6 +153,26 @@ class SourceGateway(
             load { it.remote.isInLibrary(source, found.listing.seriesKey, found.listing.editionKey) },
             sites(source),
         )
+    }
+
+    internal suspend fun reviewReconnection(
+        title: TitleListing,
+        edition: EditionId,
+        keys: Map<ChapterId, String>,
+        agreement: Agreement,
+        hiddenCategory: CategoryId? = null,
+    ): Reconnection = accounts.withLock {
+        requireAccount(title.ticket.sourceId, title.account)
+        val library = database()
+        val match = permitted {
+            library.reviewReconnection(edition, title.ticket, title.listing, keys, agreement, hiddenCategory, title.sites)
+        }
+        Reconnection(agreement) {
+            accounts.withLock {
+                requireAccount(title.ticket.sourceId, title.account)
+                permitted { database().confirmReconnection(match) }
+            }
+        }
     }
 
     /**
@@ -575,4 +598,9 @@ class SourceGateway(
             else -> toString()
         }
     }
+}
+
+internal class Reconnection(private val agreement: Agreement, private val connect: suspend () -> ReconnectionResult) {
+    fun cancel() = agreement.end()
+    suspend fun confirm() = connect()
 }

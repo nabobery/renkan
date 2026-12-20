@@ -56,7 +56,7 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
 
     override val activation: ActivationReader = SqlActivationReader(connection, ::requireActive)
 
-    override val remote: RemoteLibraryReader = SqlRemoteLibraryReader(connection, ::requireActive)
+    override val remote: SqlRemoteLibraryReader = SqlRemoteLibraryReader(connection, ::requireActive)
 
     override val display = LibraryDisplay(connection, ::requireActive)
 

@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 16
+    const val VERSION = 17
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -785,6 +785,17 @@ internal object LibrarySchema {
                 applied_at INTEGER NOT NULL
             ) STRICT
             """,
+        ),
+        // The live keys stay in remote_edition. Keep the original grouping with still-disconnected
+        // titles and inactive searches when a later copy is made.
+        listOf(
+            """
+            CREATE TABLE reconnected_edition (
+                edition_id TEXT NOT NULL PRIMARY KEY REFERENCES remote_edition (edition_id),
+                origin INTEGER NOT NULL
+            ) STRICT
+            """,
+            "CREATE INDEX reconnected_origin ON reconnected_edition (origin)",
         ),
     )
 
