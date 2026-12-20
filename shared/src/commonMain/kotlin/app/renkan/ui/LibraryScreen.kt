@@ -153,6 +153,8 @@ private sealed interface LibraryDialog {
  * [onRepositories] shows the extension repositories and [onSources] the sources set up with their
  * extensions, on a platform that has them. [onCheckBackup] looks into a backup file. [onRefresh] asks an edition's source for new chapters.
  * An edition says so when its source is one of [sources] and can't be asked now.
+ * [onLinkToSource] offers a title from a backup a link to its source, from the title's menu and from
+ * Outside the library, on a platform that can ask a source.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -164,6 +166,7 @@ fun LibraryScreen(
     onRefresh: ((EditionId) -> Unit)? = null,
     sources: Map<SourceInstanceId, SourceStanding> = emptyMap(),
     onCheckBackup: (() -> Unit)? = null,
+    onLinkToSource: ((EditionId, CategoryId?) -> Unit)? = null,
 ) {
     val display = LocalRestoreDisplay.current
     val visibility = display?.visibility
@@ -249,6 +252,7 @@ fun LibraryScreen(
                 onRefresh = onRefresh,
                 sources = sources,
                 onCheckBackup = onCheckBackup,
+                onLinkToSource = onLinkToSource,
                 modifier = contentModifier,
             )
         }
@@ -258,7 +262,7 @@ fun LibraryScreen(
             if (open !is LibraryDialog.EditionCategories) SideEffect { dialog = null }
         } else {
             val actions = key(open) { dialogActions(library, listed.listingVersion) }
-            LibraryDialogs(open, state, if (open == LibraryDialog.Outside) library else actions, shownFilter) { next ->
+            LibraryDialogs(open, state, if (open == LibraryDialog.Outside) library else actions, shownFilter, onLinkToSource, sources) { next ->
                 if (open == LibraryDialog.Outside || actions.current()) dialog = next
             }
         }
@@ -445,6 +449,7 @@ private fun LibraryContent(
     onRefresh: ((EditionId) -> Unit)?,
     sources: Map<SourceInstanceId, SourceStanding>,
     onCheckBackup: (() -> Unit)?,
+    onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     val history = state.historyFor(includeHidden = showHidden)
@@ -471,7 +476,7 @@ private fun LibraryContent(
             )
             Panes(
                 state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
-                revealed, agreement, Modifier.weight(1f),
+                revealed, agreement, onLinkToSource, Modifier.weight(1f),
             )
         }
     }
@@ -493,12 +498,16 @@ private fun Panes(
     onCheckBackup: (() -> Unit)?,
     revealed: CategoryId?,
     agreement: Agreement,
+    onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(modifier.fillMaxWidth()) {
         if (maxWidth >= TwoPaneWidth) {
             Row(Modifier.fillMaxSize()) {
-                Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, revealed, agreement, Modifier.weight(1f).fillMaxHeight())
+                Editions(
+                    state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
+                    revealed, agreement, onLinkToSource, Modifier.weight(1f).fillMaxHeight(),
+                )
                 VerticalDivider()
                 History(history, heading = true, onOpen = library::openChapter, modifier = Modifier.width(HistoryWidth).fillMaxHeight())
             }
@@ -511,7 +520,10 @@ private fun Panes(
                     Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Recently read", maxLines = 1, overflow = TextOverflow.Ellipsis) })
                 }
                 if (tab == 0) {
-                    Editions(state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, revealed, agreement, Modifier.weight(1f))
+                    Editions(
+                        state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
+                        revealed, agreement, onLinkToSource, Modifier.weight(1f),
+                    )
                 } else {
                     History(history, heading = false, onOpen = library::openChapter, modifier = Modifier.weight(1f))
                 }
@@ -534,6 +546,7 @@ private fun Editions(
     onCheckBackup: (() -> Unit)?,
     revealed: CategoryId?,
     agreement: Agreement,
+    onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
     if (state.editions.isEmpty()) {
@@ -574,7 +587,10 @@ private fun Editions(
             // A source can list thousands of chapters, so each is an item of its own in the edition's card.
             item(key = "edition:${edition.id.value}", contentType = "edition") {
                 CardPart(first = true, last = edition.chapters.isEmpty(), Modifier.padding(top = 16.dp)) {
-                    EditionHeader(edition, state.categories, state.writable, idle, library, onDialog, onRefresh, edition.sourceId?.let(sources::get))
+                    EditionHeader(
+                        edition, state.categories, state.writable, idle, library, onDialog, onRefresh,
+                        edition.sourceId?.let(sources::get), onLinkToSource, revealed, sources,
+                    )
                 }
             }
             itemsIndexed(edition.chapters, key = { _, chapter -> "chapter:${chapter.id.value}" }, contentType = { _, _ -> "chapter" }) { index, chapter ->
@@ -663,6 +679,9 @@ private fun EditionHeader(
     onDialog: (LibraryDialog) -> Unit,
     onRefresh: ((EditionId) -> Unit)?,
     standing: SourceStanding?,
+    onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
+    revealed: CategoryId?,
+    sources: Map<SourceInstanceId, SourceStanding>,
 ) {
     Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)) {
         Column(Modifier.weight(1f)) {
@@ -674,7 +693,7 @@ private fun EditionHeader(
             edition.editionName?.let {
                 Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
-            edition.importedFrom?.let { ImportedHeader(it) }
+            edition.importedFrom?.let { ImportedHeader(it, linked = edition.fromSource || edition.hasFile) }
             edition.sourceName?.let {
                 Text("From $it", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
@@ -683,7 +702,19 @@ private fun EditionHeader(
                 Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
+        val canLink = !edition.fromSource && edition.removedAt == null && !edition.hasFile &&
+            edition.importedFrom?.canLinkToSource(edition.importedSource, sources) == true
         Menu("More actions for ${edition.label()}", edition) { edition, close ->
+            if (onLinkToSource != null && canLink) {
+                DropdownMenuItem(
+                    text = { Text("Link to its source") },
+                    enabled = writable,
+                    onClick = {
+                        close()
+                        onLinkToSource(edition.id, revealed)
+                    },
+                )
+            }
             if (edition.fromSource && onRefresh != null) {
                 DropdownMenuItem(
                     text = { Text("Check for new chapters") },
@@ -1040,7 +1071,15 @@ internal class DialogActions(private val library: LocalLibrary, private val vers
 }
 
 @Composable
-private fun LibraryDialogs(dialog: LibraryDialog, state: LibraryState, library: LocalLibrary, filter: LibraryFilter, onDialog: (LibraryDialog?) -> Unit) {
+private fun LibraryDialogs(
+    dialog: LibraryDialog,
+    state: LibraryState,
+    library: LocalLibrary,
+    filter: LibraryFilter,
+    onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
+    standings: Map<SourceInstanceId, SourceStanding>,
+    onDialog: (LibraryDialog?) -> Unit,
+) {
     val idle = state.activity == null && state.writable
     when (dialog) {
         LibraryDialog.ManageCategories -> ManageCategoriesDialog(state.categories, library, onDialog)
@@ -1060,7 +1099,7 @@ private fun LibraryDialogs(dialog: LibraryDialog, state: LibraryState, library: 
         is LibraryDialog.ChangeCategory -> CategoryChangeDialog(dialog.categoryId, dialog.delete, library) {
             onDialog(LibraryDialog.ManageCategories)
         }
-        LibraryDialog.Outside -> OutsideDialog(state, library) { onDialog(null) }
+        LibraryDialog.Outside -> OutsideDialog(state, library, onLinkToSource, standings) { onDialog(null) }
         LibraryDialog.Removed -> RemovedDialog(state, enabled = idle, library) { onDialog(null) }
     }
 }
