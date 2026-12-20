@@ -30,23 +30,43 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.renkan.backup.DEVICE_FILES
+import app.renkan.backup.LOCAL_FILES
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.CategoryImpact
+import app.renkan.library.storage.ChapterGroup
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportedOrigin
 import app.renkan.library.storage.ListingPage
+import app.renkan.library.storage.SourceInstanceId
+import app.renkan.source.SourceStanding
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.ensureActive
 
+/** Where a title from a backup came from, and whether a file or a source it was [linked] to gives it pages. */
 @Composable
-internal fun ImportedHeader(origin: ImportedOrigin) {
-    val source = if (origin.sourceKey == "0") DEVICE_FILES else origin.label ?: "Source ${origin.sourceKey}"
+internal fun ImportedHeader(origin: ImportedOrigin, linked: Boolean) {
+    val source = if (origin.sourceKey == LOCAL_FILES) DEVICE_FILES else origin.label ?: "Source ${origin.sourceKey}"
     Text("From a backup · $source", style = MaterialTheme.typography.bodyMedium)
-    Text("Not connected · This backup contains no pages.", style = MaterialTheme.typography.bodyMedium)
+    Text(
+        if (linked) "Linked · The other app's claims stay on its chapters." else "Not connected · This backup contains no pages.",
+        style = MaterialTheme.typography.bodyMedium,
+    )
 }
+
+/**
+ * Whether a link can be offered for a title whose collection [follows] a source: the one it follows
+ * must be able to answer, and a collection that follows none yet needs any source that can, since the
+ * person picks it.
+ */
+internal fun ImportedOrigin.canLinkToSource(follows: SourceInstanceId?, standings: Map<SourceInstanceId, SourceStanding>): Boolean =
+    when {
+        sourceKey == LOCAL_FILES -> false
+        follows == null -> SourceStanding.Ready in standings.values
+        else -> standings[follows] == SourceStanding.Ready
+    }
 
 /**
  * How a chapter of a title from a backup is linked, as the window or listing that showed it saw it:
@@ -64,8 +84,20 @@ internal fun OutsideButton(state: LibraryState, library: LocalLibrary, open: () 
     }
 }
 
+/**
+ * The titles outside the library, and the chapters of the one chosen. [onLinkToSource] offers a link to
+ * a configured source for the title shown, as [editionId] and the revealed [CategoryId] were seen, or
+ * is null where no source can be chosen. [standings] says which sources can answer, so the entry hides
+ * while the one its collection follows can't.
+ */
 @Composable
-internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: () -> Unit) {
+internal fun OutsideDialog(
+    state: LibraryState,
+    library: LocalLibrary,
+    onLinkToSource: ((EditionId, CategoryId?) -> Unit)? = null,
+    standings: Map<SourceInstanceId, SourceStanding> = emptyMap(),
+    close: () -> Unit,
+) {
     var reveal by remember(library) { mutableStateOf(false) }
     var category by remember(library) { mutableStateOf<CategoryId?>(null) }
     var titlePage by remember(library) { mutableIntStateOf(0) }
@@ -133,7 +165,7 @@ internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: ()
                             id = { it.id.value },
                             header = { details ->
                                 Text(details.title.seriesTitle, style = MaterialTheme.typography.titleLarge)
-                                ImportedHeader(details.title.origin)
+                                ImportedHeader(details.title.origin, linked = details.title.linked || details.title.hasFile)
                                 TextButton(
                                     onClick = {
                                         actions.addToLibrary(chosen, category, state.listingVersion, agreement)
@@ -141,12 +173,26 @@ internal fun OutsideDialog(state: LibraryState, library: LocalLibrary, close: ()
                                     },
                                     enabled = state.writable && state.canStartAction,
                                 ) { Text("Add to library") }
+                                if (onLinkToSource != null && !details.title.linked && !details.title.hasFile &&
+                                    details.title.origin.canLinkToSource(details.title.follows, standings)
+                                ) {
+                                    TextButton(
+                                        onClick = { onLinkToSource(chosen, category) },
+                                        enabled = state.writable && state.canStartAction,
+                                    ) { Text("Link to its source") }
+                                }
                             },
                         ) { details, chapter ->
                             Chapter(
                                 chapter,
                                 details.title.seriesTitle,
-                                canOpen = chapter.revision != null,
+                                // A chapter the source lists opens without pages; one it dropped or never listed does not.
+                                canOpen = when (chapter.group) {
+                                    ChapterGroup.NoLongerListed, ChapterGroup.FromImportOnly -> false
+                                    // The title is linked, since only a linked one has groups, so its source can be asked.
+                                    ChapterGroup.Listed -> state.readsSources
+                                    null -> chapter.revision != null
+                                },
                                 writable = state.writable,
                                 canRelink = state.canStartAction,
                                 library = actions,

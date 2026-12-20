@@ -92,25 +92,25 @@ internal object SourceLinkFixture {
         titles: List<TitleRestore>,
         categories: List<ImportedCategoryFacts> = emptyList(),
         attempt: String = "link",
-    ): Map<String, EditionId> {
-        withLibrary(path) { db ->
-            db.write {
-                it.imports.restoreFresh(
-                    ImportFixture.attempt(attempt),
-                    FreshRestore(emptyMap(), categories, titles.asSequence(), counts(titles, categories)),
-                    at,
-                )
-            }
-        }
-        return editionsBySeries(path)
-    }
+    ): Map<String, EditionId> = withLibrary(path) { restore(it, titles, categories, attempt) }
 
-    /** The edition of each imported title, by the series key the backup gave it. */
-    suspend fun editionsBySeries(path: String, collection: ImportCollectionId = ImportFixture.collection): Map<String, EditionId> {
-        val titles = withLibrary(path) { db ->
-            db.read { reader -> reader.series().flatMap { series -> reader.editions(series.id) }.mapNotNull { reader.imports.title(it.id) } }
+    suspend fun restore(
+        db: LibraryDatabase,
+        titles: List<TitleRestore>,
+        categories: List<ImportedCategoryFacts> = emptyList(),
+        attempt: String = "link",
+    ): Map<String, EditionId> {
+        db.write {
+            it.imports.restoreFresh(
+                ImportFixture.attempt(attempt),
+                FreshRestore(emptyMap(), categories, titles.asSequence(), counts(titles, categories)),
+                at,
+            )
         }
-        return titles.filter { it.collection == collection }.associate { it.facts.seriesKey to it.editionId }
+        return db.read { reader ->
+            reader.series().flatMap { series -> reader.editions(series.id) }.mapNotNull { reader.imports.title(it.id) }
+                .filter { it.collection == ImportFixture.collection }.associate { it.facts.seriesKey to it.editionId }
+        }
     }
 
     /** Adds [count] sources of one approved extension: as many profiles of [id], then [otherId]. */

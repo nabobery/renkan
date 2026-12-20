@@ -124,7 +124,67 @@ internal open class SqlRemoteLibraryReader(private val connection: SQLiteConnect
         }
     }
 
+    /** Whether [editionId] is out of the library, or null when the library has no such edition. */
+    internal fun removedOf(editionId: EditionId): Boolean? =
+        list("SELECT removed_at IS NOT NULL FROM edition WHERE id = ?", editionId.value) { it.getLong(0) == 1L }.singleOrNull()
+
+    /** The format the collection of an import is written in, or null when the library has no such collection. */
+    internal fun importFormatOf(collection: ImportCollectionId): ImportFormat? =
+        list("SELECT format FROM import_collection WHERE id = ?", collection.value) { it.getText(0) }.singleOrNull()
+            ?.let { code -> ImportFormat.entries.singleOrNull { it.code == code } }
+
+    /** Whether any file or folder on this device is bound to [editionId] or to one of its chapters. */
+    internal fun editionHasAFile(editionId: EditionId): Boolean = list(
+        """
+        SELECT 1 FROM local_file_binding b
+        WHERE b.edition_id = ? OR EXISTS (SELECT 1 FROM chapter c WHERE c.id = b.chapter_id AND c.edition_id = ?) LIMIT 1
+        """,
+        editionId.value, editionId.value,
+    ) { true }.isNotEmpty()
+
+    /** Whether an edition of [source] other than [except] holds [seriesKey], under any edition key. */
+    internal fun ownedBy(source: SourceInstanceId, seriesKey: String, except: EditionId): Boolean = list(
+        "SELECT 1 FROM remote_edition WHERE source_instance_id = ? AND series_key = ? AND edition_id <> ? LIMIT 1",
+        source.value, seriesKey, except.value,
+    ) { true }.isNotEmpty()
+
+    internal fun RemoteEditionListing.snapshot(): RemoteEditionListing = copy(chapters = chapters.toList())
+
     protected fun stale(message: String): Nothing = throw LibraryStaleStateException(message)
+
+    /**
+     * What linking [editionId] to [source] with [listing] would do, as [linkImportedEdition] would write
+     * it. The checks are the same ones, read without writing, and each refusal says which it is.
+     */
+    override fun sourceLinkOffer(
+        editionId: EditionId,
+        source: SourceInstanceId,
+        listing: RemoteEditionListing,
+        hiddenCategory: CategoryId?,
+    ): SourceLinkOffer {
+        val snapshot = try {
+            listing.snapshot()
+        } catch (_: IllegalArgumentException) {
+            return SourceLinkOffer.Refused(SourceLinkRefusal.NotEligible)
+        }
+        val imports = SqlImportReader(connection, requireActive)
+        val imported = imports.title(editionId) ?: return SourceLinkOffer.Refused(SourceLinkRefusal.NotEligible)
+        if (importFormatOf(imported.collection) != ImportFormat.Android) return SourceLinkOffer.Refused(SourceLinkRefusal.NotEligible)
+        val configured = source(source) ?: return SourceLinkOffer.Refused(SourceLinkRefusal.NotEligible)
+        // The key the backup holds is compared as text, so another spelling of one ID names no source.
+        val stated = SourceId.parse(imported.facts.sourceKey)
+        if (stated == null || stated != configured.configuration.sourceId) return SourceLinkOffer.Refused(SourceLinkRefusal.NotEligible)
+        if (removedOf(editionId) != false) return SourceLinkOffer.Refused(SourceLinkRefusal.NotEligible)
+        if (!showsInListing(editionId, hiddenCategory)) return SourceLinkOffer.Refused(SourceLinkRefusal.NotEligible)
+        if (editionHasAFile(editionId) || remoteEdition(editionId) != null) return SourceLinkOffer.Refused(SourceLinkRefusal.NotEligible)
+        val collectionSource = imports.collectionSource(imported.collection)
+        if (collectionSource != null && collectionSource != source) return SourceLinkOffer.Refused(SourceLinkRefusal.NotEligible)
+        if (snapshot.seriesKey != imported.facts.seriesKey) return SourceLinkOffer.Refused(SourceLinkRefusal.NotEligible)
+        if (ownedBy(source, snapshot.seriesKey, except = editionId)) return SourceLinkOffer.Refused(SourceLinkRefusal.KeptSeparately)
+        val keys = imports.chapters(editionId).map { it.facts.key }
+        if (keys.isNotEmpty() && snapshot.chapters.none { it.key in keys }) return SourceLinkOffer.Refused(SourceLinkRefusal.NoChapterInCommon)
+        return SourceLinkOffer.Offer(sourceLinkCounts(keys, snapshot))
+    }
 
     /**
      * Whether [editionId] shows in the listing that reveals [hiddenCategory]: the members of that live
@@ -604,10 +664,6 @@ internal class SqlRemoteLibraryWriter(
         if (owner != ticket.sourceId) stale("The chapter is not from this source.")
     }
 
-    /** Whether [editionId] is out of the library, or null when the library has no such edition. */
-    private fun removedOf(editionId: EditionId): Boolean? =
-        list("SELECT removed_at IS NOT NULL FROM edition WHERE id = ?", editionId.value) { it.getLong(0) == 1L }.singleOrNull()
-
     /** Whether [editionId] came from a backup, whose names and chapters the library keeps apart. */
     private fun hasImportedOrigin(editionId: EditionId): Boolean =
         list("SELECT 1 FROM imported_edition WHERE edition_id = ?", editionId.value) { true }.isNotEmpty()
@@ -626,26 +682,6 @@ internal class SqlRemoteLibraryWriter(
         list("SELECT chapter_key, chapter_id FROM imported_chapter WHERE edition_id = ?", editionId.value) {
             it.getText(0) to ChapterId(it.getText(1))
         }.toMap()
-
-    /** The format the collection of an import is written in, or null when the library has no such collection. */
-    private fun importFormatOf(collection: ImportCollectionId): ImportFormat? =
-        list("SELECT format FROM import_collection WHERE id = ?", collection.value) { it.getText(0) }.singleOrNull()
-            ?.let { code -> ImportFormat.entries.singleOrNull { it.code == code } }
-
-    /** Whether any file or folder on this device is bound to [editionId] or to one of its chapters. */
-    private fun editionHasAFile(editionId: EditionId): Boolean = list(
-        """
-        SELECT 1 FROM local_file_binding b
-        WHERE b.edition_id = ? OR EXISTS (SELECT 1 FROM chapter c WHERE c.id = b.chapter_id AND c.edition_id = ?) LIMIT 1
-        """,
-        editionId.value, editionId.value,
-    ) { true }.isNotEmpty()
-
-    /** Whether an edition of [source] other than [except] holds [seriesKey], under any edition key. */
-    private fun ownedBy(source: SourceInstanceId, seriesKey: String, except: EditionId): Boolean = list(
-        "SELECT 1 FROM remote_edition WHERE source_instance_id = ? AND series_key = ? AND edition_id <> ? LIMIT 1",
-        source.value, seriesKey, except.value,
-    ) { true }.isNotEmpty()
 
     private fun notEligible(): Nothing = throw SourceLinkNotEligibleException()
 
@@ -675,7 +711,6 @@ internal class SqlRemoteLibraryWriter(
         }?.let { throw SourceInstanceExistsException(it.id) }
     }
 
-    private fun RemoteEditionListing.snapshot(): RemoteEditionListing = copy(chapters = chapters.toList())
 
     private fun execute(sql: String, vararg arguments: Any?) {
         list(sql, *arguments) {}
