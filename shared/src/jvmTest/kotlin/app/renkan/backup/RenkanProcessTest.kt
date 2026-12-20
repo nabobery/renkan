@@ -80,7 +80,10 @@ class RenkanProcessTest {
             override fun input(path: Path) = throw AccessDeniedException("private")
         }
         assertEquals(CopyResult.LostAccess, DesktopBackups(state, target, smallLimits).reconcile())
-        assertEquals(0L, writer.lastSuccess())
+        val status = writer.status()!!
+        assertEquals(CopyResult.LostAccess, status.result)
+        assertTrue(status.unfinished)
+        assertEquals(0L, status.lastSuccess)
         assertEquals(CopyResult.Interrupted, writer.reconcile())
         assertEquals(NEXT, writer.lastSuccess())
     }
@@ -492,7 +495,7 @@ object RenkanWriterChild {
             override fun publish(temp: Path, final: Path, cleanup: Uuid, onCreate: (String?) -> Unit) {
                 reached("verified")
                 super.publish(temp, final, cleanup, onCreate)
-                if (point in listOf("fallback", "encrypted", "damaged")) reached(point)
+                if (point in listOf("fallback", "encrypted", "damaged", "manualEncrypted")) reached(point)
                 reached("published")
             }
             override fun input(path: Path) = object : java.io.FilterInputStream(super.input(path)) {
@@ -502,8 +505,14 @@ object RenkanWriterChild {
                 }
             }
         }
-        val protection = if (point in listOf("encrypted", "damaged")) RecoverySecret.parse("A".repeat(43)) else CopyProtection.Plain
-        DesktopBackups(state, target, smallLimits).due(if (point.startsWith("prune")) 4 * NEXT else NEXT, protection) {
+        val writer = DesktopBackups(state, target, smallLimits)
+        val key = RecoverySecret.parse("A".repeat(43))
+        if (point == "manualEncrypted") {
+            writer.manual(NEXT, key) { listOf(seriesRow) }
+            return
+        }
+        val protection = if (point in listOf("encrypted", "damaged")) key else CopyProtection.Plain
+        writer.due(if (point.startsWith("prune")) 4 * NEXT else NEXT, protection) {
             reached("before")
             listOf(seriesRow)
         }

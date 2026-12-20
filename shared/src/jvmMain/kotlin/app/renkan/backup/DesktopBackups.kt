@@ -61,6 +61,8 @@ internal class DesktopBackups(private val state: Path, private val destination: 
 
     fun status(): DailyStatus? = locked { statusOfSchedule() }
 
+    private val Properties.unfinished get() = containsKey("attempt") || containsKey("pruning")
+
     private fun Properties.statusOfSchedule(): DailyStatus? {
         val id = getProperty("schedule") ?: return null
         return DailyStatus(
@@ -71,7 +73,7 @@ internal class DesktopBackups(private val state: Path, private val destination: 
             getProperty("next").toLong(),
             getProperty("success")?.toLong(),
             getProperty("result")?.let(CopyResult::valueOf) ?: CopyResult.NotDue,
-            containsKey("attempt") || containsKey("pruning"),
+            unfinished,
             getProperty("secretId"),
         )
     }
@@ -151,7 +153,7 @@ internal class DesktopBackups(private val state: Path, private val destination: 
         locked {
             if (expected != null && expected != statusOfSchedule()?.copy(result = expected.result)) return@locked CopyResult.NotDue
             val secret = protection as? RecoverySecret
-            if (containsKey("attempt") || containsKey("pruning")) return@locked recover(secret)
+            if (unfinished) return@locked recover(secret)
             val run = if (scheduled) {
                 val due = getProperty("next")?.toLong() ?: return@locked CopyResult.NotDue
                 if (now < due) return@locked CopyResult.NotDue
@@ -206,6 +208,15 @@ internal class DesktopBackups(private val state: Path, private val destination: 
     }
 
     private fun Properties.recover(secret: RecoverySecret?): CopyResult {
+        val result = reportFailures { recoverPending(secret) }
+        if (unfinished && getProperty("result") != result.name) {
+            setProperty("result", result.name)
+            save()
+        }
+        return result
+    }
+
+    private fun Properties.recoverPending(secret: RecoverySecret?): CopyResult {
         getProperty("pendingResult")?.let { return finish(CopyResult.valueOf(it)) }
         val attempt = getProperty("attempt")
         if (attempt != null) {

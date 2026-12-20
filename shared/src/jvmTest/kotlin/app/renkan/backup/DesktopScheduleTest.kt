@@ -4,6 +4,7 @@ import app.renkan.library.storage.BackupSelection
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.RecoveryResult
 import app.renkan.library.storage.SnapshotLimits
+import app.renkan.library.storage.killChildWhenReady
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
@@ -51,11 +52,12 @@ class DesktopScheduleTest {
             assertEquals("Anyone with an unencrypted copy can read your library, including hidden titles and reading history.", DailyOptions.warning)
             assertEquals(DailyOptions(2, false, BackupSelection(false, false)), DailyOptions(2))
             assertFailsWith<IllegalArgumentException> { DailyOptions(1) }
-            for (notes in listOf(false, true)) for (searches in listOf(false, true)) {
-                val folder = Files.createDirectory(Path.of("$path-$notes-$searches"))
+            val choices = listOf(false, true)
+            for (encrypted in choices) for (notes in choices) for (searches in choices) {
+                val folder = Files.createDirectory(Path.of("$path-$encrypted-$notes-$searches"))
                 val state = Path.of("$folder-state")
-                val secret = if (notes) RecoverySecret.generate() else null
-                val options = DailyOptions(2, secret != null, BackupSelection(notes, searches))
+                val secret = if (encrypted) RecoverySecret.generate() else null
+                val options = DailyOptions(2, encrypted, BackupSelection(notes, searches))
                 fun open(key: RecoverySecret?) = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { 0L }, { key })
                 assertFailsWith<IllegalArgumentException> { open(secret).confirm(options, 0, acknowledged = false) }
                 assertNull(open(secret).status())
@@ -77,6 +79,35 @@ class DesktopScheduleTest {
                 assertEquals(notes, "A note" in rows.joinToString())
                 assertEquals(searches, "Secret search" in rows.joinToString())
             }
+        }
+    }
+
+    @Test
+    fun plainScheduleResumesAfterAnInterruptedEncryptedManualCopy() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val key = RecoverySecret.parse("A".repeat(43))
+        fun open(now: Long) = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { now }, { key })
+        val id = open(0).confirm(DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            assertEquals(CopyResult.Saved, open(0).onForeground(db))
+            killChildWhenReady(RenkanWriterChild::class.java, "manualEncrypted", state.toString())
+            val locked = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { day })
+            assertEquals(CopyResult.KeyUnavailable, locked.onForeground(db))
+            val pending = assertNotNull(open(day).status())
+            assertTrue(pending.unfinished)
+            assertEquals(CopyResult.KeyUnavailable, pending.result)
+            assertEquals(0L, pending.lastSuccess)
+            assertEquals(CopyResult.Interrupted, open(day).onForeground(db))
+            val status = assertNotNull(open(day).status())
+            assertFalse(status.unfinished)
+            assertEquals(0L, status.lastSuccess)
+            assertEquals(day, status.nextDue)
+            assertEquals(CopyResult.Saved, open(day).onForeground(db))
+            val scan = DesktopBackups(state, folder, limits).discover()
+            assertEquals(listOf(2L, 1L), scan.scheduled.getValue(id).map { it.header.run!!.number })
+            assertEquals(CopyProblem.Locked, scan.problems.values.single())
+            assertEquals(1, open(day).discover().manual.size)
         }
     }
 

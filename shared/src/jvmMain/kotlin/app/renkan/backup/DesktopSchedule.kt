@@ -105,11 +105,11 @@ internal class DesktopSchedule(
             if (!schedule.unfinished && now() < schedule.nextDue) return@withContext CopyResult.NotDue
             try {
                 reserved {
+                    if (schedule.unfinished) return@reserved writer.reconcile(secret())
                     if (schedule.encrypted != (schedule.secretId != null)) throw CopyRefused(CopyResult.KeyUnavailable)
                     val protection = if (schedule.encrypted) {
                         secret()?.takeIf { it.identifier() == schedule.secretId } ?: throw CopyRefused(CopyResult.KeyUnavailable)
                     } else CopyProtection.Plain
-                    if (schedule.unfinished) return@reserved writer.reconcile(protection as? RecoverySecret)
                     checkSpace(folder, capacity.writeBytes)
                     val rows = database.backupSnapshot(capacity.limits.snapshot, schedule.selection)
                     val context = currentCoroutineContext()
