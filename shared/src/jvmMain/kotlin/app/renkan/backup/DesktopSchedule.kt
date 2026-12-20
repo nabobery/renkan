@@ -1,7 +1,6 @@
 package app.renkan.backup
 
 import app.renkan.activation.Sha256
-import app.renkan.library.storage.BackupSelection
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.RecoveryAttempt
 import app.renkan.reader.ResourceBudget
@@ -19,49 +18,11 @@ import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeoutOrNull
 
-internal data class DailyOptions(
-    val retention: Int,
-    val encrypted: Boolean = false,
-    val selection: BackupSelection = BackupSelection(),
-) {
-    init {
-        require(retention >= 2)
-    }
-
-    companion object {
-        const val warning = "Anyone with an unencrypted copy can read your library, including hidden titles and reading history."
-    }
-}
-
-internal data class DailyStatus(
-    val id: Uuid,
-    val retention: Int?,
-    val encrypted: Boolean,
-    val selection: BackupSelection,
-    val nextDue: Long,
-    val lastSuccess: Long?,
-    val result: CopyResult,
-    val unfinished: Boolean,
-    internal val secretId: String?,
-)
-
-internal class DesktopCopyCapacity(val limits: CopyLimits, val heapBytes: Long, val recoveryBytes: Long, val maxFiles: Int) {
-    init {
-        require(heapBytes > 0 && recoveryBytes > 0 && maxFiles > 0)
-    }
-
-    val writeBytes = Math.multiplyExact(Math.addExact(limits.totalBytes, encryptedOverhead), 2L)
-}
-
-internal class CopyRefused(val reason: CopyResult) : Exception()
-
-internal fun RecoverySecret.identifier() = JavaDecisionHash().apply { add(export().encodeToByteArray()) }.finish().hex
-
 internal class DesktopSchedule(
     state: Path,
     private val folder: Path,
     private val memory: ResourceBudget,
-    private val capacity: DesktopCopyCapacity,
+    private val capacity: CopyCapacity,
     private val now: () -> Long = { Clock.System.now().toEpochMilliseconds() },
     private val secret: suspend () -> RecoverySecret? = { null },
     private val space: (Path) -> Long? = { Files.getFileStore(it).usableSpace },
@@ -80,19 +41,7 @@ internal class DesktopSchedule(
         withContext(Dispatchers.IO) { writer.enable(nextDue, options, keyId) }
     }
 
-    private fun checkSpace(path: Path, bytes: Long) {
-        val available = space(path) ?: throw CopyRefused(CopyResult.CapacityUnavailable)
-        if (available < bytes) throw CopyRefused(CopyResult.Full)
-    }
-
-    private suspend fun <T> reserved(block: suspend () -> T): T {
-        val lease = memory.tryReserve(capacity.heapBytes) ?: throw CopyRefused(CopyResult.CapacityUnavailable)
-        try {
-            return block()
-        } finally {
-            lease.release()
-        }
-    }
+    private fun checkSpace(path: Path, bytes: Long) = requireSpace(space(path), bytes)
 
     suspend fun onForeground(database: LibraryDatabase): CopyResult = operations.withLock {
         if (closed.isCompleted) return CopyResult.NotDue
@@ -104,7 +53,7 @@ internal class DesktopSchedule(
             }
             if (!schedule.unfinished && now() < schedule.nextDue) return@withContext CopyResult.NotDue
             try {
-                reserved {
+                capacity.reserved(memory) {
                     if (schedule.unfinished) return@reserved writer.reconcile(secret())
                     if (schedule.encrypted != (schedule.secretId != null)) throw CopyRefused(CopyResult.KeyUnavailable)
                     val protection = if (schedule.encrypted) {
@@ -146,13 +95,13 @@ internal class DesktopSchedule(
 
     suspend fun discover(): CopyScan = operations.withLock {
         check(!closed.isCompleted)
-        withContext(Dispatchers.IO) { reserved { writer.discover(secret(), capacity.maxFiles) } }
+        withContext(Dispatchers.IO) { capacity.reserved(memory) { writer.discover(secret(), capacity.maxFiles) } }
     }
 
     suspend fun recover(database: LibraryDatabase, target: Path, choice: CheckedCopy, attempt: String) = operations.withLock {
         check(!closed.isCompleted)
         database.checkRecovery(RecoveryAttempt(attempt, Sha256(choice.digest)))?.let { return@withLock it }
-        reserved {
+        capacity.reserved(memory) {
             writer.recover(database, choice, attempt, secret(), Instant.fromEpochMilliseconds(now())) {
                 checkSpace(target, capacity.recoveryBytes)
             }

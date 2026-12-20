@@ -1,0 +1,104 @@
+package app.renkan.backup
+
+import app.renkan.library.storage.BackupSelection
+import app.renkan.reader.ResourceBudget
+import java.io.IOException
+import java.util.Properties
+import kotlin.uuid.Uuid
+
+internal data class DailyOptions(
+    val retention: Int,
+    val encrypted: Boolean = false,
+    val selection: BackupSelection = BackupSelection(),
+) {
+    init {
+        require(retention >= 2)
+    }
+
+    companion object {
+        const val warning = "Anyone with an unencrypted copy can read your library, including hidden titles and reading history."
+    }
+}
+
+internal data class DailyStatus(
+    val id: Uuid,
+    val retention: Int?,
+    val encrypted: Boolean,
+    val selection: BackupSelection,
+    val nextDue: Long,
+    val lastSuccess: Long?,
+    val result: CopyResult,
+    val unfinished: Boolean,
+    internal val secretId: String?,
+)
+
+internal class CopyCapacity(val limits: CopyLimits, val heapBytes: Long, val recoveryBytes: Long, val maxFiles: Int) {
+    init {
+        require(heapBytes > 0 && recoveryBytes > 0 && maxFiles > 0)
+    }
+
+    val writeBytes = Math.multiplyExact(Math.addExact(limits.totalBytes, encryptedOverhead), 2L)
+}
+
+internal class CopyRefused(val reason: CopyResult) : Exception()
+
+internal fun RecoverySecret.identifier() = JavaDecisionHash().apply { add(export().encodeToByteArray()) }.finish().hex
+
+internal suspend fun <T> CopyCapacity.reserved(memory: ResourceBudget, block: suspend () -> T): T {
+    val lease = memory.tryReserve(heapBytes) ?: throw CopyRefused(CopyResult.CapacityUnavailable)
+    try {
+        return block()
+    } finally {
+        lease.release()
+    }
+}
+
+internal enum class CopyProblem { Damaged, Unsupported, Unreadable, Locked }
+internal enum class CopyResult { NotDue, Saved, CleanupIncomplete, Interrupted, KeyUnavailable, CapacityUnavailable, TooLarge, Full, LostAccess, Invalid, Failed }
+
+private const val DAY = 86_400_000L
+internal fun nextDaily(now: Long, due: Long) = Math.addExact(now, DAY - Math.floorMod(Math.subtractExact(now, due), DAY))
+
+internal fun Properties.startSchedule(nextDue: Long, options: DailyOptions, keyId: String?): Uuid {
+    require(options.encrypted == (keyId != null))
+    val id = Uuid.random()
+    setProperty("schedule", id.toString())
+    setProperty("encrypted", options.encrypted.toString())
+    if (keyId != null) setProperty("secretId", keyId)
+    setProperty("notes", options.selection.notes.toString())
+    setProperty("searches", options.selection.searches.toString())
+    setProperty("next", nextDue.toString())
+    setProperty("keep", options.retention.toString())
+    setProperty("number", "0")
+    return id
+}
+
+internal val Properties.unfinished get() = containsKey("attempt") || containsKey("pruning")
+
+internal fun Properties.statusOfSchedule(): DailyStatus? {
+    val id = getProperty("schedule") ?: return null
+    return DailyStatus(
+        Uuid.parse(id),
+        getProperty("keep")?.toIntOrNull()?.takeIf { it >= 2 },
+        getProperty("encrypted").toBooleanStrict(),
+        BackupSelection(getProperty("notes", "false").toBooleanStrict(), getProperty("searches", "false").toBooleanStrict()),
+        getProperty("next").toLong(),
+        getProperty("success")?.toLong(),
+        getProperty("result")?.let(CopyResult::valueOf) ?: CopyResult.NotDue,
+        unfinished,
+        getProperty("secretId"),
+    )
+}
+
+internal fun requireSpace(available: Long?, required: Long) {
+    if (available == null) throw CopyRefused(CopyResult.CapacityUnavailable)
+    if (available < required) throw CopyRefused(CopyResult.Full)
+}
+
+internal fun copyProblem(failure: Exception) = when (failure) {
+    is InvalidCopy -> CopyProblem.Damaged
+    is UnsupportedCopyVersion -> CopyProblem.Unsupported
+    is SecretRequired, is CopyAuthenticationFailed -> CopyProblem.Locked
+    is IOException, is SecurityException, is CopyTooLarge -> CopyProblem.Unreadable
+    else -> throw failure
+}

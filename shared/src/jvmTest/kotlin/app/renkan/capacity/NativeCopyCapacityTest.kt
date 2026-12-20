@@ -7,10 +7,10 @@ import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import app.renkan.backup.BackupController
 import app.renkan.backup.BackupFiles
+import app.renkan.backup.CopyCapacity
 import app.renkan.backup.CopyLimits
 import app.renkan.backup.CopyResult
 import app.renkan.backup.DailyOptions
-import app.renkan.backup.DesktopCopyCapacity
 import app.renkan.backup.DesktopSchedule
 import app.renkan.backup.RecoverySecret
 import app.renkan.library.LibraryController
@@ -151,7 +151,7 @@ internal object NativeCopyTrial {
             val limits = CopyLimits(32 * MIB, 64 * 1024, SnapshotLimits(300_000, 24 * MIB))
             val selection = BackupSelection(true, true)
             val memory = previews.memory
-            val capacity = DesktopCopyCapacity(limits, memory.capacity, 128 * MIB, 10)
+            val capacity = CopyCapacity(limits, memory.capacity, 128 * MIB, 10)
             val key = RecoverySecret.generate()
             val schedule = DesktopSchedule(root.resolve("state"), folder, memory, capacity, secret = { key })
             val id = schedule.confirm(DailyOptions(2, true, selection), 0, acknowledged = true)

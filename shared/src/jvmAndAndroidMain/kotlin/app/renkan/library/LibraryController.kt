@@ -18,6 +18,9 @@ import app.renkan.library.access.GrantStore
 import app.renkan.library.access.ListingIncompleteException
 import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.LocalDocuments
+import app.renkan.library.access.TreeAccess
+import app.renkan.library.access.TreeJournal
+import app.renkan.library.access.TreePermissions
 import app.renkan.library.index.ChapterContainerException
 import app.renkan.library.index.ChapterPages
 import app.renkan.library.index.EntryNames
@@ -75,6 +78,7 @@ import app.renkan.reader.ChapterUnavailableException
 import app.renkan.reader.LoadedChapter
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderSession
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -174,6 +178,11 @@ class LibraryController internal constructor(
 
     private val database = scope.async(Dispatchers.IO) { open(databasePath) }
     private val serial = Mutex()
+    internal val backupTrees = (grants as? TreePermissions)?.let { permissions ->
+        TreeAccess(permissions, TreeJournal(File("$databasePath.backup-tree").toPath()), serial) {
+            database.await().read { reader -> reader.localFileBindings().mapNotNullTo(HashSet()) { it.grantReference } }
+        }
+    }
 
     /**
      * The library's open database, for storage that shares its file, such as extension repositories.
@@ -1360,14 +1369,14 @@ class LibraryController internal constructor(
             .copy(grantReference = document.grant, displayName = document.name, kind = if (document.isFolder) ChapterKind.Folder else ChapterKind.Archive)
     }
 
-    /** Releases held grants that no committed binding uses, then shows the library as committed. */
+    /** Releases unowned grants, then shows the library as committed. */
     private suspend fun settle() {
         val db = try {
             database.await()
         } catch (_: Exception) {
             return
         }
-        try {
+        if (backupTrees != null) backupTrees.settle() else try {
             val held = grants.held()
             if (held.isNotEmpty()) {
                 val used = db.read { reader -> reader.localFileBindings().mapNotNullTo(HashSet()) { it.grantReference } }
