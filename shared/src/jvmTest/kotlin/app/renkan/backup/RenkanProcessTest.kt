@@ -173,7 +173,7 @@ class RenkanProcessTest {
             val key = RecoverySecret.parse("A".repeat(43))
             val encrypted = point != "fallback"
             val protection = if (encrypted) key else CopyProtection.Plain
-            val id = writer.enable(0, 2, encrypted)
+            val id = writer.enable(0, 2, key.takeIf { encrypted })
             writer.due(0, protection) { listOf(seriesRow) }
             killChildWhenReady(RenkanWriterChild::class.java, point, path)
             val second = writer.discover(key).scheduled.getValue(id).first()
@@ -199,7 +199,7 @@ class RenkanProcessTest {
             val folder = Files.createDirectory(state.resolveSibling("copies"))
             val writer = DesktopBackups(state, folder, smallLimits)
             val key = RecoverySecret.parse("A".repeat(43))
-            val id = writer.enable(0, 2, encrypted = true)
+            val id = writer.enable(0, 2, key)
             writer.due(0, key) { listOf(seriesRow) }
             killChildWhenReady(RenkanWriterChild::class.java, "encrypted", path)
             val file = writer.discover(key).scheduled.getValue(id).first().path

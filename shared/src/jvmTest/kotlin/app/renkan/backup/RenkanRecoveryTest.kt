@@ -36,7 +36,7 @@ class RenkanRecoveryTest {
         val folder = Files.createDirectory(Path.of(path).resolveSibling("copies"))
         val writer = DesktopBackups(folder.resolveSibling("state"), folder, recoveryLimits)
         val secret = RecoverySecret.generate()
-        val schedule = writer.enable(0, 3, encrypted = true)
+        val schedule = writer.enable(0, 3, secret)
         val snapshots = withLibrary(path) { db ->
             db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(), ImportFixture.at) }
             (1..5).map { number ->

@@ -258,12 +258,14 @@ internal open class DesktopDestination(val folder: Path) {
         }
     }
 
-    fun scan(files: RenkanFiles, secret: RecoverySecret?): CopyScan {
+    fun scan(files: RenkanFiles, secret: RecoverySecret?, maxFiles: Int = Int.MAX_VALUE): CopyScan {
         val groups = mutableMapOf<Uuid, MutableList<CheckedCopy>>()
         val manual = mutableListOf<CheckedCopy>()
         val problems = mutableMapOf<Path, CopyProblem>()
         Files.newDirectoryStream(folder, "*.rkn").use { entries ->
+            var remaining = maxFiles
             for (path in entries) {
+                if (remaining-- <= 0) throw CopyRefused(CopyResult.TooLarge)
                 try {
                     val checked = checkFile(path, files, secret)
                     val run = checked.header.run
