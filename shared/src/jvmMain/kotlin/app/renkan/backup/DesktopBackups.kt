@@ -1,0 +1,350 @@
+package app.renkan.backup
+
+import app.renkan.library.storage.BackupRow
+import java.io.IOException
+import java.nio.channels.FileChannel
+import java.nio.file.AccessDeniedException
+import java.nio.file.FileSystemException
+import java.nio.file.Files
+import java.nio.file.NoSuchFileException
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.StandardOpenOption.CREATE
+import java.nio.file.StandardOpenOption.WRITE
+import java.util.Properties
+import kotlin.uuid.Uuid
+import kotlinx.coroutines.CancellationException
+
+internal enum class CopyResult { NotDue, Saved, CleanupIncomplete, Interrupted, KeyUnavailable, Full, LostAccess, Invalid, Failed }
+
+private const val DAY = 86_400_000L
+private val writers = Any()
+
+/** [state] is a private, per-destination directory outside the folder containing the copies. */
+internal class DesktopBackups(private val state: Path, private val destination: DesktopDestination, limits: CopyLimits) {
+    constructor(state: Path, folder: Path, limits: CopyLimits) : this(state, DesktopDestination(folder), limits)
+
+    private val files = RenkanFiles(limits)
+    private val journal = state.resolve("runs.properties")
+    private val folder = destination.folder.toAbsolutePath().normalize().toString()
+
+    fun enable(nextDue: Long, retention: Int, encrypted: Boolean = false): Uuid {
+        require(retention >= 2)
+        return locked {
+            check(getProperty("schedule") == null)
+            val id = Uuid.random()
+            setProperty("schedule", id.toString())
+            setProperty("encrypted", encrypted.toString())
+            setProperty("next", nextDue.toString())
+            setProperty("keep", retention.toString())
+            setProperty("number", "0")
+            save()
+            id
+        }
+    }
+
+    fun retain(count: Int) {
+        require(count >= 2)
+        locked {
+            check(getProperty("schedule") != null)
+            setProperty("keep", count.toString())
+            save()
+        }
+    }
+
+    fun protect(number: Long) {
+        locked {
+            require(containsKey("owned.$number"))
+            setProperty("protected.$number", "true")
+            save()
+        }
+    }
+
+    fun discover(secret: RecoverySecret? = null) = destination.scan(files, secret)
+
+    /** Leaves the file unowned if the key needed to check an interrupted attempt is no longer available. */
+    fun abandonInterruptedAttempt() = reportFailures {
+        locked {
+            check(containsKey("attempt"))
+            finish(getProperty("pendingResult")?.let(CopyResult::valueOf) ?: CopyResult.Interrupted)
+        }
+    }
+
+    fun lastSuccess(): Long? = locked { getProperty("success")?.toLong() }
+
+    fun reconcile(secret: RecoverySecret? = null) = reportFailures { locked { recover(secret) } }
+
+    fun due(now: Long, protection: CopyProtection, snapshot: () -> List<BackupRow>) = run(now, protection, snapshot, scheduled = true)
+
+    fun manual(now: Long, protection: CopyProtection, snapshot: () -> List<BackupRow>) = run(now, protection, snapshot, scheduled = false)
+
+    private fun run(now: Long, protection: CopyProtection, snapshot: () -> List<BackupRow>, scheduled: Boolean) = reportFailures {
+        locked {
+            val secret = protection as? RecoverySecret
+            if (containsKey("attempt") || containsKey("pruning")) return@locked recover(secret)
+            val run = if (scheduled) {
+                val due = getProperty("next")?.toLong() ?: return@locked CopyResult.NotDue
+                if (now < due) return@locked CopyResult.NotDue
+                if (getProperty("encrypted")?.toBooleanStrictOrNull() != (secret != null)) {
+                    return@locked finish(CopyResult.KeyUnavailable)
+                }
+                val next = Math.addExact(now, DAY - Math.floorMod(Math.subtractExact(now, due), DAY))
+                val number = Math.incrementExact(getProperty("number").toLong())
+                setProperty("next", next.toString())
+                setProperty("number", number.toString())
+                ScheduledRun(Uuid.parse(getProperty("schedule")), number)
+            } else null
+            val header = CopyHeader(Uuid.random(), now, run)
+            val cleanup = Uuid.random()
+            setProperty("cleanup", cleanup.toString())
+            setProperty("attempt", header.id.toString())
+            setProperty("time", now.toString())
+            if (run != null) setProperty("run", run.number.toString())
+            save()
+            val checked = try {
+                destination.write(files, RenkanCopy(header, snapshot()), protection, cleanup, staged = { key ->
+                    setProperty("stagingIdentity", key)
+                    save()
+                }) {
+                    setProperty("expected", it.digest)
+                    if (it.path != destination.path(header.id)) setProperty("size", Files.size(it.path).toString())
+                    remove("identity")
+                    it.identity?.let { key -> setProperty("identity", key) }
+                    save()
+                }
+            } catch (publication: FailedPublication) {
+                val result = resultOf(publication.failure)
+                setProperty("failedPublication", publication.identity)
+                setProperty("pendingResult", result.name)
+                save()
+                return@locked finish(result)
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                return@locked finish(resultOf(failure))
+            }
+            val result = success(checked)
+            if (run != null && result == CopyResult.Saved) prune(secret) else result
+        }
+    }
+
+    private fun Properties.recover(secret: RecoverySecret?): CopyResult {
+        getProperty("pendingResult")?.let { return finish(CopyResult.valueOf(it)) }
+        val attempt = getProperty("attempt")
+        if (attempt != null) {
+            val id = Uuid.parse(attempt)
+            val expected = getProperty("expected") ?: return finish(CopyResult.Interrupted)
+            val size = getProperty("size")?.toLongOrNull()?.takeIf { it > 0 } ?: return finish(CopyResult.Interrupted)
+            val identity = getProperty("identity") ?: return finish(CopyResult.Interrupted)
+            val path = destination.path(id)
+            val copy = try {
+                if (destination.identity(path) != identity) return finish(CopyResult.Interrupted)
+                destination.checkFile(path, files, secret)
+            } catch (failure: Exception) {
+                if (failure is SecretRequired || failure is CopyAuthenticationFailed) {
+                    if (!destination.matches(path, expected, size)) return finish(CopyResult.Interrupted)
+                    return CopyResult.KeyUnavailable
+                }
+                when (failure) {
+                    is InvalidCopy, is CopyTooLarge, is NoSuchFileException, is NonRegularCopy, is UnsupportedCopyVersion -> null
+                    else -> throw failure
+                }
+            }
+            val run = getProperty("run")?.let { ScheduledRun(Uuid.parse(getProperty("schedule")), it.toLong()) }
+            if (copy != null && copy.digest == expected && copy.header == CopyHeader(id, getProperty("time").toLong(), run) &&
+                copy.identity == identity
+            ) {
+                destination.syncDirectory()
+                return success(copy, interrupted = true)
+            }
+            return finish(CopyResult.Interrupted)
+        }
+        if (containsKey("pruning")) {
+            val deleting = getProperty("deleting")?.toLong()
+            if (deleting != null) {
+                val id = Uuid.parse(getProperty("owned.$deleting"))
+                val target = destination.path(id)
+                val cleanup = getProperty("cleanup")
+                if (cleanup != null) {
+                    val restored = cleanupResult {
+                        destination.reconcileCleanup(
+                            Uuid.parse(cleanup), id, staging = null, published = getProperty("key.$deleting"), restorePublished = true,
+                        )
+                    }
+                    if (restored == CleanupResult.Retry) return retryCleanup()
+                }
+                if (Files.notExists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) forget(deleting)
+            }
+            return finish(CopyResult.CleanupIncomplete)
+        }
+        return getProperty("result")?.let(CopyResult::valueOf) ?: CopyResult.NotDue
+    }
+
+    private fun Properties.success(checked: CheckedCopy, interrupted: Boolean = false): CopyResult {
+        val run = checked.header.run
+        if (run != null) {
+            setProperty("success", checked.header.createdAtMillis.toString())
+            val key = "owned.${run.number}"
+            setProperty(key, checked.header.id.toString())
+            setProperty("digest.${run.number}", checked.digest)
+            checked.identity?.let { setProperty("key.${run.number}", it) }
+        }
+        return finish(if (interrupted) CopyResult.Interrupted else CopyResult.Saved, pruning = run != null && !interrupted)
+    }
+
+    private fun Properties.retryCleanup(): CopyResult {
+        setProperty("result", CopyResult.CleanupIncomplete.name)
+        save()
+        return CopyResult.CleanupIncomplete
+    }
+
+    private fun cleanupResult(block: () -> CleanupResult) = try {
+        block()
+    } catch (_: IOException) {
+        CleanupResult.Retry
+    } catch (_: SecurityException) {
+        CleanupResult.Retry
+    } catch (_: UnsupportedOperationException) {
+        CleanupResult.Retry
+    } catch (_: java.nio.file.DirectoryIteratorException) {
+        CleanupResult.Retry
+    }
+
+    private fun Properties.finish(result: CopyResult, pruning: Boolean = false): CopyResult {
+        val cleaned = cleanupResult { cleanAttempt() }
+        if (cleaned == CleanupResult.Retry) {
+            setProperty("pendingResult", result.name)
+            return retryCleanup()
+        }
+        val outcome = if (cleaned == CleanupResult.Replaced) CopyResult.CleanupIncomplete else result
+        val keys = listOf(
+            "attempt", "time", "run", "expected", "identity", "stagingIdentity", "size",
+            "deleting", "cleanup", "pendingResult", "failedPublication",
+        )
+        for (key in keys) remove(key)
+        if (pruning && outcome == CopyResult.Saved) setProperty("pruning", "true") else remove("pruning")
+        setProperty("result", outcome.name)
+        save()
+        return outcome
+    }
+
+    private fun Properties.cleanAttempt(): CleanupResult {
+        val staging = getProperty("stagingIdentity")
+        val failed = getProperty("failedPublication")
+        if (staging == null && failed == null) return CleanupResult.Complete
+        val id = Uuid.parse(getProperty("attempt"))
+        val cleanup = getProperty("cleanup")?.let(Uuid::parse) ?: Uuid.random().also {
+            setProperty("cleanup", it.toString())
+            save()
+        }
+        val reconciled = destination.reconcileCleanup(cleanup, id, staging, failed ?: getProperty("identity"))
+        if (reconciled == CleanupResult.Retry) return reconciled
+        if (destination.discardAttempt(id, staging, failed, cleanup) == CleanupResult.Retry) return CleanupResult.Retry
+        return reconciled
+    }
+
+    private fun Properties.forget(number: Long) {
+        remove("owned.$number")
+        remove("digest.$number")
+        remove("key.$number")
+        remove("deleting")
+        remove("cleanup")
+    }
+
+    private fun Properties.prune(secret: RecoverySecret?): CopyResult {
+        val keep = getProperty("keep")?.toIntOrNull()
+        if (keep == null || keep < 2) return finish(CopyResult.CleanupIncomplete)
+        val numbers = stringPropertyNames().filter { it.startsWith("owned.") }.map { it.substringAfter('.').toLong() }.sortedDescending()
+        var result = CopyResult.Saved
+        for (i in numbers.lastIndex downTo keep) {
+            val number = numbers[i]
+            try {
+                if (containsKey("protected.$number")) continue
+                var intact = 0
+                for (index in 0 until i) {
+                    if (owned(numbers[index], secret) != null) intact++
+                    if (intact == keep) break
+                }
+                val candidate = owned(number, secret)
+                if (candidate == null || intact < keep) {
+                    result = CopyResult.CleanupIncomplete
+                    continue
+                }
+                val cleanup = Uuid.random()
+                setProperty("cleanup", cleanup.toString())
+                setProperty("deleting", number.toString())
+                save()
+                if (!destination.remove(candidate, cleanup)) return retryCleanup()
+                forget(number)
+                save()
+            } catch (_: IOException) {
+                return retryCleanup()
+            } catch (_: SecurityException) {
+                return retryCleanup()
+            }
+        }
+        return finish(result)
+    }
+
+    private fun Properties.owned(number: Long, secret: RecoverySecret?): CheckedCopy? {
+        val id = Uuid.parse(getProperty("owned.$number"))
+        val copy = try {
+            destination.checkFile(destination.path(id), files, secret)
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            return null
+        }
+        return copy.takeIf {
+            it.header.id == id && it.header.run == ScheduledRun(Uuid.parse(getProperty("schedule")), number) &&
+                it.identity != null && it.identity == getProperty("key.$number") && it.digest == getProperty("digest.$number")
+        }
+    }
+
+    private fun <T> locked(block: Properties.() -> T): T = synchronized(writers) {
+        Files.createDirectories(state)
+        FileChannel.open(state.resolve("writer.lock"), CREATE, WRITE).use { channel ->
+            channel.lock().use {
+                val records = Properties()
+                try {
+                    Files.newInputStream(journal).use(records::load)
+                    check(records.getProperty("destination") == folder)
+                } catch (_: NoSuchFileException) {
+                    state.toAbsolutePath().parent?.let(destination::syncDirectory)
+                    records.setProperty("destination", folder)
+                }
+                records.block()
+            }
+        }
+    }
+
+    private fun Properties.save() {
+        val pending = Files.createTempFile(state, "runs-", ".tmp")
+        try {
+            Files.newOutputStream(pending).use { store(it, null) }
+            FileChannel.open(pending, WRITE).use { it.force(true) }
+            Files.move(pending, journal, ATOMIC_MOVE, REPLACE_EXISTING)
+        } catch (failure: Throwable) {
+            runCatching { Files.deleteIfExists(pending) }.exceptionOrNull()?.let(failure::addSuppressed)
+            throw failure
+        }
+        destination.syncDirectory(state)
+    }
+
+    private fun reportFailures(block: () -> CopyResult) = try {
+        block()
+    } catch (failure: Exception) {
+        resultOf(failure)
+    }
+
+    private fun resultOf(failure: Exception) = when (failure) {
+        is CancellationException -> throw failure
+        is InvalidCopy, is UnsupportedCopyVersion, is CopyAuthenticationFailed -> CopyResult.Invalid
+        is AccessDeniedException, is SecurityException, is NoSuchFileException -> CopyResult.LostAccess
+        is FileSystemException -> {
+            val full = failure.reason == "No space left on device" || failure.reason == "There is not enough space on the disk." ||
+                runCatching { Files.getFileStore(destination.folder).usableSpace == 0L }.getOrDefault(false)
+            if (full) CopyResult.Full else CopyResult.Failed
+        }
+        else -> CopyResult.Failed
+    }
+}
