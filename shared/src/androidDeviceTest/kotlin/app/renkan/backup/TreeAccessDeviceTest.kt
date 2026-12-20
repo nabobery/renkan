@@ -1,5 +1,6 @@
 package app.renkan.backup
 
+import android.content.ContentResolver
 import android.content.Intent.FLAG_GRANT_PERSISTABLE_URI_PERMISSION
 import android.content.Intent.FLAG_GRANT_READ_URI_PERMISSION as READ
 import android.content.Intent.FLAG_GRANT_WRITE_URI_PERMISSION as WRITE
@@ -32,15 +33,7 @@ class TreeAccessDeviceTest {
         context.grantUriPermission(context.packageName, uri, modes or FLAG_GRANT_PERSISTABLE_URI_PERMISSION)
     }
 
-    private fun persisted() = resolver.persistedUriPermissions.filter { it.uri.authority == authority }
-
-    private val grants = object : TreePermissions {
-        override fun held() = persisted().filter { it.isReadPermission }.map { it.uri.toString() }.toSet()
-        override fun heldWrites() = persisted().filter { it.isWritePermission }.map { it.uri.toString() }.toSet()
-        override fun takeTree(tree: String) = resolver.takePersistableUriPermission(Uri.parse(tree), READ or WRITE)
-        override fun release(grant: String) = resolver.releasePersistableUriPermission(Uri.parse(grant), READ)
-        override fun releaseWrite(tree: String) = resolver.releasePersistableUriPermission(Uri.parse(tree), WRITE)
-    }
+    private val grants = TestTreePermissions(resolver) { it.authority == authority }
 
     private fun checkGrants(step: String, reads: Set<Uri>, writes: Set<Uri>) {
         assertEquals(reads.map { it.toString() }.toSet(), grants.held(), step)
@@ -89,4 +82,18 @@ class TreeAccessDeviceTest {
             Files.deleteIfExists(directory)
         }
     }
+}
+
+/** Restrict reconciliation to the grants issued for this test. */
+internal class TestTreePermissions(
+    private val resolver: ContentResolver,
+    private val includes: (Uri) -> Boolean,
+) : TreePermissions {
+    private fun persisted() = resolver.persistedUriPermissions.filter { includes(it.uri) }
+
+    override fun held() = persisted().filter { it.isReadPermission }.map { it.uri.toString() }.toSet()
+    override fun heldWrites() = persisted().filter { it.isWritePermission }.map { it.uri.toString() }.toSet()
+    override fun takeTree(tree: String) = resolver.takePersistableUriPermission(Uri.parse(tree), READ or WRITE)
+    override fun release(grant: String) = resolver.releasePersistableUriPermission(Uri.parse(grant), READ)
+    override fun releaseWrite(tree: String) = resolver.releasePersistableUriPermission(Uri.parse(tree), WRITE)
 }
