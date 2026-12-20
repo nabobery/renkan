@@ -1,10 +1,10 @@
 # Backup comparisons
 
-On 20 December 2026, Renkan [47ca244](https://github.com/nabobery/renkan/commit/47ca24418fd0feb09b43d4450acda48e6d926679) decoded 16 Android backups and refused the truncated one on both the desktop JVM and the Android host. Both also decoded three files from Aidoku's backup code. The reference apps wrote the Android re-exports in this run. [Later checks](#checks-on-other-revisions) used separate revisions of Renkan.
+On 21 December 2026, Renkan [8a90664](https://github.com/nabobery/renkan/commit/8a906643642320fda473dc6dc18d57135bda2e2d) decoded 16 Android backups and refused the truncated one on both the desktop JVM and the Android host. Both also decoded three files from Aidoku's backup code. The reference apps wrote the Android re-exports in this run. [Separate checks](#checks-on-other-revisions) cover Renkan exports, pickers and an Android emulator.
 
 No row has a full app pass. **Partial** records a step that ran. **Blocked** means the main action is unavailable.
 
-At this revision [desktop](../desktopApp/src/main/kotlin/app/renkan/desktop/Main.kt) and [Android](../androidApp/src/main/kotlin/app/renkan/android/MainActivity.kt) both offer a backup preview. Neither launcher offers [restore or merge](https://github.com/nabobery/renkan/issues/49). The host tests do not cover [phone capacity measurements](https://github.com/nabobery/renkan/issues/47) or [on-device picker checks](https://github.com/nabobery/renkan/issues/48).
+At this revision [desktop](../desktopApp/src/main/kotlin/app/renkan/desktop/Main.kt) and [Android](../androidApp/src/main/kotlin/app/renkan/android/MainActivity.kt) both offer a backup preview. Neither launcher offers [restore or merge](https://github.com/nabobery/renkan/issues/49), scheduling or recovery. The host tests do not cover [phone capacity measurements](https://github.com/nabobery/renkan/issues/47) or [on-device picker checks](https://github.com/nabobery/renkan/issues/48).
 
 | Case | Result | What Renkan checked | What remains |
 | --- | --- | --- | --- |
@@ -14,7 +14,7 @@ At this revision [desktop](../desktopApp/src/main/kotlin/app/renkan/desktop/Main
 | B02.2 | Blocked | Preview marked every generated feed and merged entry unsupported even when selected. The app samples lack both. | Komikku needs samples and export choices for feeds, merges and groups beyond #52. Compare each choice on and off and check that the preview explains every loss before import. |
 | B03.1 | Partial | A named synthetic `.aib` passed the [Aidoku 0.5 lifecycle check](#aidoku-export) on macOS. [App previews](adr/0017-offline-aidoku-backup-decoding.md) still exclude Aidoku backups. | Repeat the [full lifecycle](https://github.com/nabobery/renkan/issues/53) with a release build on a physical device. Check lists, servers and user settings locally with sensitive settings off and on. |
 | B03.2 | Partial | JSON and binary property lists preserved the [tested dates and identities](#aidoku-inputs). | Repeat date and missing-field checks with release exports from a physical device under #53. |
-| B04.1 | Blocked | [ADR 0022](https://github.com/nabobery/renkan/blob/1a584267bb89940d282e29b4bd41c82a05ff3d98/docs/adr/0022-scheduled-backups-in-a-renkan-format.md) proposes recovery rules. The tested revisions have no scheduler. | Once [scheduled backups](https://github.com/nabobery/renkan/issues/54) exist, exceed the retention count, check which copies survive and recover the latest complete one. |
+| B04.1 | Partial | [Desktop](#scheduled-backups-and-recovery) kept the requested copies and recovered the latest intact one. The [Android emulator](#android-folder-access) recovered the latest copy but kept an extra one. | Once [scheduling](https://github.com/nabobery/renkan/issues/54) is available in the app, repeat across restart with measured limits. On a phone, check folder access, recovery and the warning when safe deletion is unavailable. |
 | B04.2 | Partial | The in-memory planner kept a reset. Separate SQLite tests found no changes to apply on replay. A [desktop test](#restore-and-preview) combined restore and merge. | After #49, restore fresh, make newer edits, reset a chapter, merge an older file and replay it. Check for duplicate chapters, any reversal of the reset and any tracker posts. |
 | B04.3 | Partial | Withdrawing during review wrote nothing. Leaving during a write let it finish once. | With #49, select one group, cancel during preparation, verify nothing changed and retry to completion. Compare every unselected group before and after. |
 | B04.4 | Partial | The Android decoder returned `CompressedTruncated` for `cut`, with and without an app choice. [Other cuts](#truncated-files) depend on the format. | Through #49 and #53, try truncated Android and Aidoku files and verify that refusal leaves the library and receipts unchanged. |
@@ -39,6 +39,16 @@ A separate byte comparison confirmed that `cut` contains the first 88 bytes of t
 
 [BackupControllerTest](../shared/src/jvmAndAndroidTest/kotlin/app/renkan/backup/BackupControllerTest.kt) refused generated gzip files with missing trailer bytes. Raw Protobuf cut between records still produced a preview when the provider gave no size. Reporting the original size exposed the short copy. [AidokuDocumentTest](../shared/src/commonTest/kotlin/app/renkan/backup/AidokuDocumentTest.kt) rejected every incomplete prefix of a generated JSON sample starting at one byte and of a binary sample starting at eight bytes.
 
+[RenkanFormatTest](../shared/src/commonTest/kotlin/app/renkan/backup/RenkanFormatTest.kt) rejected every incomplete prefix of a small Renkan copy, including the empty file. This checks the format reader alone.
+
+## Scheduled backups and recovery
+
+These JVM tests used simulated days and test limits. They called the backup and storage code directly.
+
+- [RenkanFolderTest](../shared/src/jvmTest/kotlin/app/renkan/backup/RenkanFolderTest.kt) kept scheduled runs 5 and 4 at a limit of two. The manual copy and another schedule's copy survived. [DesktopScheduleTest](../shared/src/jvmTest/kotlin/app/renkan/backup/DesktopScheduleTest.kt) saw one catch-up across two windows. Unknown or insufficient space blocked later writes without changing the last success.
+- [RenkanRecoveryTest](../shared/src/jvmTest/kotlin/app/renkan/backup/RenkanRecoveryTest.kt) kept encrypted runs 5, 4 and 3. After the test damaged run 5, a scan with a fresh journal and the exported recovery secret found runs 4 and 3 in order. The test restored run 4 into an empty library. The entire snapshot matched after reopening. A separate [reconnection test](../shared/src/jvmAndIosTest/kotlin/app/renkan/library/storage/ReconnectionTest.kt) linked only the confirmed edition to its source and preserved its bookmark.
+- [TreeScheduleTest](../shared/src/jvmTest/kotlin/app/renkan/backup/TreeScheduleTest.kt) used a simulated Android document provider. With deletion enabled, four encrypted runs left copies 4 and 3. After damage to 4, a fresh library recovered 3 and matched its snapshot. With deletion disabled, the scheduler kept three copies at a limit of two and reported `CleanupIncomplete`.
+
 ## Merge checks
 
 These tests used generated records on the JVM. They did not monitor tracker traffic.
@@ -47,7 +57,7 @@ These tests used generated records on the JVM. They did not monitor tracker traf
 
 ## Checks on other revisions
 
-Each link below identifies the revision used for that check. These results are separate from the test counts for `47ca244`.
+Each link below identifies the revision used for that check. These results are separate from the test counts for `8a90664`.
 
 ### Android export
 
@@ -67,9 +77,15 @@ For B04.2, [PickedPathTest at 80dba93](https://github.com/nabobery/renkan/blob/8
 
 For B04.4, [PickedBackupPreviewTest at f38806d](https://github.com/nabobery/renkan/blob/f38806d312a75ddc1c348735279cba682e78939a/shared/src/androidDeviceTest/kotlin/app/renkan/backup/PickedBackupPreviewTest.kt) distinguished a short transfer from an unreadable file missing its final byte on an Android emulator. The test stopped at preview.
 
-## Reproduce the original checks
+### Android folder access
 
-Run at `47ca244` with Temurin 21 and cached dependencies. Set `ROOT` to the Android fixture directory and `ANDROID_LIST` and `AIDOKU_LIST` to absolute paths to the two [fixture lists](building.md#common-tasks). The files and lists are private. The tests verify the roles and SHA-256 hashes against the lists. Without the properties the replay tests can return successfully without reading a file. [CI](../.github/workflows/ci.yml) omits them.
+For B04.1, [TreeScheduleDeviceTest at 1e6b0c2](https://github.com/nabobery/renkan/blob/1e6b0c2e9a43f725b3e1460d2a328249736685ca/shared/src/androidDeviceTest/kotlin/app/renkan/backup/TreeScheduleDeviceTest.kt) used the system picker and primary storage on an Android API 36 emulator. Five simulated days triggered one catch-up. With retention set to two, the scheduler kept all three encrypted copies and reported `CleanupIncomplete`. The [Android adapter](../shared/src/androidMain/kotlin/app/renkan/backup/AndroidTreeDocuments.kt) cannot guarantee that a document is unchanged at deletion time, so it leaves extra copies in place.
+
+Releasing write access blocked the next run and preserved the last success. With a fresh journal and the recovery secret, Renkan restored run 3 into empty SQLite storage. All eight snapshot rows matched. Retrying without read access or the secret returned the stored receipt.
+
+## Reproduce the host checks
+
+Run at `8a90664` with Temurin 21 and cached dependencies. Set `ROOT` to the Android fixture directory and `ANDROID_LIST` and `AIDOKU_LIST` to absolute paths to the two [fixture lists](building.md#common-tasks). The files and lists are private. The tests verify the roles and SHA-256 hashes against the lists. Without the properties the replay tests can return successfully without reading a file. [CI](../.github/workflows/ci.yml) omits them.
 
 ```sh
 ./gradlew --offline --max-workers=2 --no-daemon \
@@ -80,9 +96,16 @@ Run at `47ca244` with Temurin 21 and cached dependencies. Set `ROOT` to the Andr
 	--tests 'app.renkan.backup.BackupControllerTest' --tests 'app.renkan.backup.AidokuDocumentTest' \
 	--tests 'app.renkan.backup.MergeWriteTest' --tests 'app.renkan.backup.MergeReadingTest' \
 	--tests 'app.renkan.library.storage.MergeStorageTest' \
+	--tests 'app.renkan.backup.Renkan*Test' --tests 'app.renkan.backup.DesktopScheduleTest' \
+	--tests 'app.renkan.backup.TreeScheduleTest' --tests 'app.renkan.backup.TreeAccessTest' \
+	--tests 'app.renkan.library.storage.Backup*Test' --tests 'app.renkan.library.storage.RecoveryStorageTest' \
+	--tests 'app.renkan.library.storage.ReconnectionTest' \
 	:shared:testAndroidHostTest --tests 'app.renkan.backup.Pinned*Test' --tests 'app.renkan.backup.AidokuLockTest' \
 	--tests 'app.renkan.backup.*BackupDecoderTest' --tests 'app.renkan.backup.RestoreDecisionsTest' \
-	--tests 'app.renkan.backup.BackupControllerTest' --tests 'app.renkan.backup.AidokuDocumentTest'
+	--tests 'app.renkan.backup.BackupControllerTest' --tests 'app.renkan.backup.AidokuDocumentTest' \
+	--tests 'app.renkan.backup.Renkan*Test'
 ```
 
-On macOS with Temurin 21.0.13.1, 207 JVM tests and 148 Android host tests passed. Only the JVM ran `PinnedSearchRestoreTest` and the merge checks. No device or iOS simulator ran these checks. Check the XML under `shared/build/test-results/jvmTest` and `shared/build/test-results/testAndroidHostTest` for `Pinned backups replayed: 16 decoded, 1 refused` on each target. Check for both `PinnedAidokuBackupsTest` cases on each target. Aidoku replay prints no success message. Check the captured output for `replay skipped` because a skipped replay still counts as a passing test.
+On macOS with Temurin 21.0.13.1, 316 JVM tests and 160 Android host tests passed. Only the JVM ran `PinnedSearchRestoreTest`, the merge checks and the scheduling and recovery tests. This command runs no device or simulator tests.
+
+Check the XML under `shared/build/test-results/jvmTest` and `shared/build/test-results/testAndroidHostTest` for `Pinned backups replayed: 16 decoded, 1 refused` on each target. Check for both `PinnedAidokuBackupsTest` cases on each target. Aidoku replay prints no success message. Check the captured output for `replay skipped` because a skipped replay still counts as a passing test.
