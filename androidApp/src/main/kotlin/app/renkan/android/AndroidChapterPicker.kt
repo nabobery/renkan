@@ -13,13 +13,25 @@ import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
 import app.renkan.backup.BackupFiles
+import app.renkan.backup.PickedBackup
 import app.renkan.backup.PickedUri
 import app.renkan.library.access.AccessNotKeptException
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.PickOwners
+import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+
+internal enum class Launcher { Archive, Folder, Backup }
+
+internal fun <U : Any> PickOwners<Launcher, U>.Owner.backupFiles(
+    main: CoroutineDispatcher,
+    scheme: (U) -> String?,
+    document: (U) -> PickedBackup,
+): BackupFiles = BackupFiles {
+    withContext(main) { pick(Launcher.Backup) }?.takeIf { scheme(it) == ContentResolver.SCHEME_CONTENT }?.let(document)
+}
 
 /**
  * The system document picker. It lives as long as the application and launches from the activity
@@ -30,8 +42,6 @@ import kotlinx.coroutines.withContext
  * backup is read once, so [backupsFrom] never persists access and leaves grants the app holds as they are.
  */
 class AndroidChapterPicker(private val resolver: ContentResolver, private val documents: AndroidDocuments) : ChapterPicker {
-
-    private enum class Launcher { Archive, Folder, Backup }
 
     private val owners = PickOwners<Launcher, Uri>()
 
@@ -64,13 +74,8 @@ class AndroidChapterPicker(private val resolver: ContentResolver, private val do
     fun focus(activity: ComponentActivity) = ownerOf(activity).focus()
 
     /** Picks backups from [activity], also after its recreation and while another one is in front. */
-    fun backupsFrom(activity: ComponentActivity): BackupFiles {
-        val owner = ownerOf(activity)
-        return BackupFiles {
-            withContext(Dispatchers.Main.immediate) { owner.pick(Launcher.Backup) }
-                ?.takeIf { it.scheme == ContentResolver.SCHEME_CONTENT }?.let { PickedUri(resolver, it) }
-        }
-    }
+    fun backupsFrom(activity: ComponentActivity): BackupFiles =
+        ownerOf(activity).backupFiles(Dispatchers.Main.immediate, Uri::getScheme) { PickedUri(resolver, it) }
 
     /** The choice stays temporary until a schedule is confirmed. */
     internal suspend fun pickBackupTree(): String? = launch(Launcher.Folder)
