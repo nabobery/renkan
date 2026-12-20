@@ -17,6 +17,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import kotlin.uuid.Uuid
 
 private val smallLimits = CopyLimits(4096, 500, SnapshotLimits(10, 1024))
 private const val NEXT = 86_400_000L
@@ -220,6 +221,67 @@ class RenkanProcessTest {
     }
 
     @Test
+    fun restartRemovesOnlyAnOwnedStagingClaim() = interruptedCleanup(replace = false)
+
+    @Test
+    fun restartKeepsAReplacementInTheCleanupDirectory() = interruptedCleanup(replace = true)
+
+    private fun interruptedCleanup(replace: Boolean) = libraryTest { path ->
+        val state = Path.of(path)
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val writer = DesktopBackups(state, folder, smallLimits)
+        val id = writer.enable(0, 2)
+        writer.due(0, CopyProtection.Plain) { listOf(seriesRow) }
+        val previous = writer.discover().scheduled.getValue(id).single().path
+        val bytes = Files.readAllBytes(previous)
+        killChildWhenReady(RenkanWriterChild::class.java, "claimed", path)
+        val cleanup = Files.newDirectoryStream(folder, ".renkan-cleanup-*").use { it.single() }
+        val claimed = staging(cleanup).single()
+        if (replace) {
+            val other = Files.writeString(folder.resolve("other"), "keep")
+            Files.move(other, claimed, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        } else {
+            val denied = object : DesktopDestination(folder) {
+                override fun identity(path: Path): String? =
+                    if (path == claimed) throw AccessDeniedException("private") else super.identity(path)
+            }
+            assertEquals(CopyResult.LostAccess, DesktopBackups(state, denied, smallLimits).reconcile())
+            assertTrue(Files.exists(claimed))
+        }
+        val restart = DesktopBackups(state, folder, smallLimits)
+        val expected = if (replace) CopyResult.CleanupIncomplete else CopyResult.Interrupted
+        assertEquals(expected, restart.reconcile())
+        if (replace) assertEquals("keep", Files.readString(claimed)) else assertTrue(Files.notExists(cleanup))
+        assertEquals(expected, restart.reconcile())
+        assertEquals(NEXT, restart.lastSuccess())
+        assertEquals(listOf(2L, 1L), restart.discover().scheduled.getValue(id).map { it.header.run!!.number })
+        assertContentEquals(bytes, Files.readAllBytes(previous))
+        assertEquals(CopyResult.Saved, restart.due(2 * NEXT, CopyProtection.Plain) { listOf(seriesRow) })
+        if (replace) assertEquals("keep", Files.readString(claimed))
+    }
+
+    @Test
+    fun restartReturnsAnInterruptedRetentionCandidateForReverification() = libraryTest { path ->
+        val state = Path.of(path)
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val writer = DesktopBackups(state, folder, smallLimits)
+        val id = writer.enable(0, 2)
+        for (day in 0..3) writer.due(day * NEXT, CopyProtection.Plain) { listOf(seriesRow) }
+        killChildWhenReady(RenkanWriterChild::class.java, "pruneClaimed", path)
+        val cleanup = Files.newDirectoryStream(folder, ".renkan-cleanup-*").use { it.single() }
+        assertEquals(1, Files.newDirectoryStream(cleanup, "*.rkn").use { it.count() })
+        val newest = writer.discover().scheduled.getValue(id).first().path
+        Files.write(newest, byteArrayOf())
+        val restart = DesktopBackups(state, folder, smallLimits)
+        assertEquals(CopyResult.CleanupIncomplete, restart.reconcile())
+        assertTrue(Files.notExists(cleanup))
+        assertEquals(4 * NEXT, restart.lastSuccess())
+        assertEquals(listOf(4L, 3L), restart.discover().scheduled.getValue(id).map { it.header.run!!.number })
+        restart.due(5 * NEXT, CopyProtection.Plain) { listOf(seriesRow) }
+        assertEquals(listOf(6L, 4L), restart.discover().scheduled.getValue(id).map { it.header.run!!.number })
+    }
+
+    @Test
     fun killedBetweenDeletionsKeepsSuccessAndRecomputesTheNextCleanup() = libraryTest { path ->
         val state = Path.of(path)
         val folder = Files.createDirectory(state.resolveSibling("copies"))
@@ -289,6 +351,13 @@ object RenkanWriterChild {
             }
         }
         val target = object : DesktopDestination(state.resolveSibling("copies")) {
+            override fun identity(path: Path): String? {
+                if (path.parent.fileName.toString().startsWith(".renkan-cleanup-")) {
+                    reached(if (path.fileName.toString().endsWith(".partial")) "claimed" else "pruneClaimed")
+                }
+                return super.identity(path)
+            }
+
             override fun output(path: Path): OutputStream = object : FilterOutputStream(super.output(path)) {
                 override fun write(b: ByteArray, off: Int, len: Int) {
                     out.write(b, off, len)
@@ -299,10 +368,10 @@ object RenkanWriterChild {
                 if (point == "fallback") throw UnsupportedOperationException()
                 super.link(temp, final)
             }
-            override fun remove(checked: CheckedCopy): Boolean = super.remove(checked).also { reached("prune") }
-            override fun publish(temp: Path, final: Path, onCreate: (String?) -> Unit) {
+            override fun remove(checked: CheckedCopy, cleanup: Uuid): Boolean = super.remove(checked, cleanup).also { reached("prune") }
+            override fun publish(temp: Path, final: Path, cleanup: Uuid, onCreate: (String?) -> Unit) {
                 reached("verified")
-                super.publish(temp, final, onCreate)
+                super.publish(temp, final, cleanup, onCreate)
                 if (point in listOf("fallback", "encrypted", "damaged")) reached(point)
                 reached("published")
             }
@@ -314,7 +383,7 @@ object RenkanWriterChild {
             }
         }
         val protection = if (point in listOf("encrypted", "damaged")) RecoverySecret.parse("A".repeat(43)) else CopyProtection.Plain
-        DesktopBackups(state, target, smallLimits).due(if (point == "prune") 4 * NEXT else NEXT, protection) {
+        DesktopBackups(state, target, smallLimits).due(if (point.startsWith("prune")) 4 * NEXT else NEXT, protection) {
             reached("before")
             listOf(seriesRow)
         }

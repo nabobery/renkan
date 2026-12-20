@@ -4,6 +4,7 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.channels.FileChannel
+import java.nio.file.AccessDeniedException
 import java.nio.file.FileSystemException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -30,7 +31,7 @@ internal open class DesktopDestination(val folder: Path) {
         Files.createLink(final, temp)
     }
 
-    open fun publish(temp: Path, final: Path, onCreate: (String?) -> Unit) {
+    open fun publish(temp: Path, final: Path, cleanup: Uuid, onCreate: (String?) -> Unit) {
         try {
             link(temp, final)
             return
@@ -52,15 +53,15 @@ internal open class DesktopDestination(val folder: Path) {
             }
             sync(final)
         } catch (failure: Throwable) {
-            discard(final, created)
+            discard(final, created, cleanup)
             throw failure
         }
     }
 
-    private fun discard(path: Path, created: String?) {
+    private fun discard(path: Path, created: String?, cleanup: Uuid) {
         if (created == null) return
         try {
-            removeOwned(path, created)
+            removeOwned(path, created, cleanup)
         } catch (_: IOException) {
             // Cleanup cannot change the outcome of publication.
         } catch (_: SecurityException) {
@@ -81,10 +82,12 @@ internal open class DesktopDestination(val folder: Path) {
         }
     }
 
-    open fun remove(checked: CheckedCopy): Boolean =
-        checked.identity != null && removeOwned(checked.path, checked.identity)
+    open fun remove(checked: CheckedCopy, cleanup: Uuid): Boolean =
+        checked.identity != null && removeOwned(checked.path, checked.identity, cleanup)
 
-    private fun removeOwned(path: Path, expected: String): Boolean {
+    private fun cleanupDirectory(cleanup: Uuid) = folder.resolve(".renkan-cleanup-$cleanup")
+
+    private fun removeOwned(path: Path, expected: String, cleanup: Uuid): Boolean {
         try {
             if (identity(path) != expected) return false
         } catch (_: NoSuchFileException) {
@@ -92,7 +95,7 @@ internal open class DesktopDestination(val folder: Path) {
         } catch (_: NonRegularCopy) {
             return false
         }
-        val directory = Files.createTempDirectory(folder, ".renkan-cleanup-")
+        val directory = Files.createDirectory(cleanupDirectory(cleanup))
         val claimed = directory.resolve(path.fileName)
         try {
             Files.move(path, claimed, ATOMIC_MOVE)
@@ -116,8 +119,53 @@ internal open class DesktopDestination(val folder: Path) {
 
     private fun stagingPath(id: Uuid): Path = folder.resolve(".$id.partial")
 
-    fun discardStaging(id: Uuid, expected: String): Boolean = try {
-        removeOwned(stagingPath(id), expected)
+    fun reconcileCleanup(
+        cleanup: Uuid,
+        id: Uuid,
+        staging: String?,
+        published: String?,
+        restorePublished: Boolean = false,
+    ): Boolean {
+        val directory = cleanupDirectory(cleanup)
+        try {
+            if (!Files.readAttributes(directory, BasicFileAttributes::class.java, NOFOLLOW_LINKS).isDirectory) return false
+        } catch (_: NoSuchFileException) {
+            return true
+        }
+        val entries = Files.newDirectoryStream(directory).use { it.take(2) }
+        if (entries.size > 1) return false
+        val claimed = entries.singleOrNull()
+        if (claimed != null) {
+            val expected = when (claimed.fileName) {
+                stagingPath(id).fileName -> staging
+                path(id).fileName -> published
+                else -> null
+            } ?: return false
+            try {
+                if (identity(claimed) != expected) return false
+                if (restorePublished) {
+                    // A newer copy may have broken since pruning started. Recheck retention on the next run.
+                    val original = path(id)
+                    if (Files.notExists(original, NOFOLLOW_LINKS)) link(claimed, original)
+                    if (identity(original) != expected) return false
+                }
+            } catch (_: NonRegularCopy) {
+                return false
+            } catch (denied: AccessDeniedException) {
+                throw denied
+            } catch (_: UnsupportedOperationException) {
+                return false
+            } catch (_: FileSystemException) {
+                return false
+            }
+            Files.delete(claimed)
+        }
+        Files.delete(directory)
+        return true
+    }
+
+    fun discardStaging(id: Uuid, expected: String, cleanup: Uuid): Boolean = try {
+        removeOwned(stagingPath(id), expected, cleanup)
         true
     } catch (_: IOException) {
         false
@@ -129,6 +177,7 @@ internal open class DesktopDestination(val folder: Path) {
         files: RenkanFiles,
         copy: RenkanCopy,
         protection: CopyProtection,
+        cleanup: Uuid,
         staged: (String) -> Unit,
         verified: (CheckedCopy) -> Unit,
     ): CheckedCopy {
@@ -150,7 +199,7 @@ internal open class DesktopDestination(val folder: Path) {
             valid(checked.header == copy.header && checked.digest == expected && checked.identity == created)
             verified(checked)
             var expectedIdentity = created
-            publish(temp, target) { key ->
+            publish(temp, target, cleanup) { key ->
                 expectedIdentity = key
                 verified(CheckedCopy(target, checked.header, checked.digest, key))
             }
@@ -159,7 +208,7 @@ internal open class DesktopDestination(val folder: Path) {
                 valid(it.header == copy.header && it.digest == expected && it.identity == expectedIdentity)
             }
         } catch (failure: Throwable) {
-            discard(temp, created)
+            discard(temp, created, cleanup)
             throw failure
         }
     }

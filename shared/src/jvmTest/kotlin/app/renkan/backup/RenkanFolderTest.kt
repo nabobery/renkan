@@ -9,6 +9,7 @@ import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
+import kotlin.uuid.Uuid
 
 class RenkanFolderTest {
     private val limits = CopyLimits(4096, 500, SnapshotLimits(10, 1024))
@@ -210,8 +211,8 @@ class RenkanFolderTest {
         val state = Path.of(path)
         val folder = Files.createDirectory(state.resolveSibling("copies"))
         val target = object : DesktopDestination(folder) {
-            override fun publish(temp: Path, final: Path, onCreate: (String?) -> Unit) {
-                super.publish(temp, final, onCreate)
+            override fun publish(temp: Path, final: Path, cleanup: Uuid, onCreate: (String?) -> Unit) {
+                super.publish(temp, final, cleanup, onCreate)
                 val other = Files.copy(final, folder.resolve("other"))
                 Files.move(other, final, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
             }
