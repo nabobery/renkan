@@ -64,10 +64,11 @@ class TreeScheduleDeviceTest {
         val tree = DocumentsContract.buildTreeDocumentUri(STORAGE, folderId)
         check(resolver.persistedUriPermissions.none { it.uri == tree })
         val intent = Intent(context, CopyFolderActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-        val activity = instrumentation.startActivitySync(intent) as CopyFolderActivity
-        val work = Files.createTempDirectory(context.noBackupFilesDir.toPath(), "copy-test").toFile()
         val grants = TestTreePermissions(resolver) { it == tree }
+        var work: File? = null
+        val activity = instrumentation.startActivitySync(intent) as CopyFolderActivity
         try {
+            work = Files.createTempDirectory(context.noBackupFilesDir.toPath(), "copy-test").toFile()
             instrumentation.runOnMainSync { activity.pick(folderId) }
             check(withTimeout(120_000) { activity.picked.await() } == tree)
             val volume = checkNotNull(context.getSystemService(StorageManager::class.java).primaryStorageVolume.directory)
@@ -130,7 +131,7 @@ class TreeScheduleDeviceTest {
             instrumentation.runOnMainSync { if (!activity.isFinishing) activity.finish() }
             if (tree.toString() in grants.heldWrites()) grants.releaseWrite(tree.toString())
             if (tree.toString() in grants.held()) grants.release(tree.toString())
-            work.deleteRecursively()
+            work?.deleteRecursively()
         }
     }
 
