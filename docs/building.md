@@ -36,6 +36,8 @@ Tests of the extension catalog decoder and source ID text live in `shared/src/co
 ./gradlew :shared:jvmTest :shared:testAndroidHostTest -Prenkan.catalogIndex=/path/to/index.pb -Prenkan.catalogSourceIds=/path/to/ids.json
 ```
 
+The [backup comparisons](backup-comparisons.md) cover Android and Aidoku files, scheduled Renkan copies and recovery. Each row lists the checks that still need an app or device.
+
 Tests of the Android backup decoder live in `shared/src/commonTest`, and tests of compressed backup files in `shared/src/jvmAndAndroidTest`. `LargeBackupTest` in `shared/src/jvmTest` decodes generated files close to the default limits and prints their size, time and memory. All of them write their own backups. `PinnedBackupsTest` also replays 17 files with generated content, when you have them: 14 exported by or made from exports of Mihon 0.21.3 and Komikku 1.14.2, and 3 exported by TachiyomiSY 1.7.0. They are not published. Pass the directory they are in and a list with one `<SHA-256>  <role>  <path in the directory>` per line, with two spaces between the parts:
 
 ```sh
