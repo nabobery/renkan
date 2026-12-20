@@ -121,7 +121,7 @@ class LibraryMigrationTest {
             assertEquals(ReadingProgress(ChapterId("c1"), 0, null, null, null), db.read { it.readingProgress(ChapterId("c1")) })
         }
         withRawConnection(path) { connection ->
-            assertEquals(15, connection.long("PRAGMA user_version"))
+            assertEquals(17, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM reading_progress"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -175,7 +175,7 @@ class LibraryMigrationTest {
 
         withLibrary(path) { db -> assertEquals(expected, db.read { it.readingProgress(chapterId) }) }
         withRawConnection(path) { connection ->
-            assertEquals(15, connection.long("PRAGMA user_version"))
+            assertEquals(17, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM chapter_completion"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -261,7 +261,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version5Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(15, connection.long("PRAGMA user_version"))
+            assertEquals(17, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM reading_history"))
             assertEquals(0, connection.long("SELECT count(*) FROM chapter_bookmark"))
             assertEquals(0, connection.long("SELECT count(*) FROM edition_category"))
@@ -342,7 +342,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version6Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(15, connection.long("PRAGMA user_version"))
+            assertEquals(17, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM page WHERE orientation IS NOT NULL"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -376,7 +376,7 @@ class LibraryMigrationTest {
         }
 
         assertEquals(before, version7Columns(path))
-        withRawConnection(path) { connection -> assertEquals(15, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(17, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
     }
 
@@ -517,7 +517,7 @@ class LibraryMigrationTest {
         withLibrary(path) { db -> assertEquals(emptyMap(), db.read { it.activation.records() }) }
 
         assertEquals(before, version8Columns(path))
-        withRawConnection(path) { connection -> assertEquals(15, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(17, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
     }
 
@@ -590,7 +590,7 @@ class LibraryMigrationTest {
         }
 
         assertEquals(before, version9Columns(path))
-        withRawConnection(path) { connection -> assertEquals(15, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(17, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
     }
 
@@ -691,7 +691,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version10Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(15, connection.long("PRAGMA user_version"))
+            assertEquals(17, connection.long("PRAGMA user_version"))
             assertEquals(listOf("m1"), connection.texts("SELECT chapter_id FROM remote_chapter_group"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -787,7 +787,7 @@ class LibraryMigrationTest {
         }
 
         assertEquals(before, version11Columns(path))
-        withRawConnection(path) { connection -> assertEquals(15, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(17, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
     }
 
@@ -983,7 +983,7 @@ class LibraryMigrationTest {
         withLibrary(path) {}
         assertEquals(before, version13Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(15, connection.long("PRAGMA user_version"))
+            assertEquals(17, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM imported_saved_search"))
             assertEquals(1, connection.long("SELECT count(*) FROM saved_search"))
         }
@@ -1057,6 +1057,300 @@ class LibraryMigrationTest {
             connection.rows("SELECT rowid, attempt_id FROM import_receipt ORDER BY rowid")
     }
 
+    private val version15 = version14 + version14Rows + listOf(
+        "ALTER TABLE import_receipt ADD COLUMN mode TEXT NOT NULL DEFAULT 'fresh' CHECK (mode IN ('fresh', 'merge'))",
+        """
+        ALTER TABLE import_receipt ADD COLUMN merge_version INTEGER
+            CHECK ((merge_version IS NOT NULL) = (mode = 'merge') AND (merge_version IS NULL OR merge_version >= 1))
+        """,
+        """
+        ALTER TABLE import_receipt ADD COLUMN decision_sha256 TEXT
+            CHECK ((decision_sha256 IS NOT NULL) = (mode = 'merge') AND (decision_sha256 IS NULL
+                OR length(CAST(decision_sha256 AS BLOB)) = 64 AND instr(decision_sha256, char(0)) = 0
+                AND decision_sha256 NOT GLOB '*[^0-9a-f]*'))
+        """,
+        """
+        CREATE TABLE import_commit (
+            sequence INTEGER NOT NULL PRIMARY KEY CHECK (sequence >= 1),
+            attempt_id TEXT NOT NULL UNIQUE REFERENCES import_receipt (attempt_id)
+        ) STRICT
+        """,
+        "INSERT INTO import_commit (sequence, attempt_id) SELECT row_number() OVER (ORDER BY rowid), attempt_id FROM import_receipt",
+        """
+        CREATE TABLE import_receipt_count_15 (
+            attempt_id TEXT NOT NULL REFERENCES import_receipt (attempt_id),
+            record TEXT NOT NULL CHECK (record IN ('title', 'nonmember', 'title_field', 'chapter', 'chapter_field', 'category',
+                'assignment', 'reading', 'history', 'tracker', 'saved_search', 'feed', 'merge', 'custom_details')),
+            outcome TEXT NOT NULL CHECK (outcome IN ('stored', 'changed', 'unchanged', 'kept_local', 'partial', 'linked', 'removed',
+                'source_excluded', 'unsupported', 'not_selected', 'unclear', 'no_reading_selected', 'needs_title', 'needs_categories',
+                'needs_member', 'missing_record', 'unknown_time', 'needs_choice', 'repeated', 'unstorable')),
+            count INTEGER NOT NULL CHECK (count > 0),
+            PRIMARY KEY (attempt_id, record, outcome)
+        ) STRICT
+        """,
+        """
+        INSERT INTO import_receipt_count_15 (attempt_id, record, outcome, count)
+            SELECT attempt_id, record, outcome, count FROM import_receipt_count ORDER BY rowid
+        """,
+        "DROP TABLE import_receipt_count",
+        "ALTER TABLE import_receipt_count_15 RENAME TO import_receipt_count",
+        "ALTER TABLE imported_source ADD COLUMN shown_label TEXT CHECK (shown_label IS NULL OR shown_label IS label)",
+        """
+        UPDATE imported_source SET shown_label = label WHERE label IS NOT NULL AND EXISTS (
+            SELECT 1 FROM imported_edition i JOIN edition e ON e.id = i.edition_id
+            WHERE i.collection_id = imported_source.collection_id AND i.source_key = imported_source.source_key
+                AND e.removed_at IS NULL AND NOT EXISTS (
+                    SELECT 1 FROM edition_category m JOIN category k ON k.id = m.category_id
+                    WHERE m.edition_id = e.id AND k.hidden = 1
+                )
+        )
+        """,
+        "CREATE INDEX imported_saved_search_source ON imported_saved_search (collection_id, source_key)",
+        "PRAGMA user_version = 15",
+        "UPDATE import_receipt SET mode = 'merge', merge_version = 1, decision_sha256 = '${"e".repeat(64)}' WHERE attempt_id = 'b'",
+        "INSERT INTO import_receipt_count VALUES ('b', 'title', 'kept_local', 2)",
+    )
+
+    private val version16 = version15 + listOf(
+        """
+        CREATE TABLE disconnected_series (
+            series_id TEXT NOT NULL PRIMARY KEY REFERENCES series (id),
+            origin INTEGER NOT NULL
+        ) STRICT
+        """,
+        """
+        CREATE TABLE disconnected_remote_edition (
+            edition_id TEXT NOT NULL PRIMARY KEY REFERENCES edition (id),
+            origin INTEGER NOT NULL,
+            refreshed_at INTEGER NOT NULL,
+            added INTEGER NOT NULL CHECK (added IN (0, 1))
+        ) STRICT
+        """,
+        """
+        CREATE TABLE disconnected_remote_chapter (
+            chapter_id TEXT NOT NULL PRIMARY KEY,
+            edition_id TEXT NOT NULL REFERENCES disconnected_remote_edition (edition_id),
+            name TEXT CHECK (name <> ''),
+            position INTEGER NOT NULL CHECK (position >= 0),
+            listed INTEGER NOT NULL CHECK (listed IN (0, 1)),
+            FOREIGN KEY (chapter_id, edition_id) REFERENCES chapter (id, edition_id)
+        ) STRICT
+        """,
+        "CREATE UNIQUE INDEX disconnected_remote_chapter_order ON disconnected_remote_chapter (edition_id, position) WHERE listed = 1",
+        """
+        CREATE TABLE disconnected_remote_chapter_group (
+            chapter_id TEXT NOT NULL REFERENCES disconnected_remote_chapter (chapter_id),
+            position INTEGER NOT NULL CHECK (position >= 0),
+            name TEXT NOT NULL CHECK (name <> ''),
+            PRIMARY KEY (chapter_id, position)
+        ) STRICT
+        """,
+        """
+        CREATE TABLE disconnected_saved_search (
+            id TEXT NOT NULL PRIMARY KEY,
+            origin INTEGER NOT NULL,
+            name TEXT NOT NULL CHECK (name <> '' AND name = trim(name)),
+            query TEXT NOT NULL,
+            UNIQUE (origin, name)
+        ) STRICT
+        """,
+        """
+        CREATE TABLE disconnected_saved_search_filter (
+            search_id TEXT NOT NULL REFERENCES disconnected_saved_search (id) ON DELETE CASCADE,
+            position INTEGER NOT NULL CHECK (position >= 0),
+            kind TEXT NOT NULL CHECK (kind IN ('option', 'text', 'toggle', 'include', 'sort')),
+            label TEXT CHECK ((label IS NOT NULL) = (kind IN ('option', 'text', 'sort'))),
+            number INTEGER CHECK ((number IS NULL) = (kind = 'text') AND (number >= 0 OR number IS NULL)),
+            among INTEGER CHECK ((among IS NOT NULL) = (kind IN ('option', 'sort')) AND (among > number OR among IS NULL)),
+            ascending INTEGER CHECK ((ascending IS NOT NULL) = (kind = 'sort') AND (ascending IN (0, 1) OR ascending IS NULL)),
+            PRIMARY KEY (search_id, position),
+            CHECK (kind <> 'toggle' OR number <= 1),
+            CHECK (kind <> 'include' OR number <= 2)
+        ) STRICT
+        """,
+        """
+        CREATE TABLE disconnected_saved_search_filter_step (
+            search_id TEXT NOT NULL,
+            position INTEGER NOT NULL,
+            depth INTEGER NOT NULL CHECK (depth >= 0),
+            name TEXT NOT NULL,
+            earlier INTEGER NOT NULL CHECK (earlier >= 0),
+            among INTEGER NOT NULL CHECK (among > earlier),
+            PRIMARY KEY (search_id, position, depth),
+            FOREIGN KEY (search_id, position) REFERENCES disconnected_saved_search_filter (search_id, position) ON DELETE CASCADE
+        ) STRICT
+        """,
+        """
+        CREATE TABLE disconnected_imported_source (
+            collection_id TEXT NOT NULL REFERENCES import_collection (id),
+            origin INTEGER NOT NULL,
+            label TEXT CHECK (label <> '' AND instr(label, char(0)) = 0),
+            shown_label TEXT CHECK (shown_label IS NULL OR shown_label IS label),
+            PRIMARY KEY (collection_id, origin)
+        ) STRICT
+        """,
+        """
+        CREATE TABLE disconnected_imported_edition (
+            edition_id TEXT NOT NULL PRIMARY KEY REFERENCES edition (id),
+            collection_id TEXT NOT NULL,
+            origin INTEGER NOT NULL,
+            added INTEGER NOT NULL CHECK (added IN (0, 1)),
+            in_library INTEGER CHECK (in_library IN (0, 1)),
+            title TEXT,
+            artist TEXT,
+            author TEXT,
+            description TEXT,
+            status INTEGER,
+            notes TEXT,
+            added_at_ms INTEGER,
+            membership_changed_at_s INTEGER,
+            changed_at_s INTEGER,
+            legacy_viewer INTEGER,
+            viewer_flags INTEGER,
+            chapter_flags INTEGER,
+            update_strategy INTEGER,
+            has_details INTEGER CHECK (has_details IN (0, 1)),
+            UNIQUE (collection_id, edition_id),
+            FOREIGN KEY (collection_id, origin) REFERENCES disconnected_imported_source (collection_id, origin)
+        ) STRICT
+        """,
+        """
+        CREATE TABLE disconnected_imported_edition_text (
+            edition_id TEXT NOT NULL REFERENCES disconnected_imported_edition (edition_id),
+            kind TEXT NOT NULL CHECK (kind IN ('genre', 'excluded_translator')),
+            position INTEGER NOT NULL CHECK (position >= 0),
+            value TEXT NOT NULL,
+            PRIMARY KEY (edition_id, kind, position)
+        ) STRICT
+        """,
+        """
+        CREATE TABLE disconnected_imported_chapter (
+            chapter_id TEXT NOT NULL PRIMARY KEY,
+            edition_id TEXT NOT NULL REFERENCES disconnected_imported_edition (edition_id),
+            position INTEGER NOT NULL CHECK (position >= 0),
+            source_order INTEGER,
+            name TEXT,
+            translation TEXT,
+            number_bits INTEGER CHECK (number_bits BETWEEN -2147483648 AND 2147483647),
+            fetched_at_ms INTEGER,
+            uploaded_at_ms INTEGER,
+            changed_at_s INTEGER,
+            generation INTEGER NOT NULL CHECK (generation >= 0),
+            read INTEGER CHECK (read IN (0, 1)),
+            bookmarked INTEGER CHECK (bookmarked IN (0, 1)),
+            last_page INTEGER,
+            read_at INTEGER,
+            read_duration_ms INTEGER,
+            UNIQUE (edition_id, position),
+            CHECK (read_duration_ms IS NULL OR read_at IS NOT NULL),
+            FOREIGN KEY (chapter_id, edition_id) REFERENCES chapter (id, edition_id)
+        ) STRICT
+        """,
+        """
+        CREATE TABLE disconnected_imported_edition_category (
+            collection_id TEXT NOT NULL,
+            edition_id TEXT NOT NULL,
+            imported_category_id TEXT NOT NULL,
+            PRIMARY KEY (edition_id, imported_category_id),
+            FOREIGN KEY (collection_id, edition_id) REFERENCES disconnected_imported_edition (collection_id, edition_id),
+            FOREIGN KEY (collection_id, imported_category_id) REFERENCES imported_category (collection_id, id)
+        ) STRICT
+        """,
+        """
+        CREATE TABLE disconnected_imported_saved_search (
+            id TEXT NOT NULL PRIMARY KEY CHECK (id <> '' AND instr(id, char(0)) = 0),
+            collection_id TEXT NOT NULL,
+            origin INTEGER NOT NULL,
+            source_written INTEGER NOT NULL CHECK (source_written IN (0, 1)),
+            name TEXT NOT NULL CHECK (name <> '' AND instr(name, char(0)) = 0),
+            query TEXT CHECK (instr(query, char(0)) = 0),
+            filters TEXT CHECK (instr(filters, char(0)) = 0),
+            FOREIGN KEY (collection_id, origin) REFERENCES disconnected_imported_source (collection_id, origin)
+        ) STRICT
+        """,
+        """
+        CREATE TABLE recovery_receipt (
+            attempt_id TEXT NOT NULL PRIMARY KEY CHECK (attempt_id <> '' AND instr(attempt_id, char(0)) = 0),
+            content_sha256 TEXT NOT NULL CHECK (length(CAST(content_sha256 AS BLOB)) = 64 AND instr(content_sha256, char(0)) = 0
+                AND content_sha256 NOT GLOB '*[^0-9a-f]*'),
+            applied_at INTEGER NOT NULL
+        ) STRICT
+        """,
+        "PRAGMA user_version = 16",
+        "INSERT INTO series (id, title) VALUES ('recovered', 'Remote')",
+        "INSERT INTO edition (id, series_id) VALUES ('restored', 'recovered')",
+        "INSERT INTO disconnected_remote_edition VALUES ('restored', 42, 100, 1)",
+        "INSERT INTO disconnected_saved_search VALUES ('inactive', 42, 'Saved', 'Query')",
+    )
+
+    @Test
+    fun version16KeepsRecoveredOriginsDisconnected() = libraryTest { path ->
+        rawExecute(path, *version16.toTypedArray())
+        val before = version15Rows(path)
+        withLibrary(path) { db ->
+            assertEquals(null, db.read { it.remote.remoteEdition(EditionId("restored")) })
+        }
+        assertEquals(before, version15Rows(path))
+        withRawConnection(path) { db ->
+            assertEquals(17, db.long("PRAGMA user_version"))
+            assertEquals(0, db.long("SELECT count(*) FROM reconnected_edition"))
+        }
+        val fresh = "$path-fresh"
+        withLibrary(fresh) {}
+        assertEquals(schemaOf(fresh), schemaOf(path))
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun failedUpgradeFromVersion16LeavesOriginsUntouched() = libraryTest { path ->
+        rawExecute(path, *version16.toTypedArray(), "CREATE INDEX reconnected_origin ON edition (series_id)")
+        val before = version15Rows(path)
+        val schema = schemaOf(path)
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+        withRawConnection(path) { assertEquals(16, it.long("PRAGMA user_version")) }
+        assertEquals(schema, schemaOf(path))
+        assertEquals(before, version15Rows(path))
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    private fun version15Rows(path: String) = withRawConnection(path) { connection ->
+        connection.texts("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").flatMap { table ->
+            connection.rows("SELECT rowid, * FROM $table ORDER BY rowid").map { "$table|$it" }
+        }
+    }
+
+    @Test
+    fun version15KeepsEveryRowAndStartsWithoutRecoveredSourcesOrReceipts() = libraryTest { path ->
+        rawExecute(path, *version15.toTypedArray())
+        val before = version15Rows(path)
+
+        withLibrary(path) {}
+
+        assertEquals(before, version15Rows(path))
+        withRawConnection(path) { connection ->
+            assertEquals(17, connection.long("PRAGMA user_version"))
+            assertEquals(0, connection.long("SELECT count(*) FROM recovery_receipt"))
+        }
+        val fresh = path.removeSuffix("library.db") + "fresh.db"
+        withLibrary(fresh) {}
+        assertEquals(schemaOf(fresh), schemaOf(path))
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun failedUpgradeFromVersion15RollsBackAllDisconnectedTables() = libraryTest { path ->
+        rawExecute(path, *version15.toTypedArray(), "CREATE TABLE recovery_receipt (existing TEXT)")
+        val before = version15Rows(path)
+        val schema = schemaOf(path)
+
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+
+        withRawConnection(path) { assertEquals(15, it.long("PRAGMA user_version")) }
+        assertEquals(schema, schemaOf(path))
+        assertEquals(before, version15Rows(path))
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
     /** The statement that made [name] without its line breaks, so that its checks are compared too. */
     private fun statementOf(path: String, name: String) =
         withRawConnection(path) { it.texts("SELECT sql FROM sqlite_schema WHERE name = '$name'").single() }.trim().replace(Regex("\\s+"), " ")
@@ -1070,7 +1364,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version14Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(15, connection.long("PRAGMA user_version"))
+            assertEquals(17, connection.long("PRAGMA user_version"))
             assertEquals(listOf("1|attempt", "2|c", "3|a", "4|b"), connection.rows("SELECT sequence, attempt_id FROM import_commit ORDER BY sequence"))
             assertEquals(List(4) { "fresh|NULL|NULL" }, connection.rows("SELECT mode, merge_version, decision_sha256 FROM import_receipt"))
         }
@@ -1134,7 +1428,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version12Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(15, connection.long("PRAGMA user_version"))
+            assertEquals(17, connection.long("PRAGMA user_version"))
             for (table in listOf("import_collection", "imported_edition", "imported_chapter", "imported_category", "import_receipt")) {
                 assertEquals(0, connection.long("SELECT count(*) FROM $table"), table)
             }
@@ -1217,7 +1511,7 @@ class LibraryMigrationTest {
 
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
 
-        withRawConnection(path) { connection -> assertEquals(15, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(17, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
     }

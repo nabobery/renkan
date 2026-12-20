@@ -18,13 +18,27 @@ import app.renkan.library.access.GrantStore
 import app.renkan.library.access.ListingIncompleteException
 import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.LocalDocuments
+import app.renkan.library.access.TreeAccess
+import app.renkan.library.access.TreeJournal
+import app.renkan.library.access.TreePermissions
 import app.renkan.library.index.ChapterContainerException
 import app.renkan.library.index.ChapterPages
 import app.renkan.library.index.EntryNames
 import app.renkan.library.index.EntryRole
 import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.storage.CategoryImpact
-import app.renkan.library.storage.ImportedOrigin
+import app.renkan.library.storage.ImportedCollectionFacts
+import app.renkan.library.storage.ImportedSeriesMatch
+import app.renkan.library.storage.RemoteEditionListing
+import app.renkan.library.storage.SourceInstanceId
+import app.renkan.library.storage.SourceLinkNoOverlapException
+import app.renkan.library.storage.SourceLinkNotEligibleException
+import app.renkan.library.storage.SourceLinkOffer
+import app.renkan.library.storage.SourceLinkOwnedException
+import app.renkan.library.storage.SourceLinkRequest
+import app.renkan.library.storage.SourceLinkSourceChangedException
+import app.renkan.library.storage.SourceLinkWrite
+import app.renkan.library.storage.ImportCollectionId
 import app.renkan.library.storage.ListingPage
 import app.renkan.library.storage.OutsideCounts
 import app.renkan.library.storage.ListedChapter
@@ -37,6 +51,7 @@ import app.renkan.library.storage.ChapterImportOutcome
 import app.renkan.library.storage.ChapterKind
 import app.renkan.library.storage.ChapterLink
 import app.renkan.library.storage.ChapterRelink
+import app.renkan.library.storage.ClaimedPlace
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportedFilesConflictException
 import app.renkan.library.storage.LibraryDatabase
@@ -53,8 +68,7 @@ import app.renkan.library.storage.ManifestRevisionId
 import app.renkan.library.storage.ReadingDirection
 import app.renkan.library.storage.ReadingMode
 import app.renkan.library.storage.ListedHistory
-import app.renkan.library.storage.EditionRecord
-import app.renkan.library.storage.SourceInstance
+import app.renkan.library.storage.Member
 import app.renkan.library.storage.UnsupportedLibraryDatabaseException
 import app.renkan.library.storage.carry
 import app.renkan.library.storage.hasContentOf
@@ -64,6 +78,7 @@ import app.renkan.reader.ChapterUnavailableException
 import app.renkan.reader.LoadedChapter
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderSession
+import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
 import kotlinx.coroutines.CancellationException
@@ -136,6 +151,7 @@ class LibraryController internal constructor(
     private val afterCommit: suspend () -> Unit,
     private val reading: PageReading? = null,
     private val remoteChapters: RemoteChapters? = null,
+    private val links: RemoteLinks? = null,
     private val beforeReading: () -> suspend () -> Unit = { {} },
     open: suspend (String) -> LibraryDatabase = { LibraryDatabase.open(it) },
 ) : LocalLibrary {
@@ -148,8 +164,9 @@ class LibraryController internal constructor(
         scope: CoroutineScope,
         reading: PageReading? = null,
         remoteChapters: RemoteChapters? = null,
+        links: RemoteLinks? = null,
         beforeReading: () -> suspend () -> Unit = { {} },
-    ) : this(databasePath, documents, picker, grants, scope, LocalChapterIndexer(), {}, reading, remoteChapters, beforeReading)
+    ) : this(databasePath, documents, picker, grants, scope, LocalChapterIndexer(), {}, reading, remoteChapters, links, beforeReading)
 
     private val mutableState = LibraryPublications(LibraryState(readsSources = reading != null && remoteChapters != null))
     override val state: StateFlow<LibraryState> = mutableState
@@ -161,6 +178,11 @@ class LibraryController internal constructor(
 
     private val database = scope.async(Dispatchers.IO) { open(databasePath) }
     private val serial = Mutex()
+    internal val backupTrees = (grants as? TreePermissions)?.let { permissions ->
+        TreeAccess(permissions, TreeJournal(File("$databasePath.backup-tree").toPath()), serial) {
+            database.await().read { reader -> reader.localFileBindings().mapNotNullTo(HashSet()) { it.grantReference } }
+        }
+    }
 
     /**
      * The library's open database, for storage that shares its file, such as extension repositories.
@@ -445,6 +467,94 @@ class LibraryController internal constructor(
         }
         if (notice == LINKED_FILE) afterCommit()
         return notice
+    }
+
+    override suspend fun importedTitlesFor(source: SourceInstanceId, seriesKey: String): List<ImportedSeriesMatch> =
+        database.await().read { reader -> reader.imports.seriesMatches(source, seriesKey) }
+
+    override suspend fun importedCollectionOf(editionId: EditionId): ImportedCollectionFacts? =
+        database.await().read { reader -> reader.imports.collectionOf(editionId) }
+
+    override suspend fun sourceLinkOffer(
+        editionId: EditionId,
+        source: SourceInstanceId,
+        listing: RemoteEditionListing,
+        hiddenCategory: CategoryId?,
+    ): SourceLinkOffer = database.await().read { reader -> reader.remote.sourceLinkOffer(editionId, source, listing, hiddenCategory) }
+
+    override suspend fun linkSource(
+        link: SourceLinkRequest,
+        hiddenCategory: CategoryId?,
+        listingVersion: Long,
+        agreement: Agreement,
+    ): SourceLinkOutcome {
+        val answered = CompletableDeferred<SourceLinkOutcome>()
+        // Admission and registration are one step, so closing waits for a link that was admitted.
+        val action = startAction(Linking) {
+            val outcome = linkSourceNow(link, hiddenCategory, listingVersion, agreement)
+            answered.complete(outcome)
+            outcome.words
+        } ?: return SourceLinkOutcome.NotStarted
+        // This action ends even when the library closes under it, and nothing written is abandoned.
+        action.join()
+        return if (answered.isCompleted) answered.getCompleted() else SourceLinkOutcome.NotStarted
+    }
+
+    /**
+     * Writes the link of [link], a title from a backup and the listing the person found, as [linkFile]
+     * writes a file: the listing is checked under [listing], and the agreement, the closing and the
+     * listing another time are checked in the write, which the source runs under the account and sites
+     * it found the title with. The link is read back in a new transaction, and an outcome that can't
+     * be read is said, never retried.
+     */
+    private suspend fun linkSourceNow(link: SourceLinkRequest, hiddenCategory: CategoryId?, listingVersion: Long, agreement: Agreement): SourceLinkOutcome {
+        val db = database.await()
+        val writer = links ?: return SourceLinkOutcome.Refused(SOURCE_LINK_REFUSED)
+        // Held while the listing is checked and the link is written, so no other one is published between.
+        return listing.withLock {
+            if (!mutableState.value.agreesToListing(listingVersion)) return@withLock SourceLinkOutcome.Refused(SOURCE_LINK_CHANGED)
+            withContext(NonCancellable) {
+                try {
+                    val agreed = writer.linkFrom(link) { w ->
+                        // Checked in the transaction, since the window can close while the write waits for the database.
+                        val current = agreement.active && synchronized(admission) { !restoreWritesClosed }
+                        if (current) {
+                            val collection = w.imports.title(link.editionId)?.collection ?: throw SourceLinkNotEligibleException()
+                            w.remote.linkImportedEdition(
+                                SourceLinkWrite(link.ticket, link.editionId, collection, link.listing, link.counts, hiddenCategory, Clock.System.now()),
+                            )
+                        }
+                        current
+                    }
+                    if (!agreed) return@withContext SourceLinkOutcome.Refused(SOURCE_LINK_CHANGED)
+                } catch (refused: SourceLinkSourceChangedException) {
+                    return@withContext SourceLinkOutcome.Refused(refused.message ?: SOURCE_LINK_CHANGED)
+                } catch (refused: SourceLinkOwnedException) {
+                    return@withContext SourceLinkOutcome.Refused(refused.message ?: SOURCE_LINK_REFUSED)
+                } catch (refused: SourceLinkNoOverlapException) {
+                    return@withContext SourceLinkOutcome.Refused(refused.message ?: SOURCE_LINK_REFUSED)
+                } catch (refused: SourceLinkNotEligibleException) {
+                    return@withContext SourceLinkOutcome.Refused(refused.message ?: SOURCE_LINK_REFUSED)
+                } catch (_: LibraryStaleStateException) {
+                    return@withContext SourceLinkOutcome.Refused(SOURCE_LINK_CHANGED)
+                } catch (_: Exception) {
+                    // The response was lost. Only the read-back can say what the library holds now.
+                }
+                // A new transaction, which is what turns a lost response into an answer either way.
+                val link = try {
+                    db.read { it.imports.importedLink(link.editionId) }
+                } catch (_: Exception) {
+                    return@withContext SourceLinkOutcome.Unknown(SOURCE_LINK_UNCONFIRMED)
+                }
+                if (link == null) return@withContext SourceLinkOutcome.Refused(SOURCE_LINK_REFUSED)
+                val title = try {
+                    db.read { it.imports.collectionOf(link.editionId) }?.title
+                } catch (_: Exception) {
+                    null
+                }
+                SourceLinkOutcome.Linked(link.editionId, if (title == null) SOURCE_LINKED else "Linked “$title” to its source.")
+            }
+        }
     }
 
     override fun cancel() {
@@ -738,21 +848,42 @@ class LibraryController internal constructor(
         scope.launch { lookUpAndOpen(chapterId, lookUp, reading) }
     }
 
+    /**
+     * Opens the chapter of [editionId] that [chapterKey] names, once that title is linked to a source,
+     * so a chapter the person asked to read opens where the title was linked. The source's own rows
+     * come first, since it can list a chapter the backup never had; the backup's follow.
+     */
+    internal suspend fun openImportedChapter(editionId: EditionId, chapterKey: String): Boolean {
+        val chapter = try {
+            database.await().read { reader ->
+                reader.remote.remoteChapters(editionId).firstOrNull { it.key == chapterKey }?.chapterId
+                    ?: reader.imports.chapters(editionId).firstOrNull { it.facts.key == chapterKey }?.chapterId
+            }
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            null
+        } ?: return false
+        openWhileWanted(chapter)
+        return reader.value?.chapterId == chapter
+    }
+
     /** Opens [chapterId] as [openChapter] does, unless the caller is cancelled before it is open. */
     internal suspend fun openWhileWanted(chapterId: ChapterId) {
         val reading = reading ?: return
-        currentCoroutineContext().ensureActive()
-        val lookUp = openListed(chapterId, reading) ?: return
+        val caller = currentCoroutineContext()
+        caller.ensureActive()
+        val lookUp = openListed(chapterId, reading, caller[Job]) ?: return
         lookUpAndOpen(chapterId, lookUp, reading)
     }
 
     /** Opens [chapterId] if the library lists it. Otherwise returns the request to look it up with, or null when nothing may open. */
-    private fun openListed(chapterId: ChapterId, reading: PageReading): Any? {
+    private fun openListed(chapterId: ChapterId, reading: PageReading, caller: Job? = null): Any? {
         val edition = state.value.editions.firstOrNull { edition -> edition.chapters.any { it.id == chapterId } }
         val chapter = edition?.chapters?.first { it.id == chapterId }
         val request = Any()
         synchronized(sessions) {
-            if (shutdown != null || attached != null) return null
+            if (shutdown != null || attached != null || caller?.isActive == false) return null
             opening = request
             if (chapter == null) return request
             if (!state.value.canOpen(edition, chapter)) return null
@@ -861,6 +992,7 @@ class LibraryController internal constructor(
             },
             save = { update -> database.await().write { it.saveReadingPosition(update) } },
             mark = { id, revision, generation -> database.await().write { it.markRead(id, revision, generation) } },
+            recheckClaimedPlace = { database.await().read { it.claimedPlace(chapter.id) } },
             carriedLayout = carried?.layout,
         )
     }
@@ -900,6 +1032,16 @@ class LibraryController internal constructor(
     }
 
     /**
+     * What one transaction reads before a chapter opens: its reading progress, its revisions and the
+     * page the other app stopped on, or null when the reader may not offer it.
+     */
+    private class StoredChapter(
+        val progress: ReadingProgress,
+        val revisions: List<ManifestRevision>,
+        val claimedPlace: ClaimedPlace?,
+    )
+
+    /**
      * The layout a chapter opened from another one keeps, or null when the other one had none yet and
      * the chapter opens in its own saved layout, and whether it opens at its end instead of its start.
      */
@@ -914,45 +1056,50 @@ class LibraryController internal constructor(
      */
     private suspend fun loadChapter(chapterId: ChapterId, carried: CarriedLayout?, replacing: ManifestRevisionId?): LoadedChapter {
         val db = database.await()
-        val (binding, progress, revisions) = db.read { reader ->
-            Triple(reader.chapterBinding(chapterId), reader.readingProgress(chapterId), reader.manifestRevisions(chapterId))
+        val (binding, stored) = db.read { reader ->
+            reader.chapterBinding(chapterId) to StoredChapter(reader.readingProgress(chapterId), reader.manifestRevisions(chapterId), reader.claimedPlace(chapterId))
         }
         if (binding != null) {
-            return loadChapter(chapterId, carried, progress, revisions, fromSource = false) {
+            return loadChapter(chapterId, carried, stored, fromSource = false) {
                 documents.openPages(binding.accessReference, binding.grantReference, binding.kind == ChapterKind.Folder, indexer)
             }
         }
         val remote = remoteChapters ?: throw ChapterUnavailableException("The chapter has no file.")
         val pages = remote.open(chapterId, replacing)
         val loaded = try {
-            // Read again, since opening it may have stored its pages.
-            val (current, stored) = db.read { it.readingProgress(chapterId) to it.manifestRevisions(chapterId) }
-            loadChapter(chapterId, carried, current, stored, fromSource = true) { pages }
+            // Read again, since opening it may have stored its pages, and may have made the claim offerable.
+            val reopened = db.read { reader ->
+                StoredChapter(reader.readingProgress(chapterId), reader.manifestRevisions(chapterId), reader.claimedPlace(chapterId))
+            }
+            loadChapter(chapterId, carried, reopened, fromSource = true) { pages }
         } catch (failure: Throwable) {
             pages.close()
             throw failure
         }
-        if (loaded.revision.id != revisions.lastOrNull()?.id) scope.launch { publishListing() }
+        if (loaded.revision.id != stored.revisions.lastOrNull()?.id) scope.launch { publishListing() }
         return loaded
     }
 
     private suspend fun loadChapter(
         chapterId: ChapterId,
         carried: CarriedLayout?,
-        progress: ReadingProgress,
-        revisions: List<ManifestRevision>,
+        stored: StoredChapter,
         fromSource: Boolean,
         open: suspend () -> ChapterPages,
     ): LoadedChapter {
-        val current = revisions.lastOrNull() ?: throw ChapterUnavailableException("The library has no chapter $chapterId.")
+        val progress = stored.progress
+        val current = stored.revisions.lastOrNull() ?: throw ChapterUnavailableException("The library has no chapter $chapterId.")
         val saved = progress.position
-        val start = if (carried == null) saved?.anchor?.let { current.carry(it, revisions) } else null
+        val start = if (carried == null) saved?.anchor?.let { current.carry(it, stored.revisions) } else null
+        // The session checks the revision and the generation again when the person accepts.
+        val claimedPlace = stored.claimedPlace?.takeIf { start == null && carried?.atEnd != true }
         return LoadedChapter(
             chapterId, progress.generation, current, start, open(), progress.completed,
             mode = carried?.layout?.first ?: saved?.mode ?: ReadingMode.Continuous,
             direction = carried?.layout?.second ?: saved?.direction ?: ReadingDirection.TopToBottom,
             atEnd = carried?.atEnd == true,
             fromSource = fromSource,
+            claimedPlace = claimedPlace,
         )
     }
 
@@ -1086,14 +1233,23 @@ class LibraryController internal constructor(
      */
     @OptIn(DelicateCoroutinesApi::class)
     private fun start(activity: LibraryActivity, action: suspend () -> String?) {
-        synchronized(admission) {
-            if (restoreWritesClosed || activeRestoreWrite != null) return
+        startAction(activity, action)
+    }
+
+    /**
+     * [start], saying which job runs, so a caller that has to report its own action's outcome can wait
+     * for it. Null when nothing was admitted.
+     */
+    @OptIn(DelicateCoroutinesApi::class)
+    private fun startAction(activity: LibraryActivity, action: suspend () -> String?): Job? {
+        return synchronized(admission) {
+            if (restoreWritesClosed || activeRestoreWrite != null) return null
             while (true) {
                 val current = mutableState.value
-                if (!current.canStartAction) return
+                if (!current.canStartAction) return null
                 if (mutableState.compareAndSet(current, current.copy(activity = activity, notice = null, undoableRemoval = null))) break
             }
-            running = scope.launch(start = CoroutineStart.ATOMIC) {
+            scope.launch(start = CoroutineStart.ATOMIC) {
                 var notice: String? = null
                 try {
                     serial.withLock {
@@ -1113,7 +1269,7 @@ class LibraryController internal constructor(
                         mutableState.update { it.copy(activity = null, question = null, notice = listOfNotNull(notice, it.notice).joinToString(" ").ifEmpty { null }) }
                     }
                 }
-            }
+            }.also { running = it }
         }
     }
 
@@ -1213,14 +1369,14 @@ class LibraryController internal constructor(
             .copy(grantReference = document.grant, displayName = document.name, kind = if (document.isFolder) ChapterKind.Folder else ChapterKind.Archive)
     }
 
-    /** Releases held grants that no committed binding uses, then shows the library as committed. */
+    /** Releases unowned grants, then shows the library as committed. */
     private suspend fun settle() {
         val db = try {
             database.await()
         } catch (_: Exception) {
             return
         }
-        try {
+        if (backupTrees != null) backupTrees.settle() else try {
             val held = grants.held()
             if (held.isNotEmpty()) {
                 val used = db.read { reader -> reader.localFileBindings().mapNotNullTo(HashSet()) { it.grantReference } }
@@ -1471,11 +1627,12 @@ class LibraryController internal constructor(
 
     /** The library, with the edition [unlisted] while it still is not listed. Other editions never added are left unread. */
     private fun LibraryReader.listing(unlisted: EditionId?): Listing {
-        val added = display.members().map { libraryEdition(it.title, it.edition, it.origin) }
+        val followed = mutableMapOf<ImportCollectionId, SourceInstanceId?>()
+        val added = display.members().map { libraryEdition(it, followed) }
         return Listing(
             editions = added.filter { it.removedAt == null },
             removed = added.filter { it.removedAt != null }.sortedByDescending { it.removedAt },
-            unlisted = unlisted?.let { unlistedEdition(it) },
+            unlisted = unlisted?.let { unlistedEdition(it, followed) },
             categories = categories().map { LibraryCategory(it.id, it.name, it.hidden) },
             outside = display.outsideCounts(),
             hasLocalFiles = hasFileBindings(),
@@ -1525,10 +1682,13 @@ class LibraryController internal constructor(
      * that was never added or is removed, or one from a backup that shows outside the library. A title
      * from a backup keeps its imported origin, so it reads with its own chapter names and order.
      */
-    private fun LibraryReader.unlistedEdition(editionId: EditionId): LibraryEdition? {
+    private fun LibraryReader.unlistedEdition(
+        editionId: EditionId,
+        followed: MutableMap<ImportCollectionId, SourceInstanceId?> = mutableMapOf(),
+    ): LibraryEdition? {
         val member = display.member(editionId) ?: return null
         if (member.edition.added && member.edition.removedAt == null) return null
-        return libraryEdition(member.title, member.edition, member.origin)
+        return libraryEdition(member, followed)
     }
 
     /**
@@ -1549,42 +1709,50 @@ class LibraryController internal constructor(
      * own entry.
      */
     private fun LibraryReader.libraryEdition(
-        title: String,
-        edition: EditionRecord,
-        origin: ImportedOrigin? = null,
-        source: SourceInstance? = remote.remoteEdition(edition.id)?.let { remote.source(it.sourceId) },
-    ) = LibraryEdition(
-        id = edition.id,
-        seriesTitle = title,
-        importedFrom = origin,
-        editionName = edition.name,
-        chapters = if (origin != null) {
-            // A title linked to a source lists its chapters in three groups; one that is not keeps the backup's order.
-            val listed = if (source == null) display.chapters(edition.id) else display.linkedChapters(edition.id)
-            listed.map { it.listed(this) }
-        } else titledChapters(edition.id).map { (chapter, title) ->
-            val current = manifestRevisions(chapter.id).lastOrNull()
-            val pages = current?.pages.orEmpty()
-            val progress = readingProgress(chapter.id)
-            LibraryChapter(
-                id = chapter.id,
-                title = title,
-                pageCount = pages.size,
-                failedPages = pages.count { it.failure != null },
-                availability = if (current == null) Unresolved else Unchecked,
-                read = progress.completed,
-                bookmarked = isBookmarked(chapter.id),
-                started = progress.position != null,
-                generation = progress.generation,
-                revision = current?.id,
-            )
-        },
-        favorite = edition.favorite,
-        categories = categoriesOf(edition.id).toSet(),
-        removedAt = edition.removedAt,
-        sourceName = source?.displayName,
-        sourceId = source?.id,
-    )
+        member: Member,
+        followed: MutableMap<ImportCollectionId, SourceInstanceId?>,
+    ): LibraryEdition {
+        val edition = member.edition
+        val source = remote.remoteEdition(edition.id)?.let { remote.source(it.sourceId) }
+        val importedSource = member.collection?.let { collection ->
+            if (collection !in followed) followed[collection] = imports.followedSource(edition.id)
+            followed[collection]
+        }
+        return LibraryEdition(
+            id = edition.id,
+            seriesTitle = member.title,
+            importedFrom = member.origin,
+            editionName = edition.name,
+            chapters = if (member.origin != null) {
+                // A title linked to a source lists its chapters in three groups; one that is not keeps the backup's order.
+                val listed = if (source == null) display.chapters(edition.id) else display.linkedChapters(edition.id)
+                listed.map { it.listed(this) }
+            } else titledChapters(edition.id).map { (chapter, title) ->
+                val current = manifestRevisions(chapter.id).lastOrNull()
+                val pages = current?.pages.orEmpty()
+                val progress = readingProgress(chapter.id)
+                LibraryChapter(
+                    id = chapter.id,
+                    title = title,
+                    pageCount = pages.size,
+                    failedPages = pages.count { it.failure != null },
+                    availability = if (current == null) Unresolved else Unchecked,
+                    read = progress.completed,
+                    bookmarked = isBookmarked(chapter.id),
+                    started = progress.position != null,
+                    generation = progress.generation,
+                    revision = current?.id,
+                )
+            },
+            favorite = edition.favorite,
+            categories = categoriesOf(edition.id).toSet(),
+            removedAt = edition.removedAt,
+            sourceName = source?.displayName,
+            sourceId = source?.id,
+            importedSource = importedSource,
+            hasFile = member.hasFile,
+        )
+    }
 
     /** The chapters of [editionId] with their titles, in the order the library lists them. */
     private fun LibraryReader.titledChapters(editionId: EditionId): List<Pair<ChapterRecord, String>> {
@@ -1615,6 +1783,16 @@ class LibraryController internal constructor(
 
         /** Shown when the chapter or the chosen file cannot be linked, naming nothing. */
         const val LINK_REFUSED = "This chapter can't be linked."
+
+        /** Shown once a link was written and read back. The name is the one the backup gave the title. */
+        const val SOURCE_LINKED = "Linked to its source."
+
+        const val SOURCE_LINK_CHANGED = "The library changed, so the title wasn't linked. Try again."
+
+        const val SOURCE_LINK_REFUSED = "The title can't be linked to this source."
+
+        /** Shown when the link was written but could not be read back. Nothing is tried again. */
+        const val SOURCE_LINK_UNCONFIRMED = "Renkan couldn't confirm whether the title was linked. Check the library before linking again."
 
         /** Shown once a chapter from a backup was started over, naming nothing of it or its title. */
         const val IMPORTED_MARKED_UNREAD = "Marked the chapter unread."

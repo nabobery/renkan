@@ -80,6 +80,15 @@ interface ChapterReader {
 
     /** Takes back the offer of [markRead] until the person leaves the chapter's end and reaches it again. */
     fun declineReadMark()
+
+    /**
+     * Goes to the page the other app stopped on, when [ReaderView.Showing.claimedPage] offers it
+     * and it still holds.
+     */
+    fun goToClaimedPlace() {}
+
+    /** Takes back the offer of [goToClaimedPlace] for the rest of the chapter. */
+    fun declineClaimedPlace() {}
 }
 
 /** What turning a page did. */
@@ -134,6 +143,8 @@ sealed interface ReaderView {
      * [mode] and [direction] are the layout pages are shown in, and [pages] are in reading order.
      * [offersReadMark] says that the person reached the end of a chapter from a source, and that it
      * does not count as read by itself because some of its pages were not read in this visit.
+     * [claimedPage] is the page, counted from 1, where the other app stopped, while the reader
+     * offers to go there.
      */
     data class Showing(
         val pages: List<VisiblePage>,
@@ -143,6 +154,7 @@ sealed interface ReaderView {
         val mode: ReadingMode = ReadingMode.Continuous,
         val direction: ReadingDirection = ReadingDirection.TopToBottom,
         val offersReadMark: Boolean = false,
+        val claimedPage: Int? = null,
     ) : ReaderView
 }
 

@@ -81,6 +81,9 @@ kotlin {
             implementation(libs.androidx.sqlite.bundled)
             implementation(libs.kotlinx.coroutines.core)
         }
+        jvmMain.dependencies {
+            implementation(libs.jna)
+        }
         androidMain.dependencies {
             implementation(libs.androidx.webkit)
             // Extensions are built against these and find them in the app.

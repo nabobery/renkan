@@ -10,7 +10,13 @@ import app.renkan.catalog.RepositoriesState
 import app.renkan.discovery.SearchReply
 import app.renkan.discovery.SearchState
 import app.renkan.discovery.SourceSearch
+import app.renkan.library.Agreement
 import app.renkan.library.LibraryController
+import app.renkan.library.SourceLinkOutcome
+import app.renkan.library.storage.SourceLinkCounts
+import app.renkan.library.storage.SourceLinkOffer
+import app.renkan.library.storage.SourceLinkRefusal
+import app.renkan.library.storage.SourceLinkRequest
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportedEditionException
 import app.renkan.library.storage.LibraryDatabase
@@ -52,6 +58,7 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * Sets up sources in the library's database and browses them through [gateway].
@@ -89,6 +96,35 @@ class SourceController(
     private var listed = 0
     private var opening: Job? = null
     private var opened: TitleListing? = null
+    private var failedBackupCheck: TitleListing? = null
+
+    private sealed interface TitleAction {
+        class Read(val chapter: String) : TitleAction
+        class Add(val allowSameTitle: Boolean) : TitleAction
+    }
+
+    /** The last action requested for this title while the person decides or the link is being written. */
+    private var requested: TitleAction? = null
+
+    /** The source the pending link browses, as it was when the person found the title. */
+    private var linkVisit: Visit? = null
+
+    /** Whether the link being set up was chosen from a match, so the title it was chosen on owns it. */
+    private var linkFromMatch = false
+
+    /** The link on its way to being written, kept until its outcome arrives so leaving can end it. */
+    private var writingLink: PendingSourceLink? = null
+
+    /**
+     * How the source of a link visit answered when the visit began, so any change of it ends the visit:
+     * another connection, another standing, or another set of allowed sites.
+     */
+    private class Visit(
+        val source: SourceInstanceId,
+        val connection: Long,
+        val standing: SourceStanding,
+        val sites: Set<SiteOrigin>,
+    )
     private val refreshing = HashSet<EditionId>()
     private var describing: Job? = null
 
@@ -120,6 +156,8 @@ class SourceController(
             }
         }
         for (changes in listOf(gateway.refusals, gateway.endedSignIns)) scope.launch(work) { changes.drop(1).collect { publish() } }
+        // Another account is not the one that found the title, so the visit that was under way ends.
+        scope.launch(work) { gateway.accountsChanged.drop(1).collect { endVisit() } }
     }
 
     override fun setUp(offer: SourceOffer, address: String, key: String) {
@@ -280,6 +318,7 @@ class SourceController(
 
     override fun browse(source: SourceInstanceId?): Unit = synchronized(lock) {
         val known = mutableState.value.sources.firstOrNull { it.id == source }
+        enterLinkSource(source)
         if (source != null && known == null) return
         if (source != null) search.stop()
         forget()
@@ -287,7 +326,12 @@ class SourceController(
         covering.cancel()
         covering = SupervisorJob(work)
         covers.forget()
-        mutableState.update { it.copy(browsing = known?.let { source -> Browsing(source.id, connection = source.connection) }) }
+        mutableState.update {
+            it.copy(
+                linkSourceSelection = it.linkSourceSelection.takeIf { source == null },
+                browsing = known?.let { source -> Browsing(source.id, connection = source.connection) },
+            )
+        }
         if (source != null) {
             list(SourceQuery.Popular)
             loadFilters()
@@ -428,6 +472,13 @@ class SourceController(
     override fun open(title: ListedTitle?) {
         synchronized(lock) {
             val browsing = mutableState.value.browsing ?: return
+            // A link chosen from a match belongs to the title it was chosen on, so leaving it ends it.
+            if (linkFromMatch) endVisit()
+            // Another title, or none, leaves the window the link was confirmed in, so a write that has
+            // not checked its agreement yet refuses it.
+            writingLink?.agreement?.end()
+            writingLink = null
+            if (mutableState.value.link == null) linkVisit = null
             if (title == null && browsing.titleOnly) {
                 forget()
                 mutableState.update { it.copy(browsing = null) }
@@ -435,17 +486,43 @@ class SourceController(
             }
             opening?.cancel()
             opened = null
-            show { it.copy(opened = title?.let { title -> OpenedTitle(title, loading = true) }) }
+            failedBackupCheck = null
+            requested = null
+            show { it.copy(opened = title?.let { title -> OpenedTitle(title, loading = true, matchLookup = MatchLookup.Checking) }) }
             if (title == null) return
+            val pending = mutableState.value.link
             scope.launch(work, start = CoroutineStart.LAZY) {
                 val job = coroutineContext[Job]
                 val answer = answerOf { withKey(browsing.source) { gateway.chapters(browsing.source, title, browsing.connection) } }
-                synchronized(lock) {
-                    if (opening !== job) return@synchronized
-                    opened = answer.getOrNull()
-                    val source = mutableState.value.sources.firstOrNull { it.id == browsing.source }
-                    showTitle { it.copy(chapters = answer.getOrNull()?.listing?.chapters, details = answer.getOrNull()?.details?.on(source) ?: it.details, added = answer.getOrNull()?.inLibrary == true, loading = false, problem = answer.exceptionOrNull()?.sourceProblem()) }
-                }
+                val found = answer.getOrNull()
+                val offer = if (found != null && pending != null) offerFor(pending, browsing.source, found) else null
+                // A change to Ready and the first matches for a title must not pass each other.
+                publishing.withLock {
+                    val lookup = if (found != null && pending == null) {
+                        matchesFor(found, mutableState.value.sources, allowPartial = true)
+                    } else null
+                    synchronized(lock) {
+                        if (opening !== job) return@launch
+                        opened = found
+                        val state = mutableState.value
+                        val source = state.sources.firstOrNull { it.id == browsing.source }
+                        val link = offer.takeIf { state.link === pending }
+                        val result = lookup.takeIf { state.link == null }
+                        showTitle {
+                            it.copy(
+                                chapters = found?.listing?.chapters,
+                                details = found?.details?.on(source) ?: it.details,
+                                added = found?.inLibrary == true,
+                                loading = false,
+                                problem = answer.exceptionOrNull()?.sourceProblem(),
+                                link = link?.first,
+                                linkRefusal = link?.second,
+                                matchLookup = result ?: MatchLookup.Failed(),
+                            )
+                        }
+                        found?.let { afterLookup(it, skipped = result == null) }
+                    }
+                }?.start()
             }.also { opening = it }
         }.start()
     }
@@ -459,13 +536,16 @@ class SourceController(
         }
     }
 
-    override fun add(allowSameTitle: Boolean) = withOpened { listing ->
+    override fun add(allowSameTitle: Boolean) = request(TitleAction.Add(allowSameTitle))
+
+    /** Adds [listing], which asked about no match, saying what the library made of it. */
+    private suspend fun addNow(listing: TitleListing, allowSameTitle: Boolean) {
         val title = listing.listing.seriesTitle
         try {
             // Leaving the title meanwhile must not keep what was stored from the library shown.
             withContext(NonCancellable) {
                 val added = gateway.add(listing, allowSameTitle)
-                showIfStillOpened(listing) { it.copy(added = true, asksSameTitle = false) }
+                showIfStillOpened(listing) { it.copy(added = true, asksSameTitle = false, matchLookup = MatchLookup.Known()) }
                 library.showStored(
                     when (added.outcome) {
                         RemoteAddOutcome.Added -> "Added “$title” to your library."
@@ -481,9 +561,320 @@ class SourceController(
         }
     }
 
-    override fun declineSameTitle() = synchronized(lock) { showTitle { it.copy(asksSameTitle = false) } }
+    override fun declineSameTitle() {
+        synchronized(lock) {
+            val shown = mutableState.value.browsing?.opened ?: return
+            if (!shown.asksSameTitle) return
+            if (!shown.keepsApart) return showTitle { it.copy(asksSameTitle = false) }
+            prepareOpening { restoreChoice() }
+        }.start()
+    }
 
-    override fun read(chapterKey: String) = withOpened { listing -> library.openWhileWanted(gateway.keepForReading(listing, chapterKey)) }
+    /** Read may have stored the separate edition before it failed to open the chapter. Check again. */
+    private suspend fun restoreChoice() {
+        val job = currentCoroutineContext()[Job]
+        val listing = synchronized(lock) {
+            val shown = mutableState.value.browsing?.opened ?: return
+            if (opening !== job || !shown.keepsApart || shown.added) return
+            val current = opened ?: return
+            showTitle { it.copy(matchLookup = MatchLookup.Checking) }
+            current
+        }
+        checkMatches(listing)
+    }
+
+    private suspend fun checkMatches(listing: TitleListing) {
+        val job = currentCoroutineContext()[Job]
+        publishing.withLock {
+            val lookup = matchesFor(listing, mutableState.value.sources)
+            synchronized(lock) {
+                val state = mutableState.value
+                val shown = state.browsing?.opened ?: return
+                if (opening !== job || opened !== listing || shown.matchLookup != MatchLookup.Checking) return
+                val result = lookup.takeIf { state.link == null }
+                showTitle { it.copy(asksSameTitle = false, keepsApart = false, matchLookup = result ?: MatchLookup.Failed()) }
+                afterLookup(listing, skipped = result == null, reportFailure = !shown.keepsApart)
+            }
+        }?.start()
+    }
+
+    override fun read(chapterKey: String) = request(TitleAction.Read(chapterKey))
+
+    override fun linkToSource(request: PendingSourceLink) {
+        synchronized(lock) {
+            if (writingLink != null || mutableState.value.link != null) endVisit()
+            requested = null
+            // A link the library starts outlives the title it was started from, until it is written or cancelled.
+            linkFromMatch = false
+            mutableState.update { it.copy(link = request, linkSourceSelection = LinkSourceSelection.Checking) }
+        }
+        scope.launch(work) {
+            val collection = answerOf { library.importedCollectionOf(request.editionId) }.getOrNull()
+            synchronized(lock) {
+                val current = mutableState.value
+                if (current.link !== request || current.linkSourceSelection != LinkSourceSelection.Checking) return@launch
+                if (collection == null) {
+                    endVisit()
+                    say(SourceLinkRefusal.NotEligible.words)
+                    return@launch
+                }
+                browse(collection.follows)
+                if (collection.follows == null) {
+                    mutableState.update { if (it.link === request) it.copy(linkSourceSelection = LinkSourceSelection.Choosing) else it }
+                }
+            }
+        }
+    }
+
+    override fun chooseLinkSource(source: SourceInstanceId): Unit = synchronized(lock) {
+        if (mutableState.value.linkSourceSelection == LinkSourceSelection.Choosing) browse(source)
+    }
+
+    override fun confirmLink() {
+        // The link, the listing and the numbers the person was shown are read together, so they belong to
+        // one title; without numbers on screen nothing was confirmed.
+        val (pending, listed, shown) = synchronized(lock) {
+            val pending = mutableState.value.link ?: return
+            val listed = opened ?: return
+            if (!mutableState.value.readyToLink(listed.ticket.sourceId)) {
+                endVisit()
+                say(SourceLinkRefusal.NotEligible.words)
+                return
+            }
+            val shown = mutableState.value.browsing?.opened?.link?.counts ?: return
+            // The agreement stays reachable until the write answered, so leaving can still end it.
+            writingLink = pending
+            linkFromMatch = false
+            mutableState.update { it.copy(link = null, linkSourceSelection = null) }
+            Triple(pending, listed, shown)
+        }
+        scope.launch(work) {
+            // This call's own outcome, never a notice another action or an earlier one left.
+            val outcome = library.linkSource(
+                requestFor(pending, listed, shown), pending.hiddenCategory, pending.listingVersion, pending.agreement,
+            )
+            pending.agreement.end()
+            val linked = outcome is SourceLinkOutcome.Linked
+            val job = coroutineContext[Job]
+            val asked = synchronized(lock) {
+                if (writingLink !== pending) return@synchronized null
+                writingLink = null
+                linkVisit = null
+                val action = requested
+                requested = null
+                // Only the chapter lookup belongs to the title. The link and its read-back have finished.
+                if (linked && action is TitleAction.Read) opening = job
+                action
+            }
+            if (linked && asked is TitleAction.Read) {
+                var failed = false
+                try {
+                    failed = !library.openImportedChapter(outcome.editionId, asked.chapter)
+                } finally {
+                    synchronized(lock) {
+                        val retry = failed && opening === job && opened === listed
+                        say(if (retry) "${outcome.words} The chapter couldn't open. Open it again." else outcome.words)
+                    }
+                }
+                return@launch
+            }
+            val rows = library.state.value
+            val suggestAdding = linked && asked is TitleAction.Add && rows.categoriesCurrent &&
+                rows.editions.none { it.id == outcome.editionId } && rows.removed.none { it.id == outcome.editionId }
+            say(if (suggestAdding) "${outcome.words} Add it to your library with Add to library." else outcome.words)
+        }
+    }
+
+    override fun cancelLink() {
+        val pending = synchronized(lock) {
+            val current = mutableState.value.link
+            linkVisit = null
+            linkFromMatch = false
+            // Nothing the person asked for before cancelling is honoured afterwards.
+            requested = null
+            mutableState.update { it.copy(link = null, linkSourceSelection = null) }
+            showTitle { it.copy(link = null, linkRefusal = null) }
+            current
+        }
+        pending?.agreement?.end()
+        browse(null)
+    }
+
+    override fun linkMatch(editionId: EditionId) {
+        synchronized(lock) {
+            val state = mutableState.value
+            val browsing = state.browsing ?: return
+            val shown = browsing.opened ?: return
+            val listed = opened ?: return
+            val source = browsing.source
+            if (state.link != null || !state.readyToLink(source)) return
+            if (shown.matches.none { it.editionId == editionId }) return
+
+            val pending = PendingSourceLink(editionId, null, library.state.value.listingVersion, Agreement())
+            linkFromMatch = true
+            noteVisit(source)
+            val counting = shown.copy(matchLookup = MatchLookup.Failed(), link = null, linkRefusal = null)
+            mutableState.update { it.copy(link = pending, browsing = browsing.copy(opened = counting)) }
+            prepareOpening {
+                val offer = offerFor(pending, source, listed)
+                synchronized(lock) {
+                    if (mutableState.value.link === pending) {
+                        showTitle { it.copy(link = offer.first, linkRefusal = offer.second) }
+                    }
+                }
+            }
+        }.start()
+    }
+
+    /** A library link survives the return to the sources list, where no source is being visited. Called under [lock]. */
+    private fun enterLinkSource(source: SourceInstanceId?) {
+        val state = mutableState.value
+        if (state.link == null) return
+        when {
+            source == null -> linkVisit = null
+            state.readyToLink(source) -> noteVisit(source)
+            else -> {
+                endVisit()
+                say(SourceLinkRefusal.NotEligible.words)
+            }
+        }
+    }
+
+    /** Records how [source] answers now, so a change of it ends the link being set up with it. Called under [lock]. */
+    private fun noteVisit(source: SourceInstanceId) {
+        val known = mutableState.value.sources.firstOrNull { it.id == source }
+        linkVisit = known?.let { Visit(it.id, it.connection, it.standing, it.website?.sites.orEmpty().toSet()) }
+    }
+
+    override fun keepApart() {
+        synchronized(lock) {
+            val listing = opened ?: return
+            val state = mutableState.value
+            val shown = state.browsing?.opened ?: return
+            if (state.link != null || writingLink != null || shown.added || shown.keepsApart || shown.matches.isEmpty()) return
+            if (shown.matchLookup !is MatchLookup.Known) return@synchronized retryMatches(listing)
+            val action = requested
+            requested = null
+            val job = action?.let { prepareAction(listing, it) }
+            showTitle { it.copy(matchLookup = MatchLookup.Known(), keepsApart = true) }
+            job
+        }?.start()
+    }
+
+    /**
+     * The numbers a link of [pending]'s title would make, or why it can't be written. A read that fails
+     * says the title can't be linked, in words that name nothing, rather than escaping.
+     */
+    private suspend fun offerFor(
+        pending: PendingSourceLink,
+        source: SourceInstanceId,
+        listed: TitleListing,
+    ): Pair<SourceLinkChoice?, SourceLinkRefusal?> = try {
+        val facts = if (mutableState.value.readyToLink(source)) library.importedCollectionOf(pending.editionId) else null
+        if (facts == null) {
+            null to SourceLinkRefusal.NotEligible
+        } else {
+            when (val offer = library.sourceLinkOffer(pending.editionId, source, listed.listing, pending.hiddenCategory)) {
+                is SourceLinkOffer.Offer -> SourceLinkChoice(facts.editionId, facts.title, facts.collectionNumber, facts.firstImported, offer.counts) to null
+                is SourceLinkOffer.Refused -> null to offer.reason
+            }
+        }
+    } catch (cancelled: CancellationException) {
+        throw cancelled
+    } catch (_: Exception) {
+        null to SourceLinkRefusal.NotEligible
+    }
+
+    private fun TitleListing.canMatch(sources: List<ConfiguredSource>): Boolean =
+        sources.any { it.id == ticket.sourceId && it.connection == ticket.connection && it.standing == SourceStanding.Ready }
+
+    /** Null means a link took over before the lookup. A first opening can show the readable choices. */
+    private suspend fun matchesFor(
+        listed: TitleListing,
+        sources: List<ConfiguredSource>,
+        allowPartial: Boolean = false,
+    ): MatchLookup? {
+        val source = listed.ticket.sourceId
+        if (listed.inLibrary) return MatchLookup.Known()
+        if (mutableState.value.link != null) return null
+        if (!listed.canMatch(sources)) return MatchLookup.Known()
+        val found = answerOf { library.importedTitlesFor(source, listed.listing.seriesKey) }.getOrNull() ?: return MatchLookup.Failed()
+        var incomplete = false
+        val choices = found.mapNotNull { match ->
+            val facts = answerOf {
+                if (library.sourceLinkOffer(match.editionId, source, listed.listing) is SourceLinkOffer.Offer) {
+                    library.importedCollectionOf(match.editionId)
+                } else null
+            }.getOrElse {
+                if (!allowPartial) return MatchLookup.Failed()
+                incomplete = true
+                null
+            } ?: return@mapNotNull null
+            SourceLinkMatch(match.editionId, facts.title, match.collectionNumber, match.firstImported)
+        }
+        return if (incomplete) MatchLookup.Failed(choices) else MatchLookup.Known(choices)
+    }
+
+    private fun requestFor(pending: PendingSourceLink, listed: TitleListing, shown: SourceLinkCounts) =
+        SourceLinkRequest(pending.editionId, listed.ticket.sourceId, listed.account, listed.sites, listed.ticket, listed.listing, shown)
+
+    private fun SourcesState.readyToLink(source: SourceInstanceId): Boolean =
+        sources.any { it.id == source && it.standing == SourceStanding.Ready }
+
+    /** Decide and register the action under the same lock, so it belongs to the listing on screen. */
+    private fun request(action: TitleAction) {
+        synchronized(lock) {
+            val state = mutableState.value
+            val shown = state.browsing?.opened ?: return
+            requested = action
+            if (writingLink != null || state.link != null) {
+                shown.linkRefusal?.let { say(it.words) }
+                return
+            }
+            val listing = opened ?: return
+            if (shown.matchLookup is MatchLookup.Failed) retryMatches(listing) else afterLookup(listing)
+        }?.start()
+    }
+
+    private fun retryMatches(listing: TitleListing): Job {
+        val retry = prepareOpening { checkMatches(listing) }
+        showTitle { it.copy(matchLookup = MatchLookup.Checking) }
+        return retry
+    }
+
+    /** Under [lock], release a waiting request only for the same title and a completed, empty lookup. */
+    private fun afterLookup(listing: TitleListing, skipped: Boolean = false, reportFailure: Boolean = false): Job? {
+        val action = requested
+        val state = mutableState.value
+        val shown = state.browsing?.opened ?: return null
+        if (opened !== listing || state.link != null || writingLink != null) return null
+        if (shown.matchLookup is MatchLookup.Known && failedBackupCheck === listing) {
+            failedBackupCheck = null
+            mutableState.update { if (it.notice == BACKUP_CHECK_FAILED) it.copy(notice = null) else it }
+        }
+        if (action == null && !reportFailure) return null
+        when (val lookup = shown.matchLookup) {
+            MatchLookup.Checking -> return null
+            is MatchLookup.Failed -> {
+                requested = null
+                if (!skipped) {
+                    failedBackupCheck = listing
+                    say(BACKUP_CHECK_FAILED)
+                }
+                return null
+            }
+            is MatchLookup.Known -> if (lookup.matches.isNotEmpty()) return null
+        }
+        requested = null
+        return action?.let { prepareAction(listing, it) }
+    }
+
+    private fun prepareAction(listing: TitleListing, action: TitleAction) = prepareOpening {
+        when (action) {
+            is TitleAction.Read -> library.openWhileWanted(gateway.keepForReading(listing, action.chapter))
+            is TitleAction.Add -> addNow(listing, action.allowSameTitle)
+        }
+    }
 
     override fun search(text: String) {
         val link = linkIn(text)
@@ -533,6 +924,7 @@ class SourceController(
             // A source runs alone, so the rest of the search would hold up this title.
             search.stop()
             forget()
+            enterLinkSource(source.id)
             mutableState.update { it.copy(browsing = Browsing(source.id, titleOnly = true, connection = source.connection)) }
             open(title)
         }
@@ -556,15 +948,15 @@ class SourceController(
     private fun SourcesState.mayAsk(source: SearchedSource) =
         sources.any { it.id == source.id && it.connection == source.connection && it.standing.mayGoOn }
 
-    /** Runs [action] with the listing shown, until the person leaves it, and says why it failed. */
-    private fun withOpened(action: suspend (TitleListing) -> Unit) {
-        synchronized(lock) {
-            val listing = opened ?: return
-            opening?.cancel()
-            scope.launch(work, start = CoroutineStart.LAZY) {
-                answerOf { action(listing) }.onFailure { say(it.sourceProblem().explanation()) }
-            }.also { opening = it }
-        }.start()
+    /** Register under [lock] so leaving can cancel the job. Start it after releasing [lock]. */
+    private fun prepareOpening(action: suspend () -> Unit): Job {
+        opening?.cancel()
+        return scope.launch(work, start = CoroutineStart.LAZY) {
+            answerOf { action() }.onFailure {
+                restoreChoice()
+                say(it.sourceProblem().explanation())
+            }
+        }.also { opening = it }
     }
 
     override fun refresh(editionId: EditionId) {
@@ -634,6 +1026,15 @@ class SourceController(
         listing = null
         opening = null
         opened = null
+        failedBackupCheck = null
+        // What Read or Add asked for belongs to the title that was shown, not to the next one.
+        requested = null
+        // A link reached by choosing a match belongs to the title it was chosen on.
+        if (linkFromMatch) endVisit()
+        // A link on its way to being written has nobody to end it once this flow is left.
+        writingLink?.agreement?.end()
+        writingLink = null
+        if (mutableState.value.link == null) linkVisit = null
     }
 
     /** Called under [lock]. */
@@ -644,6 +1045,26 @@ class SourceController(
 
     private fun showIfStillOpened(listing: TitleListing, change: (OpenedTitle) -> OpenedTitle) =
         synchronized(lock) { if (opened === listing) showTitle(change) }
+
+    /**
+     * Ends the pending link, its offer and the agreements behind them, since the source it was found
+     * with changed or the flow is left. The person asks again from the start.
+     */
+    private fun endVisit() {
+        val (pending, writing) = synchronized(lock) {
+            val current = mutableState.value.link
+            val writing = writingLink
+            writingLink = null
+            linkVisit = null
+            linkFromMatch = false
+            if (current != null || writing != null) requested = null
+            mutableState.update { it.copy(link = null, linkSourceSelection = null) }
+            showTitle { it.copy(link = null, linkRefusal = null) }
+            current to writing
+        }
+        pending?.agreement?.end()
+        writing?.agreement?.end()
+    }
 
     /** Ends what is no longer permitted and shows the sources as stored. */
     private suspend fun settle() {
@@ -681,14 +1102,47 @@ class SourceController(
                 if (server == null) WebsiteAccess(sites.getValue(source.id), gateway.asked(source.id), signedIn = source in keys) else null,
             )
         }
+        // Publish Ready together with the rebuilt choice. A title may have been opened while its
+        // extension was unreadable, or its earlier matches may have been withdrawn.
+        val recheck = synchronized(lock) {
+            val state = mutableState.value
+            val shown = state.browsing?.opened
+            opened?.takeIf { listed ->
+                shown != null && !shown.added && !shown.keepsApart && state.link == null && writingLink == null &&
+                    !state.readyToLink(listed.ticket.sourceId) && listed.canMatch(sources)
+            }?.also { showTitle { it.copy(matchLookup = MatchLookup.Checking) } }
+        }
+        val recovered = recheck?.let { matchesFor(it, sources) }
         synchronized(lock) {
+            val checking = opened?.takeIf { mutableState.value.browsing?.opened?.matchLookup == MatchLookup.Checking }
             mutableState.update { state ->
                 // At once, so no title is shown with the web page of a site that is no longer allowed.
-                val browsing = state.browsing?.run { copy(opened = opened?.run { copy(details = details.on(sources.firstOrNull { it.id == source })) }) }
+                val browsing = state.browsing?.run {
+                    val configured = sources.firstOrNull { it.id == source }
+                    copy(opened = opened?.copy(
+                        details = opened.details.on(configured),
+                        matchLookup = when {
+                            configured?.standing != SourceStanding.Ready || configured.connection != connection -> MatchLookup.Known()
+                            checking != null && checking === recheck && writingLink == null ->
+                                recovered.takeIf { state.link == null } ?: MatchLookup.Failed()
+                            else -> opened.matchLookup
+                        },
+                    ))
+                }
                 state.copy(loaded = true, available = known.available, unread = false, sources = sources, offers = stored.offers, needingUpdate = stored.needingUpdate, browsing = browsing)
             }
             search.retain { mutableState.value.mayAsk(it) }
-        }
+            // Connected again, turned off or on, given another extension, or allowed another site: the
+            // source the visit was found with is not the one that answers now.
+            val visit = linkVisit
+            val now = visit?.let { source -> sources.firstOrNull { it.id == source.source } }
+            val changed = visit != null && (
+                now == null || now.connection != visit.connection || now.standing != visit.standing ||
+                    now.website?.sites.orEmpty().toSet() != visit.sites
+                )
+            if (changed) endVisit()
+            checking?.let { afterLookup(it, skipped = it === recheck && recovered == null) }
+        }?.start()
     }
 
     private data class KnownVersion(val active: PackageApproval?, val standing: Standing, val usesRuntime: Boolean)
@@ -756,6 +1210,8 @@ class SourceController(
     }
 
     private companion object {
+        const val BACKUP_CHECK_FAILED = "Renkan couldn't check this title against your backups, so nothing was stored. Try again."
+
         /** Shown when a title from a backup can't be added as an edition of its source, naming nothing of it. */
         const val KEPT_SEPARATELY =
             "This title is kept separately in your library, so it wasn't added. Use Add to library or Restore where it shows."

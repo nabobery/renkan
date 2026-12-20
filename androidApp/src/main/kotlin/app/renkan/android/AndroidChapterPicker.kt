@@ -72,6 +72,11 @@ class AndroidChapterPicker(private val resolver: ContentResolver, private val do
         }
     }
 
+    /** The choice stays temporary until a schedule is confirmed. */
+    internal suspend fun pickBackupTree(): String? = launch(Launcher.Folder)
+        ?.takeIf { it.scheme == ContentResolver.SCHEME_CONTENT && DocumentsContract.isTreeUri(it) }
+        ?.toString()
+
     override suspend fun pickArchive(): LocalDocument? = pick(isTree = false)
 
     override suspend fun pickFolder(): LocalDocument? = pick(isTree = true)
