@@ -7,6 +7,7 @@ import kotlin.test.assertEquals
 
 class BackupInventoryTest {
     private val deviceOnly = mapOf(
+        "recovery_receipt" to "attempt_id content_sha256 applied_at",
         "local_file_binding" to "id access_reference edition_id chapter_id file_modified_at grant_reference display_name kind",
         "source_repository" to "id address enabled request snapshot name badge_label signing_key website discord icon_url separate_list_url refreshed_at failure failed_at",
         "repository_approved_origin" to "repository_id origin",
@@ -28,6 +29,13 @@ class BackupInventoryTest {
         "imported_saved_search" to "source_key",
     )
 
+    private val disconnected = listOf(
+        BackupTable.RemoteEdition, BackupTable.RemoteChapter, BackupTable.RemoteGroup,
+        BackupTable.ImportedSource, BackupTable.ImportedEdition, BackupTable.ImportedText,
+        BackupTable.ImportedChapter, BackupTable.ImportedMembership, BackupTable.ImportedSearch,
+        BackupTable.Search, BackupTable.Filter, BackupTable.FilterStep,
+    )
+
     private fun SQLiteConnection.columns() = texts(
         """
         SELECT t.name || '.' || c.name FROM pragma_table_list t, pragma_table_xinfo(t.name) c
@@ -42,8 +50,11 @@ class BackupInventoryTest {
         val portable = BackupTable.entries.flatMap { table ->
             table.columns.filterNot { it.derived }.map { "${table.table}.${it.name}" }
         }
-        val classified = (local + portable).toSet()
-        assertEquals(local.size + portable.size, classified.size)
+        val recovered = listOf("disconnected_series.series_id", "disconnected_series.origin") + disconnected.flatMap { table ->
+            table.columns.map { "disconnected_${table.table}.${it.name}" }
+        }
+        val classified = (local + portable + recovered).toSet()
+        assertEquals(local.size + portable.size + recovered.size, classified.size)
         withRawConnection(path) { db ->
             assertEquals(emptySet(), classified - db.columns())
             assertEquals(emptySet(), db.columns() - classified)
