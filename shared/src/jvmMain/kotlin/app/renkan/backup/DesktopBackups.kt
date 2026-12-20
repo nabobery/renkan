@@ -67,7 +67,7 @@ internal class DesktopBackups(private val state: Path, private val destination: 
     fun abandonInterruptedAttempt() = reportFailures {
         locked {
             check(containsKey("attempt"))
-            finish(CopyResult.Interrupted)
+            finish(getProperty("pendingResult")?.let(CopyResult::valueOf) ?: CopyResult.Interrupted)
         }
     }
 
@@ -113,6 +113,12 @@ internal class DesktopBackups(private val state: Path, private val destination: 
                     it.identity?.let { key -> setProperty("identity", key) }
                     save()
                 }
+            } catch (publication: FailedPublication) {
+                val result = resultOf(publication.failure)
+                setProperty("failedPublication", publication.identity)
+                setProperty("pendingResult", result.name)
+                save()
+                return@locked finish(result)
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 return@locked finish(resultOf(failure))
@@ -123,6 +129,7 @@ internal class DesktopBackups(private val state: Path, private val destination: 
     }
 
     private fun Properties.recover(secret: RecoverySecret?): CopyResult {
+        getProperty("pendingResult")?.let { return finish(CopyResult.valueOf(it)) }
         val attempt = getProperty("attempt")
         if (attempt != null) {
             val id = Uuid.parse(attempt)
@@ -159,9 +166,12 @@ internal class DesktopBackups(private val state: Path, private val destination: 
                 val target = destination.path(id)
                 val cleanup = getProperty("cleanup")
                 if (cleanup != null) {
-                    destination.reconcileCleanup(
-                        Uuid.parse(cleanup), id, staging = null, published = getProperty("key.$deleting"), restorePublished = true,
-                    )
+                    val restored = cleanupResult {
+                        destination.reconcileCleanup(
+                            Uuid.parse(cleanup), id, staging = null, published = getProperty("key.$deleting"), restorePublished = true,
+                        )
+                    }
+                    if (restored == CleanupResult.Retry) return retryCleanup()
                 }
                 if (Files.notExists(target, java.nio.file.LinkOption.NOFOLLOW_LINKS)) forget(deleting)
             }
@@ -182,26 +192,55 @@ internal class DesktopBackups(private val state: Path, private val destination: 
         return finish(if (interrupted) CopyResult.Interrupted else CopyResult.Saved, pruning = run != null && !interrupted)
     }
 
+    private fun Properties.retryCleanup(): CopyResult {
+        setProperty("result", CopyResult.CleanupIncomplete.name)
+        save()
+        return CopyResult.CleanupIncomplete
+    }
+
+    private fun cleanupResult(block: () -> CleanupResult) = try {
+        block()
+    } catch (_: IOException) {
+        CleanupResult.Retry
+    } catch (_: SecurityException) {
+        CleanupResult.Retry
+    } catch (_: UnsupportedOperationException) {
+        CleanupResult.Retry
+    } catch (_: java.nio.file.DirectoryIteratorException) {
+        CleanupResult.Retry
+    }
+
     private fun Properties.finish(result: CopyResult, pruning: Boolean = false): CopyResult {
-        val staging = getProperty("stagingIdentity")
-        val needsCleanup = result == CopyResult.Saved || result == CopyResult.Interrupted
-        val cleaned = !needsCleanup || staging == null || cleanStaging(staging)
-        val outcome = if (cleaned) result else CopyResult.CleanupIncomplete
-        for (key in listOf("attempt", "time", "run", "expected", "identity", "stagingIdentity", "size", "deleting", "cleanup")) remove(key)
-        if (pruning && cleaned) setProperty("pruning", "true") else remove("pruning")
+        val cleaned = cleanupResult { cleanAttempt() }
+        if (cleaned == CleanupResult.Retry) {
+            setProperty("pendingResult", result.name)
+            return retryCleanup()
+        }
+        val outcome = if (cleaned == CleanupResult.Replaced) CopyResult.CleanupIncomplete else result
+        val keys = listOf(
+            "attempt", "time", "run", "expected", "identity", "stagingIdentity", "size",
+            "deleting", "cleanup", "pendingResult", "failedPublication",
+        )
+        for (key in keys) remove(key)
+        if (pruning && outcome == CopyResult.Saved) setProperty("pruning", "true") else remove("pruning")
         setProperty("result", outcome.name)
         save()
         return outcome
     }
 
-    private fun Properties.cleanStaging(staging: String): Boolean {
+    private fun Properties.cleanAttempt(): CleanupResult {
+        val staging = getProperty("stagingIdentity")
+        val failed = getProperty("failedPublication")
+        if (staging == null && failed == null) return CleanupResult.Complete
         val id = Uuid.parse(getProperty("attempt"))
         val cleanup = getProperty("cleanup")?.let(Uuid::parse) ?: Uuid.random().also {
             setProperty("cleanup", it.toString())
             save()
         }
-        return destination.reconcileCleanup(cleanup, id, staging, getProperty("identity")) &&
-            destination.discardStaging(id, staging, cleanup)
+        val reconciled = destination.reconcileCleanup(cleanup, id, staging, failed ?: getProperty("identity"))
+        if (reconciled == CleanupResult.Retry) return reconciled
+        if (destination.discardAttempt(id, staging, failed, cleanup) == CleanupResult.Retry) return CleanupResult.Retry
+        return reconciled
     }
 
     private fun Properties.forget(number: Long) {
@@ -221,26 +260,27 @@ internal class DesktopBackups(private val state: Path, private val destination: 
             val number = numbers[i]
             try {
                 if (containsKey("protected.$number")) continue
-                val cleanup = Uuid.random()
-                setProperty("cleanup", cleanup.toString())
-                setProperty("deleting", number.toString())
-                save()
                 var intact = 0
                 for (index in 0 until i) {
                     if (owned(numbers[index], secret) != null) intact++
                     if (intact == keep) break
                 }
                 val candidate = owned(number, secret)
-                if (candidate == null || intact < keep || !destination.remove(candidate, cleanup)) {
+                if (candidate == null || intact < keep) {
                     result = CopyResult.CleanupIncomplete
                     continue
                 }
+                val cleanup = Uuid.random()
+                setProperty("cleanup", cleanup.toString())
+                setProperty("deleting", number.toString())
+                save()
+                if (!destination.remove(candidate, cleanup)) return retryCleanup()
                 forget(number)
                 save()
             } catch (_: IOException) {
-                result = CopyResult.CleanupIncomplete
+                return retryCleanup()
             } catch (_: SecurityException) {
-                result = CopyResult.CleanupIncomplete
+                return retryCleanup()
             }
         }
         return finish(result)

@@ -4,7 +4,6 @@ import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
 import java.nio.channels.FileChannel
-import java.nio.file.AccessDeniedException
 import java.nio.file.FileSystemException
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
@@ -18,7 +17,10 @@ import java.security.DigestInputStream
 import java.security.DigestOutputStream
 import java.security.MessageDigest
 import kotlin.uuid.Uuid
+import kotlinx.coroutines.CancellationException
 
+internal class FailedPublication(val identity: String, val failure: Exception) : IOException(failure)
+internal enum class CleanupResult { Complete, Replaced, Retry }
 internal enum class CopyProblem { Damaged, Unsupported, Unreadable, Locked }
 internal class NonRegularCopy : IOException("Not a regular file")
 internal class CheckedCopy(val path: Path, val header: CopyHeader, val digest: String, val identity: String?)
@@ -53,7 +55,11 @@ internal open class DesktopDestination(val folder: Path) {
             }
             sync(final)
         } catch (failure: Throwable) {
-            discard(final, created, cleanup)
+            val key = created
+            if (key != null && failure is Exception && failure !is CancellationException) {
+                throw FailedPublication(key, failure)
+            }
+            discard(final, key, cleanup)
             throw failure
         }
     }
@@ -83,31 +89,32 @@ internal open class DesktopDestination(val folder: Path) {
     }
 
     open fun remove(checked: CheckedCopy, cleanup: Uuid): Boolean =
-        checked.identity != null && removeOwned(checked.path, checked.identity, cleanup)
+        checked.identity != null && removeOwned(checked.path, checked.identity, cleanup) == CleanupResult.Complete
 
     private fun cleanupDirectory(cleanup: Uuid) = folder.resolve(".renkan-cleanup-$cleanup")
 
-    private fun removeOwned(path: Path, expected: String, cleanup: Uuid): Boolean {
+    private fun removeOwned(path: Path, expected: String, cleanup: Uuid): CleanupResult {
         try {
-            if (identity(path) != expected) return false
+            val actual = identity(path) ?: return CleanupResult.Retry
+            if (actual != expected) return CleanupResult.Replaced
         } catch (_: NoSuchFileException) {
-            return false
+            return CleanupResult.Complete
         } catch (_: NonRegularCopy) {
-            return false
+            return CleanupResult.Replaced
         }
         val directory = Files.createDirectory(cleanupDirectory(cleanup))
         val claimed = directory.resolve(path.fileName)
         try {
             Files.move(path, claimed, ATOMIC_MOVE)
             val owned = try {
-                identity(claimed) == expected
+                (identity(claimed) ?: return CleanupResult.Retry) == expected
             } catch (_: NonRegularCopy) {
                 false
             }
             // Restore a concurrent replacement exclusively. A rename back can overwrite a newer arrival.
             if (!owned) link(claimed, path)
             Files.delete(claimed)
-            return owned
+            return if (owned) CleanupResult.Complete else CleanupResult.Replaced
         } catch (failure: UnsupportedOperationException) {
             throw IOException("Cleanup unavailable", failure)
         } finally {
@@ -125,52 +132,50 @@ internal open class DesktopDestination(val folder: Path) {
         staging: String?,
         published: String?,
         restorePublished: Boolean = false,
-    ): Boolean {
+    ): CleanupResult {
         val directory = cleanupDirectory(cleanup)
         try {
-            if (!Files.readAttributes(directory, BasicFileAttributes::class.java, NOFOLLOW_LINKS).isDirectory) return false
+            if (!Files.readAttributes(directory, BasicFileAttributes::class.java, NOFOLLOW_LINKS).isDirectory) {
+                return CleanupResult.Replaced
+            }
         } catch (_: NoSuchFileException) {
-            return true
+            return CleanupResult.Complete
         }
         val entries = Files.newDirectoryStream(directory).use { it.take(2) }
-        if (entries.size > 1) return false
+        if (entries.size > 1) return CleanupResult.Retry
         val claimed = entries.singleOrNull()
         if (claimed != null) {
             val expected = when (claimed.fileName) {
                 stagingPath(id).fileName -> staging
                 path(id).fileName -> published
                 else -> null
-            } ?: return false
-            try {
-                if (identity(claimed) != expected) return false
-                if (restorePublished) {
-                    // A newer copy may have broken since pruning started. Recheck retention on the next run.
-                    val original = path(id)
-                    if (Files.notExists(original, NOFOLLOW_LINKS)) link(claimed, original)
-                    if (identity(original) != expected) return false
-                }
+            } ?: return CleanupResult.Retry
+            val actual = try {
+                identity(claimed)
             } catch (_: NonRegularCopy) {
-                return false
-            } catch (denied: AccessDeniedException) {
-                throw denied
-            } catch (_: UnsupportedOperationException) {
-                return false
-            } catch (_: FileSystemException) {
-                return false
+                return CleanupResult.Replaced
+            } ?: return CleanupResult.Retry
+            if (actual != expected) return CleanupResult.Replaced
+            if (restorePublished) {
+                // A newer copy may have broken since pruning started. Recheck retention on the next run.
+                val original = path(id)
+                if (Files.notExists(original, NOFOLLOW_LINKS)) link(claimed, original)
+                if (identity(original) != expected) return CleanupResult.Retry
             }
             Files.delete(claimed)
         }
         Files.delete(directory)
-        return true
+        return CleanupResult.Complete
     }
 
-    fun discardStaging(id: Uuid, expected: String, cleanup: Uuid): Boolean = try {
-        removeOwned(stagingPath(id), expected, cleanup)
-        true
-    } catch (_: IOException) {
-        false
-    } catch (_: SecurityException) {
-        false
+    fun discardAttempt(id: Uuid, staging: String?, failedPublication: String?, cleanup: Uuid): CleanupResult {
+        if (failedPublication != null && removeOwned(path(id), failedPublication, cleanup) == CleanupResult.Retry) {
+            return CleanupResult.Retry
+        }
+        if (staging != null && removeOwned(stagingPath(id), staging, cleanup) == CleanupResult.Retry) {
+            return CleanupResult.Retry
+        }
+        return CleanupResult.Complete
     }
 
     fun write(
@@ -208,7 +213,7 @@ internal open class DesktopDestination(val folder: Path) {
                 valid(it.header == copy.header && it.digest == expected && it.identity == expectedIdentity)
             }
         } catch (failure: Throwable) {
-            discard(temp, created, cleanup)
+            if (failure !is Exception || failure is CancellationException) discard(temp, created, cleanup)
             throw failure
         }
     }

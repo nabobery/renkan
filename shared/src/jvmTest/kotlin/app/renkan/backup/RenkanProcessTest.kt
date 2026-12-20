@@ -221,6 +221,126 @@ class RenkanProcessTest {
     }
 
     @Test
+    fun missingIdentityDoesNotRetireAnOwnedStagingFile() = libraryTest { path ->
+        val state = Path.of(path)
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val unavailable = object : DesktopDestination(folder) {
+            var published = false
+            override fun syncDirectory() {
+                super.syncDirectory()
+                published = true
+            }
+            override fun identity(path: Path) =
+                if (published && path.toString().endsWith(".partial")) null else super.identity(path)
+        }
+        val writer = DesktopBackups(state, unavailable, smallLimits)
+        writer.enable(0, 2)
+        assertEquals(CopyResult.CleanupIncomplete, writer.due(0, CopyProtection.Plain) { listOf(seriesRow) })
+        assertEquals(1, staging(folder).size)
+        val restart = DesktopBackups(state, folder, smallLimits)
+        assertEquals(CopyResult.Saved, restart.reconcile())
+        assertTrue(staging(folder).isEmpty())
+    }
+
+    @Test
+    fun failedFallbackCleanupRetriesBeforeClearingTheWriteFailure() = libraryTest { path ->
+        val state = Path.of(path)
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val target = object : DesktopDestination(folder) {
+            var failed = false
+            override fun link(temp: Path, final: Path) = throw UnsupportedOperationException()
+            override fun output(path: Path): OutputStream {
+                val stream = super.output(path)
+                if (!path.toString().endsWith(".rkn")) return stream
+                return object : FilterOutputStream(stream) {
+                    override fun write(b: ByteArray, off: Int, len: Int) {
+                        failed = true
+                        throw IOException("private")
+                    }
+                }
+            }
+            override fun identity(path: Path): String? =
+                if (failed && path.toString().endsWith(".rkn")) throw AccessDeniedException("private") else super.identity(path)
+        }
+        val writer = DesktopBackups(state, target, smallLimits)
+        writer.enable(0, 2)
+        assertEquals(CopyResult.CleanupIncomplete, writer.due(0, CopyProtection.Plain) { listOf(seriesRow) })
+        assertEquals(1, Files.newDirectoryStream(folder, "*.rkn").use { it.count() })
+        val restart = DesktopBackups(state, folder, smallLimits)
+        assertEquals(CopyResult.Failed, restart.reconcile())
+        assertEquals(0L, Files.list(folder).use { it.count() })
+        assertEquals(null, restart.lastSuccess())
+    }
+
+    @Test
+    fun stagingMoveRetriesAfterLosingAccess() = libraryTest { path ->
+        val state = Path.of(path)
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val target = deniedAfterMove(folder, ".partial")
+        val writer = DesktopBackups(state, target, smallLimits)
+        val id = writer.enable(0, 2)
+        assertEquals(CopyResult.CleanupIncomplete, writer.due(0, CopyProtection.Plain) { listOf(seriesRow) })
+        val cleanup = Files.newDirectoryStream(folder, ".renkan-cleanup-*").use { it.single() }
+        assertEquals(1, staging(cleanup).size)
+        assertEquals(CopyResult.CleanupIncomplete, writer.reconcile())
+        val restart = DesktopBackups(state, folder, smallLimits)
+        restart.reconcile()
+        assertTrue(Files.notExists(cleanup))
+        assertEquals(0L, restart.lastSuccess())
+        assertEquals(listOf(1L), restart.discover().scheduled.getValue(id).map { it.header.run!!.number })
+        assertEquals(CopyResult.Saved, restart.due(NEXT, CopyProtection.Plain) { listOf(seriesRow) })
+    }
+
+    private fun deniedAfterMove(folder: Path, suffix: String) = object : DesktopDestination(folder) {
+        override fun identity(path: Path): String? {
+            if (path.parent != folder && path.fileName.toString().endsWith(suffix)) throw AccessDeniedException("private")
+            return super.identity(path)
+        }
+    }
+
+    @Test
+    fun retentionMoveFailureKeepsTheFirstClaimUntilRetry() = libraryTest { path ->
+        val state = Path.of(path)
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val writer = DesktopBackups(state, folder, smallLimits)
+        val id = writer.enable(0, 4)
+        for (day in 0..3) writer.due(day * NEXT, CopyProtection.Plain) { listOf(seriesRow) }
+        writer.retain(2)
+        val denied = DesktopBackups(state, deniedAfterMove(folder, ".rkn"), smallLimits)
+        assertEquals(CopyResult.CleanupIncomplete, denied.due(4 * NEXT, CopyProtection.Plain) { listOf(seriesRow) })
+        val cleanup = Files.newDirectoryStream(folder, ".renkan-cleanup-*").use { it.single() }
+        assertEquals(CopyResult.CleanupIncomplete, writer.reconcile())
+        assertTrue(Files.notExists(cleanup))
+        assertEquals(listOf(5L, 4L, 3L, 2L, 1L), writer.discover().scheduled.getValue(id).map { it.header.run!!.number })
+        assertEquals(CopyResult.Saved, writer.due(5 * NEXT, CopyProtection.Plain) { listOf(seriesRow) })
+        assertEquals(listOf(6L, 5L), writer.discover().scheduled.getValue(id).map { it.header.run!!.number })
+    }
+
+    @Test
+    fun retentionRetriesWhenRestoringTheLinkFails() = libraryTest { path ->
+        val state = Path.of(path)
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val writer = DesktopBackups(state, folder, smallLimits)
+        val id = writer.enable(0, 2)
+        for (day in 0..3) writer.due(day * NEXT, CopyProtection.Plain) { listOf(seriesRow) }
+        killChildWhenReady(RenkanWriterChild::class.java, "pruneClaimed", path)
+        val cleanup = Files.newDirectoryStream(folder, ".renkan-cleanup-*").use { it.single() }
+        Files.write(writer.discover().scheduled.getValue(id).first().path, byteArrayOf())
+        val unavailable = object : DesktopDestination(folder) {
+            override fun link(temp: Path, final: Path) = throw UnsupportedOperationException()
+        }
+        repeat(2) {
+            assertEquals(CopyResult.CleanupIncomplete, DesktopBackups(state, unavailable, smallLimits).reconcile())
+            assertTrue(Files.exists(cleanup))
+        }
+        assertEquals(CopyResult.CleanupIncomplete, writer.reconcile())
+        assertTrue(Files.notExists(cleanup))
+        assertEquals(listOf(4L, 3L), writer.discover().scheduled.getValue(id).map { it.header.run!!.number })
+        writer.due(5 * NEXT, CopyProtection.Plain) { listOf(seriesRow) }
+        assertEquals(listOf(6L, 4L), writer.discover().scheduled.getValue(id).map { it.header.run!!.number })
+    }
+
+    @Test
     fun restartRemovesOnlyAnOwnedStagingClaim() = interruptedCleanup(replace = false)
 
     @Test
@@ -245,7 +365,7 @@ class RenkanProcessTest {
                 override fun identity(path: Path): String? =
                     if (path == claimed) throw AccessDeniedException("private") else super.identity(path)
             }
-            assertEquals(CopyResult.LostAccess, DesktopBackups(state, denied, smallLimits).reconcile())
+            assertEquals(CopyResult.CleanupIncomplete, DesktopBackups(state, denied, smallLimits).reconcile())
             assertTrue(Files.exists(claimed))
         }
         val restart = DesktopBackups(state, folder, smallLimits)
