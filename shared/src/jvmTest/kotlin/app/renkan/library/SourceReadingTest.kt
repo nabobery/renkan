@@ -41,6 +41,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
@@ -249,11 +250,44 @@ class SourceReadingTest {
     fun cancellingWhileAListedChapterWaitsToAttachKeepsItClosed() = sourceTest {
         val app = app()
         val chapter = app.addedChapters(app.addSource(secrets)).first().id
+        app.cancelWhileWaitingToAttach(chapter)
+        assertNull(app.library.reader.value)
+        app.library.openChapter(chapter)
+        assertEquals(chapter, app.library.reader.value?.chapterId)
+    }
+
+    @Test
+    fun chapterWhoseOpeningIsGivenUpWhileItIsLookedUpStaysClosed() = sourceTest {
+        val app = app()
+        val chapter = app.gateway.keepForReading(app.gateway.chapters(app.addSource(secrets), title), "/1")
+        app.duringLookup(chapter) { it.cancel() }
+        assertNull(app.library.reader.value)
+        assertNull(app.library.state.value.unlisted)
+
+        app.library.openWhileWanted(chapter)
+        assertEquals(chapter, app.library.reader.value?.chapterId)
+    }
+
+    @Test
+    fun cancellingALaterOpenPreservesThePendingChapterLookup() = sourceTest {
+        val app = app()
+        val source = app.addSource(secrets)
+        val listed = app.addedChapters(source).first().id
+        val other = app.gateway.chapters(source, ListedTitle("/other", "Other"))
+        val unlisted = app.gateway.keepForReading(other, "/2")
+
+        app.duringLookup(unlisted) { app.cancelWhileWaitingToAttach(listed) }
+
+        assertEquals(unlisted, app.library.reader.value?.chapterId)
+        assertTrue(assertNotNull(app.library.state.value.unlisted).chapters.any { it.id == unlisted })
+    }
+
+    private suspend fun App.cancelWhileWaitingToAttach(chapter: ChapterId) {
         val started = CompletableDeferred<Thread>()
-        val opening = synchronized(checkNotNull(app.library.privateField("sessions"))) {
-            val job = app.scope.launch {
+        val opening = synchronized(checkNotNull(library.privateField("sessions"))) {
+            val job = scope.launch {
                 started.complete(Thread.currentThread())
-                app.library.openWhileWanted(chapter)
+                library.openWhileWanted(chapter)
             }
             runBlocking {
                 withTimeout(20_000) {
@@ -264,19 +298,13 @@ class SourceReadingTest {
             job.apply { cancel() }
         }
         withTimeout(20_000) { opening.join() }
-        assertNull(app.library.reader.value)
-        app.library.openChapter(chapter)
-        assertEquals(chapter, app.library.reader.value?.chapterId)
     }
 
-    @Test
-    fun chapterWhoseOpeningIsGivenUpWhileItIsLookedUpStaysClosed() = sourceTest {
-        val app = app()
-        val chapter = app.gateway.keepForReading(app.gateway.chapters(app.addSource(secrets), title), "/1")
-        val database = app.library.openDatabase()
+    private suspend fun App.duringLookup(chapter: ChapterId, action: suspend (Job) -> Unit) {
+        val database = library.openDatabase()
         val held = CompletableDeferred<Unit>()
         val release = CountDownLatch(1)
-        val writing = app.scope.launch(Dispatchers.IO) {
+        val writing = scope.launch(Dispatchers.IO) {
             database.write {
                 held.complete(Unit)
                 release.await()
@@ -285,19 +313,14 @@ class SourceReadingTest {
         try {
             withTimeout(20_000) { held.await() }
             // Runs until it waits for the database.
-            val opening = app.scope.launch(start = CoroutineStart.UNDISPATCHED) { app.library.openWhileWanted(chapter) }
-            opening.cancel()
+            val opening = scope.launch(start = CoroutineStart.UNDISPATCHED) { library.openWhileWanted(chapter) }
+            action(opening)
             release.countDown()
             withTimeout(20_000) { opening.join() }
         } finally {
             release.countDown()
         }
         writing.join()
-        assertNull(app.library.reader.value)
-        assertNull(app.library.state.value.unlisted)
-
-        app.library.openWhileWanted(chapter)
-        assertEquals(chapter, app.library.reader.value?.chapterId)
     }
 
     @Test

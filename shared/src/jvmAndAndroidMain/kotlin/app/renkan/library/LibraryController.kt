@@ -873,10 +873,10 @@ class LibraryController internal constructor(
         val chapter = edition?.chapters?.first { it.id == chapterId }
         val request = Any()
         synchronized(sessions) {
-            if (shutdown != null || attached != null) return null
+            if (shutdown != null || attached != null || caller?.isActive == false) return null
             opening = request
             if (chapter == null) return request
-            if (!state.value.canOpen(edition, chapter) || caller?.isActive == false) return null
+            if (!state.value.canOpen(edition, chapter)) return null
             attach(chapter, reading)
         }
         publishSession()
