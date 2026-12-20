@@ -546,9 +546,9 @@ private class CapacityRun(
         scope,
         LocalChapterIndexer(),
         {},
-        null,
-        null,
-        { {} },
+        reading = null,
+        remoteChapters = null,
+        beforeReading = { {} },
     ) { path -> LibraryDatabase.open(path, driver) }.also { library = it }
 
     private fun restoreController(library: LibraryController, deny: Boolean = false): RestoreController {
@@ -820,7 +820,7 @@ private class CapacityRun(
     private suspend fun controlRescan(): Long {
         val path = config.databasePath.toAbsolutePath().resolveSibling("control.db")
         val other = LibraryController(
-            path.toString(), documents, picker, NoGrantsKept, scope, LocalChapterIndexer(), {}, null, null, { {} },
+            path.toString(), documents, picker, NoGrantsKept, scope, LocalChapterIndexer(), {}, reading = null, remoteChapters = null, beforeReading = { {} },
         ) { name -> LibraryDatabase.open(name, BundledSQLiteDriver()) }
         try {
             val setup = timed {

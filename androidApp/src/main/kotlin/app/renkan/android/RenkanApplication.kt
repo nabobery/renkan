@@ -73,6 +73,7 @@ class RenkanApplication : Application(), HasSignInPages {
             scope = scope,
             reading = reading,
             remoteChapters = gateway,
+            links = gateway,
             beforeReading = { backups.current()::end },
         )
         // Decoded pages don't count, since Android keeps bitmaps outside the heap.

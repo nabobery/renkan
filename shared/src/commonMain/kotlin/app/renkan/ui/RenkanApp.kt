@@ -23,9 +23,12 @@ import app.renkan.backup.RestoreWindow
 import app.renkan.catalog.SourceRepositories
 import app.renkan.library.LibraryFilter
 import app.renkan.library.LibraryPublications
+import app.renkan.library.Agreement
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.RepositoryId
+import app.renkan.source.LinkSourceSelection
+import app.renkan.source.PendingSourceLink
 import app.renkan.source.Sources
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.launch
@@ -102,6 +105,15 @@ fun RenkanApp(
                 visit?.back(frame)?.let { leaveBackupAfter(it.cleanup) }
             }
         }
+        // The link being set up, which ends when the person cancels or leaves the flow.
+        var linkStarted by remember(library) { mutableStateOf<PendingSourceLink?>(null) }
+        DisposableEffect(sources, linkStarted) {
+            val started = linkStarted
+            onDispose {
+                if (started != null && sources != null && sources.state.value.link === started) sources.cancelLink()
+                started?.agreement?.end()
+            }
+        }
         var searching by rememberSaveable { mutableStateOf(false) }
         var prefilled by rememberSaveable { mutableStateOf<String?>(null) }
         LaunchedEffect(sources, shared, library, paired) {
@@ -167,7 +179,17 @@ fun RenkanApp(
         } else if (repositories != null && showingRepositories) {
             saved.SaveableStateProvider("repositories") { Repositories(repositories, extensions, onBack = { showingRepositories = false }, backHandler) }
         } else if (sources != null && showingSources) {
-            saved.SaveableStateProvider("sources") { Sources(sources, searching, { searching = it }, prefilled, { prefilled = null }, onBack = { showingSources = false }, backHandler) }
+            saved.SaveableStateProvider("sources") {
+                Sources(
+                    sources, searching, { searching = it }, prefilled, { prefilled = null },
+                    onBack = {
+                        if (sources.state.value.link != null) sources.cancelLink()
+                        showingSources = false
+                        linkStarted = null
+                    },
+                    backHandler,
+                )
+            }
         } else {
             saved.SaveableStateProvider("library") {
                 CompositionLocalProvider(LocalRestoreDisplay provides display) {
@@ -176,6 +198,15 @@ fun RenkanApp(
                             library,
                             onRepositories = if (repositories == null) null else ({ showingRepositories = true }),
                             onSources = if (sources == null) null else ({ showingSources = true }),
+                            onLinkToSource = if (sources == null) null else ({ editionId, hiddenCategory ->
+                                val listingVersion = published?.rows?.listingVersion ?: 0L
+                                if (listingVersion > 0) {
+                                    val started = PendingSourceLink(editionId, hiddenCategory, listingVersion, Agreement())
+                                    linkStarted = started
+                                    showingSources = true
+                                    sources.linkToSource(started)
+                                }
+                            }),
                             onRefresh = sources?.let { it::refresh },
                             onCheckBackup = if (paired == null) null else ({ if (window == null || !leavingBackup) checkingBackup = true }),
                             sources = sources?.state?.collectAsState()?.value?.sources.orEmpty().associate { it.id to it.standing },
@@ -211,6 +242,8 @@ private fun Sources(
     }
     val leave = {
         when {
+            // The link ends where it started, so nothing it agreed to outlives the flow.
+            state.linkSourceSelection != null -> onBack()
             opened != null -> sources.open(null)
             browsing != null -> sources.browse(null)
             searching -> {
@@ -226,6 +259,18 @@ private fun Sources(
         browsing != null -> saved.SaveableStateProvider("browse:${browsing.source.value}") { SourceBrowseScreen(browsing, state, sources, leave, backHandler) }
         searching -> saved.SaveableStateProvider("search") { SourceSearchScreen(sources.found.collectAsState().value, state, sources, leave, prefilled, onPrefilledTaken) }
         else -> saved.SaveableStateProvider("list") { SourcesScreen(state, sources, leave, onSearch = { sources.resumeSearch(); onSearching(true) }) }
+    }
+    val link = state.link
+    if (link != null && state.linkSourceSelection != null) {
+        val title = state.browsing?.opened?.let { it.title.title.ifBlank { it.title.key } }
+        // The collection's first link picks its source; every later link uses the same one.
+        LinkSourceChooser(
+            title ?: "this title",
+            state.sources,
+            checking = state.linkSourceSelection == LinkSourceSelection.Checking,
+            onChoose = sources::chooseLinkSource,
+            onCancel = onBack,
+        )
     }
 }
 
