@@ -12,10 +12,10 @@ import androidx.core.net.toUri
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.FolderChildren
 import app.renkan.library.access.FolderTooLargeException
-import app.renkan.library.access.GrantStore
 import app.renkan.library.access.ListingIncompleteException
 import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.LocalDocuments
+import app.renkan.library.access.TreePermissions
 import app.renkan.library.index.BlockingCalls
 import app.renkan.library.index.ChapterFolder
 import app.renkan.library.index.ChapterIndex
@@ -242,11 +242,25 @@ class AndroidDocuments(private val resolver: ContentResolver, private val stagin
     }
 }
 
-/** Persisted read grants of the Storage Access Framework. */
-class AndroidGrants(private val resolver: ContentResolver) : GrantStore {
+/** Persisted chapter reads and scheduled folder access. */
+class AndroidGrants(private val resolver: ContentResolver) : TreePermissions {
 
     override fun held(): Set<String> =
         resolver.persistedUriPermissions.filter { it.isReadPermission }.mapTo(HashSet()) { it.uri.toString() }
+
+    override fun heldWrites(): Set<String> =
+        resolver.persistedUriPermissions.filter { it.isWritePermission && DocumentsContract.isTreeUri(it.uri) }
+            .mapTo(HashSet()) { it.uri.toString() }
+
+    override fun takeTree(tree: String) {
+        val uri = tree.toUri()
+        require(uri.scheme == ContentResolver.SCHEME_CONTENT && DocumentsContract.isTreeUri(uri))
+        resolver.takePersistableUriPermission(uri, Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+    }
+
+    override fun releaseWrite(tree: String) {
+        resolver.releasePersistableUriPermission(tree.toUri(), Intent.FLAG_GRANT_WRITE_URI_PERMISSION)
+    }
 
     override fun release(grant: String) {
         resolver.releasePersistableUriPermission(grant.toUri(), Intent.FLAG_GRANT_READ_URI_PERMISSION)

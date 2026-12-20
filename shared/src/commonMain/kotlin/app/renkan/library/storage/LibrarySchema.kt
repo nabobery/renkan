@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 15
+    const val VERSION = 17
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -617,6 +617,185 @@ internal object LibrarySchema {
             )
             """,
             "CREATE INDEX imported_saved_search_source ON imported_saved_search (collection_id, source_key)",
+        ),
+        // An origin is an opaque group within a copy. Series, remote sources and imported sources
+        // have separate namespaces. None is a key that can be used to contact a source.
+        listOf(
+            """
+            CREATE TABLE disconnected_series (
+                series_id TEXT NOT NULL PRIMARY KEY REFERENCES series (id),
+                origin INTEGER NOT NULL
+            ) STRICT
+            """,
+            """
+            CREATE TABLE disconnected_remote_edition (
+                edition_id TEXT NOT NULL PRIMARY KEY REFERENCES edition (id),
+                origin INTEGER NOT NULL,
+                refreshed_at INTEGER NOT NULL,
+                added INTEGER NOT NULL CHECK (added IN (0, 1))
+            ) STRICT
+            """,
+            """
+            CREATE TABLE disconnected_remote_chapter (
+                chapter_id TEXT NOT NULL PRIMARY KEY,
+                edition_id TEXT NOT NULL REFERENCES disconnected_remote_edition (edition_id),
+                name TEXT CHECK (name <> ''),
+                position INTEGER NOT NULL CHECK (position >= 0),
+                listed INTEGER NOT NULL CHECK (listed IN (0, 1)),
+                FOREIGN KEY (chapter_id, edition_id) REFERENCES chapter (id, edition_id)
+            ) STRICT
+            """,
+            "CREATE UNIQUE INDEX disconnected_remote_chapter_order ON disconnected_remote_chapter (edition_id, position) WHERE listed = 1",
+            """
+            CREATE TABLE disconnected_remote_chapter_group (
+                chapter_id TEXT NOT NULL REFERENCES disconnected_remote_chapter (chapter_id),
+                position INTEGER NOT NULL CHECK (position >= 0),
+                name TEXT NOT NULL CHECK (name <> ''),
+                PRIMARY KEY (chapter_id, position)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE disconnected_saved_search (
+                id TEXT NOT NULL PRIMARY KEY,
+                origin INTEGER NOT NULL,
+                name TEXT NOT NULL CHECK (name <> '' AND name = trim(name)),
+                query TEXT NOT NULL,
+                UNIQUE (origin, name)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE disconnected_saved_search_filter (
+                search_id TEXT NOT NULL REFERENCES disconnected_saved_search (id) ON DELETE CASCADE,
+                position INTEGER NOT NULL CHECK (position >= 0),
+                kind TEXT NOT NULL CHECK (kind IN ('option', 'text', 'toggle', 'include', 'sort')),
+                label TEXT CHECK ((label IS NOT NULL) = (kind IN ('option', 'text', 'sort'))),
+                number INTEGER CHECK ((number IS NULL) = (kind = 'text') AND (number >= 0 OR number IS NULL)),
+                among INTEGER CHECK ((among IS NOT NULL) = (kind IN ('option', 'sort')) AND (among > number OR among IS NULL)),
+                ascending INTEGER CHECK ((ascending IS NOT NULL) = (kind = 'sort') AND (ascending IN (0, 1) OR ascending IS NULL)),
+                PRIMARY KEY (search_id, position),
+                CHECK (kind <> 'toggle' OR number <= 1),
+                CHECK (kind <> 'include' OR number <= 2)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE disconnected_saved_search_filter_step (
+                search_id TEXT NOT NULL,
+                position INTEGER NOT NULL,
+                depth INTEGER NOT NULL CHECK (depth >= 0),
+                name TEXT NOT NULL,
+                earlier INTEGER NOT NULL CHECK (earlier >= 0),
+                among INTEGER NOT NULL CHECK (among > earlier),
+                PRIMARY KEY (search_id, position, depth),
+                FOREIGN KEY (search_id, position) REFERENCES disconnected_saved_search_filter (search_id, position) ON DELETE CASCADE
+            ) STRICT
+            """,
+            """
+            CREATE TABLE disconnected_imported_source (
+                collection_id TEXT NOT NULL REFERENCES import_collection (id),
+                origin INTEGER NOT NULL,
+                label TEXT CHECK (label <> '' AND instr(label, char(0)) = 0),
+                shown_label TEXT CHECK (shown_label IS NULL OR shown_label IS label),
+                PRIMARY KEY (collection_id, origin)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE disconnected_imported_edition (
+                edition_id TEXT NOT NULL PRIMARY KEY REFERENCES edition (id),
+                collection_id TEXT NOT NULL,
+                origin INTEGER NOT NULL,
+                added INTEGER NOT NULL CHECK (added IN (0, 1)),
+                in_library INTEGER CHECK (in_library IN (0, 1)),
+                title TEXT,
+                artist TEXT,
+                author TEXT,
+                description TEXT,
+                status INTEGER,
+                notes TEXT,
+                added_at_ms INTEGER,
+                membership_changed_at_s INTEGER,
+                changed_at_s INTEGER,
+                legacy_viewer INTEGER,
+                viewer_flags INTEGER,
+                chapter_flags INTEGER,
+                update_strategy INTEGER,
+                has_details INTEGER CHECK (has_details IN (0, 1)),
+                UNIQUE (collection_id, edition_id),
+                FOREIGN KEY (collection_id, origin) REFERENCES disconnected_imported_source (collection_id, origin)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE disconnected_imported_edition_text (
+                edition_id TEXT NOT NULL REFERENCES disconnected_imported_edition (edition_id),
+                kind TEXT NOT NULL CHECK (kind IN ('genre', 'excluded_translator')),
+                position INTEGER NOT NULL CHECK (position >= 0),
+                value TEXT NOT NULL,
+                PRIMARY KEY (edition_id, kind, position)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE disconnected_imported_chapter (
+                chapter_id TEXT NOT NULL PRIMARY KEY,
+                edition_id TEXT NOT NULL REFERENCES disconnected_imported_edition (edition_id),
+                position INTEGER NOT NULL CHECK (position >= 0),
+                source_order INTEGER,
+                name TEXT,
+                translation TEXT,
+                number_bits INTEGER CHECK (number_bits BETWEEN -2147483648 AND 2147483647),
+                fetched_at_ms INTEGER,
+                uploaded_at_ms INTEGER,
+                changed_at_s INTEGER,
+                generation INTEGER NOT NULL CHECK (generation >= 0),
+                read INTEGER CHECK (read IN (0, 1)),
+                bookmarked INTEGER CHECK (bookmarked IN (0, 1)),
+                last_page INTEGER,
+                read_at INTEGER,
+                read_duration_ms INTEGER,
+                UNIQUE (edition_id, position),
+                CHECK (read_duration_ms IS NULL OR read_at IS NOT NULL),
+                FOREIGN KEY (chapter_id, edition_id) REFERENCES chapter (id, edition_id)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE disconnected_imported_edition_category (
+                collection_id TEXT NOT NULL,
+                edition_id TEXT NOT NULL,
+                imported_category_id TEXT NOT NULL,
+                PRIMARY KEY (edition_id, imported_category_id),
+                FOREIGN KEY (collection_id, edition_id) REFERENCES disconnected_imported_edition (collection_id, edition_id),
+                FOREIGN KEY (collection_id, imported_category_id) REFERENCES imported_category (collection_id, id)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE disconnected_imported_saved_search (
+                id TEXT NOT NULL PRIMARY KEY CHECK (id <> '' AND instr(id, char(0)) = 0),
+                collection_id TEXT NOT NULL,
+                origin INTEGER NOT NULL,
+                source_written INTEGER NOT NULL CHECK (source_written IN (0, 1)),
+                name TEXT NOT NULL CHECK (name <> '' AND instr(name, char(0)) = 0),
+                query TEXT CHECK (instr(query, char(0)) = 0),
+                filters TEXT CHECK (instr(filters, char(0)) = 0),
+                FOREIGN KEY (collection_id, origin) REFERENCES disconnected_imported_source (collection_id, origin)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE recovery_receipt (
+                attempt_id TEXT NOT NULL PRIMARY KEY CHECK (attempt_id <> '' AND instr(attempt_id, char(0)) = 0),
+                content_sha256 TEXT NOT NULL CHECK (length(CAST(content_sha256 AS BLOB)) = 64 AND instr(content_sha256, char(0)) = 0
+                    AND content_sha256 NOT GLOB '*[^0-9a-f]*'),
+                applied_at INTEGER NOT NULL
+            ) STRICT
+            """,
+        ),
+        // The live keys stay in remote_edition. Keep the original grouping with still-disconnected
+        // titles and inactive searches when a later copy is made.
+        listOf(
+            """
+            CREATE TABLE reconnected_edition (
+                edition_id TEXT NOT NULL PRIMARY KEY REFERENCES remote_edition (edition_id),
+                origin INTEGER NOT NULL
+            ) STRICT
+            """,
+            "CREATE INDEX reconnected_origin ON reconnected_edition (origin)",
         ),
     )
 

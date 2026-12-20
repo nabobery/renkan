@@ -1,0 +1,426 @@
+package app.renkan.backup
+
+import app.renkan.library.access.TreeAccess
+import app.renkan.library.access.TreeJournal
+import app.renkan.library.storage.BackupSelection
+import app.renkan.library.storage.ImportFixture
+import app.renkan.library.storage.RecoveryResult
+import app.renkan.library.storage.SnapshotLimits
+import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.singleChapterEdition
+import app.renkan.library.storage.withLibrary
+import app.renkan.reader.ResourceBudget
+import java.io.ByteArrayOutputStream
+import java.io.FileNotFoundException
+import java.io.IOException
+import java.io.InputStream
+import java.nio.file.Path
+import java.util.Properties
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.withTimeout
+
+class TreeScheduleTest {
+    private val day = 86_400_000L
+    private val limits = CopyLimits(100_000, 10_000, SnapshotLimits(500, 50_000))
+    private val capacity = CopyCapacity(limits, heapBytes = 1024, recoveryBytes = 200_000, maxFiles = 12)
+    private val memory = ResourceBudget(1024)
+    private val grants = TestTrees()
+    private val provider = Documents()
+    private var now = 0L
+    private var key: RecoverySecret? = null
+    private var free: Long? = capacity.recoveryBytes
+
+    private class Documents : TreeDocuments {
+        val bytes = linkedMapOf<String, ByteArray>()
+        var space: Long? = Long.MAX_VALUE
+        var existing: String? = null
+        var onClose: (String) -> Unit = {}
+        var onRead: () -> Unit = {}
+        var onDelete: () -> Unit = {}
+        var conditionalDelete = true
+        var count = 0
+        override fun available() = space
+        override fun children(limit: Int): Map<String, String> {
+            if (bytes.size > limit) throw CopyRefused(CopyResult.TooLarge)
+            return bytes.keys.associateWith { "copy-$it.rkn" }
+        }
+        override fun create(name: String) = existing ?: (++count).toString().also { bytes[it] = byteArrayOf() }
+        override fun output(id: String) = object : ByteArrayOutputStream() {
+            override fun close() {
+                bytes[id] = toByteArray()
+                onClose(id)
+            }
+        }
+        override fun input(id: String): InputStream {
+            onRead()
+            return bytes[id]?.inputStream() ?: throw FileNotFoundException()
+        }
+        override fun deleteIfUnchanged(id: String, digest: String): Boolean {
+            onDelete()
+            if (!conditionalDelete) return false
+            return bytes.remove(id) != null
+        }
+    }
+
+    private fun access(path: String) = TreeAccess(grants, TreeJournal(Path.of("$path-tree")), Mutex()) { emptySet() }
+
+    private fun open(access: TreeAccess) = TreeSchedule(
+        access, { tree, _ ->
+            check(tree == "folder")
+            provider
+        }, memory, capacity, { free }, { now }, { key },
+    )
+
+    @Test
+    fun competingWindowsMakeOneCatchUpAndAccessLossPreservesLastSuccess() = libraryTest { path ->
+        val access = access(path)
+        val schedule = open(access)
+        assertFailsWith<IllegalArgumentException> { schedule.confirm("folder", DailyOptions(2), 0, false) }
+        assertNull(schedule.status())
+        assertTrue(grants.reads.isEmpty())
+        val id = schedule.confirm("folder", DailyOptions(2), 0, true)
+        now = 10 * day
+        withLibrary(path) { db ->
+            coroutineScope {
+                val other = async { open(access).onForeground(db) }
+                assertEquals(setOf(CopyResult.Saved, CopyResult.NotDue), setOf(schedule.onForeground(db), other.await()))
+            }
+            assertEquals(11 * day, schedule.status()!!.nextDue)
+            assertEquals(1, provider.count)
+            grants.writes.clear()
+            now += day
+            assertEquals(CopyResult.LostAccess, schedule.onForeground(db))
+            val restart = open(access(path))
+            assertEquals(CopyResult.LostAccess, restart.status()!!.result)
+            assertEquals(10 * day, restart.status()!!.lastSuccess)
+            assertEquals(id, restart.confirm("folder", DailyOptions(2), now, true))
+            assertEquals(CopyResult.Saved, restart.onForeground(db))
+            assertEquals(2, provider.count)
+        }
+    }
+
+    @Test
+    fun interruptedVerificationReportsRevocationAndCanResumeAfterRenewal() = libraryTest { path ->
+        val schedule = open(access(path))
+        val id = schedule.confirm("folder", DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+            val first = provider.bytes.getValue("1").copyOf()
+            now = day
+            provider.onRead = { throw CancellationException() }
+            assertFailsWith<CancellationException> { schedule.onForeground(db) }
+            assertEquals(0, memory.inUse)
+            provider.onRead = {}
+            grants.reads.clear()
+            val reopened = open(access(path))
+            assertEquals(CopyResult.LostAccess, reopened.onForeground(db))
+            assertTrue(reopened.status()!!.unfinished)
+            assertEquals(0L, reopened.status()!!.lastSuccess)
+            assertEquals(id, reopened.confirm("folder", DailyOptions(2), now, true))
+            assertEquals(CopyResult.Interrupted, reopened.onForeground(db))
+            assertEquals(day, reopened.status()!!.lastSuccess)
+            assertEquals(CopyResult.NotDue, reopened.onForeground(db))
+            assertContentEquals(first, provider.bytes["1"])
+        }
+    }
+
+    @Test
+    fun incompleteAndReusedDocumentsNeverOverwriteTheLastCopy() = libraryTest { path ->
+        val schedule = open(access(path))
+        schedule.confirm("folder", DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+            val first = provider.bytes.getValue("1").copyOf()
+            now += day
+            provider.existing = "1"
+            assertEquals(CopyResult.Invalid, schedule.onForeground(db))
+            provider.existing = null
+            now += day
+            provider.onClose = { provider.bytes[it] = byteArrayOf(1) }
+            assertEquals(CopyResult.Invalid, schedule.onForeground(db))
+            now += day
+            provider.onClose = { throw CopyRefused(CopyResult.Full) }
+            assertEquals(CopyResult.Full, schedule.onForeground(db))
+            now += day
+            provider.onClose = { throw SecurityException() }
+            assertEquals(CopyResult.LostAccess, schedule.onForeground(db))
+            assertEquals(0L, schedule.status()!!.lastSuccess)
+            assertContentEquals(first, provider.bytes["1"])
+        }
+    }
+
+    @Test
+    fun encryptedCopiesRecoverOnAFreshInstallAfterOverflowAndDamage() = libraryTest { path ->
+        key = RecoverySecret.generate()
+        val original = key
+        val options = DailyOptions(2, encrypted = true, selection = BackupSelection(notes = false, searches = true))
+        val schedule = open(access(path))
+        val id = schedule.confirm("folder", options, 0, true)
+        val snapshots = withLibrary(path) { db ->
+            db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(), ImportFixture.at) }
+            rawExecute(
+                path,
+                "INSERT INTO imported_source (collection_id, source_key, label) VALUES ('library-1','42','Search only label')",
+                "INSERT INTO imported_saved_search VALUES ('search','library-1','42',1,'Secret search','Query','Filters')",
+            )
+            key = RecoverySecret.generate()
+            assertEquals(CopyResult.KeyUnavailable, schedule.onForeground(db))
+            assertEquals(0, provider.count)
+            key = original
+            (1..4).map { n ->
+                db.write { it.importEdition(singleChapterEdition("Title $n", "private-$n")) }
+                now += day
+                assertEquals(CopyResult.Saved, schedule.onForeground(db))
+                db.backupSnapshot(limits.snapshot, options.selection)
+            }
+        }
+        assertEquals(setOf("3", "4"), provider.bytes.keys)
+        val fresh = open(access("$path-new"))
+        grants.reads.clear()
+        grants.writes.clear()
+        key = null
+        assertEquals(listOf(CopyProblem.Locked, CopyProblem.Locked), fresh.discover("folder").problems.values.toList())
+        key = RecoverySecret.parse(original!!.export())
+        val copies = fresh.discover("folder").scheduled.getValue(id)
+        assertEquals(listOf(4L, 3L), copies.map { it.header.run!!.number })
+        val newest = provider.bytes.getValue("4")
+        provider.bytes["4"] = byteArrayOf(1)
+        val scan = fresh.discover("folder")
+        assertEquals(CopyProblem.Damaged, scan.problems["4"])
+        val choice = scan.scheduled.getValue(id).single()
+        assertEquals("3", choice.id)
+        withLibrary("$path-new") { db ->
+            val fallback = provider.bytes.getValue("3")
+            provider.bytes["3"] = newest
+            assertFailsWith<InvalidCopy> { fresh.recover(db, choice, "try") }
+            assertTrue(db.read { it.imports.isFresh() })
+            provider.bytes["3"] = fallback
+            free = null
+            assertEquals(CopyResult.CapacityUnavailable, assertFailsWith<CopyRefused> { fresh.recover(db, choice, "try") }.reason)
+            free = capacity.recoveryBytes
+            assertEquals(RecoveryResult.Applied, fresh.recover(db, choice, "try"))
+            provider.bytes.clear()
+            key = null
+            assertEquals(RecoveryResult.Applied, fresh.recover(db, choice, "try"))
+            assertEquals(snapshots[2], db.backupSnapshot(limits.snapshot, BackupSelection(true, true)))
+        }
+        assertTrue(grants.reads.isEmpty())
+    }
+
+    @Test
+    fun refusesUnknownSpaceOrBusyHeapBeforeCreatingAnything() = libraryTest { path ->
+        val schedule = open(access(path))
+        schedule.confirm("folder", DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            provider.space = null
+            assertEquals(CopyResult.CapacityUnavailable, schedule.onForeground(db))
+            provider.space = 0
+            assertEquals(CopyResult.Full, schedule.onForeground(db))
+            provider.space = capacity.writeBytes
+            val busy = memory.reserve(1)
+            try {
+                assertEquals(CopyResult.CapacityUnavailable, schedule.onForeground(db))
+            } finally {
+                busy.release()
+            }
+            assertEquals(0, provider.count)
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+        }
+    }
+
+    @Test
+    fun disablingWaitsForReadBackBeforeReleasingEitherMode() = libraryTest { path ->
+        val schedule = open(access(path))
+        schedule.confirm("folder", DailyOptions(2), 0, true)
+        val verifying = CompletableDeferred<Unit>()
+        val resume = CountDownLatch(1)
+        provider.onRead = {
+            verifying.complete(Unit)
+            check(resume.await(10, TimeUnit.SECONDS))
+        }
+        withLibrary(path) { db ->
+            coroutineScope {
+                val run = async { schedule.onForeground(db) }
+                withTimeout(10_000) { verifying.await() }
+                val disable = async(start = CoroutineStart.UNDISPATCHED) { schedule.disable() }
+                try {
+                    assertFalse(disable.isCompleted)
+                    assertEquals(setOf("folder"), grants.reads)
+                    assertEquals(setOf("folder"), grants.writes)
+                } finally {
+                    resume.countDown()
+                }
+                assertEquals(CopyResult.Saved, run.await())
+                disable.await()
+                assertTrue(grants.reads.isEmpty())
+                assertTrue(grants.writes.isEmpty())
+                assertNull(schedule.status())
+                assertEquals(1, provider.bytes.size)
+            }
+        }
+    }
+
+    @Test
+    fun cleanupRechecksNewerCopiesAndNeverDeletesAReplacement() = libraryTest { path ->
+        val schedule = open(access(path))
+        schedule.confirm("folder", DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            repeat(2) {
+                assertEquals(CopyResult.Saved, schedule.onForeground(db))
+                now += day
+            }
+            provider.onDelete = { throw CancellationException() }
+            assertFailsWith<CancellationException> { schedule.onForeground(db) }
+            val third = provider.bytes.getValue("3")
+            provider.bytes["3"] = byteArrayOf(1)
+            provider.onDelete = { error("Insufficient intact copies") }
+            val reopened = open(access(path))
+            assertEquals(CopyResult.CleanupIncomplete, reopened.onForeground(db))
+            assertEquals(setOf("1", "2", "3"), provider.bytes.keys)
+            provider.bytes["3"] = third
+            provider.bytes["1"] = third
+            now += day
+            provider.onDelete = {}
+            assertEquals(CopyResult.CleanupIncomplete, reopened.onForeground(db))
+            assertEquals(setOf("1", "3", "4"), provider.bytes.keys)
+            assertContentEquals(third, provider.bytes["1"])
+        }
+    }
+
+    @Test
+    fun timerCanStopAfterCatchUpAndUnsafeDeletionLeavesExtrasVisible() = libraryTest { path ->
+        val schedule = open(access(path))
+        val id = schedule.confirm("folder", DailyOptions(2), 0, true)
+        now = 9 * day
+        withLibrary(path) { db ->
+            withTimeout(10_000) {
+                val report = CompletableDeferred<CopyResult>()
+                val timer = launch { schedule.runWhileOpen(db) { report.complete(it) } }
+                assertEquals(CopyResult.Saved, report.await())
+                timer.cancelAndJoin()
+            }
+            assertEquals(10 * day, schedule.status()!!.nextDue)
+            now += day
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+            now += day
+            provider.conditionalDelete = false
+            assertEquals(CopyResult.CleanupIncomplete, schedule.onForeground(db))
+            assertEquals(now, schedule.status()!!.lastSuccess)
+            assertEquals(CopyResult.CleanupIncomplete, schedule.status()!!.result)
+            assertEquals(listOf(3L, 2L, 1L), schedule.discover("folder").scheduled.getValue(id).map { it.header.run!!.number })
+        }
+    }
+
+    @Test
+    fun invalidRetentionSkipsDeletionAndProtectedCopiesSurviveCorrection() = libraryTest { path ->
+        val access = access(path)
+        val schedule = open(access)
+        schedule.confirm("folder", DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            repeat(2) {
+                assertEquals(CopyResult.Saved, schedule.onForeground(db))
+                now += day
+            }
+            access.journal.save(access.journal.read()!!.apply { setProperty("keep", "1") })
+            assertEquals(CopyResult.CleanupIncomplete, schedule.onForeground(db))
+            assertEquals(setOf("1", "2", "3"), provider.bytes.keys)
+            schedule.protect(1)
+            schedule.confirm("folder", DailyOptions(2), 0, true)
+            now += day
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+            assertEquals(setOf("1", "3", "4"), provider.bytes.keys)
+        }
+    }
+
+    @Test
+    fun anUnacknowledgedDeletionDoesNotLeaveAnUnboundedOwnershipRecord() = libraryTest { path ->
+        val access = access(path)
+        val schedule = open(access)
+        schedule.confirm("folder", DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            repeat(2) {
+                assertEquals(CopyResult.Saved, schedule.onForeground(db))
+                now += day
+            }
+            provider.onDelete = {
+                provider.bytes.remove("1")
+                throw CancellationException()
+            }
+            assertFailsWith<CancellationException> { schedule.onForeground(db) }
+            val reopened = open(access(path))
+            assertEquals(CopyResult.CleanupIncomplete, reopened.onForeground(db))
+            assertFalse(access.journal.read()!!.containsKey("owned.1"))
+            assertEquals(setOf("2", "3"), provider.bytes.keys)
+        }
+    }
+
+    @Test
+    fun manuallyFreeingSpaceAtTheFolderLimitResumesTheSameSchedule() = libraryTest { path ->
+        val access = access(path)
+        val schedule = open(access)
+        val id = schedule.confirm("folder", DailyOptions(2), 0, true)
+        provider.conditionalDelete = false
+        withLibrary(path) { db ->
+            repeat(capacity.maxFiles) { index ->
+                val expected = if (index < 2) CopyResult.Saved else CopyResult.CleanupIncomplete
+                assertEquals(expected, schedule.onForeground(db))
+                now += day
+            }
+            assertEquals(CopyResult.TooLarge, schedule.onForeground(db))
+            assertEquals(capacity.maxFiles, provider.count)
+            provider.bytes.remove("1")
+            val reopened = open(access(path))
+            assertEquals(CopyResult.CleanupIncomplete, reopened.onForeground(db))
+            assertFalse(access.journal.read()!!.containsKey("owned.1"))
+            val latest = reopened.discover("folder").scheduled.getValue(id).first()
+            assertEquals(capacity.maxFiles + 1L, latest.header.run!!.number)
+        }
+    }
+
+    @Test
+    fun aFailedStatusSaveStillReportsRevocationAndFullStorageWhileOpen() = libraryTest { path ->
+        val journal = object : TreeJournal(Path.of("$path-tree")) {
+            var unavailable = false
+            override fun save(settings: Properties) {
+                if (unavailable) throw IOException()
+                super.save(settings)
+            }
+        }
+        val schedule = open(TreeAccess(grants, journal, Mutex()) { emptySet() })
+        schedule.confirm("folder", DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            journal.unavailable = true
+            grants.writes.clear()
+            assertEquals(CopyResult.LostAccess, schedule.onForeground(db))
+            grants.takeTree("folder")
+            provider.space = 0
+            assertEquals(CopyResult.Full, schedule.onForeground(db))
+            provider.space = capacity.writeBytes
+            journal.unavailable = false
+            provider.onClose = {
+                journal.unavailable = true
+                throw CopyRefused(CopyResult.Full)
+            }
+            assertEquals(CopyResult.Full, schedule.onForeground(db))
+            assertTrue(schedule.status()!!.unfinished)
+            assertNull(schedule.status()!!.lastSuccess)
+        }
+    }
+}

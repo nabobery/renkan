@@ -47,6 +47,7 @@ import app.renkan.library.LibraryCategory
 import app.renkan.library.LibraryChapter
 import app.renkan.library.LibraryEdition
 import app.renkan.library.LibraryHistoryEntry
+import app.renkan.library.LibraryPublications
 import app.renkan.library.LibraryQuestion
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
@@ -76,6 +77,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -83,6 +86,9 @@ import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import app.renkan.source.ConfiguredSource
+import app.renkan.source.Browsing
+import app.renkan.source.PendingSourceLink
+import app.renkan.source.Sources
 import app.renkan.source.SourceStanding
 import app.renkan.source.SourcesState
 
@@ -209,8 +215,11 @@ class LibraryScreenTest {
         var outside: suspend (Int) -> ListingPage<OutsideTitle> = { ListingPage(emptyList(), false) }
         override suspend fun outsideTitles(hiddenCategory: CategoryId?, page: Int) =
             if (outsideCategory == hiddenCategory) outside(page) else ListingPage(emptyList(), false)
+        /** The row the details page shows, as the list said it, when a test sets one. */
+        var opened: OutsideTitle? = null
+
         override suspend fun outsideDetails(id: EditionId, hiddenCategory: CategoryId?, page: Int) =
-            OutsideTitleDetails(OutsideTitle(id, "Collector", ImportedOrigin("0", null)), ListingPage(listOf(disconnected), false))
+            OutsideTitleDetails(opened ?: OutsideTitle(id, "Collector", ImportedOrigin("0", null)), ListingPage(listOf(disconnected), false))
 
         override fun setCategoryMember(editionId: EditionId, categoryId: CategoryId, member: Boolean) {
             calls += "member ${editionId.value} ${categoryId.value} $member"
@@ -409,6 +418,286 @@ class LibraryScreenTest {
             onAllNodesWithText("Categories for Collector").assertCountEquals(0)
             library.state.value = current.copy(editions = listOf(edition.copy(categories = setOf(reading.id))), listingVersion = 2)
             onNodeWithText("Categories for Collector").assertIsDisplayed()
+        }
+    }
+
+    /** A member title from a backup of [source]'s collection, which no link has reached. */
+    private fun imported(source: SourceInstanceId?) = collector.copy(
+        id = EditionId("imported"),
+        seriesTitle = "Backup title",
+        categories = emptySet(),
+        importedFrom = ImportedOrigin("7", "Site"),
+        importedSource = source,
+    )
+
+    /** The library as [LibraryScreen] shows it when the person can ask a source. */
+    private fun libraryOf(vararg editions: LibraryEdition) =
+        FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true, editions = editions.toList(), categories = listOf(reading), listingVersion = 1))
+
+    @Test
+    fun aLinkIsNotOfferedFromATitleWhoseCollectionsSourceCannotBeAsked() {
+        val source = SourceInstanceId("source")
+        val library = libraryOf(imported(source))
+        runComposeUiTest {
+            setContent {
+                RenkanTheme(darkTheme = false) {
+                    LibraryScreen(library, sources = mapOf(source to SourceStanding.Off), onLinkToSource = { _, _ -> })
+                }
+            }
+            onNodeWithContentDescription("More actions for Backup title").performClick()
+            onAllNodesWithText("Link to its source").assertCountEquals(0)
+        }
+    }
+
+    @Test
+    fun onlyLeavingSourcesCancelsTheLibraryLink() {
+        val ready = ConfiguredSource(SourceInstanceId("source"), "Home", "https://library.example", SourceStanding.Ready, 3, "app.example")
+        val title = imported(ready.id)
+        val rows = libraryOf(title)
+        val library = object : LocalLibrary by rows {
+            override val state = LibraryPublications(rows.state.value)
+        }
+        val fake = SourcesScreenTest.FakeSources(SourcesState(loaded = true, sources = listOf(ready)))
+        val sources = object : Sources by fake {
+            override fun linkToSource(request: PendingSourceLink) {
+                fake.state.value = fake.state.value.copy(link = request, browsing = Browsing(ready.id))
+            }
+        }
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, sources = sources, darkTheme = false) }
+            onNodeWithContentDescription("More actions for Backup title").performClick()
+            onNodeWithText("Link to its source").performClick()
+            onNodeWithContentDescription("Back to sources").performClick()
+            val pending = assertNotNull(sources.state.value.link)
+            assertEquals(title.id, pending.editionId)
+            assertTrue(pending.agreement.active)
+            onNodeWithContentDescription("Back to library").performClick()
+            waitForIdle()
+            assertEquals(null, sources.state.value.link)
+            assertFalse(pending.agreement.active)
+        }
+    }
+
+    @Test
+    fun aLinkIsOfferedFromATitleWhoseCollectionFollowsAReadySource() {
+        val source = SourceInstanceId("source")
+        val library = libraryOf(imported(source))
+        runComposeUiTest {
+            setContent {
+                RenkanTheme(darkTheme = false) {
+                    LibraryScreen(library, sources = mapOf(source to SourceStanding.Ready), onLinkToSource = { _, _ -> })
+                }
+            }
+            onNodeWithContentDescription("More actions for Backup title").performClick()
+            onNodeWithText("Link to its source").assertIsDisplayed()
+        }
+    }
+
+    /** The outside page of one title from a backup, whose collection follows [follows] or none yet. */
+    private fun outsideOf(state: LibraryState, follows: SourceInstanceId?, linked: Boolean = false): FakeLibrary {
+        val library = FakeLibrary(state)
+        val row = OutsideTitle(collector.id, "Collector", ImportedOrigin("7", "Site"), follows, linked)
+        library.outside = { ListingPage(listOf(row), false) }
+        library.opened = row
+        return library
+    }
+
+    private val linkedHeader = "Linked · The other app's claims stay on its chapters."
+
+    private fun outsideLibrary() = LibraryState(loaded = true, categoriesCurrent = true, outside = OutsideCounts(visible = 1), listingVersion = 1)
+
+    @Test
+    fun anOpenMenuWithdrawsTheLinkWhenAFileIsAttached() {
+        val source = SourceInstanceId("source")
+        val title = imported(source)
+        val library = libraryOf(title)
+        runComposeUiTest {
+            setContent {
+                RenkanTheme(darkTheme = false) {
+                    LibraryScreen(library, sources = mapOf(source to SourceStanding.Ready), onLinkToSource = { _, _ -> })
+                }
+            }
+            onNodeWithContentDescription("More actions for Backup title").performClick()
+            onNodeWithText("Link to its source").assertIsDisplayed()
+            library.state.value = library.state.value.copy(editions = listOf(title.copy(hasFile = true)))
+            onAllNodesWithText("Link to its source").assertCountEquals(0)
+        }
+    }
+
+    @Test
+    fun filesOnTheOtherDeviceOfferNoSourceLink() {
+        val library = libraryOf(imported(null).copy(importedFrom = ImportedOrigin("0", null)))
+        runComposeUiTest {
+            setContent {
+                RenkanTheme(darkTheme = false) {
+                    LibraryScreen(library, sources = mapOf(SourceInstanceId("source") to SourceStanding.Ready), onLinkToSource = { _, _ -> })
+                }
+            }
+            onNodeWithContentDescription("More actions for Backup title").performClick()
+            onAllNodesWithText("Link to its source").assertCountEquals(0)
+        }
+    }
+
+    @Test
+    fun aTitleWithAFileOffersNoLink() {
+        val source = SourceInstanceId("source")
+        // A file on the edition or on one of its chapters would be lost by a link.
+        val library = libraryOf(imported(source).copy(hasFile = true))
+        runComposeUiTest {
+            setContent {
+                RenkanTheme(darkTheme = false) {
+                    LibraryScreen(library, sources = mapOf(source to SourceStanding.Ready), onLinkToSource = { _, _ -> })
+                }
+            }
+            onNodeWithContentDescription("More actions for Backup title").performClick()
+            onAllNodesWithText("Link to its source").assertCountEquals(0)
+        }
+    }
+
+    @Test
+    fun aRemovedTitleOffersNoLinkInItsDetails() {
+        val source = SourceInstanceId("source")
+        val removed = imported(source).copy(removedAt = Instant.fromEpochMilliseconds(1_000))
+        val library = FakeLibrary(
+            LibraryState(loaded = true, categoriesCurrent = true, editions = listOf(removed), categories = listOf(reading), removed = listOf(removed), listingVersion = 1),
+        )
+        runComposeUiTest {
+            setContent {
+                RenkanTheme(darkTheme = false) {
+                    LibraryScreen(library, sources = mapOf(source to SourceStanding.Ready), onLinkToSource = { _, _ -> })
+                }
+            }
+            // The list a removed title is shown in, where it can only be restored.
+            onNodeWithText("Removed (1)").performClick()
+            onNodeWithContentDescription("Restore Backup title").assertIsDisplayed()
+            onAllNodesWithText("Link to its source").assertCountEquals(0)
+            onNodeWithText("Close").performClick()
+            // And the menu it would be offered in.
+            onNodeWithContentDescription("More actions for Backup title").performClick()
+            onAllNodesWithText("Link to its source").assertCountEquals(0)
+        }
+    }
+
+    @Test
+    fun aTitleOutsideWithAFileOffersNoLink() {
+        val source = SourceInstanceId("source")
+        val library = outsideOf(outsideLibrary(), follows = source).also { it.opened = it.opened!!.copy(hasFile = true) }
+        runComposeUiTest {
+            setContent {
+                RenkanTheme(darkTheme = false) {
+                    LibraryScreen(library, sources = mapOf(source to SourceStanding.Ready), onLinkToSource = { _, _ -> })
+                }
+            }
+            onNodeWithText("Outside the library", substring = true).performScrollTo().performClick()
+            onNodeWithText("Collector").performClick()
+            onAllNodesWithText("Link to its source").assertCountEquals(0)
+        }
+    }
+
+    @Test
+    fun aLinkIsNotOfferedOutsideWhileTheCollectionsSourceCannotBeAsked() {
+        val source = SourceInstanceId("source")
+        val library = outsideOf(outsideLibrary(), follows = source)
+        runComposeUiTest {
+            setContent {
+                RenkanTheme(darkTheme = false) {
+                    LibraryScreen(library, sources = mapOf(source to SourceStanding.Off), onLinkToSource = { _, _ -> })
+                }
+            }
+            onNodeWithText("Outside the library", substring = true).performScrollTo().performClick()
+            onNodeWithText("Collector").performClick()
+            onAllNodesWithText("Link to its source").assertCountEquals(0)
+        }
+    }
+
+    @Test
+    fun aTitleFromABackupLinkedToASourceDoesNotSayItIsNotConnected() {
+        val linked = standard.copy(sourceName = "Komga", importedFrom = ImportedOrigin("0", null))
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(linked)))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+
+            onNodeWithText("From a backup", substring = true).assertIsDisplayed()
+            onAllNodesWithText("This backup contains no pages", substring = true).assertCountEquals(0)
+            onNodeWithText(linkedHeader).assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun aTitleFromABackupLinkedOutsideTheLibraryDoesNotSayItIsNotConnected() {
+        val source = SourceInstanceId("source")
+        val library = outsideOf(outsideLibrary(), follows = source, linked = true)
+        runComposeUiTest {
+            setContent {
+                RenkanTheme(darkTheme = false) {
+                    LibraryScreen(library, sources = mapOf(source to SourceStanding.Ready), onLinkToSource = { _, _ -> })
+                }
+            }
+            onNodeWithText("Outside the library", substring = true).performScrollTo().performClick()
+            onNodeWithText("Collector").performClick()
+            onAllNodesWithText("This backup contains no pages", substring = true).assertCountEquals(0)
+            onNodeWithText(linkedHeader).assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun aTitleFromABackupWithNoLinkSaysItIsNotConnected() {
+        val library = outsideOf(outsideLibrary(), follows = null)
+        runComposeUiTest {
+            setContent { RenkanTheme(darkTheme = false) { LibraryScreen(library) } }
+            onNodeWithText("Outside the library", substring = true).performScrollTo().performClick()
+            onNodeWithText("Collector").performClick()
+            onNodeWithText("Not connected · This backup contains no pages.").assertIsDisplayed()
+            onAllNodesWithText(linkedHeader).assertCountEquals(0)
+        }
+    }
+
+    @Test
+    fun aLinkIsOfferedOutsideWhenTheCollectionFollowsAReadySource() {
+        val source = SourceInstanceId("source")
+        val library = outsideOf(outsideLibrary(), follows = source)
+        runComposeUiTest {
+            setContent {
+                RenkanTheme(darkTheme = false) {
+                    LibraryScreen(library, sources = mapOf(source to SourceStanding.Ready), onLinkToSource = { _, _ -> })
+                }
+            }
+            onNodeWithText("Outside the library", substring = true).performScrollTo().performClick()
+            onNodeWithText("Collector").performClick()
+            onNodeWithText("Link to its source").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun aLinkIsOfferedOutsideWhenTheCollectionFollowsNoSourceYet() {
+        val source = SourceInstanceId("source")
+        val library = outsideOf(outsideLibrary(), follows = null)
+        runComposeUiTest {
+            setContent {
+                RenkanTheme(darkTheme = false) {
+                    LibraryScreen(library, sources = mapOf(source to SourceStanding.Ready), onLinkToSource = { _, _ -> })
+                }
+            }
+            onNodeWithText("Outside the library", substring = true).performScrollTo().performClick()
+            onNodeWithText("Collector").performClick()
+            // The person picks the collection's first source, so the entry waits for one that can be asked.
+            onNodeWithText("Link to its source").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun anAlreadyLinkedTitleOutsideOffersNoLink() {
+        val source = SourceInstanceId("source")
+        val library = outsideOf(outsideLibrary(), follows = source, linked = true)
+        runComposeUiTest {
+            setContent {
+                RenkanTheme(darkTheme = false) {
+                    LibraryScreen(library, sources = mapOf(source to SourceStanding.Ready), onLinkToSource = { _, _ -> })
+                }
+            }
+            onNodeWithText("Outside the library", substring = true).performScrollTo().performClick()
+            onNodeWithText("Collector").performClick()
+            onAllNodesWithText("Link to its source").assertCountEquals(0)
         }
     }
 
