@@ -10,6 +10,7 @@ import app.renkan.backup.RenkanCopy
 import app.renkan.backup.ReviewedMerge
 import app.renkan.backup.copyTextBytes
 import app.renkan.backup.validateRows
+import app.renkan.library.Agreement
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
@@ -248,6 +249,23 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
     internal suspend fun backupSnapshot(limits: SnapshotLimits, selection: BackupSelection = BackupSelection()): List<BackupRow> {
         val context = currentCoroutineContext()
         return read { connection.backupRows(limits, selection) { context.ensureActive() } }
+    }
+
+    internal suspend fun reviewReconnection(
+        edition: EditionId,
+        ticket: SourceTicket,
+        listing: RemoteEditionListing,
+        keys: Map<ChapterId, String>,
+        agreement: Agreement,
+        hiddenCategory: CategoryId? = null,
+        sites: Set<SiteOrigin> = emptySet(),
+    ): ReviewedReconnection = transaction("BEGIN DEFERRED", ::SqlLibraryReader) { reader ->
+        ReviewedReconnection.review(connection, reader.remote, edition, ticket, listing, keys, agreement, hiddenCategory, sites)
+    }
+
+    internal suspend fun confirmReconnection(review: ReviewedReconnection) {
+        val context = currentCoroutineContext()
+        transaction("BEGIN IMMEDIATE", ::SqlLibraryWriter) { review.confirm(connection, it.remote) { context.ensureActive() } }
     }
 
     /** After an uncertain commit, query only the receipt. A null result means this attempt has no receipt. */

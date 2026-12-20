@@ -2,15 +2,24 @@ package app.renkan.source
 
 import app.renkan.activation.ActiveCode
 import app.renkan.activation.ActivePackages
+import app.renkan.activation.Sha256
+import app.renkan.backup.RenkanCopy
+import app.renkan.backup.manual
+import app.renkan.library.Agreement
 import app.renkan.library.index.ByteArraySink
 import app.renkan.library.index.ChapterChangedException
 import app.renkan.library.index.ChapterPages
 import app.renkan.library.index.PageSink
 import app.renkan.library.index.TestImages
 import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.ManifestRevision
+import app.renkan.library.storage.RecoveryAttempt
+import app.renkan.library.storage.RecoveryResult
 import app.renkan.library.storage.RemoteAddOutcome
+import app.renkan.library.storage.SnapshotLimits
+import app.renkan.library.storage.SourceLinkFixture
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
@@ -93,6 +102,46 @@ class SourceGatewayTest {
 
     private suspend fun assertProblem(problem: SourceProblem, block: suspend () -> Unit) =
         assertEquals(problem, assertFailsWith<SourceFailure> { block() }.problem)
+
+    @Test
+    fun aRecoveredChapterUsesOnlyTheConfirmedListingAndAccount() = gatewayTest {
+        val source = source()
+        val old = "$path-old"
+        val previous = SourceLinkFixture.addSources(old).first()
+        val limits = SnapshotLimits(100, 10_000)
+        val (edition, rows) = withLibrary(old) { original ->
+            val edition = original.write { writer ->
+                val prior = SourceLinkFixture.listing(listOf("old-key"), title = title.title)
+                writer.remote.addEdition(writer.remote.sourceTicket(previous), prior, ImportFixture.at).editionId
+            }
+            edition to original.backupSnapshot(limits)
+        }
+        val attempt = RecoveryAttempt("recover", Sha256("a".repeat(64)))
+        assertEquals(RecoveryResult.Applied, db.recover(attempt, RenkanCopy(manual, rows), limits, ImportFixture.at))
+        val chapter = db.read { it.chapters(edition).single().id }
+        assertTrue(runner.started.isEmpty())
+        val found = gateway.chapters(source, title)
+        val chosen = mapOf(chapter to "/b/2")
+        val stale = gateway.reviewReconnection(found, edition, chosen, Agreement())
+        gateway.changeSecret(source, "another")
+        assertProblem(SourceProblem.Unavailable) { stale.confirm() }
+        assertNull(db.read { it.remote.remoteEdition(edition) })
+        val current = gateway.chapters(source, title)
+        val cancelled = gateway.reviewReconnection(current, edition, chosen, Agreement())
+        cancelled.cancel()
+        assertProblem(SourceProblem.Unavailable) { cancelled.confirm() }
+        assertNull(db.read { it.remote.remoteEdition(edition) })
+        gateway.reviewReconnection(current, edition, chosen, Agreement()).confirm()
+        assertEquals(chapter, gateway.keepForReading(current, "/b/2"))
+        assertEquals(edition, db.read { it.remote.remoteEditionOf(chapter) })
+        assertEquals(listOf(chapter), db.read { it.chapters(edition).map { chapter -> chapter.id } })
+        assertEquals(0, listings.get())
+        val asked = CompletableDeferred<ListedChapter>()
+        val pages = server.pages
+        server.pages = { asked.complete(it); pages(it) }
+        gateway.open(chapter, replacing = null).close()
+        assertEquals(ListedChapter("/b/2", "", 2.5f, listOf("Group, Inc", "Other")), asked.await())
+    }
 
     @Test
     fun sourceIsAskedWithoutItsKeyAndTheAnswerIsNotStored() = gatewayTest {

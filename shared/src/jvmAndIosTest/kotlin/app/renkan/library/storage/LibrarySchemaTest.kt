@@ -17,7 +17,7 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(16, connection.long("PRAGMA user_version"))
+            assertEquals(17, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf(
@@ -29,7 +29,7 @@ class LibrarySchemaTest {
                     "edition", "edition_category", "extension_probe", "extension_version", "import_collection", "import_commit", "import_receipt",
                     "import_receipt_count", "import_receipt_group", "imported_category", "imported_chapter", "imported_edition", "imported_edition_category",
                     "imported_edition_text", "imported_saved_search", "imported_source", "local_file_binding",
-                    "manifest_revision", "page", "reading_history", "reading_progress", "recovery_receipt", "remote_chapter", "remote_chapter_group", "remote_edition", "repository_approved_origin",
+                    "manifest_revision", "page", "reading_history", "reading_progress", "reconnected_edition", "recovery_receipt", "remote_chapter", "remote_chapter_group", "remote_edition", "repository_approved_origin",
                     "saved_search", "saved_search_filter", "saved_search_filter_step", "series", "source_instance", "source_origin", "source_repository",
                 ),
                 connection.texts("SELECT name FROM pragma_table_list WHERE schema = 'main' AND strict = 1 ORDER BY name"),
@@ -382,6 +382,7 @@ class LibrarySchemaTest {
             source("i9", sourceId = smallest, repository = "NULL"),
             edition("e1", series = "/one"),
             edition("e2", series = "/one", key = "'color'", added = 0),
+            "INSERT INTO reconnected_edition VALUES ('e1', 9), ('e2', 9)",
             chapter("c1", key = "/1", position = 0),
             chapter("c2", key = "/2", position = 0, listed = 0),
             chapter("c3", key = "/3", position = 0, listed = 0),
@@ -395,6 +396,9 @@ class LibrarySchemaTest {
             site(origin = "https://manga.example"), site("i2", "https://manga.example"), site(origin = "https://manga.example:8443"), site(origin = "http://127.0.0.1:8080"),
         )
         val invalidRows = mapOf(
+            "second origin for the same edition" to "INSERT INTO reconnected_edition VALUES ('e1', 10)",
+            "reconnected edition without remote keys" to "INSERT INTO reconnected_edition VALUES ('e3', 9)",
+            "missing origin" to "UPDATE reconnected_edition SET origin = NULL",
             "second source with one configuration" to source(sourceId = smallest),
             "second source with one server" to source(sourceId = smallest, server = "'http://library.example/a'"),
             "source without a package" to source(packageName = ""),
@@ -693,16 +697,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 17")
+        rawExecute(path, "PRAGMA user_version = 18")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 17. This build supports version 16.", failure.message)
+        assertEquals("The library uses schema version 18. This build supports version 17.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(17, connection.long("PRAGMA user_version"))
+            assertEquals(18, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 16")
+        rawExecute(path, "PRAGMA user_version = 17")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 
