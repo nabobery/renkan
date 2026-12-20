@@ -141,6 +141,19 @@ class RenkanFolderTest {
     }
 
     @Test
+    fun identitySurvivesAHardLinkButChangesForACopyWithTheSameAttributes() = libraryTest { path ->
+        val folder = Path.of(path).parent
+        val original = Files.writeString(folder.resolve("original"), "same bytes")
+        val alias = Files.createLink(folder.resolve("alias"), original)
+        val copy = Files.copy(original, folder.resolve("copy"), java.nio.file.StandardCopyOption.COPY_ATTRIBUTES)
+        val identity = requireNotNull(DesktopDestination(folder).identity(original))
+        Files.delete(original)
+        val reopened = DesktopDestination(folder)
+        assertEquals(identity, reopened.identity(alias))
+        assertTrue(identity != requireNotNull(reopened.identity(copy)))
+    }
+
+    @Test
     fun sameByteReplacementDuringPublicationCannotBecomeOwned() = libraryTest { path ->
         val state = Path.of(path)
         val folder = Files.createDirectory(state.resolveSibling("copies"))

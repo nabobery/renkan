@@ -123,7 +123,8 @@ internal open class DesktopDestination(val folder: Path) {
     fun identity(path: Path): String? {
         val attributes = Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
         if (!attributes.isRegularFile) throw IOException("Not a regular file")
-        return attributes.fileKey()?.let { "$it/${attributes.creationTime()}" }
+        val key = attributes.fileKey() ?: return windowsFileKey(path)
+        return "$key/${attributes.creationTime()}"
     }
 
     fun matches(path: Path, expected: String, size: Long): Boolean {
