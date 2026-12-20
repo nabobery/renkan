@@ -30,9 +30,17 @@ Write effective membership as favorite. Renkan's star is unrelated. Preserve add
 
 * **Android destination.** Keep Android publication off. A single-document picker can return an existing document after an overwrite prompt. Only consider a temporary tree grant with app-initiated creation. Require a complete, error-free child listing, a fresh document ID, an empty document and verified read-back. A listing can be stale. Test duplicate names, concurrent creation, revoked grants and interrupted writes with device providers before allowing them. An uncertain create or write must be reported without retrying or deleting the destination.
 * **Capacity.** Set no default. Measure the projection, time blocking other saves, retained records, compressed staging space, verification decode and simultaneous backup work together. Measure desktop and small-heap Android runs. Restore and merge measurements do not establish export limits. Komikku and TachiyomiSY read whole documents and need separate recipient ceilings based on inflated bytes and record counts. No legacy output is enabled here.
-* **Komikku dates.** Keep Komikku publication off. The recipient overwrote a newer add date on the emulator. Omitting the field also lost the date. A warning alone cannot preserve the recipient’s data. Enabling Komikku needs a decision on whether to support only restores into an empty library or accept the risk of overwriting dates.
+* **Komikku.** Support only a move into a fresh Komikku library. Keep publication off until the [remaining emulator checks](#remaining-emulator-checks) pass and the other publication requirements are met. The export screen must say “Use this file only with a fresh Komikku library. Restoring it can overwrite dates, move your reading position backwards and replace category assignments. Even if your favorites are empty, Komikku can still match titles outside your favorites.” Renkan cannot check the destination.
 
 Publication also needs confirmation bound to the exact reviewed snapshot, counts and choices. Recheck visibility, listing version and pending edits after the picker and before the first irreversible operation. A desktop link needs a short dedicated claim. A provider call must not hold the listing lock. Closing must account for an in-flight write. Report interrupted publication without exposing private names or paths.
+
+### Komikku dates and reading position
+
+Komikku 1.14.2 [matches a title by URL and source and compares versions](https://github.com/komikku-app/komikku/blob/8a67013a8a2100647a35437b100e9b0b6dd21bac/app/src/main/java/eu/kanade/tachiyomi/data/backup/restore/restorers/MangaRestorer.kt#L126-L159). If the backup version (field 109) is higher, Komikku keeps the local add date. Otherwise it takes the backup date. Renkan omits field 109, so [its default of zero](https://github.com/komikku-app/komikku/blob/8a67013a8a2100647a35437b100e9b0b6dd21bac/app/src/main/java/eu/kanade/tachiyomi/data/backup/models/BackupManga.kt#L28-L45) selects the backup date even on a tie. An absent add date (field 13) becomes zero. [The database update](https://github.com/komikku-app/komikku/blob/8a67013a8a2100647a35437b100e9b0b6dd21bac/data/src/main/sqldelight/tachiyomi/data/mangas.sq#L227-L238) writes that zero and clears any previous date. Never invent a higher version to preserve the date. That would give the incoming metadata, flags and notes precedence and misrepresent the sync version.
+
+During an ordinary restore, [a nonzero incoming `lastPageRead`](https://github.com/komikku-app/komikku/blob/8a67013a8a2100647a35437b100e9b0b6dd21bac/app/src/main/java/eu/kanade/tachiyomi/data/backup/restore/restorers/MangaRestorer.kt#L231-L262) replaces even a higher local page, unless the local chapter is read and the incoming chapter is unread. [A nonempty set of resolved categories](https://github.com/komikku-app/komikku/blob/8a67013a8a2100647a35437b100e9b0b6dd21bac/app/src/main/java/eu/kanade/tachiyomi/data/backup/restore/restorers/MangaRestorer.kt#L404-L424) replaces the title’s existing assignments.
+
+Mihon 0.21.3 keeps [the earliest positive favorite date](https://github.com/mihonapp/mihon/blob/feadad5e1e2bf638be6e2ca317d11657b09d4596/data/src/main/java/tachiyomi/data/backup/RestoreRepositoryImpl.kt#L65-L75) and [the higher page](https://github.com/mihonapp/mihon/blob/feadad5e1e2bf638be6e2ca317d11657b09d4596/data/src/main/java/tachiyomi/data/backup/RestoreRepositoryImpl.kt#L158-L174). For favorites, [field 107 in seconds](https://github.com/mihonapp/mihon/blob/feadad5e1e2bf638be6e2ca317d11657b09d4596/app/src/main/java/eu/kanade/tachiyomi/data/backup/models/BackupManga.kt#L64-L72) supplies the date when field 13 is absent or zero. Mihon export stays unchanged.
 
 ## Recipient checks
 
@@ -41,6 +49,18 @@ On 20 December 2026, a fresh offline Android 16 arm64 emulator ran Mihon 0.21.3 
 Both apps kept source ID 42, the series and chapter keys, favorite membership, add date 1700000000000, chapter and viewer flags 4 and 2, bookmark and last page 9. Both changed the category order from 1 to 0 and kept the assignment to “Sample shelf”. Mihon kept the uninstalled source's label. Komikku left it out.
 
 In the same Komikku library, restoring the newer file a second time still yielded one saved search with filters `[]`. Restoring the older sample next replaced the date with 1500000000000. Restoring the absent-date sample next left field 13 absent on re-export, which decodes as zero. All four re-exports contained one saved search. This exercise used one title, one chapter and no installed extension. It says nothing about large restores or the safety of writing to a chosen folder.
+
+### Remaining emulator checks
+
+These cases are pending. The expected results come from the recipient code. Use isolated test libraries and the same source, title and chapter keys within each case. After **each** restore, create a backup in the recipient and inspect its fields before continuing.
+
+| App | Restore sequence | Expected result |
+| --- | --- | --- |
+| Mihon | Restore the newer, older and absent-date samples in order, all without field 107. | Field 13 goes from 1700000000000 to 1500000000000 and stays at 1500000000000. |
+| Mihon | Restore the newer sample, then a favorite with no field 13 and field 107 set to 1400000000 seconds. | The add date becomes 1400000000000 milliseconds. |
+| Komikku | Restore an unread chapter at page 9, then the same unread chapter at page 3. | `lastPageRead` drops to 3. |
+| Komikku | Restore a non-favorite with a bookmarked chapter, then a favorite with the same keys, a different add date and no bookmark. | The matching title becomes a favorite, takes the incoming date and keeps the original bookmark. The bookmark distinguishes a merge from a new insert. |
+| Komikku | Restore a title assigned to “Sample shelf”, then assign it only to “Other shelf” in a second backup. Restore categories both times. | Only “Other shelf” remains assigned. Check names because orders can change. |
 
 ## Desktop measurement
 
