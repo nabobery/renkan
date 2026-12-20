@@ -67,9 +67,10 @@ internal object SourceLinkFixture {
      */
     fun chapter(
         chapterKey: String,
+        translation: String? = null,
         reading: ImportedReadingFacts? = null,
         history: ImportedHistoryFacts? = null,
-    ) = ImportFixture.chapter(chapterKey, reading = reading, history = history)
+    ) = ImportFixture.chapter(chapterKey, translation = translation, reading = reading, history = history)
 
     /** What an import of [titles] stores, counted as the writer counts it. */
     fun counts(titles: List<TitleRestore>, categories: List<ImportedCategoryFacts> = emptyList()): ImportCounts {
