@@ -312,7 +312,17 @@ The emulator rows are emulator results. A phone needs its own row before any And
 
 ## Still needed from a physical device
 
+No phone results or native reserve have been established. The [normal-heap test build](../../tools/capacity/README.md#normal-heap-android-runs)
+can collect the restore and merge timings, both budget shares, peak merge reservation, native heap
+and process PSS. Record the device model, Android version, regular memory class, build revision,
+test conditions, outcomes and failed attempts alongside each set of results.
+
+Native heap and PSS overlap. Neither isolates the bundled SQLite page cache. Collect cache usage
+from the library's own SQLite connections during the write and listing before choosing a reserve.
+Keep the native gate undefined until the measurements support a tested boundary.
+
 - Real memory classes, including a low-memory phone below 192 MiB, measured without the unused-allocation stand-in.
+- The preview and merge shares and the peak merge reservation on each device.
 - Native memory and PSS on real hardware, including SQLite's page cache, and a native budget so that the native headroom gate can be judged.
 - Write, competing-wait and listing times on phone storage. The emulator writes through the host's SSD.
 - A cold launch of a release-like build of the app, not only reopening the library in the test process.

@@ -6,7 +6,7 @@
     <!-- The servers these tests talk to are on the device itself. -->
     <application
         android:name="app.renkan.source.SignInTestApplication"
-        android:largeHeap="true"
+        android:largeHeap="${testLargeHeap}"
         android:usesCleartextTraffic="true">
         <activity
             android:name="app.renkan.source.SignInActivity"

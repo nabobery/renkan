@@ -1,6 +1,8 @@
 package app.renkan.capacity
 
 import android.app.ActivityManager
+import android.content.pm.ApplicationInfo
+import android.os.Build
 import android.os.Bundle
 import android.util.Log
 import androidx.test.platform.app.InstrumentationRegistry
@@ -8,11 +10,11 @@ import java.io.File
 import kotlin.test.Test
 import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
+import org.json.JSONObject
 
 /**
  * Runs one capacity scenario on this device, one to a process, and writes what it measured. It does nothing
- * unless `renkan.capacity` names the scenario, so that an ordinary run measures nothing. The arguments are
- * the ones `tools/capacity/run-emulator.sh` passes.
+ * unless `renkan.capacity` names the scenario. See tools/capacity/README.md for the two heap modes.
  */
 class CapacityDeviceTest {
 
@@ -27,8 +29,21 @@ class CapacityDeviceTest {
         val scenario = Scenario.entries.first { it.name.equals(parts[0], ignoreCase = true) }
         val shape = Shape.entries.first { it.name.equals(parts[1], ignoreCase = true) }
         val chapters = parts[2].toInt()
-        val heapMiB = arguments.getString(ARG_HEAP)?.toLong()
-            ?: context.getSystemService(ActivityManager::class.java).memoryClass.toLong()
+        val batch = arguments.getString(ARG_BATCH)
+        val regularMiB = context.getSystemService(ActivityManager::class.java).memoryClass.toLong()
+        val heapMiB = if (context.packageName == "app.renkan.shared.capacity") {
+            require(!batch.isNullOrBlank()) { "Name this run's batch with renkan.capacityBatch" }
+            require(!arguments.containsKey(ARG_HEAP)) { "The normal-heap APK takes no heap override" }
+            check(context.applicationInfo.flags and ApplicationInfo.FLAG_LARGE_HEAP == 0)
+            val maximum = Runtime.getRuntime().maxMemory()
+            check(maximum == regularMiB * MIB_BYTES) {
+                "Runtime maximum $maximum bytes differs from the regular memory class of $regularMiB MiB"
+            }
+            regularMiB
+        } else {
+            require(batch == null) { "A capacity batch needs the normal-heap APK" }
+            arguments.getString(ARG_HEAP)?.toLong() ?: regularMiB
+        }
         val run = arguments.getString(ARG_RUN)?.toInt() ?: 1
         val seed = arguments.getString(ARG_SEED)?.toLong() ?: SEED
         val keep = arguments.getString(ARG_KEEP).toBoolean()
@@ -62,7 +77,11 @@ class CapacityDeviceTest {
             work.deleteRecursively()
             if (!keep) root.deleteRecursively()
         }
-        val path = write(result.toJsonLine())
+        val line = result.toJsonLine()
+        val path = if (batch == null) write(line) else {
+            val device = JSONObject().put("model", Build.MODEL).put("api", Build.VERSION.SDK_INT).put("batch", batch)
+            write(JSONObject(line).put("normalHeap", device).toString())
+        }
         Log.i(TAG, "the result of $entry run $run at $heapMiB MiB is at ${path.absolutePath}")
         instrumentation.sendStatus(STATUS_RESULT, Bundle().apply { putString(STATUS_PATH, path.absolutePath) })
         assertTrue(result.passed, "${result.scenario} did not pass: ${result.reason}; checks ${result.checks}")
@@ -88,6 +107,7 @@ class CapacityDeviceTest {
         const val STATUS_PATH = "capacityResult"
 
         const val ARG_ENTRY = "renkan.capacity"
+        const val ARG_BATCH = "renkan.capacityBatch"
         const val ARG_RUN = "renkan.capacityRun"
         const val ARG_HEAP = "renkan.capacityHeap"
         const val ARG_SEED = "renkan.capacitySeed"

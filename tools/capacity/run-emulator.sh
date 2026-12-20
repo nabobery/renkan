@@ -1,6 +1,6 @@
 #!/bin/sh
-# Measures the capacity scenarios on an Android emulator, or on a device that is already attached, one
-# instrumentation process a run, and keeps what each run measured. It builds nothing: run
+# Measures the capacity scenarios on an Android emulator, one instrumentation process per run.
+# It builds nothing. Run
 #   ./gradlew :shared:assembleAndroidDeviceTest
 # first. Each environment variable below is optional.
 #
@@ -40,6 +40,14 @@ die() {
 
 [ -x "$ADB" ] || die "No adb at $ADB. Set ANDROID_HOME to the Android SDK."
 [ -f "$APK" ] || die "No test APK at $APK. Run ./gradlew :shared:assembleAndroidDeviceTest first."
+AAPT=
+for aapt in "$SDK"/build-tools/*/aapt; do
+    if [ -x "$aapt" ]; then AAPT="$aapt"; fi
+done
+[ -n "$AAPT" ] || die "No aapt in Android SDK build-tools."
+badging=$("$AAPT" dump badging "$APK") || die "aapt could not inspect $APK."
+package=$(printf '%s\n' "$badging" | sed -n "s/^package: name='\([^']*\)'.*/\1/p")
+[ "$package" = "$PACKAGE" ] || die "Expected $PACKAGE. Rebuild without renkan.capacityNormalHeap."
 
 # Every entry of the matrix, which both scripts read: one scenario:Shape:chapters per line, # comments.
 matrix_entries() {
@@ -49,13 +57,20 @@ matrix_entries() {
 
 ENTRIES=${ENTRIES:-$(matrix_entries)}
 
-attached() {
-    "$ADB" devices | grep -qw device
+select_emulator() {
+    serials=$("$ADB" devices | awk '$1 ~ /^emulator-[0-9]+$/ && $2 == "device" {print $1}')
+    if [ -n "${ANDROID_SERIAL:-}" ]; then
+        printf '%s\n' "$serials" | grep -Fxq -- "$ANDROID_SERIAL" || die "ANDROID_SERIAL must name an attached emulator."
+        return 0
+    fi
+    [ -n "$serials" ] || return 1
+    [ "$(printf '%s\n' "$serials" | wc -l)" -eq 1 ] || die "More than one emulator is attached."
+    export ANDROID_SERIAL="$serials"
 }
 
 # Waits for a device to answer, and gives up after two minutes rather than waiting on one that never comes.
 wait_for_device() {
-    "$ADB" wait-for-device >/dev/null 2>&1 &
+    "$ADB" -e wait-for-device >/dev/null 2>&1 &
     waiter=$!
     waited=0
     while kill -0 "$waiter" 2>/dev/null; do
@@ -74,6 +89,7 @@ boot() {
     "$EMULATOR" -avd "$AVD" -no-window -no-snapshot -no-boot-anim -gpu swiftshader_indirect \
         >"$OUT/emulator.log" 2>&1 &
     wait_for_device
+    select_emulator || die "No emulator is attached."
     waited=0
     while [ "$("$ADB" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r')" != "1" ]; do
         [ "$waited" -lt 600 ] || die "The emulator did not boot in ten minutes. See $OUT/emulator.log."
@@ -104,8 +120,8 @@ report_device() {
     printf 'Wrote %s\n' "$OUT/device.txt"
 }
 
-if ! attached; then
-    [ -x "$EMULATOR" ] || die "No device is attached and no emulator is at $EMULATOR."
+if ! select_emulator; then
+    [ -x "$EMULATOR" ] || die "No emulator is attached and no emulator is at $EMULATOR."
     boot
 fi
 report_device
@@ -382,4 +398,4 @@ done
 
 printf 'Wrote %s\n' "$RESULTS"
 printf 'Summarise it with: python3 %s %s\n' "$root/tools/capacity/summarize.py" "$RESULTS"
-printf 'The emulator is left running. Stop it with: %s emu kill\n' "$ADB"
+printf 'The emulator is left running. Stop it with: %s -s %s emu kill\n' "$ADB" "$ANDROID_SERIAL"
