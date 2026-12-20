@@ -2,7 +2,6 @@ package app.renkan.backup
 
 import app.renkan.activation.Sha256
 import app.renkan.library.storage.BackupRow
-import app.renkan.library.storage.BackupSelection
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.RecoveryAttempt
 import app.renkan.library.storage.RecoveryResult
@@ -25,9 +24,6 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-internal enum class CopyResult { NotDue, Saved, CleanupIncomplete, Interrupted, KeyUnavailable, CapacityUnavailable, TooLarge, Full, LostAccess, Invalid, Failed }
-
-private const val DAY = 86_400_000L
 private val writers = Any()
 
 /** [state] is a private, per-destination directory outside the folder containing the copies. */
@@ -42,41 +38,15 @@ internal class DesktopBackups(private val state: Path, private val destination: 
         enable(nextDue, DailyOptions(retention, encrypted = secret != null), secret?.identifier())
 
     fun enable(nextDue: Long, options: DailyOptions, keyId: String?): Uuid {
-        require(options.encrypted == (keyId != null))
         return locked {
             check(getProperty("schedule") == null)
-            val id = Uuid.random()
-            setProperty("schedule", id.toString())
-            setProperty("encrypted", options.encrypted.toString())
-            if (keyId != null) setProperty("secretId", keyId)
-            setProperty("notes", options.selection.notes.toString())
-            setProperty("searches", options.selection.searches.toString())
-            setProperty("next", nextDue.toString())
-            setProperty("keep", options.retention.toString())
-            setProperty("number", "0")
+            val id = startSchedule(nextDue, options, keyId)
             save()
             id
         }
     }
 
     fun status(): DailyStatus? = locked { statusOfSchedule() }
-
-    private val Properties.unfinished get() = containsKey("attempt") || containsKey("pruning")
-
-    private fun Properties.statusOfSchedule(): DailyStatus? {
-        val id = getProperty("schedule") ?: return null
-        return DailyStatus(
-            Uuid.parse(id),
-            getProperty("keep")?.toIntOrNull()?.takeIf { it >= 2 },
-            getProperty("encrypted").toBooleanStrict(),
-            BackupSelection(getProperty("notes", "false").toBooleanStrict(), getProperty("searches", "false").toBooleanStrict()),
-            getProperty("next").toLong(),
-            getProperty("success")?.toLong(),
-            getProperty("result")?.let(CopyResult::valueOf) ?: CopyResult.NotDue,
-            unfinished,
-            getProperty("secretId"),
-        )
-    }
 
     fun report(expected: DailyStatus, result: CopyResult) = reportFailures {
         locked {
@@ -168,7 +138,7 @@ internal class DesktopBackups(private val state: Path, private val destination: 
                 } catch (failure: Exception) {
                     return@locked finish(resultOf(failure))
                 }
-                val next = Math.addExact(now, DAY - Math.floorMod(Math.subtractExact(now, due), DAY))
+                val next = nextDaily(now, due)
                 val number = Math.incrementExact(getProperty("number").toLong())
                 setProperty("next", next.toString())
                 setProperty("number", number.toString())

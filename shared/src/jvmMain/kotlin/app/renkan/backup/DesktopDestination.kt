@@ -1,5 +1,6 @@
 package app.renkan.backup
 
+import app.renkan.library.access.syncDirectoryIfSupported
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -21,7 +22,6 @@ import kotlinx.coroutines.CancellationException
 
 internal class FailedPublication(val identity: String, val failure: Exception) : IOException(failure)
 internal enum class CleanupResult { Complete, Replaced, Retry }
-internal enum class CopyProblem { Damaged, Unsupported, Unreadable, Locked }
 internal class NonRegularCopy : IOException("Not a regular file")
 internal class CheckedCopy(val path: Path, val header: CopyHeader, val digest: String, val identity: String?)
 internal class CopyScan(val scheduled: Map<Uuid, List<CheckedCopy>>, val manual: List<CheckedCopy>, val problems: Map<Path, CopyProblem>)
@@ -79,14 +79,7 @@ internal open class DesktopDestination(val folder: Path) {
         FileChannel.open(path, WRITE, NOFOLLOW_LINKS).use { it.force(true) }
     }
 
-    open fun syncDirectory(directory: Path = folder) {
-        if (System.getProperty("os.name").startsWith("Windows")) return
-        try {
-            FileChannel.open(directory).use { it.force(true) }
-        } catch (_: UnsupportedOperationException) {
-            // The provider has no directory channel.
-        }
-    }
+    open fun syncDirectory(directory: Path = folder) = directory.syncDirectoryIfSupported()
 
     open fun remove(checked: CheckedCopy, cleanup: Uuid): Boolean =
         checked.identity != null && removeOwned(checked.path, checked.identity, cleanup) == CleanupResult.Complete
@@ -271,13 +264,7 @@ internal open class DesktopDestination(val folder: Path) {
                     val run = checked.header.run
                     if (run == null) manual.add(checked) else groups.getOrPut(run.schedule) { mutableListOf() }.add(checked)
                 } catch (failure: Exception) {
-                    problems[path] = when (failure) {
-                        is InvalidCopy -> CopyProblem.Damaged
-                        is UnsupportedCopyVersion -> CopyProblem.Unsupported
-                        is SecretRequired, is CopyAuthenticationFailed -> CopyProblem.Locked
-                        is IOException, is SecurityException, is CopyTooLarge -> CopyProblem.Unreadable
-                        else -> throw failure
-                    }
+                    problems[path] = copyProblem(failure)
                 }
             }
         }

@@ -29,7 +29,7 @@ import kotlinx.coroutines.withTimeout
 class DesktopScheduleTest {
     private val day = 86_400_000L
     private val limits = CopyLimits(100_000, 10_000, SnapshotLimits(500, 50_000))
-    private val capacity = DesktopCopyCapacity(limits, heapBytes = 1024, recoveryBytes = 200_000, maxFiles = 10)
+    private val capacity = CopyCapacity(limits, heapBytes = 1024, recoveryBytes = 200_000, maxFiles = 10)
 
     @Test
     fun theWriteAllowanceIncludesBothStagingAndAnEncryptedFinalCopy() {
@@ -240,7 +240,7 @@ class DesktopScheduleTest {
         val memory = ResourceBudget(1024)
         val state = Path.of("$path-state")
         fun open(rows: Int) = DesktopSchedule(
-            state, folder, memory, DesktopCopyCapacity(limits.copy(snapshot = SnapshotLimits(rows, 50_000)), 1024, 200_000, 1), { 0L },
+            state, folder, memory, CopyCapacity(limits.copy(snapshot = SnapshotLimits(rows, 50_000)), 1024, 200_000, 1), { 0L },
         )
         val id = open(1).confirm(DailyOptions(2), 0, true)
         withLibrary(path) { db ->
