@@ -4,7 +4,6 @@ import com.sun.jna.Native
 import com.sun.jna.Pointer
 import com.sun.jna.WString
 import com.sun.jna.win32.StdCallLibrary
-import java.io.IOException
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.file.FileSystems
@@ -72,7 +71,7 @@ private fun fileIdInfo(path: Path): String? {
 internal fun windowsIdentity(id: ByteArray, basic: ByteArray): String? {
     val info = ByteBuffer.wrap(basic).order(ByteOrder.LITTLE_ENDIAN)
     val excluded = FILE_ATTRIBUTE_DIRECTORY or FILE_ATTRIBUTE_DEVICE or FILE_ATTRIBUTE_REPARSE_POINT
-    if (info.getInt(ATTRIBUTES_OFFSET) and excluded != 0) throw IOException("Not a regular file")
+    if (info.getInt(ATTRIBUTES_OFFSET) and excluded != 0) throw NonRegularCopy()
     if ((VOLUME_BYTES until id.size).all { id[it] == 0.toByte() }) return null
     return "win/" + id.toHexString() + "/" + info.getLong(0)
 }

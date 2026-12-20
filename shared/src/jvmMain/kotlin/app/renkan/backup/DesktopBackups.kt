@@ -67,6 +67,7 @@ internal class DesktopBackups(private val state: Path, private val destination: 
     fun abandonInterruptedAttempt() = reportFailures {
         locked {
             check(containsKey("attempt"))
+            discardStaging(Uuid.parse(getProperty("attempt")))
             finish(CopyResult.Interrupted)
         }
     }
@@ -101,7 +102,10 @@ internal class DesktopBackups(private val state: Path, private val destination: 
             if (run != null) setProperty("run", run.number.toString())
             save()
             val checked = try {
-                destination.write(files, RenkanCopy(header, snapshot()), protection) {
+                destination.write(files, RenkanCopy(header, snapshot()), protection, staged = { key ->
+                    setProperty("stagingIdentity", key)
+                    save()
+                }) {
                     setProperty("expected", it.digest)
                     if (it.path != destination.path(header.id)) setProperty("size", Files.size(it.path).toString())
                     remove("identity")
@@ -117,10 +121,15 @@ internal class DesktopBackups(private val state: Path, private val destination: 
         }
     }
 
+    private fun Properties.discardStaging(id: Uuid) {
+        getProperty("stagingIdentity")?.let { destination.discardStaging(id, it) }
+    }
+
     private fun Properties.recover(secret: RecoverySecret?): CopyResult {
         val attempt = getProperty("attempt")
         if (attempt != null) {
             val id = Uuid.parse(attempt)
+            discardStaging(id)
             val expected = getProperty("expected") ?: return finish(CopyResult.Interrupted)
             val size = getProperty("size")?.toLongOrNull()?.takeIf { it > 0 } ?: return finish(CopyResult.Interrupted)
             val identity = getProperty("identity") ?: return finish(CopyResult.Interrupted)
@@ -133,13 +142,16 @@ internal class DesktopBackups(private val state: Path, private val destination: 
                     if (!destination.matches(path, expected, size)) return finish(CopyResult.Interrupted)
                     return CopyResult.KeyUnavailable
                 }
-                if (failure !is InvalidCopy && failure !is NoSuchFileException && failure !is UnsupportedCopyVersion) throw failure
-                null
+                when (failure) {
+                    is InvalidCopy, is CopyTooLarge, is NoSuchFileException, is NonRegularCopy, is UnsupportedCopyVersion -> null
+                    else -> throw failure
+                }
             }
             val run = getProperty("run")?.let { ScheduledRun(Uuid.parse(getProperty("schedule")), it.toLong()) }
             if (copy != null && copy.digest == expected && copy.header == CopyHeader(id, getProperty("time").toLong(), run) &&
                 copy.identity == identity
             ) {
+                destination.syncDirectory()
                 success(copy, interrupted = true)
                 return CopyResult.Interrupted
             }
@@ -169,7 +181,7 @@ internal class DesktopBackups(private val state: Path, private val destination: 
     }
 
     private fun Properties.finish(result: CopyResult, pruning: Boolean = false): CopyResult {
-        for (key in listOf("attempt", "time", "run", "expected", "identity", "size", "deleting")) remove(key)
+        for (key in listOf("attempt", "time", "run", "expected", "identity", "stagingIdentity", "size", "deleting")) remove(key)
         if (pruning) setProperty("pruning", "true") else remove("pruning")
         setProperty("result", result.name)
         save()

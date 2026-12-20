@@ -15,11 +15,91 @@ import java.nio.file.Path
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
 
 private val smallLimits = CopyLimits(4096, 500, SnapshotLimits(10, 1024))
 private const val NEXT = 86_400_000L
 
 class RenkanProcessTest {
+    private fun staging(folder: Path) = Files.newDirectoryStream(folder, "*.partial").use { it.toList() }
+
+    @Test
+    fun interruptedPublicationRejectsNonFilesAndKeepsThePreviousCopy() {
+        val replacements = if (java.io.File.separatorChar == '\\') listOf("directory") else listOf("directory", "symlink")
+        for (replacement in replacements) libraryTest { path ->
+            val state = Path.of(path)
+            val folder = Files.createDirectory(state.resolveSibling("copies"))
+            val writer = DesktopBackups(state, folder, smallLimits)
+            val id = writer.enable(0, 2)
+            writer.due(0, CopyProtection.Plain) { listOf(seriesRow) }
+            val previous = writer.discover().scheduled.getValue(id).single().path
+            val bytes = Files.readAllBytes(previous)
+            killChildWhenReady(RenkanWriterChild::class.java, "published", path)
+            val file = writer.discover().scheduled.getValue(id).first().path
+            Files.delete(file)
+            if (replacement == "directory") Files.createDirectory(file) else Files.createSymbolicLink(file, previous)
+            assertEquals(CopyResult.Interrupted, writer.reconcile(), replacement)
+            assertEquals(0L, writer.lastSuccess())
+            assertEquals(CopyResult.Saved, writer.due(2 * NEXT, CopyProtection.Plain) { listOf(seriesRow) })
+            assertTrue(if (replacement == "directory") Files.isDirectory(file) else Files.isSymbolicLink(file))
+            assertContentEquals(bytes, Files.readAllBytes(previous))
+        }
+    }
+
+    @Test
+    fun oversizedRecordEndsTheInterruptedAttempt() = libraryTest { path ->
+        val state = Path.of(path)
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val writer = DesktopBackups(state, folder, smallLimits)
+        val id = writer.enable(0, 2)
+        writer.due(0, CopyProtection.Plain) { listOf(seriesRow) }
+        killChildWhenReady(RenkanWriterChild::class.java, "published", path)
+        val file = writer.discover().scheduled.getValue(id).first().path
+        val bytes = Files.readAllBytes(file)
+        java.nio.ByteBuffer.wrap(bytes).putInt(37 + 24 + 1, smallLimits.recordBytes + 1)
+        Files.write(file, bytes)
+        assertFailsWith<CopyTooLarge> { Files.newInputStream(file).use { RenkanFiles(smallLimits).read(it) } }
+        assertEquals(CopyResult.Interrupted, writer.reconcile())
+        assertEquals(0L, writer.lastSuccess())
+        assertEquals(CopyResult.Saved, writer.due(2 * NEXT, CopyProtection.Plain) { listOf(seriesRow) })
+        assertEquals(listOf(3L, 1L), writer.discover().scheduled.getValue(id).map { it.header.run!!.number })
+        assertContentEquals(bytes, Files.readAllBytes(file))
+    }
+
+    @Test
+    fun revokedReadDuringRecoveryCanBeRetried() = libraryTest { path ->
+        val state = Path.of(path)
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val writer = DesktopBackups(state, folder, smallLimits)
+        writer.enable(0, 2)
+        writer.due(0, CopyProtection.Plain) { listOf(seriesRow) }
+        killChildWhenReady(RenkanWriterChild::class.java, "published", path)
+        val target = object : DesktopDestination(folder) {
+            override fun input(path: Path) = throw AccessDeniedException("private")
+        }
+        assertEquals(CopyResult.LostAccess, DesktopBackups(state, target, smallLimits).reconcile())
+        assertEquals(0L, writer.lastSuccess())
+        assertEquals(CopyResult.Interrupted, writer.reconcile())
+        assertEquals(NEXT, writer.lastSuccess())
+    }
+
+    @Test
+    fun recoveryKeepsAReplacementAtTheStagingPath() = libraryTest { path ->
+        val state = Path.of(path)
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val writer = DesktopBackups(state, folder, smallLimits)
+        writer.enable(0, 2)
+        writer.due(0, CopyProtection.Plain) { listOf(seriesRow) }
+        killChildWhenReady(RenkanWriterChild::class.java, "published", path)
+        val partial = staging(folder).single()
+        val other = Files.writeString(folder.resolve("other"), "keep")
+        Files.move(other, partial, java.nio.file.StandardCopyOption.REPLACE_EXISTING)
+        assertEquals(CopyResult.Interrupted, writer.reconcile())
+        assertEquals(NEXT, writer.lastSuccess())
+        assertEquals("keep", Files.readString(partial))
+    }
+
     @Test
     fun interruptedRunReportsItAndKeepsThePreviousCopy() {
         for (point in listOf("before", "writing", "verified", "published", "checked")) libraryTest { path ->
@@ -38,6 +118,7 @@ class RenkanProcessTest {
             val expected = if (published) listOf(2L, 1L) else listOf(1L)
             assertEquals(expected, restart.discover().scheduled.getValue(id).map { it.header.run!!.number })
             assertContentEquals(bytes, Files.readAllBytes(first))
+            assertEquals(emptyList(), staging(folder), point)
             assertEquals(CopyResult.Interrupted, restart.reconcile())
         }
     }
@@ -64,6 +145,7 @@ class RenkanProcessTest {
             }
             assertEquals(CopyResult.Interrupted, writer.reconcile(key))
             assertEquals(if (point == "damaged") 0L else NEXT, writer.lastSuccess())
+            assertEquals(emptyList(), staging(folder), point)
             assertEquals(CopyResult.Saved, writer.due(2 * NEXT, protection) { listOf(seriesRow) })
             assertEquals(3L, writer.discover(key).scheduled.getValue(id).first().header.run!!.number)
         }

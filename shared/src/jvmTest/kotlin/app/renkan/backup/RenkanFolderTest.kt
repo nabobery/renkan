@@ -133,11 +133,47 @@ class RenkanFolderTest {
     }
 
     @Test
+    fun directorySyncMustSucceedBeforeRecordingEitherPublication() {
+        for (fallback in listOf(false, true)) libraryTest { path ->
+            val state = Path.of(path)
+            val folder = Files.createDirectory(state.resolveSibling("copies"))
+            val target = object : DesktopDestination(folder) {
+                override fun link(temp: Path, final: Path) {
+                    if (fallback) throw UnsupportedOperationException()
+                    super.link(temp, final)
+                }
+
+                override fun syncDirectory() {
+                    assertEquals(1, Files.newDirectoryStream(folder, "*.rkn").use { it.count() })
+                    throw java.io.IOException("private")
+                }
+            }
+            val writer = DesktopBackups(state, target, limits)
+            writer.enable(0, 2)
+            assertEquals(CopyResult.Failed, writer.due(0, CopyProtection.Plain) { listOf(seriesRow) })
+            assertEquals(null, writer.lastSuccess())
+        }
+    }
+
+    @Test
     fun directoriesAreUnreadableAndNeverPrunedAsFiles() = libraryTest { path ->
         val state = Path.of(path)
         val folder = Files.createDirectory(state.resolveSibling("copies"))
-        val directory = Files.createDirectory(folder.resolve("renkan-name.rkn"))
-        assertEquals(CopyProblem.Unreadable, DesktopBackups(state, folder, limits).discover().problems[directory])
+        val writer = DesktopBackups(state, folder, limits)
+        val id = writer.enable(0, 2)
+        assertEquals(CopyResult.Saved, writer.due(0, CopyProtection.Plain) { listOf(seriesRow) })
+        val directory = writer.discover().scheduled.getValue(id).single().path
+        Files.delete(directory)
+        Files.createDirectory(directory)
+        assertEquals(CopyProblem.Unreadable, writer.discover().problems[directory])
+        assertEquals(CopyResult.Saved, writer.due(day, CopyProtection.Plain) { listOf(seriesRow) })
+        for (run in 2..3) {
+            assertEquals(CopyResult.CleanupIncomplete, writer.due(day * run, CopyProtection.Plain) { listOf(seriesRow) })
+        }
+        assertTrue(Files.isDirectory(directory))
+        val scan = writer.discover()
+        assertEquals(CopyProblem.Unreadable, scan.problems[directory])
+        assertEquals(listOf(4L, 3L), scan.scheduled.getValue(id).map { it.header.run!!.number })
     }
 
     @Test
