@@ -2,9 +2,11 @@ package app.renkan.backup
 
 import app.renkan.activation.Sha256
 import app.renkan.library.storage.BackupRow
+import app.renkan.library.storage.BackupSelection
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.RecoveryAttempt
 import app.renkan.library.storage.RecoveryResult
+import app.renkan.library.storage.SnapshotTooLargeException
 import java.io.IOException
 import java.nio.channels.FileChannel
 import java.nio.file.AccessDeniedException
@@ -23,7 +25,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
-internal enum class CopyResult { NotDue, Saved, CleanupIncomplete, Interrupted, KeyUnavailable, Full, LostAccess, Invalid, Failed }
+internal enum class CopyResult { NotDue, Saved, CleanupIncomplete, Interrupted, KeyUnavailable, CapacityUnavailable, TooLarge, Full, LostAccess, Invalid, Failed }
 
 private const val DAY = 86_400_000L
 private val writers = Any()
@@ -36,18 +38,52 @@ internal class DesktopBackups(private val state: Path, private val destination: 
     private val journal = state.resolve("runs.properties")
     private val folder = destination.folder.toAbsolutePath().normalize().toString()
 
-    fun enable(nextDue: Long, retention: Int, encrypted: Boolean = false): Uuid {
-        require(retention >= 2)
+    fun enable(nextDue: Long, retention: Int, secret: RecoverySecret? = null): Uuid =
+        enable(nextDue, DailyOptions(retention, encrypted = secret != null), secret?.identifier())
+
+    fun enable(nextDue: Long, options: DailyOptions, keyId: String?): Uuid {
+        require(options.encrypted == (keyId != null))
         return locked {
             check(getProperty("schedule") == null)
             val id = Uuid.random()
             setProperty("schedule", id.toString())
-            setProperty("encrypted", encrypted.toString())
+            setProperty("encrypted", options.encrypted.toString())
+            if (keyId != null) setProperty("secretId", keyId)
+            setProperty("notes", options.selection.notes.toString())
+            setProperty("searches", options.selection.searches.toString())
             setProperty("next", nextDue.toString())
-            setProperty("keep", retention.toString())
+            setProperty("keep", options.retention.toString())
             setProperty("number", "0")
             save()
             id
+        }
+    }
+
+    fun status(): DailyStatus? = locked { statusOfSchedule() }
+
+    private val Properties.unfinished get() = containsKey("attempt") || containsKey("pruning")
+
+    private fun Properties.statusOfSchedule(): DailyStatus? {
+        val id = getProperty("schedule") ?: return null
+        return DailyStatus(
+            Uuid.parse(id),
+            getProperty("keep")?.toIntOrNull()?.takeIf { it >= 2 },
+            getProperty("encrypted").toBooleanStrict(),
+            BackupSelection(getProperty("notes", "false").toBooleanStrict(), getProperty("searches", "false").toBooleanStrict()),
+            getProperty("next").toLong(),
+            getProperty("success")?.toLong(),
+            getProperty("result")?.let(CopyResult::valueOf) ?: CopyResult.NotDue,
+            unfinished,
+            getProperty("secretId"),
+        )
+    }
+
+    fun report(expected: DailyStatus, result: CopyResult) = reportFailures {
+        locked {
+            if (expected != statusOfSchedule()) return@locked CopyResult.NotDue
+            setProperty("result", result.name)
+            save()
+            result
         }
     }
 
@@ -68,12 +104,22 @@ internal class DesktopBackups(private val state: Path, private val destination: 
         }
     }
 
-    fun discover(secret: RecoverySecret? = null) = destination.scan(files, secret)
+    fun discover(secret: RecoverySecret? = null, maxFiles: Int = Int.MAX_VALUE) = destination.scan(files, secret, maxFiles)
 
-    suspend fun recover(database: LibraryDatabase, copy: CheckedCopy, attemptId: String, secret: RecoverySecret?, at: Instant): RecoveryResult {
+    suspend fun recover(
+        database: LibraryDatabase,
+        copy: CheckedCopy,
+        attemptId: String,
+        secret: RecoverySecret?,
+        at: Instant,
+        checkCapacity: () -> Unit = {},
+    ): RecoveryResult {
         val attempt = RecoveryAttempt(attemptId, Sha256(copy.digest))
         database.checkRecovery(attempt)?.let { return it }
-        val checked = withContext(Dispatchers.IO) { destination.readSelected(copy, files, secret) }
+        val checked = withContext(Dispatchers.IO) {
+            checkCapacity()
+            destination.readSelected(copy, files, secret).also { checkCapacity() }
+        }
         return database.recover(attempt, checked, limits.snapshot, at)
     }
 
@@ -91,17 +137,36 @@ internal class DesktopBackups(private val state: Path, private val destination: 
 
     fun due(now: Long, protection: CopyProtection, snapshot: () -> List<BackupRow>) = run(now, protection, snapshot, scheduled = true)
 
+    fun due(expected: DailyStatus, now: Long, protection: CopyProtection, rows: List<BackupRow>, checkCapacity: () -> Unit) =
+        run(now, protection, { rows }, scheduled = true, expected = expected, checkCapacity = checkCapacity)
+
     fun manual(now: Long, protection: CopyProtection, snapshot: () -> List<BackupRow>) = run(now, protection, snapshot, scheduled = false)
 
-    private fun run(now: Long, protection: CopyProtection, snapshot: () -> List<BackupRow>, scheduled: Boolean) = reportFailures {
+    private fun run(
+        now: Long,
+        protection: CopyProtection,
+        snapshot: () -> List<BackupRow>,
+        scheduled: Boolean,
+        expected: DailyStatus? = null,
+        checkCapacity: () -> Unit = {},
+    ) = reportFailures {
         locked {
+            if (expected != null && expected != statusOfSchedule()?.copy(result = expected.result)) return@locked CopyResult.NotDue
             val secret = protection as? RecoverySecret
-            if (containsKey("attempt") || containsKey("pruning")) return@locked recover(secret)
+            if (unfinished) return@locked recover(secret)
             val run = if (scheduled) {
                 val due = getProperty("next")?.toLong() ?: return@locked CopyResult.NotDue
                 if (now < due) return@locked CopyResult.NotDue
-                if (getProperty("encrypted")?.toBooleanStrictOrNull() != (secret != null)) {
+                val secretId = getProperty("secretId")
+                if (getProperty("encrypted")?.toBooleanStrictOrNull() != (secret != null) ||
+                    secretId != secret?.identifier()
+                ) {
                     return@locked finish(CopyResult.KeyUnavailable)
+                }
+                try {
+                    checkCapacity()
+                } catch (failure: Exception) {
+                    return@locked finish(resultOf(failure))
                 }
                 val next = Math.addExact(now, DAY - Math.floorMod(Math.subtractExact(now, due), DAY))
                 val number = Math.incrementExact(getProperty("number").toLong())
@@ -143,6 +208,15 @@ internal class DesktopBackups(private val state: Path, private val destination: 
     }
 
     private fun Properties.recover(secret: RecoverySecret?): CopyResult {
+        val result = reportFailures { recoverPending(secret) }
+        if (unfinished && getProperty("result") != result.name) {
+            setProperty("result", result.name)
+            save()
+        }
+        return result
+    }
+
+    private fun Properties.recoverPending(secret: RecoverySecret?): CopyResult {
         getProperty("pendingResult")?.let { return finish(CopyResult.valueOf(it)) }
         val attempt = getProperty("attempt")
         if (attempt != null) {
@@ -350,8 +424,10 @@ internal class DesktopBackups(private val state: Path, private val destination: 
         resultOf(failure)
     }
 
-    private fun resultOf(failure: Exception) = when (failure) {
+    fun resultOf(failure: Exception) = when (failure) {
         is CancellationException -> throw failure
+        is CopyRefused -> failure.reason
+        is CopyTooLarge, is SnapshotTooLargeException -> CopyResult.TooLarge
         is InvalidCopy, is UnsupportedCopyVersion, is CopyAuthenticationFailed -> CopyResult.Invalid
         is AccessDeniedException, is SecurityException, is NoSuchFileException -> CopyResult.LostAccess
         is FileSystemException -> {

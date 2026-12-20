@@ -123,7 +123,7 @@ class RenkanFolderTest {
         val folder = Files.createDirectory(state.resolveSibling("copies"))
         val writer = DesktopBackups(state, folder, limits)
         val secret = RecoverySecret.generate()
-        val id = writer.enable(0, 2, encrypted = true)
+        val id = writer.enable(0, 2, secret)
         assertEquals(CopyResult.KeyUnavailable, writer.due(0, CopyProtection.Plain) { error("No snapshot without a key") })
         assertEquals(0L, Files.list(folder).use { it.count() })
         assertEquals(CopyResult.Saved, writer.due(0, secret) { listOf(seriesRow) })

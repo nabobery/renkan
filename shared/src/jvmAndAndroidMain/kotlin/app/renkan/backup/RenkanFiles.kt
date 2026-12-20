@@ -39,6 +39,7 @@ private val encryptedMagic = "RNKENC\r\n".encodeToByteArray()
 private const val ENVELOPE_VERSION = 1
 private const val NONCE_BYTES = 12
 private const val TAG_BYTES = 16
+internal val encryptedOverhead = encryptedMagic.size.toLong() + Byte.SIZE_BYTES + NONCE_BYTES + TAG_BYTES
 
 internal class RenkanFiles(private val limits: CopyLimits) {
     private val format = RenkanFormat(limits, ::JavaDecisionHash)
