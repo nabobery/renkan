@@ -126,6 +126,14 @@ On Android and desktop, **Check a backup** shows what a backup from Mihon, Komik
 - Renkan refuses a file whose size changed while it was copied. If a file has no checksum, Renkan says so, because it can't tell whether the file was already incomplete.
 - The size of backup that fits depends on the memory Android gives the app.
 
+### Restore, merge and linked chapters
+
+Desktop and Android stop at the preview. Neither app offers **Review import** or **Confirm import** yet. The [capacity measurements](capacity/restore-and-merge.md) still lack phone results for write times and native memory, including SQLite's page cache.
+
+In the shared screen tests, a fresh restore puts the selected records into an empty library. If the library already has content, even removed titles, a merge lets you choose an existing collection or start a new one. For an existing collection, check that the backup came from the same library and say whether it came from the same device. **Compare** shows the changes before you review and confirm them.
+
+Backups contain no pages. If your test library already has an imported title without a source, open **More actions** for a chapter without pages. Choose **Link a file…** for a CBZ or ZIP archive or **Link a folder…** for a folder of page images. Pick a file or folder that no other chapter uses. Each choice links one chapter. Restore a removed title before linking it. Linking leaves membership and reading progress unchanged.
+
 ### Reading
 
 Choose a chapter in the library to read it. Pages appear in one column, scaled to the window's width, until you choose another layout. Drag, use the mouse wheel, or press Page Up, Page Down, Space or the arrow keys to move through the column. The back arrow, Escape or the Android Back gesture returns to the library.

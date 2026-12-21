@@ -28,6 +28,33 @@ class AndroidBackupPickerTest {
     }
 
     @Test
+    fun aRestoreThatLostItsWindowWhileQueuedDoesNotLaunch() = runBlocking {
+        owner.attach(launch)
+        val earlier = async(start = CoroutineStart.UNDISPATCHED) { files.pick() }
+        earlier.cancelAndJoin()
+        var current = true
+        var claims = 0
+        val queued = async(start = CoroutineStart.UNDISPATCHED) {
+            files.pick {
+                claims++
+                current
+            }
+        }
+        assertEquals(0, claims)
+        current = false
+        owner.deliver(Launcher.Backup, URI("content://provider/late"))
+        assertNull(withTimeout(5_000) { queued.await() })
+        assertEquals(1, claims)
+        assertEquals(listOf(Launcher.Backup), launches)
+
+        val next = async(start = CoroutineStart.UNDISPATCHED) { files.pick { true } }
+        assertEquals(listOf(Launcher.Backup, Launcher.Backup), launches)
+        owner.deliver(Launcher.Backup, URI("content://provider/next"))
+        val picked = assertNotNull(withTimeout(5_000) { next.await() })
+        assertEquals("/next", picked.read { stream, _ -> stream.bufferedReader().readText() })
+    }
+
+    @Test
     fun theChoosingActivityGetsItsOwnTemporaryDocumentAcrossRecreation() = runBlocking {
         owner.attach(launch)
         val other = owners.open()

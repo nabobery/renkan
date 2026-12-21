@@ -2,7 +2,9 @@
 
 ## Status
 
-Proposed. Extends the writing and recovery rules of [ADR 0019](./0019-imported-titles-without-pages.md) to libraries that have content. The backup screen can choose, compare, confirm and write a merge, but no build turns it on.
+Proposed. Extends the writing and recovery rules of [ADR 0019](./0019-imported-titles-without-pages.md) to libraries that have content.
+
+The shared screen tests compare, confirm and write a merge. Desktop and Android offer preview only. The separate memory shares for preview and merge still need [measurements on a phone](../capacity/restore-and-merge.md#still-needed-from-a-physical-device), including the memory used by SQLite.
 
 ## Context
 
@@ -90,7 +92,7 @@ The names of hidden titles and categories are never shown, so a person agrees to
 
 A change in an unrelated part of a compared title can refuse a whole merge, also when a chapter is replaced in a title that gets new chapters. The person then has to compare again.
 
-The decoded file and two comparisons are in memory during the write, and changes to how the library is organized wait for it. Both are measured on an emulator and on desktop in [Restore and merge capacity](../capacity/restore-and-merge.md), but not yet on a phone, so no build turns merging on.
+The decoded file and two comparisons are in memory during the write, and changes to how the library is organized wait for it. [Restore and merge capacity](../capacity/restore-and-merge.md) records the memory and wait times on an emulator and on desktop.
 
 Because a merge has its own share, a library that can merge reads a smaller backup than one that only restores. On the smallest heap measured, the preview admits about 48,000 records instead of 67,000. That is still well past a 20,000 chapter library.
 

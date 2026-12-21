@@ -12,9 +12,9 @@ import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewmodel.viewModelFactory
-import app.renkan.backup.BackupFiles
 import app.renkan.backup.PickedBackup
 import app.renkan.backup.PickedUri
+import app.renkan.backup.RestorePicker
 import app.renkan.library.access.AccessNotKeptException
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
@@ -29,8 +29,9 @@ internal fun <U : Any> PickOwners<Launcher, U>.Owner.backupFiles(
     main: CoroutineDispatcher,
     scheme: (U) -> String?,
     document: (U) -> PickedBackup,
-): BackupFiles = BackupFiles {
-    withContext(main) { pick(Launcher.Backup) }?.takeIf { scheme(it) == ContentResolver.SCHEME_CONTENT }?.let(document)
+): RestorePicker = RestorePicker { entry ->
+    withContext(main) { pick(Launcher.Backup, entry::claim) }
+        ?.takeIf { scheme(it) == ContentResolver.SCHEME_CONTENT }?.let(document)
 }
 
 /**
@@ -74,7 +75,7 @@ class AndroidChapterPicker(private val resolver: ContentResolver, private val do
     fun focus(activity: ComponentActivity) = ownerOf(activity).focus()
 
     /** Picks backups from [activity], also after its recreation and while another one is in front. */
-    fun backupsFrom(activity: ComponentActivity): BackupFiles =
+    fun backupsFrom(activity: ComponentActivity): RestorePicker =
         ownerOf(activity).backupFiles(Dispatchers.Main.immediate, Uri::getScheme) { PickedUri(resolver, it) }
 
     /** The choice stays temporary until a schedule is confirmed. */

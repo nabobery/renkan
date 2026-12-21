@@ -1,8 +1,7 @@
 package app.renkan.desktop
 
-import app.renkan.backup.BackupFiles
 import app.renkan.backup.FileNameDialog
-import app.renkan.backup.pickWith
+import app.renkan.backup.desktopBackupPicker
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.PathDocuments
@@ -26,7 +25,7 @@ class DesktopChapterPicker : ChapterPicker {
     var owner: Frame? = null
 
     /** Every name can be chosen, because the content decides whether a file is a backup. */
-    val backups = BackupFiles { pickWith(::BackupDialog) }
+    val backups = desktopBackupPicker(::BackupDialog)
 
     override suspend fun pickArchive(): LocalDocument? = describe(choose(::chooseArchive))
 
