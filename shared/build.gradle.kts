@@ -159,6 +159,15 @@ providers.gradleProperty("renkan.capacity").orNull?.let { capacity ->
     }
 }
 
+if (providers.environmentVariable("RENKAN_EXPORT_CHAPTERS").isPresent ||
+    providers.environmentVariable("RENKAN_EXPORT_SAMPLES").orNull == "1"
+) {
+    tasks.withType<Test>().matching { it.name == "jvmTest" }.configureEach {
+        outputs.upToDateWhen { false }
+        outputs.cacheIf { false }
+    }
+}
+
 providers.gradleProperty("renkan.iosSimulator").orNull?.let { simulator ->
     tasks.withType<KotlinNativeSimulatorTest>().configureEach {
         device = simulator

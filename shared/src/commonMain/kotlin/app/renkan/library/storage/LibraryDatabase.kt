@@ -4,6 +4,7 @@ import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
+import app.renkan.backup.ExportProjection
 import app.renkan.backup.MergeCheck
 import app.renkan.backup.MergeResult
 import app.renkan.backup.RenkanCopy
@@ -343,6 +344,14 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
         return transaction("BEGIN DEFERRED", ::SqlLibraryReader) { reader ->
             val budget = MergeBudget(limits) { context.ensureActive() }
             reader.merges(budget).use { block(it, budget) }
+        }
+    }
+
+    internal suspend fun readExport(scope: ExportScope, limits: ExportLimits): ExportProjection {
+        val context = currentCoroutineContext()
+        return transaction("BEGIN DEFERRED", ::SqlLibraryReader) { reader ->
+            val budget = MergeBudget(limits.read) { context.ensureActive() }
+            reader.merges(budget).use { SqlExportReader(connection, it, budget).read(scope, limits) }
         }
     }
 
