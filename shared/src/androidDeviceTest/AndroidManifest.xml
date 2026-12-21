@@ -6,7 +6,7 @@
     <!-- The servers these tests talk to are on the device itself. -->
     <application
         android:name="app.renkan.source.SignInTestApplication"
-        android:largeHeap="true"
+        android:largeHeap="${testLargeHeap}"
         android:usesCleartextTraffic="true">
         <activity
             android:name="app.renkan.source.SignInActivity"
@@ -14,10 +14,15 @@
             android:exported="false"
             android:theme="@android:style/Theme.Material.Light.NoActionBar"
             android:windowSoftInputMode="adjustResize" />
+        <activity
+            android:name="app.renkan.backup.CopyFolderActivity"
+            android:exported="false" />
         <provider
             android:name="app.renkan.backup.PickedFileProvider"
             android:authorities="${applicationId}.picked"
-            android:exported="false" />
+            android:exported="false">
+            <grant-uri-permission android:pathPrefix="/tree/" />
+        </provider>
         <service
             android:name="app.renkan.activation.TrialService"
             android:exported="false"

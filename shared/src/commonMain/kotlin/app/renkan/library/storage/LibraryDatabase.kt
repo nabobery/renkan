@@ -4,9 +4,14 @@ import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
+import app.renkan.backup.ExportProjection
 import app.renkan.backup.MergeCheck
 import app.renkan.backup.MergeResult
+import app.renkan.backup.RenkanCopy
 import app.renkan.backup.ReviewedMerge
+import app.renkan.backup.copyTextBytes
+import app.renkan.backup.validateRows
+import app.renkan.library.Agreement
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
@@ -60,6 +65,9 @@ interface LibraryReader {
 
     /** What the library remembers of reading [chapterId], with generation 0 and nothing else for an unread chapter. */
     fun readingProgress(chapterId: ChapterId): ReadingProgress
+
+    /** Where the other app stopped in [chapterId], when the reader may offer to go there (ADR 0021), else null. */
+    fun claimedPlace(chapterId: ChapterId): ClaimedPlace?
 
     /** Every category in the order it was created. */
     fun categories(): List<CategoryRecord>
@@ -238,6 +246,86 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
     suspend fun <T> read(block: (LibraryReader) -> T): T =
         transaction("BEGIN DEFERRED", ::SqlLibraryReader, block)
 
+    /** Reads one commit in insertion order, except for receipts, which have their own commit sequence. */
+    internal suspend fun backupSnapshot(limits: SnapshotLimits, selection: BackupSelection = BackupSelection()): List<BackupRow> {
+        val context = currentCoroutineContext()
+        return read { connection.backupRows(limits, selection) { context.ensureActive() } }
+    }
+
+    internal suspend fun reviewReconnection(
+        edition: EditionId,
+        ticket: SourceTicket,
+        listing: RemoteEditionListing,
+        keys: Map<ChapterId, String>,
+        agreement: Agreement,
+        hiddenCategory: CategoryId? = null,
+        sites: Set<SiteOrigin> = emptySet(),
+    ): ReviewedReconnection = transaction("BEGIN DEFERRED", ::SqlLibraryReader) { reader ->
+        ReviewedReconnection.review(connection, reader.remote, edition, ticket, listing, keys, agreement, hiddenCategory, sites)
+    }
+
+    /**
+     * Cancellation and withdrawal can stop the transfer through its final check. After that, finish
+     * the commit and read the stored match even if the caller is cancelled or the answer is lost.
+     */
+    internal suspend fun confirmReconnection(review: ReviewedReconnection): ReconnectionResult {
+        val caller = currentCoroutineContext()
+        return withContext(NonCancellable) {
+            withContext(confinement) {
+                caller.ensureActive()
+                val retry = review.submittedTo(connection)
+                val failure = if (retry) null else try {
+                    transaction("BEGIN IMMEDIATE", ::SqlLibraryWriter) {
+                        review.confirm(connection, it.remote) { caller.ensureActive() }
+                    }
+                    null
+                } catch (failure: Exception) {
+                    if (!review.submittedTo(connection)) throw failure
+                    failure
+                }
+                val stored = try {
+                    read { review.stored(it.remote) }
+                } catch (_: Exception) {
+                    null
+                }
+                when {
+                    stored == null -> ReconnectionResult.Unknown
+                    !stored -> throw failure ?: LibraryStaleStateException("The title or source no longer matches.")
+                    retry -> ReconnectionResult.AlreadyReconnected
+                    else -> ReconnectionResult.Reconnected
+                }
+            }
+        }
+    }
+
+    /** After an uncertain commit, query only the receipt. A null result means this attempt has no receipt. */
+    internal suspend fun recoveryResult(attempt: RecoveryAttempt): RecoveryResult? = read { connection.recoveryResult(attempt) }
+
+    internal suspend fun checkRecovery(attempt: RecoveryAttempt): RecoveryResult? = read { it.checkRecovery(attempt) }
+
+    private fun LibraryReader.checkRecovery(attempt: RecoveryAttempt): RecoveryResult? =
+        connection.recoveryResult(attempt) ?: if (imports.isFresh() && !connection.hasRecoveredSearches()) null else RecoveryResult.Occupied
+
+    internal suspend fun recover(attempt: RecoveryAttempt, copy: RenkanCopy, limits: SnapshotLimits, at: Instant): RecoveryResult {
+        val context = currentCoroutineContext()
+        return write { writer ->
+            writer.checkRecovery(attempt)?.let { return@write it }
+            if (copy.rows.size > limits.rows) throw SnapshotTooLargeException()
+            var remaining = limits.textBytes
+            for (row in copy.rows) {
+                context.ensureActive()
+                for (value in row.values) if (value is String) {
+                    remaining -= copyTextBytes(value)
+                    if (remaining < 0) throw SnapshotTooLargeException()
+                }
+            }
+            validateRows(copy.rows)
+            if (connection.conflictsWithSearches(copy.rows)) return@write RecoveryResult.Occupied
+            connection.restoreRows(attempt, copy.rows, at, limits) { context.ensureActive() }
+            RecoveryResult.Applied
+        }
+    }
+
     /**
      * Commits when [block] returns and rolls back when it throws. A failed import prevents
      * further imports and commit, even if [block] catches the exception.
@@ -256,6 +344,14 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
         return transaction("BEGIN DEFERRED", ::SqlLibraryReader) { reader ->
             val budget = MergeBudget(limits) { context.ensureActive() }
             reader.merges(budget).use { block(it, budget) }
+        }
+    }
+
+    internal suspend fun readExport(scope: ExportScope, limits: ExportLimits): ExportProjection {
+        val context = currentCoroutineContext()
+        return transaction("BEGIN DEFERRED", ::SqlLibraryReader) { reader ->
+            val budget = MergeBudget(limits.read) { context.ensureActive() }
+            reader.merges(budget).use { SqlExportReader(connection, it, budget).read(scope, limits) }
         }
     }
 

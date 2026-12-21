@@ -26,11 +26,13 @@ class PickedFileProvider : ContentProvider() {
         AssetFileDescriptor(open(uri, signal), 0, AssetFileDescriptor.UNKNOWN_LENGTH)
 
     private fun open(uri: Uri, signal: CancellationSignal?): ParcelFileDescriptor = when (uri.lastPathSegment) {
+        BACKUP -> ParcelFileDescriptor.open(File(context!!.cacheDir, BACKUP), ParcelFileDescriptor.MODE_READ_ONLY)
         FILE -> {
             val file = File(context!!.cacheDir, "picked-file").apply { writeBytes(CONTENT) }
             ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY).also { file.delete() }
         }
         PIPE, SIZED_PIPE, EMPTY_SIZED_PIPE -> pipe { output -> output.write(CONTENT) }
+        SHORT_PIPE -> pipe { output -> output.write(CONTENT, 0, CONTENT.size - 1) }
         FAILING_PIPE -> {
             val (reading, writing) = ParcelFileDescriptor.createReliablePipe()
             ParcelFileDescriptor.AutoCloseOutputStream(writing.dup()).use { it.write(CONTENT) }
@@ -78,7 +80,7 @@ class PickedFileProvider : ContentProvider() {
                     else -> super.onMove(oldPosition, newPosition)
                 }
         }
-        return sizes.apply { addRow(arrayOf<Any?>(when (uri.lastPathSegment) { SIZED_PIPE -> CONTENT.size.toLong(); EMPTY_SIZED_PIPE -> 0L; else -> null })) }
+        return sizes.apply { addRow(arrayOf<Any?>(when (uri.lastPathSegment) { SIZED_PIPE, SHORT_PIPE -> CONTENT.size.toLong(); EMPTY_SIZED_PIPE -> 0L; else -> null })) }
     }
 
     override fun query(uri: Uri, projection: Array<String>?, selection: String?, selectionArgs: Array<String>?, sortOrder: String?): Cursor =
@@ -105,6 +107,8 @@ class PickedFileProvider : ContentProvider() {
     }
 
     companion object {
+        const val BACKUP = "picked-backup"
+        const val SHORT_PIPE = "short-pipe"
         const val FILE = "file"
         const val PIPE = "pipe"
         const val SIZED_PIPE = "sized-pipe"

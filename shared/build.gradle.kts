@@ -1,3 +1,4 @@
+import com.android.build.api.variant.KotlinMultiplatformAndroidComponentsExtension
 import org.jetbrains.kotlin.gradle.dsl.JvmTarget
 import org.jetbrains.kotlin.gradle.targets.native.tasks.KotlinNativeSimulatorTest
 
@@ -7,6 +8,17 @@ plugins {
     alias(libs.plugins.android.lint)
     alias(libs.plugins.compose.multiplatform)
     alias(libs.plugins.compose.compiler)
+}
+
+val capacityNormalHeap = providers.gradleProperty("renkan.capacityNormalHeap").orNull?.toBooleanStrict() ?: false
+
+extensions.configure<KotlinMultiplatformAndroidComponentsExtension> {
+    onVariants { variant ->
+        variant.deviceTests.values.forEach { test ->
+            if (capacityNormalHeap) test.applicationId.set("app.renkan.shared.capacity")
+            test.manifestPlaceholders.put("testLargeHeap", (!capacityNormalHeap).toString())
+        }
+    }
 }
 
 kotlin {
@@ -81,6 +93,9 @@ kotlin {
             implementation(libs.androidx.sqlite.bundled)
             implementation(libs.kotlinx.coroutines.core)
         }
+        jvmMain.dependencies {
+            implementation(libs.jna)
+        }
         androidMain.dependencies {
             implementation(libs.androidx.webkit)
             // Extensions are built against these and find them in the app.
@@ -139,6 +154,15 @@ providers.gradleProperty("renkan.capacity").orNull?.let { capacity ->
             .forEach { property ->
                 providers.gradleProperty(property).orNull?.let { value -> systemProperty(property, value) }
             }
+        outputs.upToDateWhen { false }
+        outputs.cacheIf { false }
+    }
+}
+
+if (providers.environmentVariable("RENKAN_EXPORT_CHAPTERS").isPresent ||
+    providers.environmentVariable("RENKAN_EXPORT_SAMPLES").orNull == "1"
+) {
+    tasks.withType<Test>().matching { it.name == "jvmTest" }.configureEach {
         outputs.upToDateWhen { false }
         outputs.cacheIf { false }
     }

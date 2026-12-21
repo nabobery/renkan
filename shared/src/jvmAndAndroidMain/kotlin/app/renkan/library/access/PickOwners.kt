@@ -38,8 +38,13 @@ class PickOwners<K, R : Any> {
             front = this
         }
 
-        /** Launches [key] from this owner, also behind another one, and waits for its result. Null when it can't launch. */
-        suspend fun pick(key: K): R? = results.pick(key) { launcher?.invoke(key) ?: false }
+        /**
+         * Launches from this owner, even behind another one. Checks [claim] only when an earlier
+         * result has cleared and a launcher is attached. Returns null if the launch is refused.
+         */
+        suspend fun pick(key: K, claim: () -> Boolean = { true }): R? = results.pick(key) {
+            launcher?.let { launch -> claim() && launch(key) } ?: false
+        }
 
         /** Delivers a result of launcher [key] to this owner's outstanding launch. */
         fun deliver(key: K, result: R?) = results.deliver(key, result)

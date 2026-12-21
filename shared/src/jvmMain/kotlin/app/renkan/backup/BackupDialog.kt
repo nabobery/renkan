@@ -14,10 +14,12 @@ interface FileNameDialog {
 }
 
 /**
- * Shows the dialog [create] makes, all on the thread of the interface, and gives back what the dialog holds
- * however it ends. Cancelling closes an open one and does not wait for it.
+ * Creates a picker that checks the choice on the AWT event thread before showing a dialog.
+ * Cancelling closes an open dialog without waiting for it.
  */
-suspend fun pickWith(create: () -> FileNameDialog): PickedPath? = suspendCancellableCoroutine { waiting ->
+fun desktopBackupPicker(create: () -> FileNameDialog) = RestorePicker { entry -> pickWith(entry, create) }
+
+private suspend fun pickWith(entry: PickerEntry, create: () -> FileNameDialog): PickedPath? = suspendCancellableCoroutine { waiting ->
     EventQueue.invokeLater {
         if (!waiting.isActive) return@invokeLater
         waiting.resumeWith(
@@ -25,6 +27,7 @@ suspend fun pickWith(create: () -> FileNameDialog): PickedPath? = suspendCancell
                 val dialog = create()
                 waiting.invokeOnCancellation { EventQueue.invokeLater(dialog::dispose) }
                 try {
+                    if (!waiting.isActive || !entry.claim()) return@runCatching null
                     dialog.show()
                     PickedPath.of(dialog.folder, dialog.name)
                 } finally {

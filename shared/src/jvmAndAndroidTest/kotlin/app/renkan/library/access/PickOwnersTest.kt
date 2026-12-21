@@ -5,6 +5,7 @@ import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.yield
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -101,6 +102,49 @@ class PickOwnersTest {
         assertFalse(pick.isCompleted)
         first.owner.deliver(Launcher.Document, "chosen in the first window")
         assertEquals("chosen in the first window", pick.await())
+    }
+
+    @Test
+    fun aQueuedPickChecksItsWindowOnlyOnceTheEarlierResultArrives() = runBlocking {
+        val window = Window("only")
+        val earlier = pick(Launcher.Document)
+        var current = true
+        var claims = 0
+        val queued = async(start = CoroutineStart.UNDISPATCHED) {
+            window.owner.pick(Launcher.Document) {
+                claims++
+                current
+            }
+        }
+        assertEquals(0, claims)
+        current = false
+        window.owner.deliver(Launcher.Document, "first")
+        assertEquals("first", earlier.await())
+        assertNull(withTimeout(5_000) { queued.await() })
+        assertEquals(1, claims)
+        assertEquals(listOf("only Document"), launched)
+
+        val next = pick(Launcher.Document)
+        window.owner.deliver(Launcher.Document, "next")
+        assertEquals("next", withTimeout(5_000) { next.await() })
+    }
+
+    @Test
+    fun aDetachedWindowCannotClaimAQueuedPick() = runBlocking {
+        val window = Window("only")
+        val earlier = pick(Launcher.Document)
+        var claims = 0
+        val queued = async(start = CoroutineStart.UNDISPATCHED) {
+            window.owner.pick(Launcher.Document) {
+                claims++
+                true
+            }
+        }
+        window.destroy()
+        window.owner.deliver(Launcher.Document, null)
+        assertNull(earlier.await())
+        assertNull(withTimeout(5_000) { queued.await() })
+        assertEquals(0, claims)
     }
 
     @Test

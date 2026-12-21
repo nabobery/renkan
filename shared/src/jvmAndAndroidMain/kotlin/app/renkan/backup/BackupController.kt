@@ -54,7 +54,7 @@ class BackupController internal constructor(
     private val files: BackupFiles,
     private val staging: ArchiveStaging,
     private val library: StateFlow<LibraryState>,
-    private val memory: ResourceBudget,
+    internal val memory: ResourceBudget,
     private val reservedBytes: Long,
     private val scope: CoroutineScope,
     private val decode: BackupDecode,

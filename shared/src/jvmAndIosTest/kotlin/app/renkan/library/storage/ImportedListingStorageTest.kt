@@ -2,6 +2,7 @@ package app.renkan.library.storage
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
@@ -108,6 +109,53 @@ class ImportedListingStorageTest {
             assertTrue(last.bookmark)
             assertEquals(1L, last.readAt?.toEpochMilliseconds())
             assertEquals(last.id, db.read { it.display.history(1, false).single().chapterId })
+        }
+    }
+
+    @Test
+    fun aTitleSaysWhetherAFileIsBoundToItOrToOneOfItsChapters() = libraryTest { path ->
+        withLibrary(path) { db -> db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(), ImportFixture.at) } }
+        val (edition, chapter) = withLibrary(path) { db ->
+            db.read { reader ->
+                val members = reader.display.members()
+                // Nothing is bound to any of them yet.
+                assertTrue(members.none { it.hasFile })
+                val member = members.first { reader.display.chapters(it.edition.id).isNotEmpty() }
+                member.edition.id to reader.display.chapters(member.edition.id).first().id
+            }
+        }
+
+        rawExecute(path, "INSERT INTO local_file_binding (id, access_reference, chapter_id) VALUES ('bound', 'local/kept', '${chapter.value}')")
+        withLibrary(path) { db -> assertTrue(db.read { it.display.member(edition)!!.hasFile }) }
+
+        rawExecute(
+            path,
+            "DELETE FROM local_file_binding WHERE id = 'bound'",
+            "INSERT INTO local_file_binding (id, access_reference, edition_id) VALUES ('held', 'local/folder', '${edition.value}')",
+        )
+        withLibrary(path) { db -> assertTrue(db.read { it.display.member(edition)!!.hasFile }) }
+    }
+
+    @Test
+    fun aRemovedTitleIsNotOutsideTheLibrary() = libraryTest { path ->
+        seedOutside(path)
+        val (hidden, visible, private) = withLibrary(path) { db ->
+            val hidden = db.read { it.categories().single { it.hidden }.id }
+            Triple(
+                hidden,
+                db.read { it.display.outsideTitles(hiddenCategory = null, page = 0) }.rows.first().editionId,
+                db.read { it.display.outsideTitles(hiddenCategory = hidden, page = 0) }.rows.first().editionId,
+            )
+        }
+        rawExecute(path, "UPDATE edition SET removed_at = 1700000000000 WHERE id IN ('${visible.value}', '${private.value}')")
+        withLibrary(path) { db ->
+            assertEquals(OutsideCounts(50, 50), db.read { it.display.outsideCounts() })
+            db.read { reader ->
+                assertTrue((0..1).flatMap { reader.display.outsideTitles(null, it).rows }.none { it.editionId == visible })
+                assertTrue((0..1).flatMap { reader.display.outsideTitles(hidden, it).rows }.none { it.editionId == private })
+                assertNull(reader.display.outsideDetails(visible, hiddenCategory = null, page = 0))
+                assertNull(reader.display.outsideDetails(private, hiddenCategory = hidden, page = 0))
+            }
         }
     }
 
