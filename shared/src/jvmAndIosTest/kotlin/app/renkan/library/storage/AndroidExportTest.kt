@@ -5,6 +5,7 @@ import app.renkan.backup.AndroidBackupEncoder
 import app.renkan.backup.BackupDecoding
 import app.renkan.backup.BackupLimits
 import app.renkan.backup.ExportChoices
+import app.renkan.backup.FakeLibrary
 import app.renkan.backup.Q
 import app.renkan.backup.Stated
 import app.renkan.backup.amplyLimited
@@ -19,6 +20,8 @@ import app.renkan.backup.series
 import app.renkan.backup.seriesKey
 import app.renkan.backup.someCollection
 import app.renkan.backup.source
+import app.renkan.backup.storedChapter
+import app.renkan.backup.storedTitle
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -179,6 +182,82 @@ class AndroidExportTest {
             assertEquals("/series/1", book.key.key)
             assertEquals("/chapter", book.chapters.single().key)
         }
+    }
+
+    @Test
+    fun resetLeavesAnUnlinkedClaimUnreadAndAChapterWithPagesExcluded() = libraryTest { path ->
+        seed(path) {
+            series(7, "/open") { chapter("/claim") { varint(4, 1); varint(6, 5) } }
+            series(7, "/linked") { chapter("/local") }
+        }
+        rawExecute(path, "INSERT INTO manifest_revision (id, chapter_id, revision) SELECT 'rev', chapter_id, 1 FROM imported_chapter WHERE chapter_key = '/local'")
+        withLibrary(path) { db ->
+            db.write { writer ->
+                val chapters = writer.series().flatMap { writer.editions(it.id) }.flatMap { writer.imports.chapters(it.id) }
+                val local = chapters.single { it.facts.key == "/local" }.chapterId
+                writer.markRead(local, ManifestRevisionId("rev"), 0)
+                writer.resetReading(local, 0)
+                writer.imports.discardReading(chapters.single { it.facts.key == "/claim" }.chapterId, 0)
+            }
+            val projection = db.readExport(scope, exportLimits())
+            for (target in AndroidBackupApp.entries) {
+                val book = requireNotNull(projection.prepare(target, choices)).snapshot.series.single()
+                assertEquals("/open", book.key.key)
+                val chapter = book.chapters.single()
+                assertFalse(chapter.isRead.value || chapter.lastPage.isWritten)
+            }
+        }
+    }
+
+    @Test
+    fun historicalMergeEvidenceCannotMarkAnImportedChapterRead() = libraryTest { path ->
+        seed(path) { series(7, "/open") { chapter("/claim") } }
+        val old = storedChapter("/claim", 0, read = true, current = 1, completed = true)
+        val stored = FakeLibrary(titles = mapOf(storedTitle("/open", old)))
+        val projection = withRawConnection(path) { connection ->
+            SqlExportReader(connection, stored, MergeBudget(amplyLimited) {}).read(scope, exportLimits())
+        }
+        val book = requireNotNull(projection.prepare(AndroidBackupApp.Komikku, choices)).snapshot.series.single()
+        assertFalse(book.chapters.single().isRead.value)
+    }
+
+    @Test
+    fun nativeTitleAllowanceIncludesAllItsChapters() = libraryTest { path ->
+        val profile = SourceLinkFixture.addSources(path).first()
+        val ticket = SourceLinkFixture.ticket(path, profile)
+        val chapters = List(20) { RemoteChapterListing("/chapter/$it", "x".repeat(80)) }
+        val listing = RemoteEditionListing("/series", "Title", chapters)
+        val limits = exportLimits(amplyLimited.copy(maxTitleBytes = 1024))
+        withLibrary(path) { db ->
+            db.write { it.remote.addEdition(ticket, listing, ImportFixture.at) }
+            assertFailsWith<MergeTooLargeException> { db.readExport(ExportScope.Library(), limits) }
+            assertEquals(20, db.readExport(ExportScope.Library(), exportLimits()).titles.single().chapters.size)
+        }
+        rawExecute(path, "UPDATE edition SET removed_at = 1")
+        val omitted = withLibrary(path) { it.readExport(ExportScope.Library(), limits) }
+        assertTrue(omitted.titles.isEmpty())
+        assertEquals(1, omitted.omittedTitles)
+    }
+
+    @Test
+    fun savedSearchFiltersWithholdRawAndEscapedPrivatePaths() = libraryTest { path ->
+        fun filter(name: String) = """[{"_type":"HEADER","name":"$name","_cmaps":{"name":"java.lang.String"}}]"""
+        val allowed = filter("""\u002Fpublic""")
+        seed(path) {
+            category("Hidden", 3) { varint(900, 1) }
+            series(7, "/private") { varint(17, 3) }
+            series(7, "/visible")
+            generatedSearch(7, filters = filter("/private"))
+            generatedSearch(7, filters = filter("""\u002Fprivate"""))
+            generatedSearch(7, filters = allowed)
+        }
+        val projection = withLibrary(path) { it.readExport(scope, exportLimits()) }
+        assertEquals(3, projection.searches.size)
+        val komikku = requireNotNull(projection.prepare(AndroidBackupApp.Komikku, choices))
+        assertEquals(listOf(allowed), komikku.snapshot.savedSearches.map { it.filters.value })
+        assertEquals(2, komikku.searchesLeftOut)
+        val mihon = requireNotNull(projection.prepare(AndroidBackupApp.Mihon, choices))
+        assertTrue(mihon.snapshot.savedSearches.isEmpty())
     }
 
     @Test

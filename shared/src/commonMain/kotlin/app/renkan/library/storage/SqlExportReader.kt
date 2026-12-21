@@ -98,7 +98,7 @@ internal class SqlExportReader(
                 val active = chapter.generation == (chapter.currentGeneration ?: 0L)
                 val reading = original.reading.takeIf { active }
                 original.copy(
-                    reading = ImportedReadingFacts(chapter.hasCompletion || reading?.isRead == true, chapter.isBookmarked, reading?.lastPage),
+                    reading = ImportedReadingFacts(reading?.isRead == true, chapter.isBookmarked, reading?.lastPage),
                     history = if (chapter.hasLocalHistory) localHistory(chapter.id) else original.history.takeIf { active },
                 )
             }
@@ -133,21 +133,22 @@ internal class SqlExportReader(
                 rows("SELECT octet_length(chapter_key), chapter_key FROM remote_chapter WHERE edition_id = ?", id.value) { withhold(it.getText(1)) }
                 return@rows
             }
+            val titleStart = budget.textBytes - row.getLong(0)
             val name = row.getText(3)
             val source = row.getLong(5).toString()
             budget.keep(source, key, name, instance.value)
             val memberships = mutableSetOf<CategoryId>()
-            rows("SELECT octet_length(category_id), category_id FROM edition_category WHERE edition_id = ?", id.value) {
+            rows("SELECT octet_length(category_id), category_id FROM edition_category WHERE edition_id = ?", id.value, titleStart = titleStart) {
                 val category = it.getText(1)
                 budget.keep(category)
                 memberships.add(CategoryId(category))
             }
             val facts = ImportedTitleFacts(source, key, title = name)
-            titles.add(ExportTitle(facts, name, row.getLong(6) == 1L, memberships, nativeChapters(id), instance))
+            titles.add(ExportTitle(facts, name, row.getLong(6) == 1L, memberships, nativeChapters(id, titleStart), instance))
         }
     }
 
-    private fun nativeChapters(edition: EditionId): List<ImportedChapterFacts> = buildList {
+    private fun nativeChapters(edition: EditionId, titleStart: Long): List<ImportedChapterFacts> = buildList {
         rows(
             """
             SELECT octet_length(r.chapter_key) + ifnull(octet_length(r.name), 0) + ifnull(octet_length(c.number), 0)
@@ -161,7 +162,7 @@ internal class SqlExportReader(
             LEFT JOIN page ON page.id = p.page_id AND page.manifest_revision_id = p.manifest_revision_id
                 AND p.manifest_revision_id = (SELECT id FROM manifest_revision WHERE chapter_id = c.id ORDER BY revision DESC LIMIT 1)
             WHERE r.edition_id = ? ORDER BY r.position
-            """, edition.value,
+            """, edition.value, titleStart = titleStart,
         ) { row ->
             val key = row.getText(1)
             if (row.getLong(5) == 0L || row.isNull(2)) {
@@ -192,13 +193,13 @@ internal class SqlExportReader(
     private fun SQLiteStatement.optional(column: Int) = if (isNull(column)) null else getLong(column)
 
     /** Each query reports its row's UTF-8 size first, before any text crosses into Kotlin. */
-    private fun rows(sql: String, vararg args: String, accept: (SQLiteStatement) -> Unit) {
+    private fun rows(sql: String, vararg args: String, titleStart: Long? = null, accept: (SQLiteStatement) -> Unit) {
         budget.query()
         connection.prepare(sql).use { statement ->
             statement.bindAll(*args)
             while (statement.step()) {
                 budget.visit()
-                budget.titleText(statement.getLong(0))
+                budget.titleText(statement.getLong(0), before = titleStart?.let { budget.textBytes - it } ?: 0L)
                 accept(statement)
             }
         }

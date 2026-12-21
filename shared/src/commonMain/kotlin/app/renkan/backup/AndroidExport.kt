@@ -119,11 +119,21 @@ private class Selection(
         return input.searches.mapNotNull { search ->
             active()
             val source = written[search.sourceKey] ?: return@mapNotNull null
-            if (!clean(search.name) || !clean(search.query) || !clean(search.filters)) return@mapNotNull null
+            if (!clean(search.name) || !clean(search.query) || !cleanFilters(search.filters)) return@mapNotNull null
             val query = search.query.orEmpty().ifBlank { "" }
             val filters = search.filters.orEmpty().ifBlank { "[]" }
             ImportedSearch(stated(source), search.name, stated(query), stated(filters))
         }.distinct().sortedWith(compareBy<ImportedSearch> { it.source.value.exactText }.thenBy { it.name }.thenBy { it.query.value }.thenBy { it.filters.value })
+    }
+
+    private fun cleanFilters(filters: String?): Boolean {
+        if (!clean(filters)) return false
+        if (filters == null || '\\' !in filters) return true
+        var allowed = true
+        validateFilterList(filters, RecordBudget(filters.length, active)) { value ->
+            if (!clean(value)) allowed = false
+        }
+        return allowed
     }
 
     private fun orders(used: Set<CategoryId>): Map<CategoryId, Long> {

@@ -4,10 +4,10 @@ private const val STRING = "java.lang.String"
 private const val INTEGER = "java.lang.Integer"
 private const val BOOLEAN = "java.lang.Boolean"
 
-internal fun validateFilterList(text: String, budget: RecordBudget) {
+internal fun validateFilterList(text: String, budget: RecordBudget, onText: (String) -> Unit = {}) {
     val input = DocumentInput(text.encodeToByteArray(), budget.ensureActive)
     val cursor = JsonCursor(input, budget, maxDepth = 7, maxTextBytes = 256)
-    SearchFilters(cursor, budget).array()
+    SearchFilters(cursor, budget, onText).array()
     cursor.finish()
 }
 
@@ -16,7 +16,7 @@ private fun expectShape(valid: Boolean) {
 }
 
 /** Keys may arrive in any order. Retain only what is needed to check the current node when it closes. */
-private class SearchFilters(private val json: JsonCursor, private val budget: RecordBudget) {
+private class SearchFilters(private val json: JsonCursor, private val budget: RecordBudget, private val onText: (String) -> Unit) {
     private var nodes = 0
 
     fun array() {
@@ -28,6 +28,7 @@ private class SearchFilters(private val json: JsonCursor, private val budget: Re
         budget.add()
         val value = json.text()
         if (value.any { it.isISOControl() }) throw TextLimitExceeded(isKey = false)
+        onText(value)
         return value
     }
 
