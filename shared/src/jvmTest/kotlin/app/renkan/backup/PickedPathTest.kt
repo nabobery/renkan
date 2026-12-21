@@ -274,11 +274,14 @@ class PickedPathTest {
                 assertEquals(2, db.read { it.imports.receipts().size })
                 assertEquals(2, fixture.driver.writes)
 
+                // Staging recreates this directory and leaves it behind even after deleting the copy.
+                Files.delete(fixture.directory)
                 RandomAccessFile(file.toFile(), "rw").use { it.setLength(shares.preview.backup.maxCompressedBytes + 1) }
                 val checks = fixture.usage.size
                 window.choose()
                 val refused = window.frame.first { it.step == RestoreStep.Refused }
                 assertEquals(BackupState.Idle(PreviewProblem.TooLarge), refused.state)
+                assertTrue(Files.notExists(fixture.directory), "The oversized backup reached staging")
                 assertEquals(checks, fixture.usage.size)
                 assertEquals(2, fixture.driver.writes)
                 assertEquals(2, db.read { it.imports.receipts().size })
