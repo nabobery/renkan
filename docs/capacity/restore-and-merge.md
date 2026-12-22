@@ -297,7 +297,7 @@ The 1,024 and 2,048 MiB classes are unchanged. A 20,000 chapter library is about
 
 ## Proposed conservative profile
 
-This profile proposes limits. The desktop app uses its desktop rows, and Android sets none yet. It admits only shapes that passed every gate together, at the sizes measured, and does not extrapolate between them. The chapter cap is the binding limit, and 20,000 chapters is a provisional development target.
+This profile proposes limits. The desktop app applies its 20,000 chapter cap, and Android sets none yet. It admits only shapes that passed every gate together, at the sizes measured, and does not extrapolate between them. The chapter cap is the binding limit, and 20,000 chapters is a provisional development target.
 
 | Platform and class | Restore | Merge |
 | --- | --- | --- |
@@ -312,13 +312,13 @@ The emulator rows are emulator results. A phone needs its own row before any And
 
 ### Desktop limits in use
 
-The desktop app uses the desktop rows of this profile as provisional development targets:
+The desktop app applies this profile's desktop cap as a provisional development target:
 
 - A backup with more than 20,000 chapters is refused as too large while it is read, before anything is written. The cap is how the 2 s write target is kept, since nothing times a write that has started.
 - The budget is split into a preview share and a merge share as described above. A restore keeps three quarters of the preview's lease for the decoded file and an eighth of the rest of its share for writing, and each set of a comparison asks for the least its limits allow, as the measured runs did.
-- The budget is the app's maximum heap less 288 MiB for an open chapter and the rest of the app. The packaged app sets no maximum heap, so the JVM's default of a quarter of the machine's memory applies. On a 2 GiB machine that leaves 224 MiB, a 56 MiB merge share and a preview of about 160,000 records, which still holds a 20,000 chapter library.
+- The budget is the app's maximum heap less 288 MiB for an open chapter and the rest of the app. The packaged app sets no maximum heap, so the JVM's default of a quarter of the machine's memory applies. On a 2 GiB machine that leaves 224 MiB, a 56 MiB merge share and a preview of about 160,000 records, which still holds a 20,000 chapter library. That is less than the 298.7 MiB the 512 MiB rows above were measured with. Below a maximum heap of about 343 MiB, the preview's share can't hold its smallest limits and no backup can be checked.
 
-These limits were measured through the harness, which hands the backup over directly, not through the app's own file dialog. The size of the library a backup merges into is not capped: the measured merges went into a library a tenth the size of the backup.
+These limits were measured through the harness, which hands the backup over directly, not through the app's own file dialog. Free space on the database volume isn't checked before a write. The size of the library a backup merges into is not capped: the measured merges went into a library a tenth the size of the backup.
 
 ## Still needed from a physical device
 
