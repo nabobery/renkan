@@ -555,7 +555,10 @@ class SourceController(
                 )
             }
         } catch (_: SameTitleException) {
-            showIfStillOpened(listing) { it.copy(asksSameTitle = true) }
+            // A source that stopped being ready meanwhile withdrew the question with its matches.
+            synchronized(lock) {
+                if (opened === listing && listing.canMatch(mutableState.value.sources)) showTitle { it.copy(asksSameTitle = true) }
+            }
         } catch (_: ImportedEditionException) {
             say(KEPT_SEPARATELY)
         }
