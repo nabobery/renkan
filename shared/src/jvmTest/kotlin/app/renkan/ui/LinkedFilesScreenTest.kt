@@ -39,6 +39,7 @@ import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportOutcome
 import app.renkan.library.storage.ImportRecord
+import app.renkan.library.storage.SourceLinkFixture
 import app.renkan.library.storage.integrityProblems
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
@@ -280,6 +281,52 @@ class LinkedFilesScreenTest {
                 onNodeWithText("Bookmark").performClick()
                 awaitBookmarked(library, "Member title")
                 onNodeWithContentDescription("More actions for Name of /m2 in Member title").performScrollTo().performClick()
+                onNodeWithText("Link a file…").assertIsDisplayed()
+            }
+        }
+    }
+
+    @Test
+    fun aTitleFromABackupLinkedToASourceOffersNoFileLink() = libraryTest { path ->
+        val titles = listOf(
+            SourceLinkFixture.title(
+                shown = "Sourced title",
+                chapters = listOf(SourceLinkFixture.chapter(SourceLinkFixture.book("B1")), SourceLinkFixture.chapter(SourceLinkFixture.book("B2"))),
+            ),
+            SourceLinkFixture.title(seriesKey = "/plain", shown = "Plain title", chapters = listOf(SourceLinkFixture.chapter("/p1"))),
+        )
+        val sourced = SourceLinkFixture.restore(path, titles).getValue(SourceLinkFixture.series)
+        val source = SourceLinkFixture.addSources(path)[0]
+        val ticket = SourceLinkFixture.ticket(path, source)
+        withLibrary(path) { db ->
+            db.write { writer ->
+                // The source lists one of the two chapters, so the other is known only from the backup.
+                val listing = SourceLinkFixture.listing(listOf(SourceLinkFixture.book("B1")))
+                writer.remote.linkImportedEdition(with(SourceLinkFixture) { writer.linkWrite(ticket, sourced, ImportFixture.collection, listing) })
+            }
+        }
+        withController(path) { library ->
+            val listed = library.listed()
+            val linked = listed.editions.single { it.id == sourced }
+            assertTrue(linked.fromSource)
+            assertEquals(2, linked.chapters.count { it.revision == null })
+            val plain = listed.editions.single { it.seriesTitle == "Plain title" }
+
+            runComposeUiTest {
+                setContent { RenkanApp(library = library, darkTheme = false) }
+                // A title that follows a source gets its pages from there, chapter by chapter, never from a file.
+                for (chapter in linked.chapters) {
+                    onNodeWithContentDescription("More actions for ${chapter.title} in ${linked.seriesTitle}").performScrollTo().performClick()
+                    onAllNodesWithText("Link a file…").assertCountEquals(0)
+                    onAllNodesWithText("Link a folder…").assertCountEquals(0)
+                    onNodeWithText("Bookmark").performClick()
+                    awaitDescribing(library) { state -> state.activity == null && state.editions.single { it.id == sourced }.chapters.single { it.id == chapter.id }.bookmarked }
+                    waitForIdle()
+                }
+
+                // A title from the same backup without a source still links a file.
+                val chapter = plain.chapters.single()
+                onNodeWithContentDescription("More actions for ${chapter.title} in Plain title").performScrollTo().performClick()
                 onNodeWithText("Link a file…").assertIsDisplayed()
             }
         }

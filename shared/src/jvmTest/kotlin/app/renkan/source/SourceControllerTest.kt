@@ -58,6 +58,7 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
@@ -2330,6 +2331,77 @@ class SourceControllerTest {
         until { it.notice != null }
         assertNotNull(importedLink(edition))
         assertEquals(edition, library.state.value.unlisted?.id)
+    }
+
+    @Test
+    fun leavingReadyDropsAKeptApartChoiceThatStoredNothing() = sourcesTest {
+        val edition = askAboutSameTitleAfterKeepingApart()
+        val before = storedEditions()
+        val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
+        installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
+        val damaged = until { it.sources.single().standing == SourceStanding.ExtensionDamaged }.browsing!!.opened!!
+        assertTrue(damaged.matches.isEmpty())
+        assertFalse(damaged.keepsApart)
+        assertFalse(damaged.asksSameTitle)
+
+        installed.value = ExtensionsState(loaded = true)
+        val ready = until { it.sources.single().standing == SourceStanding.Ready }.browsing!!.opened!!
+        assertEquals(edition, ready.matches.singleOrNull()?.editionId)
+        assertFalse(ready.keepsApart)
+        assertEquals(before, storedEditions())
+        assertNull(importedLink(edition))
+    }
+
+    @Test
+    fun anAddRefusedForItsNameAfterTheSourceStoppedBeingReadyAsksNothing() = sourcesTest {
+        setUp()
+        sources.open(ListedTitle("/s/1", "Title 1"))
+        browsing { it.opened?.chapters != null }
+        sources.add()
+        library { it.editions.isNotEmpty() }
+        val source = setUp(1)
+        sources.open(ListedTitle("/s/1", "title  1"))
+        browsing { it.opened?.chapters != null }
+        val armed = AtomicBoolean(true)
+        val adding = CompletableDeferred<Unit>()
+        val go = CompletableDeferred<Unit>()
+        beforeLibrary = {
+            if (armed.compareAndSet(true, false)) {
+                adding.complete(Unit)
+                go.await()
+            }
+        }
+        sources.add()
+        withTimeout(20_000) { adding.await() }
+        val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
+        installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
+        until { state -> state.sources.single { it.id == source.id }.standing == SourceStanding.ExtensionDamaged }
+        go.complete(Unit)
+        // Nothing says the refused add ended, so give it time to show a question it should not.
+        kotlinx.coroutines.delay(500)
+        val opened = sources.state.value.browsing!!.opened!!
+        assertFalse(opened.added)
+        assertEquals(1, library.openDatabase().read { it.series() }.size)
+        assertFalse(opened.asksSameTitle)
+    }
+
+    @Test
+    fun returningToReadyDoesNotOfferAMatchKeptApartFromAStoredEdition() = sourcesTest {
+        val edition = openMatch()
+        sources.read("/b/1")
+        sources.keepApart()
+        withTimeout(20_000) { library.reader.filterNotNull().first() }
+        val stored = storedEditions()
+        assertEquals(2, stored.size)
+        val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
+        installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
+        until { it.sources.single().standing == SourceStanding.ExtensionDamaged }
+
+        installed.value = ExtensionsState(loaded = true)
+        val ready = until { it.sources.single().standing == SourceStanding.Ready }.browsing!!.opened!!
+        assertTrue(ready.matches.isEmpty())
+        assertEquals(stored, storedEditions())
+        assertNull(importedLink(edition))
     }
 
     @Test
