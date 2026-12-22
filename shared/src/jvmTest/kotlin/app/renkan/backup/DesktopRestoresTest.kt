@@ -9,6 +9,7 @@ import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.libraryRows
 import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.query
 import app.renkan.library.storage.seed
 import java.io.InputStream
 import java.nio.file.Path
@@ -27,7 +28,7 @@ import kotlinx.coroutines.withTimeout
 
 private const val MIB = 1024L * 1024
 
-/** What the desktop launcher leaves for backups on a 512 MiB heap, the smallest it gets by default on a 2 GiB machine. */
+/** What the desktop launcher would leave for backups on a 512 MiB heap, half the heap the app runs with. */
 private const val SMALL_DESKTOP = 512 * MIB - 288 * MIB
 
 class DesktopRestoresTest {
@@ -101,6 +102,16 @@ class DesktopRestoresTest {
         }
     }
 
+    /** Each imported title with its key, followed by each of its chapters with the bits of its number. */
+    private fun imported(path: String): List<String> = query(
+        path,
+        """
+        SELECT s.title, e.series_key, c.chapter_key, c.number_bits FROM imported_edition e
+        JOIN edition d ON d.id = e.edition_id JOIN series s ON s.id = d.series_id
+        LEFT JOIN imported_chapter c ON c.edition_id = e.edition_id ORDER BY e.series_key, c.chapter_key
+        """,
+    )
+
     private suspend fun Desktop.receipts(): Int = library.openDatabase().read { it.imports.receipts().size }
 
     /** Chooses [bytes] and names the app when asked, and returns the first frame that shows or refuses it. */
@@ -121,6 +132,7 @@ class DesktopRestoresTest {
         val imported = assertIs<RestoreStatus.Imported>(w.status.first { it is RestoreStatus.Imported })
         assertEquals(false, imported.isMerge)
         assertEquals(1, receipts())
+        assertEquals(listOf("Kept|K|NULL|NULL", "Shown|S|c|${1f.toRawBits()}"), imported(it))
     }
 
     @Test
@@ -137,6 +149,7 @@ class DesktopRestoresTest {
         val imported = assertIs<RestoreStatus.Imported>(w.status.first { it is RestoreStatus.Imported && it !== prior })
         assertTrue(imported.isMerge)
         assertEquals(2, receipts())
+        assertEquals(listOf("Kept|K|NULL|NULL", "New|N|NULL|NULL", "Shown|S|c|${1f.toRawBits()}"), imported(it))
     }
 
     @Test
