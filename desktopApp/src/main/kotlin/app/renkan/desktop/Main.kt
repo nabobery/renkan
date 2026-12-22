@@ -13,7 +13,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
-import app.renkan.backup.BackupController
+import app.renkan.backup.DesktopRestores
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.NoGrants
@@ -37,7 +37,7 @@ fun main() {
     val data = Files.createDirectories(dataDirectory())
     val picker = DesktopChapterPicker()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    lateinit var backups: BackupController
+    lateinit var backups: DesktopRestores
     val library = LibraryController(
         databasePath = data.resolve("library.db").toString(),
         documents = PathDocuments(),
@@ -51,7 +51,8 @@ fun main() {
         beforeReading = { backups.current()::end },
     )
     val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Desktop.run { inputBytes + tileBytes } - OTHER_HEAP_BYTES
-    backups = BackupController(picker.backups, data.resolve("backups"), library.state, available, scope)
+    backups = DesktopRestores(library, data.resolve("backups"), available, scope)
+    val backupWindow = backups.openWindow(picker.backups)
     application {
         val interfaceScope = rememberCoroutineScope()
         var quitting by remember { mutableStateOf(false) }
@@ -84,7 +85,7 @@ fun main() {
                 window.minimumSize = Dimension(360, 480)
                 picker.owner = window
             }
-            RenkanApp(library, backups = backups)
+            RenkanApp(library, backups = backupWindow)
         }
     }
 }

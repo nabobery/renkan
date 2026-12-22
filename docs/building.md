@@ -128,9 +128,9 @@ On Android and desktop, **Check a backup** shows what a backup from Mihon, Komik
 
 ### Restore, merge and linked chapters
 
-Desktop and Android stop at the preview. Neither app offers **Review import** or **Confirm import** yet. The [capacity measurements](capacity/restore-and-merge.md) still lack phone results for write times and native memory, including SQLite's page cache.
+The desktop app offers **Review import** and **Confirm import**. It refuses a backup with more than 20,000 chapters as too large before anything is written. Android stops at the preview for now, because the [capacity measurements](capacity/restore-and-merge.md) still lack phone results for write times and native memory, including SQLite's page cache.
 
-In the shared screen tests, a fresh restore puts the selected records into an empty library. If the library already has content, even removed titles, a merge lets you choose an existing collection or start a new one. For an existing collection, check that the backup came from the same library and say whether it came from the same device. **Compare** shows the changes before you review and confirm them.
+On the desktop, a fresh restore puts the selected records into an empty library. If the library already has content, even removed titles, a merge lets you choose an existing collection or start a new one. For an existing collection, check that the backup came from the same library and say whether it came from the same device. **Compare** shows the changes before you review and confirm them.
 
 Backups contain no pages. If your test library already has an imported title without a source, open **More actions** for a chapter without pages. Choose **Link a file…** for a CBZ or ZIP archive or **Link a folder…** for a folder of page images. Pick a file or folder that no other chapter uses. Each choice links one chapter. Restore a removed title before linking it. Linking leaves membership and reading progress unchanged.
 

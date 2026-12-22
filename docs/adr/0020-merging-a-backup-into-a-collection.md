@@ -2,9 +2,9 @@
 
 ## Status
 
-Proposed. Extends the writing and recovery rules of [ADR 0019](./0019-imported-titles-without-pages.md) to libraries that have content.
+Accepted on desktop. Extends the writing and recovery rules of [ADR 0019](./0019-imported-titles-without-pages.md) to libraries that have content.
 
-The shared screen tests compare, confirm and write a merge. Desktop and Android offer preview only. The separate memory shares for preview and merge still need [measurements on a phone](../capacity/restore-and-merge.md#still-needed-from-a-physical-device), including the memory used by SQLite.
+The desktop app compares, confirms and writes a merge, with separate memory shares for the preview and the merge and the [desktop limits](../capacity/restore-and-merge.md#desktop-limits-in-use). Android still offers preview only, and stays Proposed there until the shares have been [measured on a phone](../capacity/restore-and-merge.md#still-needed-from-a-physical-device), including the memory used by SQLite.
 
 ## Context
 

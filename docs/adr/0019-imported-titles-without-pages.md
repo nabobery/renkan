@@ -2,9 +2,9 @@
 
 ## Status
 
-Proposed. Narrows one rule of [ADR 0011](./0011-source-instances-and-remote-editions.md), as described below.
+Accepted on desktop. Narrows one rule of [ADR 0011](./0011-source-instances-and-remote-editions.md), as described below.
 
-The shared screen tests restore a backup into an empty library. Desktop and Android offer preview only. Both still need [measured limits for writes](./0018-backup-previews.md#confirmation-in-an-isolated-library).
+The desktop app restores a backup into an empty library, within the [desktop limits](../capacity/restore-and-merge.md#desktop-limits-in-use). Android still offers preview only, and stays Proposed there until a phone has been measured against the [limits for writes](./0018-backup-previews.md#confirmation-in-an-isolated-library).
 
 ## Context
 
