@@ -14,6 +14,7 @@ import app.renkan.library.storage.seed
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -183,9 +184,15 @@ class DesktopRestoresTest {
 
     @Test
     fun aRestoreWaitsForFreeSpaceOnTheLibrarysDisk() {
-        val full: (Path) -> Long = { DESKTOP_WRITE_SPACE - 1 }
-        val unreadable: (Path) -> Long = { throw IOException("no file store") }
-        for (freeSpace in listOf(full, unreadable)) desktop(freeSpace = freeSpace) { path ->
+        val full: () -> (Path) -> Long = { { DESKTOP_WRITE_SPACE - 1 } }
+        val unreadable: () -> (Path) -> Long = { { throw IOException("no file store") } }
+        // Enough when it is prepared, and too little when it is written.
+        val fillsBeforeWriting: () -> (Path) -> Long = {
+            val checks = AtomicInteger()
+            val check: (Path) -> Long = { if (checks.getAndIncrement() == 0) DESKTOP_WRITE_SPACE else DESKTOP_WRITE_SPACE - 1 }
+            check
+        }
+        for (freeSpace in listOf(full, unreadable, fillsBeforeWriting)) desktop(freeSpace = freeSpace()) { path ->
             val rows = libraryRows(path)
             val (w, shown) = chosen(proto(content))
             assertIs<BackupState.Shown>(shown.state)
@@ -222,7 +229,9 @@ class DesktopRestoresTest {
                     free.set(DESKTOP_WRITE_SPACE - 1)
                     w.merge.confirm()
                 }
-                w.merging { it.problem == MergeProblem.NotEnoughSpace }
+                val refused = w.merging { it.problem == MergeProblem.NotEnoughSpace }
+                assertEquals(MergeStage.Compared, refused.stage)
+                assertTrue(refused.preview != null)
                 w.close()
                 w.current().end()
                 assertEquals(1, receipts(), "fills after review: $fillsAfterReview")

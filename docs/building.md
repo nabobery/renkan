@@ -128,7 +128,7 @@ On Android and desktop, **Check a backup** shows what a backup from Mihon, Komik
 
 ### Restore, merge and linked chapters
 
-The desktop app offers **Review import** and **Confirm import**. It refuses a backup with more than 20,000 chapters as too large before anything is written, and it writes nothing while the disk that holds your library has less than 72 MiB free. Android stops at the preview for now, because the [capacity measurements](capacity/restore-and-merge.md) still lack phone results for write times and native memory, including SQLite's page cache.
+The desktop app offers **Review import** and **Confirm import**. It refuses a backup with more than 20,000 chapters as too large before anything is written, and before it prepares an import and again before it writes it, it needs at least 72 MiB free on the disk that holds your library. It refuses when there is less or the free space can't be read. Android stops at the preview for now, because the [capacity measurements](capacity/restore-and-merge.md) still lack phone results for write times and native memory, including SQLite's page cache.
 
 On the desktop, a fresh restore puts the selected records into an empty library. If the library already has content, even removed titles, a merge lets you choose an existing collection or start a new one. For an existing collection, check that the backup came from the same library and say whether it came from the same device. **Compare** shows the changes before you review and confirm them.
 
