@@ -46,7 +46,7 @@ Compare only category names with the library, since Renkan can't reliably tell w
 
 ### Confirmation in an isolated library
 
-The platform launchers still offer preview only. An internal confirmation flow needs a capacity policy for the open library and its staging directory. It can decline at any stage. Recheck the resident listing, available memory and database volume before writing. Wire limits bound decoding and mapping independently of this decision.
+The desktop app offers confirmation, within the [desktop limits](../capacity/restore-and-merge.md#desktop-limits-in-use). Those limits were measured through the capacity harness rather than in the app with its file dialog. Before preparing and again before writing, the desktop requires 72 MiB free on the disk that holds the library and refuses the write when it can't read the free space. Android still offers preview only. A confirmation flow needs a capacity policy for the open library and its staging directory. It can decline at any stage. Recheck the resident listing, available memory and database volume before writing. Wire limits bound decoding and mapping independently of this decision.
 
 Keep the full preview reservation until the retained data has a proven upper bound. Refuse a fresh write if the remaining budget cannot cover preparation or if a required capacity check is unavailable. A receipt still permits inspecting another backup.
 

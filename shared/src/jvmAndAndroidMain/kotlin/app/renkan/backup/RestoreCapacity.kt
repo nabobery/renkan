@@ -67,7 +67,10 @@ internal data class RestoreSpace(val retained: Long, val scratch: Long) {
 
 internal class RestoreTarget(val database: Path, val staging: Path)
 
-/** Null declines admission. Include resident and concurrent work in each measured bound. */
+/**
+ * Null declines admission for lack of memory, and a [PreviewRefusal] declines it with its own reason. Include
+ * resident and concurrent work in each measured bound.
+ */
 internal fun interface RestoreCapacity {
     suspend fun admit(target: RestoreTarget, usage: RestoreUsage): RestoreSpace?
 }

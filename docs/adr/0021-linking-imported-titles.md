@@ -2,9 +2,9 @@
 
 ## Status
 
-Proposed. Decides the linking that [ADR 0019](./0019-imported-titles-without-pages.md) leaves to a later decision. Narrows what ordinary Add and Read from a source do in [ADR 0011](./0011-source-instances-and-remote-editions.md), and what adding files does in [ADR 0004](./0004-device-local-file-access-and-relink.md), for titles that came from a backup.
+Accepted on desktop. Decides the linking that [ADR 0019](./0019-imported-titles-without-pages.md) leaves to a later decision. Narrows what ordinary Add and Read from a source do in [ADR 0011](./0011-source-instances-and-remote-editions.md), and what adding files does in [ADR 0004](./0004-device-local-file-access-and-relink.md), for titles that came from a backup.
 
-The library screen offers **Link a file…**, **Link a folder…** and **Add to library** for eligible imported titles. Neither app can create those titles from a backup yet.
+The library screen offers **Link a file…**, **Link a folder…** and **Add to library** for eligible imported titles. The desktop app creates those titles by restoring or merging a backup. Android can't create them yet, and this stays Proposed there until Android offers restore.
 
 ## Context
 

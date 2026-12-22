@@ -1,6 +1,6 @@
 # Restore and merge capacity
 
-This records what restoring and merging a backup cost on generated libraries, and proposes the most each platform and heap class should admit. Neither restore nor merge is offered in either app yet, and nothing here changes that. Accepting these numbers comes before any of it is wired in. [ADR 0020](../adr/0020-merging-a-backup-into-a-collection.md) keeps merging unavailable until limits exist.
+This records what restoring and merging a backup cost on generated libraries, and proposes the most each platform and heap class should admit. The desktop app restores and merges within the [limits below](#desktop-limits-in-use). Android offers neither yet: [ADR 0020](../adr/0020-merging-a-backup-into-a-collection.md) keeps merging unavailable there until a phone has been measured.
 
 The harness is in `shared/src/capacityTest`, and the scripts that run it are in [`tools/capacity`](../../tools/capacity/README.md). Each run drives the real `LibraryController` and `RestoreController` through a generated Mihon backup, in a fresh process with fresh data. The raw results stay under `shared/build/capacity/`. No backup, library or path is committed.
 
@@ -297,7 +297,7 @@ The 1,024 and 2,048 MiB classes are unchanged. A 20,000 chapter library is about
 
 ## Proposed conservative profile
 
-This profile proposes limits and does not set them. It admits only shapes that passed every gate together, at the sizes measured, and does not extrapolate between them. The chapter cap is the binding limit, and 20,000 chapters is a provisional development target.
+This profile proposes limits. The desktop app applies its 20,000 chapter cap, and Android sets none yet. It admits only shapes that passed every gate together, at the sizes measured, and does not extrapolate between them. The chapter cap is the binding limit, and 20,000 chapters is a provisional development target.
 
 | Platform and class | Restore | Merge |
 | --- | --- | --- |
@@ -309,6 +309,16 @@ This profile proposes limits and does not set them. It admits only shapes that p
 Above 20,000 chapters, the 2 s write gate fails wherever the preview admits the file. Raising the cap needs either a shorter transaction or a decision to relax that gate. The gates say to investigate before relaxing one.
 
 The emulator rows are emulator results. A phone needs its own row before any Android limit is set.
+
+### Desktop limits in use
+
+The desktop app applies this profile's desktop cap as a provisional development target:
+
+- A backup with more than 20,000 chapters is refused as too large while it is read, before anything is written. The cap is how the 2 s write target is kept, since nothing times a write that has started.
+- The budget is split into a preview share and a merge share as described above. A restore keeps three quarters of the preview's lease for the decoded file and an eighth of the rest of its share for writing, and each set of a comparison asks for the least its limits allow, as the measured runs did.
+- The budget is the app's maximum heap less 288 MiB for an open chapter and the rest of the app. The app runs with a 1 GiB maximum heap, which leaves 736 MiB, so both shares reach their caps: 64 MiB for merging and about 508 MiB for the preview. That is more than the 298.7 MiB the 512 MiB rows above were measured with. Below a maximum heap of about 343 MiB, the preview's share can't hold its smallest limits and no backup can be checked.
+
+These limits were measured through the harness, which hands the backup over directly, not through the app's own file dialog. Before preparing a restore or merge and again before writing it, the desktop requires 72 MiB free on the disk that holds the library: 1.25 times 32 MiB, twice the largest database and journal measured at 20,000 chapters, plus 32 MiB. It refuses the write when it can't read the free space. The size of the library a backup merges into is not capped: the measured merges went into a library a tenth the size of the backup.
 
 ## Still needed from a physical device
 
