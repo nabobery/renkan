@@ -1119,10 +1119,14 @@ class SourceController(
                 // At once, so no title is shown with the web page of a site that is no longer allowed.
                 val browsing = state.browsing?.run {
                     val configured = sources.firstOrNull { it.id == source }
+                    // The matches go, and with them what the person answered about them.
+                    val withdrawn = configured?.standing != SourceStanding.Ready || configured.connection != connection
                     copy(opened = opened?.copy(
                         details = opened.details.on(configured),
+                        asksSameTitle = opened.asksSameTitle && !withdrawn,
+                        keepsApart = opened.keepsApart && !withdrawn,
                         matchLookup = when {
-                            configured?.standing != SourceStanding.Ready || configured.connection != connection -> MatchLookup.Known()
+                            withdrawn -> MatchLookup.Known()
                             checking != null && checking === recheck && writingLink == null ->
                                 recovered.takeIf { state.link == null } ?: MatchLookup.Failed()
                             else -> opened.matchLookup

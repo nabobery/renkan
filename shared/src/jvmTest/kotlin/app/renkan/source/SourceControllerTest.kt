@@ -2333,6 +2333,44 @@ class SourceControllerTest {
     }
 
     @Test
+    fun leavingReadyDropsAKeptApartChoiceThatStoredNothing() = sourcesTest {
+        val edition = askAboutSameTitleAfterKeepingApart()
+        val before = storedEditions()
+        val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
+        installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
+        val damaged = until { it.sources.single().standing == SourceStanding.ExtensionDamaged }.browsing!!.opened!!
+        assertTrue(damaged.matches.isEmpty())
+        assertFalse(damaged.keepsApart)
+        assertFalse(damaged.asksSameTitle)
+
+        installed.value = ExtensionsState(loaded = true)
+        val ready = until { it.sources.single().standing == SourceStanding.Ready }.browsing!!.opened!!
+        assertEquals(edition, ready.matches.singleOrNull()?.editionId)
+        assertFalse(ready.keepsApart)
+        assertEquals(before, storedEditions())
+        assertNull(importedLink(edition))
+    }
+
+    @Test
+    fun returningToReadyDoesNotOfferAMatchKeptApartFromAStoredEdition() = sourcesTest {
+        val edition = openMatch()
+        sources.read("/b/1")
+        sources.keepApart()
+        withTimeout(20_000) { library.reader.filterNotNull().first() }
+        val stored = storedEditions()
+        assertEquals(2, stored.size)
+        val active = library.openDatabase().read { it.activation.record(KOMGA).active }!!
+        installed.value = ExtensionsState(loaded = true, extensions = listOf(ExtensionStatus(KOMGA, active = active, standing = Standing.Damaged)))
+        until { it.sources.single().standing == SourceStanding.ExtensionDamaged }
+
+        installed.value = ExtensionsState(loaded = true)
+        val ready = until { it.sources.single().standing == SourceStanding.Ready }.browsing!!.opened!!
+        assertTrue(ready.matches.isEmpty())
+        assertEquals(stored, storedEditions())
+        assertNull(importedLink(edition))
+    }
+
+    @Test
     fun aReconnectedSourceCannotStoreAnEditionFromThePreviousConnection() = sourcesTest {
         val source = setUp()
         val pending = startLibraryLink()
