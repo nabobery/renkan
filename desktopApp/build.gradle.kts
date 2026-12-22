@@ -22,7 +22,7 @@ dependencies {
 compose.desktop {
     application {
         mainClass = "app.renkan.desktop.MainKt"
-        jvmArgs += listOf("-Dapple.awt.application.appearance=system")
+        jvmArgs += listOf("-Dapple.awt.application.appearance=system", "-Xmx1g")
 
         nativeDistributions {
             targetFormats(TargetFormat.Dmg, TargetFormat.Msi)
