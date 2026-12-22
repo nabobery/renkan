@@ -62,6 +62,9 @@ enum class PreviewProblem {
     TooLarge,
     NotEnoughMemory,
 
+    /** The disk that holds the library has too little free space for the write, or it could not be checked. */
+    NotEnoughSpace,
+
     /** Its size differed from the one its provider gave. */
     Incomplete,
 

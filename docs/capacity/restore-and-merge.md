@@ -318,7 +318,7 @@ The desktop app applies this profile's desktop cap as a provisional development 
 - The budget is split into a preview share and a merge share as described above. A restore keeps three quarters of the preview's lease for the decoded file and an eighth of the rest of its share for writing, and each set of a comparison asks for the least its limits allow, as the measured runs did.
 - The budget is the app's maximum heap less 288 MiB for an open chapter and the rest of the app. The app runs with a 1 GiB maximum heap, which leaves 736 MiB, so both shares reach their caps: 64 MiB for merging and about 508 MiB for the preview. That is more than the 298.7 MiB the 512 MiB rows above were measured with. Below a maximum heap of about 343 MiB, the preview's share can't hold its smallest limits and no backup can be checked.
 
-These limits were measured through the harness, which hands the backup over directly, not through the app's own file dialog. Free space on the database volume isn't checked before a write. The size of the library a backup merges into is not capped: the measured merges went into a library a tenth the size of the backup.
+These limits were measured through the harness, which hands the backup over directly, not through the app's own file dialog. Before preparing a restore or merge and again before writing it, the desktop requires 72 MiB free on the disk that holds the library: 1.25 times 32 MiB, twice the largest database and journal measured at 20,000 chapters, plus 32 MiB. It refuses the write when it can't read the free space. The size of the library a backup merges into is not capped: the measured merges went into a library a tenth the size of the backup.
 
 ## Still needed from a physical device
 

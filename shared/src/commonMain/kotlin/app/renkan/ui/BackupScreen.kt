@@ -449,11 +449,14 @@ private fun BackupState.status(): String = when (this) {
 
 private fun BackupPreview.included(group: PreviewGroup): Int = groups.firstOrNull { it.group == group }?.count?.included ?: 0
 
+internal const val NOT_ENOUGH_SPACE = "There isn't enough free space on the disk that holds your library, or Renkan couldn't check it. Free some space and try again."
+
 private fun PreviewProblem.explanation(): String = when (this) {
     PreviewProblem.UnsupportedFormat -> "Renkan can't check this kind of backup yet."
     PreviewProblem.Unreadable -> "The file is damaged, incomplete or no backup."
     PreviewProblem.TooLarge -> "The backup is too large for Renkan to check on this device."
     PreviewProblem.NotEnoughMemory -> "There isn't enough memory to check a backup now."
+    PreviewProblem.NotEnoughSpace -> NOT_ENOUGH_SPACE
     PreviewProblem.Incomplete -> "The file's size changed while Renkan copied it, or only part of it arrived. Try again."
     PreviewProblem.Unavailable -> "Renkan couldn't open or copy the file. It may have moved, or access to it may have ended."
 }

@@ -73,6 +73,9 @@ internal enum class MergeProblem {
 
     /** The library was changing when the import was confirmed. */
     LibraryBusy,
+
+    /** The disk that holds the library has too little free space for the import, or it could not be checked. */
+    NotEnoughSpace,
 }
 
 /** A page of the chapters of one listed title that have something to accept. */

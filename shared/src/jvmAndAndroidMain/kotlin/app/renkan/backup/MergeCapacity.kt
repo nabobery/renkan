@@ -24,6 +24,9 @@ internal data class MergeUsage(val phase: MergePhase, val file: RestoreUsage, va
  * [MergePhase.Prepare] and [MergePhase.Commit] name what a second set takes beside the first, with what writing it needs.
  * It is apart from [RestoreCapacity], since what is measured for a first import says nothing about a merge.
  */
+/** Thrown by a [MergeCapacity] when the library's disk can't take the import, which leaves the comparison open. */
+internal class MergeSpaceRefusal : Exception()
+
 internal fun interface MergeCapacity {
     suspend fun admit(target: RestoreTarget, usage: MergeUsage): Long?
 }

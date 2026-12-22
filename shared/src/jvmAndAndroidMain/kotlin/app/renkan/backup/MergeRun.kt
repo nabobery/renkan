@@ -481,6 +481,8 @@ internal class MergeRun(
             if (synchronized(lock) { requests.value.review === review && shows(listing) }) throw refusal else return
         } catch (_: NoRoom) {
             MergeProblem.NoRoomToImport
+        } catch (_: MergeSpaceRefusal) {
+            MergeProblem.NotEnoughSpace
         } catch (_: MergeTooLargeException) {
             MergeProblem.TooLarge
         } catch (_: Exception) {

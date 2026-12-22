@@ -11,8 +11,10 @@ import app.renkan.library.storage.libraryRows
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.query
 import app.renkan.library.storage.seed
+import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
@@ -59,14 +61,15 @@ class DesktopRestoresTest {
         }
     }
 
-    private class Desktop(path: String, available: Long) {
+    private class Desktop(path: String, available: Long, freeSpace: ((Path) -> Long)?) {
         val driver = RestoreDriver()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val library = LibraryController(path, PathDocuments(), object : ChapterPicker {
             override suspend fun pickArchive() = error("Unexpected archive")
             override suspend fun pickFolder() = error("Unexpected folder")
         }, NoGrants, scope, LocalChapterIndexer(), {}, null, open = { LibraryDatabase.open(it, driver) })
-        val restores = DesktopRestores(library, Path.of("$path.backups"), available, scope)
+        val restores = if (freeSpace == null) DesktopRestores(library, Path.of("$path.backups"), available, scope)
+        else DesktopRestores(library, Path.of("$path.backups"), available, scope, freeSpace)
 
         fun window(bytes: ByteArray) = restores.openWindow { entry ->
             if (!entry.claim()) return@openWindow null
@@ -88,9 +91,14 @@ class DesktopRestoresTest {
         }
     }
 
-    private fun desktop(available: Long = SMALL_DESKTOP, before: Fields? = null, block: suspend Desktop.(String) -> Unit) = libraryTest { path ->
+    private fun desktop(
+        available: Long = SMALL_DESKTOP,
+        before: Fields? = null,
+        freeSpace: ((Path) -> Long)? = null,
+        block: suspend Desktop.(String) -> Unit,
+    ) = libraryTest { path ->
         if (before != null) seed(path, fields = before)
-        val desktop = Desktop(path, available)
+        val desktop = Desktop(path, available, freeSpace)
         withTimeout(60_000) {
             try {
                 desktop.library.state.first { it.loaded && it.categoriesCurrent }
@@ -170,6 +178,56 @@ class DesktopRestoresTest {
             w.current().end()
             assertEquals(0, driver.writes)
             assertEquals(rows, libraryRows(path))
+        }
+    }
+
+    @Test
+    fun aRestoreWaitsForFreeSpaceOnTheLibrarysDisk() {
+        val full: (Path) -> Long = { DESKTOP_WRITE_SPACE - 1 }
+        val unreadable: (Path) -> Long = { throw IOException("no file store") }
+        for (freeSpace in listOf(full, unreadable)) desktop(freeSpace = freeSpace) { path ->
+            val rows = libraryRows(path)
+            val (w, shown) = chosen(proto(content))
+            assertIs<BackupState.Shown>(shown.state)
+            w.review().confirm()
+            assertEquals(BackupState.Idle(PreviewProblem.NotEnoughSpace), w.frame.first { it.step == RestoreStep.Refused }.state)
+            w.current().end()
+            assertEquals(0, driver.writes)
+            assertEquals(rows, libraryRows(path))
+        }
+    }
+
+    @Test
+    fun aRestoreTakesExactlyTheFreeSpaceItNeeds() = desktop(freeSpace = { DESKTOP_WRITE_SPACE }) {
+        val (w, _) = chosen(proto(content))
+        w.review().confirm()
+        assertEquals(false, assertIs<RestoreStatus.Imported>(w.status.first { it is RestoreStatus.Imported }).isMerge)
+        assertEquals(1, receipts())
+    }
+
+    @Test
+    fun aMergeWaitsForFreeSpaceOnTheLibrarysDisk() {
+        for (fillsAfterReview in listOf(false, true)) {
+            val free = AtomicLong(if (fillsAfterReview) DESKTOP_WRITE_SPACE else DESKTOP_WRITE_SPACE - 1)
+            desktop(before = content, freeSpace = { free.get() }) { path ->
+                val rows = libraryRows(path)
+                val (w, _) = chosen(proto(later))
+                w.asked()
+                w.answerCollection(1)
+                w.merge.compare()
+                w.compared()
+                w.merge.review()
+                if (fillsAfterReview) {
+                    w.merging { it.step == MergeStep.Confirm }
+                    free.set(DESKTOP_WRITE_SPACE - 1)
+                    w.merge.confirm()
+                }
+                w.merging { it.problem == MergeProblem.NotEnoughSpace }
+                w.close()
+                w.current().end()
+                assertEquals(1, receipts(), "fills after review: $fillsAfterReview")
+                assertEquals(rows, libraryRows(path))
+            }
         }
     }
 
