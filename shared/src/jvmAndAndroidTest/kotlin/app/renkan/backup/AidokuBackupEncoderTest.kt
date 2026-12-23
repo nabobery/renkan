@@ -140,15 +140,28 @@ class AidokuBackupEncoderTest {
         val size = encoder.stage(export) { _, length -> length }
         val exact = limits.copy(maxCompressedBytes = size, maxInflatedBytes = size)
         assertEquals(size, AidokuBackupEncoder(directory, memory, exact).stage(export) { _, length -> length })
-        refused(export, exact.copy(maxCompressedBytes = size - 1))
-        refused(export, exact.copy(maxInflatedBytes = size - 1))
+        tooLarge(export, exact.copy(maxCompressedBytes = size - 1))
+        tooLarge(export, exact.copy(maxInflatedBytes = size - 1))
         refused(export, limits.copy(maxRecords = 1))
         refused(export, limits.copy(maxSeries = 1))
         refused(export, limits.copy(maxDepth = 3))
         val wide = export.copy(name = "本".repeat(8))
         AidokuBackupEncoder(directory, memory, limits.copy(maxTextBytes = 24)).stage(wide) { _, _ -> Unit }
         refused(wide, limits.copy(maxTextBytes = 23))
-        refused(export.copy(name = "a".repeat(8192)))
+        tooLarge(export.copy(name = "a".repeat(8192)))
+    }
+
+    /** Refused from the counted size, before the staging folder holds a file. */
+    private suspend fun tooLarge(input: AidokuExport, bounds: BackupLimits = limits) {
+        val folder = Files.createDirectory(directory.resolve("empty"))
+        try {
+            assertFailsWith<AidokuExportTooLargeException> {
+                AidokuBackupEncoder(folder, memory, bounds).stage(input) { _, _ -> fail("Oversized export reached the caller") }
+            }
+            assertTrue(folder.listDirectoryEntries().isEmpty())
+        } finally {
+            Files.delete(folder)
+        }
     }
 
     @Test

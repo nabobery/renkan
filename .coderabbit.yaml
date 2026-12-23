@@ -60,6 +60,8 @@ reviews:
           applyTo: "shared/src/*/kotlin/app/renkan/backup/**"
         - files: "docs/adr/0017-offline-aidoku-backup-decoding.md"
           applyTo: "shared/src/*/kotlin/app/renkan/backup/**"
+        - files: "docs/adr/0024-aidoku-backup-export.md"
+          applyTo: "shared/src/*/kotlin/app/renkan/backup/Aidoku*.kt,shared/src/jvmMain/kotlin/app/renkan/backup/DesktopAidokuExport.kt"
         - files: "docs/adr/0018-backup-previews.md"
           applyTo: "shared/src/*/kotlin/app/renkan/backup/**,shared/src/commonMain/kotlin/app/renkan/ui/BackupScreen.kt,shared/src/commonMain/kotlin/app/renkan/ui/MergeSections.kt,shared/src/commonMain/kotlin/app/renkan/ui/RenkanApp.kt,shared/src/commonMain/kotlin/app/renkan/library/LocalLibrary.kt,shared/src/jvmAndAndroidMain/kotlin/app/renkan/library/LibraryController.kt,shared/src/jvmAndAndroidMain/kotlin/app/renkan/library/access/ArchiveStaging.kt,shared/src/jvmAndAndroidMain/kotlin/app/renkan/library/access/PickOwners.kt,shared/src/jvmAndAndroidMain/kotlin/app/renkan/library/access/PickResults.kt,androidApp/src/main/**,desktopApp/src/main/**"
         - files: "docs/adr/0019-imported-titles-without-pages.md"

@@ -27,5 +27,6 @@ Architecture decision records capture durable technical choices and their conseq
 | [0021](./0021-linking-imported-titles.md) | Imported titles linked to files or one source on request, keeping their IDs, membership and claims |
 | [0022](./0022-scheduled-backups-in-a-renkan-format.md) | Scheduled backups in a Renkan format and recovery into an empty library |
 | [0023](./0023-android-backup-export.md) | Mihon and Komikku export, consent, saved search replay and publication requirements |
+| [0024](./0024-aidoku-backup-export.md) | Aidoku export from the desktop, with page numbers from 1 and canonically equal category names left out |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.
