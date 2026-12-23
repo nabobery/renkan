@@ -20,15 +20,21 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Properties
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -60,6 +66,7 @@ class DesktopScheduledBackups internal constructor(
     private val space: (Path) -> Long? = ::copySpace,
     private val format: (Long) -> String = ::localTime,
     private val retryAfter: Long = FAILED_COPY_RETRY_MILLIS,
+    private val sleep: suspend (Long) -> Unit = { delay(it) },
 ) : ScheduledBackups {
     constructor(library: LibraryController, data: Path, restores: DesktopRestores, scope: CoroutineScope, folders: BackupFolderPicker) :
         this(library, data, restores.memory, scope, folders)
@@ -70,13 +77,25 @@ class DesktopScheduledBackups internal constructor(
     private val settings = this.data.resolve("scheduled-backups.properties")
     private val schedules = this.data.resolve("schedules")
 
-    private class Active(val folder: Path, val state: Path, val schedule: DesktopSchedule, val loop: Job)
+    /** Where every schedule and recovery stages its private files, apart from the schedules' records. */
+    private val staging = this.data.resolve("staging")
+
+    /** A paused schedule has no [loop], so it makes no copies. It has [aging] instead, which shows when its last copy gets old. */
+    private class Active(val folder: Path, val state: Path, val schedule: DesktopSchedule, val loop: Job?, val aging: Job?) {
+        val paused get() = loop == null
+        val id get() = state.fileName.toString()
+    }
+
+    private class Settings(val folder: Path, val id: String, val paused: Boolean)
+
+    /** A result [outcome] reported while the last copy saved, as far as this window knew, was the one at [after]. */
+    private class Reported(val outcome: CopyOutcome, val after: Long?)
     private class Scan(val schedule: DesktopSchedule, val copies: CopyScan)
 
     private val mutableState = MutableStateFlow(ScheduleState())
     override val state: StateFlow<ScheduleState> = mutableState.asStateFlow()
 
-    /** Serializes setup, changes, turning off and closing. */
+    /** Serializes setup, changes, pausing, moving, turning off and closing. */
     private val changes = Mutex()
 
     private val refreshing = Mutex()
@@ -89,8 +108,14 @@ class DesktopScheduledBackups internal constructor(
     private var chosen: Path? = null
     private var scan: Scan? = null
 
-    /** The latest result reported while open, which stays shown when the schedule's records could not save it. */
-    @Volatile private var reported: CopyOutcome? = null
+    /**
+     * The latest result reported while open, which stays shown when the schedule's records could not save it, until the
+     * records hold a copy saved after it, as another window may have made.
+     */
+    @Volatile private var reported: Reported? = null
+
+    /** Held while a copy asked for with [backUpNow] is made, so that pressing again starts no second one. */
+    private val backingUp = AtomicBoolean()
 
     /** One attempt per copy, so that a retry after an unknown commit finds its receipt. */
     private val attempts = HashMap<String, String>()
@@ -121,23 +146,38 @@ class DesktopScheduledBackups internal constructor(
 
     private suspend fun load() {
         val stored = withContext(Dispatchers.IO) { readSettings() } ?: return
-        val (folder, id) = stored
-        start(folder, schedules.resolve(id))
+        start(stored.folder, schedules.resolve(stored.id), stored.paused)
     }
 
-    private fun schedule(state: Path, folder: Path) = DesktopSchedule(state, folder, memory, capacity, now, space = space, retryAfter = retryAfter)
+    private fun schedule(state: Path, folder: Path, owned: () -> Boolean = { true }, selected: () -> Boolean = owned) =
+        DesktopSchedule(state, folder, memory, capacity, now, space = space, retryAfter = retryAfter, owned = owned, selected = selected, staging = staging)
 
-    private suspend fun start(folder: Path, state: Path) {
+    /**
+     * Whether the saved settings still name the schedule kept in [state], and unless [whilePaused], that it isn't paused.
+     * Another window may have paused, moved or turned it off.
+     */
+    private fun running(state: Path, whilePaused: Boolean = false): Boolean = try {
+        readSettings()?.let { it.id == state.fileName.toString() && (whilePaused || !it.paused) } == true
+    } catch (failure: Exception) {
+        if (failure is CancellationException) throw failure
+        false
+    }
+
+    private suspend fun start(folder: Path, state: Path, paused: Boolean) {
         if (closed) return
-        val schedule = schedule(state, folder)
+        val schedule = schedule(state, folder, owned = { running(state) }, selected = { running(state, whilePaused = true) })
         val database = library.openDatabase()
         val started = Job()
-        val loop = scope.launch {
+        val loop = if (paused) null else scope.launch {
             started.join()
             schedule.runWhileOpen(database) { show(schedule, it) }
         }
-        active = Active(folder, state, schedule, loop)
-        mutableState.update { it.copy(folder = folder.toString(), scheduled = true) }
+        val aging = if (!paused) null else scope.launch {
+            started.join()
+            age(schedule)
+        }
+        active = Active(folder, state, schedule, loop, aging)
+        mutableState.update { it.copy(folder = folder.toString(), scheduled = true, paused = paused) }
         try {
             refresh()
         } finally {
@@ -149,9 +189,26 @@ class DesktopScheduledBackups internal constructor(
     private fun show(schedule: DesktopSchedule, result: CopyResult) {
         if (active?.schedule !== schedule) return
         val outcome = outcomeOf(result)
-        reported = outcome
-        mutableState.update { state -> state.copy(schedule = state.schedule?.copy(latest = outcome)) }
+        reported = Reported(outcome, mutableState.value.schedule?.lastSuccess?.epochMillis)
+        mutableState.update { state -> state.copy(schedule = state.schedule?.copy(latest = outcome)).noticed(state) }
         background { refresh() }
+    }
+
+    /**
+     * Reads the records again once the last copy saved gets old, since a paused [schedule] reports no result that would
+     * show the notice. A newer copy moves the wait. Makes no copy.
+     */
+    private suspend fun age(schedule: DesktopSchedule) {
+        mutableState.map { it.schedule?.lastSuccess?.epochMillis }.distinctUntilChanged().collectLatest { last ->
+            if (last == null) return@collectLatest
+            val old = backupGetsOldAt(last)
+            while (true) {
+                val left = old - now()
+                if (left <= 0) break
+                sleep(left)
+            }
+            if (active?.schedule === schedule) refresh()
+        }
     }
 
     /** Each refresh reads the records after the one before it, so an older reading never replaces a newer one. */
@@ -166,12 +223,16 @@ class DesktopScheduledBackups internal constructor(
         mutableState.update { state ->
             if (active !== current) return@update state
             if (status == null) {
-                state.copy(schedule = state.schedule?.copy(latest = reported ?: CopyOutcome.Failed), problem = ScheduleProblem.SettingsFailed)
+                state.copy(schedule = state.schedule?.copy(latest = reported?.outcome ?: CopyOutcome.Failed), problem = ScheduleProblem.SettingsFailed)
+                    .noticed(state)
             } else {
-                state.copy(schedule = describe(status))
+                state.copy(schedule = describe(status)).noticed(state)
             }
         }
     }
+
+    /** The notice for the schedule as shown now, after the one shown [before]. None without a schedule. */
+    private fun ScheduleState.noticed(before: ScheduleState) = copy(notice = if (scheduled) backupNotice(schedule, now(), before) else null)
 
     private fun describe(status: DailyStatus) = DailySchedule(
         kept = status.retention,
@@ -179,7 +240,7 @@ class DesktopScheduledBackups internal constructor(
         searches = status.selection.searches,
         nextDue = moment(status.nextDue),
         lastSuccess = status.lastSuccess?.let(::moment),
-        latest = reported ?: outcomeOf(status.result),
+        latest = reported?.takeIf { it.after == status.lastSuccess }?.outcome ?: outcomeOf(status.result),
         unfinished = status.unfinished,
     )
 
@@ -209,9 +270,9 @@ class DesktopScheduledBackups internal constructor(
             try {
                 val options = DailyOptions(kept, encrypted = false, selection = BackupSelection(notes, searches))
                 schedule(state, folder).confirm(options, now(), acknowledged)
-                withContext(Dispatchers.IO) { saveSettings(folder, id) }
+                withContext(Dispatchers.IO) { saveSettings(Settings(folder, id, paused = false)) }
                 reported = null
-                start(folder, state)
+                start(folder, state, paused = false)
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 return@background refuse(ScheduleProblem.SettingsFailed)
@@ -253,11 +314,13 @@ class DesktopScheduledBackups internal constructor(
                 ScheduleProblem.SettingsFailed
             }
             if (problem != null) {
-                start(current.folder, current.state)
+                startAgain(current)
                 return@background refuse(problem)
             }
             reported = null
-            mutableState.update { it.copy(folder = null, scheduled = false, schedule = null, working = false, problem = null) }
+            mutableState.update {
+                it.copy(folder = null, scheduled = false, paused = false, schedule = null, working = false, problem = null, notice = null)
+            }
         }
     }
 
@@ -281,13 +344,138 @@ class DesktopScheduledBackups internal constructor(
 
     private suspend fun stop(current: Active) {
         active = null
+        current.aging?.cancelAndJoin()
         current.schedule.close()
-        current.loop.join()
+        current.loop?.join()
     }
 
+    override fun pause() = background {
+        changes.withLock {
+            val current = active?.takeUnless { it.paused } ?: return@background
+            restart(current, paused = true)
+        }
+    }
+
+    override fun resume() = background {
+        changes.withLock {
+            val current = active?.takeIf { it.paused } ?: return@background
+            restart(current, paused = false)
+        }
+    }
+
+    /** Saves whether the schedule is paused before it changes, so that a failed save leaves the schedule as it was. */
+    private suspend fun restart(current: Active, paused: Boolean) {
+        mutableState.update { it.copy(working = true, problem = null) }
+        try {
+            val changed = withContext(Dispatchers.IO) {
+                changedElsewhere(current).also { if (!it) saveSettings(Settings(current.folder, current.id, paused)) }
+            }
+            if (changed) return showChanged(current)
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            return refuse(ScheduleProblem.SettingsFailed)
+        }
+        stop(current)
+        startAgain(current, paused)
+        mutableState.update { it.copy(working = false) }
+    }
+
+    /** Whether another window saved settings other than [current]'s, as when it paused, resumed, moved or turned off the schedule. */
+    private fun changedElsewhere(current: Active) = readSettings()?.let { it.id != current.id || it.paused != current.paused } ?: true
+
+    /** Stops [current] and shows the schedule as the saved settings hold it, since another window changed them first. */
+    private suspend fun showChanged(current: Active) {
+        stop(current)
+        reported = null
+        mutableState.update { it.copy(folder = null, scheduled = false, paused = false, schedule = null, notice = null) }
+        try {
+            load()
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            return refuse(ScheduleProblem.SettingsFailed)
+        }
+        refuse(ScheduleProblem.ChangedElsewhere)
+    }
+
+    /**
+     * Starts [current]'s schedule again after it stopped. A result reached while it stopped was saved in its records but
+     * not shown, so the records say how the latest copy ended.
+     */
+    private suspend fun startAgain(current: Active, paused: Boolean = current.paused) {
+        reported = null
+        start(current.folder, current.state, paused)
+    }
+
+    /**
+     * Moves the schedule to a new folder with new records that continue its settings and run numbers but own no copy, so
+     * that it never deletes a file already in either folder. The current schedule keeps running until the new folder has
+     * been checked, and runs on as it was when the move fails.
+     */
+    override fun changeFolder() = background {
+        changes.withLock {
+            val current = active?.takeUnless { closed } ?: return@background
+            val folder = folders.pickFolder()?.toAbsolutePath()?.normalize() ?: return@background
+            if (closed) return@background
+            suspend fun refusal() = withContext(Dispatchers.IO) {
+                when {
+                    same(folder, current.folder) -> ScheduleProblem.SameFolder
+                    !usable(folder) -> ScheduleProblem.FolderUnusable
+                    else -> null
+                }
+            }
+            refusal()?.let { return@background refuse(it) }
+            mutableState.update { it.copy(working = true, problem = null) }
+            stop(current)
+            val id = Uuid.random().toString()
+            val state = schedules.resolve(id)
+            val problem = try {
+                when {
+                    checkUnfinished(current) -> ScheduleProblem.CopyUnfinished
+                    // Waiting for a running copy, or checking an unfinished one, can outlast the folder's first check.
+                    else -> refusal() ?: run {
+                        if (closed) return@background
+                        if (withContext(Dispatchers.IO) { changedElsewhere(current) }) return@background showChanged(current)
+                        schedule(state, folder).continueFrom(schedule(current.state, current.folder))
+                        val saved = withContext(Dispatchers.IO) {
+                            synchronized(work) { (!closed).also { if (it) saveSettings(Settings(folder, id, current.paused)) } }
+                        }
+                        if (!saved) return@background
+                        null
+                    }
+                }
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                ScheduleProblem.SettingsFailed
+            }
+            if (problem != null) {
+                startAgain(current)
+                return@background refuse(problem)
+            }
+            reported = null
+            mutableState.update { it.copy(notice = null) }
+            start(folder, state, current.paused)
+            mutableState.update { it.copy(working = false) }
+        }
+    }
+
+    /** Reads the records again first, so that the notice also counts a copy another window saved, while paused too. */
     override fun foreground() = background {
-        val current = active ?: return@background
+        refresh()
+        val current = active?.takeUnless { it.paused } ?: return@background
         current.schedule.onForeground(library.openDatabase()) { show(current.schedule, it) }
+    }
+
+    override fun backUpNow() = background {
+        val current = active ?: return@background
+        if (!backingUp.compareAndSet(false, true)) return@background
+        try {
+            mutableState.update { it.copy(backingUp = true) }
+            current.schedule.backUpNow(library.openDatabase()) { show(current.schedule, it) }
+            refresh()
+        } finally {
+            mutableState.update { it.copy(backingUp = false) }
+            backingUp.set(false)
+        }
     }
 
     override fun findCopies() = background {
@@ -308,18 +496,24 @@ class DesktopScheduledBackups internal constructor(
     }
 
     private fun offer(copies: CopyScan): RecoveryState.Found {
-        val schedules = copies.scheduled.entries.sortedByDescending { (_, runs) -> runs.first().header.createdAtMillis }.map { (id, runs) ->
+        val schedules = copies.scheduled.entries.map { (id, runs) ->
             val found = runs.distinctBy { it.header.run!!.number }.take(2).map { FoundCopy(id.toString(), it.header.run!!.number, moment(it.header.createdAtMillis)) }
             ScheduleCopies(found[0], found.getOrNull(1))
         }
-        return RecoveryState.Found(schedules, copies.problems.values.groupingBy(::fileProblem).eachCount())
+        val madeNow = copies.manual.sortedWith(compareByDescending<CheckedCopy> { it.header.createdAtMillis }.thenBy { it.header.id.toString() })
+            .distinctBy { it.header.id }.take(2).map { FoundCopy(null, null, moment(it.header.createdAtMillis), it.header.id.toString()) }
+        val offered = schedules + listOfNotNull(madeNow.firstOrNull()?.let { ScheduleCopies(it, madeNow.getOrNull(1)) })
+        return RecoveryState.Found(offered.sortedByDescending { it.newest.created.epochMillis }, copies.problems.values.groupingBy(::fileProblem).eachCount())
     }
 
     override fun recover(copy: FoundCopy) = background {
         recoveries.withLock {
             val found = scan?.takeUnless { closed } ?: return@background
-            val checked = found.copies.scheduled.entries.firstOrNull { it.key.toString() == copy.schedule }?.value
-                ?.firstOrNull { it.header.run?.number == copy.run } ?: return@background
+            val checked = if (copy.run == null) {
+                found.copies.manual.firstOrNull { it.header.id.toString() == copy.copy }
+            } else {
+                found.copies.scheduled.entries.firstOrNull { it.key.toString() == copy.schedule }?.value?.firstOrNull { it.header.run?.number == copy.run }
+            } ?: return@background
             mutableState.update { it.copy(recovery = RecoveryState.Recovering(copy)) }
             val attempt = attempts.getOrPut(checked.digest) { Uuid.random().toString() }
             // The database looks up this attempt's receipt before it checks that the library is empty.
@@ -386,6 +580,14 @@ class DesktopScheduledBackups internal constructor(
         false
     }
 
+    private fun same(folder: Path, other: Path): Boolean = folder == other || try {
+        Files.isSameFile(folder, other)
+    } catch (_: IOException) {
+        false
+    } catch (_: SecurityException) {
+        false
+    }
+
     /** [path] with its links followed, as far as it exists. */
     private fun real(path: Path): Path {
         var existing = path
@@ -393,7 +595,7 @@ class DesktopScheduledBackups internal constructor(
         return existing.toRealPath().resolve(existing.relativize(path))
     }
 
-    private fun readSettings(): Pair<Path, String>? {
+    private fun readSettings(): Settings? {
         val stored = Properties()
         try {
             Files.newInputStream(settings).use(stored::load)
@@ -402,14 +604,16 @@ class DesktopScheduledBackups internal constructor(
         }
         val folder = checkNotNull(stored.getProperty("folder"))
         val id = Uuid.parse(checkNotNull(stored.getProperty("schedule")))
-        return Path.of(folder) to id.toString()
+        val paused = stored.getProperty("paused")?.toBooleanStrict() ?: false
+        return Settings(Path.of(folder), id.toString(), paused)
     }
 
-    private fun saveSettings(folder: Path, id: String) {
+    private fun saveSettings(saved: Settings) {
         Files.createDirectories(data)
         val stored = Properties().apply {
-            setProperty("folder", folder.toString())
-            setProperty("schedule", id)
+            setProperty("folder", saved.folder.toString())
+            setProperty("schedule", saved.id)
+            setProperty("paused", saved.paused.toString())
         }
         val pending = Files.createTempFile(data, "scheduled-backups-", ".tmp")
         try {
@@ -424,15 +628,14 @@ class DesktopScheduledBackups internal constructor(
 }
 
 /**
- * The desktop's limits for one copy, which stay within the largest measured snapshot and are described in
- * docs/capacity/scheduled-copies.md. That snapshot held 50,010 rows in a 5.11 MiB copy, and the heap of the whole process
- * rose 121 MiB above its start with a chapter open. Every page is a row, so a library with many pages reaches the row
- * limit with far fewer chapters.
+ * The desktop's limits for one copy, taken from the measurements in docs/capacity/scheduled-copies.md. A page-heavy
+ * library of 1,015,080 rows made a 230 MB copy and stayed verified on a 1 GiB heap with a chapter open, and twice that
+ * library also copied and recovered. The row limit keeps the single read, which saves wait behind, near six seconds.
  */
 internal val DESKTOP_COPY_CAPACITY = CopyCapacity(
-    limits = CopyLimits(totalBytes = 6L * 1024 * 1024, recordBytes = 64 * 1024, snapshot = SnapshotLimits(rows = 50_000, textBytes = 6L * 1024 * 1024)),
+    limits = CopyLimits(totalBytes = 256L * 1024 * 1024, recordBytes = 64 * 1024, snapshot = SnapshotLimits(rows = 1_000_000, textBytes = 256L * 1024 * 1024)),
     heapBytes = 256L * 1024 * 1024,
-    recoveryBytes = 128L * 1024 * 1024,
+    recoveryBytes = 512L * 1024 * 1024,
     maxFiles = 100,
 )
 

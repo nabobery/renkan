@@ -26,8 +26,18 @@ internal fun SQLiteConnection.backupRows(
     selection: BackupSelection,
     recoveredOnly: Boolean = false,
     ensureActive: () -> Unit,
-): List<BackupRow> = buildList {
+): List<BackupRow> = buildList { visitBackupRows(limits, selection, recoveredOnly, ensureActive, ::add) }
+
+/** Gives each row to [visit] in the order of a copy, within [limits]. */
+internal fun SQLiteConnection.visitBackupRows(
+    limits: SnapshotLimits,
+    selection: BackupSelection,
+    recoveredOnly: Boolean = false,
+    ensureActive: () -> Unit,
+    visit: (BackupRow) -> Unit,
+) {
     var remaining = limits.textBytes
+    var count = 0
     val origins = mutableMapOf<Origin, Long>()
     for (kind in BackupTable.entries) {
         ensureActive()
@@ -38,8 +48,9 @@ internal fun SQLiteConnection.backupRows(
                 while (statement.step()) {
                     ensureActive()
                     val bytes = statement.getLong(0)
-                    if (size >= limits.rows || bytes !in 0..remaining) throw SnapshotTooLargeException()
+                    if (count >= limits.rows || bytes !in 0..remaining) throw SnapshotTooLargeException()
                     remaining -= bytes
+                    count++
                     val values = kind.columns.mapIndexed { index, field ->
                         val value = statement.value(index + 2, field)
                         if (!recoveredOnly && field.derived && value != null) {
@@ -47,7 +58,7 @@ internal fun SQLiteConnection.backupRows(
                             origins.getOrPut(key) { origins.size + 1L }
                         } else value
                     }
-                    add(BackupRow(kind, values))
+                    visit(BackupRow(kind, values))
                 }
             }
         }

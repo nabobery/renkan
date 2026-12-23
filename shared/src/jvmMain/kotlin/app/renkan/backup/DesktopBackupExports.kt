@@ -16,10 +16,20 @@ import java.nio.file.NoSuchFileException
 import java.nio.file.NotDirectoryException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.StandardOpenOption.CREATE_NEW
+import java.nio.file.StandardOpenOption.READ
 import java.nio.file.StandardOpenOption.WRITE
+import java.nio.file.attribute.BasicFileAttributes
+import java.nio.file.attribute.FileAttribute
+import java.nio.file.attribute.PosixFileAttributeView
+import java.nio.file.attribute.PosixFilePermission.OWNER_READ
+import java.nio.file.attribute.PosixFilePermission.OWNER_WRITE
+import java.nio.file.attribute.PosixFilePermissions
 import java.security.MessageDigest
 import java.time.LocalDate
+import java.util.UUID
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
@@ -27,6 +37,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -55,8 +67,9 @@ class DesktopBackupExports internal constructor(
     private val capacity: ExportCapacity = DESKTOP_EXPORT_CAPACITY,
     private val format: (Long) -> String = ::localTime,
     private val today: () -> LocalDate = LocalDate::now,
-    /** Runs with the checked file staged next to the destination, before it is moved there. */
+    /** Runs with the checked file copied next to the destination under [tempName], before it is moved there. */
     private val beforePublish: suspend (Path) -> Unit = {},
+    private val tempName: () -> String = ::exportTempName,
     private val aidoku: ExportCapacity = DESKTOP_AIDOKU_CAPACITY,
     private val now: () -> Long = System::currentTimeMillis,
 ) : BackupExports {
@@ -186,9 +199,9 @@ class DesktopBackupExports internal constructor(
                 reviewed = null
                 return@start shown(ExportStep.Refused(ExportProblem.Failed))
             } ?: return@start null
-            if (!withContext(Dispatchers.IO) { usable(destination) }) {
+            withContext(Dispatchers.IO) { problem(destination, request.target) }?.let {
                 reviewed = null
-                return@start shown(ExportStep.Refused(ExportProblem.LostAccess))
+                return@start shown(ExportStep.Refused(it))
             }
             show(ExportStep.Saving(current.review))
             var published = false
@@ -199,7 +212,7 @@ class DesktopBackupExports internal constructor(
                         if (!listing.agreesToListing(current.listingVersion) || !listing.canStartAction) throw ExportRefusal(ExportProblem.Changed)
                         val prepared = prepare(request, current.scope, current.stamp)
                         if (!MessageDigest.isEqual(digest(prepared), current.digest)) throw ExportRefusal(ExportProblem.Changed)
-                        publish(prepared, capacityOf(request.target), destination) { published = true }
+                        publish(prepared, destination, request.target) { published = true }
                         ExportStep.Saved(current.review)
                     }
                 }
@@ -273,50 +286,99 @@ class DesktopBackupExports internal constructor(
     }
 
     /**
-     * A file can be saved in an existing folder outside the app's own data, after following links, where nothing but a
-     * file has that name. The data holds the library itself.
+     * Why nothing can be saved at [destination], or null when it can. A file can be saved in an existing folder outside
+     * the app's own data, after following links, under a new name or the name of a regular file, not a link, that ends
+     * in the [target]'s extension. The data holds the library itself.
      */
-    private fun usable(destination: Path): Boolean = try {
+    private fun problem(destination: Path, target: ExportTarget): ExportProblem? = try {
         val folder = destination.parent
-        folder != null && Files.isDirectory(folder) && !Files.isDirectory(destination) && !real(folder).startsWith(real(data))
+        when {
+            folder == null || !Files.isDirectory(folder) || real(folder).startsWith(real(data)) -> ExportProblem.LostAccess
+            !replaceable(destination, target) -> ExportProblem.NotABackup
+            else -> null
+        }
     } catch (_: IOException) {
-        false
+        ExportProblem.LostAccess
     } catch (_: SecurityException) {
-        false
+        ExportProblem.LostAccess
+    }
+
+    private fun replaceable(destination: Path, target: ExportTarget): Boolean {
+        val existing = try {
+            Files.readAttributes(destination, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+        } catch (_: NoSuchFileException) {
+            return true
+        }
+        return existing.isRegularFile && destination.fileName.toString().endsWith(".${target.fileExtension}", ignoreCase = true)
     }
 
     private val data = Path.of(library.databasePath).toAbsolutePath().normalize().parent
+    private val staging = data.resolve("export-staging")
 
     /**
-     * Stages the checked file in the destination's folder, then moves it into place in one step. A file over the
-     * limits is refused as too large, and one that reads back differently as invalid.
+     * Writes and checks the file in the app's own data, copies it into a new hidden file in the destination's folder
+     * and moves that into place in one step. A file over the limits is refused as too large, and one that reads back
+     * differently as invalid.
      */
-    private suspend fun publish(prepared: Prepared, limits: ExportCapacity, destination: Path, moved: () -> Unit) {
+    private suspend fun publish(prepared: Prepared, destination: Path, target: ExportTarget, moved: () -> Unit) {
         val folder = destination.parent
-        if (!withContext(Dispatchers.IO) { usable(destination) }) throw ExportRefusal(ExportProblem.LostAccess)
-        val place: suspend (Path) -> Unit = { staged ->
-            withContext(Dispatchers.IO) { FileChannel.open(staged, WRITE).use { it.force(true) } }
-            beforePublish(staged)
-            withContext(NonCancellable + Dispatchers.IO) {
-                Files.move(staged, destination, ATOMIC_MOVE, REPLACE_EXISTING)
-                moved()
-            }
-        }
+        withContext(Dispatchers.IO) { problem(destination, target) }?.let { throw ExportRefusal(it) }
         try {
-            when (prepared) {
-                is Prepared.Android -> prepared.export.withVerifiedFile(folder, limits.file, place)
-                // The encoder checks its own file with a budget of its own, inside the heap reserved for this export.
-                is Prepared.Aidoku -> AidokuBackupEncoder(folder, ResourceBudget(limits.heapBytes), limits.file).stage(prepared.plan.export) { staged, _ -> place(staged) }
+            verified(prepared) { verified ->
+                val temp = folder.resolve(tempName())
+                var created = false
+                var placed = false
+                try {
+                    withContext(Dispatchers.IO) {
+                        FileChannel.open(temp, setOf(CREATE_NEW, WRITE), *ownerOnly(folder)).use { output ->
+                            created = true
+                            FileChannel.open(verified, READ).use { input ->
+                                val size = input.size()
+                                var copied = 0L
+                                while (copied < size) {
+                                    ensureActive()
+                                    val count = input.transferTo(copied, size - copied, output)
+                                    if (count <= 0) throw IOException("The checked file ended early")
+                                    copied += count
+                                }
+                            }
+                            output.force(true)
+                        }
+                    }
+                    beforePublish(temp)
+                    problem(destination, target)?.let { throw ExportRefusal(it) }
+                    currentCoroutineContext().ensureActive()
+                    withContext(NonCancellable + Dispatchers.IO) {
+                        Files.move(temp, destination, ATOMIC_MOVE, REPLACE_EXISTING)
+                        placed = true
+                        moved()
+                    }
+                } finally {
+                    if (created && !placed) withContext(NonCancellable + Dispatchers.IO) { Files.deleteIfExists(temp) }
+                }
             }
         } catch (failure: CancellationException) {
             throw failure
         } catch (_: AidokuExportTooLargeException) {
             throw ExportRefusal(ExportProblem.TooLarge)
         } catch (_: IllegalArgumentException) {
-            if (prepared is Prepared.Aidoku) throw ExportRefusal(ExportProblem.Invalid)
-            throw ExportRefusal(ExportProblem.TooLarge)
+            throw ExportRefusal(if (prepared is Prepared.Aidoku) ExportProblem.Invalid else ExportProblem.TooLarge)
         } catch (_: IllegalStateException) {
             throw ExportRefusal(ExportProblem.Invalid)
+        }
+    }
+
+    /** Writes [prepared] in the app's own data, checks that it reads back as written, and lends it to [use]. */
+    private suspend fun verified(prepared: Prepared, use: suspend (Path) -> Unit) = when (prepared) {
+        is Prepared.Android -> prepared.export.withVerifiedFile(staging, capacity.file, use)
+        is Prepared.Aidoku -> {
+            // Only one export runs at a time, so a staged Aidoku file found here was left by one that was interrupted.
+            withContext(Dispatchers.IO) {
+                Files.createDirectories(staging)
+                Files.newDirectoryStream(staging, "renkan-*.aib.part").use { stale -> stale.forEach(Files::deleteIfExists) }
+            }
+            // The encoder checks its file with a budget of its own, inside the heap reserved for this export.
+            AidokuBackupEncoder(staging, ResourceBudget(aidoku.heapBytes), aidoku.file).stage(prepared.plan.export) { staged, _ -> use(staged) }
         }
     }
 
@@ -354,6 +416,13 @@ class DesktopBackupExports internal constructor(
 
     private fun moment(epochMillis: Long) = Moment(epochMillis, format(epochMillis))
 }
+
+internal fun exportTempName() = ".renkan-export-${UUID.randomUUID()}.part"
+
+/** No other account can read a file created with these, where the folder's file system has such permissions. */
+private fun ownerOnly(folder: Path): Array<FileAttribute<*>> =
+    if (Files.getFileAttributeView(folder, PosixFileAttributeView::class.java) == null) emptyArray()
+    else arrayOf(PosixFilePermissions.asFileAttribute(setOf(OWNER_READ, OWNER_WRITE)))
 
 private class ExportRefusal(val problem: ExportProblem) : Exception()
 

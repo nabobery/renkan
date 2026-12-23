@@ -55,6 +55,10 @@ class BackupExportScreenTest {
         override fun turnOn(kept: Int, notes: Boolean, searches: Boolean, acknowledged: Boolean) = Unit
         override fun keep(kept: Int) = Unit
         override fun turnOff() = Unit
+        override fun pause() = Unit
+        override fun resume() = Unit
+        override fun changeFolder() = Unit
+        override fun backUpNow() = Unit
         override fun foreground() = Unit
         override fun findCopies() = Unit
         override fun recover(copy: FoundCopy) = Unit
@@ -173,5 +177,15 @@ class BackupExportScreenTest {
         onNodeWithText("A file can't hold any title without its paths.").assertDoesNotExist()
         for (agreement in agreements) onNodeWithText(agreement).performScrollTo().assertIsOff()
         onNodeWithText("Review the export").performScrollTo().assertIsNotEnabled()
+    }
+
+    @Test
+    fun aNameTakenByAnotherKindOfFileIsExplainedWithoutNamingIt() = runComposeUiTest {
+        val exports = FakeExports(loaded.copy(step = ExportStep.Refused(ExportProblem.NotABackup)))
+        setContent { BackupExportScreen(exports, onBack = {}) }
+        onNodeWithTag(EXPORT_STATUS_TAG).assertTextEquals(
+            "Renkan replaces only an earlier backup of this kind. The file you chose was left alone. Choose another name.",
+        )
+        onNodeWithText("Dismiss").performScrollTo().assertIsEnabled()
     }
 }

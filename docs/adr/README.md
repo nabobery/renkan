@@ -28,5 +28,8 @@ Architecture decision records capture durable technical choices and their conseq
 | [0022](./0022-scheduled-backups-in-a-renkan-format.md) | Scheduled backups in a Renkan format and recovery into an empty library |
 | [0023](./0023-android-backup-export.md) | Mihon and Komikku export, consent, saved search replay and publication requirements |
 | [0024](./0024-aidoku-backup-export.md) | Aidoku export from the desktop, with page numbers from 1 and canonically equal category names left out |
+| [0025](./0025-pausing-and-moving-a-backup-schedule.md) | Pausing a backup schedule and moving it to another folder, without deletion rights over either folder's existing files |
+| [0026](./0026-staging-large-scheduled-copies.md) | Staging large scheduled copies and recoveries on the desktop in private files, checked as they stream |
+| [0027](./0027-backing-up-now.md) | Backing up now, also while paused, with copies that no schedule deletes and that recovery offers |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.

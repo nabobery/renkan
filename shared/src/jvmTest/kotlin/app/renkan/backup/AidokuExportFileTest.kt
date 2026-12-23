@@ -252,9 +252,13 @@ class AidokuExportFileTest {
             val occupied = Files.createDirectory(folder.resolve("Library.aib"))
             val inside = Files.writeString(occupied.resolve("kept.txt"), "kept")
             assertIs<ExportStep.Reviewed>(result(aidoku(collection)))
-            assertEquals(ExportStep.Refused(ExportProblem.LostAccess), saved(occupied))
+            assertEquals(ExportStep.Refused(ExportProblem.NotABackup), saved(occupied))
             assertEquals("kept", Files.readString(inside))
-            assertClean(folder, occupied)
+            val android = Files.writeString(folder.resolve("Library.tachibk"), "android")
+            assertIs<ExportStep.Reviewed>(result(aidoku(collection)))
+            assertEquals(ExportStep.Refused(ExportProblem.NotABackup), saved(android))
+            assertEquals("android", Files.readString(android))
+            assertClean(folder, occupied, android)
         }
     }
 

@@ -225,6 +225,7 @@ fun RenkanApp(
                             onRefresh = sources?.let { it::refresh },
                             onCheckBackup = if (paired == null) null else ({ if (window == null || !leavingBackup) checkingBackup = true }),
                             onScheduledBackups = if (schedule == null) null else ({ showingSchedule = true }),
+                            backupNotice = schedule?.state?.collectAsState()?.value?.notice,
                             sources = sources?.state?.collectAsState()?.value?.sources.orEmpty().associate { it.id to it.standing },
                         )
                     }
