@@ -349,7 +349,7 @@ class DesktopScheduledBackups internal constructor(
     private suspend fun showChanged(current: Active) {
         stop(current)
         reported = null
-        mutableState.update { it.copy(folder = null, scheduled = false, paused = false, schedule = null) }
+        mutableState.update { it.copy(folder = null, scheduled = false, paused = false, schedule = null, notice = null) }
         try {
             load()
         } catch (failure: Exception) {
