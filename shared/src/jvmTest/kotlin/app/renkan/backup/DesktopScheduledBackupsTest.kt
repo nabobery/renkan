@@ -20,6 +20,7 @@ import java.nio.file.attribute.PosixFileAttributeView
 import java.util.Properties
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -451,16 +452,15 @@ class DesktopScheduledBackupsTest {
     private class BlockingSpace {
         private val gate = CountDownLatch(1)
         private val started = CountDownLatch(1)
-        @Volatile private var armed = false
+        private val armed = AtomicBoolean()
         @Volatile var then: Long? = Long.MAX_VALUE
 
-        fun arm() { armed = true }
+        fun arm() = armed.set(true)
         fun release() = gate.countDown()
         fun awaitEntered() = check(started.await(20, TimeUnit.SECONDS)) { "No copy checked the free space" }
 
         fun free(): Long? {
-            if (armed) {
-                armed = false
+            if (armed.compareAndSet(true, false)) {
                 started.countDown()
                 check(gate.await(20, TimeUnit.SECONDS))
             }
@@ -482,7 +482,10 @@ class DesktopScheduledBackupsTest {
             desktop.backups.foreground()
             space.awaitEntered()
             desktop.backups.pause()
-            desktop.await { it.working }
+            val settings = root.resolve("data/scheduled-backups.properties")
+            withTimeout(20_000) {
+                while (Properties().apply { Files.newInputStream(settings).use(::load) }.getProperty("paused") != "true") delay(10)
+            }
             space.then = 0
             space.release()
             val paused = desktop.await { it.paused && !it.working }

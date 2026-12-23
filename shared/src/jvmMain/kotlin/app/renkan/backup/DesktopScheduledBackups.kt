@@ -358,16 +358,14 @@ class DesktopScheduledBackups internal constructor(
             val id = Uuid.random().toString()
             val state = schedules.resolve(id)
             val problem = try {
-                // The folder is checked again once a copy that was running has ended.
-                val refused = refusal()
-                if (refused != null) {
-                    refused
-                } else if (checkUnfinished(current)) {
-                    ScheduleProblem.CopyUnfinished
-                } else {
-                    schedule(state, folder).continueFrom(schedule(current.state, current.folder))
-                    withContext(Dispatchers.IO) { saveSettings(Settings(folder, id, current.paused)) }
-                    null
+                when {
+                    checkUnfinished(current) -> ScheduleProblem.CopyUnfinished
+                    // Waiting for a running copy, or checking an unfinished one, can outlast the folder's first check.
+                    else -> refusal() ?: run {
+                        schedule(state, folder).continueFrom(schedule(current.state, current.folder))
+                        withContext(Dispatchers.IO) { saveSettings(Settings(folder, id, current.paused)) }
+                        null
+                    }
                 }
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
