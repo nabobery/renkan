@@ -16,9 +16,9 @@ Pausing keeps the schedule's settings, records and deletion rights, and the paus
 
 Moving a schedule checks the new folder (it exists, can be written to, lies outside the app's data and isn't the current folder) and saves the change before the move takes effect. Until then the schedule keeps copying to the current folder, and when either step fails it stays as it was. The check runs again after any running copy, or an unfinished one, has been dealt with.
 
-The moved schedule keeps its schedule id, settings, next due time, last success and run numbers in new records that own no copy. It never deletes a copy in the old folder or a file already in the new one, and deletes only older copies it makes in the new folder. No new folder is saved once closing has started.
+The moved schedule keeps its schedule id, settings, next due time, last success and run numbers in new records that own no copy. It never deletes a copy in the old folder or a file already in the new one, and deletes only older copies it makes in the new folder. No new folder is saved once closing has started: the last check for closing and the save happen together, so closing starts either before the check or after the save.
 
-A copy starts only while the saved settings still name the schedule's records and it isn't paused. Before pausing, resuming or moving, a window checks that the saved settings still name the schedule it shows. When another window changed them first, it makes no change, shows the schedule as it is now and says why, so that a window that missed a move can't bring back the old folder and its deletion rights.
+A copy starts only while the saved settings still name the schedule's records and it isn't paused. Before pausing, resuming or moving, a window checks that the saved settings still hold the schedule as it shows it: the same records, paused or not. When another window changed them first, it makes no change, shows the schedule as it is now and says why, so that a window that missed a move can't bring back the old folder and its deletion rights, and one that missed a pause can't resume the schedule.
 
 Turning off keeps the behavior of ADR 0022.
 

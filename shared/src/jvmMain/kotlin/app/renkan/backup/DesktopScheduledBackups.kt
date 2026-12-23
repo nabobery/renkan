@@ -330,8 +330,8 @@ class DesktopScheduledBackups internal constructor(
         mutableState.update { it.copy(working = false) }
     }
 
-    /** Whether another window saved settings that no longer name [current], as when it moved or turned the schedule off. */
-    private fun changedElsewhere(current: Active) = readSettings()?.id != current.id
+    /** Whether another window saved settings other than [current]'s, as when it paused, resumed, moved or turned off the schedule. */
+    private fun changedElsewhere(current: Active) = readSettings()?.let { it.id != current.id || it.paused != current.paused } ?: true
 
     /** Stops [current] and shows the schedule as the saved settings hold it, since another window changed them first. */
     private suspend fun showChanged(current: Active) {
@@ -386,7 +386,10 @@ class DesktopScheduledBackups internal constructor(
                         if (closed) return@background
                         if (withContext(Dispatchers.IO) { changedElsewhere(current) }) return@background showChanged(current)
                         schedule(state, folder).continueFrom(schedule(current.state, current.folder))
-                        withContext(Dispatchers.IO) { saveSettings(Settings(folder, id, current.paused)) }
+                        val saved = withContext(Dispatchers.IO) {
+                            synchronized(work) { (!closed).also { if (it) saveSettings(Settings(folder, id, current.paused)) } }
+                        }
+                        if (!saved) return@background
                         null
                     }
                 }

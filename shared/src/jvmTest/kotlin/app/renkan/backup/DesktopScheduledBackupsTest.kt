@@ -582,6 +582,40 @@ class DesktopScheduledBackupsTest {
     }
 
     @Test
+    fun aWindowThatMissedAPauseMovesNothingAndShowsTheSchedulePaused() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val other = Files.createDirectory(root.resolve("other"))
+        var now = 0L
+        val first = Desktop(path, root.resolve("data"), { now })
+        try {
+            first.scheduleTo(folder)
+            val second = DesktopScheduledBackups(
+                first.library, root.resolve("data"), first.memory, first.scope, { other }, testCapacity, { now }, { Long.MAX_VALUE }, { "at $it" },
+            )
+            try {
+                withTimeout(20_000) { second.state.first { it.loaded && it.schedule != null && !it.paused } }
+                first.backups.pause()
+                first.await { it.paused && !it.working }
+                val paused = savedSettings(root)
+                now = DAY
+                second.changeFolder()
+                val shown = withTimeout(20_000) { second.state.first { it.problem == ScheduleProblem.ChangedElsewhere && !it.working } }
+                assertTrue(shown.paused)
+                assertEquals(folder.toString(), shown.folder)
+                assertEquals(paused, savedSettings(root), "The schedule stays paused in its folder.")
+                delay(500)
+                assertEquals(0, copies(other))
+                assertEquals(1, copies(folder))
+            } finally {
+                second.close()
+            }
+        } finally {
+            first.close()
+        }
+    }
+
+    @Test
     fun closingWhileAFolderChangeWaitsForACopyLeavesTheFolderAsItWas() = libraryTest { path ->
         val root = Path.of(path).parent
         val folder = Files.createDirectory(root.resolve("copies"))
