@@ -3,6 +3,7 @@ package app.renkan.backup
 import app.renkan.library.storage.BackupRow
 import app.renkan.library.storage.BackupSelection
 import app.renkan.library.storage.BackupTable
+import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.PageHeavyLibrary
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
@@ -41,8 +42,11 @@ class DesktopCopyLimitsTest {
         val folder = Files.createDirectory(root.resolve("copies"))
         val schedule = DesktopSchedule(state, folder, ResourceBudget(DESKTOP_COPY_CAPACITY.heapBytes), DESKTOP_COPY_CAPACITY, { 0L })
         schedule.confirm(DailyOptions(2), 0, acknowledged = true)
-        withLibrary(path) { db ->
+        var duringRead = -1L
+        val db = LibraryDatabase.open(path, DesktopScheduleTest.Hooked("FROM page r") { duringRead = Files.list(folder).use { it.count() } })
+        try {
             assertEquals(CopyResult.TooLarge, schedule.onForeground(db))
+            assertEquals(0L, duringRead)
             assertEquals(0L, Files.list(folder).use { it.count() })
             assertEquals(0L, Files.list(state.resolve("staging")).use { it.count() })
             assertFalse(assertNotNull(schedule.status()).unfinished)
@@ -50,6 +54,8 @@ class DesktopCopyLimitsTest {
             StagedSnapshot.take(root.resolve("exact"), db, limits, BackupSelection()).use { staged ->
                 assertEquals(rows, staged.counts.sumOf { it.toLong() })
             }
+        } finally {
+            db.close()
         }
     }
 

@@ -125,7 +125,7 @@ internal class DesktopBackups(
         var staged: Path? = null
         try {
             val file = withContext(Dispatchers.IO) {
-                Files.createDirectories(staging)
+                StagedSnapshot.clean(staging)
                 checkCapacity(false)
                 StagedSnapshot.privateFile(staging, StagedSnapshot.RECOVERY).also { staged = it }.also { file ->
                     destination.stageSelected(copy, files, secret, file)
@@ -451,13 +451,15 @@ internal class DesktopBackups(
         is CopyTooLarge, is SnapshotTooLargeException -> CopyResult.TooLarge
         is InvalidCopy, is UnsupportedCopyVersion, is CopyAuthenticationFailed -> CopyResult.Invalid
         is AccessDeniedException, is SecurityException, is NoSuchFileException -> CopyResult.LostAccess
-        is IOException -> {
-            val reason = (failure as? FileSystemException)?.reason ?: failure.message
-            val full = reason == "No space left on device" || reason == "There is not enough space on the disk" ||
-                reason == "There is not enough space on the disk." ||
-                listOf(destination.folder, staging).any { runCatching { Files.getFileStore(it).usableSpace == 0L }.getOrDefault(false) }
-            if (full) CopyResult.Full else CopyResult.Failed
-        }
+        is IOException -> if (diskFull(failure, destination.folder, staging)) CopyResult.Full else CopyResult.Failed
         else -> CopyResult.Failed
     }
+}
+
+/** Whether [failure] says a disk is full, or one of [stores] has no free space left. */
+internal fun diskFull(failure: IOException, vararg stores: Path): Boolean {
+    val reason = (failure as? FileSystemException)?.reason ?: failure.message
+    return reason == "No space left on device" || reason == "There is not enough space on the disk" ||
+        reason == "There is not enough space on the disk." ||
+        stores.any { runCatching { Files.getFileStore(it).usableSpace == 0L }.getOrDefault(false) }
 }

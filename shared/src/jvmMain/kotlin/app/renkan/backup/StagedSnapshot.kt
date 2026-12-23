@@ -64,12 +64,21 @@ internal class StagedSnapshot private constructor(
         private val process = ProcessHandle.current().pid()
 
         /**
-         * A new private file in [directory], named for this process. Private files that a stopped process left, or that
-         * this process no longer uses, are deleted first, whichever kind they are. Files of a running process stay, and
-         * so does a file that can't be deleted now, such as one another program holds open.
+         * A new private file in [directory], named for this process, after [clean] has run there.
          */
         fun privateFile(directory: Path, prefix: String): Path = synchronized(open) {
             require(prefix == SNAPSHOT || prefix == RECOVERY)
+            clean(directory)
+            Files.createTempFile(directory, "$prefix$process-", ".part").also { open.add(key(it)) }
+        }
+
+        /**
+         * Creates [directory] and deletes the private files in it that a stopped process left, or that this process no
+         * longer uses, whichever kind they are. Files of a running process stay, and so does a file that can't be
+         * deleted now, such as one another program holds open. Runs before free space is checked, so that leftovers
+         * never count against a new run.
+         */
+        fun clean(directory: Path): Unit = synchronized(open) {
             Files.createDirectories(directory)
             Files.newDirectoryStream(directory, "*.part").use { files ->
                 for (path in files) {
@@ -85,7 +94,6 @@ internal class StagedSnapshot private constructor(
                     }
                 }
             }
-            Files.createTempFile(directory, "$prefix$process-", ".part").also { open.add(key(it)) }
         }
 
         /**

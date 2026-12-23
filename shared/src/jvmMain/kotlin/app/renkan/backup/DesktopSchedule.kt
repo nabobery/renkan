@@ -87,8 +87,8 @@ internal class DesktopSchedule(
                     val protection = if (schedule.encrypted) {
                         secret()?.takeIf { it.identifier() == schedule.secretId } ?: throw CopyRefused(CopyResult.KeyUnavailable)
                     } else CopyProtection.Plain
+                    withContext(Dispatchers.IO) { StagedSnapshot.clean(writer.staging) }
                     checkSpace(folder, 1)
-                    withContext(Dispatchers.IO) { Files.createDirectories(writer.staging) }
                     checkSpace(writer.staging, 1)
                     val context = currentCoroutineContext()
                     StagedSnapshot.take(writer.staging, database, capacity.limits, schedule.selection).use { rows ->

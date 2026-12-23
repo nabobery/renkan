@@ -3,6 +3,7 @@ package app.renkan.backup
 import app.renkan.library.access.syncDirectoryIfSupported
 import app.renkan.library.storage.BackupRow
 import java.io.FilterInputStream
+import java.io.FilterOutputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -33,6 +34,7 @@ internal class CopyScan(val scheduled: Map<Uuid, List<CheckedCopy>>, val manual:
 internal open class DesktopDestination(val folder: Path) {
     open fun output(path: Path): OutputStream = Files.newOutputStream(path, CREATE_NEW)
     open fun input(path: Path): InputStream = Files.newInputStream(path, NOFOLLOW_LINKS)
+    open fun privateOutput(path: Path): OutputStream = Files.newOutputStream(path)
     open fun link(temp: Path, final: Path) {
         Files.createLink(final, temp)
     }
@@ -233,7 +235,7 @@ internal open class DesktopDestination(val folder: Path) {
      */
     fun stageSelected(choice: CheckedCopy, files: RenkanFiles, secret: RecoverySecret?, into: Path) {
         valid(choice.path.parent == folder)
-        val checked = Files.newOutputStream(into).buffered(BUFFER_BYTES).use { copy ->
+        val checked = FullAsRefused(privateOutput(into), into).buffered(BUFFER_BYTES).use { copy ->
             readChecked(choice.path, files, secret, copy = copy) { }
         }
         valid(checked.header == choice.header && checked.digest == choice.digest)
@@ -253,6 +255,29 @@ internal open class DesktopDestination(val folder: Path) {
         val header = DigestInputStream(source, digest).use { files.read(it, secret, visit) }
         valid(before == identity(path))
         return CheckedCopy(path, header, digest.digest().toHexString(), before)
+    }
+
+    /**
+     * Reports a write to the private file [path] that fails on a full disk as [CopyResult.Full], so that it isn't taken
+     * for a failure to read the chosen folder. Other failures pass unchanged.
+     */
+    private class FullAsRefused(output: OutputStream, private val path: Path) : FilterOutputStream(output) {
+        override fun write(b: Int) = refusingFull { out.write(b) }
+
+        override fun write(b: ByteArray, off: Int, len: Int) = refusingFull { out.write(b, off, len) }
+
+        override fun flush() = refusingFull { out.flush() }
+
+        override fun close() = refusingFull { out.close() }
+
+        private inline fun refusingFull(write: () -> Unit) {
+            try {
+                write()
+            } catch (failure: IOException) {
+                if (!diskFull(failure, path.parent)) throw failure
+                throw CopyRefused(CopyResult.Full).apply { addSuppressed(failure) }
+            }
+        }
     }
 
     /** Writes to [copy] each byte read from [input]. */

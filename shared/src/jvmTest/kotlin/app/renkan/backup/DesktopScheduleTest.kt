@@ -17,6 +17,8 @@ import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
 import app.renkan.reader.ResourceBudget
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
@@ -24,11 +26,14 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -300,13 +305,72 @@ class DesktopScheduleTest {
             if (at == staging) 0L else Long.MAX_VALUE
         })
         schedule.confirm(DailyOptions(2), day, true)
-        withLibrary(path) { db -> assertEquals(CopyResult.Full, schedule.onForeground(db)) }
-        assertEquals(listOf(folder, staging), checked)
+        var snapshots = 0
+        val database = LibraryDatabase.open(path, Hooked("FROM series r") { snapshots++ })
+        try {
+            assertEquals(CopyResult.Full, schedule.onForeground(database))
+            assertEquals(0, snapshots)
+            assertEquals(listOf(folder, staging), checked)
+            val roomy = DesktopSchedule(Path.of("$path-roomy"), Files.createDirectory(Path.of("$path-roomy-folder")), ResourceBudget(1024), capacity, { day })
+            roomy.confirm(DailyOptions(2), day, true)
+            assertEquals(CopyResult.Saved, roomy.onForeground(database))
+            assertEquals(1, snapshots)
+        } finally {
+            database.close()
+        }
         assertEquals(0L, Files.list(folder).use { it.count() })
         assertEquals(0L, Files.list(staging).use { it.count() })
         val writer = DesktopBackups(state, folder, limits)
         assertEquals(CopyResult.Full, writer.resultOf(java.io.IOException("There is not enough space on the disk")))
         assertEquals(CopyResult.Full, writer.resultOf(java.io.IOException("No space left on device")))
+    }
+
+    @Test
+    fun staleFilesAreDeletedBeforeTheSpaceChecksOfACopyAndARecovery() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val staging = Files.createDirectories(state.resolve("staging"))
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        fun leaveStale(kind: String) = Files.write(staging.resolve("$kind${Long.MAX_VALUE}-left.part"), byteArrayOf(1))
+        val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { day }, space = { at ->
+            if (at == staging && files(staging) > 0) 0L else Long.MAX_VALUE
+        })
+        val id = schedule.confirm(DailyOptions(2), day, true)
+        leaveStale(StagedSnapshot.SNAPSHOT)
+        withLibrary(path) { db -> assertEquals(CopyResult.Saved, schedule.onForeground(db)) }
+        val copy = schedule.discover().scheduled.getValue(id).single()
+        leaveStale(StagedSnapshot.RECOVERY)
+        val target = "$path-target"
+        withLibrary(target) { db -> assertEquals(RecoveryResult.Applied, schedule.recover(db, Path.of(target), copy, "one")) }
+        assertEquals(0L, files(staging))
+    }
+
+    @Test
+    fun aFullDiskWhileStagingARecoveryIsReportedFullAndOtherWriteFailuresStayAsTheyAre() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { day }, space = { Long.MAX_VALUE })
+        val id = schedule.confirm(DailyOptions(2), day, true)
+        withLibrary(path) { db ->
+            db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(), ImportFixture.at) }
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+        }
+        val copy = schedule.discover().scheduled.getValue(id).single()
+        for ((message, full) in listOf("There is not enough space on the disk" to true, "The device is not ready" to false)) {
+            val destination = object : DesktopDestination(folder) {
+                override fun privateOutput(path: Path): OutputStream = object : OutputStream() {
+                    override fun write(b: Int) = throw IOException(message)
+
+                    override fun write(b: ByteArray, off: Int, len: Int) = throw IOException(message)
+                }
+            }
+            val writer = DesktopBackups(state, destination, limits)
+            withLibrary("$path-target") { db ->
+                val failure = assertFails { writer.recover(db, copy, "one", null, Instant.fromEpochMilliseconds(day)) }
+                if (full) assertEquals(CopyResult.Full, assertIs<CopyRefused>(failure).reason, message) else assertIs<IOException>(failure, message)
+                assertNull(db.read { it.series().firstOrNull() })
+            }
+            assertEquals(0L, files(state.resolve("staging")))
+        }
     }
 
     @Test
@@ -559,7 +623,8 @@ class DesktopScheduleTest {
     }
 
     /** A database that runs [onPrepare] on its own thread whenever a statement containing [marker] is prepared. */
-    private class Hooked(private val marker: String, private val onPrepare: () -> Unit) : SQLiteDriver {
+    /** Calls [onPrepare] whenever a statement containing [marker] is prepared. */
+    internal class Hooked(private val marker: String, private val onPrepare: () -> Unit) : SQLiteDriver {
         override fun open(fileName: String): SQLiteConnection {
             val db = BundledSQLiteDriver().open(fileName)
             return object : SQLiteConnection by db {

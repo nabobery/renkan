@@ -12,6 +12,7 @@ import app.renkan.library.storage.PageFailure
 import app.renkan.library.storage.PublicationDate
 import app.renkan.library.storage.ReadingDirection
 import app.renkan.library.storage.ReadingMode
+import kotlin.random.Random
 
 internal fun validateRows(rows: List<BackupRow>) {
     val checker = RowChecker()
@@ -347,8 +348,12 @@ private fun mixed(value: Long): Long {
     return h xor (h ushr 32)
 }
 
-/** An open-addressing map from two numbers to a nonnegative position. A set stores position 0. */
+/**
+ * An open-addressing map from two numbers to a nonnegative position. A set stores position 0. Each map mixes its keys
+ * with its own random seed, so that a copy can't choose identities that all land in one slot.
+ */
 private class Pairs {
+    private val seed = Random.nextLong()
     private var first = LongArray(16)
     private var second = LongArray(16)
     private var values = IntArray(16) { -1 }
@@ -403,7 +408,7 @@ private class Pairs {
     }
 
     private fun slot(a: Long, b: Long, capacity: Int): Int {
-        var h = a * -0x61c8864680b583ebL + b
+        var h = mixed(a xor seed) + b
         h = (h xor (h ushr 33)) * -0xae502812aa7333L
         h = (h xor (h ushr 33)) * -0x3b314601e57a13adL
         return (h xor (h ushr 33)).toInt() and (capacity - 1)
