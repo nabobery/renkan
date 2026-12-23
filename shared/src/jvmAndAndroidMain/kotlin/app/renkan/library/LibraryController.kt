@@ -1195,7 +1195,8 @@ class LibraryController internal constructor(
      * including one whose closing started just before, so its last settled place is saved before the
      * library closes, and for every change to the library's organization asked for before it started.
      * Before closing the database it waits for any restore write or merge accepted before then to
-     * finish. Later calls return the same job, so an application can quit once it completes without
+     * finish, and for a database that is still opening, so the file is closed once the job completes.
+     * Later calls return the same job, so an application can quit once it completes without
      * waiting on its interface thread or closing twice.
      */
     @OptIn(DelicateCoroutinesApi::class)
@@ -1212,8 +1213,9 @@ class LibraryController internal constructor(
                     editor.join()
                     synchronized(admission) { claim ?: activeRestoreWrite }?.await()
                     serial.withLock {
-                        if (database.isCompleted && !database.isCancelled) runCatching { database.await().close() }
-                        database.cancel()
+                        // Cancelling can't stop a file that is opening, so closing waits for it to open and closes it.
+                        database.join()
+                        if (!database.isCancelled) runCatching { database.await().close() }
                     }
                 }
             }.also { shutdown = it }

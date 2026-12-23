@@ -1,5 +1,8 @@
 package app.renkan.library
 
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteDriver
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
 import app.renkan.backup.CountingDispatcher
 import app.renkan.backup.RestoreDriver
@@ -52,6 +55,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
@@ -1805,6 +1809,43 @@ class LibraryControllerTest {
         assertTrue(after.editions.first { it.id == edition.id }.favorite)
         assertTrue(after.editions.first { it.id == edition.id }.chapters.first().bookmarked)
         assertEquals(emptyList(), after.removed)
+    }
+
+    @Test
+    fun closingWhileTheDatabaseOpensWaitsUntilItsFileIsClosed() = library {
+        val opening = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val connections = AtomicInteger()
+        val opened = AtomicInteger()
+        // The file opens on a thread that cancelling does not stop, as a real open does.
+        val driver = object : SQLiteDriver {
+            override fun open(fileName: String): SQLiteConnection {
+                opening.countDown()
+                check(release.await(10, SECONDS))
+                val connection = BundledSQLiteDriver().open(fileName)
+                opened.incrementAndGet()
+                connections.incrementAndGet()
+                return object : SQLiteConnection by connection {
+                    override fun close() {
+                        connection.close()
+                        connections.decrementAndGet()
+                    }
+                }
+            }
+        }
+        val controller = open(database = { path -> LibraryDatabase.open(path, driver) })
+        try {
+            check(opening.await(10, SECONDS))
+            val closing = controller.closeInBackground()
+            delay(500)
+            assertFalse(closing.isCompleted, "Closing ended while the database was still opening")
+            release.countDown()
+            closing.join()
+            assertEquals(1, opened.get())
+            assertEquals(0, connections.get())
+        } finally {
+            release.countDown()
+        }
     }
 
     @Test
