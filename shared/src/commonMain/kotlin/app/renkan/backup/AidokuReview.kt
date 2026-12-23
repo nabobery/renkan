@@ -388,7 +388,7 @@ internal fun hasEndlessMarks(text: String): Boolean {
 }
 
 /** U+E0100 to U+E01EF, the only marks above the emoji. */
-private fun isVariationSelector(text: String, index: Int): Boolean = text[index] == '\uDB40' && text[index + 1] in '\uDD00'..'\uDDEF'
+private fun isVariationSelector(text: String, index: Int): Boolean = text[index] == '\uDB40' && text.getOrNull(index + 1)?.let { it in '\uDD00'..'\uDDEF' } == true
 
 /**
  * Whether [character] may be a mark that the platform's tables do not have yet, so that it can't tell

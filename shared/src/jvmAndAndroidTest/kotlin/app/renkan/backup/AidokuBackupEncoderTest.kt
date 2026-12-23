@@ -142,13 +142,31 @@ class AidokuBackupEncoderTest {
         assertEquals(size, AidokuBackupEncoder(directory, memory, exact).stage(export) { _, length -> length })
         tooLarge(export, exact.copy(maxCompressedBytes = size - 1))
         tooLarge(export, exact.copy(maxInflatedBytes = size - 1))
-        refused(export, limits.copy(maxRecords = 1))
-        refused(export, limits.copy(maxSeries = 1))
+        tooLarge(export, limits.copy(maxRecords = 1))
+        tooLarge(export, limits.copy(maxSeries = 1))
         refused(export, limits.copy(maxDepth = 3))
         val wide = export.copy(name = "本".repeat(8))
         AidokuBackupEncoder(directory, memory, limits.copy(maxTextBytes = 24)).stage(wide) { _, _ -> Unit }
         refused(wide, limits.copy(maxTextBytes = 23))
         tooLarge(export.copy(name = "a".repeat(8192)))
+    }
+
+    @Test
+    fun longKeysCountAsTheDecoderCountsThem() = decoding {
+        val long = book.copy(id = "k".repeat(2048), chapters = listOf(chapter.copy(id = "c".repeat(1024))))
+        val wide = export.copy(books = listOf(long), categories = listOf(category))
+        val roomy = limits.copy(maxCompressedBytes = 65_536, maxInflatedBytes = 65_536)
+        var accepted = 0
+        for (records in 1..40) {
+            try {
+                AidokuBackupEncoder(directory, memory, roomy.copy(maxRecords = records)).stage(wide) { _, _ -> Unit }
+                if (accepted == 0) accepted = records
+            } catch (_: AidokuExportTooLargeException) {
+                assertEquals(0, accepted, "A larger budget was refused after a smaller one passed")
+            }
+        }
+        // Five rows and one membership, the long title key in four rows and the long chapter key in two.
+        assertEquals(6 + 2 * 4 + 1 * 2, accepted)
     }
 
     /** Refused from the counted size, before the staging folder holds a file. */

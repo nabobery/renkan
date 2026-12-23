@@ -47,7 +47,10 @@ internal data class AidokuExportHistory(
 /** The selected records, and how many titles of the projection stayed out. */
 internal class AidokuExportPlan(val export: AidokuExport, val titlesLeftOut: Int)
 
-/** The records would pass [BackupLimits.maxSeries], [BackupLimits.maxRecords] or [BackupLimits.maxInflatedBytes]. */
+/**
+ * The backup would hold more titles than [BackupLimits.maxSeries], more records than [BackupLimits.maxRecords], or more
+ * bytes than [BackupLimits.maxCompressedBytes] or [BackupLimits.maxInflatedBytes] allow.
+ */
 internal class AidokuExportTooLargeException : Exception()
 
 /**
@@ -56,7 +59,7 @@ internal class AidokuExportTooLargeException : Exception()
  * as canonically equal category names stay out together, pages count from 1, and notes and saved searches have no field.
  * Null without consent to paths or without a title to write.
  *
- * @throws AidokuExportTooLargeException before anything is written when the records pass [limits].
+ * @throws AidokuExportTooLargeException when the titles pass [limits]. `AidokuBackupEncoder` counts records and bytes.
  */
 internal suspend fun ExportProjection.prepareAidoku(
     choices: ExportChoices,
@@ -65,6 +68,7 @@ internal suspend fun ExportProjection.prepareAidoku(
     name: String,
     createdAtMillis: Long,
 ): AidokuExportPlan? {
+    require(isAidokuBackupName(name, limits) && isAidokuTime(createdAtMillis))
     val android = prepare(AndroidBackupApp.Mihon, choices.copy(notes = false, searches = false)) ?: return null
     val context = currentCoroutineContext()
     return AidokuSelection(android, choices.categories, canonical, limits) { context.ensureActive() }.plan(name, createdAtMillis)
@@ -104,12 +108,15 @@ private class AidokuSelection(
     private fun book(series: ImportedSeries, categories: Map<Long, String>): AidokuExportBook? {
         val source = (series.key.source as ImportedSourceKey.Numbered).id.value.toString()
         val title = series.title.value
-        if (!fits(series.key.key) || !fits(title) || series.chapters.size > Short.MAX_VALUE + 1) return leaveOut(series)
-        val readAt = series.history.associate { it.chapterKey to it.lastReadAt.epochMilliseconds?.takeIf { time -> time > 0 } }
+        if (!fits(series.key.key) || !fits(title)) return leaveOut(series)
+        val readAt = series.history.associate { history ->
+            history.chapterKey to history.lastReadAt.epochMilliseconds?.takeIf { it > 0 && it != AIDOKU_NEVER_READ && isAidokuTime(it) }
+        }
         val kept = series.chapters.filter {
             active()
             fits(it.key) && fits(it.name)
         }.sortedBy { it.order.value }
+        if (kept.size > Short.MAX_VALUE + 1) return leaveOut(series)
         val chapters = kept.mapIndexed { index, chapter ->
             active()
             val number = chapter.number.takeIf { it.isWritten }?.value?.takeIf { it.isFinite() && it >= 0 }
@@ -130,7 +137,7 @@ private class AidokuSelection(
         val read = chapter.isRead.value
         val page = chapter.lastPage.takeIf { it.isWritten }?.value?.index?.takeIf { it in 0 until Short.MAX_VALUE }
         if (!read && readAt == null && (page == null || page == 0L)) return null
-        return AidokuExportHistory(readAt?.takeIf { isAidokuTime(it) && it != AIDOKU_NEVER_READ }, page?.let { (it + 1).toShort() }, null, read)
+        return AidokuExportHistory(readAt, page?.let { (it + 1).toShort() }, null, read)
     }
 
     private fun leaveOut(series: ImportedSeries): AidokuExportBook? {
@@ -139,18 +146,14 @@ private class AidokuSelection(
     }
 
     private fun checkCounts(categories: List<String>, books: List<AidokuExportBook>) {
-        var records = categories.size.toLong()
-        for (book in books) {
-            active()
-            records += 1 + (if (book.inLibrary) 1 + book.categories.size else 0) + book.chapters.size + book.chapters.count { it.history != null }
-        }
-        if (books.size > limits.maxSeries || records > limits.maxRecords || categories.size > Short.MAX_VALUE) throw AidokuExportTooLargeException()
+        if (books.size > limits.maxSeries || categories.size > Short.MAX_VALUE) throw AidokuExportTooLargeException()
     }
 
     /** A category name Aidoku can match as Renkan does: usable, short enough and of characters both know. */
     private fun writable(text: String) = isUsableIdentity(text) && fits(text) && !hasEndlessMarks(text) && text.none(::mayBeNewer)
 
-    private fun fits(text: String) = utf8Bytes(text) <= limits.maxTextBytes
+    /** Text the encoder can write: whole surrogate pairs and no more bytes than [BackupLimits.maxTextBytes]. */
+    private fun fits(text: String) = isWellFormed(text) && utf8Bytes(text) <= limits.maxTextBytes
 
     /** Which rows share their key with another. */
     private fun <T> repeated(rows: List<T>, key: (T) -> Any): BooleanArray {
@@ -162,6 +165,10 @@ private class AidokuSelection(
         return BooleanArray(rows.size) { counts.getValue(keys[it]) > 1 }
     }
 }
+
+/** Whether [name] can name an Aidoku backup written within [limits]. */
+internal fun isAidokuBackupName(name: String, limits: BackupLimits): Boolean =
+    isUsableIdentity(name) && isWellFormed(name) && utf8Bytes(name) <= limits.maxTextBytes
 
 /** What Aidoku writes for a library date it never set, in milliseconds since 1970. */
 internal const val AIDOKU_NEVER_SET = 21_600_000L
@@ -180,6 +187,14 @@ private fun status(mihon: Int): Short = when (mihon) {
     5 -> 3
     6 -> 4
     else -> 0
+}
+
+private fun isWellFormed(text: String): Boolean {
+    for ((index, char) in text.withIndex()) {
+        if (char.isHighSurrogate() && text.getOrNull(index + 1)?.isLowSurrogate() != true) return false
+        if (char.isLowSurrogate() && text.getOrNull(index - 1)?.isHighSurrogate() != true) return false
+    }
+    return true
 }
 
 private fun utf8Bytes(text: String): Long {

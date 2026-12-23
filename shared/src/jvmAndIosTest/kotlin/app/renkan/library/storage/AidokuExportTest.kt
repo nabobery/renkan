@@ -4,8 +4,12 @@ import app.renkan.backup.AidokuExportPlan
 import app.renkan.backup.AndroidBackupApp
 import app.renkan.backup.AidokuExportTooLargeException
 import app.renkan.backup.BackupLimits
+import app.renkan.backup.ExportCategory
 import app.renkan.backup.ExportChoices
 import app.renkan.backup.ExportProjection
+import app.renkan.backup.ExportTitle
+import app.renkan.backup.hasEndlessMarks
+import app.renkan.backup.isAidokuBackupName
 import app.renkan.backup.category
 import app.renkan.backup.chapter
 import app.renkan.backup.float
@@ -20,6 +24,7 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import app.renkan.backup.decoding
 
 class AidokuExportTest {
     private val scope = ExportScope.Collection(someCollection)
@@ -121,6 +126,28 @@ class AidokuExportTest {
     }
 
     @Test
+    fun textTheEncoderCannotWriteStaysOut() = decoding {
+        val shelf = CategoryId("shelf")
+        fun title(key: String, name: String) =
+            ExportTitle(ImportedTitleFacts("7", key, title = name), name, true, setOf(shelf), listOf(ImportedChapterFacts("/one", "One")))
+        val projection = ExportProjection(
+            listOf(
+                title("/broken", "Broken \uD800"), title("/fine", "Fine"),
+                ExportTitle(
+                    ImportedTitleFacts("7", "/late", isInLibrary = false, title = "Late"), "Late", false, emptySet(),
+                    listOf(ImportedChapterFacts("/late/1", "One", history = ImportedHistoryFacts(Long.MAX_VALUE, null))),
+                ),
+            ),
+            mapOf(shelf to ExportCategory("Shelf \uDB40", 1)), emptyMap(), emptyList(), emptyList(), 0, exportLimits(),
+        )
+        val export = requireNotNull(projection.aidoku()).export
+        assertEquals(listOf("/fine"), export.books.map { it.id })
+        assertTrue(export.categories.isEmpty() && export.books.single().categories.isEmpty())
+        assertFalse(hasEndlessMarks("Shelf \uDB40"))
+        assertFalse(isAidokuBackupName("Name \uD800", BackupLimits()))
+    }
+
+    @Test
     fun nativeResumePageCountsFromOne() = libraryTest { path ->
         val profile = SourceLinkFixture.addSources(path).first()
         val ticket = SourceLinkFixture.ticket(path, profile)
@@ -161,8 +188,7 @@ class AidokuExportTest {
             series(7, "/b") { chapter("/2", "Two") }
         }
         val projection = withLibrary(path) { it.readExport(scope, exportLimits()) }
-        assertEquals(2, requireNotNull(projection.aidoku(limits = BackupLimits(maxSeries = 2, maxRecords = 6))).export.books.size)
+        assertEquals(2, requireNotNull(projection.aidoku(limits = BackupLimits(maxSeries = 2))).export.books.size)
         assertFailsWith<AidokuExportTooLargeException> { projection.aidoku(limits = BackupLimits(maxSeries = 1)) }
-        assertFailsWith<AidokuExportTooLargeException> { projection.aidoku(limits = BackupLimits(maxRecords = 5)) }
     }
 }

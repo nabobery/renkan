@@ -17,7 +17,8 @@ import kotlinx.coroutines.withContext
  * [stage] lends the file to its callback only and holds the whole budget until it returns. The callback
  * must not reserve from that budget. The name in the backup never determines its path.
  *
- * [stage] throws [AidokuExportTooLargeException] before it creates a file when the backup would pass the byte limit.
+ * [stage] counts the backup first and throws [AidokuExportTooLargeException] before it creates a file when the backup
+ * would hold more titles, records or bytes than [limits] allow. Records are counted as the decoder counts them.
  */
 internal class AidokuBackupEncoder(private val directory: Path, private val memory: ResourceBudget, private val limits: BackupLimits) {
     suspend fun <T> stage(export: AidokuExport, use: suspend (Path, Long) -> T): T = withContext(Dispatchers.IO) {
@@ -81,10 +82,12 @@ private class AidokuJson(private val out: Writer, private val limits: BackupLimi
     private var remaining = limits.maxRecords
 
     fun write(export: AidokuExport) {
-        require(export.books.size in 1..limits.maxSeries && limits.maxDepth >= 4)
+        require(export.books.isNotEmpty() && limits.maxDepth >= 4)
         require(export.categories.size <= Short.MAX_VALUE)
+        if (export.books.size > limits.maxSeries) throw AidokuExportTooLargeException()
         out.write("{\"name\":")
-        key(export.name)
+        require(isUsableIdentity(export.name))
+        text(export.name)
         out.write(",\"date\":")
         date(export.createdAtMillis)
         table("categories", export.categories.asSequence()) { key(it) }
@@ -177,12 +180,18 @@ private class AidokuJson(private val out: Writer, private val limits: BackupLimi
 
     private fun record() {
         context.ensureActive()
-        require(remaining > 0)
-        remaining--
+        charge(1)
     }
 
+    private fun charge(records: Int) {
+        if (records > remaining) throw AidokuExportTooLargeException()
+        remaining -= records
+    }
+
+    /** A key the decoder pools, which counts one more record for each 1,024 characters, as `RecordBudget.addUse` does. */
     private fun key(value: String) {
         require(isUsableIdentity(value))
+        charge(value.length / 1024)
         text(value)
     }
 

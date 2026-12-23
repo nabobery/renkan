@@ -88,8 +88,9 @@ class AidokuExportCapacityTest {
                 }
                 println("Aidoku export $shape chapters=$count smallestReadLimits=$needed")
                 val admitted = try {
-                    db.readExport(ExportScope.Collection(someCollection), capacity.read)
-                        .prepareAidoku(ExportChoices(privatePaths = true), JavaCanonicalText, capacity.file, "Capacity", 1_700_000_000_000L) != null
+                    val limited = db.readExport(ExportScope.Collection(someCollection), capacity.read)
+                        .prepareAidoku(ExportChoices(privatePaths = true), JavaCanonicalText, capacity.file, "Capacity", 1_700_000_000_000L)
+                    limited != null && AidokuBackupEncoder(folder, ResourceBudget(capacity.heapBytes), capacity.file).stage(limited.export) { _, _ -> true }
                 } catch (_: MergeTooLargeException) {
                     false
                 } catch (_: AidokuExportTooLargeException) {

@@ -7,13 +7,17 @@ import app.renkan.library.storage.MergeLimits
 import app.renkan.library.storage.MergeTooLargeException
 import app.renkan.reader.ResourceBudget
 import java.io.IOException
+import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
+import java.nio.file.StandardOpenOption.WRITE
 import kotlin.time.Clock
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** What one Aidoku export may read and write, and the heap it holds from start to end. */
@@ -42,11 +46,12 @@ internal sealed interface AidokuExportResult {
 
 /**
  * Writes an Aidoku backup of the desktop [library] to a file the person chose. One bounded read of the library ends
- * before anything is encoded. The backup is staged in the private [staging] folder, decoded again, and then copied
+ * before anything is encoded. The backup is staged in [staging], a private folder only the export uses, decoded again, and then copied
  * beside the chosen file and moved over it, so a failure leaves the chosen file as it was. Only the export's own
  * staged and partial copies are ever deleted.
  *
  * The heap comes from the same [memory] as a backup preview, a restore and a scheduled copy, so no two hold it at once.
+ * One export runs at a time, and each first deletes staged copies an interrupted export left in [staging].
  */
 internal class DesktopAidokuExport(
     private val library: LibraryController,
@@ -58,10 +63,19 @@ internal class DesktopAidokuExport(
 ) {
     constructor(library: LibraryController, staging: Path, restores: DesktopRestores) : this(library, staging, restores.memory)
 
+    private val running = Mutex()
+
+    /** @throws IllegalArgumentException when [name] can't name an Aidoku backup, before anything is reserved or read. */
     suspend fun export(scope: ExportScope, choices: ExportChoices, name: String, destination: Path): AidokuExportResult {
+        require(isAidokuBackupName(name, capacity.file))
         if (!choices.privatePaths) return AidokuExportResult.ConsentNeeded
+        return running.withLock { exportAlone(scope, choices, name, destination) }
+    }
+
+    private suspend fun exportAlone(scope: ExportScope, choices: ExportChoices, name: String, destination: Path): AidokuExportResult {
         val lease = memory.tryReserve(capacity.heapBytes) ?: return AidokuExportResult.CapacityUnavailable
         try {
+            clearStaging()
             val plan = try {
                 val projection = library.openDatabase().readExport(scope, capacity.read)
                 projection.prepareAidoku(choices, canonical, capacity.file, name, now())
@@ -83,19 +97,29 @@ internal class DesktopAidokuExport(
         }
     }
 
+    /** Staged copies are named by `AidokuBackupEncoder`, and only an export writes in [staging]. */
+    private suspend fun clearStaging() = withContext(Dispatchers.IO) {
+        Files.createDirectories(staging)
+        Files.newDirectoryStream(staging, "renkan-*.aib").use { stale -> stale.forEach(Files::deleteIfExists) }
+    }
+
     private suspend fun publish(staged: Path, size: Long, destination: Path) = withContext(Dispatchers.IO) {
         val target = destination.toAbsolutePath().normalize()
         val folder = target.parent ?: throw IOException("The chosen file has no folder.")
         val partial = Files.createTempFile(folder, ".renkan-", ".aib.part")
-        var moved = false
         try {
             Files.copy(staged, partial, REPLACE_EXISTING)
+            FileChannel.open(partial, WRITE).use { it.force(true) }
             if (Files.size(partial) != size) throw IOException("The copy beside the chosen file is incomplete.")
             ensureActive()
             Files.move(partial, target, ATOMIC_MOVE, REPLACE_EXISTING)
-            moved = true
-        } finally {
-            if (!moved) Files.deleteIfExists(partial)
+        } catch (failure: Throwable) {
+            try {
+                Files.deleteIfExists(partial)
+            } catch (cleanup: IOException) {
+                failure.addSuppressed(cleanup)
+            }
+            throw failure
         }
     }
 }

@@ -174,6 +174,30 @@ class AidokuExportFileTest {
     }
 
     @Test
+    fun aFailedMoveRemovesThePartialCopyAndAStaleStagedCopyIsSwept() = libraryTest { path ->
+        seed(path) { sample() }
+        desktop(path) {
+            Files.writeString(staging.resolve("renkan-123.aib"), "left by an interrupted export")
+            val occupied = Files.createDirectory(folder.resolve("Library.aib"))
+            val inside = Files.writeString(occupied.resolve("kept.txt"), "kept")
+            assertFailsWith<IOException> { export.export(collection, choices, "Renkan", occupied) }
+            assertEquals("kept", Files.readString(inside))
+            assertClean(occupied)
+        }
+    }
+
+    @Test
+    fun aNameAidokuCannotHoldIsRefusedBeforeAnythingIsReserved() = libraryTest { path ->
+        desktop(path) {
+            for (name in listOf(" ", "Name \uD800", "a\u0000")) {
+                assertFailsWith<IllegalArgumentException> { export.export(collection, choices, name, folder.resolve("Library.aib")) }
+                assertEquals(0L, memory.peak)
+            }
+            assertClean()
+        }
+    }
+
+    @Test
     fun theDesktopReservationFitsTheSharedBackupBudgetButNotBesideACopy() = libraryTest { path ->
         desktop(path) {
             val restores = DesktopRestores(library, Path.of("$path.backups"), 736L * 1024 * 1024, scope)
