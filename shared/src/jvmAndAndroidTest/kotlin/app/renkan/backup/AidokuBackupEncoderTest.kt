@@ -55,7 +55,7 @@ class AidokuBackupEncoderTest {
         encoder.stage(export) { path, size ->
             assertEquals(memory.capacity, memory.inUse)
             assertEquals(directory, path.parent)
-            assertTrue(path.fileName.toString().endsWith(".aib"))
+            assertTrue(path.fileName.toString().endsWith(".aib.part"))
             assertEquals(Files.size(path), size)
             val file = assertIs<BackupDecoding.AidokuDecoded>(BackupFile().decode { Files.newInputStream(path) })
             val result = file.snapshot

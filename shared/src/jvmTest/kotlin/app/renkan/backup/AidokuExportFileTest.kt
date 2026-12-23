@@ -222,7 +222,7 @@ class AidokuExportFileTest {
     @Test
     fun aChangeAfterTheReviewIsRefusedWithoutWriting() = desktopTest { path, folder, collection ->
         assertIs<ExportStep.Reviewed>(result(aidoku(collection)))
-        rawExecute(path, "DELETE FROM chapter_completion", "DELETE FROM edition_category")
+        rawExecute(path, "DELETE FROM edition_category")
         assertEquals(ExportStep.Refused(ExportProblem.Changed), saved(folder.resolve("Library.aib")))
         assertClean(folder)
     }

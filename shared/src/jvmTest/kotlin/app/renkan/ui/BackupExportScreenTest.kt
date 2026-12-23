@@ -114,6 +114,8 @@ class BackupExportScreenTest {
         onNodeWithText(AIDOKU_RESTORE_WARNING).performScrollTo().assertExists()
         onNodeWithText(EXPORT_NOTES_WARNING).assertDoesNotExist()
         onNodeWithText(EXPORT_SEARCHES_WARNING).assertDoesNotExist()
+        onNodeWithText("Include notes").assertDoesNotExist()
+        onNodeWithText("Include saved searches").assertDoesNotExist()
         review.performScrollTo().assertIsNotEnabled()
         onNodeWithText("I understand").performScrollTo().performClick()
         review.performScrollTo().assertIsEnabled().performClick()

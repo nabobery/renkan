@@ -69,7 +69,7 @@ internal fun BackupExportScreen(exports: BackupExports, onBack: () -> Unit, modi
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
             Explanation(
-                "Saves a file that ${ExportTarget.all.joinToString(" or ") { it.app }} can restore. It holds titles, chapters, reading " +
+                "Saves a file that ${ExportTarget.apps} can restore. It holds titles, chapters, reading " +
                     "and categories, but no chapter files, covers, trackers or settings. The file isn't encrypted.",
             )
             if (!state.loaded) Line("Looking for collections…") else Choices(state.sources, state.step, exports)

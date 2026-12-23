@@ -62,6 +62,9 @@ sealed interface ExportTarget {
 
     companion object {
         val all: List<ExportTarget> = listOf(Mihon, Komikku, Aidoku)
+
+        /** The apps of [all], as a sentence lists them. */
+        val apps: String = all.map { it.app }.let { apps -> apps.dropLast(1).joinToString(", ") + " or " + apps.last() }
     }
 }
 

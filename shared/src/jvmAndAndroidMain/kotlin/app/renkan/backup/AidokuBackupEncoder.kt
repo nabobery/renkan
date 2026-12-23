@@ -13,7 +13,7 @@ import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 /**
- * Stages a named JSON backup under a generated filename in a private directory. The caller supplies
+ * Stages a named JSON backup under a generated `.part` filename in [directory], which nothing else reads. The caller supplies
  * a stable, already approved projection and a dedicated memory budget sized for verification at [limits].
  * [stage] lends the file to its callback only and holds the whole budget until it returns. The callback
  * must not reserve from that budget. The name in the backup never determines its path.
@@ -26,7 +26,7 @@ internal class AidokuBackupEncoder(private val directory: Path, private val memo
         val reservation = memory.reserve(memory.capacity)
         try {
             counted(export, limits, coroutineContext) { _, _, _ -> }
-            val path = Files.createTempFile(directory, "renkan-", ".aib")
+            val path = Files.createTempFile(directory, "renkan-", ".aib.part")
             StagedFile(path).use {
                 Files.newOutputStream(path).use { stream ->
                     val bounded = BoundedOutput(stream, minOf(limits.maxCompressedBytes, limits.maxInflatedBytes, Int.MAX_VALUE.toLong()))
