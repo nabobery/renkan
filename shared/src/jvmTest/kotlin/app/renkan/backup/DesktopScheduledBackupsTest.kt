@@ -16,6 +16,7 @@ import app.renkan.reader.ResourceBudget
 import app.renkan.ui.text
 import java.nio.file.Files
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFileAttributeView
 import java.util.Properties
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicInteger
@@ -408,6 +409,8 @@ class DesktopScheduledBackupsTest {
     fun aScheduleWhoseFolderCanNoLongerBeUsedTurnsOffWithAnUnfinishedCopy() = libraryTest { path ->
         val root = Path.of(path).parent
         val folder = Files.createDirectory(root.resolve("copies"))
+        val view = Files.getFileAttributeView(folder, PosixFileAttributeView::class.java) ?: return@libraryTest
+        val permissions = view.readAttributes().permissions()
         val settings = root.resolve("data/scheduled-backups.properties")
         val first = Desktop(path, root.resolve("data"), { 0L })
         try {
@@ -420,18 +423,20 @@ class DesktopScheduledBackupsTest {
         records.setProperty("pruning", "true")
         Files.newOutputStream(journal).use { records.store(it, null) }
         val reopened = Desktop(path, root.resolve("data"), { 0L })
-        val permissions = Files.getPosixFilePermissions(folder)
         try {
             reopened.await { it.loaded && it.schedule?.unfinished == true }
-            Files.setPosixFilePermissions(folder, emptySet())
+            view.setPermissions(emptySet())
             reopened.backups.turnOff()
             val off = reopened.await { (it.problem != null || !it.scheduled) && !it.working }
             assertNull(off.problem)
             assertFalse(off.scheduled)
             assertFalse(Files.exists(settings))
         } finally {
-            Files.setPosixFilePermissions(folder, permissions)
-            reopened.close()
+            try {
+                view.setPermissions(permissions)
+            } finally {
+                reopened.close()
+            }
         }
     }
 
