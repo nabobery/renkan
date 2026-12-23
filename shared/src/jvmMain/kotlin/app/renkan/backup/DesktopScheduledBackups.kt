@@ -78,6 +78,9 @@ class DesktopScheduledBackups internal constructor(
     }
 
     private class Settings(val folder: Path, val id: String, val paused: Boolean)
+
+    /** A result [outcome] reported while the last copy saved, as far as this window knew, was the one at [after]. */
+    private class Reported(val outcome: CopyOutcome, val after: Long?)
     private class Scan(val schedule: DesktopSchedule, val copies: CopyScan)
 
     private val mutableState = MutableStateFlow(ScheduleState())
@@ -96,8 +99,11 @@ class DesktopScheduledBackups internal constructor(
     private var chosen: Path? = null
     private var scan: Scan? = null
 
-    /** The latest result reported while open, which stays shown when the schedule's records could not save it. */
-    @Volatile private var reported: CopyOutcome? = null
+    /**
+     * The latest result reported while open, which stays shown when the schedule's records could not save it, until the
+     * records hold a copy saved after it, as another window may have made.
+     */
+    @Volatile private var reported: Reported? = null
 
     /** Held while a copy asked for with [backUpNow] is made, so that pressing again starts no second one. */
     private val backingUp = AtomicBoolean()
@@ -170,8 +176,8 @@ class DesktopScheduledBackups internal constructor(
     private fun show(schedule: DesktopSchedule, result: CopyResult) {
         if (active?.schedule !== schedule) return
         val outcome = outcomeOf(result)
-        reported = outcome
-        mutableState.update { state -> state.copy(schedule = state.schedule?.copy(latest = outcome)).noticed() }
+        reported = Reported(outcome, mutableState.value.schedule?.lastSuccess?.epochMillis)
+        mutableState.update { state -> state.copy(schedule = state.schedule?.copy(latest = outcome)).noticed(state) }
         background { refresh() }
     }
 
@@ -187,15 +193,16 @@ class DesktopScheduledBackups internal constructor(
         mutableState.update { state ->
             if (active !== current) return@update state
             if (status == null) {
-                state.copy(schedule = state.schedule?.copy(latest = reported ?: CopyOutcome.Failed), problem = ScheduleProblem.SettingsFailed).noticed()
+                state.copy(schedule = state.schedule?.copy(latest = reported?.outcome ?: CopyOutcome.Failed), problem = ScheduleProblem.SettingsFailed)
+                    .noticed(state)
             } else {
-                state.copy(schedule = describe(status)).noticed()
+                state.copy(schedule = describe(status)).noticed(state)
             }
         }
     }
 
-    /** The notice for the schedule as shown now. None without a schedule. */
-    private fun ScheduleState.noticed() = copy(notice = if (scheduled) backupNotice(schedule, now(), notice) else null)
+    /** The notice for the schedule as shown now, after the one shown [before]. None without a schedule. */
+    private fun ScheduleState.noticed(before: ScheduleState) = copy(notice = if (scheduled) backupNotice(schedule, now(), before) else null)
 
     private fun describe(status: DailyStatus) = DailySchedule(
         kept = status.retention,
@@ -203,7 +210,7 @@ class DesktopScheduledBackups internal constructor(
         searches = status.selection.searches,
         nextDue = moment(status.nextDue),
         lastSuccess = status.lastSuccess?.let(::moment),
-        latest = reported ?: outcomeOf(status.result),
+        latest = reported?.takeIf { it.after == status.lastSuccess }?.outcome ?: outcomeOf(status.result),
         unfinished = status.unfinished,
     )
 

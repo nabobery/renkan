@@ -843,6 +843,53 @@ class DesktopScheduledBackupsTest {
     }
 
     @Test
+    fun aCopySavedInAnotherWindowEndsThisWindowsFailure() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        var now = 0L
+        var free: Long? = Long.MAX_VALUE
+        val first = Desktop(path, root.resolve("data"), { now }, free = { free })
+        try {
+            first.scheduleTo(folder)
+            first.backups.pause()
+            first.await { it.paused && !it.working }
+            val second = DesktopScheduledBackups(
+                first.library, root.resolve("data"), first.memory, first.scope, { null }, testCapacity, { now }, { Long.MAX_VALUE }, { "at $it" },
+            )
+            try {
+                suspend fun awaitSecond(condition: (ScheduleState) -> Boolean) = withTimeout(20_000) { second.state.first(condition) }
+                awaitSecond { it.loaded && it.paused && it.schedule != null }
+                suspend fun failThenSaveElsewhere(at: Long) {
+                    now = at
+                    free = 0
+                    first.backups.backUpNow()
+                    first.await { it.schedule?.latest == CopyOutcome.Full && it.notice == BackupNotice.Failed && !it.backingUp }
+                    second.backUpNow()
+                    awaitSecond { it.schedule?.lastSuccess?.epochMillis == at && !it.backingUp }
+                }
+
+                failThenSaveElsewhere(DAY)
+                first.backups.foreground()
+                val focused = first.await { it.schedule?.lastSuccess?.epochMillis == DAY }
+                assertEquals(CopyOutcome.Saved, focused.schedule?.latest, "The other window's copy is newer than this window's failure.")
+                assertNull(focused.notice)
+
+                failThenSaveElsewhere(2 * DAY)
+                free = null
+                first.backups.backUpNow()
+                val waited = first.await {
+                    it.schedule?.latest == CopyOutcome.CapacityUnavailable && it.schedule?.lastSuccess?.epochMillis == 2 * DAY && !it.backingUp
+                }
+                assertNull(waited.notice, "Waiting for other work keeps no failure that a newer copy ended.")
+            } finally {
+                second.close()
+            }
+        } finally {
+            first.close()
+        }
+    }
+
+    @Test
     fun theNoticeAppearsOnceTheLastCopyIsOldOrFailedAndGoesAfterACopy() = libraryTest { path ->
         val root = Path.of(path).parent
         val folder = Files.createDirectory(root.resolve("copies"))

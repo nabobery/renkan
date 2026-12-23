@@ -36,11 +36,21 @@ class BackupNoticeTest {
         }
     }
 
+    private fun shown(notice: BackupNotice, lastSuccess: Long?) = ScheduleState(schedule = schedule(lastSuccess, CopyOutcome.Full), notice = notice)
+
     @Test
     fun aCopyThatWaitedForOtherWorkKeepsTheFailureBeforeIt() {
-        assertEquals(BackupNotice.Failed, backupNotice(schedule(0, CopyOutcome.CapacityUnavailable), 1, BackupNotice.Failed))
-        assertNull(backupNotice(schedule(0, CopyOutcome.Saved), 1, BackupNotice.Failed))
-        assertNull(backupNotice(schedule(0, CopyOutcome.Interrupted), 1, BackupNotice.Failed))
-        assertNull(backupNotice(schedule(0, CopyOutcome.CapacityUnavailable), 1, BackupNotice.Old))
+        assertEquals(BackupNotice.Failed, backupNotice(schedule(0, CopyOutcome.CapacityUnavailable), 1, shown(BackupNotice.Failed, 0)))
+        assertEquals(BackupNotice.Failed, backupNotice(schedule(null, CopyOutcome.CapacityUnavailable), 1, shown(BackupNotice.Failed, null)))
+        assertNull(backupNotice(schedule(0, CopyOutcome.Saved), 1, shown(BackupNotice.Failed, 0)))
+        assertNull(backupNotice(schedule(0, CopyOutcome.Interrupted), 1, shown(BackupNotice.Failed, 0)))
+        assertNull(backupNotice(schedule(0, CopyOutcome.CapacityUnavailable), 1, shown(BackupNotice.Old, 0)))
+    }
+
+    @Test
+    fun aCopySavedSinceTheFailureEndsItEvenWhenTheLatestCopyWaited() {
+        assertNull(backupNotice(schedule(1, CopyOutcome.CapacityUnavailable), 2, shown(BackupNotice.Failed, 0)))
+        assertNull(backupNotice(schedule(1, CopyOutcome.CapacityUnavailable), 2, shown(BackupNotice.Failed, null)))
+        assertEquals(BackupNotice.Old, backupNotice(schedule(1, CopyOutcome.CapacityUnavailable), 1 + old, shown(BackupNotice.Failed, 0)))
     }
 }
