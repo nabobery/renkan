@@ -219,7 +219,8 @@ internal open class DesktopDestination(val folder: Path) {
     }
 
     /** Reads the whole file at [path] and checks every row, keeping none of them. */
-    fun checkFile(path: Path, files: RenkanFiles, secret: RecoverySecret?): CheckedCopy = readChecked(path, files, secret) { }
+    fun checkFile(path: Path, files: RenkanFiles, secret: RecoverySecret?, active: () -> Unit = {}): CheckedCopy =
+        readChecked(path, files, secret, active = active) { }
 
     fun readSelected(choice: CheckedCopy, files: RenkanFiles, secret: RecoverySecret?): RenkanCopy {
         valid(choice.path.parent == folder)
@@ -233,10 +234,10 @@ internal open class DesktopDestination(val folder: Path) {
      * Copies the chosen file to the private file [into] while checking it whole, so that a recovery reads only bytes
      * that were checked and never reads this folder inside a transaction.
      */
-    fun stageSelected(choice: CheckedCopy, files: RenkanFiles, secret: RecoverySecret?, into: Path) {
+    fun stageSelected(choice: CheckedCopy, files: RenkanFiles, secret: RecoverySecret?, into: Path, active: () -> Unit = {}) {
         valid(choice.path.parent == folder)
         val checked = FullAsRefused(privateOutput(into), into).buffered(BUFFER_BYTES).use { copy ->
-            readChecked(choice.path, files, secret, copy = copy) { }
+            readChecked(choice.path, files, secret, copy = copy, active = active) { }
         }
         valid(checked.header == choice.header && checked.digest == choice.digest)
     }
@@ -246,13 +247,14 @@ internal open class DesktopDestination(val folder: Path) {
         files: RenkanFiles,
         secret: RecoverySecret?,
         copy: OutputStream? = null,
+        active: () -> Unit = {},
         visit: (BackupRow) -> Unit,
     ): CheckedCopy {
         val before = identity(path)
         val digest = MessageDigest.getInstance("SHA-256")
         val read = input(path).buffered(BUFFER_BYTES)
         val source = if (copy == null) read else Copying(read, copy)
-        val header = DigestInputStream(source, digest).use { files.read(it, secret, visit) }
+        val header = DigestInputStream(source, digest).use { files.read(it, secret, active, visit) }
         valid(before == identity(path))
         return CheckedCopy(path, header, digest.digest().toHexString(), before)
     }
@@ -311,7 +313,7 @@ internal open class DesktopDestination(val folder: Path) {
         }
     }
 
-    fun scan(files: RenkanFiles, secret: RecoverySecret?, maxFiles: Int = Int.MAX_VALUE): CopyScan {
+    fun scan(files: RenkanFiles, secret: RecoverySecret?, maxFiles: Int = Int.MAX_VALUE, active: () -> Unit = {}): CopyScan {
         val groups = mutableMapOf<Uuid, MutableList<CheckedCopy>>()
         val manual = mutableListOf<CheckedCopy>()
         val problems = mutableMapOf<Path, CopyProblem>()
@@ -320,7 +322,7 @@ internal open class DesktopDestination(val folder: Path) {
             for (path in entries) {
                 if (remaining-- <= 0) throw CopyRefused(CopyResult.TooLarge)
                 try {
-                    val checked = checkFile(path, files, secret)
+                    val checked = checkFile(path, files, secret, active)
                     val run = checked.header.run
                     if (run == null) manual.add(checked) else groups.getOrPut(run.schedule) { mutableListOf() }.add(checked)
                 } catch (failure: Exception) {

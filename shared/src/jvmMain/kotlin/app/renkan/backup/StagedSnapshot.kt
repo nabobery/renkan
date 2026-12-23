@@ -6,6 +6,8 @@ import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 
 /**
  * The rows of one snapshot, encoded and checked during its single read into a private file in the app's own data on
@@ -46,7 +48,8 @@ internal class StagedSnapshot private constructor(
             val file = privateFile(directory, SNAPSHOT)
             try {
                 val (counts, bytes) = Files.newOutputStream(file).buffered(BUFFER_BYTES).use { output ->
-                    val encoder = RecordEncoder(limits, copyHeaderBytes(scheduled = true), output::write)
+                    val context = currentCoroutineContext()
+                    val encoder = RecordEncoder(limits, copyHeaderBytes(scheduled = true), { context.ensureActive() }, output::write)
                     database.backupSnapshot(limits.snapshot, selection, encoder::add)
                     encoder.finish()
                 }

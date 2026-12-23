@@ -24,20 +24,21 @@ internal fun validateRows(rows: List<BackupRow>) {
  * Checks rows one at a time against the rows before them, so that a copy can be checked while it streams. It keeps
  * only what later rows can refer to: each identity, as two numbers when it is a lowercase UUID, and the position of
  * the row it refers to, and other identities as text. Category and saved-search names are kept only as 128-bit
- * fingerprints. Its memory grows with the number of rows, by up to about a hundred bytes for each page.
+ * fingerprints. Its memory grows with the number of rows, by up to about a hundred bytes for each page. It calls
+ * [active] from time to time while a table grows, so that the caller can stop it there.
  */
-internal class RowChecker {
-    private val series = Ids()
-    private val editions = Ids()
-    private val chapters = Ids()
-    private val revisions = Ids()
-    private val pages = Ids()
-    private val categories = Ids()
-    private val collections = Ids()
-    private val importedCategories = Ids()
-    private val receipts = Ids()
-    private val importedSearches = Ids()
-    private val searches = Ids()
+internal class RowChecker(active: () -> Unit = {}) {
+    private val series = Ids(active)
+    private val editions = Ids(active)
+    private val chapters = Ids(active)
+    private val revisions = Ids(active)
+    private val pages = Ids(active)
+    private val categories = Ids(active)
+    private val collections = Ids(active)
+    private val importedCategories = Ids(active)
+    private val receipts = Ids(active)
+    private val importedSearches = Ids(active)
+    private val searches = Ids(active)
 
     private val chapterEdition = IntList()
     private val revisionChapter = IntList()
@@ -50,29 +51,29 @@ internal class RowChecker {
     private var filterCount = 0
     private var lastSequence = 0L
 
-    private val revisionNumbers = Pairs()
-    private val sourceOrdinals = Pairs()
-    private val progress = Pairs()
-    private val completions = Pairs()
-    private val bookmarks = Pairs()
-    private val histories = Pairs()
-    private val memberships = Pairs()
-    private val remoteEditions = Pairs()
-    private val remoteChapters = Pairs()
-    private val listed = Pairs()
-    private val remoteGroups = Pairs()
-    private val importedSources = Pairs()
-    private val importedEditions = Pairs()
-    private val importedChapters = Pairs()
-    private val importedPositions = Pairs()
-    private val importedTexts = Pairs()
-    private val importedMemberships = Pairs()
-    private val receiptGroups = Pairs()
-    private val receiptCounts = Pairs()
-    private val filters = Pairs()
-    private val filterSteps = Pairs()
-    private val categoryNames = Pairs()
-    private val searchNames = Pairs()
+    private val revisionNumbers = Pairs(active = active)
+    private val sourceOrdinals = Pairs(active = active)
+    private val progress = Pairs(active = active)
+    private val completions = Pairs(active = active)
+    private val bookmarks = Pairs(active = active)
+    private val histories = Pairs(active = active)
+    private val memberships = Pairs(active = active)
+    private val remoteEditions = Pairs(active = active)
+    private val remoteChapters = Pairs(active = active)
+    private val listed = Pairs(active = active)
+    private val remoteGroups = Pairs(active = active)
+    private val importedSources = Pairs(active = active)
+    private val importedEditions = Pairs(active = active)
+    private val importedChapters = Pairs(active = active)
+    private val importedPositions = Pairs(active = active)
+    private val importedTexts = Pairs(active = active)
+    private val importedMemberships = Pairs(active = active)
+    private val receiptGroups = Pairs(active = active)
+    private val receiptCounts = Pairs(active = active)
+    private val filters = Pairs(active = active)
+    private val filterSteps = Pairs(active = active)
+    private val categoryNames = Pairs(active = active)
+    private val searchNames = Pairs(active = active)
     private val nameBits = LongArray(2)
 
     fun add(row: BackupRow) = with(row) {
@@ -279,8 +280,8 @@ internal class RowChecker {
 }
 
 /** Identities of one kind, each with the position of its row among the rows of that kind. */
-private class Ids {
-    private val uuids = Pairs()
+private class Ids(active: () -> Unit) {
+    private val uuids = Pairs(active = active)
     private val others = HashMap<String, Int>()
     private val bits = LongArray(2)
     var size = 0
@@ -351,12 +352,16 @@ internal fun mixed(value: Long): Long {
 /** The most slots one lookup or insertion of [Pairs] visits before the copy is refused as invalid. */
 private const val MAX_PROBES = 1 shl 12
 
+/** How many slots [Pairs] moves while it grows between calls to its caller's cancellation check. */
+private const val ACTIVE_EVERY = 1 shl 10
+
 /**
  * An open-addressing map from two numbers to a nonnegative position. A set stores position 0. Each map mixes its keys
  * with its own random [seed], so that a copy can't choose identities that all land in one slot, and refuses a copy as
- * [InvalidCopy] when one operation would visit more than [MAX_PROBES] slots.
+ * [InvalidCopy] when one operation would visit more than [MAX_PROBES] slots. Growing calls [active] every
+ * [ACTIVE_EVERY] slots, so that a caller's cancellation stops it.
  */
-internal class Pairs(private val seed: Long = Random.nextLong()) {
+internal class Pairs(private val seed: Long = Random.nextLong(), private val active: () -> Unit = {}) {
     private var first = LongArray(16)
     private var second = LongArray(16)
     private var values = IntArray(16) { -1 }
@@ -404,6 +409,7 @@ internal class Pairs(private val seed: Long = Random.nextLong()) {
         second = LongArray(capacity)
         values = IntArray(capacity) { -1 }
         for (j in oldValues.indices) {
+            if ((j and (ACTIVE_EVERY - 1)) == 0) active()
             if (oldValues[j] < 0) continue
             var i = slot(oldFirst[j], oldSecond[j], capacity)
             var probes = 0

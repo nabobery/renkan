@@ -25,6 +25,8 @@ import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 private val writers = Any()
@@ -105,7 +107,8 @@ internal class DesktopBackups(
         }
     }
 
-    fun discover(secret: RecoverySecret? = null, maxFiles: Int = Int.MAX_VALUE) = destination.scan(files, secret, maxFiles)
+    fun discover(secret: RecoverySecret? = null, maxFiles: Int = Int.MAX_VALUE, active: () -> Unit = {}) =
+        destination.scan(files, secret, maxFiles, active)
 
     /**
      * Copies the chosen file privately while checking it, then recovers it in one write that reads only that private
@@ -123,18 +126,20 @@ internal class DesktopBackups(
         val attempt = RecoveryAttempt(attemptId, Sha256(copy.digest))
         database.checkRecovery(attempt)?.let { return it }
         var staged: Path? = null
+        val context = currentCoroutineContext()
+        val active = { context.ensureActive() }
         try {
             val file = withContext(Dispatchers.IO) {
                 StagedSnapshot.clean(staging)
                 checkCapacity(false)
                 StagedSnapshot.privateFile(staging, StagedSnapshot.RECOVERY).also { staged = it }.also { file ->
-                    destination.stageSelected(copy, files, secret, file)
+                    destination.stageSelected(copy, files, secret, file, active)
                     checkCapacity(true)
                 }
             }
             return database.recover(attempt, limits.snapshot, at, ::JavaDecisionHash) { visit ->
                 val digest = MessageDigest.getInstance("SHA-256")
-                val header = DigestInputStream(Files.newInputStream(file).buffered(1 shl 16), digest).use { files.read(it, secret, visit) }
+                val header = DigestInputStream(Files.newInputStream(file).buffered(1 shl 16), digest).use { files.read(it, secret, active, visit) }
                 valid(header == copy.header && digest.digest().toHexString() == copy.digest)
             }
         } finally {

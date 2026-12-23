@@ -49,9 +49,14 @@ internal interface CopyRecords {
  * [output] as soon as it is checked. Each row is checked against the rows before it and against every limit,
  * including room for the header and the end, so [finish] succeeds only when the whole copy fits.
  */
-internal class RecordEncoder(limits: CopyLimits, private val headerBytes: Int, private val output: (ByteArray) -> Unit) {
+internal class RecordEncoder(
+    limits: CopyLimits,
+    private val headerBytes: Int,
+    active: () -> Unit = {},
+    private val output: (ByteArray) -> Unit,
+) {
     private val budget = CopyBudget(limits).apply { reserve(headerBytes) }
-    private val checker = RowChecker()
+    private val checker = RowChecker(active)
 
     fun add(row: BackupRow) {
         checker.add(row)
@@ -80,7 +85,7 @@ private class EncodedRecords(private val frames: List<ByteArray>, override val c
 internal class RenkanFormat(private val limits: CopyLimits, private val hash: () -> DecisionHash) {
     fun read(input: BackupInput): RenkanCopy {
         val rows = mutableListOf<BackupRow>()
-        val header = read(input, rows::add)
+        val header = read(input, visit = rows::add)
         return RenkanCopy(header, rows)
     }
 
@@ -88,10 +93,10 @@ internal class RenkanFormat(private val limits: CopyLimits, private val hash: ()
      * Reads a copy and gives each row to [visit] once it has been checked against the rows before it. Only the end of
      * the copy proves that it is whole, so whatever [visit] did must be undone when this throws.
      */
-    fun read(input: BackupInput, visit: (BackupRow) -> Unit): CopyHeader {
+    fun read(input: BackupInput, active: () -> Unit = {}, visit: (BackupRow) -> Unit): CopyHeader {
         val digest = hash()
         val budget = CopyBudget(limits)
-        val checker = RowChecker()
+        val checker = RowChecker(active)
         fun take(size: Int): ByteArray {
             budget.reserve(size)
             val bytes = ByteArray(size)
@@ -157,7 +162,7 @@ internal class RenkanFormat(private val limits: CopyLimits, private val hash: ()
         if (copy.rows.size > limits.snapshot.rows) throw CopyTooLarge()
         validateRows(copy.rows)
         val frames = mutableListOf<ByteArray>()
-        val encoder = RecordEncoder(limits, copyHeaderBytes(copy.header.run != null), frames::add)
+        val encoder = RecordEncoder(limits, copyHeaderBytes(copy.header.run != null), output = frames::add)
         copy.rows.forEach(encoder::add)
         val (counts, bytes) = encoder.finish()
         return EncodedRecords(frames, counts, bytes)

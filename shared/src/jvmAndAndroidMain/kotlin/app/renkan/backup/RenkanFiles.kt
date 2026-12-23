@@ -68,7 +68,7 @@ internal class RenkanFiles(private val limits: CopyLimits) {
 
     fun read(input: InputStream, secret: RecoverySecret? = null): RenkanCopy {
         val rows = mutableListOf<BackupRow>()
-        val header = read(input, secret, rows::add)
+        val header = read(input, secret, visit = rows::add)
         return RenkanCopy(header, rows)
     }
 
@@ -76,12 +76,12 @@ internal class RenkanFiles(private val limits: CopyLimits) {
      * Reads a copy, giving each checked row to [visit] as [RenkanFormat.read] does. A plain copy streams. An encrypted
      * copy is held in memory until its tag is checked, so it stays within [CopyLimits.totalBytes].
      */
-    fun read(input: InputStream, secret: RecoverySecret?, visit: (BackupRow) -> Unit): CopyHeader {
+    fun read(input: InputStream, secret: RecoverySecret?, active: () -> Unit = {}, visit: (BackupRow) -> Unit): CopyHeader {
         val source = PushbackInputStream(input, encryptedMagic.size)
         val magic = source.takeBytes(encryptedMagic.size)
         if (!magic.contentEquals(encryptedMagic)) {
             source.unread(magic)
-            return format.read(source::read, visit)
+            return format.read(source::read, active, visit)
         }
         val version = source.read()
         if (version < 0) throw InvalidCopy()
@@ -97,7 +97,7 @@ internal class RenkanFiles(private val limits: CopyLimits) {
             throw CopyAuthenticationFailed()
         }
         return try {
-            format.read(plain.inputStream()::read, visit)
+            format.read(plain.inputStream()::read, active, visit)
         } finally {
             plain.fill(0)
         }

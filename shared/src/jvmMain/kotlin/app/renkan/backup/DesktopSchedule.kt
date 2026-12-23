@@ -130,7 +130,8 @@ internal class DesktopSchedule(
 
     suspend fun discover(): CopyScan = operations.withLock {
         check(!closed.isCompleted)
-        withContext(Dispatchers.IO) { capacity.reserved(memory) { writer.discover(secret(), capacity.maxFiles) } }
+        val context = currentCoroutineContext()
+        withContext(Dispatchers.IO) { capacity.reserved(memory) { writer.discover(secret(), capacity.maxFiles) { context.ensureActive() } } }
     }
 
     suspend fun recover(database: LibraryDatabase, target: Path, choice: CheckedCopy, attempt: String) = operations.withLock {
