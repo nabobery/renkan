@@ -89,7 +89,8 @@ class DesktopBackupExports internal constructor(
             job.invokeOnCompletion { failure ->
                 synchronized(lock) {
                     if (running === job) running = null
-                    if (failure != null) {
+                    // Work that finished before a late cancellation still shows what it found.
+                    if (failure != null && change == null) {
                         reviewed = null
                         mutableState.update { state ->
                             val step = state.step
