@@ -26,6 +26,7 @@ internal class DesktopSchedule(
     private val secret: suspend () -> RecoverySecret? = { null },
     private val space: (Path) -> Long? = ::copySpace,
     private val retryAfter: Long = FAILED_COPY_RETRY_MILLIS,
+    private val owned: () -> Boolean = { true },
 ) {
     private val writer = DesktopBackups(state, folder, capacity.limits)
 
@@ -44,6 +45,12 @@ internal class DesktopSchedule(
         withContext(Dispatchers.IO) { writer.enable(nextDue, options, keyId) }
     }
 
+    /** Starts these records as [previous]'s schedule continued in this folder, owning none of its copies. */
+    suspend fun continueFrom(previous: DesktopSchedule) = operations.withLock {
+        check(!closed.isCompleted)
+        withContext(Dispatchers.IO) { writer.continueFrom(previous.writer) }
+    }
+
     suspend fun retain(count: Int) = operations.withLock {
         check(!closed.isCompleted)
         withContext(Dispatchers.IO) { writer.retain(count) }
@@ -55,10 +62,13 @@ internal class DesktopSchedule(
      * Makes the copy that is due, or checks an unfinished one. A copy that failed stays due but isn't tried again for
      * [retryAfter], unless other work held the heap it needs, so that nothing was read. A result other than
      * [CopyResult.NotDue] goes to [report] before another run can start, unless the schedule was closed meanwhile.
+     * Nothing is done while [owned] says the saved settings no longer run this schedule, as when another window paused
+     * or moved it.
      */
     suspend fun onForeground(database: LibraryDatabase, report: (CopyResult) -> Unit = {}): CopyResult = operations.withLock {
         if (closed.isCompleted) return CopyResult.NotDue
         retryAt?.let { if (now() < it) return CopyResult.NotDue }
+        if (!withContext(Dispatchers.IO) { owned() }) return CopyResult.NotDue
         var leased = false
         val result = withContext(Dispatchers.IO) {
             val schedule = try {
@@ -77,6 +87,7 @@ internal class DesktopSchedule(
                     } else CopyProtection.Plain
                     checkSpace(folder, capacity.writeBytes)
                     val rows = database.backupSnapshot(capacity.limits.snapshot, schedule.selection)
+                    if (!owned()) return@reserved CopyResult.NotDue
                     val context = currentCoroutineContext()
                     writer.due(schedule, now(), protection, rows) {
                         context.ensureActive()
