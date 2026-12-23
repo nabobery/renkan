@@ -17,6 +17,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import app.renkan.activation.Extensions
+import app.renkan.backup.BackupExports
 import app.renkan.backup.BackupPreviews
 import app.renkan.backup.PreviewWork
 import app.renkan.backup.RestoreWindow
@@ -47,7 +48,7 @@ internal val LocalRestoreDisplay = compositionLocalOf<RestoreDisplay?> { null }
  * it, or with [repositories] the extension repositories. With [extensions] their extensions can be
  * installed, and with [sources] read from. [shared] is text another app handed over to be searched for
  * there, until [onSharedTaken]. With [backups] a backup file can be looked into, and with [schedule] the library is
- * copied to a folder daily and recovered from one.
+ * copied to a folder daily and recovered from one. With [exports] as well, a file for another app can be exported.
  *
  * [backHandler] lets a platform with a system Back action run the given action while it is enabled.
  */
@@ -62,6 +63,7 @@ fun RenkanApp(
     onSharedTaken: () -> Unit = {},
     backups: BackupPreviews? = null,
     schedule: ScheduledBackups? = null,
+    exports: BackupExports? = null,
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
 ) {
     RenkanTheme(darkTheme = darkTheme) {
@@ -70,6 +72,7 @@ fun RenkanApp(
         var showingRepositories by rememberSaveable { mutableStateOf(false) }
         var showingSources by rememberSaveable { mutableStateOf(false) }
         var showingSchedule by rememberSaveable { mutableStateOf(false) }
+        var showingExport by rememberSaveable { mutableStateOf(false) }
         val paired = backups?.takeUnless { it is RestoreWindow && !it.belongsTo(library) }
         val window = paired as? RestoreWindow
         val currentWindow by rememberUpdatedState(window)
@@ -136,6 +139,7 @@ fun RenkanApp(
             sources.resumeSearch()
             showingRepositories = false
             showingSchedule = false
+            showingExport = false
             showingSources = true
             searching = true
             // Another app sent it, so nothing is asked until the person does.
@@ -181,9 +185,12 @@ fun RenkanApp(
                     visit = visit,
                 )
             }
+        } else if (schedule != null && showingSchedule && exports != null && showingExport) {
+            backHandler(true) { showingExport = false }
+            BackupExportScreen(exports, onBack = { showingExport = false })
         } else if (schedule != null && showingSchedule) {
             backHandler(true) { showingSchedule = false }
-            ScheduledBackupsScreen(schedule, onBack = { showingSchedule = false })
+            ScheduledBackupsScreen(schedule, onBack = { showingSchedule = false }, onExport = exports?.let { { showingExport = true } })
         } else if (repositories != null && showingRepositories) {
             saved.SaveableStateProvider("repositories") { Repositories(repositories, extensions, onBack = { showingRepositories = false }, backHandler) }
         } else if (sources != null && showingSources) {

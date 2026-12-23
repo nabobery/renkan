@@ -681,4 +681,4 @@ private fun fileProblem(problem: CopyProblem) = when (problem) {
 
 private val shownTime = DateTimeFormatter.ofLocalizedDateTime(FormatStyle.MEDIUM, FormatStyle.SHORT)
 
-private fun localTime(epochMillis: Long): String = shownTime.format(Instant.ofEpochMilli(epochMillis).atZone(ZoneId.systemDefault()))
+internal fun localTime(epochMillis: Long): String = shownTime.format(Instant.ofEpochMilli(epochMillis).atZone(ZoneId.systemDefault()))
