@@ -53,9 +53,10 @@ internal class DesktopSchedule(
 
     /**
      * Makes the copy that is due, or checks an unfinished one. A copy that failed stays due but isn't tried again for
-     * [retryAfter], unless other work held the heap it needs, so that nothing was read.
+     * [retryAfter], unless other work held the heap it needs, so that nothing was read. A result other than
+     * [CopyResult.NotDue] goes to [report] before another run can start, unless the schedule was closed meanwhile.
      */
-    suspend fun onForeground(database: LibraryDatabase): CopyResult = operations.withLock {
+    suspend fun onForeground(database: LibraryDatabase, report: (CopyResult) -> Unit = {}): CopyResult = operations.withLock {
         if (closed.isCompleted) return CopyResult.NotDue
         retryAt?.let { if (now() < it) return CopyResult.NotDue }
         var leased = false
@@ -88,15 +89,14 @@ internal class DesktopSchedule(
         }
         val waits = result in FAILURES && (leased || result != CopyResult.CapacityUnavailable)
         retryAt = if (waits) Math.addExact(now(), retryAfter) else null
+        if (result != CopyResult.NotDue && !closed.isCompleted) report(result)
         result
     }
 
     suspend fun runWhileOpen(database: LibraryDatabase, report: (CopyResult) -> Unit) {
         while (!closed.isCompleted) {
-            val result = onForeground(database)
+            val result = onForeground(database, report)
             val next = operations.withLock {
-                if (closed.isCompleted) return
-                if (result != CopyResult.NotDue) report(result)
                 if (closed.isCompleted) return
                 try {
                     val due = status()?.nextDue ?: return

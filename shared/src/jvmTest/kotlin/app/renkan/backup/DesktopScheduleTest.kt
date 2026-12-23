@@ -12,6 +12,9 @@ import app.renkan.reader.ResourceBudget
 import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -415,6 +418,37 @@ class DesktopScheduleTest {
         assertFailsWith<IllegalArgumentException> { writer.enable(0L, DailyOptions(2, encrypted = true), null) }
         assertFailsWith<IllegalArgumentException> { writer.enable(0L, DailyOptions(2), "unexpected") }
         assertNull(writer.status())
+    }
+
+    @Test
+    fun aRunWaitingBehindTheTimerIsShownAfterTheTimersResult() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val checks = AtomicInteger()
+        val checking = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { 0L }, space = {
+            if (checks.getAndIncrement() == 0) {
+                checking.complete(Unit)
+                check(release.await(10, TimeUnit.SECONDS))
+                0L
+            } else Long.MAX_VALUE
+        }, retryAfter = 0)
+        schedule.confirm(DailyOptions(2), 0, true)
+        val shown = mutableListOf<CopyResult>()
+        withLibrary(path) { db ->
+            withTimeout(10_000) {
+                val timer = launch { schedule.runWhileOpen(db) { shown.add(it) } }
+                checking.await()
+                val focus = launch(start = CoroutineStart.UNDISPATCHED) { schedule.onForeground(db) { shown.add(it) } }
+                release.countDown()
+                focus.join()
+                assertEquals(listOf(CopyResult.Full, CopyResult.Saved), shown)
+                assertEquals(schedule.status()!!.result, shown.last())
+                schedule.close()
+                timer.join()
+            }
+        }
     }
 
     @Test

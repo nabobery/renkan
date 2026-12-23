@@ -134,10 +134,7 @@ class DesktopScheduledBackups internal constructor(
         val started = Job()
         val loop = scope.launch {
             started.join()
-            schedule.runWhileOpen(database) { result ->
-                show(result)
-                background { refresh() }
-            }
+            schedule.runWhileOpen(database) { show(schedule, it) }
         }
         active = Active(folder, state, schedule, loop)
         mutableState.update { it.copy(folder = folder.toString(), scheduled = true) }
@@ -148,11 +145,13 @@ class DesktopScheduledBackups internal constructor(
         }
     }
 
-    private fun show(result: CopyResult) {
-        if (result == CopyResult.NotDue) return
+    /** Shows a result of [schedule] while it is the active one. Called before another run can start, so later results win. */
+    private fun show(schedule: DesktopSchedule, result: CopyResult) {
+        if (active?.schedule !== schedule) return
         val outcome = outcomeOf(result)
         reported = outcome
         mutableState.update { state -> state.copy(schedule = state.schedule?.copy(latest = outcome)) }
+        background { refresh() }
     }
 
     /** Each refresh reads the records after the one before it, so an older reading never replaces a newer one. */
@@ -287,11 +286,7 @@ class DesktopScheduledBackups internal constructor(
 
     override fun foreground() = background {
         val current = active ?: return@background
-        val result = current.schedule.onForeground(library.openDatabase())
-        if (result != CopyResult.NotDue && active === current) {
-            show(result)
-            refresh()
-        }
+        current.schedule.onForeground(library.openDatabase()) { show(current.schedule, it) }
     }
 
     override fun findCopies() = background {
