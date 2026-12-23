@@ -107,7 +107,10 @@ internal class DesktopSchedule(
         result
     }
 
-    /** Writes and checks one copy of [schedule], within the heap and free space a copy needs. */
+    /**
+     * Writes and checks one copy of [schedule], within the heap and free space a copy needs. A copy that fails before
+     * writing is reported only while [selected] says the saved settings still name this schedule, paused or not.
+     */
     private suspend fun copy(database: LibraryDatabase, schedule: DailyStatus, scheduled: Boolean, leased: () -> Unit = {}): CopyResult = try {
         capacity.reserved(memory) {
             leased()
@@ -127,7 +130,8 @@ internal class DesktopSchedule(
             if (scheduled) writer.due(schedule, now(), protection, rows, check) else writer.manual(schedule, now(), protection, rows, check)
         }
     } catch (failure: Exception) {
-        writer.report(schedule, writer.resultOf(failure))
+        val result = writer.resultOf(failure)
+        if (selected()) writer.report(schedule, result) else CopyResult.NotDue
     }
 
     suspend fun runWhileOpen(database: LibraryDatabase, report: (CopyResult) -> Unit) {
