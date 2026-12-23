@@ -1,0 +1,157 @@
+package app.renkan.backup
+
+import kotlinx.coroutines.flow.StateFlow
+
+/** Shown, and acknowledged, before a schedule is set up, because copies are not encrypted. */
+const val UNENCRYPTED_COPY_WARNING = "Anyone with an unencrypted copy can read your library, including hidden titles and reading history."
+
+/** The fewest copies a schedule keeps, so that a fallback remains when the newest one breaks. */
+const val FEWEST_KEPT_COPIES = 2
+
+/** The most copies a schedule keeps, which leaves room in a folder scan for copies of other schedules. */
+const val MOST_KEPT_COPIES = 30
+
+/**
+ * Daily copies of the library to a folder on this device while the app is open, and recovery of an empty library from
+ * the newest intact copy in a folder. Nothing in [state] holds library contents, provider errors or paths other than
+ * the folder the person chose.
+ */
+interface ScheduledBackups {
+    val state: StateFlow<ScheduleState>
+
+    /** Asks for the folder a new schedule writes to. Ignored while a schedule is on. */
+    fun chooseFolder()
+
+    /**
+     * Sets up a daily schedule to the chosen folder that keeps [kept] copies, with notes and saved searches only when
+     * chosen. Refused unless the person [acknowledged] [UNENCRYPTED_COPY_WARNING] and [kept] is from
+     * [FEWEST_KEPT_COPIES] to [MOST_KEPT_COPIES].
+     */
+    fun turnOn(kept: Int, notes: Boolean, searches: Boolean, acknowledged: Boolean)
+
+    /** Changes how many copies the schedule keeps, within the same bounds as [turnOn]. */
+    fun keep(kept: Int)
+
+    /** Stops the schedule. Its copies stay in the folder, and none of them is deleted later. */
+    fun turnOff()
+
+    /** Checks whether a copy is due, as when a window comes to the front. Several missed days make one copy. */
+    fun foreground()
+
+    /** Asks for a folder and checks every copy in it, without changing any file. */
+    fun findCopies()
+
+    /** Recovers [copy], one of the copies [RecoveryState.Found] lists, into an empty library. Nothing is merged. */
+    fun recover(copy: FoundCopy)
+
+    /** Forgets the copies found and the result of a recovery. */
+    fun dismissRecovery()
+}
+
+/** A time, and how it reads to the person. */
+data class Moment(val epochMillis: Long, val text: String)
+
+/**
+ * [scheduled] holds while a schedule is set up, and [schedule] has what its records say when they can be read. [folder]
+ * is the schedule's folder, or otherwise the folder chosen for a new one.
+ */
+data class ScheduleState(
+    val loaded: Boolean = false,
+    val folder: String? = null,
+    val scheduled: Boolean = false,
+    val schedule: DailySchedule? = null,
+    val working: Boolean = false,
+    val problem: ScheduleProblem? = null,
+    val recovery: RecoveryState = RecoveryState.Idle,
+)
+
+/** [kept] is null when the stored count is invalid, and then no copy is deleted. */
+data class DailySchedule(
+    val kept: Int?,
+    val notes: Boolean,
+    val searches: Boolean,
+    val nextDue: Moment,
+    val lastSuccess: Moment?,
+    val latest: CopyOutcome,
+    val unfinished: Boolean,
+)
+
+/** How the latest copy ended. It never names a file, a folder or what the library holds. */
+enum class CopyOutcome {
+    None,
+    Saved,
+
+    /** Saved, but older copies that should have been deleted are still there. */
+    CleanupIncomplete,
+
+    /** The app stopped during a copy. */
+    Interrupted,
+
+    /** The schedule was set up to be encrypted, and this device has no key for it. */
+    KeyUnavailable,
+
+    /** Other work is using the memory a copy needs, or the free space could not be checked. */
+    CapacityUnavailable,
+    TooLarge,
+    Full,
+    LostAccess,
+
+    /** The copy read back differently from what was written. */
+    Invalid,
+    Failed,
+}
+
+/** Why an action was refused. */
+enum class ScheduleProblem {
+    NeedsAcknowledgement,
+    KeptOutOfRange,
+    NoFolder,
+
+    /** The folder can't be used: it is missing, can't be written to, or holds the app's own files. */
+    FolderUnusable,
+
+    /** The schedule's settings could not be read or saved. */
+    SettingsFailed,
+}
+
+/** A copy that can be recovered, identified by its schedule and run. */
+data class FoundCopy(val schedule: String, val run: Long, val created: Moment)
+
+/** The newest intact copy of one schedule, and the next intact one of that schedule to fall back on. */
+data class ScheduleCopies(val newest: FoundCopy, val fallback: FoundCopy?)
+
+/** Why a file in the folder can't be recovered. */
+enum class CopyFileProblem { Damaged, Unsupported, Unreadable, Locked }
+
+sealed interface RecoveryState {
+    data object Idle : RecoveryState
+    data object Checking : RecoveryState
+
+    /**
+     * The copies of each schedule in the folder, the schedule with the newest copy first, so that copies of two devices
+     * stay apart. [unusable] counts the files that failed, by reason. A failed file can't tell which schedule wrote it.
+     */
+    data class Found(val schedules: List<ScheduleCopies>, val unusable: Map<CopyFileProblem, Int>) : RecoveryState
+
+    data class Recovering(val copy: FoundCopy) : RecoveryState
+    data object Recovered : RecoveryState
+    data class Refused(val reason: RecoveryProblem) : RecoveryState
+}
+
+enum class RecoveryProblem {
+    /** Renkan recovers only into an empty library. */
+    LibraryNotEmpty,
+    TooLarge,
+    CapacityUnavailable,
+    NotEnoughSpace,
+
+    /** The copy changed or broke since it was checked. */
+    Damaged,
+    Unsupported,
+    Locked,
+    LostAccess,
+
+    /** The folder holds more files than are checked at once. */
+    TooManyFiles,
+    Failed,
+}

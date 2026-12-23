@@ -20,6 +20,7 @@ import app.renkan.activation.Extensions
 import app.renkan.backup.BackupPreviews
 import app.renkan.backup.PreviewWork
 import app.renkan.backup.RestoreWindow
+import app.renkan.backup.ScheduledBackups
 import app.renkan.catalog.SourceRepositories
 import app.renkan.library.LibraryFilter
 import app.renkan.library.LibraryPublications
@@ -45,7 +46,8 @@ internal val LocalRestoreDisplay = compositionLocalOf<RestoreDisplay?> { null }
  * The shared application root that each platform launcher hosts: the library, the chapter open from
  * it, or with [repositories] the extension repositories. With [extensions] their extensions can be
  * installed, and with [sources] read from. [shared] is text another app handed over to be searched for
- * there, until [onSharedTaken]. With [backups] a backup file can be looked into.
+ * there, until [onSharedTaken]. With [backups] a backup file can be looked into, and with [schedule] the library is
+ * copied to a folder daily and recovered from one.
  *
  * [backHandler] lets a platform with a system Back action run the given action while it is enabled.
  */
@@ -59,6 +61,7 @@ fun RenkanApp(
     shared: String? = null,
     onSharedTaken: () -> Unit = {},
     backups: BackupPreviews? = null,
+    schedule: ScheduledBackups? = null,
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
 ) {
     RenkanTheme(darkTheme = darkTheme) {
@@ -66,6 +69,7 @@ fun RenkanApp(
         val saved = rememberSaveableStateHolder()
         var showingRepositories by rememberSaveable { mutableStateOf(false) }
         var showingSources by rememberSaveable { mutableStateOf(false) }
+        var showingSchedule by rememberSaveable { mutableStateOf(false) }
         val paired = backups?.takeUnless { it is RestoreWindow && !it.belongsTo(library) }
         val window = paired as? RestoreWindow
         val currentWindow by rememberUpdatedState(window)
@@ -176,6 +180,9 @@ fun RenkanApp(
                     visit = visit,
                 )
             }
+        } else if (schedule != null && showingSchedule) {
+            backHandler(true) { showingSchedule = false }
+            ScheduledBackupsScreen(schedule, onBack = { showingSchedule = false })
         } else if (repositories != null && showingRepositories) {
             saved.SaveableStateProvider("repositories") { Repositories(repositories, extensions, onBack = { showingRepositories = false }, backHandler) }
         } else if (sources != null && showingSources) {
@@ -209,6 +216,7 @@ fun RenkanApp(
                             }),
                             onRefresh = sources?.let { it::refresh },
                             onCheckBackup = if (paired == null) null else ({ if (window == null || !leavingBackup) checkingBackup = true }),
+                            onScheduledBackups = if (schedule == null) null else ({ showingSchedule = true }),
                             sources = sources?.state?.collectAsState()?.value?.sources.orEmpty().associate { it.id to it.standing },
                         )
                     }

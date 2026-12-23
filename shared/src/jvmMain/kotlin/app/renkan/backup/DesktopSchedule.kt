@@ -41,6 +41,11 @@ internal class DesktopSchedule(
         withContext(Dispatchers.IO) { writer.enable(nextDue, options, keyId) }
     }
 
+    suspend fun retain(count: Int) = operations.withLock {
+        check(!closed.isCompleted)
+        withContext(Dispatchers.IO) { writer.retain(count) }
+    }
+
     private fun checkSpace(path: Path, bytes: Long) = requireSpace(space(path), bytes)
 
     suspend fun onForeground(database: LibraryDatabase): CopyResult = operations.withLock {

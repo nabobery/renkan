@@ -12,11 +12,11 @@ internal data class DailyOptions(
     val selection: BackupSelection = BackupSelection(),
 ) {
     init {
-        require(retention >= 2)
+        require(retention >= FEWEST_KEPT_COPIES)
     }
 
     companion object {
-        const val warning = "Anyone with an unencrypted copy can read your library, including hidden titles and reading history."
+        const val warning = UNENCRYPTED_COPY_WARNING
     }
 }
 

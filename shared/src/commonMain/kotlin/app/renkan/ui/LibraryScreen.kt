@@ -151,7 +151,8 @@ private sealed interface LibraryDialog {
  * categories and includes their editions among the chapters read most recently.
  *
  * [onRepositories] shows the extension repositories and [onSources] the sources set up with their
- * extensions, on a platform that has them. [onCheckBackup] looks into a backup file. [onRefresh] asks an edition's source for new chapters.
+ * extensions, on a platform that has them. [onCheckBackup] looks into a backup file, and [onScheduledBackups] shows the
+ * daily backup and recovery from one. [onRefresh] asks an edition's source for new chapters.
  * An edition says so when its source is one of [sources] and can't be asked now.
  * [onLinkToSource] offers a title from a backup a link to its source, from the title's menu and from
  * Outside the library, on a platform that can ask a source.
@@ -167,6 +168,7 @@ fun LibraryScreen(
     sources: Map<SourceInstanceId, SourceStanding> = emptyMap(),
     onCheckBackup: (() -> Unit)? = null,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)? = null,
+    onScheduledBackups: (() -> Unit)? = null,
 ) {
     val display = LocalRestoreDisplay.current
     val visibility = display?.visibility
@@ -199,6 +201,7 @@ fun LibraryScreen(
                             TextButton(onClick = { dialog = LibraryDialog.Removed }) { Text("Removed (${state.removed.size})") }
                         }
                     }
+                    if (onScheduledBackups != null) TextButton(onClick = onScheduledBackups) { Text("Backups") }
                     if (onSources != null) TextButton(onClick = onSources) { Text("Sources") }
                     if (onRepositories != null) IconButton(onClick = onRepositories) { Icon(RepositoriesIcon, contentDescription = "Extension repositories") }
                 },
