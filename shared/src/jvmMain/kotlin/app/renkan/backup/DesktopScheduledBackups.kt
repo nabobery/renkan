@@ -217,21 +217,26 @@ class DesktopScheduledBackups internal constructor(
             val id = Uuid.random().toString()
             val state = schedules.resolve(id)
             val secret = if (encrypted) RecoverySecret.generate() else null
-            if (secret != null && !withContext(Dispatchers.IO) { runCatching { keys.available }.getOrDefault(false) && keys.keep(id, secret) }) {
-                return@background refuse(ScheduleProblem.SecretStoreFailed)
-            }
+            var stored = false
             var saved = false
             try {
+                if (secret != null) {
+                    // Both flags are set on the IO thread, before a cancelled withContext could throw on its way back.
+                    withContext(Dispatchers.IO) { stored = runCatching { keys.available }.getOrDefault(false) && keys.keep(id, secret) }
+                    if (!stored) return@background refuse(ScheduleProblem.SecretStoreFailed)
+                }
                 val options = DailyOptions(kept, encrypted = encrypted, selection = BackupSelection(notes, searches))
                 // Choosing encryption and setting up is the consent an encrypted schedule needs; it has no warning to confirm.
                 schedule(state, folder).confirm(options, now(), acknowledged = acknowledged || encrypted)
-                withContext(Dispatchers.IO) { saveSettings(folder, id) }
-                saved = true
+                withContext(Dispatchers.IO) {
+                    saveSettings(folder, id)
+                    saved = true
+                }
                 reported = null
                 secret?.let { shown -> mutableState.update { it.copy(recoverySecret = RecoverySecretText(shown.export())) } }
                 start(folder, state)
             } catch (failure: Exception) {
-                if (secret != null && !saved) withContext(NonCancellable + Dispatchers.IO) { keys.forget(id) }
+                if (stored && !saved) withContext(NonCancellable + Dispatchers.IO) { keys.forget(id) }
                 if (failure is CancellationException) throw failure
                 return@background refuse(ScheduleProblem.SettingsFailed)
             }

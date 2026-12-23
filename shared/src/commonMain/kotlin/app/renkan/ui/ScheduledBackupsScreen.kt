@@ -202,7 +202,7 @@ internal fun Choice(label: String, checked: Boolean, onChange: (Boolean) -> Unit
 private fun Recovery(recovery: RecoveryState, backups: ScheduledBackups) {
     Heading("Recover a library")
     Explanation("Renkan checks every copy in the folder you choose and recovers only into an empty library. It never merges a copy into a library.")
-    var typedSecret by remember(recovery == RecoveryState.Idle || recovery == RecoveryState.Recovered) { mutableStateOf("") }
+    var typedSecret by remember(recovery is RecoveryState.Found || recovery == RecoveryState.Checking) { mutableStateOf("") }
     val status = when (recovery) {
         RecoveryState.Idle -> null
         RecoveryState.Checking -> "Checking the copies…"
@@ -238,7 +238,7 @@ private fun Recovery(recovery: RecoveryState, backups: ScheduledBackups) {
     }
     val busy = recovery == RecoveryState.Checking || recovery is RecoveryState.Recovering
     FlowRow(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(onClick = backups::findCopies, enabled = !busy) { Text("Choose a folder to recover from") }
+        OutlinedButton(onClick = { typedSecret = ""; backups.findCopies() }, enabled = !busy) { Text("Choose a folder to recover from") }
         if (recovery != RecoveryState.Idle && !busy) TextButton(onClick = backups::dismissRecovery) { Text("Dismiss") }
     }
 }

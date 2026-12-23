@@ -200,10 +200,11 @@ internal class ProcessCommands(private val seconds: Long) : Commands {
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds)
         fun left() = maxOf(0L, deadline - System.nanoTime())
         // A reader thread of its own, so that output held open by the tool or its children never blocks a shared pool.
-        val output = CompletableFuture.supplyAsync({ process.inputStream.use { it.bounded(MOST_OUTPUT) } }) { task ->
-            Thread(task, "secret-store-output").apply { isDaemon = true }.start()
-        }
+        var output: CompletableFuture<ByteArray>? = null
         try {
+            output = CompletableFuture.supplyAsync({ process.inputStream.use { it.bounded(MOST_OUTPUT) } }) { task ->
+                Thread(task, "secret-store-output").apply { isDaemon = true }.start()
+            }
             process.outputStream.use { it.write(input) }
             if (!process.waitFor(left(), TimeUnit.NANOSECONDS)) throw SecretStoreFailed()
             return CommandResult(process.exitValue(), output.get(left(), TimeUnit.NANOSECONDS))
@@ -214,7 +215,7 @@ internal class ProcessCommands(private val seconds: Long) : Commands {
         } catch (_: TimeoutException) {
             throw SecretStoreFailed()
         } finally {
-            if (!output.isDone || process.isAlive) {
+            if (output?.isDone != true || process.isAlive) {
                 process.descendants().forEach { it.destroyForcibly() }
                 process.destroyForcibly()
                 runCatching { process.inputStream.close() }

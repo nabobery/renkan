@@ -225,6 +225,27 @@ class ScheduledBackupsScreenTest {
     }
 
     @Test
+    fun aTypedSecretIsClearedForAnotherFolderOrARefusal() = runComposeUiTest {
+        val locked = RecoveryState.Found(emptyList(), mapOf(CopyFileProblem.Locked to 1))
+        val schedule = FakeSchedule(ScheduleState(loaded = true, recovery = locked))
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
+        val open = onNodeWithText("Open encrypted copies")
+        onNodeWithText("Recovery secret", substring = true).performScrollTo().performTextReplacement("typed")
+        onNodeWithText("Choose a folder to recover from").performScrollTo().performClick()
+        schedule.state.value = ScheduleState(loaded = true, recovery = RecoveryState.Checking)
+        waitForIdle()
+        schedule.state.value = ScheduleState(loaded = true, recovery = locked)
+        waitForIdle()
+        open.performScrollTo().assertIsNotEnabled()
+        onNodeWithText("Recovery secret", substring = true).performScrollTo().performTextReplacement("typed")
+        schedule.state.value = ScheduleState(loaded = true, recovery = RecoveryState.Refused(RecoveryProblem.Failed))
+        waitForIdle()
+        schedule.state.value = ScheduleState(loaded = true, recovery = locked)
+        waitForIdle()
+        open.performScrollTo().assertIsNotEnabled()
+    }
+
+    @Test
     fun anUnreadableScheduleOffersOnlyTurningItOff() = runComposeUiTest {
         val schedule = FakeSchedule(ScheduleState(loaded = true, folder = folder, scheduled = true, problem = ScheduleProblem.SettingsFailed))
         setContent { ScheduledBackupsScreen(schedule, onBack = {}) }

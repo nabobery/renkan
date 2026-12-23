@@ -74,7 +74,7 @@ internal fun UnlockCopies(found: RecoveryState.Found, typed: String, onType: (St
         supportingText = { Text("Type or paste the secret you saved when you set up the schedule.") },
         singleLine = true,
         visualTransformation = PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
+        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password),
     )
     OutlinedButton(onClick = { onUnlock(typed) }, enabled = typed.isNotBlank(), modifier = Modifier.repositoryContent()) {
         Text("Open encrypted copies")
