@@ -41,6 +41,22 @@ interface ScheduledBackups {
      */
     fun turnOff()
 
+    /**
+     * Stops new copies, including the catch-up copy when a window comes to the front, until [resume]. The schedule keeps
+     * its settings, its records and the copies it may delete, and stays paused when the app starts again.
+     */
+    fun pause()
+
+    /** Starts a paused schedule again. It makes one copy at once if one is due, however long it was paused. */
+    fun resume()
+
+    /**
+     * Asks for another folder and moves the schedule there once the folder is checked and the change is saved. Until then,
+     * and when the change fails, the schedule keeps its folder. Copies already in either folder stay there, and the
+     * schedule never deletes them.
+     */
+    fun changeFolder()
+
     /** Checks whether a copy is due, as when a window comes to the front. Several missed days make one copy. */
     fun foreground()
 
@@ -58,13 +74,14 @@ interface ScheduledBackups {
 data class Moment(val epochMillis: Long, val text: String)
 
 /**
- * [scheduled] holds while a schedule is set up, and [schedule] has what its records say when they can be read. [folder]
+ * [scheduled] holds while a schedule is set up, [paused] while it makes no copies, and [schedule] has what its records say when they can be read. [folder]
  * is the schedule's folder, or otherwise the folder chosen for a new one.
  */
 data class ScheduleState(
     val loaded: Boolean = false,
     val folder: String? = null,
     val scheduled: Boolean = false,
+    val paused: Boolean = false,
     val schedule: DailySchedule? = null,
     val working: Boolean = false,
     val problem: ScheduleProblem? = null,
@@ -122,8 +139,11 @@ enum class ScheduleProblem {
     /** The schedule's settings could not be read, saved or started. */
     SettingsFailed,
 
-    /** A copy left unfinished could not be checked yet, so the schedule stays on. */
+    /** A copy left unfinished could not be checked yet, so the schedule stays on, in its folder. */
     CopyUnfinished,
+
+    /** The folder chosen for a change is the schedule's folder already. */
+    SameFolder,
 }
 
 /** A copy that can be recovered, identified by its schedule and run. */

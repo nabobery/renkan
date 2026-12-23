@@ -26,6 +26,9 @@ import kotlinx.coroutines.withContext
 
 private val writers = Any()
 
+/** What a schedule keeps when it moves to another destination. Ownership of copies, results and attempts stay behind. */
+private val CONTINUED = listOf("schedule", "encrypted", "secretId", "notes", "searches", "next", "keep", "number", "success")
+
 /** [state] is a private, per-destination directory outside the folder containing the copies. */
 internal class DesktopBackups(private val state: Path, private val destination: DesktopDestination, private val limits: CopyLimits) {
     constructor(state: Path, folder: Path, limits: CopyLimits) : this(state, DesktopDestination(folder), limits)
@@ -43,6 +46,22 @@ internal class DesktopBackups(private val state: Path, private val destination: 
             val id = startSchedule(nextDue, options, keyId)
             save()
             id
+        }
+    }
+
+    /**
+     * Starts these records as [previous]'s schedule continued at this destination: the same schedule, settings, next due
+     * time, last success and run numbers, with no copy here that it may delete. [previous] must have nothing unfinished.
+     */
+    fun continueFrom(previous: DesktopBackups) {
+        val carried = previous.locked {
+            check(getProperty("schedule") != null && !unfinished)
+            CONTINUED.mapNotNull { key -> getProperty(key)?.let { key to it } }
+        }
+        locked {
+            check(getProperty("schedule") == null)
+            for ((key, value) in carried) setProperty(key, value)
+            save()
         }
     }
 

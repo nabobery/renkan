@@ -44,6 +44,12 @@ internal class DesktopSchedule(
         withContext(Dispatchers.IO) { writer.enable(nextDue, options, keyId) }
     }
 
+    /** Starts these records as [previous]'s schedule continued in this folder, owning none of its copies. */
+    suspend fun continueFrom(previous: DesktopSchedule) = operations.withLock {
+        check(!closed.isCompleted)
+        withContext(Dispatchers.IO) { writer.continueFrom(previous.writer) }
+    }
+
     suspend fun retain(count: Int) = operations.withLock {
         check(!closed.isCompleted)
         withContext(Dispatchers.IO) { writer.retain(count) }

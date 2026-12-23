@@ -42,6 +42,9 @@ class ScheduledBackupsScreenTest {
         }
         override fun keep(kept: Int) { calls += "keep $kept" }
         override fun turnOff() { calls += "turnOff" }
+        override fun pause() { calls += "pause" }
+        override fun resume() { calls += "resume" }
+        override fun changeFolder() { calls += "changeFolder" }
         override fun foreground() { calls += "foreground" }
         override fun findCopies() { calls += "findCopies" }
         override fun recover(copy: FoundCopy) { calls += "recover ${copy.run}" }
@@ -159,5 +162,29 @@ class ScheduledBackupsScreenTest {
         onNodeWithText("Back up daily").assertDoesNotExist()
         onNodeWithText("Turn off").performScrollTo().performClick()
         assertEquals(listOf("turnOff"), schedule.calls)
+    }
+
+    @Test
+    fun aScheduleCanBePausedResumedAndMovedAndSaysWhatHappensToTheOldCopies() = runComposeUiTest {
+        val schedule = FakeSchedule(ScheduleState(loaded = true, folder = folder, scheduled = true, schedule = running))
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
+        onNodeWithText("Next copy is due tomorrow.").assertExists()
+        onNodeWithText(OLD_FOLDER_COPIES).performScrollTo().assertExists()
+        onNodeWithText("Pause").performScrollTo().performClick()
+        onNodeWithText("Change folder").performScrollTo().performClick()
+        schedule.state.value = schedule.state.value.copy(paused = true)
+        waitForIdle()
+        onNodeWithText("Pause").assertDoesNotExist()
+        onNodeWithText("Next copy is due tomorrow.").assertDoesNotExist()
+        onNodeWithText("Paused. No copies are made until you resume. Resuming makes one copy if one is due.").assertExists()
+        onNodeWithText("Resume").performScrollTo().performClick()
+        schedule.state.value = schedule.state.value.copy(working = true)
+        waitForIdle()
+        onNodeWithText("Resume").assertIsNotEnabled()
+        onNodeWithText("Change folder").assertIsNotEnabled()
+        assertEquals(listOf("pause", "changeFolder", "resume"), schedule.calls)
+        schedule.state.value = schedule.state.value.copy(working = false, problem = ScheduleProblem.SameFolder)
+        waitForIdle()
+        onNodeWithText("That is already the schedule's folder.").assertExists()
     }
 }
