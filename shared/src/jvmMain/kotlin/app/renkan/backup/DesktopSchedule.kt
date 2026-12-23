@@ -118,7 +118,7 @@ internal class DesktopSchedule(
             } else CopyProtection.Plain
             checkSpace(folder, capacity.writeBytes)
             val rows = database.backupSnapshot(capacity.limits.snapshot, schedule.selection)
-            if (scheduled && !owned()) return@reserved CopyResult.NotDue
+            if (!(if (scheduled) owned() else selected())) return@reserved CopyResult.NotDue
             val context = currentCoroutineContext()
             val check = {
                 context.ensureActive()
