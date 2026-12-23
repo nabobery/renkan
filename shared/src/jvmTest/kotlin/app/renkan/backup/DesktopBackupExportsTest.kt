@@ -11,9 +11,15 @@ import app.renkan.library.storage.query
 import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.seed
 import app.renkan.reader.ResourceBudget
+import java.nio.file.FileSystemException
 import java.nio.file.Files
+import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.nio.file.Path
+import java.nio.file.attribute.PosixFileAttributeView
+import java.nio.file.attribute.PosixFilePermission.OWNER_READ
+import java.nio.file.attribute.PosixFilePermission.OWNER_WRITE
 import java.time.LocalDate
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -40,6 +46,7 @@ class DesktopBackupExportsTest {
         capacity: ExportCapacity = testCapacity,
         val memory: ResourceBudget = ResourceBudget(16 * MIB),
         beforePublish: suspend (Path) -> Unit = {},
+        tempName: (() -> String)? = null,
     ) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val library = LibraryController(databasePath, PathDocuments(), object : ChapterPicker {
@@ -65,6 +72,7 @@ class DesktopBackupExportsTest {
             },
             capacity, format = { "at $it" },
             today = { LocalDate.of(2026, 12, 23) }, beforePublish = beforePublish,
+            tempName = tempName ?: ::exportTempName,
         )
 
         suspend fun await(condition: (ExportState) -> Boolean): ExportState = withTimeout(20_000) { exports.state.first(condition) }
@@ -390,6 +398,144 @@ class DesktopBackupExportsTest {
             assertTrue(names(folder).isEmpty())
             assertNull(desktop.exports.state.value.step.let { it as? ExportStep.Reviewed })
             assertEquals(2, review.titles)
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun anExistingFileOfAnotherKindIsNeverReplaced() = exportTest { path, folder ->
+        seedLibrary(path)
+        val chapter = Files.writeString(folder.resolve("chapter.cbz"), "pages")
+        val later = folder.resolve("later.cbz")
+        val arrives = AtomicBoolean()
+        val desktop = Desktop(path, beforePublish = { if (arrives.get()) Files.writeString(later, "later pages") })
+        try {
+            val request = ExportRequest(desktop.ready(), ExportTarget.Mihon, paths = true)
+            desktop.reviewed(request)
+            assertEquals(ExportStep.Refused(ExportProblem.NotABackup), desktop.saved(chapter))
+            assertEquals("pages", Files.readString(chapter))
+            val link = folder.resolve("link.tachibk")
+            val linked = try {
+                Files.createSymbolicLink(link, chapter)
+                true
+            } catch (_: UnsupportedOperationException) {
+                false
+            } catch (_: FileSystemException) {
+                false
+            }
+            if (linked) {
+                desktop.reviewed(request)
+                assertEquals(ExportStep.Refused(ExportProblem.NotABackup), desktop.saved(link))
+                assertTrue(Files.isSymbolicLink(link))
+                assertEquals("pages", Files.readString(chapter))
+                Files.delete(link)
+            }
+            // The name is checked again just before the move, after the file was written and checked.
+            arrives.set(true)
+            desktop.reviewed(request)
+            assertEquals(ExportStep.Refused(ExportProblem.NotABackup), desktop.saved(later))
+            assertEquals("later pages", Files.readString(later))
+            assertEquals(listOf("chapter.cbz", "later.cbz"), names(folder))
+            assertEquals(0L, desktop.memory.inUse)
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun anEarlierBackupIsReplacedAndANewNameOfAnyKindIsCreated() = exportTest { path, folder ->
+        seedLibrary(path)
+        val earlier = Files.writeString(folder.resolve("EARLIER.TACHIBK"), "earlier")
+        val desktop = Desktop(path)
+        try {
+            val request = ExportRequest(desktop.ready(), ExportTarget.Mihon, paths = true)
+            desktop.reviewed(request)
+            assertIs<ExportStep.Saved>(desktop.saved(earlier))
+            assertEquals(2, decoded(earlier, AndroidBackupApp.Mihon).series.size)
+            desktop.reviewed(request)
+            val fresh = folder.resolve("fresh.cbz")
+            assertIs<ExportStep.Saved>(desktop.saved(fresh))
+            assertEquals(2, decoded(fresh, AndroidBackupApp.Mihon).series.size)
+            assertEquals(listOf("EARLIER.TACHIBK", "fresh.cbz"), names(folder))
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun theFileIsCheckedPrivatelyAndOnlyAFinishedCopyReachesTheFolder() = exportTest { path, folder ->
+        seedLibrary(path)
+        val staging = Path.of(path).parent.resolve("export-staging")
+        class Seen(val temp: Path, val folder: List<String>, val staging: List<String>, val snapshot: ImportSnapshot)
+        val seen = CompletableDeferred<Seen>()
+        val desktop = Desktop(path, beforePublish = { temp ->
+            seen.complete(Seen(temp, names(folder), if (Files.isDirectory(staging)) names(staging) else emptyList(), decoded(temp, AndroidBackupApp.Mihon)))
+            awaitCancellation()
+        })
+        try {
+            desktop.reviewed(ExportRequest(desktop.ready(), ExportTarget.Mihon, paths = true))
+            desktop.picked = folder.resolve("export.tachibk")
+            desktop.exports.save()
+            val at = withTimeout(20_000) { seen.await() }
+            assertEquals(folder, at.temp.parent)
+            val name = at.temp.fileName.toString()
+            assertTrue(name.startsWith("."), name)
+            assertEquals(listOf(name), at.folder)
+            assertEquals(1, at.staging.count { it.endsWith(".part") }, "${at.staging}")
+            assertEquals(2, at.snapshot.series.size)
+            if (Files.getFileAttributeView(folder, PosixFileAttributeView::class.java) != null) {
+                assertEquals(setOf(OWNER_READ, OWNER_WRITE), Files.getPosixFilePermissions(at.temp, NOFOLLOW_LINKS))
+            }
+            desktop.exports.cancel()
+            desktop.await { it.step == ExportStep.Idle }
+            assertTrue(names(folder).isEmpty())
+            assertTrue(names(staging).isEmpty())
+            assertEquals(0L, desktop.memory.inUse)
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun cancellingJustBeforeTheMoveLeavesTheEarlierFile() = exportTest { path, folder ->
+        seedLibrary(path)
+        val destination = Files.writeString(folder.resolve("export.tachibk"), "earlier")
+        lateinit var desktop: Desktop
+        desktop = Desktop(path, beforePublish = { desktop.exports.cancel() })
+        try {
+            desktop.reviewed(ExportRequest(desktop.ready(), ExportTarget.Mihon, paths = true))
+            desktop.picked = destination
+            desktop.exports.save()
+            val step = desktop.await { it.step is ExportStep.Saved || it.step is ExportStep.Refused || it.step == ExportStep.Idle }.step
+            assertEquals(ExportStep.Idle, step)
+            assertEquals("earlier", Files.readString(destination))
+            assertEquals(listOf("export.tachibk"), names(folder))
+            assertEquals(0L, desktop.memory.inUse)
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun aLinkWhereTheTemporaryFileGoesIsNotFollowed() = exportTest { path, folder ->
+        seedLibrary(path)
+        val victim = Files.writeString(folder.resolve("victim.txt"), "victim")
+        val temp = folder.resolve(".fixed.part")
+        try {
+            Files.createSymbolicLink(temp, victim)
+        } catch (_: UnsupportedOperationException) {
+            return@exportTest
+        } catch (_: FileSystemException) {
+            return@exportTest
+        }
+        val desktop = Desktop(path, tempName = { temp.fileName.toString() })
+        try {
+            desktop.reviewed(ExportRequest(desktop.ready(), ExportTarget.Mihon, paths = true))
+            assertEquals(ExportStep.Refused(ExportProblem.Failed), desktop.saved(folder.resolve("export.tachibk")))
+            assertEquals("victim", Files.readString(victim))
+            assertTrue(Files.isSymbolicLink(temp))
+            assertEquals(listOf(".fixed.part", "victim.txt"), names(folder))
         } finally {
             desktop.close()
         }

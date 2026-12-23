@@ -165,4 +165,14 @@ class BackupExportScreenTest {
         for (agreement in agreements) onNodeWithText(agreement).performScrollTo().assertIsOff()
         onNodeWithText("Review the export").performScrollTo().assertIsNotEnabled()
     }
+
+    @Test
+    fun aNameTakenByAnotherKindOfFileIsExplainedWithoutNamingIt() = runComposeUiTest {
+        val exports = FakeExports(loaded.copy(step = ExportStep.Refused(ExportProblem.NotABackup)))
+        setContent { BackupExportScreen(exports, onBack = {}) }
+        onNodeWithTag(EXPORT_STATUS_TAG).assertTextEquals(
+            "Renkan replaces only an earlier backup of this kind. The file you chose was left alone. Choose another name.",
+        )
+        onNodeWithText("Dismiss").performScrollTo().assertIsEnabled()
+    }
 }

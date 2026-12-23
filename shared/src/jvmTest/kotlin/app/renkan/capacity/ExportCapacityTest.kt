@@ -173,7 +173,7 @@ internal object ExportTrial {
             val readNanos = System.nanoTime() - start
             val file = CompressedBackup().decode(AndroidBackupApp.Komikku) { Files.newInputStream(destination) }
             val written = assertIs<BackupDecoding.Decoded>(file).snapshot.series.sumOf { it.chapters.size }
-            check(written == review.chapters && restores.memory.inUse == 0L && library.reader.value != null)
+            check(review.chapters == chapters && written == chapters && restores.memory.inUse == 0L && library.reader.value != null)
             println(
                 "titles=${review.titles} chapters=${review.chapters} copy=$copied reviewNanos=$reviewNanos saveNanos=$saveNanos " +
                     "readTransactionNanos=$readNanos fileBytes=${Files.size(destination)} peakJavaUsed=${peak.get()} rise=${peak.get() - initial} " +

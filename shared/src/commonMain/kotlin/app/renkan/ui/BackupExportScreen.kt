@@ -212,6 +212,7 @@ internal fun ExportProblem.text() = when (this) {
     ExportProblem.CapacityUnavailable -> "Other work is using the memory an export needs. Try again when it ends."
     ExportProblem.Changed -> "The library changed after the review, or other work started. Nothing was written. Review the export again."
     ExportProblem.LostAccess -> "Renkan can't save a file there. Any earlier file of that name was left alone."
+    ExportProblem.NotABackup -> "Renkan replaces only an earlier backup of this kind. The file you chose was left alone. Choose another name."
     ExportProblem.Invalid -> "The file didn't read back as written, so it wasn't saved."
     ExportProblem.Failed -> "The file could not be saved. Any earlier file of that name was left alone."
 }

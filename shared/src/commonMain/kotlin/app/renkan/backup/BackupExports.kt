@@ -117,6 +117,9 @@ enum class ExportProblem {
     /** The file can't be written there. Any earlier file of that name was left alone. */
     LostAccess,
 
+    /** The chosen name belongs to something other than a backup of this kind, which was left alone. */
+    NotABackup,
+
     /** The file read back differently from what was written, so it was not saved. */
     Invalid,
     Failed,
