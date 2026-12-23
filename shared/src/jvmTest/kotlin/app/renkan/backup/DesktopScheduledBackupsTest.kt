@@ -808,6 +808,41 @@ class DesktopScheduledBackupsTest {
     }
 
     @Test
+    fun aPausedWindowDropsItsNoticeOnceAnotherWindowSavedACopy() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val old = BACKUP_GETS_OLD_AFTER_DAYS * DAY
+        var now = 0L
+        val first = Desktop(path, root.resolve("data"), { now })
+        try {
+            first.scheduleTo(folder)
+            first.backups.pause()
+            first.await { it.paused && !it.working }
+            val second = DesktopScheduledBackups(
+                first.library, root.resolve("data"), first.memory, first.scope, { null }, testCapacity, { now }, { Long.MAX_VALUE }, { "at $it" },
+            )
+            try {
+                suspend fun awaitSecond(condition: (ScheduleState) -> Boolean) = withTimeout(20_000) { second.state.first(condition) }
+                awaitSecond { it.loaded && it.paused && it.schedule != null }
+                now = old
+                first.backups.foreground()
+                first.await { it.notice == BackupNotice.Old }
+                second.foreground()
+                awaitSecond { it.notice == BackupNotice.Old }
+                first.backups.backUpNow()
+                first.await { it.schedule?.lastSuccess?.epochMillis == old && it.notice == null && !it.backingUp }
+                second.foreground()
+                val shown = awaitSecond { it.notice == null }
+                assertEquals(old, shown.schedule?.lastSuccess?.epochMillis)
+            } finally {
+                second.close()
+            }
+        } finally {
+            first.close()
+        }
+    }
+
+    @Test
     fun theNoticeAppearsOnceTheLastCopyIsOldOrFailedAndGoesAfterACopy() = libraryTest { path ->
         val root = Path.of(path).parent
         val folder = Files.createDirectory(root.resolve("copies"))

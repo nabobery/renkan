@@ -420,8 +420,9 @@ class DesktopScheduledBackups internal constructor(
         }
     }
 
+    /** Reads the records again first, so that the notice also counts a copy another window saved, while paused too. */
     override fun foreground() = background {
-        mutableState.update { it.noticed() }
+        refresh()
         val current = active?.takeUnless { it.paused } ?: return@background
         current.schedule.onForeground(library.openDatabase()) { show(current.schedule, it) }
     }
