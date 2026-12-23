@@ -115,6 +115,30 @@ class DesktopScheduleTest {
     }
 
     @Test
+    fun aCopyThatFailsAfterTheScheduleStopsBeingItsToMakeReportsNothing() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val tooFewRows = CopyCapacity(limits.copy(snapshot = SnapshotLimits(1, 50_000)), 1024, 200_000, 1)
+        val checks = AtomicInteger()
+        val stillTheSchedules = { checks.incrementAndGet() == 1 }
+        DesktopSchedule(state, folder, ResourceBudget(1024), tooFewRows, { 0L }).confirm(DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(), ImportFixture.at) }
+            val reports = mutableListOf<CopyResult>()
+            val manual = DesktopSchedule(state, folder, ResourceBudget(1024), tooFewRows, { 0L }, selected = stillTheSchedules)
+            assertEquals(CopyResult.NotDue, manual.backUpNow(db) { reports += it })
+            assertEquals(2, checks.get())
+            checks.set(0)
+            val scheduled = DesktopSchedule(state, folder, ResourceBudget(1024), tooFewRows, { 0L }, owned = stillTheSchedules)
+            assertEquals(CopyResult.NotDue, scheduled.onForeground(db) { reports += it })
+            assertEquals(2, checks.get())
+            assertEquals(emptyList(), reports)
+            assertEquals(CopyResult.NotDue, assertNotNull(manual.status()).result)
+        }
+        assertEquals(0, Files.list(folder).use { it.count() })
+    }
+
+    @Test
     fun plainScheduleResumesAfterAnInterruptedEncryptedManualCopy() = libraryTest { path ->
         val state = Path.of("$path-state")
         val folder = Files.createDirectory(state.resolveSibling("copies"))
@@ -133,7 +157,7 @@ class DesktopScheduleTest {
             assertEquals(CopyResult.Interrupted, open(day).onForeground(db))
             val status = assertNotNull(open(day).status())
             assertFalse(status.unfinished)
-            assertEquals(0L, status.lastSuccess)
+            assertEquals(day, status.lastSuccess)
             assertEquals(day, status.nextDue)
             assertEquals(CopyResult.Saved, open(day).onForeground(db))
             val scan = DesktopBackups(state, folder, limits).discover()

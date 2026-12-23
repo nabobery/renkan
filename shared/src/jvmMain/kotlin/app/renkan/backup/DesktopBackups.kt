@@ -169,6 +169,10 @@ internal class DesktopBackups(
 
     private fun inMemory(snapshot: () -> List<BackupRow>): (CopyHeader) -> CopyRecords = { header -> files.encode(RenkanCopy(header, snapshot())) }
 
+    /** A copy outside the schedule's runs, which no schedule owns, after checking that the schedule is still [expected]. */
+    fun manual(expected: DailyStatus, now: Long, protection: CopyProtection, rows: CopyRecords, checkCapacity: () -> Unit) =
+        run(now, protection, { rows }, scheduled = false, expected = expected, checkCapacity = checkCapacity)
+
     private fun run(
         now: Long,
         protection: CopyProtection,
@@ -198,7 +202,14 @@ internal class DesktopBackups(
                 val number = Math.incrementExact(getProperty("number").toLong())
                 setProperty("number", number.toString())
                 ScheduledRun(Uuid.parse(getProperty("schedule")), number)
-            } else null
+            } else {
+                try {
+                    checkCapacity()
+                } catch (failure: Exception) {
+                    return@locked finish(resultOf(failure))
+                }
+                null
+            }
             val header = CopyHeader(Uuid.random(), now, run)
             val cleanup = Uuid.random()
             setProperty("cleanup", cleanup.toString())
@@ -295,9 +306,10 @@ internal class DesktopBackups(
 
     private fun Properties.success(checked: CheckedCopy, interrupted: Boolean = false): CopyResult {
         val run = checked.header.run
+        val last = getProperty("success")?.toLong()
+        if (last == null || last < checked.header.createdAtMillis) setProperty("success", checked.header.createdAtMillis.toString())
         if (run != null) {
             setProperty("next", nextDaily(checked.header.createdAtMillis, getProperty("next").toLong()).toString())
-            setProperty("success", checked.header.createdAtMillis.toString())
             val key = "owned.${run.number}"
             setProperty(key, checked.header.id.toString())
             setProperty("digest.${run.number}", checked.digest)

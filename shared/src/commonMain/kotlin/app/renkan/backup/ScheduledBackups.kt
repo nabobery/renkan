@@ -11,6 +11,9 @@ const val FEWEST_KEPT_COPIES = 2
 /** The most copies a schedule keeps, which leaves room in a folder scan for copies of other schedules. */
 const val MOST_KEPT_COPIES = 30
 
+/** After this many days without a saved copy, the library says the last backup is getting old. */
+const val BACKUP_GETS_OLD_AFTER_DAYS = 3
+
 /**
  * Daily copies of the library to a folder on this device while the app is open, and recovery of an empty library from
  * the newest intact copy in a folder. Nothing in [state] holds library contents, provider errors or paths other than
@@ -57,6 +60,14 @@ interface ScheduledBackups {
      */
     fun changeFolder()
 
+    /**
+     * Makes a copy to the schedule's folder at once, also while paused, and reports how it ended in
+     * [DailySchedule.latest]. It waits for a copy that has started, and a scheduled copy waits for it. The schedule never
+     * deletes a copy made this way, and it doesn't change when the next scheduled copy is due. Ignored while
+     * [ScheduleState.backingUp].
+     */
+    fun backUpNow()
+
     /** Checks whether a copy is due, as when a window comes to the front. Several missed days make one copy. */
     fun foreground()
 
@@ -74,7 +85,8 @@ interface ScheduledBackups {
 data class Moment(val epochMillis: Long, val text: String)
 
 /**
- * [scheduled] holds while a schedule is set up, [paused] while it makes no copies, and [schedule] has what its records say when they can be read. [folder]
+ * [scheduled] holds while a schedule is set up, [paused] while it makes no copies, [backingUp] while a copy asked for
+ * with [ScheduledBackups.backUpNow] is being made, and [schedule] has what its records say when they can be read. [folder]
  * is the schedule's folder, or otherwise the folder chosen for a new one.
  */
 data class ScheduleState(
@@ -84,6 +96,8 @@ data class ScheduleState(
     val paused: Boolean = false,
     val schedule: DailySchedule? = null,
     val working: Boolean = false,
+    val backingUp: Boolean = false,
+    val notice: BackupNotice? = null,
     val problem: ScheduleProblem? = null,
     val recovery: RecoveryState = RecoveryState.Idle,
 )
@@ -127,6 +141,37 @@ enum class CopyOutcome {
     Failed,
 }
 
+/** What the library says about backups, when it needs to. */
+enum class BackupNotice {
+    /** The last saved copy is [BACKUP_GETS_OLD_AFTER_DAYS] days old or older. */
+    Old,
+
+    /** The latest copy failed. */
+    Failed,
+}
+
+private val failedOutcomes = setOf(
+    CopyOutcome.KeyUnavailable, CopyOutcome.TooLarge, CopyOutcome.Full, CopyOutcome.LostAccess, CopyOutcome.Invalid, CopyOutcome.Failed,
+)
+
+/**
+ * The notice the library shows for [schedule] at [now], after the one shown [before]. A copy waiting for other work or
+ * one interrupted is no failure of its own, so only its age can raise a notice, but a copy that waited for other work
+ * keeps a failure shown before it, unless a copy was saved since, as another window may have done.
+ */
+internal fun backupNotice(schedule: DailySchedule?, now: Long, before: ScheduleState? = null): BackupNotice? {
+    if (schedule == null) return null
+    if (schedule.latest in failedOutcomes) return BackupNotice.Failed
+    val last = schedule.lastSuccess?.epochMillis
+    val savedSince = last != null && last != before?.schedule?.lastSuccess?.epochMillis
+    if (schedule.latest == CopyOutcome.CapacityUnavailable && before?.notice == BackupNotice.Failed && !savedSince) return BackupNotice.Failed
+    if (last == null) return null
+    return if (now >= backupGetsOldAt(last)) BackupNotice.Old else null
+}
+
+/** When a copy saved at [savedAt] gets old enough for the library's notice. */
+internal fun backupGetsOldAt(savedAt: Long) = savedAt + BACKUP_GETS_OLD_AFTER_DAYS * 86_400_000L
+
 /** Why an action was refused. */
 enum class ScheduleProblem {
     NeedsAcknowledgement,
@@ -149,10 +194,17 @@ enum class ScheduleProblem {
     ChangedElsewhere,
 }
 
-/** A copy that can be recovered, identified by its schedule and run. */
-data class FoundCopy(val schedule: String, val run: Long, val created: Moment)
+/**
+ * A copy that can be recovered: run [run] of [schedule], or, with neither, the copy [copy] made with
+ * [ScheduledBackups.backUpNow], which names no schedule.
+ */
+data class FoundCopy(val schedule: String?, val run: Long?, val created: Moment, val copy: String? = null)
 
-/** The newest intact copy of one schedule, and the next intact one of that schedule to fall back on. */
+/**
+ * The newest intact copy of one schedule, and the next intact one of that schedule to fall back on. The copies made with
+ * [ScheduledBackups.backUpNow] form one more such pair, newest by when they were made, whichever schedule or device made
+ * them.
+ */
 data class ScheduleCopies(val newest: FoundCopy, val fallback: FoundCopy?)
 
 /** Why a file in the folder can't be recovered. */
@@ -163,8 +215,9 @@ sealed interface RecoveryState {
     data object Checking : RecoveryState
 
     /**
-     * The copies of each schedule in the folder, the schedule with the newest copy first, so that copies of two devices
-     * stay apart. [unusable] counts the files that failed, by reason. A failed file can't tell which schedule wrote it.
+     * The copies of each schedule in the folder, and those made with [ScheduledBackups.backUpNow], the newest copy first,
+     * so that copies of two devices' schedules stay apart. [unusable] counts the files that failed, by reason. A failed
+     * file can't tell which schedule wrote it.
      */
     data class Found(val schedules: List<ScheduleCopies>, val unusable: Map<CopyFileProblem, Int>) : RecoveryState
 
