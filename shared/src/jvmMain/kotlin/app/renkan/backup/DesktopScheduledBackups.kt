@@ -134,12 +134,15 @@ class DesktopScheduledBackups internal constructor(
         start(stored.folder, schedules.resolve(stored.id), stored.paused)
     }
 
-    private fun schedule(state: Path, folder: Path, owned: () -> Boolean = { true }) =
-        DesktopSchedule(state, folder, memory, capacity, now, space = space, retryAfter = retryAfter, owned = owned)
+    private fun schedule(state: Path, folder: Path, owned: () -> Boolean = { true }, selected: () -> Boolean = owned) =
+        DesktopSchedule(state, folder, memory, capacity, now, space = space, retryAfter = retryAfter, owned = owned, selected = selected)
 
-    /** Whether the saved settings still run the schedule kept in [state], which another window may have paused or moved. */
-    private fun running(state: Path): Boolean = try {
-        readSettings()?.let { it.id == state.fileName.toString() && !it.paused } == true
+    /**
+     * Whether the saved settings still name the schedule kept in [state], and unless [whilePaused], that it isn't paused.
+     * Another window may have paused, moved or turned it off.
+     */
+    private fun running(state: Path, whilePaused: Boolean = false): Boolean = try {
+        readSettings()?.let { it.id == state.fileName.toString() && (whilePaused || !it.paused) } == true
     } catch (failure: Exception) {
         if (failure is CancellationException) throw failure
         false
@@ -147,7 +150,7 @@ class DesktopScheduledBackups internal constructor(
 
     private suspend fun start(folder: Path, state: Path, paused: Boolean) {
         if (closed) return
-        val schedule = schedule(state, folder) { running(state) }
+        val schedule = schedule(state, folder, owned = { running(state) }, selected = { running(state, whilePaused = true) })
         val database = library.openDatabase()
         val started = Job()
         val loop = if (paused) null else scope.launch {
@@ -192,7 +195,7 @@ class DesktopScheduledBackups internal constructor(
     }
 
     /** The notice for the schedule as shown now. None without a schedule. */
-    private fun ScheduleState.noticed() = copy(notice = if (scheduled) backupNotice(schedule, now()) else null)
+    private fun ScheduleState.noticed() = copy(notice = if (scheduled) backupNotice(schedule, now(), notice) else null)
 
     private fun describe(status: DailyStatus) = DailySchedule(
         kept = status.retention,
@@ -428,6 +431,7 @@ class DesktopScheduledBackups internal constructor(
         try {
             mutableState.update { it.copy(backingUp = true) }
             current.schedule.backUpNow(library.openDatabase()) { show(current.schedule, it) }
+            refresh()
         } finally {
             backingUp.set(false)
             mutableState.update { it.copy(backingUp = false) }

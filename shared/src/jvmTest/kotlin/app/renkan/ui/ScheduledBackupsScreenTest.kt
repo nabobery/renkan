@@ -215,7 +215,7 @@ class ScheduledBackupsScreenTest {
         schedule.state.value = schedule.state.value.copy(notice = BackupNotice.Old)
         waitForIdle()
         val old = onNodeWithTag(BACKUP_NOTICE_TAG).fetchSemanticsNode().config[SemanticsProperties.Text].joinToString()
-        assertEquals("Your last backup is more than $BACKUP_GETS_OLD_AFTER_DAYS days old.", old)
+        assertEquals("Your last backup is $BACKUP_GETS_OLD_AFTER_DAYS or more days old.", old)
         schedule.state.value = schedule.state.value.copy(notice = BackupNotice.Failed)
         waitForIdle()
         onNodeWithText("Your latest backup failed.").assertExists()

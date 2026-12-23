@@ -35,4 +35,12 @@ class BackupNoticeTest {
             assertNull(backupNotice(schedule(0, outcome), 1), outcome.name)
         }
     }
+
+    @Test
+    fun aCopyThatWaitedForOtherWorkKeepsTheFailureBeforeIt() {
+        assertEquals(BackupNotice.Failed, backupNotice(schedule(0, CopyOutcome.CapacityUnavailable), 1, BackupNotice.Failed))
+        assertNull(backupNotice(schedule(0, CopyOutcome.Saved), 1, BackupNotice.Failed))
+        assertNull(backupNotice(schedule(0, CopyOutcome.Interrupted), 1, BackupNotice.Failed))
+        assertNull(backupNotice(schedule(0, CopyOutcome.CapacityUnavailable), 1, BackupNotice.Old))
+    }
 }

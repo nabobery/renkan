@@ -672,6 +672,16 @@ class DesktopScheduledBackupsTest {
                 second.foreground()
                 delay(500)
                 assertEquals(2, copies(folder))
+                val moved = copies(other)
+                second.backUpNow()
+                delay(500)
+                assertEquals(2, copies(folder), "A copy made now goes nowhere once another window moved the schedule.")
+                first.backups.turnOff()
+                first.await { !it.scheduled && !it.working }
+                second.backUpNow()
+                delay(500)
+                assertEquals(2, copies(folder), "Or once another window turned it off.")
+                assertEquals(moved, copies(other))
             } finally {
                 second.close()
             }
@@ -752,7 +762,47 @@ class DesktopScheduledBackupsTest {
             val saved = desktop.await { it.schedule?.lastSuccess?.epochMillis == DAY && !it.backingUp }
             assertEquals(CopyOutcome.Saved, saved.schedule?.latest)
             assertEquals(DAY, saved.schedule?.nextDue?.epochMillis, "The scheduled copy is still due once its wait ends.")
+            now = DAY + FAILED_COPY_RETRY_MILLIS - 1
+            desktop.backups.foreground()
+            delay(500)
+            assertEquals(2, copies(folder), "The schedule still waits after its failed copy.")
+            now = DAY + FAILED_COPY_RETRY_MILLIS
+            desktop.backups.foreground()
+            desktop.await { it.schedule?.nextDue?.epochMillis == 2 * DAY }
+            assertEquals(3, copies(folder))
         } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun backUpNowCopiesWhilePausedAndShowsTheNewCopyBeforeItSaysItIsDone() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val old = BACKUP_GETS_OLD_AFTER_DAYS * DAY
+        var now = 0L
+        val space = BlockingSpace()
+        val desktop = Desktop(path, root.resolve("data"), { now }, free = space::free)
+        try {
+            desktop.scheduleTo(folder)
+            desktop.backups.pause()
+            desktop.await { it.paused && !it.working }
+            now = old
+            desktop.backups.foreground()
+            desktop.await { it.notice == BackupNotice.Old }
+            space.arm()
+            desktop.backups.backUpNow()
+            space.awaitEntered()
+            desktop.await { it.backingUp }
+            space.release()
+            val done = desktop.await { !it.backingUp }
+            assertEquals(old, done.schedule?.lastSuccess?.epochMillis)
+            assertNull(done.notice)
+            assertTrue(done.paused)
+            assertEquals(2, copies(folder))
+            assertEquals(1, DesktopDestination(folder).scan(RenkanFiles(testLimits), null).manual.size)
+        } finally {
+            space.release()
             desktop.close()
         }
     }
@@ -784,6 +834,10 @@ class DesktopScheduledBackupsTest {
             free = 0
             desktop.backups.foreground()
             desktop.await { it.notice == BackupNotice.Failed }
+            free = null
+            desktop.backups.backUpNow()
+            val busy = desktop.await { it.schedule?.latest == CopyOutcome.CapacityUnavailable && !it.backingUp }
+            assertEquals(BackupNotice.Failed, busy.notice, "Waiting for other work doesn't end a failure.")
             free = Long.MAX_VALUE
             desktop.backups.backUpNow()
             desktop.await { it.schedule?.latest == CopyOutcome.Saved && it.notice == null && !it.backingUp }

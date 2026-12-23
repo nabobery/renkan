@@ -155,12 +155,14 @@ private val failedOutcomes = setOf(
 )
 
 /**
- * The notice the library shows for [schedule] at [now]. A copy waiting for other work or one interrupted is no failure
- * of its own, so only its age can raise a notice.
+ * The notice the library shows for [schedule] at [now], given the [previous] one. A copy waiting for other work or one
+ * interrupted is no failure of its own, so only its age can raise a notice, but a copy that waited for other work keeps
+ * a failure before it named.
  */
-internal fun backupNotice(schedule: DailySchedule?, now: Long): BackupNotice? {
+internal fun backupNotice(schedule: DailySchedule?, now: Long, previous: BackupNotice? = null): BackupNotice? {
     if (schedule == null) return null
     if (schedule.latest in failedOutcomes) return BackupNotice.Failed
+    if (schedule.latest == CopyOutcome.CapacityUnavailable && previous == BackupNotice.Failed) return BackupNotice.Failed
     val last = schedule.lastSuccess?.epochMillis ?: return null
     return if (now - last >= BACKUP_GETS_OLD_AFTER_DAYS * 86_400_000L) BackupNotice.Old else null
 }

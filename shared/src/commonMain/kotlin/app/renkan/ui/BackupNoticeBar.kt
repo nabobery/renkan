@@ -41,6 +41,6 @@ internal fun BackupNoticeBar(notice: BackupNotice, onOpen: () -> Unit) {
 }
 
 internal fun BackupNotice.text() = when (this) {
-    BackupNotice.Old -> "Your last backup is more than $BACKUP_GETS_OLD_AFTER_DAYS days old."
+    BackupNotice.Old -> "Your last backup is $BACKUP_GETS_OLD_AFTER_DAYS or more days old."
     BackupNotice.Failed -> "Your latest backup failed."
 }

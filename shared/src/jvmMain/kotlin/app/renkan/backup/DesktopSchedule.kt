@@ -27,6 +27,7 @@ internal class DesktopSchedule(
     private val space: (Path) -> Long? = ::copySpace,
     private val retryAfter: Long = FAILED_COPY_RETRY_MILLIS,
     private val owned: () -> Boolean = { true },
+    private val selected: () -> Boolean = owned,
 ) {
     private val writer = DesktopBackups(state, folder, capacity.limits)
 
@@ -88,10 +89,12 @@ internal class DesktopSchedule(
     /**
      * Makes a copy at once, after any run that has started and before the next, whether or not one is due. It isn't one
      * of the schedule's runs, so the schedule never deletes it, and it doesn't change when the schedule tries again after
-     * a failure. An unfinished copy is checked instead. [report] is called as in [onForeground].
+     * a failure. An unfinished copy is checked instead. [report] is called as in [onForeground]. Nothing is done while
+     * [selected] says the saved settings no longer name this schedule, as when another window moved or turned it off.
      */
     suspend fun backUpNow(database: LibraryDatabase, report: (CopyResult) -> Unit = {}): CopyResult = operations.withLock {
         if (closed.isCompleted) return CopyResult.NotDue
+        if (!withContext(Dispatchers.IO) { selected() }) return CopyResult.NotDue
         val result = withContext(Dispatchers.IO) {
             val schedule = try {
                 writer.status() ?: return@withContext CopyResult.NotDue
