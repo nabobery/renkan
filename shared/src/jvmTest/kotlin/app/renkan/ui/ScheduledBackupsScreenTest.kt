@@ -202,7 +202,7 @@ class ScheduledBackupsScreenTest {
         waitForIdle()
         onNodeWithText("Pause").assertDoesNotExist()
         onNodeWithText("Next copy is due tomorrow.").assertDoesNotExist()
-        onNodeWithText("Paused. No copies are made until you resume. Resuming makes one copy if one is due.").assertExists()
+        onNodeWithText("Paused. No scheduled copies are made until you resume. Resuming makes one copy if one is due.").assertExists()
         onNodeWithText("Resume").performScrollTo().performClick()
         schedule.state.value = schedule.state.value.copy(working = true)
         waitForIdle()

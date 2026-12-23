@@ -58,7 +58,7 @@ internal const val BACK_UP_NOW_EXPLANATION =
 internal const val OLD_FOLDER_COPIES =
     "Changing the folder leaves every copy in the current folder where it is. The schedule never deletes those copies, " +
         "or any file that was already in the new folder. It deletes only copies it makes in the new folder."
-private const val PAUSED = "Paused. No copies are made until you resume. Resuming makes one copy if one is due."
+private const val PAUSED = "Paused. No scheduled copies are made until you resume. Resuming makes one copy if one is due."
 private const val SEPARATE_SCHEDULE = "Setting up again starts a separate schedule, which never deletes the earlier schedule's copies."
 
 /** The daily schedule to a folder, its latest result, and recovery of an empty library from a folder of copies. */
