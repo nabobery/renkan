@@ -52,6 +52,8 @@ import app.renkan.backup.UNENCRYPTED_COPY_WARNING
 internal const val LATEST_COPY_TAG = "latest-copy"
 internal const val RECOVERY_STATUS_TAG = "recovery-status"
 private const val SUGGESTED_KEPT = 7
+internal const val BACK_UP_NOW_EXPLANATION =
+    "Back up now makes a copy at once, also while the schedule is paused. The schedule never deletes copies made this way."
 internal const val OLD_FOLDER_COPIES =
     "Changing the folder leaves every copy in the current folder where it is. The schedule never deletes those copies, " +
         "or any file that was already in the new folder. It deletes only copies it makes in the new folder."
@@ -115,6 +117,11 @@ private fun Running(state: ScheduleState, schedule: DailySchedule, backups: Sche
         style = MaterialTheme.typography.bodyMedium,
     )
     if (schedule.unfinished) Line("An unfinished copy is checked before the next one.")
+    if (state.backingUp) Line("Making a copy now…")
+    Button(onClick = backups::backUpNow, enabled = !state.working && !state.backingUp, modifier = Modifier.repositoryContent()) {
+        Text("Back up now")
+    }
+    Explanation(BACK_UP_NOW_EXPLANATION)
     var kept by rememberSaveable(schedule.kept) { mutableStateOf((schedule.kept ?: SUGGESTED_KEPT).toString()) }
     val count = kept.toIntOrNull()?.takeIf { it in FEWEST_KEPT_COPIES..MOST_KEPT_COPIES }
     KeptField(kept) { kept = it }

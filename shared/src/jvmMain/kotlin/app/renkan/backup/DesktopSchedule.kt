@@ -77,31 +77,54 @@ internal class DesktopSchedule(
                 return@withContext writer.resultOf(failure)
             }
             if (!schedule.unfinished && now() < schedule.nextDue) return@withContext CopyResult.NotDue
-            try {
-                capacity.reserved(memory) {
-                    leased = true
-                    if (schedule.unfinished) return@reserved writer.reconcile(secret())
-                    if (schedule.encrypted != (schedule.secretId != null)) throw CopyRefused(CopyResult.KeyUnavailable)
-                    val protection = if (schedule.encrypted) {
-                        secret()?.takeIf { it.identifier() == schedule.secretId } ?: throw CopyRefused(CopyResult.KeyUnavailable)
-                    } else CopyProtection.Plain
-                    checkSpace(folder, capacity.writeBytes)
-                    val rows = database.backupSnapshot(capacity.limits.snapshot, schedule.selection)
-                    if (!owned()) return@reserved CopyResult.NotDue
-                    val context = currentCoroutineContext()
-                    writer.due(schedule, now(), protection, rows) {
-                        context.ensureActive()
-                        checkSpace(folder, capacity.writeBytes)
-                    }
-                }
-            } catch (failure: Exception) {
-                writer.report(schedule, writer.resultOf(failure))
-            }
+            copy(database, schedule, scheduled = true) { leased = true }
         }
         val waits = result in FAILURES && (leased || result != CopyResult.CapacityUnavailable)
         retryAt = if (waits) Math.addExact(now(), retryAfter) else null
         if (result != CopyResult.NotDue && !closed.isCompleted) report(result)
         result
+    }
+
+    /**
+     * Makes a copy at once, after any run that has started and before the next, whether or not one is due. It isn't one
+     * of the schedule's runs, so the schedule never deletes it, and it doesn't change when the schedule tries again after
+     * a failure. An unfinished copy is checked instead. [report] is called as in [onForeground].
+     */
+    suspend fun backUpNow(database: LibraryDatabase, report: (CopyResult) -> Unit = {}): CopyResult = operations.withLock {
+        if (closed.isCompleted) return CopyResult.NotDue
+        val result = withContext(Dispatchers.IO) {
+            val schedule = try {
+                writer.status() ?: return@withContext CopyResult.NotDue
+            } catch (failure: Exception) {
+                return@withContext writer.resultOf(failure)
+            }
+            copy(database, schedule, scheduled = false)
+        }
+        if (result != CopyResult.NotDue && !closed.isCompleted) report(result)
+        result
+    }
+
+    /** Writes and checks one copy of [schedule], within the heap and free space a copy needs. */
+    private suspend fun copy(database: LibraryDatabase, schedule: DailyStatus, scheduled: Boolean, leased: () -> Unit = {}): CopyResult = try {
+        capacity.reserved(memory) {
+            leased()
+            if (schedule.unfinished) return@reserved writer.reconcile(secret())
+            if (schedule.encrypted != (schedule.secretId != null)) throw CopyRefused(CopyResult.KeyUnavailable)
+            val protection = if (schedule.encrypted) {
+                secret()?.takeIf { it.identifier() == schedule.secretId } ?: throw CopyRefused(CopyResult.KeyUnavailable)
+            } else CopyProtection.Plain
+            checkSpace(folder, capacity.writeBytes)
+            val rows = database.backupSnapshot(capacity.limits.snapshot, schedule.selection)
+            if (scheduled && !owned()) return@reserved CopyResult.NotDue
+            val context = currentCoroutineContext()
+            val check = {
+                context.ensureActive()
+                checkSpace(folder, capacity.writeBytes)
+            }
+            if (scheduled) writer.due(schedule, now(), protection, rows, check) else writer.manual(schedule, now(), protection, rows, check)
+        }
+    } catch (failure: Exception) {
+        writer.report(schedule, writer.resultOf(failure))
     }
 
     suspend fun runWhileOpen(database: LibraryDatabase, report: (CopyResult) -> Unit) {

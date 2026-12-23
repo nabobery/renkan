@@ -11,6 +11,9 @@ const val FEWEST_KEPT_COPIES = 2
 /** The most copies a schedule keeps, which leaves room in a folder scan for copies of other schedules. */
 const val MOST_KEPT_COPIES = 30
 
+/** After this many days without a saved copy, the library says the last backup is getting old. */
+const val BACKUP_GETS_OLD_AFTER_DAYS = 3
+
 /**
  * Daily copies of the library to a folder on this device while the app is open, and recovery of an empty library from
  * the newest intact copy in a folder. Nothing in [state] holds library contents, provider errors or paths other than
@@ -57,6 +60,14 @@ interface ScheduledBackups {
      */
     fun changeFolder()
 
+    /**
+     * Makes a copy to the schedule's folder at once, also while paused, and reports how it ended in
+     * [DailySchedule.latest]. It waits for a copy that has started, and a scheduled copy waits for it. The schedule never
+     * deletes a copy made this way, and it doesn't change when the next scheduled copy is due. Ignored while
+     * [ScheduleState.backingUp].
+     */
+    fun backUpNow()
+
     /** Checks whether a copy is due, as when a window comes to the front. Several missed days make one copy. */
     fun foreground()
 
@@ -74,7 +85,8 @@ interface ScheduledBackups {
 data class Moment(val epochMillis: Long, val text: String)
 
 /**
- * [scheduled] holds while a schedule is set up, [paused] while it makes no copies, and [schedule] has what its records say when they can be read. [folder]
+ * [scheduled] holds while a schedule is set up, [paused] while it makes no copies, [backingUp] while a copy asked for
+ * with [ScheduledBackups.backUpNow] is being made, and [schedule] has what its records say when they can be read. [folder]
  * is the schedule's folder, or otherwise the folder chosen for a new one.
  */
 data class ScheduleState(
@@ -84,6 +96,8 @@ data class ScheduleState(
     val paused: Boolean = false,
     val schedule: DailySchedule? = null,
     val working: Boolean = false,
+    val backingUp: Boolean = false,
+    val notice: BackupNotice? = null,
     val problem: ScheduleProblem? = null,
     val recovery: RecoveryState = RecoveryState.Idle,
 )
@@ -125,6 +139,30 @@ enum class CopyOutcome {
     /** The copy read back differently from what was written. */
     Invalid,
     Failed,
+}
+
+/** What the library says about backups, when it needs to. */
+enum class BackupNotice {
+    /** The last saved copy is [BACKUP_GETS_OLD_AFTER_DAYS] days old or older. */
+    Old,
+
+    /** The latest copy failed. */
+    Failed,
+}
+
+private val failedOutcomes = setOf(
+    CopyOutcome.KeyUnavailable, CopyOutcome.TooLarge, CopyOutcome.Full, CopyOutcome.LostAccess, CopyOutcome.Invalid, CopyOutcome.Failed,
+)
+
+/**
+ * The notice the library shows for [schedule] at [now]. A copy waiting for other work or one interrupted is no failure
+ * of its own, so only its age can raise a notice.
+ */
+internal fun backupNotice(schedule: DailySchedule?, now: Long): BackupNotice? {
+    if (schedule == null) return null
+    if (schedule.latest in failedOutcomes) return BackupNotice.Failed
+    val last = schedule.lastSuccess?.epochMillis ?: return null
+    return if (now - last >= BACKUP_GETS_OLD_AFTER_DAYS * 86_400_000L) BackupNotice.Old else null
 }
 
 /** Why an action was refused. */

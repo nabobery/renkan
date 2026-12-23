@@ -20,6 +20,7 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Properties
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
@@ -98,6 +99,9 @@ class DesktopScheduledBackups internal constructor(
     /** The latest result reported while open, which stays shown when the schedule's records could not save it. */
     @Volatile private var reported: CopyOutcome? = null
 
+    /** Held while a copy asked for with [backUpNow] is made, so that pressing again starts no second one. */
+    private val backingUp = AtomicBoolean()
+
     /** One attempt per copy, so that a retry after an unknown commit finds its receipt. */
     private val attempts = HashMap<String, String>()
     private val work = mutableListOf<Job>()
@@ -164,7 +168,7 @@ class DesktopScheduledBackups internal constructor(
         if (active?.schedule !== schedule) return
         val outcome = outcomeOf(result)
         reported = outcome
-        mutableState.update { state -> state.copy(schedule = state.schedule?.copy(latest = outcome)) }
+        mutableState.update { state -> state.copy(schedule = state.schedule?.copy(latest = outcome)).noticed() }
         background { refresh() }
     }
 
@@ -180,12 +184,15 @@ class DesktopScheduledBackups internal constructor(
         mutableState.update { state ->
             if (active !== current) return@update state
             if (status == null) {
-                state.copy(schedule = state.schedule?.copy(latest = reported ?: CopyOutcome.Failed), problem = ScheduleProblem.SettingsFailed)
+                state.copy(schedule = state.schedule?.copy(latest = reported ?: CopyOutcome.Failed), problem = ScheduleProblem.SettingsFailed).noticed()
             } else {
-                state.copy(schedule = describe(status))
+                state.copy(schedule = describe(status)).noticed()
             }
         }
     }
+
+    /** The notice for the schedule as shown now. None without a schedule. */
+    private fun ScheduleState.noticed() = copy(notice = if (scheduled) backupNotice(schedule, now()) else null)
 
     private fun describe(status: DailyStatus) = DailySchedule(
         kept = status.retention,
@@ -271,7 +278,9 @@ class DesktopScheduledBackups internal constructor(
                 return@background refuse(problem)
             }
             reported = null
-            mutableState.update { it.copy(folder = null, scheduled = false, paused = false, schedule = null, working = false, problem = null) }
+            mutableState.update {
+                it.copy(folder = null, scheduled = false, paused = false, schedule = null, working = false, problem = null, notice = null)
+            }
         }
     }
 
@@ -408,8 +417,21 @@ class DesktopScheduledBackups internal constructor(
     }
 
     override fun foreground() = background {
+        mutableState.update { it.noticed() }
         val current = active?.takeUnless { it.paused } ?: return@background
         current.schedule.onForeground(library.openDatabase()) { show(current.schedule, it) }
+    }
+
+    override fun backUpNow() = background {
+        val current = active ?: return@background
+        if (!backingUp.compareAndSet(false, true)) return@background
+        try {
+            mutableState.update { it.copy(backingUp = true) }
+            current.schedule.backUpNow(library.openDatabase()) { show(current.schedule, it) }
+        } finally {
+            backingUp.set(false)
+            mutableState.update { it.copy(backingUp = false) }
+        }
     }
 
     override fun findCopies() = background {

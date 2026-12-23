@@ -118,7 +118,7 @@ class DesktopScheduleTest {
             assertEquals(CopyResult.Interrupted, open(day).onForeground(db))
             val status = assertNotNull(open(day).status())
             assertFalse(status.unfinished)
-            assertEquals(0L, status.lastSuccess)
+            assertEquals(day, status.lastSuccess)
             assertEquals(day, status.nextDue)
             assertEquals(CopyResult.Saved, open(day).onForeground(db))
             val scan = DesktopBackups(state, folder, limits).discover()

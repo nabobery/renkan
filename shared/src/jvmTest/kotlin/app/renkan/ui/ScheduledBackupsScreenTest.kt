@@ -13,6 +13,8 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.v2.runComposeUiTest
+import app.renkan.backup.BACKUP_GETS_OLD_AFTER_DAYS
+import app.renkan.backup.BackupNotice
 import app.renkan.backup.CopyFileProblem
 import app.renkan.backup.CopyOutcome
 import app.renkan.backup.DailySchedule
@@ -45,6 +47,7 @@ class ScheduledBackupsScreenTest {
         override fun pause() { calls += "pause" }
         override fun resume() { calls += "resume" }
         override fun changeFolder() { calls += "changeFolder" }
+        override fun backUpNow() { calls += "backUpNow" }
         override fun foreground() { calls += "foreground" }
         override fun findCopies() { calls += "findCopies" }
         override fun recover(copy: FoundCopy) { calls += "recover ${copy.run}" }
@@ -186,5 +189,41 @@ class ScheduledBackupsScreenTest {
         schedule.state.value = schedule.state.value.copy(working = false, problem = ScheduleProblem.SameFolder)
         waitForIdle()
         onNodeWithText("That is already the schedule's folder.").assertExists()
+    }
+
+    @Test
+    fun backUpNowCallsThroughAndWaitsWhileACopyIsMade() = runComposeUiTest {
+        val schedule = FakeSchedule(ScheduleState(loaded = true, folder = folder, scheduled = true, schedule = running))
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
+        onNodeWithText(BACK_UP_NOW_EXPLANATION).performScrollTo().assertExists()
+        onNodeWithText("Back up now").performScrollTo().assertIsEnabled().performClick()
+        assertEquals(listOf("backUpNow"), schedule.calls)
+        schedule.state.value = schedule.state.value.copy(backingUp = true)
+        waitForIdle()
+        onNodeWithText("Back up now").assertIsNotEnabled()
+        onNodeWithText("Making a copy now…").assertExists()
+        schedule.state.value = schedule.state.value.copy(backingUp = false, paused = true)
+        waitForIdle()
+        onNodeWithText("Back up now").assertIsEnabled()
+    }
+
+    @Test
+    fun theLibrarySaysWhenTheLastBackupIsOldOrFailedAndOpensBackups() = runComposeUiTest {
+        val schedule = FakeSchedule(ScheduleState(loaded = true, folder = folder, scheduled = true, schedule = running))
+        setContent { RenkanApp(darkTheme = false, schedule = schedule) }
+        onNodeWithTag(BACKUP_NOTICE_TAG).assertDoesNotExist()
+        schedule.state.value = schedule.state.value.copy(notice = BackupNotice.Old)
+        waitForIdle()
+        val old = onNodeWithTag(BACKUP_NOTICE_TAG).fetchSemanticsNode().config[SemanticsProperties.Text].joinToString()
+        assertEquals("Your last backup is more than $BACKUP_GETS_OLD_AFTER_DAYS days old.", old)
+        schedule.state.value = schedule.state.value.copy(notice = BackupNotice.Failed)
+        waitForIdle()
+        onNodeWithText("Your latest backup failed.").assertExists()
+        onNodeWithText("Open Backups").performClick()
+        onNodeWithText("Back up now").performScrollTo().assertExists()
+        onNodeWithContentDescription("Back to library").performClick()
+        schedule.state.value = schedule.state.value.copy(notice = null)
+        waitForIdle()
+        onNodeWithTag(BACKUP_NOTICE_TAG).assertDoesNotExist()
     }
 }
