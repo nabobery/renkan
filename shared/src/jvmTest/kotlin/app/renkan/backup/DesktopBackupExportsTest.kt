@@ -46,9 +46,12 @@ class DesktopBackupExportsTest {
         }, NoGrants, scope)
 
         @Volatile var picked: Path? = null
+
+        /** Until it completes, the save dialog stays open. */
+        @Volatile var dialog: CompletableDeferred<Unit>? = null
         val suggested = mutableListOf<String>()
         val exports = DesktopBackupExports(
-            library, memory, scope, { name -> suggested += name; picked }, capacity, format = { "at $it" },
+            library, memory, scope, { name -> suggested += name; dialog?.await(); picked }, capacity, format = { "at $it" },
             today = { LocalDate.of(2026, 12, 23) }, beforePublish = beforePublish,
         )
 
@@ -258,6 +261,31 @@ class DesktopBackupExportsTest {
     }
 
     @Test
+    fun cancellingWhileTheDialogIsOpenEndsTheSaveAndAllowsAnother() = exportTest { path, folder ->
+        seedLibrary(path)
+        val desktop = Desktop(path)
+        try {
+            val request = ExportRequest(desktop.ready(), ExportTarget.Mihon, paths = true)
+            desktop.reviewed(request)
+            val open = CompletableDeferred<Unit>()
+            desktop.dialog = open
+            desktop.picked = folder.resolve("export.tachibk")
+            desktop.exports.save()
+            withTimeout(20_000) { while (desktop.suggested.isEmpty()) kotlinx.coroutines.yield() }
+            desktop.exports.cancel()
+            desktop.await { it.step == ExportStep.Idle }
+            open.complete(Unit)
+            desktop.exports.save()
+            assertTrue(names(folder).isEmpty())
+            desktop.dialog = null
+            desktop.reviewed(request)
+            assertIs<ExportStep.Saved>(desktop.saved(folder.resolve("export.tachibk")))
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
     fun closingDuringASaveRemovesTheStagedFile() = exportTest { path, folder ->
         seedLibrary(path)
         val staged = CompletableDeferred<Path>()
@@ -269,6 +297,7 @@ class DesktopBackupExportsTest {
             withTimeout(20_000) { staged.await() }
             desktop.exports.close()
             assertTrue(names(folder).isEmpty())
+            assertEquals(0L, desktop.memory.inUse)
         } finally {
             desktop.close()
         }

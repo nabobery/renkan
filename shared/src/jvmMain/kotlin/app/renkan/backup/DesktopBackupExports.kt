@@ -31,7 +31,6 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
-import kotlinx.coroutines.job
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
@@ -78,20 +77,25 @@ class DesktopBackupExports internal constructor(
 
     /**
      * Starts [block] unless other work runs, and applies the change it returns once that work no longer counts as
-     * running, so that whoever sees the change can start the next work. Only [cancel] and [close] stop it.
+     * running, so that whoever sees the change can start the next work. Only [cancel] and [close] stop it. Work that
+     * is stopped, even before it began, shows nothing in progress and leaves no review to save.
      */
     private fun start(block: suspend () -> ((ExportState) -> ExportState)?) {
         synchronized(lock) {
             if (closed || running != null) return
-            val job = scope.launch(start = CoroutineStart.LAZY) {
-                var change: ((ExportState) -> ExportState)? = null
-                try {
-                    change = block()
-                } finally {
-                    synchronized(lock) {
-                        if (running === coroutineContext.job) running = null
-                        change?.let(mutableState::update)
+            var change: ((ExportState) -> ExportState)? = null
+            val job = scope.launch(start = CoroutineStart.LAZY) { change = block() }
+            job.invokeOnCompletion { failure ->
+                synchronized(lock) {
+                    if (running === job) running = null
+                    if (failure != null) {
+                        reviewed = null
+                        mutableState.update { state ->
+                            val step = state.step
+                            if (step is ExportStep.Reading || step is ExportStep.Saving || step is ExportStep.Reviewed) state.copy(step = ExportStep.Idle) else state
+                        }
                     }
+                    change?.let(mutableState::update)
                 }
             }
             running = job
@@ -126,7 +130,9 @@ class DesktopBackupExports internal constructor(
         show(ExportStep.Reading)
         shown(
             attempt {
-                val version = library.state.value.listingVersion
+                val listing = library.state.value
+                if (!listing.agreesToListing(listing.listingVersion) || !listing.canStartAction) throw ExportRefusal(ExportProblem.Changed)
+                val version = listing.listingVersion
                 reserved {
                     val export = prepare(request, scope)
                     val review = ExportReview(
@@ -175,11 +181,7 @@ class DesktopBackupExports internal constructor(
     }
 
     override fun cancel() {
-        val job = synchronized(lock) { running } ?: return
-        scope.launch {
-            job.cancelAndJoin()
-            mutableState.update { state -> if (state.step is ExportStep.Reading || state.step is ExportStep.Saving) state.copy(step = ExportStep.Idle) else state }
-        }
+        synchronized(lock) { running }?.cancel()
     }
 
     override fun dismiss() = start {
@@ -219,11 +221,14 @@ class DesktopBackupExports internal constructor(
 
     private suspend fun digest(export: AndroidExport): ByteArray {
         val digest = MessageDigest.getInstance("SHA-256")
-        AndroidBackupEncoder(capacity.file).encode(export) { bytes, count -> digest.update(bytes, 0, count) }
+        try {
+            AndroidBackupEncoder(capacity.file).encode(export) { bytes, count -> digest.update(bytes, 0, count) }
+        } catch (_: IllegalArgumentException) {
+            throw ExportRefusal(ExportProblem.TooLarge)
+        }
         return digest.digest()
     }
 
-    /** Stages the checked file in the destination's folder, then moves it into place in one step. */
     /**
      * A file can be saved in an existing folder outside the app's own data, after following links, where nothing but a
      * file has that name. The data holds the library itself.
@@ -239,16 +244,28 @@ class DesktopBackupExports internal constructor(
 
     private val data = Path.of(library.databasePath).toAbsolutePath().normalize().parent
 
+    /**
+     * Stages the checked file in the destination's folder, then moves it into place in one step. A file over the
+     * limits is refused as too large, and one that reads back differently as invalid.
+     */
     private suspend fun publish(export: AndroidExport, destination: Path, moved: () -> Unit) {
         val folder = destination.parent
         if (!withContext(Dispatchers.IO) { usable(destination) }) throw ExportRefusal(ExportProblem.LostAccess)
-        export.withVerifiedFile(folder, capacity.file) { staged ->
-            withContext(Dispatchers.IO) { FileChannel.open(staged, WRITE).use { it.force(true) } }
-            beforePublish(staged)
-            withContext(NonCancellable + Dispatchers.IO) {
-                Files.move(staged, destination, ATOMIC_MOVE, REPLACE_EXISTING)
-                moved()
+        try {
+            export.withVerifiedFile(folder, capacity.file) { staged ->
+                withContext(Dispatchers.IO) { FileChannel.open(staged, WRITE).use { it.force(true) } }
+                beforePublish(staged)
+                withContext(NonCancellable + Dispatchers.IO) {
+                    Files.move(staged, destination, ATOMIC_MOVE, REPLACE_EXISTING)
+                    moved()
+                }
             }
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: IllegalArgumentException) {
+            throw ExportRefusal(ExportProblem.TooLarge)
+        } catch (_: IllegalStateException) {
+            throw ExportRefusal(ExportProblem.Invalid)
         }
     }
 
@@ -270,9 +287,6 @@ class DesktopBackupExports internal constructor(
                 is ExportRefusal -> failure.problem
                 is MergeTooLargeException -> ExportProblem.TooLarge
                 is AccessDeniedException, is NoSuchFileException, is NotDirectoryException, is SecurityException -> ExportProblem.LostAccess
-                is IllegalArgumentException -> ExportProblem.TooLarge
-                is IllegalStateException -> ExportProblem.Invalid
-                is IOException -> ExportProblem.Failed
                 else -> ExportProblem.Failed
             },
         )

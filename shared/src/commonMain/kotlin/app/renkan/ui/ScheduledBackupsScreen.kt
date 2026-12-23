@@ -187,12 +187,12 @@ private fun KeptField(value: String, onChange: (String) -> Unit) {
 }
 
 @Composable
-internal fun Choice(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+internal fun Choice(label: String, checked: Boolean, enabled: Boolean = true, onChange: (Boolean) -> Unit) {
     Row(
-        Modifier.repositoryContent().toggleable(checked, role = Role.Checkbox, onValueChange = onChange),
+        Modifier.repositoryContent().toggleable(checked, enabled = enabled, role = Role.Checkbox, onValueChange = onChange),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Checkbox(checked = checked, onCheckedChange = null)
+        Checkbox(checked = checked, onCheckedChange = null, enabled = enabled)
         Text(label, Modifier.padding(start = 8.dp), style = MaterialTheme.typography.bodyMedium)
     }
 }

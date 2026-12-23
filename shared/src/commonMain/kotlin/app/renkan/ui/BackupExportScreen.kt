@@ -89,6 +89,15 @@ private fun Choices(sources: List<ExportSource>, step: ExportStep, exports: Back
     var searches by remember { mutableStateOf(false) }
     var acknowledged by remember(target) { mutableStateOf(false) }
     val busy = step == ExportStep.Reading || step is ExportStep.Saving
+    // Agreements are given for one export, so a saved file asks for them again.
+    LaunchedEffect(step is ExportStep.Saved) {
+        if (step is ExportStep.Saved) {
+            paths = false
+            notes = false
+            searches = false
+            acknowledged = false
+        }
+    }
 
     Heading("Export from")
     Column(Modifier.repositoryContent().selectableGroup()) {
@@ -99,19 +108,19 @@ private fun Choices(sources: List<ExportSource>, step: ExportStep, exports: Back
         ExportTarget.all.forEach { option -> Option(option.app, option == target, enabled = !busy) { target = option } }
     }
     Heading("What the file holds")
-    Choice("Include categories", categories) { categories = it }
+    Choice("Include categories", categories, enabled = !busy) { categories = it }
     if (categories) Explanation(EXPORT_CATEGORIES_NOTE)
     Warning(EXPORT_PATHS_WARNING)
-    Choice("Include title and chapter paths", paths) { paths = it }
+    Choice("Include title and chapter paths", paths, enabled = !busy) { paths = it }
     Warning(EXPORT_NOTES_WARNING)
-    Choice("Include notes", notes) { notes = it }
+    Choice("Include notes", notes, enabled = !busy) { notes = it }
     if (target.savesSearches) {
         Warning(EXPORT_SEARCHES_WARNING)
-        Choice("Include saved searches", searches) { searches = it }
+        Choice("Include saved searches", searches, enabled = !busy) { searches = it }
     }
     target.warning?.let { warning ->
         Warning(warning)
-        Choice("I understand", acknowledged) { acknowledged = it }
+        Choice("I understand", acknowledged, enabled = !busy) { acknowledged = it }
     }
 
     val request = ExportRequest(

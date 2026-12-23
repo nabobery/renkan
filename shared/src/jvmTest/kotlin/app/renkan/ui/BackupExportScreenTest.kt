@@ -133,6 +133,9 @@ class BackupExportScreenTest {
         setContent { BackupExportScreen(exports, onBack = {}) }
         onNodeWithTag(EXPORT_STATUS_TAG).assertTextEquals("Saving and checking the file…")
         onNodeWithText("Review the export").assertDoesNotExist()
+        for (choice in listOf("Include categories", "Include title and chapter paths", "Include notes", "Komikku 1.14.2")) {
+            onNodeWithText(choice).performScrollTo().assertIsNotEnabled()
+        }
         onNodeWithText("Cancel").performScrollTo().performClick()
         assertEquals("cancel", exports.calls.last())
 
@@ -141,10 +144,14 @@ class BackupExportScreenTest {
         onNodeWithTag(EXPORT_STATUS_TAG).assertTextEquals("The library is larger than an export can hold on this device. Nothing was written.")
         onNodeWithText("Dismiss").performScrollTo().performClick()
         assertEquals("dismiss", exports.calls.last())
+        onNodeWithText("Include title and chapter paths").performScrollTo().performClick()
+        onNodeWithText("Review the export").performScrollTo().assertIsEnabled()
 
         exports.state.value = loaded.copy(step = ExportStep.Saved(review))
         waitForIdle()
         onNodeWithTag(EXPORT_STATUS_TAG).assertTextEquals("The file was saved and checked.")
         assertTrue(exports.calls.none { it is ExportRequest })
+        // The next export asks for every agreement again.
+        onNodeWithText("Review the export").performScrollTo().assertIsNotEnabled()
     }
 }
