@@ -2,6 +2,7 @@ package app.renkan.backup
 
 import app.renkan.library.storage.BackupRow
 import app.renkan.library.storage.BackupTable
+import kotlin.test.assertFailsWith
 import org.junit.Test
 
 /** A copy can't make checking its identities slower than linear by choosing identities that share a slot. */
@@ -16,5 +17,13 @@ class RowCheckerCollisionTest {
             BackupRow(BackupTable.Series, listOf(id, "Title", null))
         }
         validateRows(rows)
+    }
+
+    @Test(timeout = 10_000)
+    fun aProbeChainLongerThanTheBoundRefusesTheCopy() {
+        val table = Pairs(seed = 0)
+        assertFailsWith<InvalidCopy> {
+            for (a in 1L..100_000L) table.put(a, -mixed(a), 0)
+        }
     }
 }

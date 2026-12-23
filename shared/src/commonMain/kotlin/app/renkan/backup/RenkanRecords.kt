@@ -342,18 +342,21 @@ private fun fingerprint(text: String, into: LongArray, asciiCaseFolded: Boolean 
     into[1] = mixed(b xor a)
 }
 
-private fun mixed(value: Long): Long {
+internal fun mixed(value: Long): Long {
     var h = (value xor (value ushr 33)) * -0xae502812aa7333L
     h = (h xor (h ushr 29)) * -0x3b314601e57a13adL
     return h xor (h ushr 32)
 }
 
+/** The most slots one lookup or insertion of [Pairs] visits before the copy is refused as invalid. */
+private const val MAX_PROBES = 1 shl 12
+
 /**
  * An open-addressing map from two numbers to a nonnegative position. A set stores position 0. Each map mixes its keys
- * with its own random seed, so that a copy can't choose identities that all land in one slot.
+ * with its own random [seed], so that a copy can't choose identities that all land in one slot, and refuses a copy as
+ * [InvalidCopy] when one operation would visit more than [MAX_PROBES] slots.
  */
-private class Pairs {
-    private val seed = Random.nextLong()
+internal class Pairs(private val seed: Long = Random.nextLong()) {
     private var first = LongArray(16)
     private var second = LongArray(16)
     private var values = IntArray(16) { -1 }
@@ -361,11 +364,12 @@ private class Pairs {
 
     operator fun get(a: Long, b: Long): Int {
         var i = slot(a, b, values.size)
-        while (true) {
+        repeat(MAX_PROBES) {
             val value = values[i]
             if (value < 0 || first[i] == a && second[i] == b) return value
             i = (i + 1) and (values.size - 1)
         }
+        throw InvalidCopy()
     }
 
     fun contains(a: Long, b: Long) = get(a, b) >= 0
@@ -377,8 +381,10 @@ private class Pairs {
         require(value >= 0)
         if ((size + 1) * 10L > values.size * 7L) grow()
         var i = slot(a, b, values.size)
+        var probes = 0
         while (values[i] >= 0) {
             if (first[i] == a && second[i] == b) return false
+            if (++probes == MAX_PROBES) throw InvalidCopy()
             i = (i + 1) and (values.size - 1)
         }
         first[i] = a
@@ -400,7 +406,11 @@ private class Pairs {
         for (j in oldValues.indices) {
             if (oldValues[j] < 0) continue
             var i = slot(oldFirst[j], oldSecond[j], capacity)
-            while (values[i] >= 0) i = (i + 1) and (capacity - 1)
+            var probes = 0
+            while (values[i] >= 0) {
+                if (++probes == MAX_PROBES) throw InvalidCopy()
+                i = (i + 1) and (capacity - 1)
+            }
             first[i] = oldFirst[j]
             second[i] = oldSecond[j]
             values[i] = oldValues[j]
