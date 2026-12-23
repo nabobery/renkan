@@ -89,7 +89,6 @@ import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
-import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -176,7 +175,20 @@ class LibraryController internal constructor(
         mutableState.startRestoreLifetime { it }
     }
 
-    private val database = scope.async(Dispatchers.IO) { open(databasePath) }
+    private val database = CompletableDeferred<LibraryDatabase>()
+
+    /**
+     * Opens [database]. Cancelling stops an open that can be stopped. One blocked in file I/O keeps going, and its
+     * database is still published, so that closing can close its file.
+     */
+    private val databaseOpening = scope.launch(Dispatchers.IO) {
+        try {
+            val opened = open(databasePath)
+            if (!database.complete(opened)) withContext(NonCancellable) { runCatching { opened.close() } }
+        } catch (failure: Throwable) {
+            database.completeExceptionally(failure)
+        }
+    }
     private val serial = Mutex()
     internal val backupTrees = (grants as? TreePermissions)?.let { permissions ->
         TreeAccess(permissions, TreeJournal(File("$databasePath.backup-tree").toPath()), serial) {
@@ -1213,8 +1225,8 @@ class LibraryController internal constructor(
                     editor.join()
                     synchronized(admission) { claim ?: activeRestoreWrite }?.await()
                     serial.withLock {
-                        // Cancelling can't stop a file that is opening, so closing waits for it to open and closes it.
-                        database.join()
+                        databaseOpening.cancelAndJoin()
+                        database.cancel()
                         if (!database.isCancelled) runCatching { database.await().close() }
                     }
                 }
