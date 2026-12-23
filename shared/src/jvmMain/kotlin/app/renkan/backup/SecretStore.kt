@@ -6,12 +6,17 @@ import java.io.IOException
 import java.io.InputStream
 import java.nio.channels.FileChannel
 import java.nio.file.Files
+import java.nio.file.LinkOption
 import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption.WRITE
+import java.nio.file.attribute.BasicFileAttributes
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 
 /**
  * Keeps the recovery secret of each encrypted schedule in this device's secret store, so that it is never written to a
@@ -92,6 +97,11 @@ internal fun parseStored(text: String): RecoverySecret = try {
  * that user can decrypt on this machine. The file holds no readable secret.
  */
 internal class WindowsSecretStore(private val folder: Path, private val dpapi: Dpapi = WindowsDpapi) : SecretStore {
+    private companion object {
+        /** A sealed secret takes a few hundred bytes. A larger file is refused before it is read. */
+        const val MOST_SEALED_BYTES = 64 * 1024
+    }
+
     override val available get() = dpapi.available
 
     private fun file(name: String): Path {
@@ -126,7 +136,10 @@ internal class WindowsSecretStore(private val folder: Path, private val dpapi: D
 
     override fun load(name: String): RecoverySecret? {
         val sealed = try {
-            Files.readAllBytes(file(name))
+            val file = file(name)
+            val attributes = Files.readAttributes(file, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
+            if (!attributes.isRegularFile || attributes.size() > MOST_SEALED_BYTES) throw SecretStoreFailed()
+            Files.readAllBytes(file).also { if (it.size > MOST_SEALED_BYTES) throw SecretStoreFailed() }
         } catch (_: NoSuchFileException) {
             return null
         } catch (_: IOException) {
@@ -174,10 +187,10 @@ internal object SystemTools : Tools {
     }
 }
 
-internal object SystemCommands : Commands {
-    private const val MOST_OUTPUT = 4096
-    private const val SECONDS = 30L
+internal val SystemCommands = ProcessCommands(seconds = 30)
 
+/** Runs each tool as a process, which is stopped when it hasn't finished and closed its output within [seconds]. */
+internal class ProcessCommands(private val seconds: Long) : Commands {
     override fun run(command: List<String>, input: ByteArray): CommandResult {
         val process = try {
             ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD).start()
@@ -185,15 +198,23 @@ internal object SystemCommands : Commands {
             throw SecretStoreFailed()
         }
         try {
+            val output = CompletableFuture.supplyAsync { process.inputStream.use { it.bounded(MOST_OUTPUT) } }
             process.outputStream.use { it.write(input) }
-            val output = process.inputStream.use { it.bounded(MOST_OUTPUT) }
-            if (!process.waitFor(SECONDS, TimeUnit.SECONDS)) throw SecretStoreFailed()
-            return CommandResult(process.exitValue(), output)
+            if (!process.waitFor(seconds, TimeUnit.SECONDS)) throw SecretStoreFailed()
+            return CommandResult(process.exitValue(), output.get(seconds, TimeUnit.SECONDS))
         } catch (_: IOException) {
+            throw SecretStoreFailed()
+        } catch (_: ExecutionException) {
+            throw SecretStoreFailed()
+        } catch (_: TimeoutException) {
             throw SecretStoreFailed()
         } finally {
             if (process.isAlive) process.destroyForcibly()
         }
+    }
+
+    private companion object {
+        const val MOST_OUTPUT = 4096
     }
 
     private fun InputStream.bounded(most: Int): ByteArray {
@@ -224,7 +245,9 @@ internal class KeychainSecretStore(private val commands: Commands, private val t
         requireStoredName(name)
         val line = "add-generic-password -U -a $name -s $KEYCHAIN_SERVICE -w ${secret.export()}\n".encodeToByteArray()
         try {
-            if (commands.run(listOf(security, "-i"), line).exit != 0) throw SecretStoreFailed()
+            val result = commands.run(listOf(security, "-i"), line)
+            result.output.fill(0)
+            if (result.exit != 0) throw SecretStoreFailed()
         } finally {
             line.fill(0)
         }

@@ -39,7 +39,7 @@ internal class DesktopSchedule(
 
     suspend fun confirm(options: DailyOptions, nextDue: Long, acknowledged: Boolean): Uuid = operations.withLock {
         check(!closed.isCompleted)
-        require(acknowledged || options.encrypted)
+        require(acknowledged)
         val keyId = if (options.encrypted) requireNotNull(secret()).identifier() else null
         withContext(Dispatchers.IO) { writer.enable(nextDue, options, keyId) }
     }
@@ -70,7 +70,7 @@ internal class DesktopSchedule(
             try {
                 capacity.reserved(memory) {
                     leased = true
-                    if (schedule.unfinished) return@reserved writer.reconcile(if (schedule.encrypted) secret() else null)
+                    if (schedule.unfinished) return@reserved writer.reconcile(secret())
                     if (schedule.encrypted != (schedule.secretId != null)) throw CopyRefused(CopyResult.KeyUnavailable)
                     val protection = if (schedule.encrypted) {
                         secret()?.takeIf { it.identifier() == schedule.secretId } ?: throw CopyRefused(CopyResult.KeyUnavailable)

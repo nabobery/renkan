@@ -21,7 +21,7 @@ Keep each encrypted schedule's recovery secret in the operating system's secret 
 
 A store counts as available when its library loads or its tool is installed. Checking writes nothing. Setup saves the secret and reads it back before it records the schedule, so the first encrypted copy always has a stored key. If the store refuses, nothing is set up. Turning a schedule off removes its secret from the store. The copies then open only with the secret the person saved.
 
-The secret is shown once after setup, and the screen's state hides it from `toString`. It never goes to a log, a message, the schedule's records or a copy, and errors from the store carry no tool output. A run whose secret is missing, doesn't match the schedule or can't be read reports `KeyUnavailable` and writes nothing. Unencrypted schedules never call the store while copying.
+The secret is shown once after setup, and the screen's state hides it from `toString`. It never goes to a log, a message, the schedule's records or a copy, and errors from the store carry no tool output. A run whose secret is missing, doesn't match the schedule or can't be read reports `KeyUnavailable` and writes nothing. Unencrypted schedules call the store only to check an unfinished attempt, which may have been an encrypted copy made by hand.
 
 Recovery on a fresh install takes the secret the person types or pastes. A secret that is malformed or opens none of the encrypted files changes nothing and shows no contents. Recovery never reads the store.
 

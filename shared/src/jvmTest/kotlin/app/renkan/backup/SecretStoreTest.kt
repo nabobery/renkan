@@ -10,6 +10,15 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
+/** A store tool that answers at once, or holds its output open without finishing. */
+internal object SilentTool {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        if (args.single() == "answer") return print("ready")
+        Thread.sleep(120_000)
+    }
+}
+
 class SecretStoreTest {
     private class Recorded(val command: List<String>, val input: String)
 
@@ -125,6 +134,17 @@ class SecretStoreTest {
     }
 
     @Test
+    fun aToolThatNeverFinishesIsStoppedRatherThanWaitedOnForever() {
+        val java = java.nio.file.Path.of(System.getProperty("java.home"), "bin", "java").toString()
+        val tool = listOf(java, "-cp", System.getProperty("java.class.path"), SilentTool::class.java.name)
+        assertEquals("ready", ProcessCommands(seconds = 60).run(tool + "answer", ByteArray(0)).output.decodeToString())
+        val started = System.nanoTime()
+        assertFailsWith<SecretStoreFailed> { ProcessCommands(seconds = 2).run(tool + "hang", "input".encodeToByteArray()) }
+        assertTrue(System.nanoTime() - started < 60_000_000_000L)
+        assertFailsWith<SecretStoreFailed> { SystemCommands.run(listOf("renkan-no-such-tool"), ByteArray(0)) }
+    }
+
+    @Test
     fun eachSystemGetsItsOwnStore() {
         val data = Files.createTempDirectory("data")
         assertIs<WindowsSecretStore>(platformSecretStore(data, "Windows 11"))
@@ -152,9 +172,13 @@ class SecretStoreTest {
         assertContentEquals(secret.export().encodeToByteArray().reversedArray(), Files.readAllBytes(file))
         assertEquals(listOf(file), Files.list(folder).use { it.toList() })
         assertEquals(secret.identifier(), store.load(name)?.identifier())
+        Files.write(file, ByteArray(64 * 1024 + 1))
+        assertFailsWith<SecretStoreFailed> { store.load(name) }
         store.delete(name)
         store.delete(name)
         assertNull(store.load(name))
+        Files.createDirectory(file)
+        assertFailsWith<SecretStoreFailed> { store.load(name) }
     }
 
     @Test

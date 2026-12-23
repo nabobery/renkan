@@ -216,13 +216,14 @@ class DesktopScheduledBackups internal constructor(
             val id = Uuid.random().toString()
             val state = schedules.resolve(id)
             val secret = if (encrypted) RecoverySecret.generate() else null
-            if (secret != null && !withContext(Dispatchers.IO) { keys.available && keys.keep(id, secret) }) {
+            if (secret != null && !withContext(Dispatchers.IO) { runCatching { keys.available }.getOrDefault(false) && keys.keep(id, secret) }) {
                 return@background refuse(ScheduleProblem.SecretStoreFailed)
             }
             var saved = false
             try {
                 val options = DailyOptions(kept, encrypted = encrypted, selection = BackupSelection(notes, searches))
-                schedule(state, folder).confirm(options, now(), acknowledged)
+                // Choosing encryption and setting up is the consent an encrypted schedule needs; it has no warning to confirm.
+                schedule(state, folder).confirm(options, now(), acknowledged = acknowledged || encrypted)
                 withContext(Dispatchers.IO) { saveSettings(folder, id) }
                 saved = true
                 reported = null
@@ -258,13 +259,15 @@ class DesktopScheduledBackups internal constructor(
             val current = active ?: return@background
             mutableState.update { it.copy(working = true, problem = null) }
             stop(current)
+            // A schedule whose records can't be read may be encrypted, so its secret is removed too.
+            val encrypted = mutableState.value.schedule?.encrypted != false
             val problem = try {
                 if (checkUnfinished(current)) {
                     ScheduleProblem.CopyUnfinished
                 } else {
                     withContext(Dispatchers.IO) {
                         Files.deleteIfExists(settings)
-                        keys.forget(current.state.fileName.toString())
+                        if (encrypted) keys.forget(current.state.fileName.toString())
                     }
                     null
                 }
@@ -338,7 +341,7 @@ class DesktopScheduledBackups internal constructor(
             } catch (failure: Exception) {
                 return@background refused(failure)
             }
-            if (opened.copies.locked() >= found.copies.locked()) {
+            if (!opened.copies.opened(found.copies)) {
                 return@background mutableState.update { it.copy(recovery = offer(found.copies, wrongSecret = true)) }
             }
             scan = opened

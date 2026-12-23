@@ -26,6 +26,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -201,6 +202,7 @@ internal fun Choice(label: String, checked: Boolean, onChange: (Boolean) -> Unit
 private fun Recovery(recovery: RecoveryState, backups: ScheduledBackups) {
     Heading("Recover a library")
     Explanation("Renkan checks every copy in the folder you choose and recovers only into an empty library. It never merges a copy into a library.")
+    var typedSecret by remember(recovery == RecoveryState.Idle) { mutableStateOf("") }
     val status = when (recovery) {
         RecoveryState.Idle -> null
         RecoveryState.Checking -> "Checking the copies…"
@@ -232,7 +234,7 @@ private fun Recovery(recovery: RecoveryState, backups: ScheduledBackups) {
             Line(unusableText(recovery.unusable))
             Line("Files that can't be used may include copies newer than the ones offered.")
         }
-        UnlockCopies(recovery, backups::unlockCopies)
+        UnlockCopies(recovery, typedSecret, { typedSecret = it }, backups::unlockCopies)
     }
     val busy = recovery == RecoveryState.Checking || recovery is RecoveryState.Recovering
     FlowRow(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

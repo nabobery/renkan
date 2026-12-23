@@ -86,7 +86,6 @@ class NativeCopyCapacityTest {
 
 internal object NativeCopyTrial {
     private const val MIB = 1024L * 1024
-    private const val TRIAL_SECRET = "renkan-capacity-trial"
 
     @JvmStatic
     fun main(args: Array<String>) = libraryTest { path ->
@@ -123,6 +122,10 @@ internal object NativeCopyTrial {
         val previews = BackupController(BackupFiles { null }, root.resolve("previews"), library.state, 256 * MIB, scope)
         val times = linkedMapOf<String, Long>()
         val endHeap = linkedMapOf<String, Long>()
+        // With the desktop limits the secret goes through this system's store, under the trial's own folder and a name
+        // of its own, which is removed however the trial ends.
+        val store = platformSecretStore(root.resolve("data"))
+        val trialSecret = "renkan-trial-${kotlin.uuid.Uuid.random()}"
         suspend fun <T> measure(phase: String, block: suspend () -> T): T {
             sampler.at(phase)
             val start = System.nanoTime()
@@ -165,10 +168,8 @@ internal object NativeCopyTrial {
             }
             val limits = capacity.limits
             val key = RecoverySecret.generate()
-            // With the desktop limits the secret goes through this system's store, under the trial's own folder and name.
-            val store = platformSecretStore(root.resolve("data"))
-            if (desktop) check(store.keep(TRIAL_SECRET, key))
-            val schedule = DesktopSchedule(root.resolve("state"), folder, memory, capacity, secret = { if (desktop) store.loadOrNull(TRIAL_SECRET) else key })
+            if (desktop) check(store.keep(trialSecret, key))
+            val schedule = DesktopSchedule(root.resolve("state"), folder, memory, capacity, secret = { if (desktop) store.loadOrNull(trialSecret) else key })
             val id = schedule.confirm(DailyOptions(2, true, selection), 0, acknowledged = true)
             val recovered = destination.openDatabase()
             rawExecute(target.toString(), "CREATE TRIGGER rollback_copy BEFORE INSERT ON recovery_receipt BEGIN SELECT RAISE(ABORT, 'stop'); END")
@@ -187,11 +188,11 @@ internal object NativeCopyTrial {
             check(recovered.read { it.readingProgress(chapter).position } == position)
             check(memory.inUse == 0L && library.reader.value != null)
             schedule.close()
-            if (desktop) store.forget(TRIAL_SECRET)
             println("rows=$count file=${Files.size(file.path)} elapsedNanos=$times")
             println("endHeap=$endHeap databaseBytes=${Files.size(target)}")
             println("verified=true")
         } finally {
+            if (desktop) store.forget(trialSecret)
             sampler.stop()
             println("peaks=${sampler.peaks()} disk=${sampler.disk()}")
             previews.end()

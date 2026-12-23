@@ -7,10 +7,6 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -53,11 +49,13 @@ internal fun RecoverySecretShown(secret: RecoverySecretText, onSaved: () -> Unit
     Button(onClick = onSaved, modifier = Modifier.repositoryContent()) { Text("I've saved it") }
 }
 
-/** Asks for the recovery secret when the folder holds encrypted copies that weren't opened. */
+/**
+ * Asks for the recovery secret when the folder holds encrypted copies that weren't opened. The caller keeps [typed], so
+ * that it stays while the copies are checked again.
+ */
 @Composable
-internal fun UnlockCopies(found: RecoveryState.Found, onUnlock: (String) -> Unit) {
+internal fun UnlockCopies(found: RecoveryState.Found, typed: String, onType: (String) -> Unit, onUnlock: (String) -> Unit) {
     if ((found.unusable[CopyFileProblem.Locked] ?: 0) == 0) return
-    var typed by remember { mutableStateOf("") }
     if (found.wrongSecret) {
         Text(
             "That recovery secret doesn't open the encrypted copies in this folder. Check it and try again.",
@@ -68,7 +66,7 @@ internal fun UnlockCopies(found: RecoveryState.Found, onUnlock: (String) -> Unit
     }
     OutlinedTextField(
         value = typed,
-        onValueChange = { typed = it.take(MOST_TYPED) },
+        onValueChange = { onType(it.take(MOST_TYPED)) },
         modifier = Modifier.repositoryContent(),
         label = { Text("Recovery secret") },
         supportingText = { Text("Type or paste the secret you saved when you set up the schedule.") },

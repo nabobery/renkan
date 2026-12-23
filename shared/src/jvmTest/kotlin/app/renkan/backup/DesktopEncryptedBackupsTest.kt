@@ -23,6 +23,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
@@ -191,6 +192,7 @@ class DesktopEncryptedBackupsTest {
             desktop.backups.foreground()
             withTimeout(20_000) { while (desktop.keys.calls.get() == asked) kotlinx.coroutines.yield() }
             desktop.await { it.schedule?.latest == CopyOutcome.KeyUnavailable && it.schedule?.nextDue?.epochMillis == DAY }
+            delay(500)
             assertEquals(1, files(folder).size)
             desktop.keys.failing = false
             now = DAY + 2
@@ -248,6 +250,57 @@ class DesktopEncryptedBackupsTest {
     }
 
     @Test
+    fun aWrongSecretStaysWrongWhenAnEncryptedFileGoesAwayBeforeItIsTried() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val source = Desktop(path, root.resolve("data"), { 0L })
+        try {
+            source.choose(folder)
+            source.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            source.await { it.schedule?.latest == CopyOutcome.Saved }
+        } finally {
+            source.close()
+        }
+        val copy = files(folder).single()
+        Files.copy(copy, folder.resolve("second.rkn"))
+        val freshPath = root.resolve("fresh/library.db")
+        Files.createDirectories(freshPath.parent)
+        val fresh = Desktop(freshPath.toString(), root.resolve("fresh-data"), { DAY })
+        try {
+            fresh.picked = folder
+            fresh.await { it.loaded }
+            fresh.backups.findCopies()
+            assertEquals(RecoveryState.Found(emptyList(), mapOf(CopyFileProblem.Locked to 2)), fresh.await { it.recovery is RecoveryState.Found }.recovery)
+            Files.delete(copy)
+            fresh.backups.unlockCopies(RecoverySecret.generate().export())
+            val refused = fresh.await { (it.recovery as? RecoveryState.Found)?.wrongSecret == true }.recovery
+            assertEquals(RecoveryState.Found(emptyList(), mapOf(CopyFileProblem.Locked to 2), wrongSecret = true), refused)
+        } finally {
+            fresh.close()
+        }
+    }
+
+    @Test
+    fun aSecretKeptForASetupThatFailsIsRemoved() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val blocked = Files.createDirectories(root.resolve("data/scheduled-backups.properties"))
+        Files.writeString(blocked.resolve("keeps-the-name-taken"), "")
+        val desktop = Desktop(path, root.resolve("data"), { 0L })
+        try {
+            desktop.choose(folder)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            // Reading the blocked settings already failed at start, so wait for the store to have been used as well.
+            val refused = desktop.await { it.problem == ScheduleProblem.SettingsFailed && !it.working && desktop.keys.calls.get() > 0 }
+            assertNull(refused.recoverySecret)
+            assertTrue(desktop.keys.entries.isEmpty())
+            assertEquals(0, files(folder).size)
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
     fun unencryptedSchedulesNeverAskTheStoreAndTurningOffAnEncryptedOneRemovesItsSecret() = libraryTest { path ->
         val root = Path.of(path).parent
         val folder = Files.createDirectory(root.resolve("copies"))
@@ -260,9 +313,9 @@ class DesktopEncryptedBackupsTest {
             now = DAY
             desktop.backups.foreground()
             desktop.await { it.schedule?.lastSuccess?.epochMillis == DAY }
-            assertEquals(0, desktop.keys.calls.get())
             desktop.backups.turnOff()
             desktop.await { !it.scheduled && !it.working }
+            assertEquals(0, desktop.keys.calls.get())
             desktop.choose(folder)
             desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
             desktop.await { it.schedule?.encrypted == true && it.schedule?.latest == CopyOutcome.Saved }
