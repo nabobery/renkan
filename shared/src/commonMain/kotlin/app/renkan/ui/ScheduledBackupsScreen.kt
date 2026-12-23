@@ -41,6 +41,7 @@ import app.renkan.backup.CopyFileProblem
 import app.renkan.backup.CopyOutcome
 import app.renkan.backup.DailySchedule
 import app.renkan.backup.FEWEST_KEPT_COPIES
+import app.renkan.backup.FoundCopy
 import app.renkan.backup.MOST_KEPT_COPIES
 import app.renkan.backup.RecoveryProblem
 import app.renkan.backup.RecoveryState
@@ -218,19 +219,30 @@ private fun Recovery(recovery: RecoveryState, backups: ScheduledBackups) {
         is RecoveryState.Recovering -> "Recovering the copy from ${recovery.copy.created.text}…"
         RecoveryState.Recovered -> "Recovered. The library holds the copy's titles and reading."
         is RecoveryState.Refused -> recovery.reason.text()
-        is RecoveryState.Found -> recovery.schedules.firstOrNull()?.newest?.let { "The newest intact copy is from ${it.created.text}, run ${it.run}." }
+        is RecoveryState.Found -> recovery.schedules.firstOrNull()?.newest?.let { "The newest intact copy is ${it.described()}." }
             ?: "This folder has no intact copy."
     }
     status?.let {
         Text(it, Modifier.repositoryContent().testTag(RECOVERY_STATUS_TAG).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
     }
     if (recovery is RecoveryState.Found) {
+        val firstSchedule = recovery.schedules.indexOfFirst { it.newest.run != null }
         recovery.schedules.forEachIndexed { index, copies ->
             val newest = copies.newest
-            if (index > 0) Line("Another schedule's newest intact copy is from ${newest.created.text}, run ${newest.run}.")
+            val madeNow = newest.run == null
+            if (index > 0) {
+                Line(
+                    when {
+                        madeNow -> "The newest intact copy made with Back up now is from ${newest.created.text}."
+                        index == firstSchedule -> "A schedule's newest intact copy is ${newest.described()}."
+                        else -> "Another schedule's newest intact copy is ${newest.described()}."
+                    },
+                )
+            }
             Line(
-                copies.fallback?.let { "If it can't be used, the next intact copy is from ${it.created.text}, run ${it.run}." }
-                    ?: "No other intact copy of that schedule is there to fall back on.",
+                copies.fallback?.let { "If it can't be used, the next intact copy is ${it.described()}." }
+                    ?: if (madeNow) "No other intact copy made with Back up now is there to fall back on."
+                    else "No other intact copy of that schedule is there to fall back on.",
             )
             Button(onClick = { backups.recover(newest) }, modifier = Modifier.repositoryContent()) { Text("Recover the copy from ${newest.created.text}") }
             copies.fallback?.let { fallback ->
@@ -250,6 +262,9 @@ private fun Recovery(recovery: RecoveryState, backups: ScheduledBackups) {
         if (recovery != RecoveryState.Idle && !busy) TextButton(onClick = backups::dismissRecovery) { Text("Dismiss") }
     }
 }
+
+/** When [this] copy was made, and its run, or that it was made with Back up now. */
+private fun FoundCopy.described() = if (run == null) "from ${created.text}, made with Back up now" else "from ${created.text}, run $run"
 
 /** [count] with a comma between each group of three digits. */
 private fun grouped(count: Int): String = count.toString().reversed().chunked(3).joinToString(",").reversed()

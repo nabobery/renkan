@@ -1338,6 +1338,87 @@ class DesktopScheduledBackupsTest {
     }
 
     @Test
+    fun aCopyMadeNowIsOfferedForRecoveryApartFromTheSchedulesRuns() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        var now = 0L
+        val source = Desktop(path, root.resolve("data"), { now })
+        try {
+            source.scheduleTo(folder)
+            source.library.openDatabase().write { it.importEdition(singleChapterEdition("Made now", "private-now")) }
+            now = DAY / 2
+            source.backups.backUpNow()
+            source.await { it.schedule?.lastSuccess?.epochMillis == DAY / 2 && !it.backingUp }
+        } finally {
+            source.close()
+        }
+        val files = RenkanFiles(testLimits)
+        val scan = DesktopDestination(folder).scan(files, null)
+        val made = scan.manual.single()
+        val expected = DesktopDestination(folder).readSelected(made, files, null).rows
+        assertTrue("Made now" in expected.joinToString())
+        val schedule = scan.scheduled.keys.single().toString()
+
+        val freshPath = root.resolve("fresh/library.db")
+        Files.createDirectories(freshPath.parent)
+        val fresh = Desktop(freshPath.toString(), root.resolve("fresh-data"), { now }, withRestores = true)
+        try {
+            fresh.picked = folder
+            fresh.await { it.loaded }
+            fresh.library.state.first { it.loaded && it.categoriesCurrent }
+            fresh.backups.findCopies()
+            val found = fresh.await { it.recovery is RecoveryState.Found }.recovery as RecoveryState.Found
+            val offered = FoundCopy(null, null, Moment(DAY / 2, "at ${DAY / 2}"), made.header.id.toString())
+            val run = FoundCopy(schedule, 1, Moment(0, "at 0"))
+            assertEquals(listOf(ScheduleCopies(offered, null), ScheduleCopies(run, null)), found.schedules, "The newest copy comes first.")
+            fresh.backups.recover(offered)
+            fresh.await { it.recovery == RecoveryState.Recovered }
+            withTimeout(10_000) { fresh.library.state.first { it.categoriesCurrent && it.editions.isNotEmpty() } }
+            assertEquals(expected, fresh.library.openDatabase().backupSnapshot(testLimits.snapshot))
+        } finally {
+            fresh.close()
+        }
+    }
+
+    @Test
+    fun aFolderOfOnlyCopiesMadeNowOffersTheNewestAndTheOneBefore() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        var now = 0L
+        val source = Desktop(path, root.resolve("data"), { now })
+        try {
+            source.scheduleTo(folder)
+            for (at in listOf(DAY / 4, DAY / 2)) {
+                now = at
+                source.backups.backUpNow()
+                source.await { it.schedule?.lastSuccess?.epochMillis == at && !it.backingUp }
+            }
+        } finally {
+            source.close()
+        }
+        val scan = DesktopDestination(folder).scan(RenkanFiles(testLimits), null)
+        scan.scheduled.values.flatten().forEach { Files.delete(it.path) }
+        val (newest, earlier) = scan.manual.sortedByDescending { it.header.createdAtMillis }
+        Files.copy(newest.path, folder.resolve("duplicate.rkn"))
+        val freshPath = root.resolve("fresh/library.db")
+        Files.createDirectories(freshPath.parent)
+        val fresh = Desktop(freshPath.toString(), root.resolve("fresh-data"), { now })
+        try {
+            fresh.picked = folder
+            fresh.await { it.loaded }
+            fresh.backups.findCopies()
+            val found = fresh.await { it.recovery is RecoveryState.Found }.recovery as RecoveryState.Found
+            val expected = ScheduleCopies(
+                FoundCopy(null, null, Moment(DAY / 2, "at ${DAY / 2}"), newest.header.id.toString()),
+                FoundCopy(null, null, Moment(DAY / 4, "at ${DAY / 4}"), earlier.header.id.toString()),
+            )
+            assertEquals(RecoveryState.Found(listOf(expected), emptyMap()), found)
+        } finally {
+            fresh.close()
+        }
+    }
+
+    @Test
     fun recoveryWorksBeforeTheLibraryListingHasLoaded() = libraryTest { path ->
         val root = Path.of(path).parent
         val folder = scheduledCopies(path, root, days = 1)

@@ -191,10 +191,17 @@ enum class ScheduleProblem {
     ChangedElsewhere,
 }
 
-/** A copy that can be recovered, identified by its schedule and run. */
-data class FoundCopy(val schedule: String, val run: Long, val created: Moment)
+/**
+ * A copy that can be recovered: run [run] of [schedule], or, with neither, the copy [copy] made with
+ * [ScheduledBackups.backUpNow], which names no schedule.
+ */
+data class FoundCopy(val schedule: String?, val run: Long?, val created: Moment, val copy: String? = null)
 
-/** The newest intact copy of one schedule, and the next intact one of that schedule to fall back on. */
+/**
+ * The newest intact copy of one schedule, and the next intact one of that schedule to fall back on. The copies made with
+ * [ScheduledBackups.backUpNow] form one more such pair, newest by when they were made, whichever schedule or device made
+ * them.
+ */
 data class ScheduleCopies(val newest: FoundCopy, val fallback: FoundCopy?)
 
 /** Why a file in the folder can't be recovered. */
@@ -205,8 +212,9 @@ sealed interface RecoveryState {
     data object Checking : RecoveryState
 
     /**
-     * The copies of each schedule in the folder, the schedule with the newest copy first, so that copies of two devices
-     * stay apart. [unusable] counts the files that failed, by reason. A failed file can't tell which schedule wrote it.
+     * The copies of each schedule in the folder, and those made with [ScheduledBackups.backUpNow], the newest copy first,
+     * so that copies of two devices' schedules stay apart. [unusable] counts the files that failed, by reason. A failed
+     * file can't tell which schedule wrote it.
      */
     data class Found(val schedules: List<ScheduleCopies>, val unusable: Map<CopyFileProblem, Int>) : RecoveryState
 

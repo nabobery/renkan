@@ -50,7 +50,7 @@ class ScheduledBackupsScreenTest {
         override fun backUpNow() { calls += "backUpNow" }
         override fun foreground() { calls += "foreground" }
         override fun findCopies() { calls += "findCopies" }
-        override fun recover(copy: FoundCopy) { calls += "recover ${copy.run}" }
+        override fun recover(copy: FoundCopy) { calls += "recover ${copy.run ?: copy.copy}" }
         override fun dismissRecovery() { calls += "dismissRecovery" }
     }
 
@@ -155,6 +155,29 @@ class ScheduledBackupsScreenTest {
         val shown = onNodeWithTag(RECOVERY_STATUS_TAG).fetchSemanticsNode().config[SemanticsProperties.Text].joinToString()
         assertEquals("The library isn't empty. Renkan recovers only into an empty library and never merges a copy.", shown)
         onNodeWithText("Recover the copy from Monday").assertDoesNotExist()
+    }
+
+    @Test
+    fun copiesMadeWithBackUpNowAreOfferedWithoutARunNumber() = runComposeUiTest {
+        val made = ScheduleCopies(FoundCopy(null, null, Moment(5, "Tuesday"), "a"), FoundCopy(null, null, Moment(1, "Friday"), "b"))
+        val runs = ScheduleCopies(FoundCopy("s", 4, Moment(4, "Monday")), fallback = null)
+        val other = ScheduleCopies(FoundCopy("t", 9, Moment(2, "Saturday")), fallback = null)
+        val schedule = FakeSchedule(ScheduleState(loaded = true, recovery = RecoveryState.Found(listOf(made, runs, other), emptyMap())))
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
+        onNodeWithText("The newest intact copy is from Tuesday, made with Back up now.").performScrollTo().assertExists()
+        onNodeWithText("If it can't be used, the next intact copy is from Friday, made with Back up now.").assertExists()
+        onNodeWithText("A schedule's newest intact copy is from Monday, run 4.").performScrollTo().assertExists()
+        onNodeWithText("Another schedule's newest intact copy is from Saturday, run 9.").performScrollTo().assertExists()
+        onNodeWithText("Recover the copy from Tuesday").performScrollTo().performClick()
+        onNodeWithText("Recover the earlier copy from Friday").performScrollTo().performClick()
+        onNodeWithText("Recover the copy from Monday").performScrollTo().performClick()
+        assertEquals(listOf("recover a", "recover b", "recover 4"), schedule.calls)
+
+        schedule.state.value = ScheduleState(loaded = true, recovery = RecoveryState.Found(listOf(runs, made.copy(fallback = null)), emptyMap()))
+        waitForIdle()
+        onNodeWithText("The newest intact copy is from Monday, run 4.").performScrollTo().assertExists()
+        onNodeWithText("The newest intact copy made with Back up now is from Tuesday.").performScrollTo().assertExists()
+        onNodeWithText("No other intact copy made with Back up now is there to fall back on.").assertExists()
     }
 
     @Test

@@ -465,18 +465,24 @@ class DesktopScheduledBackups internal constructor(
     }
 
     private fun offer(copies: CopyScan): RecoveryState.Found {
-        val schedules = copies.scheduled.entries.sortedByDescending { (_, runs) -> runs.first().header.createdAtMillis }.map { (id, runs) ->
+        val schedules = copies.scheduled.entries.map { (id, runs) ->
             val found = runs.distinctBy { it.header.run!!.number }.take(2).map { FoundCopy(id.toString(), it.header.run!!.number, moment(it.header.createdAtMillis)) }
             ScheduleCopies(found[0], found.getOrNull(1))
         }
-        return RecoveryState.Found(schedules, copies.problems.values.groupingBy(::fileProblem).eachCount())
+        val madeNow = copies.manual.sortedWith(compareByDescending<CheckedCopy> { it.header.createdAtMillis }.thenBy { it.header.id.toString() })
+            .distinctBy { it.header.id }.take(2).map { FoundCopy(null, null, moment(it.header.createdAtMillis), it.header.id.toString()) }
+        val offered = schedules + listOfNotNull(madeNow.firstOrNull()?.let { ScheduleCopies(it, madeNow.getOrNull(1)) })
+        return RecoveryState.Found(offered.sortedByDescending { it.newest.created.epochMillis }, copies.problems.values.groupingBy(::fileProblem).eachCount())
     }
 
     override fun recover(copy: FoundCopy) = background {
         recoveries.withLock {
             val found = scan?.takeUnless { closed } ?: return@background
-            val checked = found.copies.scheduled.entries.firstOrNull { it.key.toString() == copy.schedule }?.value
-                ?.firstOrNull { it.header.run?.number == copy.run } ?: return@background
+            val checked = if (copy.run == null) {
+                found.copies.manual.firstOrNull { it.header.id.toString() == copy.copy }
+            } else {
+                found.copies.scheduled.entries.firstOrNull { it.key.toString() == copy.schedule }?.value?.firstOrNull { it.header.run?.number == copy.run }
+            } ?: return@background
             mutableState.update { it.copy(recovery = RecoveryState.Recovering(copy)) }
             val attempt = attempts.getOrPut(checked.digest) { Uuid.random().toString() }
             // The database looks up this attempt's receipt before it checks that the library is empty.
