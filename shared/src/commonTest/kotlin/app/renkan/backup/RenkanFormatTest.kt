@@ -42,6 +42,22 @@ class RenkanFormatTest {
         }
     }
 
+    /** The sizes docs/capacity/scheduled-copies.md uses to estimate how many chapters with pages fit in a copy. */
+    @Test
+    fun aChapterRevisionAndPageTakeTheBytesTheCapacityEstimateCounts() {
+        val (series, edition, chapter, revision) = List(4) { Uuid.random().toString() }
+        fun page(ordinal: Long, name: String) =
+            BackupRow(BackupTable.Page, listOf(Uuid.random().toString(), revision, ordinal, name, ordinal, "0".repeat(64), null, 800L, 1200L, 100_000L, 1L))
+        val titled = listOf(BackupRow(BackupTable.Series, listOf(series, "Title", null)), BackupRow(BackupTable.Edition, listOf(edition, series, null, 0L, null)))
+        val withChapter = titled + BackupRow(BackupTable.Chapter, listOf(chapter, edition, "1", null))
+        val withPage = withChapter + BackupRow(BackupTable.Revision, listOf(revision, chapter, 1L, null)) + page(0, "001.jpg")
+        fun size(rows: List<BackupRow>) = format.bytesOf(RenkanCopy(manual, rows)).size
+        val pageBytes = size(withPage + page(1, "002.jpg")) - size(withPage)
+        assertEquals(219, pageBytes)
+        assertEquals(92, size(withChapter) - size(titled))
+        assertEquals(94, size(withPage) - size(withChapter) - pageBytes)
+    }
+
     @Test
     fun rejectsEveryCutTrailingBytesUnknownRecordsAndDamageInEachSection() {
         val bytes = format.bytesOf(small)

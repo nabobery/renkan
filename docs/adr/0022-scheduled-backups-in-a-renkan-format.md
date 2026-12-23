@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed.
+Accepted on desktop, with unencrypted copies only. Encrypted copies on the desktop wait for device-local secret storage. Proposed for Android and iOS.
 
 ## Context
 
@@ -90,9 +90,9 @@ Report short output, insufficient space, lost access, failed verification and in
 
 On a fresh install, an encrypted copy needs only the file and its recovery secret. Decrypt and verify it before offering it as intact. If the secret is missing or wrong, offer another attempt without showing library contents or writing to the library.
 
-Check the chosen folder independently of local records. Group copies by schedule so that two devices with overlapping run numbers stay separate. Within a schedule, offer the newest intact supported copy by run number and identify the next intact fallback by date and run number. Say which newer copies failed and why, or when no fallback exists. Distinguish unreadable and unsupported files from corrupt ones. Never prune during discovery. A fresh install inherits no deletion rights. Confirm the choice against the exact bytes checked, using a bounded private copy.
+Check the chosen folder independently of local records. Group copies by schedule so that two devices with overlapping run numbers stay separate. Within a schedule, offer the newest intact supported copy by run number and identify the next intact fallback by date and run number. Count files that failed by reason, because a file whose header can't be read can't be trusted to name its schedule or run, and say that they may include newer copies. Say when no fallback exists. Distinguish unreadable and unsupported files from corrupt ones. Never prune during discovery. A fresh install inherits no deletion rights. Confirm the choice against the exact bytes checked, using a bounded private copy.
 
-Android and desktop wire `BackupController` in [RenkanApplication.kt](../../androidApp/src/main/kotlin/app/renkan/android/RenkanApplication.kt) and `Main.kt`. They only check other apps' backups. The internal [RestoreController](../../shared/src/jvmAndAndroidMain/kotlin/app/renkan/backup/RestoreController.kt) prepares a fresh import or starts `MergeRun` with a merge policy. Neither mapping can restore native reading state.
+Android wires `BackupController` in [RenkanApplication.kt](../../androidApp/src/main/kotlin/app/renkan/android/RenkanApplication.kt), which only checks other apps' backups. The desktop's `Main.kt` wires restore and merge of other apps' backups and, separately, the scheduled copies and recovery this decision describes. The internal [RestoreController](../../shared/src/jvmAndAndroidMain/kotlin/app/renkan/backup/RestoreController.kt) prepares a fresh import or starts `MergeRun` with a merge policy. Neither mapping can restore native reading state.
 
 Use a separate whole-library write. Follow [ADR 0019](./0019-imported-titles-without-pages.md) and [ADR 0020](./0020-merging-a-backup-into-a-collection.md) for admission and lost acknowledgements. Check [SqlImportReader.isFresh](../../shared/src/commonMain/kotlin/app/renkan/library/storage/SqlImportStorage.kt) before preparing and again inside `LibraryDatabase.write`. Any series, edition, category or import collection prevents a new recovery. Leave existing repositories, extensions and configured sources alone.
 

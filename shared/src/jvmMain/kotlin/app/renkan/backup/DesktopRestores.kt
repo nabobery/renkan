@@ -39,6 +39,9 @@ class DesktopRestores internal constructor(
         )
     }
 
+    /** The heap a preview and a restore reserve, which a scheduled copy reserves from too, so the two never overlap. */
+    internal val memory get() = controller.previewMemory
+
     /** What a window shows backups with, choosing files with that window's [files]. */
     fun openWindow(files: RestorePicker): BackupPreviews = controller.openWindow(files)
 

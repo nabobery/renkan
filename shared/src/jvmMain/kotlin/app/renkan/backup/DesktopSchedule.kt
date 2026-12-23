@@ -4,7 +4,6 @@ import app.renkan.activation.Sha256
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.RecoveryAttempt
 import app.renkan.reader.ResourceBudget
-import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -25,12 +24,16 @@ internal class DesktopSchedule(
     private val capacity: CopyCapacity,
     private val now: () -> Long = { Clock.System.now().toEpochMilliseconds() },
     private val secret: suspend () -> RecoverySecret? = { null },
-    private val space: (Path) -> Long? = { Files.getFileStore(it).usableSpace },
+    private val space: (Path) -> Long? = ::copySpace,
+    private val retryAfter: Long = FAILED_COPY_RETRY_MILLIS,
 ) {
     private val writer = DesktopBackups(state, folder, capacity.limits)
 
     private val operations = Mutex()
     private val closed = CompletableDeferred<Unit>()
+
+    /** Until when a copy that failed waits before it is tried again, while this schedule stays open. Held under [operations]. */
+    private var retryAt: Long? = null
 
     suspend fun status() = withContext(Dispatchers.IO) { writer.status() }
 
@@ -41,11 +44,23 @@ internal class DesktopSchedule(
         withContext(Dispatchers.IO) { writer.enable(nextDue, options, keyId) }
     }
 
+    suspend fun retain(count: Int) = operations.withLock {
+        check(!closed.isCompleted)
+        withContext(Dispatchers.IO) { writer.retain(count) }
+    }
+
     private fun checkSpace(path: Path, bytes: Long) = requireSpace(space(path), bytes)
 
-    suspend fun onForeground(database: LibraryDatabase): CopyResult = operations.withLock {
+    /**
+     * Makes the copy that is due, or checks an unfinished one. A copy that failed stays due but isn't tried again for
+     * [retryAfter], unless other work held the heap it needs, so that nothing was read. A result other than
+     * [CopyResult.NotDue] goes to [report] before another run can start, unless the schedule was closed meanwhile.
+     */
+    suspend fun onForeground(database: LibraryDatabase, report: (CopyResult) -> Unit = {}): CopyResult = operations.withLock {
         if (closed.isCompleted) return CopyResult.NotDue
-        withContext(Dispatchers.IO) {
+        retryAt?.let { if (now() < it) return CopyResult.NotDue }
+        var leased = false
+        val result = withContext(Dispatchers.IO) {
             val schedule = try {
                 writer.status() ?: return@withContext CopyResult.NotDue
             } catch (failure: Exception) {
@@ -54,6 +69,7 @@ internal class DesktopSchedule(
             if (!schedule.unfinished && now() < schedule.nextDue) return@withContext CopyResult.NotDue
             try {
                 capacity.reserved(memory) {
+                    leased = true
                     if (schedule.unfinished) return@reserved writer.reconcile(secret())
                     if (schedule.encrypted != (schedule.secretId != null)) throw CopyRefused(CopyResult.KeyUnavailable)
                     val protection = if (schedule.encrypted) {
@@ -71,17 +87,20 @@ internal class DesktopSchedule(
                 writer.report(schedule, writer.resultOf(failure))
             }
         }
+        val waits = result in FAILURES && (leased || result != CopyResult.CapacityUnavailable)
+        retryAt = if (waits) Math.addExact(now(), retryAfter) else null
+        if (result != CopyResult.NotDue && !closed.isCompleted) report(result)
+        result
     }
 
     suspend fun runWhileOpen(database: LibraryDatabase, report: (CopyResult) -> Unit) {
         while (!closed.isCompleted) {
-            val result = onForeground(database)
+            val result = onForeground(database, report)
             val next = operations.withLock {
                 if (closed.isCompleted) return
-                if (result != CopyResult.NotDue) report(result)
-                if (closed.isCompleted) return
                 try {
-                    status()?.nextDue ?: return
+                    val due = status()?.nextDue ?: return
+                    maxOf(due, retryAt ?: due)
                 } catch (failure: Exception) {
                     val problem = writer.resultOf(failure)
                     if (problem != result) report(problem)
@@ -111,5 +130,12 @@ internal class DesktopSchedule(
     suspend fun close() {
         closed.complete(Unit)
         operations.withLock { }
+    }
+
+    private companion object {
+        val FAILURES = setOf(
+            CopyResult.KeyUnavailable, CopyResult.CapacityUnavailable, CopyResult.TooLarge, CopyResult.Full,
+            CopyResult.LostAccess, CopyResult.Invalid, CopyResult.Failed,
+        )
     }
 }

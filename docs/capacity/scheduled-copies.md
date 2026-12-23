@@ -1,6 +1,6 @@
 # Scheduled copies on desktop
 
-The desktop trial completed nine encrypted runs with a chapter open. At 25,000 generated chapters, the median save queued during a snapshot took 40 ms and the highest sampled Java heap use was 237 MiB. These figures cover one generated library shape on one machine. Production limits remain unset and the launchers leave scheduling and recovery disabled.
+The desktop trial completed nine encrypted runs with a chapter open. At 25,000 generated chapters, the median save queued during a snapshot took 40 ms and the highest sampled Java heap use was 237 MiB. These figures cover one generated library shape on one machine. The desktop app takes its limits from them, as [Desktop limits in use](#desktop-limits-in-use) describes. Android and iOS leave scheduling and recovery disabled.
 
 ## What ran
 
@@ -27,6 +27,32 @@ Three fresh processes ran at each size. The competing save overlaps the first sn
 | 25,000 | 5.11 | 12.20 | 0.13 | 10.21 | 237.03 | 377.33 |
 
 Copy and target database sizes were read after recovery. The other columns are sampled peaks and can miss short spikes. The destination column sums directory entries, counting a staging name and a published hard link separately. Memory includes the whole process. The trial reserves 256 MiB from the preview budget and checks for 128 MiB of free space at the recovery target. Those are inputs to the experiment.
+
+## Desktop limits in use
+
+The desktop app runs with a 1 GiB heap (`-Xmx1g` in [desktopApp/build.gradle.kts](../../desktopApp/build.gradle.kts)). `DESKTOP_COPY_CAPACITY` in [DesktopScheduledBackups.kt](../../shared/src/jvmMain/kotlin/app/renkan/backup/DesktopScheduledBackups.kt) admits nothing larger than the largest measured library. One more run of the trial at 25,000 chapters read 50,010 rows into a 5.11 MiB copy. The whole process's Java heap rose from 111 MiB with the chapter open to a peak of 232.5 MiB.
+
+| Limit | Value | Basis |
+| --- | ---: | --- |
+| Rows in a snapshot | 50,000 | Just below the 50,010 rows measured at 25,000 chapters without pages. A larger library is refused as too large before anything is written. |
+| Bytes in a copy | 6 MiB | The measured copy held 5.11 MiB. Text is limited to the same 6 MiB, which a copy can't exceed anyway. |
+| Bytes in one record | 64 KiB | The trial's limit. |
+| Heap reserved for a copy, a scan or a recovery | 256 MiB | The trial's reservation, about twice the 121 MiB rise measured. |
+| Free space on the folder's disk before writing | 12 MiB | Twice the largest copy plus encryption overhead, for the staging file and the published copy. Checked before the snapshot and again while writing. |
+| Free space on the library's disk before recovery | 128 MiB | The trial's check. The recovered database held 12.2 MiB. |
+| Files checked in one folder scan | 100 | A schedule keeps 2 to 30 copies, which leaves room for copies of other schedules. A larger folder is refused rather than partly listed. |
+
+The copy reserves its heap from the same budget as a backup preview and a restore. At 1 GiB the launcher leaves 736 MiB for backups, after 96 MiB of reader input, 128 MiB of tiles and 64 MiB for the rest of the app. A merge takes 64 MiB of that, and the preview budget holds the remaining full preview reservation of about 508 MiB. A 256 MiB copy fits, but a copy and an open preview can't hold that heap at the same time. A due copy that finds the heap taken reports that it is waiting and tries again a minute later. A copy that fails for another reason, including free space that can't be read, keeps its due time and waits an hour before the next try, so neither the timer nor a window coming to the front reserves the heap or reads the library again in the meantime. That wait is kept in memory, so starting Renkan again tries at once. The reader's decoding budgets are separate and already set aside.
+
+Copies are never encrypted on the desktop. Encryption there waits for a place on the device to keep the recovery secret.
+
+The row limit counts every page. The measured chapters came from a source and had no pages, so each took 2 rows. A local chapter of 20 pages takes 22: the chapter, its revision and one row for each page. The row limit alone would stop such a library at about 2,270 chapters, but the byte limit stops it first.
+
+The byte count follows the [format](../backups/format-v1.md) and `payloadSize` in [RenkanFormat.kt](../../shared/src/commonMain/kotlin/app/renkan/backup/RenkanFormat.kt). A page row takes a 5-byte frame and a 207-byte payload plus its entry name. The payload holds two 36-character IDs, the ordinal, a 64-character content hash, the source ordinal, width, height, byte count and orientation, and an absent failure. With a 7-byte entry name such as `001.jpg`, a page takes 219 bytes. The chapter row takes about 92 bytes and the revision row 94, so a 20-page chapter takes about 4,570 bytes. 6 MiB then holds about 1,370 such chapters. Longer entry names, reading progress and history lower that number.
+
+Both figures are calculated upper bounds, not measurements. Copies of a larger library are refused as too large until a library with many pages is measured.
+
+These limits stay unmeasured on Windows, Linux and other file systems. They also stay unmeasured for libraries with many pages, many editions, long text or many page revisions.
 
 ## Repeat the trial
 

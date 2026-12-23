@@ -159,6 +159,7 @@ class RenkanProcessTest {
             assertEquals(CopyResult.Interrupted, restart.reconcile())
             val published = point == "published" || point == "checked"
             assertEquals(if (published) NEXT else 0L, restart.lastSuccess())
+            assertEquals(if (published) 2 * NEXT else NEXT, restart.status()!!.nextDue, point)
             val expected = if (published) listOf(2L, 1L) else listOf(1L)
             assertEquals(expected, restart.discover().scheduled.getValue(id).map { it.header.run!!.number })
             assertContentEquals(bytes, Files.readAllBytes(first))
@@ -189,6 +190,7 @@ class RenkanProcessTest {
             }
             assertEquals(CopyResult.Interrupted, writer.reconcile(key))
             assertEquals(if (point == "damaged") 0L else NEXT, writer.lastSuccess())
+            assertEquals(if (point == "damaged") NEXT else 2 * NEXT, writer.status()!!.nextDue, point)
             assertEquals(emptyList(), staging(folder), point)
             assertEquals(CopyResult.Saved, writer.due(2 * NEXT, protection) { listOf(seriesRow) })
             assertEquals(3L, writer.discover(key).scheduled.getValue(id).first().header.run!!.number)
@@ -273,6 +275,7 @@ class RenkanProcessTest {
         assertEquals(CopyResult.Failed, restart.reconcile())
         assertEquals(0L, Files.list(folder).use { it.count() })
         assertEquals(null, restart.lastSuccess())
+        assertEquals(0L, restart.status()!!.nextDue)
     }
 
     @Test
@@ -456,6 +459,7 @@ class RenkanProcessTest {
             assertEquals(expected, failing.due(NEXT, CopyProtection.Plain) { listOf(seriesRow) }, fault)
             assertEquals(expected, writer.reconcile())
             assertEquals(0L, writer.lastSuccess())
+            assertEquals(NEXT, writer.status()!!.nextDue, fault)
             assertContentEquals(bytes, Files.readAllBytes(first))
             assertEquals(first, writer.discover().scheduled.getValue(id).single().path)
         }

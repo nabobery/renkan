@@ -1,5 +1,6 @@
 package app.renkan.desktop
 
+import app.renkan.backup.BackupFolderPicker
 import app.renkan.backup.FileNameDialog
 import app.renkan.backup.desktopBackupPicker
 import app.renkan.library.access.ChapterPicker
@@ -27,9 +28,12 @@ class DesktopChapterPicker : ChapterPicker {
     /** Every name can be chosen, because the content decides whether a file is a backup. */
     val backups = desktopBackupPicker(::BackupDialog)
 
+    /** The folder scheduled copies go to or are recovered from. */
+    val backupFolders = BackupFolderPicker { choose { chooseFolder("Choose a backup folder") } }
+
     override suspend fun pickArchive(): LocalDocument? = describe(choose(::chooseArchive))
 
-    override suspend fun pickFolder(): LocalDocument? = describe(choose(::chooseFolder))
+    override suspend fun pickFolder(): LocalDocument? = describe(choose { chooseFolder("Choose a folder") })
 
     private suspend fun choose(dialog: () -> Path?): Path? = withContext(Dispatchers.IO) {
         var path: Path? = null
@@ -59,17 +63,17 @@ class DesktopChapterPicker : ChapterPicker {
         return dialog.files.firstOrNull()?.toPath()
     }
 
-    private fun chooseFolder(): Path? {
+    private fun chooseFolder(title: String): Path? {
         if (!isMac) {
             val chooser = JFileChooser().apply {
-                dialogTitle = "Choose a folder"
+                dialogTitle = title
                 fileSelectionMode = JFileChooser.DIRECTORIES_ONLY
             }
             return if (chooser.showOpenDialog(owner) == JFileChooser.APPROVE_OPTION) chooser.selectedFile?.toPath() else null
         }
         System.setProperty(FOLDER_DIALOG, "true")
         try {
-            val dialog = FileDialog(owner, "Choose a folder", FileDialog.LOAD)
+            val dialog = FileDialog(owner, title, FileDialog.LOAD)
             dialog.isVisible = true
             return dialog.files.firstOrNull()?.toPath()
         } finally {

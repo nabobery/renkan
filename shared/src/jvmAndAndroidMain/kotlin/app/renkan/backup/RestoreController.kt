@@ -54,7 +54,8 @@ internal class RestoreController(
     private val limits = shares.preview
     private val target = RestoreTarget(Paths.get(library.databasePath), directory)
     private val staging = ArchiveStaging(directory, limits.backup.maxCompressedBytes)
-    private val previewMemory = ResourceBudget(maxOf(shares.previewBytes, 1))
+    /** What a preview and a fresh restore reserve, and what other work on the same heap shares with them. */
+    internal val previewMemory = ResourceBudget(maxOf(shares.previewBytes, 1))
     private val mergeMemory = ResourceBudget(maxOf(shares.mergeBytes, 1))
     private val lock = Any()
     private var ended = false

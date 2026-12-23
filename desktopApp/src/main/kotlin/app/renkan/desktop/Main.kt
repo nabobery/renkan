@@ -14,6 +14,7 @@ import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import app.renkan.backup.DesktopRestores
+import app.renkan.backup.DesktopScheduledBackups
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.NoGrants
@@ -26,6 +27,8 @@ import app.renkan.ui.RenkanApp
 import app.renkan.ui.RenkanLogo
 import java.awt.Desktop
 import java.awt.Dimension
+import java.awt.event.WindowAdapter
+import java.awt.event.WindowEvent
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlinx.coroutines.CoroutineScope
@@ -53,6 +56,7 @@ fun main() {
     val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Desktop.run { inputBytes + tileBytes } - OTHER_HEAP_BYTES
     backups = DesktopRestores(library, data.resolve("backups"), available, scope)
     val backupWindow = backups.openWindow(picker.backups)
+    val schedule = DesktopScheduledBackups(library, data, backups, scope, picker.backupFolders)
     application {
         val interfaceScope = rememberCoroutineScope()
         var quitting by remember { mutableStateOf(false) }
@@ -61,6 +65,7 @@ fun main() {
             if (!quitting) {
                 quitting = true
                 interfaceScope.launch {
+                    schedule.close()
                     backups.end()
                     library.closeInBackground().join()
                     exitApplication()
@@ -84,8 +89,12 @@ fun main() {
             LaunchedEffect(window) {
                 window.minimumSize = Dimension(360, 480)
                 picker.owner = window
+                // Coming to the front makes one catch-up copy, however many days were missed while the computer slept.
+                window.addWindowFocusListener(object : WindowAdapter() {
+                    override fun windowGainedFocus(e: WindowEvent) = schedule.foreground()
+                })
             }
-            RenkanApp(library, backups = backupWindow)
+            RenkanApp(library, backups = backupWindow, schedule = schedule)
         }
     }
 }

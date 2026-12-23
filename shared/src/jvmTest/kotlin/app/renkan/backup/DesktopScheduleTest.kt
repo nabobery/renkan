@@ -12,6 +12,9 @@ import app.renkan.reader.ResourceBudget
 import java.io.ByteArrayOutputStream
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -183,7 +186,8 @@ class DesktopScheduleTest {
         val folder = Files.createDirectory(Path.of("$path-folder"))
         val memory = ResourceBudget(1024)
         var reads = 0
-        val schedule = DesktopSchedule(state, folder, memory, capacity, { 0L }, space = {
+        var now = 0L
+        val schedule = DesktopSchedule(state, folder, memory, capacity, { now }, space = {
             assertEquals(1024, memory.inUse)
             if (++reads == 2) 0L else Long.MAX_VALUE
         })
@@ -196,6 +200,7 @@ class DesktopScheduleTest {
             assertEquals(CopyResult.Full, schedule.onForeground(db))
             assertEquals(0, Files.list(folder).use { it.count() })
             assertEquals(0L, memory.inUse)
+            now = FAILED_COPY_RETRY_MILLIS
             assertEquals(CopyResult.Saved, schedule.onForeground(db))
         }
         val file = schedule.discover().scheduled.getValue(id).single()
@@ -206,6 +211,81 @@ class DesktopScheduleTest {
             assertNull(db.read { it.series().firstOrNull() })
             assertEquals(0, memory.inUse)
             assertEquals(RecoveryResult.Applied, schedule.recover(db, Path.of(target), file, "one"))
+        }
+    }
+
+    @Test
+    fun aFailedCopyWaitsBeforeReadingTheLibraryAgainAndKeepsItsDueTime() = libraryTest { path ->
+        val retry = 3_600_000L
+        withLibrary(path) { db ->
+            db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(), ImportFixture.at) }
+            val rows = db.backupSnapshot(limits.snapshot).size
+            for (failure in listOf(CopyResult.Full, CopyResult.CapacityUnavailable, CopyResult.TooLarge)) {
+                val folder = Files.createDirectory(Path.of("$path-$failure-folder"))
+                var now = day
+                var checks = 0
+                var free = when (failure) {
+                    CopyResult.Full -> 0L
+                    CopyResult.CapacityUnavailable -> null
+                    else -> Long.MAX_VALUE
+                }
+                val limited = CopyCapacity(limits.copy(snapshot = SnapshotLimits(rows - 1, 50_000)), 1024, 200_000, 10)
+                val schedule = DesktopSchedule(
+                    Path.of("$path-$failure-state"), folder, ResourceBudget(1024), if (failure == CopyResult.TooLarge) limited else capacity, { now },
+                    space = {
+                        checks++
+                        free
+                    },
+                    retryAfter = retry,
+                )
+                schedule.confirm(DailyOptions(2), day, true)
+                assertEquals(failure, schedule.onForeground(db))
+                assertEquals(1, checks)
+                for (later in listOf(day + 1, day + 60_000, day + retry - 1)) {
+                    now = later
+                    assertEquals(CopyResult.NotDue, schedule.onForeground(db), "$failure at $later")
+                }
+                assertEquals(1, checks, "$failure")
+                val status = assertNotNull(schedule.status())
+                assertEquals(day, status.nextDue)
+                assertEquals(failure, status.result)
+                now = day + retry
+                free = Long.MAX_VALUE
+                val expected = if (failure == CopyResult.TooLarge) CopyResult.TooLarge else CopyResult.Saved
+                assertEquals(expected, schedule.onForeground(db), "$failure")
+                assertTrue(checks > 1, "$failure")
+                assertEquals(if (failure == CopyResult.TooLarge) 0 else 1, Files.list(folder).use { it.count() })
+            }
+        }
+    }
+
+    @Test
+    fun aWriteThatFailsAfterTheSpaceCheckKeepsItsDueTimeUntilACopyIsSaved() = libraryTest { path ->
+        val retry = 3_600_000L
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val aside = Path.of("$path-aside")
+        var now = day
+        var checks = 0
+        val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { now }, space = {
+            if (++checks == 2) Files.move(folder, aside)
+            Long.MAX_VALUE
+        }, retryAfter = retry)
+        val id = schedule.confirm(DailyOptions(2), day, true)
+        withLibrary(path) { db ->
+            val before = assertNotNull(schedule.status())
+            assertEquals(CopyResult.LostAccess, schedule.onForeground(db))
+            assertEquals(2, checks)
+            Files.move(aside, folder)
+            assertEquals(before.copy(result = CopyResult.LostAccess), schedule.status())
+            now = day + retry - 1
+            assertEquals(CopyResult.NotDue, schedule.onForeground(db))
+            now = day + retry
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+            val saved = assertNotNull(schedule.status())
+            assertEquals(2 * day, saved.nextDue)
+            assertEquals(day + retry, saved.lastSuccess)
+            assertEquals(listOf(2L), schedule.discover().scheduled.getValue(id).map { it.header.run!!.number })
         }
     }
 
@@ -338,6 +418,37 @@ class DesktopScheduleTest {
         assertFailsWith<IllegalArgumentException> { writer.enable(0L, DailyOptions(2, encrypted = true), null) }
         assertFailsWith<IllegalArgumentException> { writer.enable(0L, DailyOptions(2), "unexpected") }
         assertNull(writer.status())
+    }
+
+    @Test
+    fun aRunWaitingBehindTheTimerIsShownAfterTheTimersResult() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val checks = AtomicInteger()
+        val checking = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { 0L }, space = {
+            if (checks.getAndIncrement() == 0) {
+                checking.complete(Unit)
+                check(release.await(10, TimeUnit.SECONDS))
+                0L
+            } else Long.MAX_VALUE
+        }, retryAfter = 0)
+        schedule.confirm(DailyOptions(2), 0, true)
+        val shown = mutableListOf<CopyResult>()
+        withLibrary(path) { db ->
+            withTimeout(10_000) {
+                val timer = launch { schedule.runWhileOpen(db) { shown.add(it) } }
+                checking.await()
+                val focus = launch(start = CoroutineStart.UNDISPATCHED) { schedule.onForeground(db) { shown.add(it) } }
+                release.countDown()
+                focus.join()
+                assertEquals(listOf(CopyResult.Full, CopyResult.Saved), shown)
+                assertEquals(schedule.status()!!.result, shown.last())
+                schedule.close()
+                timer.join()
+            }
+        }
     }
 
     @Test

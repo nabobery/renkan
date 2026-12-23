@@ -1,0 +1,163 @@
+package app.renkan.ui
+
+import androidx.compose.ui.semantics.SemanticsProperties
+import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithTag
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.v2.runComposeUiTest
+import app.renkan.backup.CopyFileProblem
+import app.renkan.backup.CopyOutcome
+import app.renkan.backup.DailySchedule
+import app.renkan.backup.FoundCopy
+import app.renkan.backup.Moment
+import app.renkan.backup.RecoveryProblem
+import app.renkan.backup.RecoveryState
+import app.renkan.backup.ScheduleCopies
+import app.renkan.backup.ScheduleProblem
+import app.renkan.backup.ScheduleState
+import app.renkan.backup.ScheduledBackups
+import app.renkan.backup.UNENCRYPTED_COPY_WARNING
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlinx.coroutines.flow.MutableStateFlow
+
+@OptIn(ExperimentalTestApi::class)
+class ScheduledBackupsScreenTest {
+    private class FakeSchedule(initial: ScheduleState) : ScheduledBackups {
+        override val state = MutableStateFlow(initial)
+        override val rowLimit = 50_000
+        val calls = mutableListOf<String>()
+        override fun chooseFolder() { calls += "chooseFolder" }
+        override fun turnOn(kept: Int, notes: Boolean, searches: Boolean, acknowledged: Boolean) {
+            calls += "turnOn $kept $notes $searches $acknowledged"
+        }
+        override fun keep(kept: Int) { calls += "keep $kept" }
+        override fun turnOff() { calls += "turnOff" }
+        override fun foreground() { calls += "foreground" }
+        override fun findCopies() { calls += "findCopies" }
+        override fun recover(copy: FoundCopy) { calls += "recover ${copy.run}" }
+        override fun dismissRecovery() { calls += "dismissRecovery" }
+    }
+
+    private val folder = "/private/backups/folder"
+    private val running = DailySchedule(7, notes = false, searches = false, Moment(2, "tomorrow"), Moment(1, "today"), CopyOutcome.Saved, unfinished = false)
+
+    @Test
+    fun theWarningBlocksTheFirstScheduleUntilAcknowledged() = runComposeUiTest {
+        val schedule = FakeSchedule(ScheduleState(loaded = true))
+        setContent { RenkanApp(darkTheme = false, schedule = schedule) }
+        onNodeWithText("Backups").performClick()
+        onNodeWithText(UNENCRYPTED_COPY_WARNING).performScrollTo().assertExists()
+        onNodeWithText("A copy holds a library of up to 50,000 chapters and pages together. A larger library is refused before anything is written.")
+            .performScrollTo().assertExists()
+        val turnOn = onNodeWithText("Back up daily")
+        turnOn.performScrollTo().assertIsNotEnabled()
+        schedule.state.value = ScheduleState(loaded = true, folder = folder)
+        waitForIdle()
+        turnOn.assertIsNotEnabled()
+        onNodeWithText("I understand").performScrollTo().performClick()
+        turnOn.performScrollTo().assertIsEnabled().performClick()
+        assertEquals(listOf("turnOn 7 false false true"), schedule.calls)
+        onNodeWithContentDescription("Back to library").performClick()
+        onNodeWithText("Backups").assertExists()
+    }
+
+    @Test
+    fun aKeptCountOutsideTheRangeCannotBeChosen() = runComposeUiTest {
+        val schedule = FakeSchedule(ScheduleState(loaded = true, folder = folder))
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
+        onNodeWithText("I understand").performScrollTo().performClick()
+        val field = onNodeWithText("Copies to keep", substring = true)
+        val turnOn = onNodeWithText("Back up daily")
+        for (count in listOf("1", "0", "31")) {
+            field.performScrollTo().performTextReplacement(count)
+            turnOn.performScrollTo().assertIsNotEnabled()
+        }
+        field.performTextReplacement("2")
+        turnOn.performScrollTo().assertIsEnabled().performClick()
+        assertEquals(listOf("turnOn 2 false false true"), schedule.calls)
+    }
+
+    @Test
+    fun theOnlyChoicesAreNotesSearchesAndTheAcknowledgement() = runComposeUiTest {
+        val schedule = FakeSchedule(ScheduleState(loaded = true, folder = folder))
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
+        val toggles = onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.ToggleableState)).fetchSemanticsNodes()
+        val labels = toggles.map { node -> node.config.getOrNull(SemanticsProperties.Text)?.joinToString() ?: node.children.joinToString { it.config.getOrNull(SemanticsProperties.Text)?.joinToString().orEmpty() } }
+        assertEquals(listOf("Include notes", "Include saved searches", "I understand"), labels)
+        onNodeWithText("Include notes").performScrollTo().performClick()
+        onNodeWithText("I understand").performScrollTo().performClick()
+        onNodeWithText("Back up daily").performScrollTo().performClick()
+        assertEquals(listOf("turnOn 7 true false true"), schedule.calls)
+    }
+
+    @Test
+    fun aFailureAfterASuccessShowsBothWithoutThePath() = runComposeUiTest {
+        val schedule = FakeSchedule(ScheduleState(loaded = true, folder = folder, schedule = running.copy(latest = CopyOutcome.LostAccess)))
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
+        onNodeWithText("Folder: $folder").assertExists()
+        onNodeWithText("Last saved today.").assertExists()
+        for (outcome in CopyOutcome.entries) {
+            schedule.state.value = schedule.state.value.copy(schedule = running.copy(latest = outcome))
+            waitForIdle()
+            val shown = onNodeWithTag(LATEST_COPY_TAG).fetchSemanticsNode().config[SemanticsProperties.Text].joinToString()
+            assertEquals(outcome.text(), shown)
+            assertFalse(folder in shown || "/" in shown || "backups" in shown, shown)
+        }
+        assertFalse("saved" in CopyOutcome.CleanupIncomplete.text().lowercase(), "A failed attempt can end with cleanup left to do.")
+        onNodeWithText("Setting up again starts a separate schedule, which never deletes the earlier schedule's copies.").performScrollTo().assertExists()
+        onNodeWithText("Change number to keep").performScrollTo().assertIsNotEnabled()
+        onNodeWithText("Copies to keep", substring = true).performScrollTo().performTextReplacement("1")
+        onNodeWithText("Change number to keep").assertIsNotEnabled()
+        onNodeWithText("Copies to keep", substring = true).performTextReplacement("9")
+        onNodeWithText("Change number to keep").assertIsEnabled().performClick()
+        onNodeWithText("Turn off").performScrollTo().performClick()
+        assertEquals(listOf("keep 9", "turnOff"), schedule.calls)
+    }
+
+    @Test
+    fun recoveryNamesTheFallbackAndTheUnusableFilesAndRefusesInFixedWords() = runComposeUiTest {
+        val newest = ScheduleCopies(FoundCopy("s", 4, Moment(4, "Monday")), FoundCopy("s", 3, Moment(3, "Sunday")))
+        val other = ScheduleCopies(FoundCopy("t", 9, Moment(2, "Saturday")), fallback = null)
+        val schedule = FakeSchedule(
+            ScheduleState(loaded = true, recovery = RecoveryState.Found(listOf(newest, other), mapOf(CopyFileProblem.Damaged to 1))),
+        )
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
+        onNodeWithText("The newest intact copy is from Monday, run 4.").performScrollTo().assertExists()
+        onNodeWithText("If it can't be used, the next intact copy is from Sunday, run 3.").assertExists()
+        onNodeWithText("Another schedule's newest intact copy is from Saturday, run 9.").performScrollTo().assertExists()
+        onNodeWithText("No other intact copy of that schedule is there to fall back on.").assertExists()
+        onNodeWithText("1 file in this folder can't be used: 1 damaged or incomplete.").performScrollTo().assertExists()
+        onNodeWithText("Files that can't be used may include copies newer than the ones offered.").performScrollTo().assertExists()
+        onNodeWithText("Recover the copy from Saturday").performScrollTo().performClick()
+        onNodeWithText("Recover the earlier copy from Saturday").assertDoesNotExist()
+        onNodeWithText("Recover the copy from Monday").performScrollTo().performClick()
+        onNodeWithText("Recover the earlier copy from Sunday").performScrollTo().performClick()
+        onNodeWithText("Dismiss").performScrollTo().performClick()
+        assertEquals(listOf("recover 9", "recover 4", "recover 3", "dismissRecovery"), schedule.calls)
+        schedule.state.value = ScheduleState(loaded = true, recovery = RecoveryState.Refused(RecoveryProblem.LibraryNotEmpty))
+        waitForIdle()
+        val shown = onNodeWithTag(RECOVERY_STATUS_TAG).fetchSemanticsNode().config[SemanticsProperties.Text].joinToString()
+        assertEquals("The library isn't empty. Renkan recovers only into an empty library and never merges a copy.", shown)
+        onNodeWithText("Recover the copy from Monday").assertDoesNotExist()
+    }
+
+    @Test
+    fun anUnreadableScheduleOffersOnlyTurningItOff() = runComposeUiTest {
+        val schedule = FakeSchedule(ScheduleState(loaded = true, folder = folder, scheduled = true, problem = ScheduleProblem.SettingsFailed))
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
+        onNodeWithText("The schedule's settings could not be read or saved.").assertExists()
+        onNodeWithText("Back up daily").assertDoesNotExist()
+        onNodeWithText("Turn off").performScrollTo().performClick()
+        assertEquals(listOf("turnOff"), schedule.calls)
+    }
+}

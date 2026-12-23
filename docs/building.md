@@ -134,6 +134,19 @@ On the desktop, a fresh restore puts the selected records into an empty library.
 
 Backups contain no pages. If your test library already has an imported title without a source, open **More actions** for a chapter without pages. Choose **Link a file…** for a CBZ or ZIP archive or **Link a folder…** for a folder of page images. Pick a file or folder that no other chapter uses. Each choice links one chapter. Restore a removed title before linking it. Linking leaves membership and reading progress unchanged.
 
+### Scheduled backups
+
+On the desktop, **Backups** at the top of the library sets up a daily copy of your library to a folder you choose. Android and iOS don't offer it yet.
+
+- Choose a folder, how many copies to keep, from 2 to 30, and whether to include notes and saved searches. Both start unchecked. Copies aren't encrypted, and Renkan asks you to confirm a warning that says so before it sets up the schedule.
+- While Renkan is open, it makes a copy once a day and reads it back before counting it. After missed days, starting Renkan or bringing its window to the front makes one copy. A copy that fails is tried again an hour later, or when Renkan starts again.
+- The screen shows the folder, when the next copy is due, the last copy that was saved and how the latest one ended. A failed copy leaves earlier copies alone. The reasons never name files or folders.
+- Renkan deletes only older copies of this schedule beyond the number kept, and only after checking that they are its own and unchanged.
+- **Turn off** stops the schedule and leaves every copy in the folder. If a copy left unfinished can't be checked yet, the schedule stays on and Renkan asks you to try again later. To use another folder, turn the schedule off and set it up again. Setting up again starts a separate schedule, which never deletes the earlier schedule's copies.
+- Under **Recover a library**, choose a folder of copies. Renkan checks every copy and offers the newest intact one and the next one to fall back on. It counts the files it can't use, by reason, and says they may include newer copies. It recovers only into an empty library and never merges a copy.
+- A copy holds a library of up to 50,000 chapters and pages together, and at most 6 MiB. A library with more is refused as too large before anything is written. The [capacity measurements](capacity/scheduled-copies.md#desktop-limits-in-use) explain the limits.
+- Copies hold no chapter files. A recovered library has your titles and reading but no access to files or sources.
+
 ### Reading
 
 Choose a chapter in the library to read it. Pages appear in one column, scaled to the window's width, until you choose another layout. Drag, use the mouse wheel, or press Page Up, Page Down, Space or the arrow keys to move through the column. The back arrow, Escape or the Android Back gesture returns to the library.
