@@ -8,7 +8,7 @@ The figures cover one generated library shape on one machine. They are unmeasure
 
 Each trial ran in a fresh JVM with `-Xmx1g` on Windows 11 (build 26300, NTFS on a local SSD) with Temurin 21.0.13.1+2. The machine was building other projects at the same time, so times are slower and noisier than on an idle machine. One process ran at each size.
 
-[NativeCopyCapacityTest](../../shared/src/jvmTest/kotlin/app/renkan/capacity/NativeCopyCapacityTest.kt) generated a library with [PageHeavyLibrary](../../shared/src/jvmTest/kotlin/app/renkan/library/storage/PageHeavyLibrary.kt). Each chapter had two page revisions of 20 pages, reading progress, a completion, history and a bookmark, with 50 chapters to a series. Titles, page entry names and other text were 200 characters long. A separate three-page CBZ stayed open in the desktop reader, and the trial waited for rendered tiles before it measured anything. The copy folder already held two earlier copies of the same schedule, which kept two.
+[NativeCopyCapacityTest](../../shared/src/jvmTest/kotlin/app/renkan/capacity/NativeCopyCapacityTest.kt) generated a library with [PageHeavyLibrary](../../shared/src/jvmTest/kotlin/app/renkan/library/storage/PageHeavyLibrary.kt). Each chapter had two page revisions of 20 pages, reading progress, a completion, history and a bookmark, with 50 chapters to a series. Series titles and edition names were 200 characters long, and page entry names about 31, such as `Volume 01/Chapter 00123/004.jpg`. A separate three-page CBZ stayed open in the desktop reader, and the trial waited for rendered tiles before it measured anything. The copy folder already held two earlier copies of the same schedule, which kept two.
 
 In order, the trial then
 
@@ -41,7 +41,7 @@ A separate run at 1,015,080 rows timed the single read alone, the read with chec
 | 1,015,080 | 230.1 | 460.2 | 352.2 | 13.05 to 13.17 | 446 |
 | 2,030,160 | 460.4 | 920.8 | 704.2 | 19.77 to 19.93 | 783 |
 
-Copy and database sizes were read after recovery. The live heap is the whole process's Java heap after a full collection, from the start with the chapter open to the end of the last phase. It grows with the library only through SQLite's page cache and the reader's own state, not with the copy. The highest sampled heap includes garbage that the collector had not yet reclaimed. It was highest during the scheduled write. To bound what a copy needs, [LargeCopyHeapTest](../../shared/src/jvmTest/kotlin/app/renkan/backup/LargeCopyHeapTest.kt)'s child process also ran the 1,015,080-row library alone in a 256 MiB JVM. It copied, read back, recovered and counted every row in 70 s.
+Copy and database sizes were read after recovery. The live heap is the whole process's Java heap after a full collection, from the start with the chapter open to the end of the last phase. It grows with the library through the app's own state, such as the library listing, not with the copy. The highest sampled heap includes garbage that the collector had not yet reclaimed. It was highest during the scheduled write. To bound what a copy needs, [LargeCopyHeapTest](../../shared/src/jvmTest/kotlin/app/renkan/backup/LargeCopyHeapTest.kt)'s child process also ran the 1,015,080-row library alone in a 256 MiB JVM. It copied, read back, recovered and counted every row in 70 s.
 
 ## What a copy holds in memory
 
@@ -49,14 +49,14 @@ The snapshot streams each row out of the single read. It encodes the row, checks
 
 Two things still grow with the library.
 
-- Checking keeps each row's identity and the position of the row it names, as two numbers for a lowercase UUID, until the copy ends. That takes tens of bytes for each row, bounded by the row limit. A library at the limit fits within the copy's heap reservation.
+- Checking keeps each row's identity and the position of the row it names, as two numbers for a lowercase UUID, until the copy ends. Category and saved-search names are kept only as 128-bit fingerprints. That takes up to about a hundred bytes for each page, bounded by the row limit. A library at the limit fits within the copy's heap reservation.
 - The single read lasts as long as reading, checking and staging every row, and saves wait that long. A library at the row limit holds saves for about 6 s on this machine.
 
 An encrypted copy is still encrypted in memory. The desktop never encrypts, and Android, which can, keeps its own smaller limits.
 
 ## Desktop limits in use
 
-The desktop app runs with a 1 GiB heap (`-Xmx1g` in [desktopApp/build.gradle.kts](../../desktopApp/build.gradle.kts)). `DESKTOP_COPY_CAPACITY` in [DesktopScheduledBackups.kt](../../shared/src/jvmMain/kotlin/app/renkan/backup/DesktopScheduledBackups.kt) holds these limits. [DesktopCopyLimitsTest](../../shared/src/jvmTest/kotlin/app/renkan/backup/DesktopCopyLimitsTest.kt) refuses a library one row beyond the row limit and a copy one byte beyond the byte limit, and checks that nothing reached the folder or stayed in staging.
+The desktop app runs with a 1 GiB heap (`-Xmx1g` in [desktopApp/build.gradle.kts](../../desktopApp/build.gradle.kts)). `DESKTOP_COPY_CAPACITY` in [DesktopScheduledBackups.kt](../../shared/src/jvmMain/kotlin/app/renkan/backup/DesktopScheduledBackups.kt) holds these limits. [DesktopCopyLimitsTest](../../shared/src/jvmTest/kotlin/app/renkan/backup/DesktopCopyLimitsTest.kt) refuses a library one row beyond the row limit and checks that nothing reached the folder or stayed in staging. It also checks that the encoder admits a copy of exactly the byte limit and refuses one a byte longer.
 
 | Limit | Value | Basis |
 | --- | ---: | --- |
@@ -64,12 +64,12 @@ The desktop app runs with a 1 GiB heap (`-Xmx1g` in [desktopApp/build.gradle.kts
 | Bytes in a copy | 256 MiB | The 1,015,080-row copy held 230.1 MB (219 MiB), and a 460.4 MB copy also verified. Text is limited to the same 256 MiB. |
 | Bytes in one record | 64 KiB | Unchanged. The trial's longest text was 200 characters. |
 | Heap reserved for a copy, a scan or a recovery | 256 MiB | Unchanged. A copy at the row limit leaves the live heap where it was, and the copy, read-back and recovery completed in a 256 MiB JVM. |
-| Free space on the folder's disk before writing | Twice the staged copy plus encryption overhead | Sized from the staged snapshot, for the staging name and the published copy. Checked after the snapshot and again while writing. Before the snapshot, the folder must have some free space. |
+| Free space on the folder's disk before writing | Twice the staged copy plus encryption overhead | Sized from the staged snapshot, for the staging name and the published copy, and checked once after the snapshot, before writing. Before the snapshot, the folder and the app's data must each have some free space. |
 | Free space in the app's data before recovery | The chosen file's size | For the private copy. |
 | Free space on the library's disk before recovery | 512 MiB | The database recovered from 1,015,080 rows held 352.2 MB (336 MiB). A 256 MiB copy grows to about 1.5 times its size as a database. |
 | Files checked in one folder scan | 100 | Unchanged. A schedule keeps 2 to 30 copies, which leaves room for copies of other schedules. |
 
-The row limit counts every page. A local chapter of 20 pages with one revision takes 22 rows: the chapter, its revision and one row for each page. Reading progress, a completion, history and a bookmark add up to four more. One million rows then hold at least 38,000 such chapters, or about 22,000 with two revisions of every chapter. The byte count follows the [format](../backups/format-v1.md) and `payloadSize` in [RenkanFormat.kt](../../shared/src/commonMain/kotlin/app/renkan/backup/RenkanFormat.kt). With a 7-byte entry name such as `001.jpg`, a page takes 219 bytes, the chapter row about 92 and the revision row 94, so a 20-page chapter takes about 4,570 bytes and 256 MiB holds about 58,000 of them. The row limit is reached first unless text is long.
+The row limit counts every page. A local chapter of 20 pages with one revision takes 22 rows: the chapter, its revision and one row for each page. Reading progress, a completion, history and a bookmark add up to four more. One million rows then hold about 35,000 to 38,000 such chapters, depending on how many share a series, or about 21,000 with two revisions of every chapter. The byte count follows the [format](../backups/format-v1.md) and `payloadSize` in [RenkanFormat.kt](../../shared/src/commonMain/kotlin/app/renkan/backup/RenkanFormat.kt). With a 7-byte entry name such as `001.jpg`, a page takes 219 bytes, the chapter row about 92 and the revision row 94, so a 20-page chapter takes about 4,570 bytes and 256 MiB holds about 58,000 of them. The row limit is reached first unless text is long.
 
 The snapshot also needs room in the app's data for the staged file, which is as large as the copy. A disk that fills while staging ends the run before anything reaches the folder, and the staged file is deleted.
 

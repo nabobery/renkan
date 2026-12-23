@@ -217,7 +217,7 @@ class DesktopScheduleTest {
         var now = 0L
         val schedule = DesktopSchedule(state, folder, memory, capacity, { now }, space = {
             assertEquals(1024, memory.inUse)
-            if (++reads == 2) 0L else Long.MAX_VALUE
+            if (++reads == 3) 0L else Long.MAX_VALUE
         })
         val id = schedule.confirm(DailyOptions(2), 0, true)
         withLibrary(path) { db ->
@@ -236,6 +236,7 @@ class DesktopScheduleTest {
         withLibrary(target) { db ->
             reads = 0
             assertFailsWith<CopyRefused> { schedule.recover(db, Path.of(target), file, "one") }
+            assertEquals(0L, Files.list(state.resolve("staging")).use { it.count() })
             assertNull(db.read { it.series().firstOrNull() })
             assertEquals(0, memory.inUse)
             assertEquals(RecoveryResult.Applied, schedule.recover(db, Path.of(target), file, "one"))
@@ -268,12 +269,13 @@ class DesktopScheduleTest {
                 )
                 schedule.confirm(DailyOptions(2), day, true)
                 assertEquals(failure, schedule.onForeground(db))
-                assertEquals(1, checks)
+                val first = if (failure == CopyResult.TooLarge) 2 else 1
+                assertEquals(first, checks)
                 for (later in listOf(day + 1, day + 60_000, day + retry - 1)) {
                     now = later
                     assertEquals(CopyResult.NotDue, schedule.onForeground(db), "$failure at $later")
                 }
-                assertEquals(1, checks, "$failure")
+                assertEquals(first, checks, "$failure")
                 val status = assertNotNull(schedule.status())
                 assertEquals(day, status.nextDue)
                 assertEquals(failure, status.result)
@@ -296,14 +298,14 @@ class DesktopScheduleTest {
         var now = day
         var checks = 0
         val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { now }, space = {
-            if (++checks == 2) Files.move(folder, aside)
+            if (++checks == 3) Files.move(folder, aside)
             Long.MAX_VALUE
         }, retryAfter = retry)
         val id = schedule.confirm(DailyOptions(2), day, true)
         withLibrary(path) { db ->
             val before = assertNotNull(schedule.status())
             assertEquals(CopyResult.LostAccess, schedule.onForeground(db))
-            assertEquals(2, checks)
+            assertEquals(3, checks)
             Files.move(aside, folder)
             assertEquals(before.copy(result = CopyResult.LostAccess), schedule.status())
             now = day + retry - 1
@@ -576,7 +578,11 @@ class DesktopScheduleTest {
             assertFalse(assertNotNull(schedule.status()).unfinished)
             Files.createDirectories(staging)
             Files.write(staging.resolve("snapshot-left.part"), byteArrayOf(1))
+            Files.write(staging.resolve("recovery-${Long.MAX_VALUE}-left.part"), byteArrayOf(1))
+            val live = StagedSnapshot.privateFile(staging, StagedSnapshot.RECOVERY)
             assertEquals(CopyResult.Saved, schedule.onForeground(database))
+            assertEquals(listOf(live.fileName), Files.list(staging).use { it.map(Path::getFileName).toList() })
+            StagedSnapshot.deletePrivate(live)
             assertEquals(0L, files(staging))
         } finally {
             database.close()

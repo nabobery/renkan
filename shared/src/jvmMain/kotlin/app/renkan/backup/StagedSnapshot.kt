@@ -2,8 +2,8 @@ package app.renkan.backup
 
 import app.renkan.library.storage.BackupSelection
 import app.renkan.library.storage.LibraryDatabase
+import java.io.IOException
 import java.nio.file.Files
-import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
 
@@ -63,24 +63,28 @@ internal class StagedSnapshot private constructor(
         private val process = ProcessHandle.current().pid()
 
         /**
-         * A new private file in [directory], named for this process. Files with the same [prefix] that a stopped
-         * process left, or that this process no longer uses, are deleted first. Files of a running process stay.
+         * A new private file in [directory], named for this process. Private files that a stopped process left, or that
+         * this process no longer uses, are deleted first, whichever kind they are. Files of a running process stay, and
+         * so does a file that can't be deleted now, such as one another program holds open.
          */
         fun privateFile(directory: Path, prefix: String): Path {
+            require(prefix == SNAPSHOT || prefix == RECOVERY)
             Files.createDirectories(directory)
-            Files.newDirectoryStream(directory, "$prefix*.part").use { files ->
+            Files.newDirectoryStream(directory, "*.part").use { files ->
                 for (path in files) {
-                    val owner = path.fileName.toString().removePrefix(prefix).substringBefore('-').toLongOrNull()
-                    val running = if (owner == process) path.toAbsolutePath() in open else owner != null && ProcessHandle.of(owner).isPresent
+                    val name = path.fileName.toString()
+                    val kind = listOf(SNAPSHOT, RECOVERY).firstOrNull(name::startsWith) ?: continue
+                    val owner = name.removePrefix(kind).substringBefore('-').toLongOrNull()
+                    val running = if (owner == process) key(path) in open else owner != null && ProcessHandle.of(owner).isPresent
                     if (running) continue
                     try {
-                        Files.delete(path)
-                    } catch (_: NoSuchFileException) {
-                        // Already gone.
+                        Files.deleteIfExists(path)
+                    } catch (_: IOException) {
+                        // Tried again before the next snapshot or recovery.
                     }
                 }
             }
-            return Files.createTempFile(directory, "$prefix$process-", ".part").also { open.add(it.toAbsolutePath()) }
+            return Files.createTempFile(directory, "$prefix$process-", ".part").also { open.add(key(it)) }
         }
 
         /** Deletes a file from [privateFile]. */
@@ -88,8 +92,10 @@ internal class StagedSnapshot private constructor(
             try {
                 Files.deleteIfExists(file)
             } finally {
-                open.remove(file.toAbsolutePath())
+                open.remove(key(file))
             }
         }
+
+        private fun key(file: Path) = file.toAbsolutePath().normalize()
     }
 }

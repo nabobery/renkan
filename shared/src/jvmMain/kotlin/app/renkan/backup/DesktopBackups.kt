@@ -117,27 +117,27 @@ internal class DesktopBackups(
         attemptId: String,
         secret: RecoverySecret?,
         at: Instant,
-        checkCapacity: () -> Unit = {},
+        checkCapacity: (staged: Boolean) -> Unit = {},
     ): RecoveryResult {
         val attempt = RecoveryAttempt(attemptId, Sha256(copy.digest))
         database.checkRecovery(attempt)?.let { return it }
-        val staged = withContext(Dispatchers.IO) {
-            Files.createDirectories(staging)
-            checkCapacity()
-            StagedSnapshot.privateFile(staging, StagedSnapshot.RECOVERY)
-        }
+        var staged: Path? = null
         try {
-            withContext(Dispatchers.IO) {
-                destination.stageSelected(copy, files, secret, staged)
-                checkCapacity()
+            val file = withContext(Dispatchers.IO) {
+                Files.createDirectories(staging)
+                checkCapacity(false)
+                StagedSnapshot.privateFile(staging, StagedSnapshot.RECOVERY).also { staged = it }.also { file ->
+                    destination.stageSelected(copy, files, secret, file)
+                    checkCapacity(true)
+                }
             }
             return database.recover(attempt, limits.snapshot, at, ::JavaDecisionHash) { visit ->
                 val digest = MessageDigest.getInstance("SHA-256")
-                val header = DigestInputStream(Files.newInputStream(staged).buffered(1 shl 16), digest).use { files.read(it, secret, visit) }
+                val header = DigestInputStream(Files.newInputStream(file).buffered(1 shl 16), digest).use { files.read(it, secret, visit) }
                 valid(header == copy.header && digest.digest().toHexString() == copy.digest)
             }
         } finally {
-            withContext(NonCancellable + Dispatchers.IO) { StagedSnapshot.deletePrivate(staged) }
+            staged?.let { withContext(NonCancellable + Dispatchers.IO) { StagedSnapshot.deletePrivate(it) } }
         }
     }
 
@@ -450,9 +450,11 @@ internal class DesktopBackups(
         is CopyTooLarge, is SnapshotTooLargeException -> CopyResult.TooLarge
         is InvalidCopy, is UnsupportedCopyVersion, is CopyAuthenticationFailed -> CopyResult.Invalid
         is AccessDeniedException, is SecurityException, is NoSuchFileException -> CopyResult.LostAccess
-        is FileSystemException -> {
-            val full = failure.reason == "No space left on device" || failure.reason == "There is not enough space on the disk." ||
-                runCatching { Files.getFileStore(destination.folder).usableSpace == 0L }.getOrDefault(false)
+        is IOException -> {
+            val reason = (failure as? FileSystemException)?.reason ?: failure.message
+            val full = reason == "No space left on device" || reason == "There is not enough space on the disk" ||
+                reason == "There is not enough space on the disk." ||
+                listOf(destination.folder, staging).any { runCatching { Files.getFileStore(it).usableSpace == 0L }.getOrDefault(false) }
             if (full) CopyResult.Full else CopyResult.Failed
         }
         else -> CopyResult.Failed

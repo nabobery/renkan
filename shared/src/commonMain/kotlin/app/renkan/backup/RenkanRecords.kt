@@ -69,8 +69,9 @@ internal class RowChecker {
     private val receiptCounts = Pairs()
     private val filters = Pairs()
     private val filterSteps = Pairs()
-    private val categoryNames = HashSet<String>()
-    private val searchNames = HashSet<Pair<Any?, Any?>>()
+    private val categoryNames = Pairs()
+    private val searchNames = Pairs()
+    private val nameBits = LongArray(2)
 
     fun add(row: BackupRow) = with(row) {
         validateFields()
@@ -132,7 +133,8 @@ internal class RowChecker {
                 categories.add(text("id"))
                 val name = text("name")
                 valid(name.isNotBlank() && name.trim() == name)
-                valid(categoryNames.add(name.map { if (it in 'A'..'Z') it.lowercaseChar() else it }.joinToString("")))
+                fingerprint(name.map { if (it in 'A'..'Z') it.lowercaseChar() else it }.joinToString(""), nameBits)
+                valid(categoryNames.add(nameBits[0], nameBits[1]))
             }
             Membership -> {
                 val edition = editions.find(get("edition_id"))
@@ -232,7 +234,8 @@ internal class RowChecker {
             Search -> {
                 searches.add(text("id"))
                 valid(text("name").isNotEmpty() && text("name").trim(' ') == get("name"))
-                valid(searchNames.add(get("origin") to get("name")))
+                fingerprint("${number("origin")}:" + text("name"), nameBits)
+                valid(searchNames.add(nameBits[0], nameBits[1]))
             }
             Filter -> {
                 val search = searches.find(get("search_id"))
@@ -317,6 +320,27 @@ private fun uuid(text: String, into: LongArray): Boolean {
     into[0] = high
     into[1] = low
     return true
+}
+
+/**
+ * Reads [text] into two numbers, so that a check for repeated names keeps neither the names nor their length. Two
+ * different names give the same numbers about once in 2^128 pairs, and then the copy is refused rather than changed.
+ */
+private fun fingerprint(text: String, into: LongArray) {
+    var a = -0x61c8864680b583ebL xor text.length.toLong()
+    var b = 0x5851f42d4c957f2dL - text.length
+    for (c in text) {
+        a = mixed((a xor c.code.toLong()) * -0xae502812aa7333L)
+        b = mixed((b + c.code.toLong()) * -0x3b314601e57a13adL)
+    }
+    into[0] = mixed(a)
+    into[1] = mixed(b xor a)
+}
+
+private fun mixed(value: Long): Long {
+    var h = (value xor (value ushr 33)) * -0xae502812aa7333L
+    h = (h xor (h ushr 29)) * -0x3b314601e57a13adL
+    return h xor (h ushr 32)
 }
 
 /** An open-addressing map from two numbers to a nonnegative position. A set stores position 0. */

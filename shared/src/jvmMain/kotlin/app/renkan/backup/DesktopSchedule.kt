@@ -88,6 +88,8 @@ internal class DesktopSchedule(
                         secret()?.takeIf { it.identifier() == schedule.secretId } ?: throw CopyRefused(CopyResult.KeyUnavailable)
                     } else CopyProtection.Plain
                     checkSpace(folder, 1)
+                    withContext(Dispatchers.IO) { Files.createDirectories(writer.staging) }
+                    checkSpace(writer.staging, 1)
                     val context = currentCoroutineContext()
                     StagedSnapshot.take(writer.staging, database, capacity.limits, schedule.selection).use { rows ->
                         if (!owned()) return@reserved CopyResult.NotDue
@@ -136,9 +138,9 @@ internal class DesktopSchedule(
         database.checkRecovery(RecoveryAttempt(attempt, Sha256(choice.digest)))?.let { return@withLock it }
         capacity.reserved(memory) {
             val size = withContext(Dispatchers.IO) { Files.size(choice.path) }
-            writer.recover(database, choice, attempt, secret(), Instant.fromEpochMilliseconds(now())) {
+            writer.recover(database, choice, attempt, secret(), Instant.fromEpochMilliseconds(now())) { staged ->
                 checkSpace(target, capacity.recoveryBytes)
-                checkSpace(writer.staging, size)
+                if (!staged) checkSpace(writer.staging, size)
             }
         }
     }
