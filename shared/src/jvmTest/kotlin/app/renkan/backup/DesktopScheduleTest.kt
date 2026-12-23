@@ -290,6 +290,26 @@ class DesktopScheduleTest {
     }
 
     @Test
+    fun aFullDiskUnderTheAppsDataStopsTheCopyBeforeTheSnapshotAndIsReportedFull() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val staging = state.resolve("staging")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val checked = mutableListOf<Path>()
+        val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { day }, space = { at ->
+            checked.add(at)
+            if (at == staging) 0L else Long.MAX_VALUE
+        })
+        schedule.confirm(DailyOptions(2), day, true)
+        withLibrary(path) { db -> assertEquals(CopyResult.Full, schedule.onForeground(db)) }
+        assertEquals(listOf(folder, staging), checked)
+        assertEquals(0L, Files.list(folder).use { it.count() })
+        assertEquals(0L, Files.list(staging).use { it.count() })
+        val writer = DesktopBackups(state, folder, limits)
+        assertEquals(CopyResult.Full, writer.resultOf(java.io.IOException("There is not enough space on the disk")))
+        assertEquals(CopyResult.Full, writer.resultOf(java.io.IOException("No space left on device")))
+    }
+
+    @Test
     fun aWriteThatFailsAfterTheSpaceCheckKeepsItsDueTimeUntilACopyIsSaved() = libraryTest { path ->
         val retry = 3_600_000L
         val state = Path.of("$path-state")

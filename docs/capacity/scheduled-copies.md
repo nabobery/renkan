@@ -8,7 +8,7 @@ The figures cover one generated library shape on one machine. They are unmeasure
 
 Each trial ran in a fresh JVM with `-Xmx1g` on Windows 11 (build 26300, NTFS on a local SSD) with Temurin 21.0.13.1+2. The machine was building other projects at the same time, so times are slower and noisier than on an idle machine. One process ran at each size.
 
-[NativeCopyCapacityTest](../../shared/src/jvmTest/kotlin/app/renkan/capacity/NativeCopyCapacityTest.kt) generated a library with [PageHeavyLibrary](../../shared/src/jvmTest/kotlin/app/renkan/library/storage/PageHeavyLibrary.kt). Each chapter had two page revisions of 20 pages, reading progress, a completion, history and a bookmark, with 50 chapters to a series. Series titles and edition names were 200 characters long, and page entry names about 31, such as `Volume 01/Chapter 00123/004.jpg`. A separate three-page CBZ stayed open in the desktop reader, and the trial waited for rendered tiles before it measured anything. The copy folder already held two earlier copies of the same schedule, which kept two.
+[NativeCopyCapacityTest](../../shared/src/jvmTest/kotlin/app/renkan/capacity/NativeCopyCapacityTest.kt) generated a library with [PageHeavyLibrary](../../shared/src/jvmTest/kotlin/app/renkan/library/storage/PageHeavyLibrary.kt). Each chapter had two page revisions of 20 pages, reading progress, a completion, history and a bookmark, with 50 chapters to a series. Series titles and edition names held 200 characters of text after a short label, 208 to 213 characters in all, and page entry names about 31, such as `Volume 01/Chapter 00123/004.jpg`. A separate three-page CBZ stayed open in the desktop reader, and the trial waited for rendered tiles before it measured anything. The copy folder already held two earlier copies of the same schedule, which kept two.
 
 In order, the trial then
 
@@ -41,7 +41,7 @@ A separate run at 1,015,080 rows timed the single read alone, the read with chec
 | 1,015,080 | 230.1 | 460.2 | 352.2 | 13.05 to 13.17 | 446 |
 | 2,030,160 | 460.4 | 920.8 | 704.2 | 19.77 to 19.93 | 783 |
 
-Copy and database sizes were read after recovery. The live heap is the whole process's Java heap after a full collection, from the start with the chapter open to the end of the last phase. It grows with the library through the app's own state, such as the library listing, not with the copy. The highest sampled heap includes garbage that the collector had not yet reclaimed. It was highest during the scheduled write. To bound what a copy needs, [LargeCopyHeapTest](../../shared/src/jvmTest/kotlin/app/renkan/backup/LargeCopyHeapTest.kt)'s child process also ran the 1,015,080-row library alone in a 256 MiB JVM. It copied, read back, recovered and counted every row in 70 s.
+Copy and database sizes were read after recovery. The live heap is the whole process's Java heap after a full collection, from the start with the chapter open to the end of recovery. It grows with the library through the app's own state, such as the library listing, not with the copy. The highest sampled heap includes garbage that the collector had not yet reclaimed. It was highest during the scheduled write. To bound what a copy needs, [LargeCopyHeapTest](../../shared/src/jvmTest/kotlin/app/renkan/backup/LargeCopyHeapTest.kt)'s child process also ran the 1,015,080-row library alone in a 256 MiB JVM. It copied, read back, recovered and counted every row in 70 s.
 
 ## What a copy holds in memory
 
@@ -62,7 +62,7 @@ The desktop app runs with a 1 GiB heap (`-Xmx1g` in [desktopApp/build.gradle.kts
 | --- | ---: | --- |
 | Rows in a snapshot | 1,000,000 | Just below the 1,015,080 rows measured. Twice as many rows also copied and recovered, so the limit keeps the wait for saves near 6 s rather than the heap. |
 | Bytes in a copy | 256 MiB | The 1,015,080-row copy held 230.1 MB (219 MiB), and a 460.4 MB copy also verified. Text is limited to the same 256 MiB. |
-| Bytes in one record | 64 KiB | Unchanged. The trial's longest text was 200 characters. |
+| Bytes in one record | 64 KiB | Unchanged. The trial's longest text was 213 characters. |
 | Heap reserved for a copy, a scan or a recovery | 256 MiB | Unchanged. A copy at the row limit leaves the live heap where it was, and the copy, read-back and recovery completed in a 256 MiB JVM. |
 | Free space on the folder's disk before writing | Twice the staged copy plus encryption overhead | Sized from the staged snapshot, for the staging name and the published copy, and checked once after the snapshot, before writing. Before the snapshot, the folder and the app's data must each have some free space. |
 | Free space in the app's data before recovery | The chosen file's size | For the private copy. |

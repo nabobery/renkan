@@ -67,7 +67,7 @@ internal class StagedSnapshot private constructor(
          * this process no longer uses, are deleted first, whichever kind they are. Files of a running process stay, and
          * so does a file that can't be deleted now, such as one another program holds open.
          */
-        fun privateFile(directory: Path, prefix: String): Path {
+        fun privateFile(directory: Path, prefix: String): Path = synchronized(open) {
             require(prefix == SNAPSHOT || prefix == RECOVERY)
             Files.createDirectories(directory)
             Files.newDirectoryStream(directory, "*.part").use { files ->
@@ -84,15 +84,20 @@ internal class StagedSnapshot private constructor(
                     }
                 }
             }
-            return Files.createTempFile(directory, "$prefix$process-", ".part").also { open.add(key(it)) }
+            Files.createTempFile(directory, "$prefix$process-", ".part").also { open.add(key(it)) }
         }
 
-        /** Deletes a file from [privateFile]. */
+        /**
+         * Deletes a file from [privateFile]. A file that can't be deleted now, such as one another program holds open,
+         * is left for the next [privateFile] in its directory, so that cleanup never replaces the run's own outcome.
+         */
         fun deletePrivate(file: Path) {
             try {
                 Files.deleteIfExists(file)
+            } catch (_: IOException) {
+                // Deleted by the next privateFile once this process no longer holds it.
             } finally {
-                open.remove(key(file))
+                synchronized(open) { open.remove(key(file)) }
             }
         }
 

@@ -22,7 +22,8 @@ internal fun validateRows(rows: List<BackupRow>) {
 /**
  * Checks rows one at a time against the rows before them, so that a copy can be checked while it streams. It keeps
  * only what later rows can refer to: each identity, as two numbers when it is a lowercase UUID, and the position of
- * the row it refers to. Its memory grows with the number of rows, by tens of bytes for each page.
+ * the row it refers to, and other identities as text. Category and saved-search names are kept only as 128-bit
+ * fingerprints. Its memory grows with the number of rows, by up to about a hundred bytes for each page.
  */
 internal class RowChecker {
     private val series = Ids()
@@ -133,7 +134,7 @@ internal class RowChecker {
                 categories.add(text("id"))
                 val name = text("name")
                 valid(name.isNotBlank() && name.trim() == name)
-                fingerprint(name.map { if (it in 'A'..'Z') it.lowercaseChar() else it }.joinToString(""), nameBits)
+                fingerprint(name, nameBits, asciiCaseFolded = true)
                 valid(categoryNames.add(nameBits[0], nameBits[1]))
             }
             Membership -> {
@@ -323,15 +324,18 @@ private fun uuid(text: String, into: LongArray): Boolean {
 }
 
 /**
- * Reads [text] into two numbers, so that a check for repeated names keeps neither the names nor their length. Two
- * different names give the same numbers about once in 2^128 pairs, and then the copy is refused rather than changed.
+ * Reads [text] into two numbers, so that a check for repeated names keeps neither the names nor their length. With
+ * [asciiCaseFolded], A to Z count as a to z, as SQLite's NOCASE compares them. Two different names give the same
+ * numbers about once in 2^128 pairs, and then the copy is refused rather than changed.
  */
-private fun fingerprint(text: String, into: LongArray) {
+private fun fingerprint(text: String, into: LongArray, asciiCaseFolded: Boolean = false) {
     var a = -0x61c8864680b583ebL xor text.length.toLong()
     var b = 0x5851f42d4c957f2dL - text.length
-    for (c in text) {
-        a = mixed((a xor c.code.toLong()) * -0xae502812aa7333L)
-        b = mixed((b + c.code.toLong()) * -0x3b314601e57a13adL)
+    for (char in text) {
+        val c = (if (asciiCaseFolded && char in 'A'..'Z') char + ('a' - 'A') else char).code.toLong()
+        val nextA = mixed((a xor c) * -0xae502812aa7333L + b)
+        b = mixed((b + c) * -0x3b314601e57a13adL xor a)
+        a = nextA
     }
     into[0] = mixed(a)
     into[1] = mixed(b xor a)
