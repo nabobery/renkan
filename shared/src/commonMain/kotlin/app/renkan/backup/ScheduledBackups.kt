@@ -144,6 +144,9 @@ enum class ScheduleProblem {
 
     /** The folder chosen for a change is the schedule's folder already. */
     SameFolder,
+
+    /** Another window on the same data changed the schedule first, so the change wasn't made and the schedule is shown as it is now. */
+    ChangedElsewhere,
 }
 
 /** A copy that can be recovered, identified by its schedule and run. */

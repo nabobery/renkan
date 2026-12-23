@@ -317,7 +317,10 @@ class DesktopScheduledBackups internal constructor(
     private suspend fun restart(current: Active, paused: Boolean) {
         mutableState.update { it.copy(working = true, problem = null) }
         try {
-            withContext(Dispatchers.IO) { saveSettings(Settings(current.folder, current.id, paused)) }
+            val changed = withContext(Dispatchers.IO) {
+                changedElsewhere(current).also { if (!it) saveSettings(Settings(current.folder, current.id, paused)) }
+            }
+            if (changed) return showChanged(current)
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
             return refuse(ScheduleProblem.SettingsFailed)
@@ -325,6 +328,23 @@ class DesktopScheduledBackups internal constructor(
         stop(current)
         startAgain(current, paused)
         mutableState.update { it.copy(working = false) }
+    }
+
+    /** Whether another window saved settings that no longer name [current], as when it moved or turned the schedule off. */
+    private fun changedElsewhere(current: Active) = readSettings()?.id != current.id
+
+    /** Stops [current] and shows the schedule as the saved settings hold it, since another window changed them first. */
+    private suspend fun showChanged(current: Active) {
+        stop(current)
+        reported = null
+        mutableState.update { it.copy(folder = null, scheduled = false, paused = false, schedule = null) }
+        try {
+            load()
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            return refuse(ScheduleProblem.SettingsFailed)
+        }
+        refuse(ScheduleProblem.ChangedElsewhere)
     }
 
     /**
@@ -363,6 +383,8 @@ class DesktopScheduledBackups internal constructor(
                     checkUnfinished(current) -> ScheduleProblem.CopyUnfinished
                     // Waiting for a running copy, or checking an unfinished one, can outlast the folder's first check.
                     else -> refusal() ?: run {
+                        if (closed) return@background
+                        if (withContext(Dispatchers.IO) { changedElsewhere(current) }) return@background showChanged(current)
                         schedule(state, folder).continueFrom(schedule(current.state, current.folder))
                         withContext(Dispatchers.IO) { saveSettings(Settings(folder, id, current.paused)) }
                         null

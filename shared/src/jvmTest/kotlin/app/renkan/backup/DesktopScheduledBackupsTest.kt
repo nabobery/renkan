@@ -30,9 +30,11 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
@@ -529,6 +531,81 @@ class DesktopScheduledBackupsTest {
             assertEquals(folder.toString(), reopened.await { it.loaded && it.schedule != null }.folder)
         } finally {
             reopened.close()
+        }
+    }
+
+    private fun savedSettings(root: Path) = Properties().apply { Files.newInputStream(root.resolve("data/scheduled-backups.properties")).use(::load) }
+
+    @Test
+    fun aWindowThatMissedAMoveShowsTheScheduleAsItIsInsteadOfUndoingTheMove() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val other = Files.createDirectory(root.resolve("other"))
+        val third = Files.createDirectory(root.resolve("third"))
+        val fourth = Files.createDirectory(root.resolve("fourth"))
+        var now = 0L
+        val first = Desktop(path, root.resolve("data"), { now })
+        try {
+            first.scheduleTo(folder)
+            var secondPick: Path? = null
+            val second = DesktopScheduledBackups(
+                first.library, root.resolve("data"), first.memory, first.scope, { secondPick }, testCapacity, { now }, { Long.MAX_VALUE }, { "at $it" },
+            )
+            suspend fun awaitSecond(condition: (ScheduleState) -> Boolean) = withTimeout(20_000) { second.state.first(condition) }
+            try {
+                awaitSecond { it.loaded && it.schedule != null }
+                first.picked = other
+                first.backups.changeFolder()
+                first.await { it.folder == other.toString() && !it.working }
+                val moved = savedSettings(root)
+                second.pause()
+                val reloaded = awaitSecond { it.problem == ScheduleProblem.ChangedElsewhere && !it.working }
+                assertEquals(other.toString(), reloaded.folder)
+                assertFalse(reloaded.paused)
+                assertEquals(moved, savedSettings(root), "The stale window leaves the move saved.")
+                first.picked = third
+                first.backups.changeFolder()
+                first.await { it.folder == third.toString() && !it.working }
+                val movedAgain = savedSettings(root)
+                secondPick = fourth
+                second.changeFolder()
+                val shown = awaitSecond { it.problem == ScheduleProblem.ChangedElsewhere && !it.working && it.folder == third.toString() }
+                assertEquals(movedAgain, savedSettings(root))
+                assertEquals(0, copies(fourth))
+                assertEquals(third.toString(), shown.folder)
+            } finally {
+                second.close()
+            }
+        } finally {
+            first.close()
+        }
+    }
+
+    @Test
+    fun closingWhileAFolderChangeWaitsForACopyLeavesTheFolderAsItWas() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val other = Files.createDirectory(root.resolve("other"))
+        var now = 0L
+        val space = BlockingSpace()
+        val desktop = Desktop(path, root.resolve("data"), { now }, free = space::free)
+        try {
+            desktop.scheduleTo(folder)
+            space.arm()
+            now = DAY
+            desktop.backups.foreground()
+            space.awaitEntered()
+            desktop.picked = other
+            desktop.backups.changeFolder()
+            desktop.await { it.working }
+            val closing = desktop.scope.async(start = CoroutineStart.UNDISPATCHED) { desktop.backups.close() }
+            space.release()
+            withTimeout(20_000) { closing.await() }
+            assertEquals(folder.toString(), savedSettings(root).getProperty("folder"))
+            assertEquals(0, copies(other))
+        } finally {
+            space.release()
+            desktop.close()
         }
     }
 

@@ -86,6 +86,20 @@ class DesktopScheduleTest {
     }
 
     @Test
+    fun aScheduleThatStopsBeingOwnedWhileTheLibraryIsReadWritesNothing() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(state.resolveSibling("copies"))
+        val checks = AtomicInteger()
+        val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { 0L }, owned = { checks.incrementAndGet() == 1 })
+        schedule.confirm(DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            assertEquals(CopyResult.NotDue, schedule.onForeground(db))
+        }
+        assertEquals(2, checks.get())
+        assertEquals(0, Files.list(folder).use { it.count() })
+    }
+
+    @Test
     fun plainScheduleResumesAfterAnInterruptedEncryptedManualCopy() = libraryTest { path ->
         val state = Path.of("$path-state")
         val folder = Files.createDirectory(state.resolveSibling("copies"))

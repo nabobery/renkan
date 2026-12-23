@@ -284,6 +284,7 @@ private fun ScheduleProblem.text() = when (this) {
     ScheduleProblem.SettingsFailed -> "The schedule's settings could not be read or saved."
     ScheduleProblem.CopyUnfinished -> "A copy is still being checked. Try again later."
     ScheduleProblem.SameFolder -> "That is already the schedule's folder."
+    ScheduleProblem.ChangedElsewhere -> "Another Renkan window changed the schedule first. It is shown as it is now."
 }
 
 internal fun RecoveryProblem.text() = when (this) {
