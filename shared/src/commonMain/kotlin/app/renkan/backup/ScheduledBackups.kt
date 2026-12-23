@@ -166,8 +166,11 @@ internal fun backupNotice(schedule: DailySchedule?, now: Long, before: ScheduleS
     val savedSince = last != null && last != before?.schedule?.lastSuccess?.epochMillis
     if (schedule.latest == CopyOutcome.CapacityUnavailable && before?.notice == BackupNotice.Failed && !savedSince) return BackupNotice.Failed
     if (last == null) return null
-    return if (now - last >= BACKUP_GETS_OLD_AFTER_DAYS * 86_400_000L) BackupNotice.Old else null
+    return if (now >= backupGetsOldAt(last)) BackupNotice.Old else null
 }
+
+/** When a copy saved at [savedAt] gets old enough for the library's notice. */
+internal fun backupGetsOldAt(savedAt: Long) = savedAt + BACKUP_GETS_OLD_AFTER_DAYS * 86_400_000L
 
 /** Why an action was refused. */
 enum class ScheduleProblem {

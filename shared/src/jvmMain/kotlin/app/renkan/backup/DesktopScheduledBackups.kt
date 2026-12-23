@@ -27,9 +27,14 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.collectLatest
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
@@ -61,6 +66,7 @@ class DesktopScheduledBackups internal constructor(
     private val space: (Path) -> Long? = ::copySpace,
     private val format: (Long) -> String = ::localTime,
     private val retryAfter: Long = FAILED_COPY_RETRY_MILLIS,
+    private val sleep: suspend (Long) -> Unit = { delay(it) },
 ) : ScheduledBackups {
     constructor(library: LibraryController, data: Path, restores: DesktopRestores, scope: CoroutineScope, folders: BackupFolderPicker) :
         this(library, data, restores.memory, scope, folders)
@@ -71,8 +77,8 @@ class DesktopScheduledBackups internal constructor(
     private val settings = this.data.resolve("scheduled-backups.properties")
     private val schedules = this.data.resolve("schedules")
 
-    /** A paused schedule has no [loop], so it makes no copies. */
-    private class Active(val folder: Path, val state: Path, val schedule: DesktopSchedule, val loop: Job?) {
+    /** A paused schedule has no [loop], so it makes no copies. It has [aging] instead, which shows when its last copy gets old. */
+    private class Active(val folder: Path, val state: Path, val schedule: DesktopSchedule, val loop: Job?, val aging: Job?) {
         val paused get() = loop == null
         val id get() = state.fileName.toString()
     }
@@ -163,7 +169,11 @@ class DesktopScheduledBackups internal constructor(
             started.join()
             schedule.runWhileOpen(database) { show(schedule, it) }
         }
-        active = Active(folder, state, schedule, loop)
+        val aging = if (!paused) null else scope.launch {
+            started.join()
+            age(schedule)
+        }
+        active = Active(folder, state, schedule, loop, aging)
         mutableState.update { it.copy(folder = folder.toString(), scheduled = true, paused = paused) }
         try {
             refresh()
@@ -179,6 +189,23 @@ class DesktopScheduledBackups internal constructor(
         reported = Reported(outcome, mutableState.value.schedule?.lastSuccess?.epochMillis)
         mutableState.update { state -> state.copy(schedule = state.schedule?.copy(latest = outcome)).noticed(state) }
         background { refresh() }
+    }
+
+    /**
+     * Reads the records again once the last copy saved gets old, since a paused [schedule] reports no result that would
+     * show the notice. A newer copy moves the wait. Makes no copy.
+     */
+    private suspend fun age(schedule: DesktopSchedule) {
+        mutableState.map { it.schedule?.lastSuccess?.epochMillis }.distinctUntilChanged().collectLatest { last ->
+            if (last == null) return@collectLatest
+            val old = backupGetsOldAt(last)
+            while (true) {
+                val left = old - now()
+                if (left <= 0) break
+                sleep(left)
+            }
+            if (active?.schedule === schedule) refresh()
+        }
     }
 
     /** Each refresh reads the records after the one before it, so an older reading never replaces a newer one. */
@@ -314,6 +341,7 @@ class DesktopScheduledBackups internal constructor(
 
     private suspend fun stop(current: Active) {
         active = null
+        current.aging?.cancelAndJoin()
         current.schedule.close()
         current.loop?.join()
     }
