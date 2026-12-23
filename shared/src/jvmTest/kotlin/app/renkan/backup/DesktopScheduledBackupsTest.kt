@@ -936,9 +936,10 @@ class DesktopScheduledBackupsTest {
     }
 
     @Test
-    fun theDesktopLimitsAdmitTheMeasuredRowsAndRefuseOneChapterMore() = libraryTest { path ->
+    fun aLibraryAtTheRowLimitIsSavedAndOneChapterMoreIsReportedTooLarge() = libraryTest { path ->
         val root = Path.of(path).parent
-        val rows = DESKTOP_COPY_CAPACITY.limits.snapshot.rows
+        val rows = 2_000
+        val capacity = DESKTOP_COPY_CAPACITY.run { CopyCapacity(limits.copy(snapshot = limits.snapshot.copy(rows = rows)), heapBytes, recoveryBytes, maxFiles) }
         suspend fun remoteLibrary(databasePath: String, chapters: Int): Int {
             val source = SourceLinkFixture.addSources(databasePath, profiles = 1).first()
             return withLibrary(databasePath) { db ->
@@ -958,7 +959,7 @@ class DesktopScheduledBackupsTest {
             val count = remoteLibrary(database.toString(), chapters)
             assertEquals(name == "fits", count <= rows, "$count rows")
             val folder = Files.createDirectory(root.resolve("$name-copies"))
-            val desktop = Desktop(database.toString(), root.resolve("$name-data"), { 0L }, ResourceBudget(DESKTOP_COPY_CAPACITY.heapBytes), DESKTOP_COPY_CAPACITY)
+            val desktop = Desktop(database.toString(), root.resolve("$name-data"), { 0L }, ResourceBudget(capacity.heapBytes), capacity)
             try {
                 desktop.picked = folder
                 desktop.await { it.loaded }

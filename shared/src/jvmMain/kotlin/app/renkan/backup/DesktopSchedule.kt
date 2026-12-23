@@ -4,6 +4,7 @@ import app.renkan.activation.Sha256
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.RecoveryAttempt
 import app.renkan.reader.ResourceBudget
+import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -27,8 +28,9 @@ internal class DesktopSchedule(
     private val space: (Path) -> Long? = ::copySpace,
     private val retryAfter: Long = FAILED_COPY_RETRY_MILLIS,
     private val owned: () -> Boolean = { true },
+    staging: Path = state.resolve("staging"),
 ) {
-    private val writer = DesktopBackups(state, folder, capacity.limits)
+    private val writer = DesktopBackups(state, folder, capacity.limits, staging)
 
     private val operations = Mutex()
     private val closed = CompletableDeferred<Unit>()
@@ -85,13 +87,16 @@ internal class DesktopSchedule(
                     val protection = if (schedule.encrypted) {
                         secret()?.takeIf { it.identifier() == schedule.secretId } ?: throw CopyRefused(CopyResult.KeyUnavailable)
                     } else CopyProtection.Plain
-                    checkSpace(folder, capacity.writeBytes)
-                    val rows = database.backupSnapshot(capacity.limits.snapshot, schedule.selection)
-                    if (!owned()) return@reserved CopyResult.NotDue
+                    withContext(Dispatchers.IO) { StagedSnapshot.clean(writer.staging) }
+                    checkSpace(folder, 1)
+                    checkSpace(writer.staging, 1)
                     val context = currentCoroutineContext()
-                    writer.due(schedule, now(), protection, rows) {
-                        context.ensureActive()
-                        checkSpace(folder, capacity.writeBytes)
+                    StagedSnapshot.take(writer.staging, database, capacity.limits, schedule.selection).use { rows ->
+                        if (!owned()) return@reserved CopyResult.NotDue
+                        writer.due(schedule, now(), protection, rows) {
+                            context.ensureActive()
+                            checkSpace(folder, capacity.writeBytes(rows))
+                        }
                     }
                 }
             } catch (failure: Exception) {
@@ -125,15 +130,18 @@ internal class DesktopSchedule(
 
     suspend fun discover(): CopyScan = operations.withLock {
         check(!closed.isCompleted)
-        withContext(Dispatchers.IO) { capacity.reserved(memory) { writer.discover(secret(), capacity.maxFiles) } }
+        val context = currentCoroutineContext()
+        withContext(Dispatchers.IO) { capacity.reserved(memory) { writer.discover(secret(), capacity.maxFiles) { context.ensureActive() } } }
     }
 
     suspend fun recover(database: LibraryDatabase, target: Path, choice: CheckedCopy, attempt: String) = operations.withLock {
         check(!closed.isCompleted)
         database.checkRecovery(RecoveryAttempt(attempt, Sha256(choice.digest)))?.let { return@withLock it }
         capacity.reserved(memory) {
-            writer.recover(database, choice, attempt, secret(), Instant.fromEpochMilliseconds(now())) {
+            val size = withContext(Dispatchers.IO) { Files.size(choice.path) }
+            writer.recover(database, choice, attempt, secret(), Instant.fromEpochMilliseconds(now())) { staged ->
                 checkSpace(target, capacity.recoveryBytes)
+                if (!staged) checkSpace(writer.staging, size)
             }
         }
     }
