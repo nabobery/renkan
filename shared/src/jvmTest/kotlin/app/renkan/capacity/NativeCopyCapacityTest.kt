@@ -5,14 +5,13 @@ import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.SQLiteException
 import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
-import app.renkan.backup.BackupController
-import app.renkan.backup.BackupFiles
 import app.renkan.backup.CopyCapacity
-import app.renkan.backup.CopyLimits
 import app.renkan.backup.CopyResult
+import app.renkan.backup.DESKTOP_COPY_CAPACITY
 import app.renkan.backup.DailyOptions
+import app.renkan.backup.DesktopRestores
 import app.renkan.backup.DesktopSchedule
-import app.renkan.backup.RecoverySecret
+import app.renkan.backup.StagedSnapshot
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
@@ -23,6 +22,7 @@ import app.renkan.library.index.TestZip
 import app.renkan.library.storage.BackupSelection
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.PageAnchor
+import app.renkan.library.storage.PageHeavyLibrary
 import app.renkan.library.storage.ReadingDirection
 import app.renkan.library.storage.ReadingMode
 import app.renkan.library.storage.ReadingPosition
@@ -61,15 +61,18 @@ class NativeCopyCapacityTest {
         val out = Files.createDirectories(Path.of("build/capacity/native"))
         val java = Path.of(System.getProperty("java.home"), "bin", "java")
         val runs = System.getProperty("renkan.capacityRuns", "1").toInt()
-        require(runs > 0)
-        for (size in request.removePrefix("native:").split(',').map(String::toInt)) repeat(runs) { run ->
-            require(size in 1..100_000)
-            val log = Files.createTempFile(out, "copy-$size-$run-", ".log")
+        val heap = System.getProperty("renkan.capacityHeaps", "1g")
+        require(runs > 0 && heap.matches(Regex("[0-9]+[mg]")))
+        for (shape in request.removePrefix("native:").split(',')) repeat(runs) { run ->
+            val (chapters, pages, revisions) = shape.split('x').map(String::toInt).also { require(it.size == 3) }
+            require(chapters in 1..200_000 && pages in 1..200 && revisions in 1..10)
+            val log = Files.createTempFile(out, "copy-$shape-$heap-$run-", ".log")
             val child = ProcessBuilder(
-                java.toString(), "-Xmx512m", "-cp", System.getProperty("java.class.path"), NativeCopyTrial::class.java.name, size.toString(),
+                java.toString(), "-Xmx$heap", "-cp", System.getProperty("java.class.path"), NativeCopyTrial::class.java.name,
+                chapters.toString(), pages.toString(), revisions.toString(),
             ).redirectErrorStream(true).redirectOutput(log.toFile()).start()
             try {
-                check(child.waitFor(5, TimeUnit.MINUTES)) { "Trial timed out. See $log" }
+                check(child.waitFor(30, TimeUnit.MINUTES)) { "Trial timed out. See $log" }
                 check(child.exitValue() == 0 && Files.readString(log).contains("verified=true")) { "Incomplete trial. See $log" }
             } finally {
                 if (child.isAlive) child.destroyForcibly().waitFor()
@@ -78,19 +81,26 @@ class NativeCopyCapacityTest {
     }
 }
 
+/**
+ * Copies a library of local chapters with pages on a schedule while a chapter is open, into a folder that already holds
+ * the schedule's two previous copies, then recovers the newest copy into an empty library. The copy uses the desktop's
+ * limits for one row and the desktop app's heap budget for backups, with room for libraries beyond its other limits.
+ */
 internal object NativeCopyTrial {
     private const val MIB = 1024L * 1024
+    private const val DAY = 86_400_000L
+
+    /** The heap the desktop launcher leaves for the rest of the app, as in desktopApp's Main.kt. */
+    private const val OTHER_HEAP_BYTES = 64 * MIB
 
     @JvmStatic
     fun main(args: Array<String>) = libraryTest { path ->
-        val chapters = args.single().toInt()
-        val source = SourceLinkFixture.addSources(path).first()
-        withLibrary(path) { database ->
-            database.write { writer ->
-                val listing = SourceLinkFixture.listing(List(chapters) { "/chapter/$it" })
-                writer.remote.addEdition(writer.remote.sourceTicket(source), listing, SourceLinkFixture.at)
-            }
-        }
+        val (chapters, pages, revisions) = args.map(String::toInt)
+        val shape = PageHeavyLibrary(chapters, pages, revisions, textLength = 200)
+        withLibrary(path) { }
+        val filling = System.nanoTime()
+        shape.fill(path)
+        println("library rows=${shape.rows} fillNanos=${System.nanoTime() - filling} databaseBytes=${Files.size(Path.of(path))}")
         val root = Path.of(path).parent
         val archive = root.resolve("Reading.cbz")
         Files.write(archive, TestZip.archive(List(3) {
@@ -112,9 +122,11 @@ internal object NativeCopyTrial {
         val folder = Files.createDirectory(root.resolve("copies"))
         val probe = DesktopProbe()
         val sampler = Sampler(probe, target, folder)
-        val previews = BackupController(BackupFiles { null }, root.resolve("previews"), library.state, 256 * MIB, scope)
+        val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Desktop.run { inputBytes + tileBytes } - OTHER_HEAP_BYTES
+        val restores = DesktopRestores(library, root.resolve("backups"), available, scope)
         val times = linkedMapOf<String, Long>()
         val endHeap = linkedMapOf<String, Long>()
+        val liveHeap = linkedMapOf<String, Long>()
         suspend fun <T> measure(phase: String, block: suspend () -> T): T {
             sampler.at(phase)
             val start = System.nanoTime()
@@ -123,12 +135,16 @@ internal object NativeCopyTrial {
                 endHeap[phase] = probe.sample().javaUsed
             }
         }
+        fun live(phase: String) {
+            System.gc()
+            liveHeap[phase] = probe.sample().javaUsed
+        }
         try {
-            withTimeout(60_000) {
+            withTimeout(600_000) {
                 library.state.first { it.loaded && it.activity == null }
                 destination.state.first { it.loaded && it.categoriesCurrent }
                 library.addFile()
-                val listed = library.state.first { it.editions.size == 2 && it.activity == null }
+                val listed = library.state.first { it.activity == null && it.editions.any { edition -> edition.chapters.any { it.title == "Reading" } } }
                 val chapter = listed.editions.flatMap { it.chapters }.single { it.title == "Reading" }
                 library.openChapter(chapter.id)
                 val reader = checkNotNull(library.reader.value)
@@ -141,6 +157,27 @@ internal object NativeCopyTrial {
             val position = ReadingPosition(PageAnchor(revision.pages[1].id, 0.25), ReadingMode.SinglePage, ReadingDirection.RightToLeft)
             val update = ReadingPositionUpdate(chapter, 0, revision.id, position, readAt = SourceLinkFixture.at)
             lateinit var save: Deferred<Long>
+            val trial = DESKTOP_COPY_CAPACITY.limits.copy(
+                totalBytes = 4096 * MIB,
+                snapshot = SnapshotLimits(10_000_000, 4096 * MIB),
+            )
+            val capacity = CopyCapacity(trial, DESKTOP_COPY_CAPACITY.heapBytes, DESKTOP_COPY_CAPACITY.recoveryBytes, DESKTOP_COPY_CAPACITY.maxFiles)
+            val memory = restores.memory
+            var now = 0L
+            val schedule = DesktopSchedule(root.resolve("state"), folder, memory, capacity, { now })
+            val id = schedule.confirm(DailyOptions(2), 0, acknowledged = true)
+            for (earlier in 0 until 2) {
+                now = earlier * DAY
+                check(schedule.onForeground(db) == CopyResult.Saved)
+            }
+            now = 2 * DAY
+            val recovered = destination.openDatabase()
+            rawExecute(target.toString(), "CREATE TRIGGER rollback_copy BEFORE INSERT ON recovery_receipt BEGIN SELECT RAISE(ABORT, 'stop'); END")
+            live("initial")
+            println("chapters=$chapters pages=$pages revisions=$revisions heap=${Runtime.getRuntime().maxMemory()} available=$available initial=${liveHeap["initial"]}")
+            sampler.start()
+            var read = 0
+            measure("readOnly") { db.backupSnapshot(capacity.limits.snapshot, BackupSelection()) { read++ } }
             driver.onSnapshot = {
                 val start = System.nanoTime()
                 save = scope.async(start = CoroutineStart.UNDISPATCHED) {
@@ -148,37 +185,38 @@ internal object NativeCopyTrial {
                     System.nanoTime() - start
                 }
             }
-            val limits = CopyLimits(32 * MIB, 64 * 1024, SnapshotLimits(300_000, 24 * MIB))
-            val selection = BackupSelection(true, true)
-            val memory = previews.memory
-            val capacity = CopyCapacity(limits, memory.capacity, 128 * MIB, 10)
-            val key = RecoverySecret.generate()
-            val schedule = DesktopSchedule(root.resolve("state"), folder, memory, capacity, secret = { key })
-            val id = schedule.confirm(DailyOptions(2, true, selection), 0, acknowledged = true)
-            val recovered = destination.openDatabase()
-            rawExecute(target.toString(), "CREATE TRIGGER rollback_copy BEFORE INSERT ON recovery_receipt BEGIN SELECT RAISE(ABORT, 'stop'); END")
-            println("chapters=$chapters heap=${Runtime.getRuntime().maxMemory()} initial=${probe.sample().javaUsed}")
-            sampler.start()
-            val count = measure("snapshot") { db.backupSnapshot(limits.snapshot, selection).size }
+            val staged = measure("snapshot") {
+                StagedSnapshot.take(root.resolve("trial-staging"), db, capacity.limits, BackupSelection()).use { it.counts.sum() }
+            }
             times["competingSave"] = save.await()
+            live("snapshot")
             check(measure("writeAndReadBack") { schedule.onForeground(db) } == CopyResult.Saved)
-            val file = measure("verify") { schedule.discover().scheduled.getValue(id).single() }
+            live("writeAndReadBack")
+            val scan = measure("folderScan") { schedule.discover() }
+            val copies = scan.scheduled.getValue(id)
+            check(copies.size == 2 && scan.problems.isEmpty()) { "Found ${copies.size} copies and ${scan.problems.size} problems" }
+            val file = copies.first()
+            live("folderScan")
             measure("rollback") { assertFailsWith<SQLiteException> { schedule.recover(recovered, target, file, "attempt") } }
             check(recovered.read { it.imports.isFresh() })
             rawExecute(target.toString(), "DROP TRIGGER rollback_copy")
             check(measure("recovery") { schedule.recover(recovered, target, file, "attempt") } == RecoveryResult.Applied)
+            live("recovery")
             measure("listing") { destination.showStored(null) }
             check(destination.state.value.editions.sumOf { it.chapters.size } == chapters + 1)
             check(recovered.read { it.readingProgress(chapter).position } == position)
             check(memory.inUse == 0L && library.reader.value != null)
+            check(Files.list(root.resolve("state").resolve("staging")).use { it.count() } == 0L)
             schedule.close()
-            println("rows=$count file=${Files.size(file.path)} elapsedNanos=$times")
-            println("endHeap=$endHeap databaseBytes=${Files.size(target)}")
+            check(read == staged)
+            println("rows=$staged file=${Files.size(file.path)} folderBytes=${Files.list(folder).use { s -> s.mapToLong(Files::size).sum() }}")
+            println("elapsedNanos=$times")
+            println("endHeap=$endHeap liveHeap=$liveHeap databaseBytes=${Files.size(target)}")
             println("verified=true")
         } finally {
             sampler.stop()
             println("peaks=${sampler.peaks()} disk=${sampler.disk()}")
-            previews.end()
+            restores.end()
             destination.close()
             library.close()
             scope.cancel()

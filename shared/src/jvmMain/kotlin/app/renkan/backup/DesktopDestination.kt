@@ -1,6 +1,8 @@
 package app.renkan.backup
 
 import app.renkan.library.access.syncDirectoryIfSupported
+import app.renkan.library.storage.BackupRow
+import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
 import java.io.OutputStream
@@ -19,6 +21,8 @@ import java.security.DigestOutputStream
 import java.security.MessageDigest
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
+
+private const val BUFFER_BYTES = 1 shl 16
 
 internal class FailedPublication(val identity: String, val failure: Exception) : IOException(failure)
 internal enum class CleanupResult { Complete, Replaced, Retry }
@@ -173,28 +177,29 @@ internal open class DesktopDestination(val folder: Path) {
 
     fun write(
         files: RenkanFiles,
-        copy: RenkanCopy,
+        header: CopyHeader,
+        records: CopyRecords,
         protection: CopyProtection,
         cleanup: Uuid,
         staged: (String) -> Unit,
         verified: (CheckedCopy) -> Unit,
     ): CheckedCopy {
-        val target = path(copy.header.id)
-        val temp = stagingPath(copy.header.id)
+        val target = path(header.id)
+        val temp = stagingPath(header.id)
         val digest = MessageDigest.getInstance("SHA-256")
         val secret = protection as? RecoverySecret
         val stream = output(temp)
         var created: String? = null
         try {
-            DigestOutputStream(stream, digest).use {
+            DigestOutputStream(stream.buffered(BUFFER_BYTES), digest).use {
                 created = identity(temp)
                 created?.let(staged)
-                files.write(copy, protection, it)
+                files.write(header, records, protection, it)
             }
             sync(temp)
             val expected = digest.digest().toHexString()
             val checked = checkFile(temp, files, secret)
-            valid(checked.header == copy.header && checked.digest == expected && checked.identity == created)
+            valid(checked.header == header && checked.digest == expected && checked.identity == created)
             verified(checked)
             var expectedIdentity = created
             publish(temp, target, cleanup) { key ->
@@ -203,7 +208,7 @@ internal open class DesktopDestination(val folder: Path) {
             }
             syncDirectory()
             return checkFile(target, files, secret).also {
-                valid(it.header == copy.header && it.digest == expected && it.identity == expectedIdentity)
+                valid(it.header == header && it.digest == expected && it.identity == expectedIdentity)
             }
         } catch (failure: Throwable) {
             if (failure !is Exception || failure is CancellationException) discard(temp, created, cleanup)
@@ -211,22 +216,52 @@ internal open class DesktopDestination(val folder: Path) {
         }
     }
 
-    fun checkFile(path: Path, files: RenkanFiles, secret: RecoverySecret?): CheckedCopy =
-        readChecked(path, files, secret).first
+    /** Reads the whole file at [path] and checks every row, keeping none of them. */
+    fun checkFile(path: Path, files: RenkanFiles, secret: RecoverySecret?): CheckedCopy = readChecked(path, files, secret) { }
 
     fun readSelected(choice: CheckedCopy, files: RenkanFiles, secret: RecoverySecret?): RenkanCopy {
         valid(choice.path.parent == folder)
-        val (checked, copy) = readChecked(choice.path, files, secret)
+        val rows = mutableListOf<BackupRow>()
+        val checked = readChecked(choice.path, files, secret, visit = rows::add)
         valid(checked.header == choice.header && checked.digest == choice.digest)
-        return copy
+        return RenkanCopy(checked.header, rows)
     }
 
-    private fun readChecked(path: Path, files: RenkanFiles, secret: RecoverySecret?): Pair<CheckedCopy, RenkanCopy> {
+    /**
+     * Copies the chosen file to the private file [into] while checking it whole, so that a recovery reads only bytes
+     * that were checked and never reads this folder inside a transaction.
+     */
+    fun stageSelected(choice: CheckedCopy, files: RenkanFiles, secret: RecoverySecret?, into: Path) {
+        valid(choice.path.parent == folder)
+        val checked = Files.newOutputStream(into).buffered(BUFFER_BYTES).use { copy ->
+            readChecked(choice.path, files, secret, copy = copy) { }
+        }
+        valid(checked.header == choice.header && checked.digest == choice.digest)
+    }
+
+    private fun readChecked(
+        path: Path,
+        files: RenkanFiles,
+        secret: RecoverySecret?,
+        copy: OutputStream? = null,
+        visit: (BackupRow) -> Unit,
+    ): CheckedCopy {
         val before = identity(path)
         val digest = MessageDigest.getInstance("SHA-256")
-        val copy = DigestInputStream(input(path), digest).use { files.read(it, secret) }
+        val read = input(path).buffered(BUFFER_BYTES)
+        val source = if (copy == null) read else Copying(read, copy)
+        val header = DigestInputStream(source, digest).use { files.read(it, secret, visit) }
         valid(before == identity(path))
-        return CheckedCopy(path, copy.header, digest.digest().toHexString(), before) to copy
+        return CheckedCopy(path, header, digest.digest().toHexString(), before)
+    }
+
+    /** Writes to [copy] each byte read from [input]. */
+    private class Copying(input: InputStream, private val copy: OutputStream) : FilterInputStream(input) {
+        override fun read(): Int = super.read().also { if (it >= 0) copy.write(it) }
+
+        override fun read(b: ByteArray, off: Int, len: Int): Int = super.read(b, off, len).also { if (it > 0) copy.write(b, off, it) }
+
+        override fun skip(n: Long): Long = throw IOException("Skipping would leave the copy short")
     }
 
     open fun identity(path: Path): String? {

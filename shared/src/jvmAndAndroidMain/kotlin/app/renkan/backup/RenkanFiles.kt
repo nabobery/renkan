@@ -1,5 +1,6 @@
 package app.renkan.backup
 
+import app.renkan.library.storage.BackupRow
 import java.io.ByteArrayOutputStream
 import java.io.InputStream
 import java.io.OutputStream
@@ -44,27 +45,43 @@ internal val encryptedOverhead = encryptedMagic.size.toLong() + Byte.SIZE_BYTES 
 internal class RenkanFiles(private val limits: CopyLimits) {
     private val format = RenkanFormat(limits, ::JavaDecisionHash)
 
-    fun write(copy: RenkanCopy, protection: CopyProtection, output: OutputStream) {
+    /** Checks and encodes every row of [copy] in memory. */
+    fun encode(copy: RenkanCopy): CopyRecords = format.encode(copy)
+
+    fun write(copy: RenkanCopy, protection: CopyProtection, output: OutputStream) =
+        write(copy.header, format.encode(copy), protection, output)
+
+    fun write(header: CopyHeader, records: CopyRecords, protection: CopyProtection, output: OutputStream) {
         when (protection) {
-            CopyProtection.Plain -> format.write(copy, output::write)
+            CopyProtection.Plain -> format.write(header, records, output::write)
             is RecoverySecret -> {
                 val nonce = ByteArray(NONCE_BYTES).also(SecureRandom()::nextBytes)
-                val header = encryptedMagic + ENVELOPE_VERSION.toByte() + nonce
+                val start = encryptedMagic + ENVELOPE_VERSION.toByte() + nonce
                 val cipher = protection.cipher(Cipher.ENCRYPT_MODE, nonce)
-                cipher.updateAAD(header)
-                output.write(header)
-                format.write(copy) { bytes -> cipher.update(bytes)?.let(output::write) }
+                cipher.updateAAD(start)
+                output.write(start)
+                format.write(header, records) { bytes, offset, length -> cipher.update(bytes, offset, length)?.let(output::write) }
                 output.write(cipher.doFinal())
             }
         }
     }
 
     fun read(input: InputStream, secret: RecoverySecret? = null): RenkanCopy {
+        val rows = mutableListOf<BackupRow>()
+        val header = read(input, secret, rows::add)
+        return RenkanCopy(header, rows)
+    }
+
+    /**
+     * Reads a copy, giving each checked row to [visit] as [RenkanFormat.read] does. A plain copy streams. An encrypted
+     * copy is held in memory until its tag is checked, so it stays within [CopyLimits.totalBytes].
+     */
+    fun read(input: InputStream, secret: RecoverySecret?, visit: (BackupRow) -> Unit): CopyHeader {
         val source = PushbackInputStream(input, encryptedMagic.size)
         val magic = source.takeBytes(encryptedMagic.size)
         if (!magic.contentEquals(encryptedMagic)) {
             source.unread(magic)
-            return format.read(source::read)
+            return format.read(source::read, visit)
         }
         val version = source.read()
         if (version < 0) throw InvalidCopy()
@@ -80,7 +97,7 @@ internal class RenkanFiles(private val limits: CopyLimits) {
             throw CopyAuthenticationFailed()
         }
         return try {
-            format.read(plain.inputStream()::read)
+            format.read(plain.inputStream()::read, visit)
         } finally {
             plain.fill(0)
         }

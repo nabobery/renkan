@@ -1,58 +1,83 @@
 # Scheduled copies on desktop
 
-The desktop trial completed nine encrypted runs with a chapter open. At 25,000 generated chapters, the median save queued during a snapshot took 40 ms and the highest sampled Java heap use was 237 MiB. These figures cover one generated library shape on one machine. The desktop app takes its limits from them, as [Desktop limits in use](#desktop-limits-in-use) describes. Android and iOS leave scheduling and recovery disabled.
+A desktop copy no longer holds the library in memory. A page-heavy library of 1,015,080 rows, about twenty times the old 50,000-row limit, copied, verified and recovered on a 1 GiB heap with a chapter open. The live Java heap after each phase stayed within 0.2 MB of where it started. The desktop app takes its limits from these runs, as [Desktop limits in use](#desktop-limits-in-use) describes. Android and iOS leave scheduling and recovery disabled and still hold a copy in memory.
+
+The figures cover one generated library shape on one machine. They are unmeasured on macOS, Linux, other file systems, network folders and slower disks.
 
 ## What ran
 
-Each trial used a fresh 512 MiB JVM on arm64 macOS 26.5.2 with Temurin 21.0.13.1+2. [NativeCopyCapacityTest](../../shared/src/jvmTest/kotlin/app/renkan/capacity/NativeCopyCapacityTest.kt) created one remote edition with the stated number of chapters and opened a separate three-page CBZ in the desktop reader. It waited for rendered tiles before sampling.
+Each trial ran in a fresh JVM with `-Xmx1g` on Windows 11 (build 26300, NTFS on a local SSD) with Temurin 21.0.13.1+2. The machine was building other projects at the same time, so times are slower and noisier than on an idle machine. One process ran at each size.
 
-The first snapshot queued a reading-position save on the same library connection. After the save committed, the scheduled run took its own snapshot, wrote an encrypted file, verified it before and after publication and recorded success. A folder scan verified the published copy again. A trigger aborted the first recovery at receipt insertion. The trial checked that the target was still empty, retried, refreshed the listing and checked the chapter count and saved position. The reader stayed open throughout.
+[NativeCopyCapacityTest](../../shared/src/jvmTest/kotlin/app/renkan/capacity/NativeCopyCapacityTest.kt) generated a library with [PageHeavyLibrary](../../shared/src/jvmTest/kotlin/app/renkan/library/storage/PageHeavyLibrary.kt). Each chapter had two page revisions of 20 pages, reading progress, a completion, history and a bookmark, with 50 chapters to a series. Titles, page entry names and other text were 200 characters long. A separate three-page CBZ stayed open in the desktop reader, and the trial waited for rendered tiles before it measured anything. The copy folder already held two earlier copies of the same schedule, which kept two.
 
-### Median times in milliseconds
+In order, the trial then
 
-Three fresh processes ran at each size. The competing save overlaps the first snapshot. The scheduled write includes its own snapshot and read-backs. Recovery and rollback include verification of the selected file.
+1. read every row once without staging it;
+2. took a staged snapshot while a reading-position save waited on the same connection;
+3. ran the schedule, which takes its own snapshot, writes the copy, verifies it before and after publication and prunes to two copies;
+4. scanned the folder, which verified every copy again;
+5. aborted a recovery at receipt insertion with a trigger and checked that the target stayed empty;
+6. recovered into the empty target, refreshed the listing and checked the counts and saved position.
 
-| Generated chapters | Snapshot | Competing save | Scheduled write | Folder scan | Rollback | Recovery | Listing |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,000 | 5.5 | 4.4 | 113.8 | 5.3 | 13.4 | 14.1 | 13.4 |
-| 10,000 | 20.5 | 19.4 | 295.0 | 33.9 | 94.7 | 101.3 | 105.4 |
-| 25,000 | 41.3 | 40.1 | 486.0 | 79.3 | 220.8 | 260.3 | 251.8 |
+After each phase it ran a full collection and recorded the live heap. It also checked that no private file was left in the staging directory.
 
-### Largest observations in MiB
+### Times in seconds
 
-| Generated chapters | Copy | Target database | SQLite journal | Destination entries | Java heap | Resident memory |
-| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| 1,000 | 0.20 | 1.08 | 0.13 | 0.41 | 39.29 | 140.14 |
-| 10,000 | 2.03 | 5.24 | 0.13 | 4.06 | 207.07 | 331.03 |
-| 25,000 | 5.11 | 12.20 | 0.13 | 10.21 | 237.03 | 377.33 |
+The competing save overlaps the snapshot, so it waits about as long as the snapshot takes. The scheduled write includes its own snapshot and both read-backs. Recovery and rollback include writing and checking the private copy.
 
-Copy and target database sizes were read after recovery. The other columns are sampled peaks and can miss short spikes. The destination column sums directory entries, counting a staging name and a published hard link separately. Memory includes the whole process. The trial reserves 256 MiB from the preview budget and checks for 128 MiB of free space at the recovery target. Those are inputs to the experiment.
+| Library | Rows | Snapshot | Competing save | Scheduled write | Folder scan | Rollback | Recovery | Listing |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 10,000 chapters × 20 pages × 2 revisions | 461,400 | 4.1 | 4.1 | 11.2 | 4.3 | 13.1 | 12.0 | 3.9 |
+| 22,000 chapters × 20 pages × 2 revisions | 1,015,080 | 6.1 | 6.1 | 21.7 | 7.4 | 17.9 | 22.0 | 9.4 |
+| 44,000 chapters × 20 pages × 2 revisions | 2,030,160 | 12.7 | 12.7 | 50.5 | 15.1 | 42.0 | 43.7 | 18.4 |
+
+A separate run at 1,015,080 rows timed the single read alone, the read with checking, the read with checking and encoding, and a staged snapshot. Two rounds took 6.3 and 3.5 s to read, 7.0 and 5.4 s with checking, 6.1 and 8.0 s with encoding and 6.4 and 8.6 s staged. Reading the rows from SQLite takes most of the time, so checking the staged file after the read would shorten the wait little.
+
+### Sizes in MB
+
+| Rows | Copy | Folder after pruning | Recovered database | Live heap after phases | Highest sampled heap |
+| ---: | ---: | ---: | ---: | --- | ---: |
+| 461,400 | 104.5 | 208.9 | 160.3 | 9.26 to 9.38 | 274 |
+| 1,015,080 | 230.1 | 460.2 | 352.2 | 13.05 to 13.17 | 446 |
+| 2,030,160 | 460.4 | 920.8 | 704.2 | 19.77 to 19.93 | 783 |
+
+Copy and database sizes were read after recovery. The live heap is the whole process's Java heap after a full collection, from the start with the chapter open to the end of the last phase. It grows with the library only through SQLite's page cache and the reader's own state, not with the copy. The highest sampled heap includes garbage that the collector had not yet reclaimed. It was highest during the scheduled write. To bound what a copy needs, [LargeCopyHeapTest](../../shared/src/jvmTest/kotlin/app/renkan/backup/LargeCopyHeapTest.kt)'s child process also ran the 1,015,080-row library alone in a 256 MiB JVM. It copied, read back, recovered and counted every row in 70 s.
+
+## What a copy holds in memory
+
+The snapshot streams each row out of the single read. It encodes the row, checks it and appends it to a private file in `staging` under the app's data. Read-back, folder scans and pruning stream the file and keep no rows. Recovery copies the chosen file to a private file while it reads and checks it. Then, in one transaction, it inserts each row as it reads the private file, and compares a digest of the rows read back with a digest of the rows inserted.
+
+Two things still grow with the library.
+
+- Checking keeps each row's identity and the position of the row it names, as two numbers for a lowercase UUID, until the copy ends. That takes tens of bytes for each row, bounded by the row limit. A library at the limit fits within the copy's heap reservation.
+- The single read lasts as long as reading, checking and staging every row, and saves wait that long. A library at the row limit holds saves for about 6 s on this machine.
+
+An encrypted copy is still encrypted in memory. The desktop never encrypts, and Android, which can, keeps its own smaller limits.
 
 ## Desktop limits in use
 
-The desktop app runs with a 1 GiB heap (`-Xmx1g` in [desktopApp/build.gradle.kts](../../desktopApp/build.gradle.kts)). `DESKTOP_COPY_CAPACITY` in [DesktopScheduledBackups.kt](../../shared/src/jvmMain/kotlin/app/renkan/backup/DesktopScheduledBackups.kt) admits nothing larger than the largest measured library. One more run of the trial at 25,000 chapters read 50,010 rows into a 5.11 MiB copy. The whole process's Java heap rose from 111 MiB with the chapter open to a peak of 232.5 MiB.
+The desktop app runs with a 1 GiB heap (`-Xmx1g` in [desktopApp/build.gradle.kts](../../desktopApp/build.gradle.kts)). `DESKTOP_COPY_CAPACITY` in [DesktopScheduledBackups.kt](../../shared/src/jvmMain/kotlin/app/renkan/backup/DesktopScheduledBackups.kt) holds these limits. [DesktopCopyLimitsTest](../../shared/src/jvmTest/kotlin/app/renkan/backup/DesktopCopyLimitsTest.kt) refuses a library one row beyond the row limit and a copy one byte beyond the byte limit, and checks that nothing reached the folder or stayed in staging.
 
 | Limit | Value | Basis |
 | --- | ---: | --- |
-| Rows in a snapshot | 50,000 | Just below the 50,010 rows measured at 25,000 chapters without pages. A larger library is refused as too large before anything is written. |
-| Bytes in a copy | 6 MiB | The measured copy held 5.11 MiB. Text is limited to the same 6 MiB, which a copy can't exceed anyway. |
-| Bytes in one record | 64 KiB | The trial's limit. |
-| Heap reserved for a copy, a scan or a recovery | 256 MiB | The trial's reservation, about twice the 121 MiB rise measured. |
-| Free space on the folder's disk before writing | 12 MiB | Twice the largest copy plus encryption overhead, for the staging file and the published copy. Checked before the snapshot and again while writing. |
-| Free space on the library's disk before recovery | 128 MiB | The trial's check. The recovered database held 12.2 MiB. |
-| Files checked in one folder scan | 100 | A schedule keeps 2 to 30 copies, which leaves room for copies of other schedules. A larger folder is refused rather than partly listed. |
+| Rows in a snapshot | 1,000,000 | Just below the 1,015,080 rows measured. Twice as many rows also copied and recovered, so the limit keeps the wait for saves near 6 s rather than the heap. |
+| Bytes in a copy | 256 MiB | The 1,015,080-row copy held 230.1 MB (219 MiB), and a 460.4 MB copy also verified. Text is limited to the same 256 MiB. |
+| Bytes in one record | 64 KiB | Unchanged. The trial's longest text was 200 characters. |
+| Heap reserved for a copy, a scan or a recovery | 256 MiB | Unchanged. A copy at the row limit leaves the live heap where it was, and the copy, read-back and recovery completed in a 256 MiB JVM. |
+| Free space on the folder's disk before writing | Twice the staged copy plus encryption overhead | Sized from the staged snapshot, for the staging name and the published copy. Checked after the snapshot and again while writing. Before the snapshot, the folder must have some free space. |
+| Free space in the app's data before recovery | The chosen file's size | For the private copy. |
+| Free space on the library's disk before recovery | 512 MiB | The database recovered from 1,015,080 rows held 352.2 MB (336 MiB). A 256 MiB copy grows to about 1.5 times its size as a database. |
+| Files checked in one folder scan | 100 | Unchanged. A schedule keeps 2 to 30 copies, which leaves room for copies of other schedules. |
 
-The copy reserves its heap from the same budget as a backup preview and a restore. At 1 GiB the launcher leaves 736 MiB for backups, after 96 MiB of reader input, 128 MiB of tiles and 64 MiB for the rest of the app. A merge takes 64 MiB of that, and the preview budget holds the remaining full preview reservation of about 508 MiB. A 256 MiB copy fits, but a copy and an open preview can't hold that heap at the same time. A due copy that finds the heap taken reports that it is waiting and tries again a minute later. A copy that fails for another reason, including free space that can't be read, keeps its due time and waits an hour before the next try, so neither the timer nor a window coming to the front reserves the heap or reads the library again in the meantime. That wait is kept in memory, so starting Renkan again tries at once. The reader's decoding budgets are separate and already set aside.
+The row limit counts every page. A local chapter of 20 pages with one revision takes 22 rows: the chapter, its revision and one row for each page. Reading progress, a completion, history and a bookmark add up to four more. One million rows then hold at least 38,000 such chapters, or about 22,000 with two revisions of every chapter. The byte count follows the [format](../backups/format-v1.md) and `payloadSize` in [RenkanFormat.kt](../../shared/src/commonMain/kotlin/app/renkan/backup/RenkanFormat.kt). With a 7-byte entry name such as `001.jpg`, a page takes 219 bytes, the chapter row about 92 and the revision row 94, so a 20-page chapter takes about 4,570 bytes and 256 MiB holds about 58,000 of them. The row limit is reached first unless text is long.
 
-Copies are never encrypted on the desktop. Encryption there waits for a place on the device to keep the recovery secret.
+The snapshot also needs room in the app's data for the staged file, which is as large as the copy. A disk that fills while staging ends the run before anything reaches the folder, and the staged file is deleted.
 
-The row limit counts every page. The measured chapters came from a source and had no pages, so each took 2 rows. A local chapter of 20 pages takes 22: the chapter, its revision and one row for each page. The row limit alone would stop such a library at about 2,270 chapters, but the byte limit stops it first.
+The copy reserves its heap from the same budget as a backup preview and a restore. At 1 GiB the launcher leaves 736 MiB for backups, after 96 MiB of reader input, 128 MiB of tiles and 64 MiB for the rest of the app. A merge takes 64 MiB of that, and the preview budget holds the remaining full preview reservation of about 508 MiB. A 256 MiB copy fits, but a copy and an open preview can't hold that heap at the same time. A due copy that finds the heap taken reports that it is waiting and tries again a minute later. A copy that fails for another reason, including free space that can't be read, keeps its due time and waits an hour before the next try. That wait is kept in memory, so starting Renkan again tries at once.
 
-The byte count follows the [format](../backups/format-v1.md) and `payloadSize` in [RenkanFormat.kt](../../shared/src/commonMain/kotlin/app/renkan/backup/RenkanFormat.kt). A page row takes a 5-byte frame and a 207-byte payload plus its entry name. The payload holds two 36-character IDs, the ordinal, a 64-character content hash, the source ordinal, width, height, byte count and orientation, and an absent failure. With a 7-byte entry name such as `001.jpg`, a page takes 219 bytes. The chapter row takes about 92 bytes and the revision row 94, so a 20-page chapter takes about 4,570 bytes. 6 MiB then holds about 1,370 such chapters. Longer entry names, reading progress and history lower that number.
+## Earlier measurements
 
-Both figures are calculated upper bounds, not measurements. Copies of a larger library are refused as too large until a library with many pages is measured.
-
-These limits stay unmeasured on Windows, Linux and other file systems. They also stay unmeasured for libraries with many pages, many editions, long text or many page revisions.
+Before copies were staged, a trial on arm64 macOS 26.5.2 measured libraries of remote chapters without pages. At 25,000 chapters it read 50,010 rows into a 5.11 MiB copy, and the process's Java heap rose 121 MiB. The desktop limits were then 50,000 rows and 6 MiB. Those runs held every row in memory and no longer describe the desktop.
 
 ## Repeat the trial
 
@@ -61,9 +86,10 @@ From the repository root with the vendor JDK configured, run
 ```sh
 ./gradlew --offline --max-workers=2 --no-daemon :shared:jvmTest \
   --tests 'app.renkan.capacity.NativeCopyCapacityTest' \
-  -Prenkan.capacity=native:1000,10000,25000 -Prenkan.capacityRuns=3
+  -Prenkan.capacity=native:10000x20x2,22000x20x2,44000x20x2 \
+  -Prenkan.capacityHeaps=1g -Prenkan.capacityRuns=1
 ```
 
-Each attempt writes a separate log under `shared/build/capacity/native`. Check the exit status and the `verified=true` marker in each new log. Times are recorded in nanoseconds and sizes in bytes. Ordinary test runs skip the measurements.
+Each shape is chapters × pages × revisions. Each attempt writes a separate log under `shared/build/capacity/native`. Check the exit status and the `verified=true` marker in each new log. Times are recorded in nanoseconds and sizes in bytes. Ordinary test runs skip the measurements.
 
-Before choosing limits, measure libraries with many editions, long text, many page revisions and a populated destination. Check different heap sizes and file systems and repeat on Android with its document providers. See [ADR 0022](../adr/0022-scheduled-backups-in-a-renkan-format.md).
+Still to measure: macOS and Linux, network and removable folders, libraries with many editions or long notes, and Android with its document providers. See [ADR 0022](../adr/0022-scheduled-backups-in-a-renkan-format.md).

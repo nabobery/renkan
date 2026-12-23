@@ -26,11 +26,72 @@ private const val RUN_BYTES = 24
 private const val FRAME_BYTES = 5
 private const val END_BYTES = 29 * 4 + 8 + 32
 
+/** The bytes before a copy's first record: its header, and the run when the copy is scheduled. */
+internal fun copyHeaderBytes(scheduled: Boolean) = HEADER_BYTES + if (scheduled) RUN_BYTES else 0
+
+/** The length of a scheduled copy of [records], from its header through its end. */
+internal fun copyBytes(records: CopyRecords) = copyHeaderBytes(scheduled = true) + records.bytes + FRAME_BYTES + END_BYTES
+
+/** The records of a snapshot, encoded and checked, in the order a copy holds them between its header and its end. */
+internal interface CopyRecords {
+    /** Rows of each kind, in the order of [BackupTable]. */
+    val counts: IntArray
+
+    /** The length of all the frames together. */
+    val bytes: Long
+
+    /** Sends every frame to [output], in order. */
+    fun send(output: (ByteArray, Int, Int) -> Unit)
+}
+
+/**
+ * Encodes rows as the records of a copy whose header takes [headerBytes], one at a time, and sends each frame to
+ * [output] as soon as it is checked. Each row is checked against the rows before it and against every limit,
+ * including room for the header and the end, so [finish] succeeds only when the whole copy fits.
+ */
+internal class RecordEncoder(limits: CopyLimits, private val headerBytes: Int, private val output: (ByteArray) -> Unit) {
+    private val budget = CopyBudget(limits).apply { reserve(headerBytes) }
+    private val checker = RowChecker()
+
+    fun add(row: BackupRow) {
+        checker.add(row)
+        val size = row.payloadSize(budget)
+        budget.row(row.kind, size)
+        budget.reserve(FRAME_BYTES)
+        budget.reserve(size)
+        output(frameOf(row.kind, size))
+        output(row.payload(size))
+    }
+
+    /** Checks what only all the rows together can show, and that the end still fits. */
+    fun finish(): Pair<IntArray, Long> {
+        checker.finish()
+        val bytes = budget.used - headerBytes
+        budget.reserve(FRAME_BYTES + END_BYTES)
+        return budget.counts.copyOf() to bytes
+    }
+}
+
+private class EncodedRecords(private val frames: List<ByteArray>, override val counts: IntArray, override val bytes: Long) : CopyRecords {
+    override fun send(output: (ByteArray, Int, Int) -> Unit) = frames.forEach { output(it, 0, it.size) }
+}
+
 /** Reads and writes the uncompressed stream in docs/backups/format-v1.md. The caller owns the streams. */
 internal class RenkanFormat(private val limits: CopyLimits, private val hash: () -> DecisionHash) {
     fun read(input: BackupInput): RenkanCopy {
+        val rows = mutableListOf<BackupRow>()
+        val header = read(input, rows::add)
+        return RenkanCopy(header, rows)
+    }
+
+    /**
+     * Reads a copy and gives each row to [visit] once it has been checked against the rows before it. Only the end of
+     * the copy proves that it is whole, so whatever [visit] did must be undone when this throws.
+     */
+    fun read(input: BackupInput, visit: (BackupRow) -> Unit): CopyHeader {
         val digest = hash()
         val budget = CopyBudget(limits)
+        val checker = RowChecker()
         fun take(size: Int): ByteArray {
             budget.reserve(size)
             val bytes = ByteArray(size)
@@ -53,7 +114,6 @@ internal class RenkanFormat(private val limits: CopyLimits, private val hash: ()
             val extra = Cursor(take(RUN_BYTES).also(digest::add))
             ScheduledRun(extra.uuid(), extra.long()).also { valid(it.number > 0) }
         } else null
-        val rows = mutableListOf<BackupRow>()
         while (true) {
             val preceding = budget.used
             val frame = take(FRAME_BYTES)
@@ -66,8 +126,8 @@ internal class RenkanFormat(private val limits: CopyLimits, private val hash: ()
                 budget.counts.forEach { valid(end.int() == it) }
                 valid(end.long() == preceding && end.bytes(32).toHexString() == digest.finish().hex)
                 valid(input.read(ByteArray(1), 0, 1) == -1)
-                validateRows(rows)
-                return RenkanCopy(CopyHeader(id, created, run), rows)
+                checker.finish()
+                return CopyHeader(id, created, run)
             }
             val kind = BackupTable.entries.getOrNull(tag - 1) ?: throw InvalidCopy()
             budget.row(kind, size)
@@ -81,66 +141,65 @@ internal class RenkanFormat(private val limits: CopyLimits, private val hash: ()
                 }
             }
             valid(fields.done)
-            rows.add(BackupRow(kind, values))
+            val row = BackupRow(kind, values)
+            checker.add(row)
+            visit(row)
         }
     }
 
-    fun write(copy: RenkanCopy, output: (ByteArray) -> Unit) {
+    /** Encodes the whole copy before writing any of it. */
+    fun write(copy: RenkanCopy, output: (ByteArray) -> Unit) = write(copy.header, encode(copy)) { bytes, offset, length ->
+        output(if (offset == 0 && length == bytes.size) bytes else bytes.copyOfRange(offset, offset + length))
+    }
+
+    /** Checks every row before encoding any. The records stay in memory. */
+    fun encode(copy: RenkanCopy): CopyRecords {
         if (copy.rows.size > limits.snapshot.rows) throw CopyTooLarge()
         validateRows(copy.rows)
-        val digest = hash()
-        val budget = CopyBudget(limits)
-        fun send(size: Int, fill: Packet.() -> Unit) {
-            budget.reserve(size)
-            val packet = Packet(size).apply(fill)
-            digest.add(packet.bytes)
-            output(packet.bytes)
-        }
-        val run = copy.header.run
+        val frames = mutableListOf<ByteArray>()
+        val encoder = RecordEncoder(limits, copyHeaderBytes(copy.header.run != null), frames::add)
+        copy.rows.forEach(encoder::add)
+        val (counts, bytes) = encoder.finish()
+        return EncodedRecords(frames, counts, bytes)
+    }
+
+    /** Writes [records] between [header] and the end. Nothing is written when the whole copy would not fit. */
+    fun write(header: CopyHeader, records: CopyRecords, output: (ByteArray, Int, Int) -> Unit) {
+        val run = header.run
         valid(run == null || run.number > 0)
-        send(HEADER_BYTES) {
+        valid(records.counts.size == BackupTable.entries.size && records.counts.all { it >= 0 } && records.bytes >= 0)
+        if (records.counts.sumOf { it.toLong() } > limits.snapshot.rows) throw CopyTooLarge()
+        val headerBytes = copyHeaderBytes(run != null)
+        if (records.bytes > limits.totalBytes - headerBytes - FRAME_BYTES - END_BYTES) throw CopyTooLarge()
+        val digest = hash()
+        var used = 0L
+        fun send(bytes: ByteArray, offset: Int, length: Int) {
+            digest.add(bytes, offset, length)
+            output(bytes, offset, length)
+            used += length
+        }
+        val start = Packet(headerBytes).apply {
             put(magic)
             int(VERSION)
-            put(copy.header.id.toByteArray())
-            long(copy.header.createdAtMillis)
+            put(header.id.toByteArray())
+            long(header.createdAtMillis)
             byte(if (run == null) 0 else 1)
-        }
-        if (run != null) send(RUN_BYTES) {
-            put(run.schedule.toByteArray())
-            long(run.number)
-        }
-        for (row in copy.rows) {
-            val size = row.payloadSize(budget)
-            budget.row(row.kind, size)
-            send(FRAME_BYTES) {
-                byte(row.kind.ordinal + 1)
-                int(size)
-            }
-            send(size) {
-                row.values.forEachIndexed { i, value ->
-                    if (row.kind.columns[i].nullable) byte(if (value == null) 0 else 1)
-                    when (value) {
-                        is String -> {
-                            val encoded = value.encodeToByteArray()
-                            int(encoded.size)
-                            put(encoded)
-                        }
-                        is Long -> long(value)
-                        is Double -> long(value.toBits())
-                    }
-                }
+            if (run != null) {
+                put(run.schedule.toByteArray())
+                long(run.number)
             }
         }
-        val preceding = budget.used
-        budget.reserve(FRAME_BYTES + END_BYTES)
+        send(start.bytes, 0, headerBytes)
+        records.send(::send)
+        valid(used == headerBytes + records.bytes)
         val end = Packet(FRAME_BYTES + END_BYTES).apply {
             byte(0)
             int(END_BYTES)
-            budget.counts.forEach(::int)
-            long(preceding)
+            records.counts.forEach(::int)
+            long(used)
             put(digest.finish().hex.hexToByteArray())
         }
-        output(end.bytes)
+        output(end.bytes, 0, end.bytes.size)
     }
 }
 
@@ -190,18 +249,49 @@ internal fun copyTextBytes(value: String): Long {
     return length
 }
 
-private fun BackupRow.payloadSize(budget: CopyBudget): Int {
+private fun BackupRow.payloadSize(budget: CopyBudget?): Int {
     var size = 0L
     values.forEachIndexed { index, value ->
         if (kind.columns[index].nullable) size++
         if (value is String) {
             val length = copyTextBytes(value)
-            budget.text(length)
+            budget?.text(length)
             size += 4 + length
         } else if (value != null) size += 8
     }
     if (size > Int.MAX_VALUE) throw CopyTooLarge()
     return size.toInt()
+}
+
+private fun frameOf(kind: BackupTable, size: Int) = Packet(FRAME_BYTES).apply {
+    byte(kind.ordinal + 1)
+    int(size)
+}.bytes
+
+private fun BackupRow.payload(size: Int) = Packet(size).apply {
+    values.forEachIndexed { i, value ->
+        if (kind.columns[i].nullable) byte(if (value == null) 0 else 1)
+        when (value) {
+            is String -> {
+                val encoded = value.encodeToByteArray()
+                int(encoded.size)
+                put(encoded)
+            }
+            is Long -> long(value)
+            is Double -> long(value.toBits())
+        }
+    }
+}.bytes
+
+/** A digest of rows as a copy encodes them, so that two sequences of rows match when their digests do. */
+internal class RowDigest(private val hash: DecisionHash) {
+    fun add(row: BackupRow) {
+        val size = row.payloadSize(null)
+        hash.add(frameOf(row.kind, size))
+        hash.add(row.payload(size))
+    }
+
+    fun finish() = hash.finish()
 }
 
 private class Packet(size: Int) {

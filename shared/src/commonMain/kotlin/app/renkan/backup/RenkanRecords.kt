@@ -14,41 +14,85 @@ import app.renkan.library.storage.ReadingDirection
 import app.renkan.library.storage.ReadingMode
 
 internal fun validateRows(rows: List<BackupRow>) {
-    val records = RecordIndex()
-    rows.forEach { records.add(it) }
-    records.finish()
+    val checker = RowChecker()
+    rows.forEach(checker::add)
+    checker.finish()
 }
 
-private class RecordIndex {
-    private val byKind = BackupTable.entries.associateWith { mutableMapOf<Any, BackupRow>() }
-    private val revisions = mutableSetOf<Pair<Any?, Any?>>()
-    private val ordinals = mutableMapOf<Any?, Int>()
-    private val sources = mutableSetOf<Pair<Any?, Any?>>()
-    private val categoryNames = mutableSetOf<String>()
-    private val listed = mutableSetOf<Pair<Any?, Any?>>()
-    private val imported = mutableSetOf<Pair<Any?, Any?>>()
-    private val searches = mutableSetOf<Pair<Any?, Any?>>()
+/**
+ * Checks rows one at a time against the rows before them, so that a copy can be checked while it streams. It keeps
+ * only what later rows can refer to: each identity, as two numbers when it is a lowercase UUID, and the position of
+ * the row it refers to. Its memory grows with the number of rows, by tens of bytes for each page.
+ */
+internal class RowChecker {
+    private val series = Ids()
+    private val editions = Ids()
+    private val chapters = Ids()
+    private val revisions = Ids()
+    private val pages = Ids()
+    private val categories = Ids()
+    private val collections = Ids()
+    private val importedCategories = Ids()
+    private val receipts = Ids()
+    private val importedSearches = Ids()
+    private val searches = Ids()
+
+    private val chapterEdition = IntList()
+    private val revisionChapter = IntList()
+    private val revisionPages = IntList()
+    private val pageRevision = IntList()
+    private val importedCategoryCollection = IntList()
+    private val progressGeneration = LongList()
+    private var revisionsWithPages = 0
+    private var commits = 0
+    private var filterCount = 0
     private var lastSequence = 0L
 
-    private fun find(kind: BackupTable, key: Any?): BackupRow = byKind.getValue(kind)[key] ?: throw InvalidCopy()
+    private val revisionNumbers = Pairs()
+    private val sourceOrdinals = Pairs()
+    private val progress = Pairs()
+    private val completions = Pairs()
+    private val bookmarks = Pairs()
+    private val histories = Pairs()
+    private val memberships = Pairs()
+    private val remoteEditions = Pairs()
+    private val remoteChapters = Pairs()
+    private val listed = Pairs()
+    private val remoteGroups = Pairs()
+    private val importedSources = Pairs()
+    private val importedEditions = Pairs()
+    private val importedChapters = Pairs()
+    private val importedPositions = Pairs()
+    private val importedTexts = Pairs()
+    private val importedMemberships = Pairs()
+    private val receiptGroups = Pairs()
+    private val receiptCounts = Pairs()
+    private val filters = Pairs()
+    private val filterSteps = Pairs()
+    private val categoryNames = HashSet<String>()
+    private val searchNames = HashSet<Pair<Any?, Any?>>()
 
     fun add(row: BackupRow) = with(row) {
         validateFields()
-        val key = when (kind) {
-            Completion, Membership, RemoteGroup, ImportedSource, ReceiptGroup, Filter -> values[0] to values[1]
-            ImportedText, ReceiptCount, FilterStep -> Triple(values[0], values[1], values[2])
-            ImportedMembership -> values[1] to values[2]
-            Commit -> get("attempt_id")
-            else -> values.first()
-        } ?: throw InvalidCopy()
-        valid(byKind.getValue(kind).put(key, row) == null)
         when (kind) {
-            Series -> valid(text("title").isNotBlank())
-            Edition -> find(Series, get("series_id"))
-            Chapter -> find(Edition, get("edition_id"))
+            Series -> {
+                series.add(text("id"))
+                valid(text("title").isNotBlank())
+            }
+            Edition -> {
+                editions.add(text("id"))
+                series.find(get("series_id"))
+            }
+            Chapter -> {
+                chapters.add(text("id"))
+                chapterEdition.add(editions.find(get("edition_id")))
+            }
             Revision -> {
-                find(Chapter, get("chapter_id"))
-                valid(revisions.add(get("chapter_id") to get("revision")))
+                revisions.add(text("id"))
+                val chapter = chapters.find(get("chapter_id"))
+                revisionChapter.add(chapter)
+                revisionPages.add(0)
+                valid(revisionNumbers.add(chapter.toLong(), number("revision")))
                 if (get("publication_date") != null) {
                     try {
                         PublicationDate.parse(text("publication_date"))
@@ -58,112 +102,159 @@ private class RecordIndex {
                 }
             }
             Page -> {
-                val revision = get("manifest_revision_id")
-                find(Revision, revision)
-                val ordinal = ordinals[revision] ?: 0
+                pages.add(text("id"))
+                val revision = revisions.find(get("manifest_revision_id"))
+                val ordinal = revisionPages[revision]
                 valid(number("ordinal") == ordinal.toLong())
-                ordinals[revision] = ordinal + 1
-                if (get("source_ordinal") != null) valid(sources.add(revision to get("source_ordinal")))
+                if (ordinal == 0) revisionsWithPages++
+                revisionPages[revision] = ordinal + 1
+                if (get("source_ordinal") != null) valid(sourceOrdinals.add(revision.toLong(), number("source_ordinal")))
+                pageRevision.add(revision)
                 validatePage()
             }
-            Progress, Completion -> {
-                val chapter = get("chapter_id")
-                find(Chapter, chapter)
-                val revision = get("manifest_revision_id")
-                if (revision != null) valid(find(Revision, revision)["chapter_id"] == chapter)
-                if (kind == Progress) validateProgress() else {
-                    val progress = byKind.getValue(Progress)[chapter]
-                    valid(number("generation") <= (progress?.number("generation") ?: 0L))
-                }
+            Progress -> {
+                val chapter = chapters.find(get("chapter_id"))
+                valid(progress.put(chapter.toLong(), 0, progressGeneration.size))
+                progressGeneration.add(number("generation"))
+                validateProgress(revisionOf(chapter))
             }
-            Bookmark, History -> find(Chapter, get("chapter_id"))
+            Completion -> {
+                val chapter = chapters.find(get("chapter_id"))
+                val generation = number("generation")
+                valid(completions.add(chapter.toLong(), generation))
+                revisionOf(chapter)
+                val current = progress[chapter.toLong(), 0]
+                valid(generation <= if (current < 0) 0L else progressGeneration[current])
+            }
+            Bookmark -> valid(bookmarks.add(chapters.find(get("chapter_id")).toLong(), 0))
+            History -> valid(histories.add(chapters.find(get("chapter_id")).toLong(), 0))
             Category -> {
+                categories.add(text("id"))
                 val name = text("name")
                 valid(name.isNotBlank() && name.trim() == name)
                 valid(categoryNames.add(name.map { if (it in 'A'..'Z') it.lowercaseChar() else it }.joinToString("")))
             }
             Membership -> {
-                find(Category, get("category_id"))
-                find(Edition, get("edition_id"))
+                val edition = editions.find(get("edition_id"))
+                valid(memberships.add(edition.toLong(), categories.find(get("category_id")).toLong()))
             }
-            RemoteEdition -> find(Edition, get("edition_id"))
+            RemoteEdition -> valid(remoteEditions.add(editions.find(get("edition_id")).toLong(), 0))
             RemoteChapter, BackupTable.ImportedChapter -> {
-                val edition = get("edition_id")
-                valid(find(Chapter, get("chapter_id"))["edition_id"] == edition)
+                val chapter = chapters.find(get("chapter_id"))
+                val edition = editions.find(get("edition_id"))
+                valid(chapterEdition[chapter] == edition)
                 if (kind == RemoteChapter) {
-                    find(RemoteEdition, edition)
+                    valid(remoteChapters.add(chapter.toLong(), 0))
+                    valid(remoteEditions.contains(edition.toLong(), 0))
                     valid(get("name") != "")
-                    if (get("listed") == 1L) valid(listed.add(edition to get("position")))
+                    if (get("listed") == 1L) valid(listed.add(edition.toLong(), number("position")))
                 } else {
-                    find(ImportedEdition, edition)
-                    valid(imported.add(edition to get("position")))
+                    valid(importedChapters.add(chapter.toLong(), 0))
+                    valid(importedEditions.contains(edition.toLong(), 0))
+                    valid(importedPositions.add(edition.toLong(), number("position")))
                     valid(get("read_duration_ms") == null || get("read_at") != null)
                 }
             }
             RemoteGroup -> {
-                find(RemoteChapter, get("chapter_id"))
+                val chapter = chapters.find(get("chapter_id"))
+                valid(remoteChapters.contains(chapter.toLong(), 0))
+                valid(remoteGroups.add(chapter.toLong(), number("position")))
                 valid(text("name").isNotEmpty())
             }
-            Collection -> valid(ImportFormat.entries.any { it.code == get("format") })
+            Collection -> {
+                collections.add(text("id"))
+                valid(ImportFormat.entries.any { it.code == get("format") })
+            }
             ImportedSource -> {
-                find(Collection, get("collection_id"))
+                val collection = collections.find(get("collection_id"))
+                valid(importedSources.add(collection.toLong(), number("origin")))
                 valid(get("label") != "" && (get("shown_label") == null || get("shown_label") == get("label")))
             }
             ImportedEdition, ImportedSearch -> {
-                find(ImportedSource, get("collection_id") to get("origin"))
-                if (kind == ImportedEdition) find(Edition, get("edition_id")) else valid(text("name").isNotEmpty())
+                val collection = collections.find(get("collection_id"))
+                valid(importedSources.contains(collection.toLong(), number("origin")))
+                if (kind == ImportedEdition) {
+                    valid(importedEditions.put(editions.find(get("edition_id")).toLong(), 0, collection))
+                } else {
+                    importedSearches.add(text("id"))
+                    valid(text("name").isNotEmpty())
+                }
             }
             ImportedText -> {
-                find(ImportedEdition, get("edition_id"))
-                valid(get("kind") == "genre" || get("kind") == "excluded_translator")
+                val edition = editions.find(get("edition_id"))
+                valid(importedEditions.contains(edition.toLong(), 0))
+                val textKind = when (get("kind")) {
+                    "genre" -> 0L
+                    "excluded_translator" -> 1L
+                    else -> throw InvalidCopy()
+                }
+                valid(importedTexts.add(edition.toLong(), number("position") * 2 + textKind))
             }
             ImportedCategory -> {
-                find(Collection, get("collection_id"))
-                if (get("category_id") != null) find(Category, get("category_id"))
+                importedCategories.add(text("id"))
+                importedCategoryCollection.add(collections.find(get("collection_id")))
+                if (get("category_id") != null) categories.find(get("category_id"))
                 valid(text("name").isNotEmpty())
             }
             ImportedMembership -> {
-                valid(find(ImportedEdition, get("edition_id"))["collection_id"] == get("collection_id"))
-                valid(find(ImportedCategory, get("imported_category_id"))["collection_id"] == get("collection_id"))
+                val collection = collections.find(get("collection_id"))
+                val edition = editions.find(get("edition_id"))
+                val category = importedCategories.find(get("imported_category_id"))
+                valid(importedEditions[edition.toLong(), 0] == collection && importedCategoryCollection[category] == collection)
+                valid(importedMemberships.add(edition.toLong(), category.toLong()))
             }
             Receipt -> {
-                find(Collection, get("collection_id"))
+                receipts.add(text("attempt_id"))
+                collections.find(get("collection_id"))
                 val merge = get("mode") == "merge"
                 valid(merge || get("mode") == "fresh")
                 valid((get("merge_version") != null) == merge && (get("decision_sha256") != null) == merge)
                 valid(get("app") != "")
             }
             ReceiptGroup -> {
-                find(Receipt, get("attempt_id"))
-                valid(ImportGroup.entries.any { it.code == get("name") })
+                val receipt = receipts.find(get("attempt_id"))
+                val group = ImportGroup.entries.indexOfFirst { it.code == get("name") }
+                valid(group >= 0 && receiptGroups.add(receipt.toLong(), group.toLong()))
             }
             ReceiptCount -> {
-                find(Receipt, get("attempt_id"))
-                valid(ImportRecord.entries.any { it.code == get("record") } && ImportOutcome.entries.any { it.code == get("outcome") })
+                val receipt = receipts.find(get("attempt_id"))
+                val record = ImportRecord.entries.indexOfFirst { it.code == get("record") }
+                val outcome = ImportOutcome.entries.indexOfFirst { it.code == get("outcome") }
+                valid(record >= 0 && outcome >= 0)
+                valid(receiptCounts.add(receipt.toLong(), (record.toLong() shl 32) or outcome.toLong()))
             }
             Commit -> {
-                find(Receipt, get("attempt_id"))
+                valid(receipts.find(get("attempt_id")) == commits)
+                commits++
                 valid(number("sequence") > lastSequence)
                 lastSequence = number("sequence")
             }
             Search -> {
+                searches.add(text("id"))
                 valid(text("name").isNotEmpty() && text("name").trim(' ') == get("name"))
-                valid(searches.add(get("origin") to get("name")))
+                valid(searchNames.add(get("origin") to get("name")))
             }
             Filter -> {
-                find(Search, get("search_id"))
+                val search = searches.find(get("search_id"))
+                valid(filters.put(search.toLong(), number("position"), filterCount++))
                 validateFilter()
             }
             FilterStep -> {
-                find(Filter, get("search_id") to get("position"))
+                val filter = filters[searches.find(get("search_id")).toLong(), number("position")]
+                valid(filter >= 0 && filterSteps.add(filter.toLong(), number("depth")))
                 valid(number("among") > number("earlier"))
             }
         }
         Unit
     }
 
-    private fun BackupRow.validateProgress() {
-        val revision = get("manifest_revision_id")
+    /** The revision a reading row names, which must belong to its [chapter], or -1 when it names none. */
+    private fun BackupRow.revisionOf(chapter: Int): Int {
+        val id = get("manifest_revision_id") ?: return -1
+        return revisions.find(id).also { valid(revisionChapter[it] == chapter) }
+    }
+
+    private fun BackupRow.validateProgress(revision: Int) {
         val place = get("page_id") != null
         valid(place == (get("page_offset") != null))
         valid(place == (get("mode") != null) && place == (get("direction") != null))
@@ -171,15 +262,162 @@ private class RecordIndex {
         if (place) {
             valid(ReadingMode.entries.any { it.code == get("mode") })
             valid(ReadingDirection.entries.any { it.code == get("direction") })
-            valid(find(Page, get("page_id"))["manifest_revision_id"] == revision)
+            valid(pageRevision[pages.find(get("page_id"))] == revision)
         }
-        if (get("furthest_page_id") != null) valid(find(Page, get("furthest_page_id"))["manifest_revision_id"] == revision)
+        if (get("furthest_page_id") != null) valid(pageRevision[pages.find(get("furthest_page_id"))] == revision)
     }
 
     fun finish() {
-        valid(ordinals.size == byKind.getValue(Revision).size)
-        valid(byKind.getValue(Receipt).keys.toList() == byKind.getValue(Commit).keys.toList())
+        valid(revisionsWithPages == revisions.size)
+        valid(commits == receipts.size)
     }
+}
+
+/** Identities of one kind, each with the position of its row among the rows of that kind. */
+private class Ids {
+    private val uuids = Pairs()
+    private val others = HashMap<String, Int>()
+    private val bits = LongArray(2)
+    var size = 0
+        private set
+
+    fun add(id: String) {
+        val added = if (uuid(id, bits)) uuids.put(bits[0], bits[1], size) else others.put(id, size) == null
+        valid(added)
+        size++
+    }
+
+    fun find(id: Any?): Int {
+        val text = id as? String ?: throw InvalidCopy()
+        val found = if (uuid(text, bits)) uuids[bits[0], bits[1]] else others[text] ?: -1
+        valid(found >= 0)
+        return found
+    }
+}
+
+/** Reads a lowercase UUID into two numbers. Any other text, including the same UUID in capitals, stays text. */
+private fun uuid(text: String, into: LongArray): Boolean {
+    if (text.length != 36) return false
+    var high = 0L
+    var low = 0L
+    var digits = 0
+    for (i in 0 until 36) {
+        val c = text[i]
+        if (i == 8 || i == 13 || i == 18 || i == 23) {
+            if (c != '-') return false
+            continue
+        }
+        val value = when (c) {
+            in '0'..'9' -> c - '0'
+            in 'a'..'f' -> c - 'a' + 10
+            else -> return false
+        }
+        if (digits++ < 16) high = (high shl 4) or value.toLong() else low = (low shl 4) or value.toLong()
+    }
+    into[0] = high
+    into[1] = low
+    return true
+}
+
+/** An open-addressing map from two numbers to a nonnegative position. A set stores position 0. */
+private class Pairs {
+    private var first = LongArray(16)
+    private var second = LongArray(16)
+    private var values = IntArray(16) { -1 }
+    private var size = 0
+
+    operator fun get(a: Long, b: Long): Int {
+        var i = slot(a, b, values.size)
+        while (true) {
+            val value = values[i]
+            if (value < 0 || first[i] == a && second[i] == b) return value
+            i = (i + 1) and (values.size - 1)
+        }
+    }
+
+    fun contains(a: Long, b: Long) = get(a, b) >= 0
+
+    fun add(a: Long, b: Long) = put(a, b, 0)
+
+    /** False, leaving the map unchanged, when it already holds [a] and [b]. */
+    fun put(a: Long, b: Long, value: Int): Boolean {
+        require(value >= 0)
+        if ((size + 1) * 10L > values.size * 7L) grow()
+        var i = slot(a, b, values.size)
+        while (values[i] >= 0) {
+            if (first[i] == a && second[i] == b) return false
+            i = (i + 1) and (values.size - 1)
+        }
+        first[i] = a
+        second[i] = b
+        values[i] = value
+        size++
+        return true
+    }
+
+    private fun grow() {
+        val oldFirst = first
+        val oldSecond = second
+        val oldValues = values
+        check(oldValues.size <= Int.MAX_VALUE / 2)
+        val capacity = oldValues.size * 2
+        first = LongArray(capacity)
+        second = LongArray(capacity)
+        values = IntArray(capacity) { -1 }
+        for (j in oldValues.indices) {
+            if (oldValues[j] < 0) continue
+            var i = slot(oldFirst[j], oldSecond[j], capacity)
+            while (values[i] >= 0) i = (i + 1) and (capacity - 1)
+            first[i] = oldFirst[j]
+            second[i] = oldSecond[j]
+            values[i] = oldValues[j]
+        }
+    }
+
+    private fun slot(a: Long, b: Long, capacity: Int): Int {
+        var h = a * -0x61c8864680b583ebL + b
+        h = (h xor (h ushr 33)) * -0xae502812aa7333L
+        h = (h xor (h ushr 33)) * -0x3b314601e57a13adL
+        return (h xor (h ushr 33)).toInt() and (capacity - 1)
+    }
+}
+
+private fun grown(size: Int): Int {
+    check(size <= Int.MAX_VALUE / 2)
+    return size * 2
+}
+
+private class IntList {
+    private var items = IntArray(16)
+    var size = 0
+        private set
+
+    fun add(value: Int) {
+        if (size == items.size) items = items.copyOf(grown(size))
+        items[size++] = value
+    }
+
+    operator fun get(index: Int): Int {
+        valid(index in 0 until size)
+        return items[index]
+    }
+
+    operator fun set(index: Int, value: Int) {
+        items[index] = value
+    }
+}
+
+private class LongList {
+    private var items = LongArray(16)
+    var size = 0
+        private set
+
+    fun add(value: Long) {
+        if (size == items.size) items = items.copyOf(grown(size))
+        items[size++] = value
+    }
+
+    operator fun get(index: Int): Long = items[index]
 }
 
 private fun BackupRow.text(name: String) = get(name) as String
