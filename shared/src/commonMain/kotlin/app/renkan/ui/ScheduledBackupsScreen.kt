@@ -40,6 +40,7 @@ import androidx.compose.ui.unit.dp
 import app.renkan.backup.CopyFileProblem
 import app.renkan.backup.CopyOutcome
 import app.renkan.backup.DailySchedule
+import app.renkan.backup.ExportTarget
 import app.renkan.backup.FEWEST_KEPT_COPIES
 import app.renkan.backup.MOST_KEPT_COPIES
 import app.renkan.backup.RecoveryProblem
@@ -54,9 +55,12 @@ internal const val RECOVERY_STATUS_TAG = "recovery-status"
 private const val SUGGESTED_KEPT = 7
 private const val SEPARATE_SCHEDULE = "Setting up again starts a separate schedule, which never deletes the earlier schedule's copies."
 
-/** The daily schedule to a folder, its latest result, and recovery of an empty library from a folder of copies. */
+/**
+ * The daily schedule to a folder, its latest result, and recovery of an empty library from a folder of copies. With
+ * [onExport] a file for another app can be exported from here.
+ */
 @Composable
-internal fun ScheduledBackupsScreen(backups: ScheduledBackups, onBack: () -> Unit, modifier: Modifier = Modifier) {
+internal fun ScheduledBackupsScreen(backups: ScheduledBackups, onBack: () -> Unit, modifier: Modifier = Modifier, onExport: (() -> Unit)? = null) {
     val state = backups.state.collectAsState().value
     Scaffold(
         modifier = modifier,
@@ -91,6 +95,11 @@ internal fun ScheduledBackupsScreen(backups: ScheduledBackups, onBack: () -> Uni
                 }
             }
             Recovery(state.recovery, backups)
+            onExport?.let { export ->
+                Heading("Export for another app")
+                Explanation("Saves a file of your library or one collection that ${ExportTarget.all.joinToString(" or ") { it.app }} can restore.")
+                OutlinedButton(onClick = export, modifier = Modifier.repositoryContent()) { Text("Export a backup") }
+            }
         }
     }
 }
@@ -178,7 +187,7 @@ private fun KeptField(value: String, onChange: (String) -> Unit) {
 }
 
 @Composable
-private fun Choice(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+internal fun Choice(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
     Row(
         Modifier.repositoryContent().toggleable(checked, role = Role.Checkbox, onValueChange = onChange),
         verticalAlignment = Alignment.CenterVertically,
@@ -233,7 +242,7 @@ private fun Recovery(recovery: RecoveryState, backups: ScheduledBackups) {
 }
 
 /** [count] with a comma between each group of three digits. */
-private fun grouped(count: Int): String = count.toString().reversed().chunked(3).joinToString(",").reversed()
+internal fun grouped(count: Int): String = count.toString().reversed().chunked(3).joinToString(",").reversed()
 
 private fun unusableText(unusable: Map<CopyFileProblem, Int>): String {
     val parts = CopyFileProblem.entries.mapNotNull { problem ->

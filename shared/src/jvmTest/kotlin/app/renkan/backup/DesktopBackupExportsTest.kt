@@ -1,0 +1,337 @@
+package app.renkan.backup
+
+import app.renkan.library.LibraryController
+import app.renkan.library.access.ChapterPicker
+import app.renkan.library.access.NoGrants
+import app.renkan.library.access.PathDocuments
+import app.renkan.library.storage.assertReplayed
+import app.renkan.library.storage.exportLimits
+import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.query
+import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.seed
+import app.renkan.reader.ResourceBudget
+import java.nio.file.Files
+import java.nio.file.Path
+import java.time.LocalDate
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertIs
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
+
+private const val MIB = 1024L * 1024
+private val testCapacity = ExportCapacity(chapters = 100, heapBytes = MIB, read = exportLimits(), file = BackupLimits())
+
+class DesktopBackupExportsTest {
+    private class Desktop(
+        databasePath: String,
+        capacity: ExportCapacity = testCapacity,
+        val memory: ResourceBudget = ResourceBudget(16 * MIB),
+        beforePublish: suspend (Path) -> Unit = {},
+    ) {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val library = LibraryController(databasePath, PathDocuments(), object : ChapterPicker {
+            override suspend fun pickArchive() = error("Unexpected archive")
+            override suspend fun pickFolder() = error("Unexpected folder")
+        }, NoGrants, scope)
+
+        @Volatile var picked: Path? = null
+        val suggested = mutableListOf<String>()
+        val exports = DesktopBackupExports(
+            library, memory, scope, { name -> suggested += name; picked }, capacity, format = { "at $it" },
+            today = { LocalDate.of(2026, 12, 23) }, beforePublish = beforePublish,
+        )
+
+        suspend fun await(condition: (ExportState) -> Boolean): ExportState = withTimeout(20_000) { exports.state.first(condition) }
+
+        suspend fun ready(): ExportSource.Collection {
+            library.state.first { it.loaded && it.categoriesCurrent && it.activity == null }
+            exports.findSources()
+            return await { it.loaded }.sources.filterIsInstance<ExportSource.Collection>().single()
+        }
+
+        /** Clears what an earlier call showed, so that the next result can't be mistaken for it. */
+        suspend fun cleared() {
+            if (exports.state.value.step == ExportStep.Idle) return
+            exports.dismiss()
+            await { it.step == ExportStep.Idle }
+        }
+
+        suspend fun reviewed(request: ExportRequest): ExportReview {
+            cleared()
+            exports.review(request)
+            val step = await { it.step !is ExportStep.Idle && it.step != ExportStep.Reading }.step
+            return assertIs<ExportStep.Reviewed>(step, "$step").review
+        }
+
+        suspend fun refused(request: ExportRequest): ExportProblem {
+            cleared()
+            exports.review(request)
+            return assertIs<ExportStep.Refused>(await { it.step is ExportStep.Refused || it.step is ExportStep.Reviewed }.step).problem
+        }
+
+        suspend fun saved(to: Path): ExportStep {
+            picked = to
+            exports.save()
+            return await { it.step is ExportStep.Saved || it.step is ExportStep.Refused }.step
+        }
+
+        suspend fun close() {
+            exports.close()
+            library.close()
+            scope.cancel()
+        }
+    }
+
+    private suspend fun decoded(file: Path, app: AndroidBackupApp): ImportSnapshot {
+        val result = CompressedBackup().decode(app) { Files.newInputStream(file) }
+        val decoded = assertIs<BackupDecoding.Decoded>(result)
+        assertEquals(BackupEncoding.VerifiedGzip, decoded.encoding)
+        return decoded.snapshot
+    }
+
+    /** Runs [body] with a library in a data folder of its own, and an empty folder beside it for files. */
+    private fun exportTest(body: suspend (path: String, folder: Path) -> Unit) = libraryTest { root ->
+        val base = Path.of(root).parent
+        val path = Files.createDirectories(base.resolve("data")).resolve("library.db").toString()
+        body(path, Files.createDirectory(base.resolve("out")))
+    }
+
+    private fun names(folder: Path) = Files.list(folder).use { files -> files.map { it.fileName.toString() }.sorted().toList() }
+
+    private suspend fun seedLibrary(path: String) = seed(path) {
+        category("Reading", 12) { varint(100, 64) }
+        source(42, "Sample source")
+        series(42, "/manga/one") {
+            text(3, "One"); varint(13, 1_700_000_000_000); varint(17, 12); varint(101, 4); varint(103, 2); text(110, "Private note")
+            chapter("/manga/one/1", "Chapter 1") { varint(4, 1); varint(5, 1); varint(6, 9); varint(10, 1) }
+            chapter("/manga/one/2", "Chapter 2") { varint(6, 3); varint(10, 0) }
+        }
+        series(42, "/manga/outside") { varint(100, 0); chapter("/manga/outside/1") { varint(5, 1) } }
+        generatedSearch(42)
+        generatedSearch(42, query = "", filters = "")
+        generatedSearch(42, query = "", filters = "[]")
+    }
+
+    @Test
+    fun bothFormatsRoundTripThroughTheSavedFile() = exportTest { path, folder ->
+        seedLibrary(path)
+        val desktop = Desktop(path)
+        try {
+            val collection = desktop.ready()
+            assertEquals("at ${collection.firstImported.epochMillis}", collection.firstImported.text)
+            assertEquals(ExportSource.Library, desktop.exports.state.value.sources.first())
+            for (target in ExportTarget.all) {
+                val request = ExportRequest(collection, target, paths = true, searches = true, acknowledged = true)
+                val review = desktop.reviewed(request)
+                assertEquals(ExportReview(request, 2, 3, 0, if (target.savesSearches) 1 else 0, if (target.savesSearches) 2 else 3, if (target == ExportTarget.Komikku) 2 else 0), review)
+                val file = folder.resolve("${target.app}.tachibk")
+                assertEquals(ExportStep.Saved(review), desktop.saved(file))
+                val app = if (target == ExportTarget.Komikku) AndroidBackupApp.Komikku else AndroidBackupApp.Mihon
+                val snapshot = decoded(file, app)
+                val book = snapshot.series.single { it.isInLibrary.value }
+                assertEquals("42" to "/manga/one", book.key.source.exactText to book.key.key)
+                assertEquals("Sample source", snapshot.sources.single().name)
+                assertEquals(1_700_000_000_000, book.addedAt.value.raw)
+                assertEquals(4, book.chapterFlags.value)
+                assertEquals(2, book.viewerFlags)
+                assertFalse(book.notes.isWritten)
+                assertEquals(listOf("Reading"), snapshot.categories.map { it.name })
+                assertEquals(snapshot.categories.map { it.order.value }, book.categoryOrders)
+                val first = book.chapters.single { it.key == "/manga/one/1" }
+                assertTrue(first.isRead.value && first.isBookmarked.value)
+                assertEquals(9, first.lastPage.value.index)
+                val second = book.chapters.single { it.key == "/manga/one/2" }
+                assertFalse(second.isRead.value || second.isBookmarked.value)
+                assertEquals(3, second.lastPage.value.index)
+                val outside = snapshot.series.single { !it.isInLibrary.value }
+                assertEquals("/manga/outside", outside.key.key)
+                assertTrue(outside.chapters.single().isBookmarked.value)
+                if (target.savesSearches) {
+                    val search = snapshot.savedSearches.single()
+                    assertEquals("" to "[]", search.query.value to search.filters.value)
+                } else {
+                    assertTrue(snapshot.savedSearches.isEmpty())
+                }
+            }
+            assertEquals(listOf("renkan-mihon-2026-12-23.tachibk", "renkan-komikku-2026-12-23.tachibk"), desktop.suggested)
+            assertEquals(ExportTarget.all.map { "${it.app}.tachibk" }.sorted(), names(folder))
+            assertEquals(0L, desktop.memory.inUse)
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun repeatedKomikkuImportsOfTheFileAddNoSavedSearch() = exportTest { path, folder ->
+        seedLibrary(path)
+        val desktop = Desktop(path)
+        val file = folder.resolve("komikku.tachibk")
+        try {
+            val request = ExportRequest(desktop.ready(), ExportTarget.Komikku, paths = true, searches = true, acknowledged = true)
+            desktop.reviewed(request)
+            assertIs<ExportStep.Saved>(desktop.saved(file))
+        } finally {
+            desktop.close()
+        }
+        val result = assertIs<BackupDecoding.Decoded>(CompressedBackup().decode(AndroidBackupApp.Komikku) { Files.newInputStream(file) })
+        assertEquals(listOf(Stated("[]", true)), result.snapshot.savedSearches.map { it.filters })
+        val contents = androidContents(result)
+        val restored = "$path.restored"
+        seed(restored, contents)
+        assertReplayed(restored, contents, consenting(Q))
+        assertEquals(1, query(restored, "SELECT name FROM imported_saved_search").size)
+    }
+
+    @Test
+    fun theFacadeRefusesWhatWasNotAgreedTo() = exportTest { path, folder ->
+        seedLibrary(path)
+        val desktop = Desktop(path)
+        try {
+            val collection = desktop.ready()
+            assertEquals(ExportProblem.NeedsPathAgreement, desktop.refused(ExportRequest(collection, ExportTarget.Mihon, notes = true)))
+            assertEquals(ExportProblem.NeedsAcknowledgement, desktop.refused(ExportRequest(collection, ExportTarget.Komikku, paths = true)))
+            desktop.picked = folder.resolve("never.tachibk")
+            desktop.exports.save()
+            assertTrue(names(folder).isEmpty())
+            assertTrue(desktop.suggested.isEmpty())
+
+            val plain = ExportRequest(collection, ExportTarget.Komikku, paths = true, acknowledged = true, categories = false)
+            desktop.reviewed(plain)
+            val withoutChoices = folder.resolve("plain.tachibk")
+            assertIs<ExportStep.Saved>(desktop.saved(withoutChoices))
+            val snapshot = decoded(withoutChoices, AndroidBackupApp.Komikku)
+            assertTrue(snapshot.savedSearches.isEmpty() && snapshot.categories.isEmpty())
+            assertTrue(snapshot.series.none { it.notes.isWritten || it.categoryOrders.isNotEmpty() })
+
+            desktop.reviewed(plain.copy(notes = true))
+            val withNotes = folder.resolve("notes.tachibk")
+            assertIs<ExportStep.Saved>(desktop.saved(withNotes))
+            assertEquals("Private note", decoded(withNotes, AndroidBackupApp.Komikku).series.single { it.isInLibrary.value }.notes.value)
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun aFailedOrCancelledSaveLeavesNoFileAndKeepsTheEarlierOne() = exportTest { path, folder ->
+        seedLibrary(path)
+        val destination = Files.writeString(folder.resolve("export.tachibk"), "earlier")
+        val staged = CompletableDeferred<Path>()
+        val tiny = ExportCapacity(100, MIB, exportLimits(), BackupLimits(maxCompressedBytes = 16))
+        for (capacity in listOf(tiny, testCapacity)) {
+            val desktop = Desktop(path, capacity, beforePublish = { file ->
+                staged.complete(file)
+                awaitCancellation()
+            })
+            try {
+                val request = ExportRequest(desktop.ready(), ExportTarget.Mihon, paths = true)
+                desktop.reviewed(request)
+                if (capacity === tiny) {
+                    assertEquals(ExportStep.Refused(ExportProblem.TooLarge), desktop.saved(destination))
+                } else {
+                    desktop.picked = destination
+                    desktop.exports.save()
+                    val file = withTimeout(20_000) { staged.await() }
+                    assertEquals(folder, file.parent)
+                    assertTrue(Files.exists(file))
+                    desktop.exports.cancel()
+                    desktop.await { it.step == ExportStep.Idle }
+                }
+                assertEquals(listOf("export.tachibk"), names(folder))
+                assertEquals("earlier", Files.readString(destination))
+                assertEquals(0L, desktop.memory.inUse)
+            } finally {
+                desktop.close()
+            }
+        }
+    }
+
+    @Test
+    fun closingDuringASaveRemovesTheStagedFile() = exportTest { path, folder ->
+        seedLibrary(path)
+        val staged = CompletableDeferred<Path>()
+        val desktop = Desktop(path, beforePublish = { staged.complete(it); awaitCancellation() })
+        try {
+            desktop.reviewed(ExportRequest(desktop.ready(), ExportTarget.Mihon, paths = true))
+            desktop.picked = folder.resolve("export.tachibk")
+            desktop.exports.save()
+            withTimeout(20_000) { staged.await() }
+            desktop.exports.close()
+            assertTrue(names(folder).isEmpty())
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun aLibraryBeyondTheLimitsOrWithoutMemoryIsRefusedBeforeWriting() = exportTest { path, folder ->
+        seedLibrary(path)
+        val small = Desktop(path, ExportCapacity(chapters = 2, heapBytes = MIB, read = exportLimits(), file = BackupLimits()))
+        try {
+            val request = ExportRequest(small.ready(), ExportTarget.Mihon, paths = true)
+            assertEquals(ExportProblem.TooLarge, small.refused(request))
+            val lease = small.memory.tryReserve(small.memory.capacity)
+            try {
+                assertEquals(ExportProblem.CapacityUnavailable, small.refused(request))
+            } finally {
+                lease?.release()
+            }
+        } finally {
+            small.close()
+        }
+        val desktop = Desktop(path, testCapacity.let { ExportCapacity(it.chapters, it.heapBytes, exportLimits(amplyLimited.copy(maxRows = 1)), it.file) })
+        try {
+            assertEquals(ExportProblem.TooLarge, desktop.refused(ExportRequest(desktop.ready(), ExportTarget.Mihon, paths = true)))
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun aDestinationAmongTheAppsOwnFilesIsRefused() = exportTest { path, folder ->
+        seedLibrary(path)
+        val data = Path.of(path).parent
+        val desktop = Desktop(path)
+        try {
+            val request = ExportRequest(desktop.ready(), ExportTarget.Mihon, paths = true)
+            val inside = Files.createDirectory(data.resolve("inside"))
+            val before = names(data)
+            for (destination in listOf(Path.of(path), inside.resolve("export.tachibk"), folder.resolve("../data/export.tachibk"))) {
+                desktop.reviewed(request)
+                assertEquals(ExportStep.Refused(ExportProblem.LostAccess), desktop.saved(destination))
+                assertEquals(before, names(data))
+                assertTrue(names(inside).isEmpty())
+            }
+            assertEquals(2, desktop.reviewed(request).titles)
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun aChangeAfterTheReviewIsRefusedWithoutWriting() = exportTest { path, folder ->
+        seedLibrary(path)
+        val desktop = Desktop(path)
+        try {
+            val review = desktop.reviewed(ExportRequest(desktop.ready(), ExportTarget.Mihon, paths = true))
+            rawExecute(path, "DELETE FROM chapter_bookmark")
+            assertEquals(ExportStep.Refused(ExportProblem.Changed), desktop.saved(folder.resolve("export.tachibk")))
+            assertTrue(names(folder).isEmpty())
+            assertNull(desktop.exports.state.value.step.let { it as? ExportStep.Reviewed })
+            assertEquals(2, review.titles)
+        } finally {
+            desktop.close()
+        }
+    }
+}

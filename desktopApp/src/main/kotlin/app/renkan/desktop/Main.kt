@@ -13,6 +13,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
+import app.renkan.backup.DesktopBackupExports
 import app.renkan.backup.DesktopRestores
 import app.renkan.backup.DesktopScheduledBackups
 import app.renkan.library.LibraryController
@@ -57,6 +58,7 @@ fun main() {
     backups = DesktopRestores(library, data.resolve("backups"), available, scope)
     val backupWindow = backups.openWindow(picker.backups)
     val schedule = DesktopScheduledBackups(library, data, backups, scope, picker.backupFolders)
+    val exports = DesktopBackupExports(library, backups, scope, picker.exportFiles)
     application {
         val interfaceScope = rememberCoroutineScope()
         var quitting by remember { mutableStateOf(false) }
@@ -66,6 +68,7 @@ fun main() {
                 quitting = true
                 interfaceScope.launch {
                     schedule.close()
+                    exports.close()
                     backups.end()
                     library.closeInBackground().join()
                     exitApplication()
@@ -94,7 +97,7 @@ fun main() {
                     override fun windowGainedFocus(e: WindowEvent) = schedule.foreground()
                 })
             }
-            RenkanApp(library, backups = backupWindow, schedule = schedule)
+            RenkanApp(library, backups = backupWindow, schedule = schedule, exports = exports)
         }
     }
 }
