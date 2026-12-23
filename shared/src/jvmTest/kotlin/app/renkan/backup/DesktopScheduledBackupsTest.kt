@@ -361,6 +361,37 @@ class DesktopScheduledBackupsTest {
     }
 
     @Test
+    fun aScheduleWhoseFolderCanNoLongerBeUsedTurnsOffWithAnUnfinishedCopy() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val settings = root.resolve("data/scheduled-backups.properties")
+        val first = Desktop(path, root.resolve("data"), { 0L })
+        try {
+            first.scheduleTo(folder)
+        } finally {
+            first.close()
+        }
+        val journal = Files.list(root.resolve("data/schedules")).use { it.toList() }.single().resolve("runs.properties")
+        val records = Properties().apply { Files.newInputStream(journal).use(::load) }
+        records.setProperty("pruning", "true")
+        Files.newOutputStream(journal).use { records.store(it, null) }
+        val reopened = Desktop(path, root.resolve("data"), { 0L })
+        val permissions = Files.getPosixFilePermissions(folder)
+        try {
+            reopened.await { it.loaded && it.schedule?.unfinished == true }
+            Files.setPosixFilePermissions(folder, emptySet())
+            reopened.backups.turnOff()
+            val off = reopened.await { (it.problem != null || !it.scheduled) && !it.working }
+            assertNull(off.problem)
+            assertFalse(off.scheduled)
+            assertFalse(Files.exists(settings))
+        } finally {
+            Files.setPosixFilePermissions(folder, permissions)
+            reopened.close()
+        }
+    }
+
+    @Test
     fun settingsWithoutAFolderOrScheduleAreReportedRatherThanShownAsOff() = libraryTest { path ->
         val root = Path.of(path).parent
         val data = Files.createDirectories(root.resolve("data"))
