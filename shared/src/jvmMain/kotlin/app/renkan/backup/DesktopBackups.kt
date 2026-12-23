@@ -17,11 +17,16 @@ import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardCopyOption.REPLACE_EXISTING
 import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.WRITE
+import java.security.DigestInputStream
+import java.security.MessageDigest
 import java.util.Properties
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
 private val writers = Any()
@@ -29,9 +34,18 @@ private val writers = Any()
 /** What a schedule keeps when it moves to another destination. Ownership of copies, results and attempts stay behind. */
 private val CONTINUED = listOf("schedule", "encrypted", "secretId", "notes", "searches", "next", "keep", "number", "success")
 
-/** [state] is a private, per-destination directory outside the folder containing the copies. */
-internal class DesktopBackups(private val state: Path, private val destination: DesktopDestination, private val limits: CopyLimits) {
-    constructor(state: Path, folder: Path, limits: CopyLimits) : this(state, DesktopDestination(folder), limits)
+/**
+ * [state] is a private, per-destination directory outside the folder containing the copies. Snapshots and recoveries
+ * are staged privately in [staging], which is also outside that folder.
+ */
+internal class DesktopBackups(
+    private val state: Path,
+    private val destination: DesktopDestination,
+    private val limits: CopyLimits,
+    val staging: Path = state.resolve("staging"),
+) {
+    constructor(state: Path, folder: Path, limits: CopyLimits, staging: Path = state.resolve("staging")) :
+        this(state, DesktopDestination(folder), limits, staging)
 
     private val files = RenkanFiles(limits)
     private val journal = state.resolve("runs.properties")
@@ -93,23 +107,44 @@ internal class DesktopBackups(private val state: Path, private val destination: 
         }
     }
 
-    fun discover(secret: RecoverySecret? = null, maxFiles: Int = Int.MAX_VALUE) = destination.scan(files, secret, maxFiles)
+    fun discover(secret: RecoverySecret? = null, maxFiles: Int = Int.MAX_VALUE, active: () -> Unit = {}) =
+        destination.scan(files, secret, maxFiles, active)
 
+    /**
+     * Copies the chosen file privately while checking it, then recovers it in one write that reads only that private
+     * copy. The private copy is deleted afterwards, whatever happened, or left for the next private file in [staging]
+     * if it can't be deleted yet.
+     */
     suspend fun recover(
         database: LibraryDatabase,
         copy: CheckedCopy,
         attemptId: String,
         secret: RecoverySecret?,
         at: Instant,
-        checkCapacity: () -> Unit = {},
+        checkCapacity: (staged: Boolean) -> Unit = {},
     ): RecoveryResult {
         val attempt = RecoveryAttempt(attemptId, Sha256(copy.digest))
         database.checkRecovery(attempt)?.let { return it }
-        val checked = withContext(Dispatchers.IO) {
-            checkCapacity()
-            destination.readSelected(copy, files, secret).also { checkCapacity() }
+        var staged: Path? = null
+        val context = currentCoroutineContext()
+        val active = { context.ensureActive() }
+        try {
+            val file = withContext(Dispatchers.IO) {
+                StagedSnapshot.clean(staging)
+                checkCapacity(false)
+                StagedSnapshot.privateFile(staging, StagedSnapshot.RECOVERY).also { staged = it }.also { file ->
+                    destination.stageSelected(copy, files, secret, file, active)
+                    checkCapacity(true)
+                }
+            }
+            return database.recover(attempt, limits.snapshot, at, ::JavaDecisionHash) { visit ->
+                val digest = MessageDigest.getInstance("SHA-256")
+                val header = DigestInputStream(Files.newInputStream(file).buffered(1 shl 16), digest).use { files.read(it, secret, active, visit) }
+                valid(header == copy.header && digest.digest().toHexString() == copy.digest)
+            }
+        } finally {
+            staged?.let { withContext(NonCancellable + Dispatchers.IO) { StagedSnapshot.deletePrivate(it) } }
         }
-        return database.recover(attempt, checked, limits.snapshot, at)
     }
 
     /** Leaves the file unowned if the key needed to check an interrupted attempt is no longer available. */
@@ -124,21 +159,24 @@ internal class DesktopBackups(private val state: Path, private val destination: 
 
     fun reconcile(secret: RecoverySecret? = null) = reportFailures { locked { recover(secret) } }
 
-    fun due(now: Long, protection: CopyProtection, snapshot: () -> List<BackupRow>) = run(now, protection, snapshot, scheduled = true)
+    fun due(now: Long, protection: CopyProtection, snapshot: () -> List<BackupRow>) = run(now, protection, inMemory(snapshot), scheduled = true)
 
-    fun due(expected: DailyStatus, now: Long, protection: CopyProtection, rows: List<BackupRow>, checkCapacity: () -> Unit) =
+    /** Writes [rows], staged by the caller, if the schedule still matches [expected]. */
+    fun due(expected: DailyStatus, now: Long, protection: CopyProtection, rows: CopyRecords, checkCapacity: () -> Unit) =
         run(now, protection, { rows }, scheduled = true, expected = expected, checkCapacity = checkCapacity)
 
-    fun manual(now: Long, protection: CopyProtection, snapshot: () -> List<BackupRow>) = run(now, protection, snapshot, scheduled = false)
+    fun manual(now: Long, protection: CopyProtection, snapshot: () -> List<BackupRow>) = run(now, protection, inMemory(snapshot), scheduled = false)
+
+    private fun inMemory(snapshot: () -> List<BackupRow>): (CopyHeader) -> CopyRecords = { header -> files.encode(RenkanCopy(header, snapshot())) }
 
     /** A copy outside the schedule's runs, which no schedule owns, after checking that the schedule is still [expected]. */
-    fun manual(expected: DailyStatus, now: Long, protection: CopyProtection, rows: List<BackupRow>, checkCapacity: () -> Unit) =
+    fun manual(expected: DailyStatus, now: Long, protection: CopyProtection, rows: CopyRecords, checkCapacity: () -> Unit) =
         run(now, protection, { rows }, scheduled = false, expected = expected, checkCapacity = checkCapacity)
 
     private fun run(
         now: Long,
         protection: CopyProtection,
-        snapshot: () -> List<BackupRow>,
+        records: (CopyHeader) -> CopyRecords,
         scheduled: Boolean,
         expected: DailyStatus? = null,
         checkCapacity: () -> Unit = {},
@@ -180,7 +218,7 @@ internal class DesktopBackups(private val state: Path, private val destination: 
             if (run != null) setProperty("run", run.number.toString())
             save()
             val checked = try {
-                destination.write(files, RenkanCopy(header, snapshot()), protection, cleanup, staged = { key ->
+                destination.write(files, header, records(header), protection, cleanup, staged = { key ->
                     setProperty("stagingIdentity", key)
                     save()
                 }) {
@@ -430,11 +468,15 @@ internal class DesktopBackups(private val state: Path, private val destination: 
         is CopyTooLarge, is SnapshotTooLargeException -> CopyResult.TooLarge
         is InvalidCopy, is UnsupportedCopyVersion, is CopyAuthenticationFailed -> CopyResult.Invalid
         is AccessDeniedException, is SecurityException, is NoSuchFileException -> CopyResult.LostAccess
-        is FileSystemException -> {
-            val full = failure.reason == "No space left on device" || failure.reason == "There is not enough space on the disk." ||
-                runCatching { Files.getFileStore(destination.folder).usableSpace == 0L }.getOrDefault(false)
-            if (full) CopyResult.Full else CopyResult.Failed
-        }
+        is IOException -> if (diskFull(failure, destination.folder, staging)) CopyResult.Full else CopyResult.Failed
         else -> CopyResult.Failed
     }
+}
+
+/** Whether [failure] says a disk is full, or one of [stores] has no free space left. */
+internal fun diskFull(failure: IOException, vararg stores: Path): Boolean {
+    val reason = (failure as? FileSystemException)?.reason ?: failure.message
+    return reason == "No space left on device" || reason == "There is not enough space on the disk" ||
+        reason == "There is not enough space on the disk." ||
+        stores.any { runCatching { Files.getFileStore(it).usableSpace == 0L }.getOrDefault(false) }
 }

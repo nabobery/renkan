@@ -77,6 +77,9 @@ class DesktopScheduledBackups internal constructor(
     private val settings = this.data.resolve("scheduled-backups.properties")
     private val schedules = this.data.resolve("schedules")
 
+    /** Where every schedule and recovery stages its private files, apart from the schedules' records. */
+    private val staging = this.data.resolve("staging")
+
     /** A paused schedule has no [loop], so it makes no copies. It has [aging] instead, which shows when its last copy gets old. */
     private class Active(val folder: Path, val state: Path, val schedule: DesktopSchedule, val loop: Job?, val aging: Job?) {
         val paused get() = loop == null
@@ -147,7 +150,7 @@ class DesktopScheduledBackups internal constructor(
     }
 
     private fun schedule(state: Path, folder: Path, owned: () -> Boolean = { true }, selected: () -> Boolean = owned) =
-        DesktopSchedule(state, folder, memory, capacity, now, space = space, retryAfter = retryAfter, owned = owned, selected = selected)
+        DesktopSchedule(state, folder, memory, capacity, now, space = space, retryAfter = retryAfter, owned = owned, selected = selected, staging = staging)
 
     /**
      * Whether the saved settings still name the schedule kept in [state], and unless [whilePaused], that it isn't paused.
@@ -625,15 +628,14 @@ class DesktopScheduledBackups internal constructor(
 }
 
 /**
- * The desktop's limits for one copy, which stay within the largest measured snapshot and are described in
- * docs/capacity/scheduled-copies.md. That snapshot held 50,010 rows in a 5.11 MiB copy, and the heap of the whole process
- * rose 121 MiB above its start with a chapter open. Every page is a row, so a library with many pages reaches the row
- * limit with far fewer chapters.
+ * The desktop's limits for one copy, taken from the measurements in docs/capacity/scheduled-copies.md. A page-heavy
+ * library of 1,015,080 rows made a 230 MB copy and stayed verified on a 1 GiB heap with a chapter open, and twice that
+ * library also copied and recovered. The row limit keeps the single read, which saves wait behind, near six seconds.
  */
 internal val DESKTOP_COPY_CAPACITY = CopyCapacity(
-    limits = CopyLimits(totalBytes = 6L * 1024 * 1024, recordBytes = 64 * 1024, snapshot = SnapshotLimits(rows = 50_000, textBytes = 6L * 1024 * 1024)),
+    limits = CopyLimits(totalBytes = 256L * 1024 * 1024, recordBytes = 64 * 1024, snapshot = SnapshotLimits(rows = 1_000_000, textBytes = 256L * 1024 * 1024)),
     heapBytes = 256L * 1024 * 1024,
-    recoveryBytes = 128L * 1024 * 1024,
+    recoveryBytes = 512L * 1024 * 1024,
     maxFiles = 100,
 )
 

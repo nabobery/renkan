@@ -1,7 +1,14 @@
 package app.renkan.backup
 
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteDriver
+import androidx.sqlite.SQLiteException
+import androidx.sqlite.SQLiteStatement
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import app.renkan.library.storage.BackupSelection
 import app.renkan.library.storage.ImportFixture
+import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.PageHeavyLibrary
 import app.renkan.library.storage.RecoveryResult
 import app.renkan.library.storage.SnapshotLimits
 import app.renkan.library.storage.killChildWhenReady
@@ -10,6 +17,8 @@ import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
 import app.renkan.reader.ResourceBudget
 import java.io.ByteArrayOutputStream
+import java.io.IOException
+import java.io.OutputStream
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CountDownLatch
@@ -17,12 +26,18 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFails
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
+import kotlin.time.Instant
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.coroutineScope
@@ -208,8 +223,12 @@ class DesktopScheduleTest {
             now += day
             available = null
             assertEquals(CopyResult.CapacityUnavailable, open().onForeground(db))
-            available = capacity.writeBytes - 1
+            available = 0
             assertEquals(CopyResult.Full, open().onForeground(db))
+            val first = open().discover().scheduled.getValue(id).single().path
+            available = 2 * (Files.size(first) + encryptedOverhead) - 1
+            assertEquals(CopyResult.Full, open().onForeground(db))
+            assertEquals(0, Files.list(state.resolve("staging")).use { it.count() })
             val status = open().status()!!
             assertEquals(CopyResult.Full, status.result)
             assertEquals(day * 4, status.lastSuccess)
@@ -227,7 +246,7 @@ class DesktopScheduleTest {
         var now = 0L
         val schedule = DesktopSchedule(state, folder, memory, capacity, { now }, space = {
             assertEquals(1024, memory.inUse)
-            if (++reads == 2) 0L else Long.MAX_VALUE
+            if (++reads == 3) 0L else Long.MAX_VALUE
         })
         val id = schedule.confirm(DailyOptions(2), 0, true)
         withLibrary(path) { db ->
@@ -246,6 +265,7 @@ class DesktopScheduleTest {
         withLibrary(target) { db ->
             reads = 0
             assertFailsWith<CopyRefused> { schedule.recover(db, Path.of(target), file, "one") }
+            assertEquals(0L, Files.list(state.resolve("staging")).use { it.count() })
             assertNull(db.read { it.series().firstOrNull() })
             assertEquals(0, memory.inUse)
             assertEquals(RecoveryResult.Applied, schedule.recover(db, Path.of(target), file, "one"))
@@ -278,12 +298,13 @@ class DesktopScheduleTest {
                 )
                 schedule.confirm(DailyOptions(2), day, true)
                 assertEquals(failure, schedule.onForeground(db))
-                assertEquals(1, checks)
+                val first = if (failure == CopyResult.TooLarge) 2 else 1
+                assertEquals(first, checks)
                 for (later in listOf(day + 1, day + 60_000, day + retry - 1)) {
                     now = later
                     assertEquals(CopyResult.NotDue, schedule.onForeground(db), "$failure at $later")
                 }
-                assertEquals(1, checks, "$failure")
+                assertEquals(first, checks, "$failure")
                 val status = assertNotNull(schedule.status())
                 assertEquals(day, status.nextDue)
                 assertEquals(failure, status.result)
@@ -298,6 +319,85 @@ class DesktopScheduleTest {
     }
 
     @Test
+    fun aFullDiskUnderTheAppsDataStopsTheCopyBeforeTheSnapshotAndIsReportedFull() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val staging = state.resolve("staging")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val checked = mutableListOf<Path>()
+        val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { day }, space = { at ->
+            checked.add(at)
+            if (at == staging) 0L else Long.MAX_VALUE
+        })
+        schedule.confirm(DailyOptions(2), day, true)
+        var snapshots = 0
+        val database = LibraryDatabase.open(path, Hooked("FROM series r") { snapshots++ })
+        try {
+            assertEquals(CopyResult.Full, schedule.onForeground(database))
+            assertEquals(0, snapshots)
+            assertEquals(listOf(folder, staging), checked)
+            val roomy = DesktopSchedule(Path.of("$path-roomy"), Files.createDirectory(Path.of("$path-roomy-folder")), ResourceBudget(1024), capacity, { day })
+            roomy.confirm(DailyOptions(2), day, true)
+            assertEquals(CopyResult.Saved, roomy.onForeground(database))
+            assertEquals(1, snapshots)
+        } finally {
+            database.close()
+        }
+        assertEquals(0L, Files.list(folder).use { it.count() })
+        assertEquals(0L, Files.list(staging).use { it.count() })
+        val writer = DesktopBackups(state, folder, limits)
+        assertEquals(CopyResult.Full, writer.resultOf(java.io.IOException("There is not enough space on the disk")))
+        assertEquals(CopyResult.Full, writer.resultOf(java.io.IOException("No space left on device")))
+    }
+
+    @Test
+    fun staleFilesAreDeletedBeforeTheSpaceChecksOfACopyAndARecovery() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val staging = Files.createDirectories(state.resolve("staging"))
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        fun leaveStale(kind: String) = Files.write(staging.resolve("$kind${Long.MAX_VALUE}-left.part"), byteArrayOf(1))
+        val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { day }, space = { at ->
+            if (at == staging && files(staging) > 0) 0L else Long.MAX_VALUE
+        })
+        val id = schedule.confirm(DailyOptions(2), day, true)
+        leaveStale(StagedSnapshot.SNAPSHOT)
+        withLibrary(path) { db -> assertEquals(CopyResult.Saved, schedule.onForeground(db)) }
+        val copy = schedule.discover().scheduled.getValue(id).single()
+        leaveStale(StagedSnapshot.RECOVERY)
+        val target = "$path-target"
+        withLibrary(target) { db -> assertEquals(RecoveryResult.Applied, schedule.recover(db, Path.of(target), copy, "one")) }
+        assertEquals(0L, files(staging))
+    }
+
+    @Test
+    fun aFullDiskWhileStagingARecoveryIsReportedFullAndOtherWriteFailuresStayAsTheyAre() = libraryTest { path ->
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { day }, space = { Long.MAX_VALUE })
+        val id = schedule.confirm(DailyOptions(2), day, true)
+        withLibrary(path) { db ->
+            db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(), ImportFixture.at) }
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+        }
+        val copy = schedule.discover().scheduled.getValue(id).single()
+        for ((message, full) in listOf("There is not enough space on the disk" to true, "The device is not ready" to false)) {
+            val destination = object : DesktopDestination(folder) {
+                override fun privateOutput(path: Path): OutputStream = object : OutputStream() {
+                    override fun write(b: Int) = throw IOException(message)
+
+                    override fun write(b: ByteArray, off: Int, len: Int) = throw IOException(message)
+                }
+            }
+            val writer = DesktopBackups(state, destination, limits)
+            withLibrary("$path-target") { db ->
+                val failure = assertFails { writer.recover(db, copy, "one", null, Instant.fromEpochMilliseconds(day)) }
+                if (full) assertEquals(CopyResult.Full, assertIs<CopyRefused>(failure).reason, message) else assertIs<IOException>(failure, message)
+                assertNull(db.read { it.series().firstOrNull() })
+            }
+            assertEquals(0L, files(state.resolve("staging")))
+        }
+    }
+
+    @Test
     fun aWriteThatFailsAfterTheSpaceCheckKeepsItsDueTimeUntilACopyIsSaved() = libraryTest { path ->
         val retry = 3_600_000L
         val state = Path.of("$path-state")
@@ -306,14 +406,14 @@ class DesktopScheduleTest {
         var now = day
         var checks = 0
         val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { now }, space = {
-            if (++checks == 2) Files.move(folder, aside)
+            if (++checks == 3) Files.move(folder, aside)
             Long.MAX_VALUE
         }, retryAfter = retry)
         val id = schedule.confirm(DailyOptions(2), day, true)
         withLibrary(path) { db ->
             val before = assertNotNull(schedule.status())
             assertEquals(CopyResult.LostAccess, schedule.onForeground(db))
-            assertEquals(2, checks)
+            assertEquals(3, checks)
             Files.move(aside, folder)
             assertEquals(before.copy(result = CopyResult.LostAccess), schedule.status())
             now = day + retry - 1
@@ -544,5 +644,97 @@ class DesktopScheduleTest {
                 assertEquals(CopyResult.NotDue, running.onForeground(db))
             }
         }
+    }
+
+    /** A database that runs [onPrepare] on its own thread whenever a statement containing [marker] is prepared. */
+    /** Calls [onPrepare] whenever a statement containing [marker] is prepared. */
+    internal class Hooked(private val marker: String, private val onPrepare: () -> Unit) : SQLiteDriver {
+        override fun open(fileName: String): SQLiteConnection {
+            val db = BundledSQLiteDriver().open(fileName)
+            return object : SQLiteConnection by db {
+                override fun prepare(sql: String): SQLiteStatement {
+                    if (marker in sql) onPrepare()
+                    return db.prepare(sql)
+                }
+            }
+        }
+    }
+
+    private fun files(directory: Path) = if (Files.exists(directory)) Files.list(directory).use { it.count() } else 0L
+
+    @Test
+    fun aSnapshotThatIsRefusedFailsOrIsCancelledLeavesNoPrivateFile() = libraryTest { path ->
+        withLibrary(path) { }
+        PageHeavyLibrary(chapters = 4, pages = 3, revisions = 2).fill(path)
+        val state = Path.of("$path-state")
+        val staging = state.resolve("staging")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val small = CopyCapacity(limits.copy(snapshot = SnapshotLimits(10, 50_000)), 1024, 200_000, 10)
+        DesktopSchedule(state, folder, ResourceBudget(1024), small, { 0L }).confirm(DailyOptions(2), 0, true)
+        withLibrary(path) { db ->
+            assertEquals(CopyResult.TooLarge, DesktopSchedule(state, folder, ResourceBudget(1024), small, { 0L }).onForeground(db))
+        }
+        assertEquals(0L, files(staging))
+        assertEquals(0L, files(folder))
+        val run = Job()
+        val database = LibraryDatabase.open(path, Hooked("FROM manifest_revision r") { run.cancel() })
+        try {
+            val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { 0L })
+            val tick = CoroutineScope(run).async { schedule.onForeground(database) }
+            assertFailsWith<CancellationException> { tick.await() }
+            assertEquals(0L, files(staging))
+            assertEquals(0L, files(folder))
+            assertFalse(assertNotNull(schedule.status()).unfinished)
+            Files.createDirectories(staging)
+            Files.write(staging.resolve("snapshot-left.part"), byteArrayOf(1))
+            Files.write(staging.resolve("recovery-${Long.MAX_VALUE}-left.part"), byteArrayOf(1))
+            val live = StagedSnapshot.privateFile(staging, StagedSnapshot.RECOVERY)
+            assertEquals(CopyResult.Saved, schedule.onForeground(database))
+            assertEquals(listOf(live.fileName), Files.list(staging).use { it.map(Path::getFileName).toList() })
+            StagedSnapshot.deletePrivate(live)
+            assertEquals(0L, files(staging))
+        } finally {
+            database.close()
+        }
+    }
+
+    @Test
+    fun aRecoveryRemovesItsPrivateCopyAfterSuccessFailureAndCancellation() = libraryTest { path ->
+        withLibrary(path) { }
+        PageHeavyLibrary(chapters = 4, pages = 3, revisions = 2).fill(path)
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { 0L })
+        val id = schedule.confirm(DailyOptions(2), 0, true)
+        val expected = withLibrary(path) { db ->
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+            db.backupSnapshot(limits.snapshot, BackupSelection())
+        }
+        val copy = schedule.discover().scheduled.getValue(id).single()
+        val staging = state.resolve("staging")
+        val target = "$path-target"
+        withLibrary(target) { }
+        rawExecute(target, "CREATE TRIGGER stop BEFORE INSERT ON recovery_receipt BEGIN SELECT RAISE(ABORT, 'stop'); END")
+        withLibrary(target) { db ->
+            assertFailsWith<SQLiteException> { schedule.recover(db, Path.of(target), copy, "one") }
+            assertNull(db.read { it.series().firstOrNull() })
+        }
+        assertEquals(0L, files(staging))
+        rawExecute(target, "DROP TRIGGER stop")
+        val run = Job()
+        val cancelling = LibraryDatabase.open(target, Hooked("INSERT INTO recovery_receipt") { run.cancel() })
+        try {
+            val recovery = CoroutineScope(run).async { schedule.recover(cancelling, Path.of(target), copy, "two") }
+            assertFailsWith<CancellationException> { recovery.await() }
+            assertNull(cancelling.read { it.series().firstOrNull() })
+        } finally {
+            cancelling.close()
+        }
+        assertEquals(0L, files(staging))
+        withLibrary(target) { db ->
+            assertEquals(RecoveryResult.Applied, schedule.recover(db, Path.of(target), copy, "three"))
+            assertEquals(expected, db.backupSnapshot(limits.snapshot, BackupSelection()))
+        }
+        assertEquals(0L, files(staging))
     }
 }
