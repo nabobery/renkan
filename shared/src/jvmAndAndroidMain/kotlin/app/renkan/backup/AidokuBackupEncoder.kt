@@ -6,6 +6,7 @@ import java.io.OutputStream
 import java.io.Writer
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.MessageDigest
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
@@ -24,9 +25,7 @@ internal class AidokuBackupEncoder(private val directory: Path, private val memo
     suspend fun <T> stage(export: AidokuExport, use: suspend (Path, Long) -> T): T = withContext(Dispatchers.IO) {
         val reservation = memory.reserve(memory.capacity)
         try {
-            val counted = CountingOutput()
-            counted.bufferedWriter().use { AidokuJson(it, limits, coroutineContext).write(export) }
-            if (counted.size > minOf(limits.maxCompressedBytes, limits.maxInflatedBytes, Int.MAX_VALUE.toLong())) throw AidokuExportTooLargeException()
+            counted(export, limits, coroutineContext) { _, _, _ -> }
             val path = Files.createTempFile(directory, "renkan-", ".aib")
             StagedFile(path).use {
                 Files.newOutputStream(path).use { stream ->
@@ -51,15 +50,31 @@ internal class AidokuBackupEncoder(private val directory: Path, private val memo
     }
 }
 
-private class CountingOutput : OutputStream() {
+/**
+ * A digest of the JSON [AidokuBackupEncoder.stage] writes for [export], which is the same for the same records. Throws
+ * [AidokuExportTooLargeException] as staging would, without writing a file.
+ */
+internal suspend fun aidokuDigest(export: AidokuExport, limits: BackupLimits): ByteArray = withContext(Dispatchers.Default) {
+    val digest = MessageDigest.getInstance("SHA-256")
+    counted(export, limits, coroutineContext) { bytes, offset, length -> digest.update(bytes, offset, length) }
+    digest.digest()
+}
+
+/** Writes [export] to [sink] and refuses it once the bytes are counted, if they pass [limits]. */
+private fun counted(export: AidokuExport, limits: BackupLimits, context: CoroutineContext, sink: (ByteArray, Int, Int) -> Unit) {
+    val counted = CountingOutput(sink)
+    counted.bufferedWriter().use { AidokuJson(it, limits, context).write(export) }
+    if (counted.size > minOf(limits.maxCompressedBytes, limits.maxInflatedBytes, Int.MAX_VALUE.toLong())) throw AidokuExportTooLargeException()
+}
+
+private class CountingOutput(private val sink: (ByteArray, Int, Int) -> Unit) : OutputStream() {
     var size = 0L
         private set
 
-    override fun write(value: Int) {
-        size++
-    }
+    override fun write(value: Int) = write(byteArrayOf(value.toByte()), 0, 1)
 
     override fun write(bytes: ByteArray, offset: Int, length: Int) {
+        sink(bytes, offset, length)
         size += length
     }
 }

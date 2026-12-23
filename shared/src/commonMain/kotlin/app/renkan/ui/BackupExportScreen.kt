@@ -72,7 +72,6 @@ internal fun BackupExportScreen(exports: BackupExports, onBack: () -> Unit, modi
                 "Saves a file that ${ExportTarget.all.joinToString(" or ") { it.app }} can restore. It holds titles, chapters, reading " +
                     "and categories, but no chapter files, covers, trackers or settings. The file isn't encrypted.",
             )
-            Line("An export holds up to ${grouped(exports.chapterLimit)} chapters. A larger library is refused before anything is written.")
             if (!state.loaded) Line("Looking for collections…") else Choices(state.sources, state.step, exports)
         }
     }
@@ -107,13 +106,16 @@ private fun Choices(sources: List<ExportSource>, step: ExportStep, exports: Back
     Column(Modifier.repositoryContent().selectableGroup()) {
         ExportTarget.all.forEach { option -> Option(option.app, option == target, enabled = !busy) { target = option } }
     }
+    Line("A file for ${target.app} holds up to ${grouped(exports.chapterLimit(target))} chapters. A larger library is refused before anything is written.")
     Heading("What the file holds")
     Choice("Include categories", categories, enabled = !busy) { categories = it }
     if (categories) Explanation(EXPORT_CATEGORIES_NOTE)
     Warning(EXPORT_PATHS_WARNING)
     Choice("Include title and chapter paths", paths, enabled = !busy) { paths = it }
-    Warning(EXPORT_NOTES_WARNING)
-    Choice("Include notes", notes, enabled = !busy) { notes = it }
+    if (target.savesNotes) {
+        Warning(EXPORT_NOTES_WARNING)
+        Choice("Include notes", notes, enabled = !busy) { notes = it }
+    }
     if (target.savesSearches) {
         Warning(EXPORT_SEARCHES_WARNING)
         Choice("Include saved searches", searches, enabled = !busy) { searches = it }
@@ -124,7 +126,8 @@ private fun Choices(sources: List<ExportSource>, step: ExportStep, exports: Back
     }
 
     val request = ExportRequest(
-        source, target, categories, paths, notes,
+        source, target, categories, paths,
+        notes = notes && target.savesNotes,
         searches = searches && target.savesSearches,
         acknowledged = acknowledged && target.warning != null,
     )

@@ -10,34 +10,37 @@ import app.renkan.library.storage.ExportScope
 import app.renkan.library.storage.exportLimits
 import app.renkan.library.storage.libraryRows
 import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.seed
 import app.renkan.library.storage.withLibrary
 import app.renkan.reader.ResourceBudget
 import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
+import java.time.LocalDate
+import java.util.concurrent.atomic.AtomicLong
 import kotlin.io.path.listDirectoryEntries
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
-import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.Job
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.currentCoroutineContext
-import kotlinx.coroutines.job
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
+
+private const val HEAP = 1024L * 1024
 
 class AidokuExportFileTest {
     private val date = 1_700_000_000_123L
     private val choices = ExportChoices(privatePaths = true)
     private val collection = ExportScope.Collection(someCollection)
-    private val capacity = AidokuExportCapacity(exportLimits(), BackupLimits(), heapBytes = 1024)
+    private val capacity = ExportCapacity(chapters = 100, heapBytes = HEAP, read = exportLimits(), file = BackupLimits())
 
     private fun ProtoWriter.sample() {
         category("Reading", 4)
@@ -91,146 +94,182 @@ class AidokuExportFileTest {
         }
     }
 
-    private class Desktop(databasePath: String, val capacity: AidokuExportCapacity, now: () -> Long = { 1L }) {
+    /** The desktop export, saving Aidoku files to [folder], which holds [other] from before. */
+    private class Desktop(
+        databasePath: String,
+        folder: Path,
+        capacity: ExportCapacity,
+        val memory: ResourceBudget = ResourceBudget(16 * HEAP),
+        now: () -> Long,
+        beforePublish: suspend (Path) -> Unit = {},
+    ) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val library = LibraryController(databasePath, PathDocuments(), object : ChapterPicker {
             override suspend fun pickArchive() = error("Unexpected archive")
             override suspend fun pickFolder() = error("Unexpected folder")
         }, NoGrants, scope)
-        val staging: Path = Files.createTempDirectory("aidoku-staging")
-        val folder: Path = Files.createTempDirectory("aidoku-chosen")
         val other: Path = Files.writeString(folder.resolve("other.aib"), "untouched")
-        val memory = ResourceBudget(capacity.heapBytes)
-        val export = DesktopAidokuExport(library, staging, memory, capacity, JavaCanonicalText, now)
+        @Volatile var picked: Path? = null
+        val suggested: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
+        val exports = DesktopBackupExports(
+            library, memory, scope, { name -> suggested += name; picked },
+            today = { LocalDate.of(2026, 12, 23) }, beforePublish = beforePublish, aidoku = capacity, now = now,
+        )
+
+        suspend fun await(condition: (ExportState) -> Boolean): ExportState = withTimeout(20_000) { exports.state.first(condition) }
+
+        suspend fun ready(): ExportSource.Collection {
+            library.state.first { it.loaded && it.categoriesCurrent && it.activity == null }
+            exports.findSources()
+            return await { it.loaded }.sources.filterIsInstance<ExportSource.Collection>().single()
+        }
+
+        suspend fun result(request: ExportRequest): ExportStep {
+            if (exports.state.value.step != ExportStep.Idle) {
+                exports.dismiss()
+                await { it.step == ExportStep.Idle }
+            }
+            exports.review(request)
+            return await { it.step is ExportStep.Reviewed || it.step is ExportStep.Refused }.step
+        }
+
+        suspend fun saved(to: Path): ExportStep {
+            picked = to
+            exports.save()
+            return await { it.step is ExportStep.Saved || it.step is ExportStep.Refused }.step
+        }
 
         /** Nothing of the export's own is left, and what was there before is unchanged. */
-        fun assertClean(vararg kept: Path) {
+        fun assertClean(folder: Path, vararg kept: Path) {
             assertEquals(0L, memory.inUse)
-            assertTrue(staging.listDirectoryEntries().isEmpty())
             assertEquals((listOf(other) + kept).toSet(), folder.listDirectoryEntries().toSet())
             assertEquals("untouched", Files.readString(other))
         }
 
         suspend fun close() {
+            exports.close()
             library.close()
             scope.cancel()
-            staging.toFile().deleteRecursively()
-            folder.toFile().deleteRecursively()
         }
     }
 
-    private suspend fun desktop(path: String, capacity: AidokuExportCapacity = this.capacity, now: () -> Long = { date }, block: suspend Desktop.() -> Unit) {
-        val desktop = Desktop(path, capacity, now)
+    /** Runs [block] with the library in a data folder of its own and an empty folder beside it for files. */
+    private fun desktopTest(
+        capacity: ExportCapacity = this.capacity,
+        now: () -> Long = { date },
+        beforePublish: suspend (Path) -> Unit = {},
+        block: suspend Desktop.(path: String, folder: Path, collection: ExportSource.Collection) -> Unit,
+    ) = libraryTest { root ->
+        val base = Path.of(root).parent
+        val path = Files.createDirectories(base.resolve("data")).resolve("library.db").toString()
+        val folder = Files.createDirectory(base.resolve("out"))
+        seed(path) { sample() }
+        val desktop = Desktop(path, folder, capacity, now = now, beforePublish = beforePublish)
         try {
-            desktop.block()
+            desktop.block(path, folder, desktop.ready())
         } finally {
             desktop.close()
         }
     }
 
+    private fun aidoku(source: ExportSource) = ExportRequest(source, ExportTarget.Aidoku, paths = true, acknowledged = true)
+
     @Test
-    fun writesAVerifiedBackupOverTheChosenFileAndNothingElse() = libraryTest { path ->
-        seed(path) { sample() }
-        val before = libraryRows(path)
-        desktop(path) {
+    fun savesTheReviewedFileOverTheChosenFileAndNothingElse() {
+        val clock = AtomicLong(date)
+        desktopTest(now = { clock.getAndAdd(1_000) }) { path, folder, collection ->
+            val before = libraryRows(path)
+            val request = aidoku(collection).copy(notes = true, searches = true)
+            val review = assertIs<ExportStep.Reviewed>(result(request)).review
+            assertEquals(ExportReview(request, titles = 2, chapters = 3, titlesLeftOut = 0, searches = 0, searchesLeftOut = 0, datesAtRisk = 0), review)
             val chosen = Files.writeString(folder.resolve("Library.aib"), "older")
-            val saved = assertIs<AidokuExportResult.Saved>(export.export(collection, choices, "Renkan", chosen))
-            assertEquals(2, saved.titles)
-            assertEquals(Files.size(chosen), saved.bytes)
+            assertEquals(ExportStep.Saved(review), saved(chosen))
+            assertEquals(listOf("renkan-aidoku-2026-12-23.aib"), suggested)
             val decoded = assertIs<BackupDecoding.AidokuDecoded>(BackupFile().decode { Files.newInputStream(chosen) })
+            assertEquals("Renkan 2026-12-23", decoded.snapshot.name)
+            // The file holds the time of the review, which the save checked it against.
             assertEquals(date, decoded.snapshot.createdAt.epochMilliseconds)
             assertEquals(2, decoded.snapshot.manga!!.size)
-            assertClean(chosen)
+            assertClean(folder, chosen)
+            assertEquals(before, libraryRows(path))
         }
-        assertEquals(before, libraryRows(path))
     }
 
     @Test
-    fun refusesWithoutConsentWithoutTheHeapAndBeyondTheLimitsBeforeWriting() = libraryTest { path ->
-        seed(path) { sample() }
-        desktop(path) {
-            val chosen = folder.resolve("Library.aib")
-            assertEquals(AidokuExportResult.ConsentNeeded, export.export(collection, ExportChoices(), "Renkan", chosen))
-            val held = memory.reserve(1)
-            assertEquals(AidokuExportResult.CapacityUnavailable, export.export(collection, choices, "Renkan", chosen))
+    fun refusesWithoutTheAgreementsOrTheHeapAndBeyondTheLimitsBeforeWriting() {
+        desktopTest { _, folder, collection ->
+            assertEquals(ExportStep.Refused(ExportProblem.NeedsPathAgreement), result(aidoku(collection).copy(paths = false)))
+            assertEquals(ExportStep.Refused(ExportProblem.NeedsAcknowledgement), result(aidoku(collection).copy(acknowledged = false)))
+            assertEquals(ExportStep.Refused(ExportProblem.NothingToExport), result(aidoku(ExportSource.Library)))
+            val held = memory.reserve(memory.capacity)
+            assertEquals(ExportStep.Refused(ExportProblem.CapacityUnavailable), result(aidoku(collection)))
             held.release()
-            assertClean()
+            assertClean(folder)
         }
         val tooLarge = listOf(
+            capacity.copy(chapters = 2),
             capacity.copy(read = ExportLimits(exportLimits().read.copy(maxRows = 1), 500_000, 50_000_000)),
             capacity.copy(file = BackupLimits(maxSeries = 1)),
+            capacity.copy(file = BackupLimits(maxRecords = 4)),
             capacity.copy(file = BackupLimits(maxInflatedBytes = 64)),
         )
-        for (limits in tooLarge) desktop(path, limits) {
-            val chosen = Files.writeString(folder.resolve("Library.aib"), "older")
-            assertEquals(AidokuExportResult.TooLarge, export.export(collection, choices, "Renkan", chosen))
-            assertEquals("older", Files.readString(chosen))
-            assertClean(chosen)
-        }
-        desktop(path) {
-            assertEquals(AidokuExportResult.NothingToExport, export.export(ExportScope.Library(), choices, "Renkan", folder.resolve("Library.aib")))
-            assertClean()
+        for (limits in tooLarge) desktopTest(limits) { _, folder, collection ->
+            assertEquals(ExportStep.Refused(ExportProblem.TooLarge), result(aidoku(collection)))
+            assertClean(folder)
         }
     }
 
     @Test
-    fun aFailedMoveRemovesThePartialCopyAndAStaleStagedCopyIsSwept() = libraryTest { path ->
-        seed(path) { sample() }
-        desktop(path) {
-            Files.writeString(staging.resolve("renkan-123.aib"), "left by an interrupted export")
+    fun aChangeAfterTheReviewIsRefusedWithoutWriting() = desktopTest { path, folder, collection ->
+        assertIs<ExportStep.Reviewed>(result(aidoku(collection)))
+        rawExecute(path, "DELETE FROM chapter_completion", "DELETE FROM edition_category")
+        assertEquals(ExportStep.Refused(ExportProblem.Changed), saved(folder.resolve("Library.aib")))
+        assertClean(folder)
+    }
+
+    @Test
+    fun aFailedOrCancelledSaveLeavesTheChosenFileAsItWas() {
+        val staged = CompletableDeferred<Path>()
+        desktopTest(beforePublish = { file -> staged.complete(file); awaitCancellation() }) { _, folder, collection ->
+            val chosen = Files.writeString(folder.resolve("Library.aib"), "older")
+            assertIs<ExportStep.Reviewed>(result(aidoku(collection)))
+            picked = chosen
+            exports.save()
+            assertEquals(folder, withTimeout(20_000) { staged.await() }.parent)
+            exports.cancel()
+            await { it.step == ExportStep.Idle }
+            assertEquals("older", Files.readString(chosen))
+            assertClean(folder, chosen)
+        }
+        desktopTest(beforePublish = { throw IOException("The disk is full") }) { _, folder, collection ->
+            val chosen = Files.writeString(folder.resolve("Library.aib"), "older")
+            assertIs<ExportStep.Reviewed>(result(aidoku(collection)))
+            assertEquals(ExportStep.Refused(ExportProblem.Failed), saved(chosen))
+            assertEquals("older", Files.readString(chosen))
+            assertClean(folder, chosen)
+        }
+        desktopTest { _, folder, collection ->
             val occupied = Files.createDirectory(folder.resolve("Library.aib"))
             val inside = Files.writeString(occupied.resolve("kept.txt"), "kept")
-            assertFailsWith<IOException> { export.export(collection, choices, "Renkan", occupied) }
+            assertIs<ExportStep.Reviewed>(result(aidoku(collection)))
+            assertEquals(ExportStep.Refused(ExportProblem.LostAccess), saved(occupied))
             assertEquals("kept", Files.readString(inside))
-            assertClean(occupied)
+            assertClean(folder, occupied)
         }
     }
 
     @Test
-    fun aNameAidokuCannotHoldIsRefusedBeforeAnythingIsReserved() = libraryTest { path ->
-        desktop(path) {
-            for (name in listOf(" ", "Name \uD800", "a\u0000")) {
-                assertFailsWith<IllegalArgumentException> { export.export(collection, choices, name, folder.resolve("Library.aib")) }
-                assertEquals(0L, memory.peak)
-            }
-            assertClean()
-        }
-    }
-
-    @Test
-    fun theDesktopReservationFitsTheSharedBackupBudgetButNotBesideACopy() = libraryTest { path ->
-        desktop(path) {
-            val restores = DesktopRestores(library, Path.of("$path.backups"), 736L * 1024 * 1024, scope)
-            try {
-                val shared = restores.memory.capacity
-                assertTrue(DESKTOP_AIDOKU_CAPACITY.heapBytes <= shared)
-                assertTrue(DESKTOP_AIDOKU_CAPACITY.heapBytes + DESKTOP_COPY_CAPACITY.heapBytes > shared)
-            } finally {
-                restores.end()
-            }
-        }
-    }
-
-    @Test
-    fun cancellationAndAFailedCopyLeaveTheChosenFileAsItWas() = libraryTest { path ->
-        seed(path) { sample() }
-        lateinit var job: Job
-        desktop(path, now = { job.cancel(); date }) {
-            val chosen = Files.writeString(folder.resolve("Library.aib"), "older")
-            val running = scope.async {
-                job = currentCoroutineContext().job
-                export.export(collection, choices, "Renkan", chosen)
-            }
-            assertFailsWith<CancellationException> { running.await() }
-            assertEquals("older", Files.readString(chosen))
-            assertClean(chosen)
-        }
-        desktop(path) {
-            val missing = folder.resolve("gone").resolve("Library.aib")
-            assertFailsWith<IOException> { export.export(collection, choices, "Renkan", missing) }
-            assertClean()
+    fun theDesktopReservationFitsTheSharedBackupBudgetButNotBesideACopy() = desktopTest { path, _, _ ->
+        val restores = DesktopRestores(library, Path.of("$path.backups"), 736L * 1024 * 1024, scope)
+        try {
+            val shared = restores.memory.capacity
+            assertTrue(DESKTOP_AIDOKU_CAPACITY.heapBytes <= shared)
+            assertTrue(DESKTOP_AIDOKU_CAPACITY.heapBytes + DESKTOP_COPY_CAPACITY.heapBytes > shared)
+        } finally {
+            restores.end()
         }
     }
 }
 
-private fun AidokuExportCapacity.copy(read: ExportLimits = this.read, file: BackupLimits = this.file) = AidokuExportCapacity(read, file, heapBytes)
+private fun ExportCapacity.copy(chapters: Int = this.chapters, read: ExportLimits = this.read, file: BackupLimits = this.file) =
+    ExportCapacity(chapters, heapBytes, read, file)

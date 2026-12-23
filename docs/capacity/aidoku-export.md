@@ -38,7 +38,7 @@ At 200,000 chapters the skewed library's largest title has 100,000 chapters, and
 
 ## Desktop limits in use
 
-`DESKTOP_AIDOKU_CAPACITY` in [DesktopAidokuExport.kt](../../shared/src/jvmMain/kotlin/app/renkan/backup/DesktopAidokuExport.kt) admits nothing larger than the measured Uniform and Skew libraries of 200,000 chapters. The desktop check admitted both and refused the wide-text library of that size at its text limit.
+`DESKTOP_AIDOKU_CAPACITY` in [DesktopBackupExports.kt](../../shared/src/jvmMain/kotlin/app/renkan/backup/DesktopBackupExports.kt) admits nothing larger than the measured Uniform and Skew libraries of 200,000 chapters, and refuses a library with more than 200,000 chapters before selecting anything. The desktop check admitted both and refused the wide-text library of that size at its text limit.
 
 | Limit | Value | Basis |
 | --- | ---: | --- |

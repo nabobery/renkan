@@ -132,7 +132,7 @@ class AidokuExportTest {
             ExportTitle(ImportedTitleFacts("7", key, title = name), name, true, setOf(shelf), listOf(ImportedChapterFacts("/one", "One")))
         val projection = ExportProjection(
             listOf(
-                title("/broken", "Broken \uD800"), title("/fine", "Fine"),
+                title("/fine", "Fine"),
                 ExportTitle(
                     ImportedTitleFacts("7", "/late", isInLibrary = false, title = "Late"), "Late", false, emptySet(),
                     listOf(ImportedChapterFacts("/late/1", "One", history = ImportedHistoryFacts(Long.MAX_VALUE, null))),

@@ -32,6 +32,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeout
 
 private const val MIB = 1024L * 1024
+private val androidTargets = listOf(ExportTarget.Mihon, ExportTarget.Komikku)
 private val testCapacity = ExportCapacity(chapters = 100, heapBytes = MIB, read = exportLimits(), file = BackupLimits())
 
 class DesktopBackupExportsTest {
@@ -146,7 +147,7 @@ class DesktopBackupExportsTest {
             val collection = desktop.ready()
             assertEquals("at ${collection.firstImported.epochMillis}", collection.firstImported.text)
             assertEquals(ExportSource.Library, desktop.exports.state.value.sources.first())
-            for (target in ExportTarget.all) {
+            for (target in androidTargets) {
                 val request = ExportRequest(collection, target, paths = true, searches = true, acknowledged = true)
                 val review = desktop.reviewed(request)
                 assertEquals(ExportReview(request, 2, 3, 0, if (target.savesSearches) 1 else 0, if (target.savesSearches) 2 else 3, if (target == ExportTarget.Komikku) 2 else 0), review)
@@ -180,7 +181,7 @@ class DesktopBackupExportsTest {
                 }
             }
             assertEquals(listOf("renkan-mihon-2026-12-23.tachibk", "renkan-komikku-2026-12-23.tachibk"), desktop.suggested)
-            assertEquals(ExportTarget.all.map { "${it.app}.tachibk" }.sorted(), names(folder))
+            assertEquals(androidTargets.map { "${it.app}.tachibk" }.sorted(), names(folder))
             assertEquals(0L, desktop.memory.inUse)
         } finally {
             desktop.close()

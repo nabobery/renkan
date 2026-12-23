@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. The desktop can prepare and write the file. The export screen offers it once the screen for Mihon and Komikku exists. Android and iOS write no Aidoku backup.
+Proposed. The desktop export screen offers Aidoku beside Mihon and Komikku. Android and iOS write no Aidoku backup.
 
 ## Context
 
@@ -43,9 +43,9 @@ Never write settings, credentials, trackers, sources, source lists, covers, addr
 
 ### Limits and writing
 
-Count records and titles while selecting, and count the encoded bytes into a discarding stream, so a library past the limits is refused before any file exists. Stage the file in a private folder and decode it again, as `AidokuBackupEncoder` does. Then copy it to a new hidden file beside the chosen file and move it over that file atomically, so a failure, a cancellation or a short copy leaves the chosen file as it was. Delete only the export's own staged and partial copies.
+Use the review and save of ADR 0023's desktop export. The review reads the library, selects records and counts the encoded bytes and records into a digest, so a library past the limits is refused before any file exists. It fixes the name and time the file records. The save reads the library again, writes the same name and time, and refuses the file as changed unless its digest matches the review's. It stages the file beside the chosen file, decodes it again as `AidokuBackupEncoder` does, and moves it over the chosen file atomically, so a failure or a cancellation leaves the chosen file as it was. Only the export's own staged file is deleted.
 
-The export holds `DESKTOP_AIDOKU_CAPACITY.heapBytes` from the same budget as a backup preview, a restore and a scheduled copy, from before the read until the file is written, so the heap is never held twice. A busy budget is reported and nothing is read. The desktop admits at most 2,000 titles, 272,100 records and 36 MiB of JSON, and reserves 384 MiB. [The capacity record](../capacity/aidoku-export.md) gives the Windows measurements these come from.
+The review and the save each hold `DESKTOP_AIDOKU_CAPACITY.heapBytes` from the same budget as a backup preview, a restore and a scheduled copy, so the heap is never held twice. A busy budget is reported and nothing is read. The desktop admits at most 200,000 chapters, 2,000 titles, 272,100 records and 36 MiB of JSON, and reserves 384 MiB. [The capacity record](../capacity/aidoku-export.md) gives the Windows measurements these come from.
 
 ### Warning on the screen
 
@@ -53,7 +53,7 @@ The screen must say "Restoring this file in Aidoku replaces its library, categor
 
 ## Verification
 
-Tests on the desktop JVM and, for the selection, iOS read a stored library, select records, write the file and decode it again with the ADR 0017 decoder. They compare titles, chapters, categories, membership, history and page numbers, and cover the exclusions, the consent gate, equal category names, refusal past each limit before writing, and cleanup after a failed copy and after cancellation.
+Tests on the desktop JVM and, for the selection, iOS read a stored library, select records, write the file and decode it again with the ADR 0017 decoder. They compare titles, chapters, categories, membership, history and page numbers, and cover the exclusions, the agreements, equal category names, refusal past each limit before writing, a library that changed after the review, and the chosen file left as it was after a failed or cancelled save.
 
 No Aidoku app has restored a file from this path. The earlier macOS check of Aidoku 0.5's backup code used the encoder with records written by hand, not records from a library. A release build of Aidoku on a physical device still has to create, rename, import, restore, re-export and delete a test copy from this export, without touching other backups. That check also has to confirm the page numbering and category order.
 

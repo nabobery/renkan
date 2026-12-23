@@ -12,6 +12,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.v2.runComposeUiTest
+import app.renkan.backup.AIDOKU_RESTORE_WARNING
 import app.renkan.backup.BackupExports
 import app.renkan.backup.EXPORT_CATEGORIES_NOTE
 import app.renkan.backup.EXPORT_NOTES_WARNING
@@ -38,7 +39,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 class BackupExportScreenTest {
     private class FakeExports(initial: ExportState) : BackupExports {
         override val state = MutableStateFlow(initial)
-        override val chapterLimit = 20_000
+        override fun chapterLimit(target: ExportTarget) = if (target == ExportTarget.Aidoku) 200_000 else 20_000
         val calls = mutableListOf<Any>()
         override fun findSources() { calls += "findSources" }
         override fun review(request: ExportRequest) { calls += request }
@@ -69,7 +70,7 @@ class BackupExportScreenTest {
         setContent { RenkanApp(darkTheme = false, schedule = FakeSchedule(), exports = exports) }
         onNodeWithText("Backups").performClick()
         onNodeWithText("Export a backup").performScrollTo().performClick()
-        onNodeWithText("An export holds up to 20,000 chapters. A larger library is refused before anything is written.").assertExists()
+        onNodeWithText("A file for Mihon 0.21.3 holds up to 20,000 chapters. A larger library is refused before anything is written.").performScrollTo().assertExists()
         assertEquals(listOf<Any>("findSources"), exports.calls)
         onNodeWithContentDescription("Back to backups").performClick()
         onNodeWithText("Export a backup").performScrollTo().assertExists()
@@ -107,6 +108,16 @@ class BackupExportScreenTest {
         onNodeWithText("Mihon 0.21.3").performScrollTo().performClick()
         review.performScrollTo().performClick()
         assertEquals(ExportRequest(collection, ExportTarget.Mihon, paths = true, notes = true), exports.calls.last())
+
+        onNodeWithText("Aidoku 0.9.1").performScrollTo().performClick()
+        onNodeWithText("A file for Aidoku 0.9.1 holds up to 200,000 chapters. A larger library is refused before anything is written.").performScrollTo().assertExists()
+        onNodeWithText(AIDOKU_RESTORE_WARNING).performScrollTo().assertExists()
+        onNodeWithText(EXPORT_NOTES_WARNING).assertDoesNotExist()
+        onNodeWithText(EXPORT_SEARCHES_WARNING).assertDoesNotExist()
+        review.performScrollTo().assertIsNotEnabled()
+        onNodeWithText("I understand").performScrollTo().performClick()
+        review.performScrollTo().assertIsEnabled().performClick()
+        assertEquals(ExportRequest(collection, ExportTarget.Aidoku, paths = true, acknowledged = true), exports.calls.last())
     }
 
     @Test
