@@ -345,6 +345,7 @@ class DesktopScheduledBackups internal constructor(
         changes.withLock {
             val current = active?.takeUnless { closed } ?: return@background
             val folder = folders.pickFolder()?.toAbsolutePath()?.normalize() ?: return@background
+            if (closed) return@background
             suspend fun refusal() = withContext(Dispatchers.IO) {
                 when {
                     same(folder, current.folder) -> ScheduleProblem.SameFolder

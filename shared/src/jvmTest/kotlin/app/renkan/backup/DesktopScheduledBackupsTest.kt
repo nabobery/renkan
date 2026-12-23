@@ -484,7 +484,7 @@ class DesktopScheduledBackupsTest {
             desktop.backups.pause()
             val settings = root.resolve("data/scheduled-backups.properties")
             withTimeout(20_000) {
-                while (Properties().apply { Files.newInputStream(settings).use(::load) }.getProperty("paused") != "true") delay(10)
+                while (runCatching { Properties().apply { Files.newInputStream(settings).use(::load) } }.getOrNull()?.getProperty("paused") != "true") delay(10)
             }
             space.then = 0
             space.release()
