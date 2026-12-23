@@ -26,6 +26,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -356,6 +357,49 @@ class DesktopScheduledBackupsTest {
             assertEquals(1, copies(folder))
         } finally {
             held.release()
+            reopened.close()
+        }
+    }
+
+    @Test
+    fun aRunJournalThatCannotBeReadKeepsTheScheduleWhenTurningOff() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val settings = root.resolve("data/scheduled-backups.properties")
+        val first = Desktop(path, root.resolve("data"), { 0L })
+        try {
+            first.scheduleTo(folder)
+        } finally {
+            first.close()
+        }
+        val journal = Files.list(root.resolve("data/schedules")).use { it.toList() }.single().resolve("runs.properties")
+        val records = Files.readAllBytes(journal)
+        val clockReads = AtomicInteger()
+        val timerWaiting = CompletableDeferred<Unit>()
+        // The timer reads the clock once before its run and once after reading the journal to plan its wait.
+        val reopened = Desktop(path, root.resolve("data"), {
+            if (clockReads.incrementAndGet() == 2) timerWaiting.complete(Unit)
+            0L
+        })
+        try {
+            reopened.await { it.loaded && it.schedule != null }
+            withTimeout(20_000) { timerWaiting.await() }
+            Files.delete(journal)
+            Files.createDirectory(journal)
+            reopened.backups.turnOff()
+            val refused = reopened.await { (it.problem != null || !it.scheduled) && !it.working }
+            assertEquals(ScheduleProblem.SettingsFailed, refused.problem)
+            assertTrue(refused.scheduled)
+            assertEquals(folder.toString(), refused.folder)
+            assertTrue(Files.exists(settings))
+            Files.delete(journal)
+            Files.write(journal, records)
+            reopened.backups.turnOff()
+            val off = reopened.await { !it.scheduled && !it.working }
+            assertNull(off.problem)
+            assertFalse(Files.exists(settings))
+            assertEquals(1, copies(folder))
+        } finally {
             reopened.close()
         }
     }

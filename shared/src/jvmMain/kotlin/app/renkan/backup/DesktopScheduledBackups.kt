@@ -263,14 +263,15 @@ class DesktopScheduledBackups internal constructor(
 
     /**
      * Checks an attempt left unfinished, once the schedule has stopped, so that no partial file outlives the schedule.
-     * True while one is still unfinished. Records that can't be read hold nothing more to check.
+     * True while one is still unfinished. Damaged records hold nothing more to check. Records that can't be read may
+     * still hold an attempt, so that failure is thrown and the schedule stays on.
      */
     private suspend fun checkUnfinished(current: Active): Boolean {
         val checking = schedule(current.state, current.folder)
         val unfinished = try {
             checking.status()?.unfinished == true
         } catch (failure: Exception) {
-            if (failure is CancellationException) throw failure
+            if (failure is CancellationException || failure is IOException || failure is SecurityException) throw failure
             false
         }
         if (!unfinished) return false
