@@ -139,7 +139,7 @@ internal class WindowsSecretStore(private val folder: Path, private val dpapi: D
             val file = file(name)
             val attributes = Files.readAttributes(file, BasicFileAttributes::class.java, LinkOption.NOFOLLOW_LINKS)
             if (!attributes.isRegularFile || attributes.size() > MOST_SEALED_BYTES) throw SecretStoreFailed()
-            Files.readAllBytes(file).also { if (it.size > MOST_SEALED_BYTES) throw SecretStoreFailed() }
+            Files.newInputStream(file, LinkOption.NOFOLLOW_LINKS).use { it.bounded(MOST_SEALED_BYTES) }
         } catch (_: NoSuchFileException) {
             return null
         } catch (_: IOException) {
@@ -197,11 +197,16 @@ internal class ProcessCommands(private val seconds: Long) : Commands {
         } catch (_: IOException) {
             throw SecretStoreFailed()
         }
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds)
+        fun left() = maxOf(0L, deadline - System.nanoTime())
+        // A reader thread of its own, so that output held open by the tool or its children never blocks a shared pool.
+        val output = CompletableFuture.supplyAsync({ process.inputStream.use { it.bounded(MOST_OUTPUT) } }) { task ->
+            Thread(task, "secret-store-output").apply { isDaemon = true }.start()
+        }
         try {
-            val output = CompletableFuture.supplyAsync { process.inputStream.use { it.bounded(MOST_OUTPUT) } }
             process.outputStream.use { it.write(input) }
-            if (!process.waitFor(seconds, TimeUnit.SECONDS)) throw SecretStoreFailed()
-            return CommandResult(process.exitValue(), output.get(seconds, TimeUnit.SECONDS))
+            if (!process.waitFor(left(), TimeUnit.NANOSECONDS)) throw SecretStoreFailed()
+            return CommandResult(process.exitValue(), output.get(left(), TimeUnit.NANOSECONDS))
         } catch (_: IOException) {
             throw SecretStoreFailed()
         } catch (_: ExecutionException) {
@@ -209,23 +214,28 @@ internal class ProcessCommands(private val seconds: Long) : Commands {
         } catch (_: TimeoutException) {
             throw SecretStoreFailed()
         } finally {
-            if (process.isAlive) process.destroyForcibly()
+            if (!output.isDone || process.isAlive) {
+                process.descendants().forEach { it.destroyForcibly() }
+                process.destroyForcibly()
+                runCatching { process.inputStream.close() }
+            }
         }
     }
 
     private companion object {
         const val MOST_OUTPUT = 4096
     }
+}
 
-    private fun InputStream.bounded(most: Int): ByteArray {
-        val bytes = ByteArrayOutputStream()
-        val block = ByteArray(1024)
-        while (true) {
-            val n = read(block)
-            if (n == -1) return bytes.toByteArray()
-            if (bytes.size() + n > most) throw SecretStoreFailed()
-            bytes.write(block, 0, n)
-        }
+/** Reads to the end, refusing more than [most] bytes before holding them. */
+internal fun InputStream.bounded(most: Int): ByteArray {
+    val bytes = ByteArrayOutputStream()
+    val block = ByteArray(1024)
+    while (true) {
+        val n = read(block)
+        if (n == -1) return bytes.toByteArray()
+        if (bytes.size() + n > most) throw SecretStoreFailed()
+        bytes.write(block, 0, n)
     }
 }
 

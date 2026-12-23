@@ -26,6 +26,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -230,8 +231,8 @@ class DesktopScheduledBackups internal constructor(
                 secret?.let { shown -> mutableState.update { it.copy(recoverySecret = RecoverySecretText(shown.export())) } }
                 start(folder, state)
             } catch (failure: Exception) {
+                if (secret != null && !saved) withContext(NonCancellable + Dispatchers.IO) { keys.forget(id) }
                 if (failure is CancellationException) throw failure
-                if (secret != null && !saved) withContext(Dispatchers.IO) { keys.forget(id) }
                 return@background refuse(ScheduleProblem.SettingsFailed)
             }
             chosen = null
@@ -371,6 +372,7 @@ class DesktopScheduledBackups internal constructor(
                 val database = library.openDatabase()
                 when (found.schedule.recover(database, Path.of(library.databasePath).toAbsolutePath().parent, checked, attempt)) {
                     RecoveryResult.Applied -> {
+                        scan = null
                         library.showStored(null)
                         RecoveryState.Recovered
                     }

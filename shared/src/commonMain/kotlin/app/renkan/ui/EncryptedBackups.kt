@@ -1,5 +1,6 @@
 package app.renkan.ui
 
+import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.selection.SelectionContainer
 import androidx.compose.material3.Button
 import androidx.compose.material3.MaterialTheme
@@ -13,6 +14,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontFamily
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import app.renkan.backup.CopyFileProblem
 import app.renkan.backup.RecoverySecretText
@@ -72,6 +74,7 @@ internal fun UnlockCopies(found: RecoveryState.Found, typed: String, onType: (St
         supportingText = { Text("Type or paste the secret you saved when you set up the schedule.") },
         singleLine = true,
         visualTransformation = PasswordVisualTransformation(),
+        keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Password),
     )
     OutlinedButton(onClick = { onUnlock(typed) }, enabled = typed.isNotBlank(), modifier = Modifier.repositoryContent()) {
         Text("Open encrypted copies")

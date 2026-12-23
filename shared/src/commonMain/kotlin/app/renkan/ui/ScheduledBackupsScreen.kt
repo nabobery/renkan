@@ -202,7 +202,7 @@ internal fun Choice(label: String, checked: Boolean, onChange: (Boolean) -> Unit
 private fun Recovery(recovery: RecoveryState, backups: ScheduledBackups) {
     Heading("Recover a library")
     Explanation("Renkan checks every copy in the folder you choose and recovers only into an empty library. It never merges a copy into a library.")
-    var typedSecret by remember(recovery == RecoveryState.Idle) { mutableStateOf("") }
+    var typedSecret by remember(recovery == RecoveryState.Idle || recovery == RecoveryState.Recovered) { mutableStateOf("") }
     val status = when (recovery) {
         RecoveryState.Idle -> null
         RecoveryState.Checking -> "Checking the copies…"
