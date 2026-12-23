@@ -1,0 +1,278 @@
+package app.renkan.backup
+
+import app.renkan.library.LibraryController
+import app.renkan.library.access.ChapterPicker
+import app.renkan.library.access.NoGrants
+import app.renkan.library.access.PathDocuments
+import app.renkan.library.storage.SnapshotLimits
+import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.singleChapterEdition
+import app.renkan.reader.ResourceBudget
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.test.Test
+import kotlin.test.assertContentEquals
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.test.fail
+
+private const val DAY = 86_400_000L
+private val limits = CopyLimits(100_000, 10_000, SnapshotLimits(500, 50_000))
+private val capacity = CopyCapacity(limits, heapBytes = 1024, recoveryBytes = 200_000, maxFiles = 10)
+
+/** Keeps secrets in memory, and can act as a missing or failing store. */
+internal class MemorySecretStore(@Volatile var isAvailable: Boolean = true) : SecretStore {
+    val entries = ConcurrentHashMap<String, String>()
+    val calls = AtomicInteger()
+    @Volatile var failing = false
+
+    override val available get() = isAvailable
+
+    private fun check() {
+        calls.incrementAndGet()
+        if (failing || !isAvailable) throw SecretStoreFailed()
+    }
+
+    override fun save(name: String, secret: RecoverySecret) {
+        check()
+        entries[name] = secret.export()
+    }
+
+    override fun load(name: String): RecoverySecret? {
+        check()
+        return entries[name]?.let(RecoverySecret::parse)
+    }
+
+    override fun delete(name: String) {
+        check()
+        entries.remove(name)
+    }
+}
+
+class DesktopEncryptedBackupsTest {
+    private class Desktop(databasePath: String, data: Path, clock: () -> Long, val keys: MemorySecretStore = MemorySecretStore()) {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val library = LibraryController(databasePath, PathDocuments(), object : ChapterPicker {
+            override suspend fun pickArchive() = error("Unexpected archive")
+            override suspend fun pickFolder() = error("Unexpected folder")
+        }, NoGrants, scope)
+
+        @Volatile var picked: Path? = null
+        val backups = DesktopScheduledBackups(
+            library, data, ResourceBudget(1024), scope, { picked }, capacity, clock, { Long.MAX_VALUE }, { "at $it" }, retryAfter = 0, keys = keys,
+        )
+
+        suspend fun await(condition: (ScheduleState) -> Boolean): ScheduleState =
+            withTimeoutOrNull(20_000) { backups.state.first(condition) } ?: fail("Still ${backups.state.value}")
+
+        suspend fun choose(folder: Path) {
+            picked = folder
+            await { it.loaded }
+            backups.chooseFolder()
+            await { it.folder == folder.toString() }
+        }
+
+        suspend fun close() {
+            library.state.first { it.loaded }
+            backups.close()
+            library.close()
+            scope.cancel()
+        }
+    }
+
+    private fun files(folder: Path) = Files.list(folder).use { it.toList() }.filter { it.fileName.toString().endsWith(".rkn") }
+
+    private fun everyFile(root: Path) = Files.walk(root).use { paths -> paths.filter(Files::isRegularFile).toList() }
+
+    private fun ByteArray.holds(text: String): Boolean {
+        val needle = text.encodeToByteArray()
+        return (0..size - needle.size).any { start -> needle.indices.all { this[start + it] == needle[it] } }
+    }
+
+    private fun assertEncrypted(folder: Path) {
+        for (file in files(folder)) assertContentEquals("RNKENC\r\n".encodeToByteArray(), Files.readAllBytes(file).copyOf(8), "$file")
+    }
+
+    @Test
+    fun anEncryptedScheduleWritesNoReadableTextAndRecoversOnAFreshInstallWithOnlyTheFileAndTheSecret() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val source = Desktop(path, root.resolve("data"), { 0L })
+        val secret: String
+        val expected = try {
+            source.library.openDatabase().write { it.importEdition(singleChapterEdition("Private Moonlit Title", "private-entry")) }
+            source.choose(folder)
+            assertTrue(source.await { it.loaded }.encryptionAvailable)
+            source.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            val saved = source.await { it.schedule?.latest == CopyOutcome.Saved }
+            assertEquals(true, saved.schedule?.encrypted)
+            secret = assertNotNull(saved.recoverySecret).text
+            assertFalse(secret in saved.toString())
+            assertEquals(listOf(secret), source.keys.entries.values.toList())
+            source.backups.secretSaved()
+            assertNull(source.await { it.recoverySecret == null }.recoverySecret)
+            source.library.openDatabase().backupSnapshot(limits.snapshot)
+        } finally {
+            source.close()
+        }
+        val copy = files(folder).single()
+        assertEncrypted(folder)
+        val bytes = Files.readAllBytes(copy)
+        assertFalse(bytes.holds("Private Moonlit Title"))
+        assertFalse(bytes.holds("private-entry"))
+        assertFalse(bytes.holds("RENKAN"))
+        for (file in everyFile(root.resolve("data")) + everyFile(folder)) assertFalse(Files.readAllBytes(file).holds(secret), "$file")
+
+        val freshPath = root.resolve("fresh/library.db")
+        Files.createDirectories(freshPath.parent)
+        val fresh = Desktop(freshPath.toString(), root.resolve("fresh-data"), { DAY })
+        try {
+            fresh.picked = folder
+            fresh.await { it.loaded }
+            fresh.backups.findCopies()
+            val locked = fresh.await { it.recovery is RecoveryState.Found }.recovery
+            assertEquals(RecoveryState.Found(emptyList(), mapOf(CopyFileProblem.Locked to 1)), locked)
+            for (wrong in listOf("not a secret", RecoverySecret.generate().export())) {
+                fresh.backups.unlockCopies(wrong)
+                val refused = fresh.await { (it.recovery as? RecoveryState.Found)?.wrongSecret == true }.recovery
+                assertEquals(RecoveryState.Found(emptyList(), mapOf(CopyFileProblem.Locked to 1), wrongSecret = true), refused)
+                fresh.backups.dismissRecovery()
+                fresh.await { it.recovery == RecoveryState.Idle }
+                fresh.backups.findCopies()
+                fresh.await { it.recovery is RecoveryState.Found }
+            }
+            assertTrue(fresh.library.openDatabase().read { it.imports.isFresh() })
+            fresh.backups.unlockCopies("  $secret\n")
+            val found = fresh.await { (it.recovery as? RecoveryState.Found)?.schedules?.isNotEmpty() == true }.recovery as RecoveryState.Found
+            assertEquals(emptyMap(), found.unusable)
+            assertFalse(found.wrongSecret)
+            fresh.backups.recover(found.schedules.single().newest)
+            fresh.await { it.recovery == RecoveryState.Recovered }
+            assertEquals(expected, fresh.library.openDatabase().backupSnapshot(limits.snapshot))
+            assertEquals(0, fresh.keys.calls.get())
+        } finally {
+            fresh.close()
+        }
+        assertFalse(Files.exists(root.resolve("fresh-data/schedules")))
+    }
+
+    @Test
+    fun aMissingOrUnreadableSecretFailsTheRunAndNeverWritesAnUnencryptedCopy() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        var now = 0L
+        val desktop = Desktop(path, root.resolve("data"), { now })
+        try {
+            desktop.choose(folder)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            desktop.await { it.schedule?.latest == CopyOutcome.Saved }
+            val stored = desktop.keys.entries.toMap()
+            desktop.keys.entries.clear()
+            now = DAY
+            desktop.backups.foreground()
+            desktop.await { it.schedule?.latest == CopyOutcome.KeyUnavailable }
+            assertEquals(1, files(folder).size)
+            desktop.keys.entries.putAll(stored)
+            desktop.keys.failing = true
+            now = DAY + 1
+            val asked = desktop.keys.calls.get()
+            desktop.backups.foreground()
+            withTimeout(20_000) { while (desktop.keys.calls.get() == asked) kotlinx.coroutines.yield() }
+            desktop.await { it.schedule?.latest == CopyOutcome.KeyUnavailable && it.schedule?.nextDue?.epochMillis == DAY }
+            assertEquals(1, files(folder).size)
+            desktop.keys.failing = false
+            now = DAY + 2
+            desktop.backups.foreground()
+            desktop.await { it.schedule?.lastSuccess?.epochMillis == DAY + 2 }
+            assertEquals(2, files(folder).size)
+            assertEncrypted(folder)
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun withoutASecretStoreTheScreenStateSaysSoAndOnlyUnencryptedCopiesAreSetUp() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val desktop = Desktop(path, root.resolve("data"), { 0L }, MemorySecretStore(isAvailable = false))
+        try {
+            desktop.choose(folder)
+            assertFalse(desktop.backups.state.value.encryptionAvailable)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = true, encrypted = true)
+            val refused = desktop.await { it.problem == ScheduleProblem.SecretStoreFailed && !it.working }
+            assertNull(refused.schedule)
+            assertNull(refused.recoverySecret)
+            assertEquals(0, files(folder).size)
+            assertFalse(Files.exists(root.resolve("data/scheduled-backups.properties")))
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = false)
+            desktop.await { it.problem == ScheduleProblem.NeedsAcknowledgement }
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = true)
+            assertEquals(false, desktop.await { it.schedule?.latest == CopyOutcome.Saved }.schedule?.encrypted)
+            assertContentEquals("RENKAN\r\n".encodeToByteArray(), Files.readAllBytes(files(folder).single()).copyOf(8))
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun aStoreThatCannotKeepTheSecretSetsUpNothing() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val keys = MemorySecretStore().apply { failing = true }
+        val desktop = Desktop(path, root.resolve("data"), { 0L }, keys)
+        try {
+            desktop.choose(folder)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            val refused = desktop.await { it.problem == ScheduleProblem.SecretStoreFailed && !it.working }
+            assertFalse(refused.scheduled)
+            assertNull(refused.recoverySecret)
+            assertEquals(0, files(folder).size)
+            assertTrue(keys.entries.isEmpty())
+            assertFalse(Files.exists(root.resolve("data/scheduled-backups.properties")))
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun unencryptedSchedulesNeverAskTheStoreAndTurningOffAnEncryptedOneRemovesItsSecret() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        var now = 0L
+        val desktop = Desktop(path, root.resolve("data"), { now })
+        try {
+            desktop.choose(folder)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = true)
+            desktop.await { it.schedule?.latest == CopyOutcome.Saved }
+            now = DAY
+            desktop.backups.foreground()
+            desktop.await { it.schedule?.lastSuccess?.epochMillis == DAY }
+            assertEquals(0, desktop.keys.calls.get())
+            desktop.backups.turnOff()
+            desktop.await { !it.scheduled && !it.working }
+            desktop.choose(folder)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            desktop.await { it.schedule?.encrypted == true && it.schedule?.latest == CopyOutcome.Saved }
+            assertEquals(1, desktop.keys.entries.size)
+            desktop.backups.turnOff()
+            desktop.await { !it.scheduled && !it.working }
+            assertTrue(desktop.keys.entries.isEmpty())
+            assertEquals(3, files(folder).size)
+        } finally {
+            desktop.close()
+        }
+    }
+}

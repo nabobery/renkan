@@ -41,10 +41,11 @@ fun interface BackupFolderPicker {
 }
 
 /**
- * Daily unencrypted copies of the desktop [library] to a folder the person chooses, while the app is open, and
- * recovery of an empty library from a folder of copies. The chosen folder and the schedule's records are kept in
- * [data], apart from the temporary copies a backup preview makes. A copy reserves its heap from the [restores]'
- * budget, so a copy and a preview never hold the same heap.
+ * Daily copies of the desktop [library] to a folder the person chooses, while the app is open, and recovery of an
+ * empty library from a folder of copies. The chosen folder and the schedule's records are kept in [data], apart from
+ * the temporary copies a backup preview makes. A copy reserves its heap from the [restores]' budget, so a copy and a
+ * preview never hold the same heap. The recovery secret of an encrypted schedule is kept only in the device's
+ * [SecretStore].
  *
  * Copies are limited to [DESKTOP_COPY_CAPACITY]. A larger library is refused before anything is written, and so is a
  * copy while the folder's disk has too little free space or its free space can't be read.
@@ -60,6 +61,7 @@ class DesktopScheduledBackups internal constructor(
     private val space: (Path) -> Long? = ::copySpace,
     private val format: (Long) -> String = ::localTime,
     private val retryAfter: Long = FAILED_COPY_RETRY_MILLIS,
+    private val keys: SecretStore = platformSecretStore(data),
 ) : ScheduledBackups {
     constructor(library: LibraryController, data: Path, restores: DesktopRestores, scope: CoroutineScope, folders: BackupFolderPicker) :
         this(library, data, restores.memory, scope, folders)
@@ -71,7 +73,7 @@ class DesktopScheduledBackups internal constructor(
     private val schedules = this.data.resolve("schedules")
 
     private class Active(val folder: Path, val state: Path, val schedule: DesktopSchedule, val loop: Job)
-    private class Scan(val schedule: DesktopSchedule, val copies: CopyScan)
+    private class Scan(val schedule: DesktopSchedule, val copies: CopyScan, val folder: Path)
 
     private val mutableState = MutableStateFlow(ScheduleState())
     override val state: StateFlow<ScheduleState> = mutableState.asStateFlow()
@@ -120,12 +122,18 @@ class DesktopScheduledBackups internal constructor(
     }
 
     private suspend fun load() {
+        val encryption = withContext(Dispatchers.IO) { runCatching { keys.available }.getOrDefault(false) }
+        mutableState.update { it.copy(encryptionAvailable = encryption) }
         val stored = withContext(Dispatchers.IO) { readSettings() } ?: return
         val (folder, id) = stored
         start(folder, schedules.resolve(id))
     }
 
-    private fun schedule(state: Path, folder: Path) = DesktopSchedule(state, folder, memory, capacity, now, space = space, retryAfter = retryAfter)
+    /** A schedule's secret is kept in [keys] under the name of its records' directory. */
+    private fun schedule(state: Path, folder: Path, secret: suspend () -> RecoverySecret? = storedSecret(state.fileName.toString())) =
+        DesktopSchedule(state, folder, memory, capacity, now, secret, space, retryAfter)
+
+    private fun storedSecret(name: String): suspend () -> RecoverySecret? = { withContext(Dispatchers.IO) { keys.loadOrNull(name) } }
 
     private suspend fun start(folder: Path, state: Path) {
         if (closed) return
@@ -181,6 +189,7 @@ class DesktopScheduledBackups internal constructor(
         lastSuccess = status.lastSuccess?.let(::moment),
         latest = reported ?: outcomeOf(status.result),
         unfinished = status.unfinished,
+        encrypted = status.encrypted,
     )
 
     private fun moment(epochMillis: Long) = Moment(epochMillis, format(epochMillis))
@@ -196,24 +205,32 @@ class DesktopScheduledBackups internal constructor(
         }
     }
 
-    override fun turnOn(kept: Int, notes: Boolean, searches: Boolean, acknowledged: Boolean) = background {
+    override fun turnOn(kept: Int, notes: Boolean, searches: Boolean, acknowledged: Boolean, encrypted: Boolean) = background {
         changes.withLock {
             if (closed || active != null) return@background
-            if (!acknowledged) return@background refuse(ScheduleProblem.NeedsAcknowledgement)
+            if (!acknowledged && !encrypted) return@background refuse(ScheduleProblem.NeedsAcknowledgement)
             if (kept !in FEWEST_KEPT_COPIES..MOST_KEPT_COPIES) return@background refuse(ScheduleProblem.KeptOutOfRange)
             val folder = chosen ?: return@background refuse(ScheduleProblem.NoFolder)
             if (!withContext(Dispatchers.IO) { usable(folder) }) return@background refuse(ScheduleProblem.FolderUnusable)
             mutableState.update { it.copy(working = true, problem = null) }
             val id = Uuid.random().toString()
             val state = schedules.resolve(id)
+            val secret = if (encrypted) RecoverySecret.generate() else null
+            if (secret != null && !withContext(Dispatchers.IO) { keys.available && keys.keep(id, secret) }) {
+                return@background refuse(ScheduleProblem.SecretStoreFailed)
+            }
+            var saved = false
             try {
-                val options = DailyOptions(kept, encrypted = false, selection = BackupSelection(notes, searches))
+                val options = DailyOptions(kept, encrypted = encrypted, selection = BackupSelection(notes, searches))
                 schedule(state, folder).confirm(options, now(), acknowledged)
                 withContext(Dispatchers.IO) { saveSettings(folder, id) }
+                saved = true
                 reported = null
+                secret?.let { shown -> mutableState.update { it.copy(recoverySecret = RecoverySecretText(shown.export())) } }
                 start(folder, state)
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
+                if (secret != null && !saved) withContext(Dispatchers.IO) { keys.forget(id) }
                 return@background refuse(ScheduleProblem.SettingsFailed)
             }
             chosen = null
@@ -245,7 +262,10 @@ class DesktopScheduledBackups internal constructor(
                 if (checkUnfinished(current)) {
                     ScheduleProblem.CopyUnfinished
                 } else {
-                    withContext(Dispatchers.IO) { Files.deleteIfExists(settings) }
+                    withContext(Dispatchers.IO) {
+                        Files.deleteIfExists(settings)
+                        keys.forget(current.state.fileName.toString())
+                    }
                     null
                 }
             } catch (failure: Exception) {
@@ -296,9 +316,9 @@ class DesktopScheduledBackups internal constructor(
             val folder = folders.pickFolder()?.toAbsolutePath()?.normalize() ?: return@background
             mutableState.update { it.copy(recovery = RecoveryState.Checking) }
             scan = null
-            val schedule = schedule(schedules.resolve("recovery"), folder)
+            val schedule = schedule(schedules.resolve("recovery"), folder) { null }
             val found = try {
-                Scan(schedule, schedule.discover())
+                Scan(schedule, schedule.discover(), folder)
             } catch (failure: Exception) {
                 return@background refused(failure)
             }
@@ -307,12 +327,33 @@ class DesktopScheduledBackups internal constructor(
         }
     }
 
-    private fun offer(copies: CopyScan): RecoveryState.Found {
+    override fun unlockCopies(secret: String) = background {
+        recoveries.withLock {
+            val found = scan?.takeUnless { closed } ?: return@background
+            val key = typedSecret(secret) ?: return@background mutableState.update { it.copy(recovery = offer(found.copies, wrongSecret = true)) }
+            mutableState.update { it.copy(recovery = RecoveryState.Checking) }
+            val schedule = schedule(schedules.resolve("recovery"), found.folder) { key }
+            val opened = try {
+                Scan(schedule, schedule.discover(), found.folder)
+            } catch (failure: Exception) {
+                return@background refused(failure)
+            }
+            if (opened.copies.locked() >= found.copies.locked()) {
+                return@background mutableState.update { it.copy(recovery = offer(found.copies, wrongSecret = true)) }
+            }
+            scan = opened
+            mutableState.update { it.copy(recovery = offer(opened.copies)) }
+        }
+    }
+
+    override fun secretSaved() = mutableState.update { it.copy(recoverySecret = null) }
+
+    private fun offer(copies: CopyScan, wrongSecret: Boolean = false): RecoveryState.Found {
         val schedules = copies.scheduled.entries.sortedByDescending { (_, runs) -> runs.first().header.createdAtMillis }.map { (id, runs) ->
             val found = runs.distinctBy { it.header.run!!.number }.take(2).map { FoundCopy(id.toString(), it.header.run!!.number, moment(it.header.createdAtMillis)) }
             ScheduleCopies(found[0], found.getOrNull(1))
         }
-        return RecoveryState.Found(schedules, copies.problems.values.groupingBy(::fileProblem).eachCount())
+        return RecoveryState.Found(schedules, copies.problems.values.groupingBy(::fileProblem).eachCount(), wrongSecret)
     }
 
     override fun recover(copy: FoundCopy) = background {

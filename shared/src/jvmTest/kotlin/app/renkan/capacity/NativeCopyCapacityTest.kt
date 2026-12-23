@@ -11,8 +11,13 @@ import app.renkan.backup.CopyCapacity
 import app.renkan.backup.CopyLimits
 import app.renkan.backup.CopyResult
 import app.renkan.backup.DailyOptions
+import app.renkan.backup.DESKTOP_COPY_CAPACITY
 import app.renkan.backup.DesktopSchedule
 import app.renkan.backup.RecoverySecret
+import app.renkan.backup.forget
+import app.renkan.backup.keep
+import app.renkan.backup.loadOrNull
+import app.renkan.backup.platformSecretStore
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
@@ -57,16 +62,17 @@ import kotlinx.coroutines.withTimeout
 class NativeCopyCapacityTest {
     @Test
     fun measureWhenRequested() {
-        val request = System.getProperty("renkan.capacity")?.takeIf { it.startsWith("native:") } ?: return
+        val request = System.getProperty("renkan.capacity")?.takeIf { it.startsWith("native:") || it.startsWith("desktop:") } ?: return
+        val mode = request.substringBefore(':')
         val out = Files.createDirectories(Path.of("build/capacity/native"))
         val java = Path.of(System.getProperty("java.home"), "bin", "java")
         val runs = System.getProperty("renkan.capacityRuns", "1").toInt()
         require(runs > 0)
-        for (size in request.removePrefix("native:").split(',').map(String::toInt)) repeat(runs) { run ->
+        for (size in request.substringAfter(':').split(',').map(String::toInt)) repeat(runs) { run ->
             require(size in 1..100_000)
             val log = Files.createTempFile(out, "copy-$size-$run-", ".log")
             val child = ProcessBuilder(
-                java.toString(), "-Xmx512m", "-cp", System.getProperty("java.class.path"), NativeCopyTrial::class.java.name, size.toString(),
+                java.toString(), "-Xmx512m", "-cp", System.getProperty("java.class.path"), NativeCopyTrial::class.java.name, size.toString(), mode,
             ).redirectErrorStream(true).redirectOutput(log.toFile()).start()
             try {
                 check(child.waitFor(5, TimeUnit.MINUTES)) { "Trial timed out. See $log" }
@@ -80,10 +86,12 @@ class NativeCopyCapacityTest {
 
 internal object NativeCopyTrial {
     private const val MIB = 1024L * 1024
+    private const val TRIAL_SECRET = "renkan-capacity-trial"
 
     @JvmStatic
     fun main(args: Array<String>) = libraryTest { path ->
-        val chapters = args.single().toInt()
+        val chapters = args[0].toInt()
+        val desktop = args.getOrNull(1) == "desktop"
         val source = SourceLinkFixture.addSources(path).first()
         withLibrary(path) { database ->
             database.write { writer ->
@@ -148,12 +156,19 @@ internal object NativeCopyTrial {
                     System.nanoTime() - start
                 }
             }
-            val limits = CopyLimits(32 * MIB, 64 * 1024, SnapshotLimits(300_000, 24 * MIB))
             val selection = BackupSelection(true, true)
             val memory = previews.memory
-            val capacity = CopyCapacity(limits, memory.capacity, 128 * MIB, 10)
+            val capacity = if (desktop) {
+                DESKTOP_COPY_CAPACITY
+            } else {
+                CopyCapacity(CopyLimits(32 * MIB, 64 * 1024, SnapshotLimits(300_000, 24 * MIB)), memory.capacity, 128 * MIB, 10)
+            }
+            val limits = capacity.limits
             val key = RecoverySecret.generate()
-            val schedule = DesktopSchedule(root.resolve("state"), folder, memory, capacity, secret = { key })
+            // With the desktop limits the secret goes through this system's store, under the trial's own folder and name.
+            val store = platformSecretStore(root.resolve("data"))
+            if (desktop) check(store.keep(TRIAL_SECRET, key))
+            val schedule = DesktopSchedule(root.resolve("state"), folder, memory, capacity, secret = { if (desktop) store.loadOrNull(TRIAL_SECRET) else key })
             val id = schedule.confirm(DailyOptions(2, true, selection), 0, acknowledged = true)
             val recovered = destination.openDatabase()
             rawExecute(target.toString(), "CREATE TRIGGER rollback_copy BEFORE INSERT ON recovery_receipt BEGIN SELECT RAISE(ABORT, 'stop'); END")
@@ -172,6 +187,7 @@ internal object NativeCopyTrial {
             check(recovered.read { it.readingProgress(chapter).position } == position)
             check(memory.inUse == 0L && library.reader.value != null)
             schedule.close()
+            if (desktop) store.forget(TRIAL_SECRET)
             println("rows=$count file=${Files.size(file.path)} elapsedNanos=$times")
             println("endHeap=$endHeap databaseBytes=${Files.size(target)}")
             println("verified=true")

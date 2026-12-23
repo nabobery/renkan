@@ -44,7 +44,21 @@ The desktop app runs with a 1 GiB heap (`-Xmx1g` in [desktopApp/build.gradle.kts
 
 The copy reserves its heap from the same budget as a backup preview and a restore. At 1 GiB the launcher leaves 736 MiB for backups, after 96 MiB of reader input, 128 MiB of tiles and 64 MiB for the rest of the app. A merge takes 64 MiB of that, and the preview budget holds the remaining full preview reservation of about 508 MiB. A 256 MiB copy fits, but a copy and an open preview can't hold that heap at the same time. A due copy that finds the heap taken reports that it is waiting and tries again a minute later. A copy that fails for another reason, including free space that can't be read, keeps its due time and waits an hour before the next try, so neither the timer nor a window coming to the front reserves the heap or reads the library again in the meantime. That wait is kept in memory, so starting Renkan again tries at once. The reader's decoding budgets are separate and already set aside.
 
-Copies are never encrypted on the desktop. Encryption there waits for a place on the device to keep the recovery secret.
+An encrypted copy has the same limits. Its envelope adds 37 bytes, which the free-space check already includes. The recovery secret is kept in the system's secret store ([ADR 0024](../adr/0024-desktop-recovery-secrets.md)).
+
+### Encrypted copies with the desktop limits on Windows
+
+The trial ran again in its desktop mode on Windows 11 Home Single Language 10.0.26300 with an Intel Core i5-10300H, 8 GiB of memory, an NTFS disk and Temurin 21.0.13.1+2. That mode uses `DESKTOP_COPY_CAPACITY` instead of the trial's own limits. It saves the recovery secret with DPAPI in the trial's temporary folder, and each copy reads it back from there. Each run used a fresh 512 MiB JVM with a chapter open, and two other Gradle builds shared the machine. All nine runs wrote an encrypted copy, verified it, rolled back the first recovery, recovered and checked the chapter count and saved position.
+
+The largest size was 24,000 chapters, because 25,000 makes 50,010 rows and the desktop refuses it as too large.
+
+| Generated chapters | Rows | Copy MiB | Snapshot | Competing save | Scheduled write | Folder scan | Rollback | Recovery | Listing | Highest Java heap MiB |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 2,010 | 0.20 | 728.6 | 53.3 | 2,860.7 | 88.0 | 308.8 | 68.5 | 710.7 | 48.2 |
+| 10,000 | 20,010 | 2.03 | 51.6 | 53.3 | 740.7 | 72.2 | 270.3 | 374.6 | 278.5 | 133.8 |
+| 24,000 | 48,010 | 4.90 | 226.6 | 144.2 | 2,571.4 | 272.3 | 1,224.4 | 781.0 | 789.9 | 176.0 |
+
+Times are medians of three runs in milliseconds. The 1,000-chapter runs include a slow first start, and the machine was shared, so the times are only a rough guide. The heap stayed below the 256 MiB reservation in every run. At 24,000 chapters the recovered database held 11.7 MiB and the staging file and published copy together took 9.8 MiB of directory entries, within the 12 MiB free-space check. Resident memory wasn't sampled on Windows. To repeat it, pass `-Prenkan.capacity=desktop:1000,10000,24000` to the command below. On macOS and Linux that mode saves and removes a test entry in the keychain or Secret Service.
 
 The row limit counts every page. The measured chapters came from a source and had no pages, so each took 2 rows. A local chapter of 20 pages takes 22: the chapter, its revision and one row for each page. The row limit alone would stop such a library at about 2,270 chapters, but the byte limit stops it first.
 
@@ -52,7 +66,7 @@ The byte count follows the [format](../backups/format-v1.md) and `payloadSize` i
 
 Both figures are calculated upper bounds, not measurements. Copies of a larger library are refused as too large until a library with many pages is measured.
 
-These limits stay unmeasured on Windows, Linux and other file systems. They also stay unmeasured for libraries with many pages, many editions, long text or many page revisions.
+Apart from the encrypted runs above, these limits stay unmeasured on Windows, Linux and other file systems. They also stay unmeasured for libraries with many pages, many editions, long text or many page revisions.
 
 ## Repeat the trial
 

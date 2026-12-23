@@ -1,0 +1,38 @@
+# ADR 0024: Recovery secrets in the desktop's secret store
+
+## Status
+
+Accepted on Windows. Proposed on macOS and Linux, where the store tools are tested only through recorded commands.
+
+## Context
+
+[ADR 0022](./0022-scheduled-backups-in-a-renkan-format.md) offers encrypted scheduled copies with a recovery secret that works on a new device, and fails a run rather than writing an unencrypted copy. The [envelope](../backups/encrypted-copies.md) and its reader already exist. A schedule runs every day without asking the person, so the device must keep the secret, and it must not sit in a plain file next to the schedule's records.
+
+## Decision
+
+Keep each encrypted schedule's recovery secret in the operating system's secret store, behind the internal `SecretStore` interface in [SecretStore.kt](../../shared/src/jvmMain/kotlin/app/renkan/backup/SecretStore.kt). The secret is saved under the schedule's ID, which isn't secret.
+
+| System | Store | How Renkan reaches it |
+| --- | --- | --- |
+| Windows | DPAPI with the signed-in user's scope, without the machine-wide flag and with fixed extra entropy | `CryptProtectData` and `CryptUnprotectData` through Java Native Access, which the desktop already uses for file identities. The sealed bytes go to `backup-keys/<schedule>.dpapi` in the app's data folder. Only the same Windows user on the same machine can open them. |
+| macOS | The login keychain, as a generic password for the service `app.renkan.scheduled-backups` | `/usr/bin/security`. Saving runs `security -i` and writes the command with the secret to its standard input, so the secret never appears in a process listing. Reading prints the secret to Renkan's pipe. |
+| Linux | The Secret Service, such as GNOME Keyring or KWallet | `secret-tool`, which reads the secret from standard input and finds it by the attributes `application` and `schedule`. |
+| Others | None | Encryption isn't offered. |
+
+A store counts as available when its library loads or its tool is installed. Checking writes nothing. Setup saves the secret and reads it back before it records the schedule, so the first encrypted copy always has a stored key. If the store refuses, nothing is set up. Turning a schedule off removes its secret from the store. The copies then open only with the secret the person saved.
+
+The secret is shown once after setup, and the screen's state hides it from `toString`. It never goes to a log, a message, the schedule's records or a copy, and errors from the store carry no tool output. A run whose secret is missing, doesn't match the schedule or can't be read reports `KeyUnavailable` and writes nothing. Unencrypted schedules never call the store while copying.
+
+Recovery on a fresh install takes the secret the person types or pastes. A secret that is malformed or opens none of the encrypted files changes nothing and shows no contents. Recovery never reads the store.
+
+### Dependencies
+
+No dependency is added. Java Native Access 5.18.1 is already in `jvmMain` under the Apache License 2.0, dual-licensed with the LGPL 2.1. The macOS and Linux tools ship with the system or its keyring packages and aren't bundled. Using the command-line tools avoids binding Core Foundation and libsecret through JNA, at the cost of starting a short process for each save, read and removal.
+
+## Consequences
+
+The desktop offers encrypted copies wherever a store is available, and only unencrypted copies with the existing warning elsewhere. A person who loses the shown secret can still make and check copies on the same device but can't recover them anywhere else.
+
+A DPAPI-sealed file is tied to the Windows user profile. Resetting the password from outside the account, or moving the data folder to another user, makes it unreadable, and the schedule then reports that its key is unavailable.
+
+The macOS and Linux adapters have been tested only against recorded commands. Before calling them verified, run setup, a scheduled copy, turning off and recovery on each system. Check that `security -i` accepts its input from a pipe and that `secret-tool clear` succeeds when nothing is stored. On Linux, check that a locked keyring prompts or fails rather than hangs.
