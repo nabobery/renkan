@@ -179,7 +179,8 @@ class LibraryController internal constructor(
 
     /**
      * Opens [database]. Cancelling stops an open that can be stopped. One blocked in file I/O keeps going, and its
-     * database is still published, so that closing can close its file.
+     * database is still published, so that closing can close its file. If the job ends without publishing, as when
+     * [scope] is cancelled before it starts, [database] is cancelled so callers waiting for it stop.
      */
     private val databaseOpening = scope.launch(Dispatchers.IO) {
         try {
@@ -188,7 +189,7 @@ class LibraryController internal constructor(
         } catch (failure: Throwable) {
             database.completeExceptionally(failure)
         }
-    }
+    }.also { job -> job.invokeOnCompletion { database.cancel() } }
     private val serial = Mutex()
     internal val backupTrees = (grants as? TreePermissions)?.let { permissions ->
         TreeAccess(permissions, TreeJournal(File("$databasePath.backup-tree").toPath()), serial) {
@@ -1207,7 +1208,8 @@ class LibraryController internal constructor(
      * including one whose closing started just before, so its last settled place is saved before the
      * library closes, and for every change to the library's organization asked for before it started.
      * Before closing the database it waits for any restore write or merge accepted before then to
-     * finish, and for a database that is still opening, so the file is closed once the job completes.
+     * finish. It cancels a database that is still opening and waits for that open to stop, closing the
+     * file if it opened anyway.
      * Later calls return the same job, so an application can quit once it completes without
      * waiting on its interface thread or closing twice.
      */

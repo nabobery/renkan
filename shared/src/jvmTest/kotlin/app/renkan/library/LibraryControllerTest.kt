@@ -47,11 +47,13 @@ import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.coroutineScope
@@ -1846,6 +1848,18 @@ class LibraryControllerTest {
         } finally {
             release.countDown()
         }
+    }
+
+    @Test
+    fun aLibraryWhoseScopeIsAlreadyCancelledDoesNotLeaveCallersWaitingForItsDatabase() = library {
+        val opens = AtomicInteger()
+        val cancelled = CoroutineScope(SupervisorJob().apply { cancel() })
+        val controller = open(scope = cancelled, database = { path -> opens.incrementAndGet(); LibraryDatabase.open(path) })
+
+        val failure = runCatching { withTimeout(5_000) { controller.openDatabase() } }.exceptionOrNull()
+
+        assertTrue(failure is CancellationException && failure !is TimeoutCancellationException, "Got $failure")
+        assertEquals(0, opens.get())
     }
 
     @Test
