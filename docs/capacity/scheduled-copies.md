@@ -92,4 +92,4 @@ From the repository root with the vendor JDK configured, run
 
 Each shape is chapters × pages × revisions. Each attempt writes a separate log under `shared/build/capacity/native`. Check the exit status and the `verified=true` marker in each new log. Times are recorded in nanoseconds and sizes in bytes. Ordinary test runs skip the measurements.
 
-Still to measure: macOS and Linux, network and removable folders, libraries with many editions or long notes, and Android with its document providers. See [ADR 0022](../adr/0022-scheduled-backups-in-a-renkan-format.md).
+Still to measure: macOS and Linux, network and removable folders, libraries with many editions or long notes, and Android with its document providers. See [ADR 0022](../adr/0022-scheduled-backups-in-a-renkan-format.md) and [ADR 0026](../adr/0026-staging-large-scheduled-copies.md).
