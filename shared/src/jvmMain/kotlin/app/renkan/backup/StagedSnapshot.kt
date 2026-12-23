@@ -39,7 +39,8 @@ internal class StagedSnapshot private constructor(
 
         /**
          * Reads the library once, in one transaction, and stages its rows for a scheduled copy within [limits].
-         * Nothing is left in [directory] when this throws, including when the caller is cancelled.
+         * When this throws, including when the caller is cancelled, its file is deleted, or left for the next
+         * [privateFile] in [directory] if it can't be deleted yet.
          */
         suspend fun take(directory: Path, database: LibraryDatabase, limits: CopyLimits, selection: BackupSelection): StagedSnapshot {
             val file = privateFile(directory, SNAPSHOT)

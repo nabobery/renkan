@@ -109,7 +109,8 @@ internal class DesktopBackups(
 
     /**
      * Copies the chosen file privately while checking it, then recovers it in one write that reads only that private
-     * copy. The private copy is deleted afterwards, whatever happened.
+     * copy. The private copy is deleted afterwards, whatever happened, or left for the next private file in [staging]
+     * if it can't be deleted yet.
      */
     suspend fun recover(
         database: LibraryDatabase,
