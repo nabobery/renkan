@@ -129,14 +129,14 @@ private fun Choices(sources: List<ExportSource>, step: ExportStep, exports: Back
         acknowledged = acknowledged && target.warning != null,
     )
     val ready = paths && (target.warning == null || acknowledged)
-    val shown = when (step) {
-        is ExportStep.Reviewed -> step.review
-        is ExportStep.Saving -> step.review
+    // A saved file is described as it was saved, after its agreements were cleared for the next export.
+    val current = when (step) {
+        is ExportStep.Reviewed -> step.review.takeIf { it.request == request }
+        is ExportStep.Saving -> step.review.takeIf { it.request == request }
         is ExportStep.Saved -> step.review
         else -> null
     }
-    val current = shown?.takeIf { it.request == request }
-    if (!paths) Line("A file can't hold any title without its paths.")
+    if (!paths && step !is ExportStep.Saved) Line("A file can't hold any title without its paths.")
     Status(step, current)
     current?.let { Summary(it) }
     FlowRow(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {

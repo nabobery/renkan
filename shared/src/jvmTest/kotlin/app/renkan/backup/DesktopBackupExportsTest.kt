@@ -26,7 +26,9 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeout
 
 private const val MIB = 1024L * 1024
@@ -49,9 +51,19 @@ class DesktopBackupExportsTest {
 
         /** Until it completes, the save dialog stays open. */
         @Volatile var dialog: CompletableDeferred<Unit>? = null
-        val suggested = mutableListOf<String>()
+        @Volatile var pickFailure: Exception? = null
+        val suggested: MutableList<String> = java.util.Collections.synchronizedList(mutableListOf())
+        val dialogsOpened = MutableStateFlow(0)
         val exports = DesktopBackupExports(
-            library, memory, scope, { name -> suggested += name; dialog?.await(); picked }, capacity, format = { "at $it" },
+            library, memory, scope,
+            { name ->
+                suggested += name
+                dialogsOpened.update { it + 1 }
+                pickFailure?.let { throw it }
+                dialog?.await()
+                picked
+            },
+            capacity, format = { "at $it" },
             today = { LocalDate.of(2026, 12, 23) }, beforePublish = beforePublish,
         )
 
@@ -271,13 +283,32 @@ class DesktopBackupExportsTest {
             desktop.dialog = open
             desktop.picked = folder.resolve("export.tachibk")
             desktop.exports.save()
-            withTimeout(20_000) { while (desktop.suggested.isEmpty()) kotlinx.coroutines.yield() }
+            withTimeout(20_000) { desktop.dialogsOpened.first { it > 0 } }
             desktop.exports.cancel()
             desktop.await { it.step == ExportStep.Idle }
             open.complete(Unit)
             desktop.exports.save()
             assertTrue(names(folder).isEmpty())
             desktop.dialog = null
+            desktop.reviewed(request)
+            assertIs<ExportStep.Saved>(desktop.saved(folder.resolve("export.tachibk")))
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun aDialogThatFailsEndsTheSaveWithoutWriting() = exportTest { path, folder ->
+        seedLibrary(path)
+        val desktop = Desktop(path)
+        try {
+            val request = ExportRequest(desktop.ready(), ExportTarget.Mihon, paths = true)
+            desktop.reviewed(request)
+            desktop.pickFailure = IllegalStateException("No window")
+            desktop.exports.save()
+            assertEquals(ExportStep.Refused(ExportProblem.Failed), desktop.await { it.step is ExportStep.Refused }.step)
+            assertTrue(names(folder).isEmpty())
+            desktop.pickFailure = null
             desktop.reviewed(request)
             assertIs<ExportStep.Saved>(desktop.saved(folder.resolve("export.tachibk")))
         } finally {

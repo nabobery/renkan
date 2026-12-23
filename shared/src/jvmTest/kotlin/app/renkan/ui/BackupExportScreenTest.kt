@@ -3,6 +3,8 @@ package app.renkan.ui
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertTextEquals
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
@@ -144,14 +146,19 @@ class BackupExportScreenTest {
         onNodeWithTag(EXPORT_STATUS_TAG).assertTextEquals("The library is larger than an export can hold on this device. Nothing was written.")
         onNodeWithText("Dismiss").performScrollTo().performClick()
         assertEquals("dismiss", exports.calls.last())
-        onNodeWithText("Include title and chapter paths").performScrollTo().performClick()
+        val agreements = listOf("Include title and chapter paths", "Include notes", "Include saved searches", "I understand")
+        onNodeWithText("Komikku 1.14.2").performScrollTo().performClick()
+        for (agreement in agreements) onNodeWithText(agreement).performScrollTo().performClick().assertIsOn()
         onNodeWithText("Review the export").performScrollTo().assertIsEnabled()
 
         exports.state.value = loaded.copy(step = ExportStep.Saved(review))
         waitForIdle()
         onNodeWithTag(EXPORT_STATUS_TAG).assertTextEquals("The file was saved and checked.")
         assertTrue(exports.calls.none { it is ExportRequest })
-        // The next export asks for every agreement again.
+        // The saved file stays described, and the next export asks for every agreement again.
+        onNodeWithText("1 title with 2 chapters.").performScrollTo().assertExists()
+        onNodeWithText("A file can't hold any title without its paths.").assertDoesNotExist()
+        for (agreement in agreements) onNodeWithText(agreement).performScrollTo().assertIsOff()
         onNodeWithText("Review the export").performScrollTo().assertIsNotEnabled()
     }
 }

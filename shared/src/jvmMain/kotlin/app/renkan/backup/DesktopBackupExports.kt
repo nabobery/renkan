@@ -85,6 +85,7 @@ class DesktopBackupExports internal constructor(
             if (closed || running != null) return
             var change: ((ExportState) -> ExportState)? = null
             val job = scope.launch(start = CoroutineStart.LAZY) { change = block() }
+            running = job
             job.invokeOnCompletion { failure ->
                 synchronized(lock) {
                     if (running === job) running = null
@@ -98,7 +99,6 @@ class DesktopBackupExports internal constructor(
                     change?.let(mutableState::update)
                 }
             }
-            running = job
             job.start()
         }
     }
@@ -152,7 +152,13 @@ class DesktopBackupExports internal constructor(
         start {
             if (reviewed !== current) return@start null
             val request = current.review.request
-            val destination = destinations.pickDestination(suggestedName(request.target))?.toAbsolutePath()?.normalize() ?: return@start null
+            val destination = try {
+                destinations.pickDestination(suggestedName(request.target))?.toAbsolutePath()?.normalize()
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                reviewed = null
+                return@start shown(ExportStep.Refused(ExportProblem.Failed))
+            } ?: return@start null
             if (!withContext(Dispatchers.IO) { usable(destination) }) {
                 reviewed = null
                 return@start shown(ExportStep.Refused(ExportProblem.LostAccess))
