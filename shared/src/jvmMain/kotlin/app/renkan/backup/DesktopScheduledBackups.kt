@@ -414,6 +414,7 @@ class DesktopScheduledBackups internal constructor(
                 return@background refuse(problem)
             }
             reported = null
+            mutableState.update { it.copy(notice = null) }
             start(folder, state, current.paused)
             mutableState.update { it.copy(working = false) }
         }
@@ -433,8 +434,8 @@ class DesktopScheduledBackups internal constructor(
             current.schedule.backUpNow(library.openDatabase()) { show(current.schedule, it) }
             refresh()
         } finally {
-            backingUp.set(false)
             mutableState.update { it.copy(backingUp = false) }
+            backingUp.set(false)
         }
     }
 
