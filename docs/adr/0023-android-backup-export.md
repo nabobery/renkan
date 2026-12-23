@@ -30,7 +30,7 @@ Write effective membership as favorite. Renkan's star is unrelated. Preserve add
 
 * **Android destination.** Keep Android publication off. A single-document picker can return an existing document after an overwrite prompt. Only consider a temporary tree grant with app-initiated creation. Require a complete, error-free child listing, a fresh document ID, an empty document and verified read-back. A listing can be stale. Test duplicate names, concurrent creation, revoked grants and interrupted writes with device providers before allowing them. An uncertain create or write must be reported without retrying or deleting the destination.
 * **Capacity.** Set no default. Measure the projection, time blocking other saves, retained records, compressed staging space, verification decode and simultaneous backup work together. Measure desktop and small-heap Android runs. Restore and merge measurements do not establish export limits. Komikku and TachiyomiSY read whole documents and need separate recipient ceilings based on inflated bytes and record counts. No legacy output is enabled here.
-* **Komikku.** Support only a move into a fresh Komikku library. Keep publication off until the [remaining emulator checks](#remaining-emulator-checks) pass and the other publication requirements are met. The export screen must say “Use this file only with a fresh Komikku library. Restoring it can overwrite dates, move your reading position backwards and replace category assignments. Even if your favorites are empty, Komikku can still match titles outside your favorites.” Renkan cannot check the destination.
+* **Komikku.** Support only a move into a fresh Komikku library. The [further emulator checks](#further-emulator-checks) passed. Keep publication off until the other publication requirements are met. The export screen must say “Use this file only with a fresh Komikku library. Restoring it can overwrite dates, move your reading position backwards and replace category assignments. Even if your favorites are empty, Komikku can still match titles outside your favorites.” Renkan cannot check the destination.
 
 Publication also needs confirmation bound to the exact reviewed snapshot, counts and choices. Recheck visibility, listing version and pending edits after the picker and before the first irreversible operation. A desktop link needs a short dedicated claim. A provider call must not hold the listing lock. Closing must account for an in-flight write. Report interrupted publication without exposing private names or paths.
 
@@ -50,17 +50,25 @@ Both apps kept source ID 42, the series and chapter keys, favorite membership, a
 
 In the same Komikku library, restoring the newer file a second time still yielded one saved search with filters `[]`. Restoring the older sample next replaced the date with 1500000000000. Restoring the absent-date sample next left field 13 absent on re-export, which decodes as zero. All four re-exports contained one saved search. This exercise used one title, one chapter and no installed extension. It says nothing about large restores or the safety of writing to a chosen folder.
 
-### Remaining emulator checks
+### Further emulator checks
 
-These cases are pending. The expected results come from the recipient code. Use isolated test libraries and the same source, title and chapter keys within each case. After **each** restore, create a backup in the recipient and inspect its fields before continuing.
+On 23 December 2026, the same emulator setup ran five more cases: Android 16 arm64, offline, Mihon 0.21.3 and Komikku 1.14.2. Each case started with the app's data cleared and used the same source, title and chapter keys. The inputs were the `AndroidExportSampleTest` samples, plus copies that differ from a sample in one or two fields, as listed in each case. After **each** restore, the recipient created a backup, and its Protobuf fields were inspected before the next step.
 
-| App | Restore sequence | Expected result |
-| --- | --- | --- |
-| Mihon | Restore the newer, older and absent-date samples in order, all without field 107. | Field 13 goes from 1700000000000 to 1500000000000 and stays at 1500000000000. |
-| Mihon | Restore the newer sample, then a favorite with no field 13 and field 107 set to 1400000000 seconds. | The add date becomes 1400000000000 milliseconds. |
-| Komikku | Restore an unread chapter at page 9, then the same unread chapter at page 3. | `lastPageRead` drops to 3. |
-| Komikku | Restore a non-favorite with a bookmarked chapter, then a favorite with the same keys, a different add date and no bookmark. | The matching title becomes a favorite, takes the incoming date and keeps the original bookmark. The bookmark distinguishes a merge from a new insert. |
-| Komikku | Restore a title assigned to “Sample shelf”, then assign it only to “Other shelf” in a second backup. Restore categories both times. | Only “Other shelf” remains assigned. Check names because orders can change. |
+| App | Restore sequence | Expected result | Observed |
+| --- | --- | --- | --- |
+| Mihon | Restore the newer, older and absent-date samples in order, all without field 107. | Field 13 goes from 1700000000000 to 1500000000000 and stays at 1500000000000. | 1700000000000, 1500000000000, 1500000000000. No re-export had field 107. Pass. |
+| Mihon | Restore the newer sample, then a favorite with no field 13 and field 107 set to 1400000000 seconds. | The add date becomes 1400000000000 milliseconds. | 1700000000000, then 1400000000000. Pass. |
+| Komikku | Restore an unread chapter at page 9, then the same unread chapter at page 3. | `lastPageRead` drops to 3. | Chapter field 6 went from 9 to 3, and field 4 stayed absent (unread). Pass. |
+| Komikku | Restore a non-favorite with a bookmarked chapter, then a favorite with the same keys, a different add date and no bookmark. | The matching title becomes a favorite, takes the incoming date and keeps the original bookmark. The bookmark distinguishes a merge from a new insert. | After the second restore: a favorite, field 13 1500000000000, the bookmark kept, one title and one chapter. Pass. |
+| Komikku | Restore a title assigned to “Sample shelf”, then assign it only to “Other shelf” in a second backup. Restore categories both times. | Only “Other shelf” remains assigned. Check names because orders can change. | Only “Other shelf” was assigned, whether or not the second file still listed “Sample shelf”. “Sample shelf” stayed as an unassigned category. Pass. |
+
+Komikku also did things the cases did not test:
+
+* Every Komikku re-export had series field 109 set to 1, even right after the first insert, although no input had it.
+* After the favorite was restored over the non-favorite, the re-export had fields 106 and 107 set to the restore time, in seconds. The input had neither.
+* Every Komikku re-export left out the uninstalled source's label and held one saved search with filters `[]`.
+
+These checks cover one title, one chapter and no installed extension. They say nothing about large restores or about writing to a chosen folder.
 
 ## Desktop measurement
 
