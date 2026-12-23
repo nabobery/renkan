@@ -4,11 +4,13 @@ import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
+import app.renkan.backup.DecisionHash
 import app.renkan.backup.ExportProjection
 import app.renkan.backup.MergeCheck
 import app.renkan.backup.MergeResult
 import app.renkan.backup.RenkanCopy
 import app.renkan.backup.ReviewedMerge
+import app.renkan.backup.RowDigest
 import app.renkan.backup.copyTextBytes
 import app.renkan.backup.validateRows
 import app.renkan.library.Agreement
@@ -252,6 +254,15 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
         return read { connection.backupRows(limits, selection) { context.ensureActive() } }
     }
 
+    /**
+     * Gives each row of [backupSnapshot] to [visit] inside the same single read, so that the rows need not be held
+     * together. Every save waits until the read ends, so [visit] may only stage the rows privately on this device.
+     */
+    internal suspend fun backupSnapshot(limits: SnapshotLimits, selection: BackupSelection, visit: (BackupRow) -> Unit) {
+        val context = currentCoroutineContext()
+        read { connection.visitBackupRows(limits, selection, ensureActive = { context.ensureActive() }, visit = visit) }
+    }
+
     internal suspend fun reviewReconnection(
         edition: EditionId,
         ticket: SourceTicket,
@@ -308,8 +319,7 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
 
     internal suspend fun recover(attempt: RecoveryAttempt, copy: RenkanCopy, limits: SnapshotLimits, at: Instant): RecoveryResult {
         val context = currentCoroutineContext()
-        return write { writer ->
-            writer.checkRecovery(attempt)?.let { return@write it }
+        return recovering(attempt) {
             if (copy.rows.size > limits.rows) throw SnapshotTooLargeException()
             var remaining = limits.textBytes
             for (row in copy.rows) {
@@ -320,10 +330,44 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
                 }
             }
             validateRows(copy.rows)
-            if (connection.conflictsWithSearches(copy.rows)) return@write RecoveryResult.Occupied
-            connection.restoreRows(attempt, copy.rows, at, limits) { context.ensureActive() }
-            RecoveryResult.Applied
+            connection.restoreRows(attempt, at, limits, { context.ensureActive() }) { visit -> copy.rows.forEach(visit) }
+            check(connection.backupRows(limits, BackupSelection(notes = true, searches = true), recoveredOnly = true) { context.ensureActive() } == copy.rows)
         }
+    }
+
+    /**
+     * Recovers the rows that [rows] gives, inserting each as it arrives, in one write. [rows] checks each row and throws
+     * when its copy proves damaged, and then nothing is kept. The rows read back must match the rows inserted, by
+     * [hash], before the write commits.
+     */
+    internal suspend fun recover(
+        attempt: RecoveryAttempt,
+        limits: SnapshotLimits,
+        at: Instant,
+        hash: () -> DecisionHash,
+        rows: ((BackupRow) -> Unit) -> Unit,
+    ): RecoveryResult {
+        val context = currentCoroutineContext()
+        return recovering(attempt) {
+            val inserted = RowDigest(hash())
+            connection.restoreRows(attempt, at, limits, { context.ensureActive() }) { visit ->
+                rows { row ->
+                    inserted.add(row)
+                    visit(row)
+                }
+            }
+            val stored = RowDigest(hash())
+            connection.visitRecoveredRows(limits, { context.ensureActive() }, stored::add)
+            check(inserted.finish() == stored.finish())
+        }
+    }
+
+    private suspend fun recovering(attempt: RecoveryAttempt, restore: () -> Unit): RecoveryResult = try {
+        write { writer ->
+            writer.checkRecovery(attempt) ?: RecoveryResult.Applied.also { restore() }
+        }
+    } catch (_: SearchConflict) {
+        RecoveryResult.Occupied
     }
 
     /**

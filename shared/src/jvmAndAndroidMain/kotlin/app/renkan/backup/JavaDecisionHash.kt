@@ -9,5 +9,7 @@ internal class JavaDecisionHash : DecisionHash {
 
     override fun add(bytes: ByteArray) = sha256.update(bytes)
 
+    override fun add(bytes: ByteArray, offset: Int, length: Int) = sha256.update(bytes, offset, length)
+
     override fun finish(): Sha256 = sha256.result()
 }

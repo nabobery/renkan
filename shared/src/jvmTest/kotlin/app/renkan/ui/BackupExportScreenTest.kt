@@ -54,6 +54,10 @@ class BackupExportScreenTest {
         override fun turnOn(kept: Int, notes: Boolean, searches: Boolean, acknowledged: Boolean) = Unit
         override fun keep(kept: Int) = Unit
         override fun turnOff() = Unit
+        override fun pause() = Unit
+        override fun resume() = Unit
+        override fun changeFolder() = Unit
+        override fun backUpNow() = Unit
         override fun foreground() = Unit
         override fun findCopies() = Unit
         override fun recover(copy: FoundCopy) = Unit

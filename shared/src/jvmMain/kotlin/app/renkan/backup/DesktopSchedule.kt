@@ -4,6 +4,7 @@ import app.renkan.activation.Sha256
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.RecoveryAttempt
 import app.renkan.reader.ResourceBudget
+import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.time.Clock
 import kotlin.time.Instant
@@ -26,8 +27,11 @@ internal class DesktopSchedule(
     private val secret: suspend () -> RecoverySecret? = { null },
     private val space: (Path) -> Long? = ::copySpace,
     private val retryAfter: Long = FAILED_COPY_RETRY_MILLIS,
+    private val owned: () -> Boolean = { true },
+    private val selected: () -> Boolean = owned,
+    staging: Path = state.resolve("staging"),
 ) {
-    private val writer = DesktopBackups(state, folder, capacity.limits)
+    private val writer = DesktopBackups(state, folder, capacity.limits, staging)
 
     private val operations = Mutex()
     private val closed = CompletableDeferred<Unit>()
@@ -44,6 +48,12 @@ internal class DesktopSchedule(
         withContext(Dispatchers.IO) { writer.enable(nextDue, options, keyId) }
     }
 
+    /** Starts these records as [previous]'s schedule continued in this folder, owning none of its copies. */
+    suspend fun continueFrom(previous: DesktopSchedule) = operations.withLock {
+        check(!closed.isCompleted)
+        withContext(Dispatchers.IO) { writer.continueFrom(previous.writer) }
+    }
+
     suspend fun retain(count: Int) = operations.withLock {
         check(!closed.isCompleted)
         withContext(Dispatchers.IO) { writer.retain(count) }
@@ -55,10 +65,13 @@ internal class DesktopSchedule(
      * Makes the copy that is due, or checks an unfinished one. A copy that failed stays due but isn't tried again for
      * [retryAfter], unless other work held the heap it needs, so that nothing was read. A result other than
      * [CopyResult.NotDue] goes to [report] before another run can start, unless the schedule was closed meanwhile.
+     * Nothing is done while [owned] says the saved settings no longer run this schedule, as when another window paused
+     * or moved it.
      */
     suspend fun onForeground(database: LibraryDatabase, report: (CopyResult) -> Unit = {}): CopyResult = operations.withLock {
         if (closed.isCompleted) return CopyResult.NotDue
         retryAt?.let { if (now() < it) return CopyResult.NotDue }
+        if (!withContext(Dispatchers.IO) { owned() }) return CopyResult.NotDue
         var leased = false
         val result = withContext(Dispatchers.IO) {
             val schedule = try {
@@ -67,30 +80,63 @@ internal class DesktopSchedule(
                 return@withContext writer.resultOf(failure)
             }
             if (!schedule.unfinished && now() < schedule.nextDue) return@withContext CopyResult.NotDue
-            try {
-                capacity.reserved(memory) {
-                    leased = true
-                    if (schedule.unfinished) return@reserved writer.reconcile(secret())
-                    if (schedule.encrypted != (schedule.secretId != null)) throw CopyRefused(CopyResult.KeyUnavailable)
-                    val protection = if (schedule.encrypted) {
-                        secret()?.takeIf { it.identifier() == schedule.secretId } ?: throw CopyRefused(CopyResult.KeyUnavailable)
-                    } else CopyProtection.Plain
-                    checkSpace(folder, capacity.writeBytes)
-                    val rows = database.backupSnapshot(capacity.limits.snapshot, schedule.selection)
-                    val context = currentCoroutineContext()
-                    writer.due(schedule, now(), protection, rows) {
-                        context.ensureActive()
-                        checkSpace(folder, capacity.writeBytes)
-                    }
-                }
-            } catch (failure: Exception) {
-                writer.report(schedule, writer.resultOf(failure))
-            }
+            copy(database, schedule, scheduled = true) { leased = true }
         }
         val waits = result in FAILURES && (leased || result != CopyResult.CapacityUnavailable)
         retryAt = if (waits) Math.addExact(now(), retryAfter) else null
         if (result != CopyResult.NotDue && !closed.isCompleted) report(result)
         result
+    }
+
+    /**
+     * Makes a copy at once, after any run that has started and before the next, whether or not one is due. It isn't one
+     * of the schedule's runs, so the schedule never deletes it, and it doesn't change when the schedule tries again after
+     * a failure. An unfinished copy is checked instead. [report] is called as in [onForeground]. Nothing is done while
+     * [selected] says the saved settings no longer name this schedule, as when another window moved or turned it off.
+     */
+    suspend fun backUpNow(database: LibraryDatabase, report: (CopyResult) -> Unit = {}): CopyResult = operations.withLock {
+        if (closed.isCompleted) return CopyResult.NotDue
+        if (!withContext(Dispatchers.IO) { selected() }) return CopyResult.NotDue
+        val result = withContext(Dispatchers.IO) {
+            val schedule = try {
+                writer.status() ?: return@withContext CopyResult.NotDue
+            } catch (failure: Exception) {
+                return@withContext writer.resultOf(failure)
+            }
+            copy(database, schedule, scheduled = false)
+        }
+        if (result != CopyResult.NotDue && !closed.isCompleted) report(result)
+        result
+    }
+
+    /**
+     * Writes and checks one copy of [schedule], within the heap and free space a copy needs. A copy that fails before
+     * writing is reported only while [selected] says the saved settings still name this schedule, paused or not.
+     */
+    private suspend fun copy(database: LibraryDatabase, schedule: DailyStatus, scheduled: Boolean, leased: () -> Unit = {}): CopyResult = try {
+        capacity.reserved(memory) {
+            leased()
+            if (schedule.unfinished) return@reserved writer.reconcile(secret())
+            if (schedule.encrypted != (schedule.secretId != null)) throw CopyRefused(CopyResult.KeyUnavailable)
+            val protection = if (schedule.encrypted) {
+                secret()?.takeIf { it.identifier() == schedule.secretId } ?: throw CopyRefused(CopyResult.KeyUnavailable)
+            } else CopyProtection.Plain
+            withContext(Dispatchers.IO) { StagedSnapshot.clean(writer.staging) }
+            checkSpace(folder, 1)
+            checkSpace(writer.staging, 1)
+            val context = currentCoroutineContext()
+            StagedSnapshot.take(writer.staging, database, capacity.limits, schedule.selection).use { rows ->
+                if (!(if (scheduled) owned() else selected())) return@reserved CopyResult.NotDue
+                val check = {
+                    context.ensureActive()
+                    checkSpace(folder, capacity.writeBytes(rows))
+                }
+                if (scheduled) writer.due(schedule, now(), protection, rows, check) else writer.manual(schedule, now(), protection, rows, check)
+            }
+        }
+    } catch (failure: Exception) {
+        val result = writer.resultOf(failure)
+        if (selected()) writer.report(schedule, result) else CopyResult.NotDue
     }
 
     suspend fun runWhileOpen(database: LibraryDatabase, report: (CopyResult) -> Unit) {
@@ -114,15 +160,18 @@ internal class DesktopSchedule(
 
     suspend fun discover(): CopyScan = operations.withLock {
         check(!closed.isCompleted)
-        withContext(Dispatchers.IO) { capacity.reserved(memory) { writer.discover(secret(), capacity.maxFiles) } }
+        val context = currentCoroutineContext()
+        withContext(Dispatchers.IO) { capacity.reserved(memory) { writer.discover(secret(), capacity.maxFiles) { context.ensureActive() } } }
     }
 
     suspend fun recover(database: LibraryDatabase, target: Path, choice: CheckedCopy, attempt: String) = operations.withLock {
         check(!closed.isCompleted)
         database.checkRecovery(RecoveryAttempt(attempt, Sha256(choice.digest)))?.let { return@withLock it }
         capacity.reserved(memory) {
-            writer.recover(database, choice, attempt, secret(), Instant.fromEpochMilliseconds(now())) {
+            val size = withContext(Dispatchers.IO) { Files.size(choice.path) }
+            writer.recover(database, choice, attempt, secret(), Instant.fromEpochMilliseconds(now())) { staged ->
                 checkSpace(target, capacity.recoveryBytes)
+                if (!staged) checkSpace(writer.staging, size)
             }
         }
     }
