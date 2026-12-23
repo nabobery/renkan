@@ -138,9 +138,7 @@ internal class DesktopBackups(private val state: Path, private val destination: 
                 } catch (failure: Exception) {
                     return@locked finish(resultOf(failure))
                 }
-                val next = nextDaily(now, due)
                 val number = Math.incrementExact(getProperty("number").toLong())
-                setProperty("next", next.toString())
                 setProperty("number", number.toString())
                 ScheduledRun(Uuid.parse(getProperty("schedule")), number)
             } else null
@@ -241,6 +239,7 @@ internal class DesktopBackups(private val state: Path, private val destination: 
     private fun Properties.success(checked: CheckedCopy, interrupted: Boolean = false): CopyResult {
         val run = checked.header.run
         if (run != null) {
+            setProperty("next", nextDaily(checked.header.createdAtMillis, getProperty("next").toLong()).toString())
             setProperty("success", checked.header.createdAtMillis.toString())
             val key = "owned.${run.number}"
             setProperty(key, checked.header.id.toString())

@@ -257,6 +257,36 @@ class DesktopScheduleTest {
     }
 
     @Test
+    fun aWriteThatFailsAfterTheSpaceCheckKeepsItsDueTimeUntilACopyIsSaved() = libraryTest { path ->
+        val retry = 3_600_000L
+        val state = Path.of("$path-state")
+        val folder = Files.createDirectory(Path.of("$path-folder"))
+        val aside = Path.of("$path-aside")
+        var now = day
+        var checks = 0
+        val schedule = DesktopSchedule(state, folder, ResourceBudget(1024), capacity, { now }, space = {
+            if (++checks == 2) Files.move(folder, aside)
+            Long.MAX_VALUE
+        }, retryAfter = retry)
+        val id = schedule.confirm(DailyOptions(2), day, true)
+        withLibrary(path) { db ->
+            val before = assertNotNull(schedule.status())
+            assertEquals(CopyResult.LostAccess, schedule.onForeground(db))
+            assertEquals(2, checks)
+            Files.move(aside, folder)
+            assertEquals(before.copy(result = CopyResult.LostAccess), schedule.status())
+            now = day + retry - 1
+            assertEquals(CopyResult.NotDue, schedule.onForeground(db))
+            now = day + retry
+            assertEquals(CopyResult.Saved, schedule.onForeground(db))
+            val saved = assertNotNull(schedule.status())
+            assertEquals(2 * day, saved.nextDue)
+            assertEquals(day + retry, saved.lastSuccess)
+            assertEquals(listOf(2L), schedule.discover().scheduled.getValue(id).map { it.header.run!!.number })
+        }
+    }
+
+    @Test
     fun anAcknowledgementRetryNeedsNeitherTheFileNorAnotherMemoryReservation() = libraryTest { path ->
         val folder = Files.createDirectory(Path.of("$path-folder"))
         val memory = ResourceBudget(1024)
