@@ -183,7 +183,8 @@ class DesktopScheduleTest {
         val folder = Files.createDirectory(Path.of("$path-folder"))
         val memory = ResourceBudget(1024)
         var reads = 0
-        val schedule = DesktopSchedule(state, folder, memory, capacity, { 0L }, space = {
+        var now = 0L
+        val schedule = DesktopSchedule(state, folder, memory, capacity, { now }, space = {
             assertEquals(1024, memory.inUse)
             if (++reads == 2) 0L else Long.MAX_VALUE
         })
@@ -196,6 +197,7 @@ class DesktopScheduleTest {
             assertEquals(CopyResult.Full, schedule.onForeground(db))
             assertEquals(0, Files.list(folder).use { it.count() })
             assertEquals(0L, memory.inUse)
+            now = FAILED_COPY_RETRY_MILLIS
             assertEquals(CopyResult.Saved, schedule.onForeground(db))
         }
         val file = schedule.discover().scheduled.getValue(id).single()
@@ -206,6 +208,51 @@ class DesktopScheduleTest {
             assertNull(db.read { it.series().firstOrNull() })
             assertEquals(0, memory.inUse)
             assertEquals(RecoveryResult.Applied, schedule.recover(db, Path.of(target), file, "one"))
+        }
+    }
+
+    @Test
+    fun aFailedCopyWaitsBeforeReadingTheLibraryAgainAndKeepsItsDueTime() = libraryTest { path ->
+        val retry = 3_600_000L
+        withLibrary(path) { db ->
+            db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(), ImportFixture.at) }
+            val rows = db.backupSnapshot(limits.snapshot).size
+            for (failure in listOf(CopyResult.Full, CopyResult.CapacityUnavailable, CopyResult.TooLarge)) {
+                val folder = Files.createDirectory(Path.of("$path-$failure-folder"))
+                var now = day
+                var checks = 0
+                var free = when (failure) {
+                    CopyResult.Full -> 0L
+                    CopyResult.CapacityUnavailable -> null
+                    else -> Long.MAX_VALUE
+                }
+                val limited = CopyCapacity(limits.copy(snapshot = SnapshotLimits(rows - 1, 50_000)), 1024, 200_000, 10)
+                val schedule = DesktopSchedule(
+                    Path.of("$path-$failure-state"), folder, ResourceBudget(1024), if (failure == CopyResult.TooLarge) limited else capacity, { now },
+                    space = {
+                        checks++
+                        free
+                    },
+                    retryAfter = retry,
+                )
+                schedule.confirm(DailyOptions(2), day, true)
+                assertEquals(failure, schedule.onForeground(db))
+                assertEquals(1, checks)
+                for (later in listOf(day + 1, day + 60_000, day + retry - 1)) {
+                    now = later
+                    assertEquals(CopyResult.NotDue, schedule.onForeground(db), "$failure at $later")
+                }
+                assertEquals(1, checks, "$failure")
+                val status = assertNotNull(schedule.status())
+                assertEquals(day, status.nextDue)
+                assertEquals(failure, status.result)
+                now = day + retry
+                free = Long.MAX_VALUE
+                val expected = if (failure == CopyResult.TooLarge) CopyResult.TooLarge else CopyResult.Saved
+                assertEquals(expected, schedule.onForeground(db), "$failure")
+                assertTrue(checks > 1, "$failure")
+                assertEquals(if (failure == CopyResult.TooLarge) 0 else 1, Files.list(folder).use { it.count() })
+            }
         }
     }
 

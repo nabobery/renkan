@@ -34,6 +34,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 class ScheduledBackupsScreenTest {
     private class FakeSchedule(initial: ScheduleState) : ScheduledBackups {
         override val state = MutableStateFlow(initial)
+        override val rowLimit = 50_000
         val calls = mutableListOf<String>()
         override fun chooseFolder() { calls += "chooseFolder" }
         override fun turnOn(kept: Int, notes: Boolean, searches: Boolean, acknowledged: Boolean) {
@@ -56,6 +57,8 @@ class ScheduledBackupsScreenTest {
         setContent { RenkanApp(darkTheme = false, schedule = schedule) }
         onNodeWithText("Backups").performClick()
         onNodeWithText(UNENCRYPTED_COPY_WARNING).performScrollTo().assertExists()
+        onNodeWithText("A copy holds a library of up to 50,000 chapters and pages together. A larger library is refused before anything is written.")
+            .performScrollTo().assertExists()
         val turnOn = onNodeWithText("Back up daily")
         turnOn.performScrollTo().assertIsNotEnabled()
         schedule.state.value = ScheduleState(loaded = true, folder = folder)
@@ -110,6 +113,8 @@ class ScheduledBackupsScreenTest {
             assertEquals(outcome.text(), shown)
             assertFalse(folder in shown || "/" in shown || "backups" in shown, shown)
         }
+        assertFalse("saved" in CopyOutcome.CleanupIncomplete.text().lowercase(), "A failed attempt can end with cleanup left to do.")
+        onNodeWithText("Setting up again starts a separate schedule, which never deletes the earlier schedule's copies.").performScrollTo().assertExists()
         onNodeWithText("Change number to keep").performScrollTo().assertIsNotEnabled()
         onNodeWithText("Copies to keep", substring = true).performScrollTo().performTextReplacement("1")
         onNodeWithText("Change number to keep").assertIsNotEnabled()
@@ -132,10 +137,13 @@ class ScheduledBackupsScreenTest {
         onNodeWithText("Another schedule's newest intact copy is from Saturday, run 9.").performScrollTo().assertExists()
         onNodeWithText("No other intact copy of that schedule is there to fall back on.").assertExists()
         onNodeWithText("1 file in this folder can't be used: 1 damaged or incomplete.").performScrollTo().assertExists()
+        onNodeWithText("Files that can't be used may include copies newer than the ones offered.").performScrollTo().assertExists()
         onNodeWithText("Recover the copy from Saturday").performScrollTo().performClick()
+        onNodeWithText("Recover the earlier copy from Saturday").assertDoesNotExist()
         onNodeWithText("Recover the copy from Monday").performScrollTo().performClick()
+        onNodeWithText("Recover the earlier copy from Sunday").performScrollTo().performClick()
         onNodeWithText("Dismiss").performScrollTo().performClick()
-        assertEquals(listOf("recover 9", "recover 4", "dismissRecovery"), schedule.calls)
+        assertEquals(listOf("recover 9", "recover 4", "recover 3", "dismissRecovery"), schedule.calls)
         schedule.state.value = ScheduleState(loaded = true, recovery = RecoveryState.Refused(RecoveryProblem.LibraryNotEmpty))
         waitForIdle()
         val shown = onNodeWithTag(RECOVERY_STATUS_TAG).fetchSemanticsNode().config[SemanticsProperties.Text].joinToString()

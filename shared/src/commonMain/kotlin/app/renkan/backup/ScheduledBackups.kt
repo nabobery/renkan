@@ -19,6 +19,9 @@ const val MOST_KEPT_COPIES = 30
 interface ScheduledBackups {
     val state: StateFlow<ScheduleState>
 
+    /** The most chapters and pages together that one copy holds. A larger library is refused before anything is written. */
+    val rowLimit: Int
+
     /** Asks for the folder a new schedule writes to. Ignored while a schedule is on. */
     fun chooseFolder()
 
@@ -32,7 +35,10 @@ interface ScheduledBackups {
     /** Changes how many copies the schedule keeps, within the same bounds as [turnOn]. */
     fun keep(kept: Int)
 
-    /** Stops the schedule. Its copies stay in the folder, and none of them is deleted later. */
+    /**
+     * Stops the schedule. Its copies stay in the folder, and none of them is deleted later. While a copy left unfinished
+     * can't be checked yet, the schedule stays on and [ScheduleProblem.CopyUnfinished] says so.
+     */
     fun turnOff()
 
     /** Checks whether a copy is due, as when a window comes to the front. Several missed days make one copy. */
@@ -81,7 +87,10 @@ enum class CopyOutcome {
     None,
     Saved,
 
-    /** Saved, but older copies that should have been deleted are still there. */
+    /**
+     * Files that should have been removed are still there: older copies beyond the number kept, or what an earlier
+     * attempt left. It doesn't say whether the latest copy was saved.
+     */
     CleanupIncomplete,
 
     /** The app stopped during a copy. */
@@ -110,8 +119,11 @@ enum class ScheduleProblem {
     /** The folder can't be used: it is missing, can't be written to, or holds the app's own files. */
     FolderUnusable,
 
-    /** The schedule's settings could not be read or saved. */
+    /** The schedule's settings could not be read, saved or started. */
     SettingsFailed,
+
+    /** A copy left unfinished could not be checked yet, so the schedule stays on. */
+    CopyUnfinished,
 }
 
 /** A copy that can be recovered, identified by its schedule and run. */
@@ -142,6 +154,8 @@ enum class RecoveryProblem {
     /** Renkan recovers only into an empty library. */
     LibraryNotEmpty,
     TooLarge,
+
+    /** Other work is using the memory recovery needs, or the free space could not be checked. */
     CapacityUnavailable,
     NotEnoughSpace,
 

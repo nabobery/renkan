@@ -135,6 +135,7 @@ fun RenkanApp(
             sources.search("")
             sources.resumeSearch()
             showingRepositories = false
+            showingSchedule = false
             showingSources = true
             searching = true
             // Another app sent it, so nothing is asked until the person does.

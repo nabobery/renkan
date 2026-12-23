@@ -52,6 +52,7 @@ import app.renkan.backup.UNENCRYPTED_COPY_WARNING
 internal const val LATEST_COPY_TAG = "latest-copy"
 internal const val RECOVERY_STATUS_TAG = "recovery-status"
 private const val SUGGESTED_KEPT = 7
+private const val SEPARATE_SCHEDULE = "Setting up again starts a separate schedule, which never deletes the earlier schedule's copies."
 
 /** The daily schedule to a folder, its latest result, and recovery of an empty library from a folder of copies. */
 @Composable
@@ -120,6 +121,7 @@ private fun Running(state: ScheduleState, schedule: DailySchedule, backups: Sche
         OutlinedButton(onClick = backups::turnOff, enabled = !state.working) { Text("Turn off") }
     }
     Explanation("Turning off keeps every copy in the folder. To use another folder, turn the schedule off and set it up again.")
+    Explanation(SEPARATE_SCHEDULE)
 }
 
 /** A schedule whose records can't be read, which can only be turned off. */
@@ -129,11 +131,16 @@ private fun Unreadable(state: ScheduleState, backups: ScheduledBackups) {
     Line("Folder: ${state.folder}")
     OutlinedButton(onClick = backups::turnOff, enabled = !state.working, modifier = Modifier.repositoryContent()) { Text("Turn off") }
     Explanation("Turning off keeps every copy in the folder.")
+    Explanation(SEPARATE_SCHEDULE)
 }
 
 @Composable
 private fun Setup(state: ScheduleState, backups: ScheduledBackups) {
     Heading("Daily backup is off")
+    Line(
+        "A copy holds a library of up to ${grouped(backups.rowLimit)} chapters and pages together. " +
+            "A larger library is refused before anything is written.",
+    )
     Line(state.folder?.let { "Folder: $it" } ?: "No folder chosen.")
     OutlinedButton(onClick = backups::chooseFolder, enabled = !state.working, modifier = Modifier.repositoryContent()) {
         Text(if (state.folder == null) "Choose a folder" else "Choose another folder")
@@ -207,8 +214,16 @@ private fun Recovery(recovery: RecoveryState, backups: ScheduledBackups) {
                     ?: "No other intact copy of that schedule is there to fall back on.",
             )
             Button(onClick = { backups.recover(newest) }, modifier = Modifier.repositoryContent()) { Text("Recover the copy from ${newest.created.text}") }
+            copies.fallback?.let { fallback ->
+                OutlinedButton(onClick = { backups.recover(fallback) }, modifier = Modifier.repositoryContent()) {
+                    Text("Recover the earlier copy from ${fallback.created.text}")
+                }
+            }
         }
-        if (recovery.unusable.isNotEmpty()) Line(unusableText(recovery.unusable))
+        if (recovery.unusable.isNotEmpty()) {
+            Line(unusableText(recovery.unusable))
+            Line("Files that can't be used may include copies newer than the ones offered.")
+        }
     }
     val busy = recovery == RecoveryState.Checking || recovery is RecoveryState.Recovering
     FlowRow(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
@@ -216,6 +231,9 @@ private fun Recovery(recovery: RecoveryState, backups: ScheduledBackups) {
         if (recovery != RecoveryState.Idle && !busy) TextButton(onClick = backups::dismissRecovery) { Text("Dismiss") }
     }
 }
+
+/** [count] with a comma between each group of three digits. */
+private fun grouped(count: Int): String = count.toString().reversed().chunked(3).joinToString(",").reversed()
 
 private fun unusableText(unusable: Map<CopyFileProblem, Int>): String {
     val parts = CopyFileProblem.entries.mapNotNull { problem ->
@@ -235,7 +253,7 @@ private fun unusableText(unusable: Map<CopyFileProblem, Int>): String {
 internal fun CopyOutcome.text() = when (this) {
     CopyOutcome.None -> "No copy has been made yet."
     CopyOutcome.Saved -> "The latest copy was saved and checked."
-    CopyOutcome.CleanupIncomplete -> "The latest copy was saved, but some older copies could not be deleted yet. They are checked again next time."
+    CopyOutcome.CleanupIncomplete -> "Some files from an earlier attempt or older copies could not be removed yet. Renkan checks them again next time."
     CopyOutcome.Interrupted -> "The app stopped during the latest copy. Earlier copies were left alone."
     CopyOutcome.KeyUnavailable -> "The latest copy needs a key this device doesn't have."
     CopyOutcome.CapacityUnavailable -> "The latest copy waits until other work ends and free space can be checked."
@@ -252,12 +270,13 @@ private fun ScheduleProblem.text() = when (this) {
     ScheduleProblem.NoFolder -> "Choose a folder first."
     ScheduleProblem.FolderUnusable -> "Renkan can't write copies to that folder. Choose another one."
     ScheduleProblem.SettingsFailed -> "The schedule's settings could not be read or saved."
+    ScheduleProblem.CopyUnfinished -> "A copy is still being checked. Try turning the schedule off again later."
 }
 
 internal fun RecoveryProblem.text() = when (this) {
     RecoveryProblem.LibraryNotEmpty -> "The library isn't empty. Renkan recovers only into an empty library and never merges a copy."
     RecoveryProblem.TooLarge -> "The copy is larger than this device can recover."
-    RecoveryProblem.CapacityUnavailable -> "Other work is using the memory recovery needs. Try again when it ends."
+    RecoveryProblem.CapacityUnavailable -> "Other work is using the memory recovery needs, or the free space can't be checked. Try again later."
     RecoveryProblem.NotEnoughSpace -> "The disk that holds the library is too full, or its free space can't be checked."
     RecoveryProblem.Damaged -> "The copy changed or broke after it was checked. Choose the folder again."
     RecoveryProblem.Unsupported -> "A newer version of Renkan made the copy."

@@ -2,6 +2,7 @@ package app.renkan.backup
 
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ChapterPicker
+import app.renkan.library.access.LocalDocuments
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
 import app.renkan.library.storage.ImportFixture
@@ -15,6 +16,9 @@ import app.renkan.reader.ResourceBudget
 import app.renkan.ui.text
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.Properties
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -26,6 +30,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 
@@ -44,9 +49,11 @@ class DesktopScheduledBackupsTest {
         capacity: CopyCapacity = testCapacity,
         free: (() -> Long?)? = { Long.MAX_VALUE },
         withRestores: Boolean = false,
+        retryAfter: Long = FAILED_COPY_RETRY_MILLIS,
+        documents: LocalDocuments = PathDocuments(),
     ) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val library = LibraryController(databasePath, PathDocuments(), object : ChapterPicker {
+        val library = LibraryController(databasePath, documents, object : ChapterPicker {
             override suspend fun pickArchive() = error("Unexpected archive")
             override suspend fun pickFolder() = error("Unexpected folder")
         }, NoGrants, scope)
@@ -55,9 +62,9 @@ class DesktopScheduledBackupsTest {
 
         @Volatile var picked: Path? = null
         val backups = if (free == null) {
-            DesktopScheduledBackups(library, data, memory, scope, { picked }, capacity, clock, format = { "at $it" })
+            DesktopScheduledBackups(library, data, memory, scope, { picked }, capacity, clock, format = { "at $it" }, retryAfter = retryAfter)
         } else {
-            DesktopScheduledBackups(library, data, memory, scope, { picked }, capacity, clock, { free() }, { "at $it" })
+            DesktopScheduledBackups(library, data, memory, scope, { picked }, capacity, clock, { free() }, { "at $it" }, retryAfter)
         }
 
         suspend fun await(condition: (ScheduleState) -> Boolean): ScheduleState = withTimeout(20_000) { backups.state.first(condition) }
@@ -216,6 +223,40 @@ class DesktopScheduledBackupsTest {
     }
 
     @Test
+    fun aFailedCopyIsNotTriedAgainOnEveryFocusUntilTheWaitEnds() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val hour = 3_600_000L
+        var now = 0L
+        var free: Long? = Long.MAX_VALUE
+        val checks = AtomicInteger()
+        val desktop = Desktop(path, root.resolve("data"), { now }, free = {
+            checks.incrementAndGet()
+            free
+        }, retryAfter = hour)
+        try {
+            desktop.scheduleTo(folder)
+            now = DAY
+            free = 0
+            desktop.backups.foreground()
+            desktop.await { it.schedule?.latest == CopyOutcome.Full }
+            val failed = checks.get()
+            now = DAY + hour - 1
+            repeat(3) { desktop.backups.foreground() }
+            delay(500)
+            assertEquals(failed, checks.get())
+            assertEquals(DAY, desktop.backups.state.value.schedule?.nextDue?.epochMillis)
+            now = DAY + hour
+            free = Long.MAX_VALUE
+            desktop.backups.foreground()
+            desktop.await { it.schedule?.lastSuccess?.epochMillis == DAY + hour }
+            assertEquals(2, copies(folder))
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
     fun aRevokedFolderIsReportedInFixedWordsAndKeepsTheLastCopy() = libraryTest { path ->
         val root = Path.of(path).parent
         val folder = Files.createDirectory(root.resolve("private-folder-name"))
@@ -281,6 +322,62 @@ class DesktopScheduledBackupsTest {
     }
 
     @Test
+    fun turningOffKeepsTheScheduleWhileAnUnfinishedCopyCannotBeChecked() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val settings = root.resolve("data/scheduled-backups.properties")
+        val memory = ResourceBudget(testCapacity.heapBytes)
+        val first = Desktop(path, root.resolve("data"), { 0L }, memory)
+        try {
+            first.scheduleTo(folder)
+        } finally {
+            first.close()
+        }
+        val journal = Files.list(root.resolve("data/schedules")).use { it.toList() }.single().resolve("runs.properties")
+        val records = Properties().apply { Files.newInputStream(journal).use(::load) }
+        records.setProperty("pruning", "true")
+        Files.newOutputStream(journal).use { records.store(it, null) }
+        val held = checkNotNull(memory.tryReserve(1))
+        val reopened = Desktop(path, root.resolve("data"), { 0L }, memory)
+        try {
+            reopened.await { it.loaded && it.schedule?.unfinished == true }
+            reopened.backups.turnOff()
+            val refused = reopened.await { (it.problem != null || !it.scheduled) && !it.working }
+            assertEquals(ScheduleProblem.CopyUnfinished, refused.problem)
+            assertTrue(refused.scheduled)
+            assertEquals(folder.toString(), refused.folder)
+            assertNotNull(refused.schedule)
+            assertTrue(Files.exists(settings))
+            held.release()
+            reopened.backups.turnOff()
+            val off = reopened.await { !it.scheduled && !it.working }
+            assertNull(off.problem)
+            assertFalse(Files.exists(settings))
+            assertEquals(1, copies(folder))
+        } finally {
+            held.release()
+            reopened.close()
+        }
+    }
+
+    @Test
+    fun settingsWithoutAFolderOrScheduleAreReportedRatherThanShownAsOff() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val data = Files.createDirectories(root.resolve("data"))
+        for (broken in listOf("schedule=${kotlin.uuid.Uuid.random()}", "folder=${root.resolve("copies")}", "folder=x\nschedule=not-an-id")) {
+            Files.writeString(data.resolve("scheduled-backups.properties"), broken)
+            val desktop = Desktop(path, data, { 0L })
+            try {
+                val shown = desktop.await { it.loaded }
+                assertEquals(ScheduleProblem.SettingsFailed, shown.problem, broken)
+                assertFalse(shown.scheduled)
+            } finally {
+                desktop.close()
+            }
+        }
+    }
+
+    @Test
     fun anUnreadableScheduleSaysSoAndCanStillBeTurnedOff() = libraryTest { path ->
         val root = Path.of(path).parent
         val folder = Files.createDirectory(root.resolve("copies"))
@@ -310,15 +407,19 @@ class DesktopScheduledBackupsTest {
     fun aFolderInsideTheAppDataIsRefused() = libraryTest { path ->
         val root = Path.of(path).parent
         val data = Files.createDirectories(root.resolve("data/backups"))
+        val link = Files.createSymbolicLink(root.resolve("link"), data)
         val desktop = Desktop(path, root.resolve("data"), { 0L })
         try {
-            desktop.picked = data
             desktop.await { it.loaded }
-            desktop.backups.chooseFolder()
-            desktop.await { it.folder != null }
-            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = true)
-            desktop.await { it.problem == ScheduleProblem.FolderUnusable }
-            assertEquals(0, copies(data))
+            for (folder in listOf(data, link)) {
+                desktop.picked = folder
+                desktop.backups.chooseFolder()
+                desktop.await { it.folder == folder.toString() && it.problem == null }
+                desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = true)
+                desktop.await { it.problem == ScheduleProblem.FolderUnusable }
+                assertEquals(0, copies(data))
+            }
+            assertFalse(Files.exists(root.resolve("data/scheduled-backups.properties")))
         } finally {
             desktop.close()
         }
@@ -468,9 +569,85 @@ class DesktopScheduledBackupsTest {
             fresh.await { it.recovery == RecoveryState.Recovered }
             withTimeout(10_000) { fresh.library.state.first { it.categoriesCurrent && it.editions.isNotEmpty() } }
             assertEquals(expected, fresh.library.openDatabase().backupSnapshot(testLimits.snapshot))
+            fresh.backups.findCopies()
+            fresh.await { it.recovery is RecoveryState.Found }
+            fresh.backups.recover(offered)
+            val retried = fresh.await { it.recovery == RecoveryState.Recovered || it.recovery is RecoveryState.Refused }
+            assertEquals(RecoveryState.Recovered, retried.recovery)
+            assertEquals(expected, fresh.library.openDatabase().backupSnapshot(testLimits.snapshot))
         } finally {
             fresh.close()
         }
         assertFalse(Files.exists(root.resolve("fresh-data/schedules")))
+    }
+
+    private suspend fun scheduledCopies(path: String, root: Path, days: Int): Path {
+        val folder = Files.createDirectory(root.resolve("copies"))
+        var now = 0L
+        val source = Desktop(path, root.resolve("data"), { now })
+        try {
+            source.scheduleTo(folder)
+            for (day in 1..days) {
+                source.library.openDatabase().write { it.importEdition(singleChapterEdition("Book $day", "private-$day")) }
+                now = day * DAY
+                source.backups.foreground()
+                source.await { it.schedule?.lastSuccess?.epochMillis == day * DAY }
+            }
+        } finally {
+            source.close()
+        }
+        return folder
+    }
+
+    @Test
+    fun twoFilesOfOneRunOfferTheEarlierRunAsTheFallback() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = scheduledCopies(path, root, days = 2)
+        val runs = DesktopDestination(folder).scan(RenkanFiles(testLimits), null).scheduled.values.single()
+        val schedule = runs.first().header.run!!.schedule.toString()
+        Files.copy(runs.first().path, folder.resolve("duplicate.rkn"))
+        val freshPath = root.resolve("fresh/library.db")
+        Files.createDirectories(freshPath.parent)
+        val fresh = Desktop(freshPath.toString(), root.resolve("fresh-data"), { 2 * DAY })
+        try {
+            fresh.picked = folder
+            fresh.await { it.loaded }
+            fresh.backups.findCopies()
+            val found = fresh.await { it.recovery is RecoveryState.Found }.recovery as RecoveryState.Found
+            val expected = ScheduleCopies(FoundCopy(schedule, 3, Moment(2 * DAY, "at ${2 * DAY}")), FoundCopy(schedule, 2, Moment(DAY, "at $DAY")))
+            assertEquals(listOf(expected), found.schedules)
+            assertEquals(emptyMap(), found.unusable)
+        } finally {
+            fresh.close()
+        }
+    }
+
+    @Test
+    fun recoveryWorksBeforeTheLibraryListingHasLoaded() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = scheduledCopies(path, root, days = 1)
+        val freshPath = root.resolve("fresh/library.db")
+        Files.createDirectories(freshPath.parent)
+        val startUp = CountDownLatch(1)
+        val documents = object : LocalDocuments by PathDocuments() {
+            override fun discardStagedCopies() = startUp.await()
+        }
+        val fresh = Desktop(freshPath.toString(), root.resolve("fresh-data"), { DAY }, documents = documents)
+        try {
+            fresh.picked = folder
+            fresh.await { it.loaded }
+            fresh.backups.findCopies()
+            val found = fresh.await { it.recovery is RecoveryState.Found }.recovery as RecoveryState.Found
+            assertFalse(fresh.library.state.value.loaded)
+            fresh.backups.recover(found.schedules.single().newest)
+            val started = fresh.await { it.recovery !is RecoveryState.Found }
+            assertFalse(started.recovery is RecoveryState.Refused, "${started.recovery}")
+            startUp.countDown()
+            fresh.await { it.recovery == RecoveryState.Recovered }
+            withTimeout(10_000) { fresh.library.state.first { it.loaded && it.editions.isNotEmpty() } }
+        } finally {
+            startUp.countDown()
+            fresh.close()
+        }
     }
 }
