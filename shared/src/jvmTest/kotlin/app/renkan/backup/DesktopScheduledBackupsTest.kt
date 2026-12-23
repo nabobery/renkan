@@ -19,6 +19,7 @@ import java.nio.file.Path
 import java.nio.file.attribute.PosixFileAttributeView
 import java.util.Properties
 import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -386,6 +387,12 @@ class DesktopScheduledBackupsTest {
             desktop.backups.changeFolder()
             val changed = desktop.await { it.folder == other.toString() && !it.working }
             assertNull(changed.problem)
+            val moved = Files.list(root.resolve("data/schedules")).use { it.toList() }.map { it.resolve("runs.properties") }
+                .map { journal -> Properties().apply { Files.newInputStream(journal).use(::load) } }
+                .single { it.getProperty("destination") == other.toString() }
+            val inherited = moved.stringPropertyNames().filter { key -> listOf("owned.", "digest.", "key.", "protected.").any(key::startsWith) }
+            assertEquals(emptyList(), inherited)
+            assertEquals("2", moved.getProperty("number"))
             assertEquals(Moment(DAY, "at $DAY"), changed.schedule?.lastSuccess)
             assertEquals(2, changed.schedule?.kept)
             for (day in 2..5) {
@@ -437,6 +444,125 @@ class DesktopScheduledBackupsTest {
             assertEquals(1, Files.list(root.resolve("data/schedules")).use { it.count() })
         } finally {
             desktop.close()
+        }
+    }
+
+    /** Free space that blocks the next check once [arm] is called, until [release], and then reports [then]. */
+    private class BlockingSpace {
+        private val gate = CountDownLatch(1)
+        private val started = CountDownLatch(1)
+        @Volatile private var armed = false
+        @Volatile var then: Long? = Long.MAX_VALUE
+
+        fun arm() { armed = true }
+        fun release() = gate.countDown()
+        fun awaitEntered() = check(started.await(20, TimeUnit.SECONDS)) { "No copy checked the free space" }
+
+        fun free(): Long? {
+            if (armed) {
+                armed = false
+                started.countDown()
+                check(gate.await(20, TimeUnit.SECONDS))
+            }
+            return then
+        }
+    }
+
+    @Test
+    fun aCopyThatFailsWhilePausingIsShownAsTheLatestResult() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        var now = 0L
+        val space = BlockingSpace()
+        val desktop = Desktop(path, root.resolve("data"), { now }, free = space::free)
+        try {
+            desktop.scheduleTo(folder)
+            space.arm()
+            now = DAY
+            desktop.backups.foreground()
+            space.awaitEntered()
+            desktop.backups.pause()
+            desktop.await { it.working }
+            space.then = 0
+            space.release()
+            val paused = desktop.await { it.paused && !it.working }
+            assertEquals(CopyOutcome.Full, paused.schedule?.latest)
+        } finally {
+            space.release()
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun aFolderThatStopsBeingUsableWhileACopyFinishesIsRefused() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val other = Files.createDirectory(root.resolve("other"))
+        var now = 0L
+        val space = BlockingSpace()
+        val desktop = Desktop(path, root.resolve("data"), { now }, free = space::free)
+        try {
+            desktop.scheduleTo(folder)
+            space.arm()
+            now = DAY
+            desktop.backups.foreground()
+            space.awaitEntered()
+            desktop.picked = other
+            desktop.backups.changeFolder()
+            desktop.await { it.working }
+            Files.delete(other)
+            space.release()
+            val refused = desktop.await { it.problem != null && !it.working }
+            assertEquals(ScheduleProblem.FolderUnusable, refused.problem)
+            assertEquals(folder.toString(), refused.folder)
+            desktop.await { it.schedule?.lastSuccess?.epochMillis == DAY }
+            assertEquals(1, Files.list(root.resolve("data/schedules")).use { it.count() })
+        } finally {
+            space.release()
+            desktop.close()
+        }
+        val reopened = Desktop(path, root.resolve("data"), { now })
+        try {
+            assertEquals(folder.toString(), reopened.await { it.loaded && it.schedule != null }.folder)
+        } finally {
+            reopened.close()
+        }
+    }
+
+    @Test
+    fun anotherWindowOnTheSameDataStopsCopyingOnceTheScheduleIsPausedOrMoved() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val other = Files.createDirectory(root.resolve("other"))
+        var now = 0L
+        val first = Desktop(path, root.resolve("data"), { now })
+        try {
+            first.scheduleTo(folder)
+            val second = DesktopScheduledBackups(
+                first.library, root.resolve("data"), first.memory, first.scope, { null }, testCapacity, { now }, { Long.MAX_VALUE }, { "at $it" },
+            )
+            try {
+                withTimeout(20_000) { second.state.first { it.loaded && it.schedule != null } }
+                first.backups.pause()
+                first.await { it.paused && !it.working }
+                now = DAY
+                second.foreground()
+                delay(500)
+                assertEquals(1, copies(folder))
+                first.backups.resume()
+                first.await { it.schedule?.lastSuccess?.epochMillis == DAY }
+                first.picked = other
+                first.backups.changeFolder()
+                first.await { it.folder == other.toString() && !it.working }
+                now = 2 * DAY
+                second.foreground()
+                delay(500)
+                assertEquals(2, copies(folder))
+            } finally {
+                second.close()
+            }
+        } finally {
+            first.close()
         }
     }
 

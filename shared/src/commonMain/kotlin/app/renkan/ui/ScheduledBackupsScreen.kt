@@ -282,7 +282,7 @@ private fun ScheduleProblem.text() = when (this) {
     ScheduleProblem.NoFolder -> "Choose a folder first."
     ScheduleProblem.FolderUnusable -> "Renkan can't write copies to that folder. Choose another one."
     ScheduleProblem.SettingsFailed -> "The schedule's settings could not be read or saved."
-    ScheduleProblem.CopyUnfinished -> "A copy is still being checked. Try turning the schedule off again later."
+    ScheduleProblem.CopyUnfinished -> "A copy is still being checked. Try again later."
     ScheduleProblem.SameFolder -> "That is already the schedule's folder."
 }
 

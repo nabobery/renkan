@@ -130,11 +130,20 @@ class DesktopScheduledBackups internal constructor(
         start(stored.folder, schedules.resolve(stored.id), stored.paused)
     }
 
-    private fun schedule(state: Path, folder: Path) = DesktopSchedule(state, folder, memory, capacity, now, space = space, retryAfter = retryAfter)
+    private fun schedule(state: Path, folder: Path, owned: () -> Boolean = { true }) =
+        DesktopSchedule(state, folder, memory, capacity, now, space = space, retryAfter = retryAfter, owned = owned)
+
+    /** Whether the saved settings still run the schedule kept in [state], which another window may have paused or moved. */
+    private fun running(state: Path): Boolean = try {
+        readSettings()?.let { it.id == state.fileName.toString() && !it.paused } == true
+    } catch (failure: Exception) {
+        if (failure is CancellationException) throw failure
+        false
+    }
 
     private suspend fun start(folder: Path, state: Path, paused: Boolean) {
         if (closed) return
-        val schedule = schedule(state, folder)
+        val schedule = schedule(state, folder) { running(state) }
         val database = library.openDatabase()
         val started = Job()
         val loop = if (paused) null else scope.launch {
@@ -258,7 +267,7 @@ class DesktopScheduledBackups internal constructor(
                 ScheduleProblem.SettingsFailed
             }
             if (problem != null) {
-                start(current.folder, current.state, current.paused)
+                startAgain(current)
                 return@background refuse(problem)
             }
             reported = null
@@ -314,8 +323,17 @@ class DesktopScheduledBackups internal constructor(
             return refuse(ScheduleProblem.SettingsFailed)
         }
         stop(current)
-        start(current.folder, current.state, paused)
+        startAgain(current, paused)
         mutableState.update { it.copy(working = false) }
+    }
+
+    /**
+     * Starts [current]'s schedule again after it stopped. A result reached while it stopped was saved in its records but
+     * not shown, so the records say how the latest copy ended.
+     */
+    private suspend fun startAgain(current: Active, paused: Boolean = current.paused) {
+        reported = null
+        start(current.folder, current.state, paused)
     }
 
     /**
@@ -327,20 +345,24 @@ class DesktopScheduledBackups internal constructor(
         changes.withLock {
             val current = active?.takeUnless { closed } ?: return@background
             val folder = folders.pickFolder()?.toAbsolutePath()?.normalize() ?: return@background
-            val refusal = withContext(Dispatchers.IO) {
+            suspend fun refusal() = withContext(Dispatchers.IO) {
                 when {
                     same(folder, current.folder) -> ScheduleProblem.SameFolder
                     !usable(folder) -> ScheduleProblem.FolderUnusable
                     else -> null
                 }
             }
-            if (refusal != null) return@background refuse(refusal)
+            refusal()?.let { return@background refuse(it) }
             mutableState.update { it.copy(working = true, problem = null) }
             stop(current)
             val id = Uuid.random().toString()
             val state = schedules.resolve(id)
             val problem = try {
-                if (checkUnfinished(current)) {
+                // The folder is checked again once a copy that was running has ended.
+                val refused = refusal()
+                if (refused != null) {
+                    refused
+                } else if (checkUnfinished(current)) {
                     ScheduleProblem.CopyUnfinished
                 } else {
                     schedule(state, folder).continueFrom(schedule(current.state, current.folder))
@@ -352,7 +374,7 @@ class DesktopScheduledBackups internal constructor(
                 ScheduleProblem.SettingsFailed
             }
             if (problem != null) {
-                start(current.folder, current.state, current.paused)
+                startAgain(current)
                 return@background refuse(problem)
             }
             reported = null
