@@ -196,6 +196,17 @@ class AidokuExportFileTest {
     }
 
     @Test
+    fun aSaveLeavesAnotherProcesssStagedFileAlone() = desktopTest { path, folder, collection ->
+        val review = assertIs<ExportStep.Reviewed>(result(aidoku(collection))).review
+        val staging = Files.createDirectories(Path.of(path).parent.resolve("export-staging"))
+        val another = Files.writeString(staging.resolve("renkan-1.aib.part"), "saving elsewhere")
+        val chosen = folder.resolve("Library.aib")
+        assertEquals(ExportStep.Saved(review), saved(chosen))
+        assertEquals("saving elsewhere", Files.readString(another))
+        assertClean(folder, chosen)
+    }
+
+    @Test
     fun refusesWithoutTheAgreementsOrTheHeapAndBeyondTheLimitsBeforeWriting() {
         desktopTest { _, folder, collection ->
             assertEquals(ExportStep.Refused(ExportProblem.NeedsPathAgreement), result(aidoku(collection).copy(paths = false)))

@@ -372,11 +372,7 @@ class DesktopBackupExports internal constructor(
     private suspend fun verified(prepared: Prepared, use: suspend (Path) -> Unit) = when (prepared) {
         is Prepared.Android -> prepared.export.withVerifiedFile(staging, capacity.file, use)
         is Prepared.Aidoku -> {
-            // Only one export runs at a time, so a staged Aidoku file found here was left by one that was interrupted.
-            withContext(Dispatchers.IO) {
-                Files.createDirectories(staging)
-                Files.newDirectoryStream(staging, "renkan-*.aib.part").use { stale -> stale.forEach(Files::deleteIfExists) }
-            }
+            withContext(Dispatchers.IO) { Files.createDirectories(staging) }
             // The encoder checks its file with a budget of its own, inside the heap reserved for this export.
             AidokuBackupEncoder(staging, ResourceBudget(aidoku.heapBytes), aidoku.file).stage(prepared.plan.export) { staged, _ -> use(staged) }
         }
