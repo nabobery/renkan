@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed.
+Proposed. [ADR 0029](./0029-downloaded-chapters.md) keeps the pages of chapters the person downloads, so those can be read offline.
 
 ## Context
 

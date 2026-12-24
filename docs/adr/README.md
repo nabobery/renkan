@@ -32,5 +32,6 @@ Architecture decision records capture durable technical choices and their conseq
 | [0026](./0026-staging-large-scheduled-copies.md) | Staging large scheduled copies and recoveries on the desktop in private files, checked as they stream |
 | [0027](./0027-backing-up-now.md) | Backing up now, also while paused, with copies that no schedule deletes and that recovery offers |
 | [0028](./0028-desktop-recovery-secrets.md) | Recovery secrets of encrypted desktop copies kept in the system's secret store, and a lock on schedule changes across windows |
+| [0029](./0029-downloaded-chapters.md) | Downloaded chapters kept as private files per copy and revision, with rows that decide what is kept, two-phase deletion, leases and one owning process |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.

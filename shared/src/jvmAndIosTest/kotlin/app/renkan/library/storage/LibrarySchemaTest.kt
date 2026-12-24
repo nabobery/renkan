@@ -17,7 +17,7 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(17, connection.long("PRAGMA user_version"))
+            assertEquals(18, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf(
@@ -29,7 +29,7 @@ class LibrarySchemaTest {
                     "edition", "edition_category", "extension_probe", "extension_version", "import_collection", "import_commit", "import_receipt",
                     "import_receipt_count", "import_receipt_group", "imported_category", "imported_chapter", "imported_edition", "imported_edition_category",
                     "imported_edition_text", "imported_saved_search", "imported_source", "local_file_binding",
-                    "manifest_revision", "page", "reading_history", "reading_progress", "reconnected_edition", "recovery_receipt", "remote_chapter", "remote_chapter_group", "remote_edition", "repository_approved_origin",
+                    "manifest_revision", "offline_copy", "offline_page", "page", "reading_history", "reading_progress", "reconnected_edition", "recovery_receipt", "remote_chapter", "remote_chapter_group", "remote_edition", "repository_approved_origin",
                     "saved_search", "saved_search_filter", "saved_search_filter_step", "series", "source_instance", "source_origin", "source_repository",
                 ),
                 connection.texts("SELECT name FROM pragma_table_list WHERE schema = 'main' AND strict = 1 ORDER BY name"),
@@ -697,16 +697,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 18")
+        rawExecute(path, "PRAGMA user_version = 19")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 18. This build supports version 17.", failure.message)
+        assertEquals("The library uses schema version 19. This build supports version 18.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(18, connection.long("PRAGMA user_version"))
+            assertEquals(19, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 17")
+        rawExecute(path, "PRAGMA user_version = 18")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 
@@ -781,6 +781,73 @@ class LibrarySchemaTest {
             assertFailsWith<SQLiteException>("unknown kind") { connection.execSQL(binding("b1", "grant", "link")) }
             assertFailsWith<SQLiteException>("empty grant reference") { connection.execSQL(binding("b2", "", "folder")) }
             connection.execSQL(binding("b3", "grant", "folder"))
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun schemaRejectsOfflineRowsThatBreakCopyRules() = libraryTest { path ->
+        withLibrary(path) {}
+        val first = "0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
+        val second = "1f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
+        val third = "2f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
+        val unused = "3f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
+        fun copy(id: String = unused, chapter: String = "d", revision: String = "r4", state: String = "'partial'", kept: Any = 0, at: Any = 4) =
+            "INSERT INTO offline_copy (id, chapter_id, manifest_revision_id, state, kept, created_at) VALUES ('$id', '$chapter', '$revision', $state, $kept, $at)"
+        fun page(copy: String = first, revision: String = "r1", page: String = "p2", bytes: Any = 5, at: Any = 1) =
+            "INSERT INTO offline_page (copy_id, manifest_revision_id, page_id, byte_count, stored_at) VALUES ('$copy', '$revision', '$page', $bytes, $at)"
+        val valid = listOf(
+            "INSERT INTO series (id, title) VALUES ('s', 'Series')",
+            "INSERT INTO edition (id, series_id) VALUES ('e', 's')",
+            "INSERT INTO chapter (id, edition_id) VALUES ('c', 'e'), ('d', 'e')",
+            "INSERT INTO manifest_revision (id, chapter_id, revision) VALUES ('r1', 'c', 1), ('r2', 'c', 2), ('r3', 'd', 1), ('r4', 'd', 2)",
+            "INSERT INTO page (id, manifest_revision_id, ordinal, entry_name) VALUES ('p1', 'r1', 0, '1'), ('p2', 'r1', 1, '2'), ('p3', 'r2', 0, '1'), ('p4', 'r3', 0, '1')",
+            copy(first, "c", "r1", at = 1),
+            copy(second, "c", "r2", state = "'complete'", kept = 1, at = 2),
+            copy(third, "d", "r3", state = "'releasing'", at = 3),
+            page(page = "p1", bytes = 10),
+            page(copy = second, revision = "r2", page = "p3", bytes = 1, at = 2),
+        )
+        val invalid = mapOf(
+            "copy ID that is not a UUID" to copy(id = "copy"),
+            "copy ID in upper case" to copy(id = unused.uppercase()),
+            "copy ID with braces" to copy(id = "{${unused.drop(2)}}"),
+            "copy ID with a dash out of place" to copy(id = unused.replaceRange(8, 10, "a-")),
+            "copy ID with a dash for a digit" to copy(id = unused.replaceRange(0, 1, "-")),
+            "copy ID with a NUL" to "INSERT INTO offline_copy VALUES ('${unused.dropLast(1)}' || char(0), 'd', 'r4', 'partial', 0, 4)",
+            "copy ID taken" to copy(id = first),
+            "second copy of one revision" to copy(chapter = "c", revision = "r1"),
+            "revision of another chapter" to copy(chapter = "c", revision = "r3"),
+            "missing revision" to copy(revision = "missing"),
+            "missing chapter" to copy(chapter = "missing"),
+            "unknown state" to copy(state = "'ready'"),
+            "missing state" to copy(state = "NULL"),
+            "kept that is neither 0 nor 1" to copy(kept = 2),
+            "missing creation time" to copy(at = "NULL"),
+            "page kept twice in one copy" to page(page = "p1"),
+            "page of another revision" to page(page = "p3"),
+            "page under another revision than its copy's" to page(revision = "r2", page = "p3"),
+            "page of a missing copy" to page(copy = unused),
+            "missing page" to page(page = "missing"),
+            "empty page" to page(bytes = 0),
+            "negative size" to page(bytes = -1),
+            "missing size" to page(bytes = "NULL"),
+            "missing storage time" to page(at = "NULL"),
+            "copy moved to another revision under its pages" to "UPDATE offline_copy SET manifest_revision_id = 'r4', chapter_id = 'd' WHERE id = '$first'",
+            "copy forgotten before its pages" to "DELETE FROM offline_copy WHERE id = '$first'",
+        )
+        withRawConnection(path) { connection ->
+            connection.execSQL("PRAGMA foreign_keys = ON")
+            valid.forEach(connection::execSQL)
+            for ((case, sql) in invalid) {
+                val failure = assertFailsWith<SQLiteException>(case) { connection.execSQL(sql) }
+                assertTrue("constraint failed" in failure.message.orEmpty(), "$case: ${failure.message}")
+            }
+            assertEquals(listOf("$first|p1|10", "$second|p3|1"), connection.rows("SELECT copy_id, page_id, byte_count FROM offline_page ORDER BY copy_id"))
+            assertEquals(listOf("partial", "complete", "releasing"), connection.texts("SELECT state FROM offline_copy ORDER BY created_at"))
+            connection.execSQL("DELETE FROM offline_page WHERE copy_id = '$first'")
+            connection.execSQL("DELETE FROM offline_copy WHERE id = '$first'")
+            connection.execSQL(copy(first, "c", "r1"))
         }
         assertEquals(emptyList(), integrityProblems(path))
     }
