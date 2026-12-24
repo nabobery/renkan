@@ -261,7 +261,7 @@ One phone, measured with the [normal-heap test build](../../tools/capacity/READM
 | Runs | 5 fresh runs of `restore` and `merge` in all four shapes at 1,000 and 20,000 chapters, 80 in all, every one passing and every log matched to its result |
 | Conditions | Charging over USB, 33–34 °C, thermal status 0 throughout, at least 142 GB free on the data volume |
 
-The phone isn't a disposable test device, so the batch left out the cold, rollback, refusal and 200,000 chapter rows, a full disk and a run under heat. Every figure is the worst of the five runs.
+The phone isn't a disposable test device, so neither batch ran a full disk or a run under heat. This first batch covers restore and merge at 1,000 and 20,000 chapters. Every figure is the worst of the five runs.
 
 | Scenario | Shape | Chapters | Passed | Outcome | Write (ms) | Save waits (ms) | First listing (ms) | Bookmark relist (ms) | Reopen (ms) | Rescan (ms) | Mixed / local-only rescan (ms) | Java peak (MiB) | Native peak (MiB) | PSS (MiB) | Database + journal (MiB) |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
@@ -283,6 +283,29 @@ The phone isn't a disposable test device, so the batch left out the cold, rollba
 | merge | widetext | 20,000 | 5/5 | merged | 5535 | - | 835 | - | 658 | - | 2436 / 993 | 23 | 20 | 116 | 16 |
 
 The merge share held at most 28.0 MiB, its two sets, 3/4 of the share.
+
+A second batch on the same phone, at the same revision, ran the rest of the matrix from 09:30 to 09:41 UTC: cold starts, rollback, both refusals and every 200,000 chapter row. It had 80 runs, every one passing, at 31–34 °C with thermal status 0 and at least 142 GB free. Each run started from cleared app data, as on the emulator. A cold run restores in one process and keeps the library, then opens it in a new one. Where that restore was refused by the preview limits, the cold run is recorded as the same refusal.
+
+| Scenario | Shape | Chapters | Passed | Outcome | Write (ms) | First listing (ms) | Reopen (ms) | Java peak (MiB) | Native peak (MiB) | PSS (MiB) | Database + journal (MiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| cold | uniform | 1,000 | 5/5 | imported | - | - | 92 | 3.6 | 13 | 74 | 1.2 |
+| cold | uniform | 20,000 | 5/5 | imported | - | - | 785 | 11 | 14 | 81 | 13 |
+| cold | uniform | 200,000 | 5/5 | refusedByPreviewLimits | - | - | - | 39 | 26 | 159 | 0.64 |
+| rollback | uniform | 1,000 | 5/5 | notApplied | 26 | 57 | 90 | 11 | 14 | 86 | 1.4 |
+| rollback | uniform | 20,000 | 5/5 | notApplied | 20 | 650 | 599 | 16 | 18 | 97 | 13 |
+| rollback | uniform | 200,000 | 5/5 | refusedByPreviewLimits | - | - | - | 37 | 26 | 119 | 0.64 |
+| nocapacity | uniform | 1,000 | 5/5 | refused | - | - | 22 | 3.5 | 12 | 73 | 0.64 |
+| overcap | uniform | 1,001 | 5/5 | refused | - | - | 33 | 5.6 | 13 | 78 | 0.64 |
+| restore | largesttitle | 200,000 | 5/5 | refusedByPreviewLimits | - | - | - | 3.9 | 12 | 70 | 0.64 |
+| restore | skew | 200,000 | 5/5 | refusedByPreviewLimits | - | - | - | 45 | 27 | 129 | 0.64 |
+| restore | uniform | 200,000 | 5/5 | refusedByPreviewLimits | - | - | - | 40 | 26 | 159 | 0.64 |
+| restore | widetext | 200,000 | 5/5 | refusedByPreviewLimits | - | - | - | 46 | 29 | 173 | 0.64 |
+| merge | largesttitle | 200,000 | 5/5 | refusedByPreviewLimits | - | 682 | - | 17 | 18 | 102 | 13 |
+| merge | skew | 200,000 | 5/5 | refusedByPreviewLimits | - | 747 | - | 17 | 18 | 94 | 14 |
+| merge | uniform | 200,000 | 5/5 | refusedByPreviewLimits | - | 773 | - | 37 | 27 | 137 | 14 |
+| merge | widetext | 200,000 | 5/5 | refusedByPreviewLimits | - | 787 | - | 44 | 30 | 145 | 15 |
+
+A merge refused by the preview limits reports the first listing of the earlier import it needed first. Its memory peaks are the whole run's, so they include the refused preview.
 
 ### What the results say
 
@@ -309,8 +332,10 @@ On the phone:
 
 - Every restore and merge at 1,000 and 20,000 chapters completes in all four shapes, and memory is far from any limit. At 20,000 chapters the Java peak is at most 23 MiB of the 256 MiB class, native memory at most 20 MiB, and the process's PSS at most 116 MiB.
 - Every 1,000 chapter run passes every defined gate. Native headroom has no budget yet, so it stays undefined.
-- Every 20,000 chapter run fails only the 2 s gates. A restore writes in 4.4–5.0 s and a save asked for during it waits up to 5.8 s, and a merge writes in 5.0–5.6 s. That is about five times the emulator, which writes through the host's SSD. The first listing, relist, reopen and a restore's rescan with nothing connected stay under their gates.
+- Every 20,000 chapter restore and merge fails only the 2 s gates. A restore writes in 4.4–5.0 s and a save asked for during it waits up to 5.8 s, and a merge writes in 5.0–5.6 s. That is about five times the emulator, which writes through the host's SSD. The first listing, relist, reopen and a restore's rescan with nothing connected stay under their gates.
 - A merge's mixed rescan takes up to 3.0 s and its local-only rescan up to 1.1 s. Neither has a gate.
+- A cold reopen takes at most 92 ms at 1,000 chapters and 785 ms at 20,000. A rollback into a database that cannot grow past its first title left no rows at 1,000 and 20,000 chapters, and both refusals stop before anything is written.
+- The preview limits refuse every 200,000 chapter restore, merge, rollback and cold run before a write. The highest peaks of those refusals are 46 MiB of Java heap and 173 MiB of PSS.
 
 All three agree on the shape of the cost. Memory is not what limits a large restore or merge here. The limit is the length of the single write transaction, and everything that waits behind it.
 
@@ -370,7 +395,6 @@ Record the device model, Android version, regular memory class, build revision, 
 
 - A low-memory phone below 192 MiB, and a second device of any class.
 - SQLite's page cache, measured on its own, and a native budget so that the native headroom gate can be judged.
-- The cold, rollback and refusal rows on a phone.
 - A cold launch of a release-like build of the app, not only reopening the library in the test process.
 - A full disk on the device's own file system. The harness fills the database by capping its page count, not by running out of space.
 - The system picker and file grants on the restore path. The harness hands the backup over directly.
