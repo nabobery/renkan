@@ -127,6 +127,8 @@ internal class DesktopSchedule(
             val context = currentCoroutineContext()
             StagedSnapshot.take(writer.staging, database, capacity.limits, schedule.selection).use { rows ->
                 if (!(if (scheduled) owned() else selected())) return@reserved CopyResult.NotDue
+                // Read-back holds an encrypted copy in memory, so a larger one is refused before anything is written.
+                if (protection is RecoverySecret && copyBytes(rows, scheduled) > capacity.limits.encryptedTotal) throw CopyRefused(CopyResult.TooLarge)
                 val check = {
                     context.ensureActive()
                     checkSpace(folder, capacity.writeBytes(rows))

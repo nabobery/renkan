@@ -2,7 +2,7 @@ package app.renkan.backup
 
 import kotlinx.coroutines.flow.StateFlow
 
-/** Shown, and acknowledged, before a schedule is set up, because copies are not encrypted. */
+/** Shown, and acknowledged, before a schedule of unencrypted copies is set up. */
 const val UNENCRYPTED_COPY_WARNING = "Anyone with an unencrypted copy can read your library, including hidden titles and reading history."
 
 /** The fewest copies a schedule keeps, so that a fallback remains when the newest one breaks. */
@@ -30,10 +30,16 @@ interface ScheduledBackups {
 
     /**
      * Sets up a daily schedule to the chosen folder that keeps [kept] copies, with notes and saved searches only when
-     * chosen. Refused unless the person [acknowledged] [UNENCRYPTED_COPY_WARNING] and [kept] is from
-     * [FEWEST_KEPT_COPIES] to [MOST_KEPT_COPIES].
+     * chosen. Refused unless [kept] is from [FEWEST_KEPT_COPIES] to [MOST_KEPT_COPIES] and, for unencrypted copies,
+     * the person [acknowledged] [UNENCRYPTED_COPY_WARNING].
+     *
+     * An [encrypted] schedule needs [ScheduleState.encryptionAvailable]. Its recovery secret is kept in the device's
+     * secret store before the first copy, and [ScheduleState.recoverySecret] shows it once.
      */
-    fun turnOn(kept: Int, notes: Boolean, searches: Boolean, acknowledged: Boolean)
+    fun turnOn(kept: Int, notes: Boolean, searches: Boolean, acknowledged: Boolean, encrypted: Boolean = false)
+
+    /** Forgets the recovery secret shown after setup, once the person has saved it. It can't be shown again. */
+    fun secretSaved()
 
     /** Changes how many copies the schedule keeps, within the same bounds as [turnOn]. */
     fun keep(kept: Int)
@@ -74,6 +80,12 @@ interface ScheduledBackups {
     /** Asks for a folder and checks every copy in it, without changing any file. */
     fun findCopies()
 
+    /**
+     * Checks the folder of the copies found again with the recovery [secret] the person typed, so that encrypted copies
+     * it opens can be recovered. A secret that opens none shows no copy and changes nothing.
+     */
+    fun unlockCopies(secret: String)
+
     /** Recovers [copy], one of the copies [RecoveryState.Found] lists, into an empty library. Nothing is merged. */
     fun recover(copy: FoundCopy)
 
@@ -87,7 +99,9 @@ data class Moment(val epochMillis: Long, val text: String)
 /**
  * [scheduled] holds while a schedule is set up, [paused] while it makes no copies, [backingUp] while a copy asked for
  * with [ScheduledBackups.backUpNow] is being made, and [schedule] has what its records say when they can be read. [folder]
- * is the schedule's folder, or otherwise the folder chosen for a new one.
+ * is the schedule's folder, or otherwise the folder chosen for a new one. [encryptionAvailable] holds when this device
+ * has a secret store for a recovery secret, and [recoverySecret] is the secret of a new encrypted schedule until the
+ * person says they saved it.
  */
 data class ScheduleState(
     val loaded: Boolean = false,
@@ -100,6 +114,8 @@ data class ScheduleState(
     val notice: BackupNotice? = null,
     val problem: ScheduleProblem? = null,
     val recovery: RecoveryState = RecoveryState.Idle,
+    val encryptionAvailable: Boolean = false,
+    val recoverySecret: RecoverySecretText? = null,
 )
 
 /** [kept] is null when the stored count is invalid, and then no copy is deleted. */
@@ -111,6 +127,7 @@ data class DailySchedule(
     val lastSuccess: Moment?,
     val latest: CopyOutcome,
     val unfinished: Boolean,
+    val encrypted: Boolean = false,
 )
 
 /** How the latest copy ended. It never names a file, a folder or what the library holds. */
@@ -192,6 +209,12 @@ enum class ScheduleProblem {
 
     /** Another window on the same data changed the schedule first, so the change wasn't made and the schedule is shown as it is now. */
     ChangedElsewhere,
+
+    /**
+     * The device's secret store is missing or could not keep the recovery secret, so no encrypted schedule was set up
+     * or moved.
+     */
+    SecretStoreFailed,
 }
 
 /**
@@ -217,9 +240,10 @@ sealed interface RecoveryState {
     /**
      * The copies of each schedule in the folder, and those made with [ScheduledBackups.backUpNow], the newest copy first,
      * so that copies of two devices' schedules stay apart. [unusable] counts the files that failed, by reason. A failed
-     * file can't tell which schedule wrote it.
+     * file can't tell which schedule wrote it. [wrongSecret] holds when the recovery secret typed last opened none of the
+     * encrypted files.
      */
-    data class Found(val schedules: List<ScheduleCopies>, val unusable: Map<CopyFileProblem, Int>) : RecoveryState
+    data class Found(val schedules: List<ScheduleCopies>, val unusable: Map<CopyFileProblem, Int>, val wrongSecret: Boolean = false) : RecoveryState
 
     data class Recovering(val copy: FoundCopy) : RecoveryState
     data object Recovered : RecoveryState

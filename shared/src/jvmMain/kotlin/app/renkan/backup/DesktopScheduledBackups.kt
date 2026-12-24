@@ -27,6 +27,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -47,10 +48,11 @@ fun interface BackupFolderPicker {
 }
 
 /**
- * Daily unencrypted copies of the desktop [library] to a folder the person chooses, while the app is open, and
- * recovery of an empty library from a folder of copies. The chosen folder and the schedule's records are kept in
- * [data], apart from the temporary copies a backup preview makes. A copy reserves its heap from the [restores]'
- * budget, so a copy and a preview never hold the same heap.
+ * Daily copies of the desktop [library] to a folder the person chooses, while the app is open, and recovery of an
+ * empty library from a folder of copies. The chosen folder and the schedule's records are kept in [data], apart from
+ * the temporary copies a backup preview makes. A copy reserves its heap from the [restores]' budget, so a copy and a
+ * preview never hold the same heap. The recovery secret of an encrypted schedule is kept only in the device's
+ * [SecretStore].
  *
  * Copies are limited to [DESKTOP_COPY_CAPACITY]. A larger library is refused before anything is written, and so is a
  * copy while the folder's disk has too little free space or its free space can't be read.
@@ -67,6 +69,7 @@ class DesktopScheduledBackups internal constructor(
     private val format: (Long) -> String = ::localTime,
     private val retryAfter: Long = FAILED_COPY_RETRY_MILLIS,
     private val sleep: suspend (Long) -> Unit = { delay(it) },
+    private val keys: SecretStore = platformSecretStore(data),
 ) : ScheduledBackups {
     constructor(library: LibraryController, data: Path, restores: DesktopRestores, scope: CoroutineScope, folders: BackupFolderPicker) :
         this(library, data, restores.memory, scope, folders)
@@ -76,6 +79,12 @@ class DesktopScheduledBackups internal constructor(
     private val data = data.toAbsolutePath().normalize()
     private val settings = this.data.resolve("scheduled-backups.properties")
     private val schedules = this.data.resolve("schedules")
+
+    /** Names a secret's schedule stops using are recorded first, so that a removal that fails is tried again later. */
+    private val removals = SecretRemovals(keys, this.data.resolve("secret-removals.txt"))
+
+    /** Held while the settings, the record of removals and the store change together, by every window and process. */
+    private val lock = ScheduleLock(this.data.resolve("scheduled-backups.lock"))
 
     /** Where every schedule and recovery stages its private files, apart from the schedules' records. */
     private val staging = this.data.resolve("staging")
@@ -90,7 +99,7 @@ class DesktopScheduledBackups internal constructor(
 
     /** A result [outcome] reported while the last copy saved, as far as this window knew, was the one at [after]. */
     private class Reported(val outcome: CopyOutcome, val after: Long?)
-    private class Scan(val schedule: DesktopSchedule, val copies: CopyScan)
+    private class Scan(val schedule: DesktopSchedule, val copies: CopyScan, val folder: Path)
 
     private val mutableState = MutableStateFlow(ScheduleState())
     override val state: StateFlow<ScheduleState> = mutableState.asStateFlow()
@@ -145,12 +154,41 @@ class DesktopScheduledBackups internal constructor(
     }
 
     private suspend fun load() {
+        val encryption = withContext(Dispatchers.IO) { runCatching { keys.available }.getOrDefault(false) }
+        mutableState.update { it.copy(encryptionAvailable = encryption) }
+        retryRemovals()
         val stored = withContext(Dispatchers.IO) { readSettings() } ?: return
         start(stored.folder, schedules.resolve(stored.id), stored.paused)
     }
 
-    private fun schedule(state: Path, folder: Path, owned: () -> Boolean = { true }, selected: () -> Boolean = owned) =
-        DesktopSchedule(state, folder, memory, capacity, now, space = space, retryAfter = retryAfter, owned = owned, selected = selected, staging = staging)
+    /** A schedule's secret is kept in [keys] under the name of its records' directory. */
+    private fun schedule(
+        state: Path,
+        folder: Path,
+        owned: () -> Boolean = { true },
+        selected: () -> Boolean = owned,
+        secret: suspend () -> RecoverySecret? = storedSecret(state.fileName.toString()),
+    ) = DesktopSchedule(state, folder, memory, capacity, now, secret, space, retryAfter, owned, selected, staging)
+
+    /**
+     * Never removes the secret of the schedule the saved settings or this window run, and skips settings it can't read.
+     * Skips at once while another window holds the lock, which may be waiting on the store.
+     */
+    private suspend fun retryRemovals() {
+        lock.tryHolding {
+            withContext(Dispatchers.IO) {
+                val inUse = try {
+                    setOfNotNull(readSettings()?.id, active?.id)
+                } catch (failure: Exception) {
+                    if (failure is CancellationException) throw failure
+                    return@withContext
+                }
+                removals.retry(inUse)
+            }
+        }
+    }
+
+    private fun storedSecret(name: String): suspend () -> RecoverySecret? = { withContext(Dispatchers.IO) { keys.loadOrNull(name) } }
 
     /**
      * Whether the saved settings still name the schedule kept in [state], and unless [whilePaused], that it isn't paused.
@@ -242,6 +280,7 @@ class DesktopScheduledBackups internal constructor(
         lastSuccess = status.lastSuccess?.let(::moment),
         latest = reported?.takeIf { it.after == status.lastSuccess }?.outcome ?: outcomeOf(status.result),
         unfinished = status.unfinished,
+        encrypted = status.encrypted,
     )
 
     private fun moment(epochMillis: Long) = Moment(epochMillis, format(epochMillis))
@@ -257,21 +296,33 @@ class DesktopScheduledBackups internal constructor(
         }
     }
 
-    override fun turnOn(kept: Int, notes: Boolean, searches: Boolean, acknowledged: Boolean) = background {
+    override fun turnOn(kept: Int, notes: Boolean, searches: Boolean, acknowledged: Boolean, encrypted: Boolean) = background {
         changes.withLock {
             if (closed || active != null) return@background
-            if (!acknowledged) return@background refuse(ScheduleProblem.NeedsAcknowledgement)
+            if (!acknowledged && !encrypted) return@background refuse(ScheduleProblem.NeedsAcknowledgement)
             if (kept !in FEWEST_KEPT_COPIES..MOST_KEPT_COPIES) return@background refuse(ScheduleProblem.KeptOutOfRange)
             val folder = chosen ?: return@background refuse(ScheduleProblem.NoFolder)
             if (!withContext(Dispatchers.IO) { usable(folder) }) return@background refuse(ScheduleProblem.FolderUnusable)
             mutableState.update { it.copy(working = true, problem = null) }
+            retryRemovals()
             val id = Uuid.random().toString()
             val state = schedules.resolve(id)
+            val secret = if (encrypted) RecoverySecret.generate() else null
             try {
-                val options = DailyOptions(kept, encrypted = false, selection = BackupSelection(notes, searches))
-                schedule(state, folder).confirm(options, now(), acknowledged)
-                withContext(Dispatchers.IO) { saveSettings(Settings(folder, id, paused = false)) }
+                if (secret != null && !withContext(Dispatchers.IO) { runCatching { keys.available }.getOrDefault(false) }) {
+                    return@background refuse(ScheduleProblem.SecretStoreFailed)
+                }
+                val options = DailyOptions(kept, encrypted = encrypted, selection = BackupSelection(notes, searches))
+                // Choosing encryption and setting up is the consent an encrypted schedule needs; it has no warning to confirm.
+                // The new records are unused until the settings name them, so they are written before the lock is taken.
+                schedule(state, folder, secret = { secret }).confirm(options, now(), acknowledged = acknowledged || encrypted)
+                val problem = lock.holding { withContext(Dispatchers.IO) { setUp(folder, id, secret) } }
+                if (problem != null) {
+                    if (problem == ScheduleProblem.ChangedElsewhere) load()
+                    return@background refuse(problem)
+                }
                 reported = null
+                secret?.let { shown -> mutableState.update { it.copy(recoverySecret = RecoverySecretText(shown.export())) } }
                 start(folder, state, paused = false)
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
@@ -280,6 +331,27 @@ class DesktopScheduledBackups internal constructor(
             chosen = null
             mutableState.update { it.copy(working = false) }
         }
+    }
+
+    /**
+     * Saves the settings of a new schedule under [id], with its [secret] recorded, kept and read back first. Called
+     * holding the lock, so another window's retry can't remove the secret before the settings name it. Refuses when
+     * another window set up a schedule first.
+     */
+    private fun setUp(folder: Path, id: String, secret: RecoverySecret?): ScheduleProblem? {
+        if (runCatching { readSettings() }.getOrNull() != null) return ScheduleProblem.ChangedElsewhere
+        if (secret != null) {
+            if (!removals.record(id)) return ScheduleProblem.SettingsFailed
+            if (!keys.keep(id, secret, removals::remove)) return ScheduleProblem.SecretStoreFailed
+        }
+        try {
+            saveSettings(Settings(folder, id, paused = false))
+        } catch (failure: Throwable) {
+            if (secret != null) removals.remove(id)
+            throw failure
+        }
+        if (secret != null) removals.drop(id)
+        return null
     }
 
     override fun keep(kept: Int) = background {
@@ -301,18 +373,30 @@ class DesktopScheduledBackups internal constructor(
         changes.withLock {
             val current = active ?: return@background
             mutableState.update { it.copy(working = true, problem = null) }
+            retryRemovals()
             stop(current)
+            // A schedule whose records can't be read may be encrypted, so its secret is removed too.
+            val encrypted = mutableState.value.schedule?.encrypted != false
             val problem = try {
                 if (checkUnfinished(current)) {
                     ScheduleProblem.CopyUnfinished
                 } else {
-                    withContext(Dispatchers.IO) { Files.deleteIfExists(settings) }
-                    null
+                    lock.holding {
+                        withContext(Dispatchers.IO) {
+                            if (readSettings()?.id != current.id) return@withContext ScheduleProblem.ChangedElsewhere
+                            // The settings still name the schedule until they are deleted, so a recorded name keeps its secret till then.
+                            if (encrypted && !removals.record(current.id)) return@withContext ScheduleProblem.SettingsFailed
+                            Files.deleteIfExists(settings)
+                            if (encrypted) removals.remove(current.id)
+                            null
+                        }
+                    }
                 }
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 ScheduleProblem.SettingsFailed
             }
+            if (problem == ScheduleProblem.ChangedElsewhere) return@background showChanged(current)
             if (problem != null) {
                 startAgain(current)
                 return@background refuse(problem)
@@ -367,8 +451,10 @@ class DesktopScheduledBackups internal constructor(
     private suspend fun restart(current: Active, paused: Boolean) {
         mutableState.update { it.copy(working = true, problem = null) }
         try {
-            val changed = withContext(Dispatchers.IO) {
-                changedElsewhere(current).also { if (!it) saveSettings(Settings(current.folder, current.id, paused)) }
+            val changed = lock.holding {
+                withContext(Dispatchers.IO) {
+                    changedElsewhere(current).also { if (!it) saveSettings(Settings(current.folder, current.id, paused)) }
+                }
             }
             if (changed) return showChanged(current)
         } catch (failure: Exception) {
@@ -425,28 +511,40 @@ class DesktopScheduledBackups internal constructor(
             }
             refusal()?.let { return@background refuse(it) }
             mutableState.update { it.copy(working = true, problem = null) }
+            retryRemovals()
             stop(current)
             val id = Uuid.random().toString()
             val state = schedules.resolve(id)
+            val encrypted = mutableState.value.schedule?.encrypted == true
+            var changed = false
+            var saved = false
             val problem = try {
                 when {
                     checkUnfinished(current) -> ScheduleProblem.CopyUnfinished
                     // Waiting for a running copy, or checking an unfinished one, can outlast the folder's first check.
                     else -> refusal() ?: run {
                         if (closed) return@background
-                        if (withContext(Dispatchers.IO) { changedElsewhere(current) }) return@background showChanged(current)
+                        // The new records are unused until the settings name them, so they are written before the lock is
+                        // taken, and continuing them never waits on another window's copy while holding it.
                         schedule(state, folder).continueFrom(schedule(current.state, current.folder))
-                        val saved = withContext(Dispatchers.IO) {
-                            synchronized(work) { (!closed).also { if (it) saveSettings(Settings(folder, id, current.paused)) } }
+                        lock.holding {
+                            // The flags are set on the IO thread, before a cancelled withContext could throw on its way back.
+                            withContext(Dispatchers.IO) {
+                                if (changedElsewhere(current)) {
+                                    changed = true
+                                    return@withContext null
+                                }
+                                move(current, folder, id, encrypted) { saved = true }
+                            }
                         }
-                        if (!saved) return@background
-                        null
                     }
                 }
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 ScheduleProblem.SettingsFailed
             }
+            if (changed) return@background showChanged(current)
+            if (problem == null && !saved) return@background
             if (problem != null) {
                 startAgain(current)
                 return@background refuse(problem)
@@ -456,6 +554,44 @@ class DesktopScheduledBackups internal constructor(
             start(folder, state, current.paused)
             mutableState.update { it.copy(working = false) }
         }
+    }
+
+    /**
+     * Keeps [current]'s secret under the new [id] and saves the settings that move the schedule to [folder], then removes
+     * the secret from whichever name ends up unused. Called holding the lock. Saves nothing once closing has started,
+     * and calls [onSaved] once the settings are saved.
+     */
+    private fun move(current: Active, folder: Path, id: String, encrypted: Boolean, onSaved: () -> Unit): ScheduleProblem? {
+        fun save() = synchronized(work) { (!closed).also { if (it) saveSettings(Settings(folder, id, current.paused)) } }.also { if (it) onSaved() }
+        // A key that is missing stays missing, but a store that fails to read it refuses the move.
+        val key = if (!encrypted) null else try {
+            keys.load(current.id)
+        } catch (_: SecretStoreFailed) {
+            return ScheduleProblem.SecretStoreFailed
+        }
+        if (key == null) {
+            save()
+            return null
+        }
+        // Both names are recorded before the new one is stored, so whichever ends up unused is removed later.
+        if (!removals.record(current.id, id)) return ScheduleProblem.SettingsFailed
+        var kept = false
+        var saved = false
+        try {
+            kept = keys.keep(id, key, removals::remove)
+            if (!kept) return ScheduleProblem.SecretStoreFailed
+            saved = save()
+        } finally {
+            // Once the move is saved the old name holds nothing, and until then the new one doesn't.
+            if (saved) {
+                removals.remove(current.id)
+                removals.drop(id)
+            } else {
+                if (kept) removals.remove(id)
+                removals.drop(current.id)
+            }
+        }
+        return null
     }
 
     /** Reads the records again first, so that the notice also counts a copy another window saved, while paused too. */
@@ -484,9 +620,9 @@ class DesktopScheduledBackups internal constructor(
             val folder = folders.pickFolder()?.toAbsolutePath()?.normalize() ?: return@background
             mutableState.update { it.copy(recovery = RecoveryState.Checking) }
             scan = null
-            val schedule = schedule(schedules.resolve("recovery"), folder)
+            val schedule = schedule(schedules.resolve("recovery"), folder, secret = { null })
             val found = try {
-                Scan(schedule, schedule.discover())
+                Scan(schedule, schedule.discover(), folder)
             } catch (failure: Exception) {
                 return@background refused(failure)
             }
@@ -495,7 +631,28 @@ class DesktopScheduledBackups internal constructor(
         }
     }
 
-    private fun offer(copies: CopyScan): RecoveryState.Found {
+    override fun unlockCopies(secret: String) = background {
+        recoveries.withLock {
+            val found = scan?.takeUnless { closed } ?: return@background
+            val key = typedSecret(secret) ?: return@background mutableState.update { it.copy(recovery = offer(found.copies, wrongSecret = true)) }
+            mutableState.update { it.copy(recovery = RecoveryState.Checking) }
+            val schedule = schedule(schedules.resolve("recovery"), found.folder, secret = { key })
+            val opened = try {
+                Scan(schedule, schedule.discover(), found.folder)
+            } catch (failure: Exception) {
+                return@background refused(failure)
+            }
+            if (!opened.copies.opened(found.copies)) {
+                return@background mutableState.update { it.copy(recovery = offer(found.copies, wrongSecret = true)) }
+            }
+            scan = opened
+            mutableState.update { it.copy(recovery = offer(opened.copies)) }
+        }
+    }
+
+    override fun secretSaved() = mutableState.update { it.copy(recoverySecret = null) }
+
+    private fun offer(copies: CopyScan, wrongSecret: Boolean = false): RecoveryState.Found {
         val schedules = copies.scheduled.entries.map { (id, runs) ->
             val found = runs.distinctBy { it.header.run!!.number }.take(2).map { FoundCopy(id.toString(), it.header.run!!.number, moment(it.header.createdAtMillis)) }
             ScheduleCopies(found[0], found.getOrNull(1))
@@ -503,7 +660,11 @@ class DesktopScheduledBackups internal constructor(
         val madeNow = copies.manual.sortedWith(compareByDescending<CheckedCopy> { it.header.createdAtMillis }.thenBy { it.header.id.toString() })
             .distinctBy { it.header.id }.take(2).map { FoundCopy(null, null, moment(it.header.createdAtMillis), it.header.id.toString()) }
         val offered = schedules + listOfNotNull(madeNow.firstOrNull()?.let { ScheduleCopies(it, madeNow.getOrNull(1)) })
-        return RecoveryState.Found(offered.sortedByDescending { it.newest.created.epochMillis }, copies.problems.values.groupingBy(::fileProblem).eachCount())
+        return RecoveryState.Found(
+            offered.sortedByDescending { it.newest.created.epochMillis },
+            copies.problems.values.groupingBy(::fileProblem).eachCount(),
+            wrongSecret,
+        )
     }
 
     override fun recover(copy: FoundCopy) = background {
@@ -521,6 +682,7 @@ class DesktopScheduledBackups internal constructor(
                 val database = library.openDatabase()
                 when (found.schedule.recover(database, Path.of(library.databasePath).toAbsolutePath().parent, checked, attempt)) {
                     RecoveryResult.Applied -> {
+                        scan = null
                         library.showStored(null)
                         RecoveryState.Recovered
                     }
@@ -631,9 +793,16 @@ class DesktopScheduledBackups internal constructor(
  * The desktop's limits for one copy, taken from the measurements in docs/capacity/scheduled-copies.md. A page-heavy
  * library of 1,015,080 rows made a 230 MB copy and stayed verified on a 1 GiB heap with a chapter open, and twice that
  * library also copied and recovered. The row limit keeps the single read, which saves wait behind, near six seconds.
+ * An encrypted copy is held in memory, about three times over, while its tag is checked, so it is limited to a quarter
+ * of the heap a copy reserves.
  */
 internal val DESKTOP_COPY_CAPACITY = CopyCapacity(
-    limits = CopyLimits(totalBytes = 256L * 1024 * 1024, recordBytes = 64 * 1024, snapshot = SnapshotLimits(rows = 1_000_000, textBytes = 256L * 1024 * 1024)),
+    limits = CopyLimits(
+        totalBytes = 256L * 1024 * 1024,
+        recordBytes = 64 * 1024,
+        snapshot = SnapshotLimits(rows = 1_000_000, textBytes = 256L * 1024 * 1024),
+        encryptedBytes = 64L * 1024 * 1024,
+    ),
     heapBytes = 256L * 1024 * 1024,
     recoveryBytes = 512L * 1024 * 1024,
     maxFiles = 100,

@@ -115,6 +115,38 @@ class DesktopScheduleTest {
     }
 
     @Test
+    fun anEncryptedCopyMadeNowMayFillItsLimitWithoutRoomForTheRunAScheduledCopyHolds() = libraryTest { path ->
+        val root = Path.of("$path-limits")
+        fun copies(folder: Path) = Files.list(folder).use { it.toList() }
+        withLibrary(path) { db ->
+            db.write { it.imports.restoreFresh(ImportFixture.attempt(), ImportFixture.restore(), ImportFixture.at) }
+            val plainFolder = Files.createDirectories(root.resolve("plain"))
+            val plain = DesktopSchedule(root.resolve("plain-state"), plainFolder, ResourceBudget(1024), capacity, { 0L })
+            plain.confirm(DailyOptions(2), 0, true)
+            assertEquals(CopyResult.Saved, plain.backUpNow(db))
+            val made = copies(plainFolder).single()
+            assertEquals(CopyResult.Saved, plain.onForeground(db))
+            val manualBytes = Files.size(made)
+            val scheduledBytes = Files.size(copies(plainFolder).single { it != made })
+            assertEquals(24, scheduledBytes - manualBytes)
+            plain.close()
+            val key = RecoverySecret.generate()
+            for ((limit, expected) in listOf(manualBytes to CopyResult.Saved, manualBytes - 1 to CopyResult.TooLarge)) {
+                for (scheduled in listOf(false, true)) {
+                    val bytes = if (scheduled) limit + scheduledBytes - manualBytes else limit
+                    val folder = Files.createDirectories(root.resolve("$scheduled-$bytes"))
+                    val limited = CopyCapacity(limits.copy(encryptedBytes = bytes), 1024, 200_000, 10)
+                    val schedule = DesktopSchedule(root.resolve("$scheduled-$bytes-state"), folder, ResourceBudget(1024), limited, { 0L }, { key })
+                    schedule.confirm(DailyOptions(2, encrypted = true), 0, true)
+                    assertEquals(expected, if (scheduled) schedule.onForeground(db) else schedule.backUpNow(db), "scheduled=$scheduled limit=$bytes")
+                    assertEquals(if (expected == CopyResult.Saved) 1 else 0, copies(folder).size)
+                    schedule.close()
+                }
+            }
+        }
+    }
+
+    @Test
     fun aCopyThatFailsAfterTheScheduleStopsBeingItsToMakeReportsNothing() = libraryTest { path ->
         val state = Path.of("$path-state")
         val folder = Files.createDirectory(state.resolveSibling("copies"))

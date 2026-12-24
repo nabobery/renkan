@@ -26,6 +26,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -81,8 +82,9 @@ internal fun ScheduledBackupsScreen(backups: ScheduledBackups, onBack: () -> Uni
         ) {
             Explanation(
                 "While Renkan is open, it saves a copy of your library to a folder once a day and checks it. A copy holds your " +
-                    "titles, chapters and reading, but no chapter files. Copies aren't encrypted.",
+                    "titles, chapters and reading, but no chapter files. Copies are encrypted only when you choose it.",
             )
+            state.recoverySecret?.let { RecoverySecretShown(it, backups::secretSaved) }
             state.problem?.let { problem ->
                 Text(
                     problem.text(),
@@ -120,9 +122,10 @@ private fun Running(state: ScheduleState, schedule: DailySchedule, backups: Sche
     Line(schedule.kept?.let { "Keeps the newest $it copies." } ?: "The number of copies to keep can't be read, so no copy is deleted.")
     Line(if (schedule.notes) "Includes notes." else "Leaves out notes.")
     Line(if (schedule.searches) "Includes saved searches." else "Leaves out saved searches.")
+    Line(if (schedule.encrypted) "Copies are encrypted." else "Copies aren't encrypted.")
     Line(schedule.lastSuccess?.let { "Last saved ${it.text}." } ?: "No copy has been saved yet.")
     Text(
-        schedule.latest.text(),
+        schedule.latest.text(schedule.encrypted),
         Modifier.repositoryContent().testTag(LATEST_COPY_TAG).semantics { liveRegion = LiveRegionMode.Polite },
         style = MaterialTheme.typography.bodyMedium,
     )
@@ -178,15 +181,21 @@ private fun Setup(state: ScheduleState, backups: ScheduledBackups) {
     var notes by rememberSaveable { mutableStateOf(false) }
     var searches by rememberSaveable { mutableStateOf(false) }
     var acknowledged by rememberSaveable { mutableStateOf(false) }
+    var chosenEncryption by rememberSaveable { mutableStateOf(false) }
+    val encrypted = chosenEncryption && state.encryptionAvailable
     val count = kept.toIntOrNull()?.takeIf { it in FEWEST_KEPT_COPIES..MOST_KEPT_COPIES }
     KeptField(kept) { kept = it }
     Choice("Include notes", notes) { notes = it }
     Choice("Include saved searches", searches) { searches = it }
-    Text(UNENCRYPTED_COPY_WARNING, Modifier.repositoryContent(), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
-    Choice("I understand", acknowledged) { acknowledged = it }
+    EncryptionChoice(state.encryptionAvailable, encrypted) { chosenEncryption = it }
+    if (!encrypted) {
+        Text(UNENCRYPTED_COPY_WARNING, Modifier.repositoryContent(), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+        Choice("I understand", acknowledged) { acknowledged = it }
+    }
+    val ready = encrypted || acknowledged
     Button(
-        onClick = { if (count != null && acknowledged) backups.turnOn(count, notes, searches, acknowledged) },
-        enabled = state.folder != null && count != null && acknowledged && !state.working,
+        onClick = { if (count != null && ready) backups.turnOn(count, notes, searches, acknowledged && !encrypted, encrypted) },
+        enabled = state.folder != null && count != null && ready && !state.working,
         modifier = Modifier.repositoryContent(),
     ) { Text("Back up daily") }
 }
@@ -222,6 +231,7 @@ internal fun Choice(label: String, checked: Boolean, enabled: Boolean = true, on
 private fun Recovery(recovery: RecoveryState, backups: ScheduledBackups) {
     Heading("Recover a library")
     Explanation("Renkan checks every copy in the folder you choose and recovers only into an empty library. It never merges a copy into a library.")
+    var typedSecret by remember(recovery is RecoveryState.Found || recovery == RecoveryState.Checking) { mutableStateOf("") }
     val status = when (recovery) {
         RecoveryState.Idle -> null
         RecoveryState.Checking -> "Checking the copies…"
@@ -264,10 +274,11 @@ private fun Recovery(recovery: RecoveryState, backups: ScheduledBackups) {
             Line(unusableText(recovery.unusable))
             Line("Files that can't be used may include copies newer than the ones offered.")
         }
+        UnlockCopies(recovery, typedSecret, { typedSecret = it }, backups::unlockCopies)
     }
     val busy = recovery == RecoveryState.Checking || recovery is RecoveryState.Recovering
     FlowRow(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(onClick = backups::findCopies, enabled = !busy) { Text("Choose a folder to recover from") }
+        OutlinedButton(onClick = { typedSecret = ""; backups.findCopies() }, enabled = !busy) { Text("Choose a folder to recover from") }
         if (recovery != RecoveryState.Idle && !busy) TextButton(onClick = backups::dismissRecovery) { Text("Dismiss") }
     }
 }
@@ -293,14 +304,23 @@ private fun unusableText(unusable: Map<CopyFileProblem, Int>): String {
     return "${if (total == 1) "1 file" else "$total files"} in this folder can't be used: ${parts.joinToString(", ")}."
 }
 
-internal fun CopyOutcome.text() = when (this) {
+/** How the latest copy ended, for a schedule whose copies are [encrypted] or not. */
+internal fun CopyOutcome.text(encrypted: Boolean = false) = when (this) {
     CopyOutcome.None -> "No copy has been made in this folder yet."
     CopyOutcome.Saved -> "The latest copy was saved and checked."
     CopyOutcome.CleanupIncomplete -> "Some files from an earlier attempt or older copies could not be removed yet. Renkan checks them again next time."
     CopyOutcome.Interrupted -> "The app stopped during the latest copy. Earlier copies were left alone."
-    CopyOutcome.KeyUnavailable -> "The latest copy needs a key this device doesn't have."
+    CopyOutcome.KeyUnavailable ->
+        "The latest copy wasn't made because this schedule's recovery secret can't be read from the device's secret store. " +
+            "No unencrypted copy was written. Unlock or allow the secret store, then choose Back up now. If the secret is " +
+            "gone, turn the schedule off and set it up again. Earlier copies still open with the recovery secret shown at setup."
     CopyOutcome.CapacityUnavailable -> "The latest copy waits until other work ends and free space can be checked."
-    CopyOutcome.TooLarge -> "The library is larger than a copy can hold on this device."
+    CopyOutcome.TooLarge -> if (encrypted) {
+        "The library is larger than an encrypted copy can hold on this device, which is 64 MiB of copy data. " +
+            "A schedule set up again without encryption can hold up to 256 MiB."
+    } else {
+        "The library is larger than a copy can hold on this device."
+    }
     CopyOutcome.Full -> "The latest copy failed because the folder's disk is too full."
     CopyOutcome.LostAccess -> "The latest copy failed because Renkan can no longer use the folder. Choose another one with Change folder."
     CopyOutcome.Invalid -> "The latest copy didn't read back as written, so it doesn't count."
@@ -316,6 +336,7 @@ private fun ScheduleProblem.text() = when (this) {
     ScheduleProblem.CopyUnfinished -> "A copy is still being checked. Try again later."
     ScheduleProblem.SameFolder -> "That is already the schedule's folder."
     ScheduleProblem.ChangedElsewhere -> "Another Renkan window changed the schedule first. It is shown as it is now."
+    ScheduleProblem.SecretStoreFailed -> "The device's secret store couldn't keep the recovery secret, so the schedule wasn't set up or moved."
 }
 
 internal fun RecoveryProblem.text() = when (this) {
@@ -325,7 +346,7 @@ internal fun RecoveryProblem.text() = when (this) {
     RecoveryProblem.NotEnoughSpace -> "The disk that holds the library is too full, or its free space can't be checked."
     RecoveryProblem.Damaged -> "The copy changed or broke after it was checked. Choose the folder again."
     RecoveryProblem.Unsupported -> "A newer version of Renkan made the copy."
-    RecoveryProblem.Locked -> "The copy is encrypted, and this device can't open it."
+    RecoveryProblem.Locked -> "The copy is encrypted, and the recovery secret doesn't open it."
     RecoveryProblem.LostAccess -> "Renkan can't read the folder."
     RecoveryProblem.TooManyFiles -> "The folder holds more copies than Renkan checks at once. Move some elsewhere and try again."
     RecoveryProblem.Failed -> "The copy could not be recovered."

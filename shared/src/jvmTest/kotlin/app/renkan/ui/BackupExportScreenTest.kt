@@ -52,7 +52,9 @@ class BackupExportScreenTest {
         override val state = MutableStateFlow(ScheduleState(loaded = true))
         override val rowLimit = 50_000
         override fun chooseFolder() = Unit
-        override fun turnOn(kept: Int, notes: Boolean, searches: Boolean, acknowledged: Boolean) = Unit
+        override fun turnOn(kept: Int, notes: Boolean, searches: Boolean, acknowledged: Boolean, encrypted: Boolean) = Unit
+        override fun secretSaved() = Unit
+        override fun unlockCopies(secret: String) = Unit
         override fun keep(kept: Int) = Unit
         override fun turnOff() = Unit
         override fun pause() = Unit

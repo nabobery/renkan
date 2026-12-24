@@ -6,6 +6,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
+import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
@@ -21,6 +22,7 @@ import app.renkan.backup.DailySchedule
 import app.renkan.backup.FoundCopy
 import app.renkan.backup.Moment
 import app.renkan.backup.RecoveryProblem
+import app.renkan.backup.RecoverySecretText
 import app.renkan.backup.RecoveryState
 import app.renkan.backup.ScheduleCopies
 import app.renkan.backup.ScheduleProblem
@@ -39,9 +41,11 @@ class ScheduledBackupsScreenTest {
         override val rowLimit = 50_000
         val calls = mutableListOf<String>()
         override fun chooseFolder() { calls += "chooseFolder" }
-        override fun turnOn(kept: Int, notes: Boolean, searches: Boolean, acknowledged: Boolean) {
-            calls += "turnOn $kept $notes $searches $acknowledged"
+        override fun turnOn(kept: Int, notes: Boolean, searches: Boolean, acknowledged: Boolean, encrypted: Boolean) {
+            calls += "turnOn $kept $notes $searches $acknowledged" + if (encrypted) " encrypted" else ""
         }
+        override fun secretSaved() { calls += "secretSaved" }
+        override fun unlockCopies(secret: String) { calls += "unlock $secret" }
         override fun keep(kept: Int) { calls += "keep $kept" }
         override fun turnOff() { calls += "turnOff" }
         override fun pause() { calls += "pause" }
@@ -116,7 +120,7 @@ class ScheduledBackupsScreenTest {
             schedule.state.value = schedule.state.value.copy(schedule = running.copy(latest = outcome))
             waitForIdle()
             val shown = onNodeWithTag(LATEST_COPY_TAG).fetchSemanticsNode().config[SemanticsProperties.Text].joinToString()
-            assertEquals(outcome.text(), shown)
+            assertEquals(outcome.text(running.encrypted), shown)
             assertFalse(folder in shown || "/" in shown || "backups" in shown, shown)
         }
         assertFalse("saved" in CopyOutcome.CleanupIncomplete.text().lowercase(), "A failed attempt can end with cleanup left to do.")
@@ -155,6 +159,129 @@ class ScheduledBackupsScreenTest {
         val shown = onNodeWithTag(RECOVERY_STATUS_TAG).fetchSemanticsNode().config[SemanticsProperties.Text].joinToString()
         assertEquals("The library isn't empty. Renkan recovers only into an empty library and never merges a copy.", shown)
         onNodeWithText("Recover the copy from Monday").assertDoesNotExist()
+    }
+
+    @Test
+    fun aCopyTooLargeToEncryptSaysEncryptedCopiesHoldLessAndAMissingSecretSaysWhatToDo() = runComposeUiTest {
+        val schedule = FakeSchedule(ScheduleState(loaded = true, folder = folder, schedule = running.copy(latest = CopyOutcome.TooLarge)))
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
+        fun shown() = onNodeWithTag(LATEST_COPY_TAG).fetchSemanticsNode().config[SemanticsProperties.Text].joinToString()
+        assertEquals("The library is larger than a copy can hold on this device.", shown())
+        schedule.state.value = schedule.state.value.copy(schedule = running.copy(latest = CopyOutcome.TooLarge, encrypted = true))
+        waitForIdle()
+        assertEquals(
+            "The library is larger than an encrypted copy can hold on this device, which is 64 MiB of copy data. " +
+                "A schedule set up again without encryption can hold up to 256 MiB.",
+            shown(),
+        )
+        schedule.state.value = schedule.state.value.copy(schedule = running.copy(latest = CopyOutcome.KeyUnavailable, encrypted = true))
+        waitForIdle()
+        assertEquals(
+            "The latest copy wasn't made because this schedule's recovery secret can't be read from the device's secret store. " +
+                "No unencrypted copy was written. Unlock or allow the secret store, then choose Back up now. If the secret is " +
+                "gone, turn the schedule off and set it up again. Earlier copies still open with the recovery secret shown at setup.",
+            shown(),
+        )
+    }
+
+    @Test
+    fun theEncryptionChoiceSaysEncryptedCopiesHoldLess() = runComposeUiTest {
+        val schedule = FakeSchedule(ScheduleState(loaded = true, folder = folder, encryptionAvailable = true))
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
+        val limit = "Encrypted copies hold up to 64 MiB of copy data, and copies without encryption up to 256 MiB."
+        onNodeWithText(limit).performScrollTo().assertExists()
+        onNodeWithText("Encrypt copies").performScrollTo().performClick()
+        onNodeWithText(limit).performScrollTo().assertExists()
+    }
+
+    @Test
+    fun encryptionStartsOffAndChoosingItReplacesTheWarning() = runComposeUiTest {
+        val schedule = FakeSchedule(ScheduleState(loaded = true, folder = folder, encryptionAvailable = true))
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
+        onNodeWithText(UNENCRYPTED_COPY_WARNING).performScrollTo().assertExists()
+        val turnOn = onNodeWithText("Back up daily")
+        turnOn.performScrollTo().assertIsNotEnabled()
+        onNodeWithText("Encrypt copies").performScrollTo().assertIsOff().performClick()
+        onNodeWithText(ENCRYPTED_COPY_NOTE).performScrollTo().assertExists()
+        onNodeWithText(UNENCRYPTED_COPY_WARNING).assertDoesNotExist()
+        onNodeWithText("I understand").assertDoesNotExist()
+        turnOn.performScrollTo().assertIsEnabled().performClick()
+        assertEquals(listOf("turnOn 7 false false false encrypted"), schedule.calls)
+    }
+
+    @Test
+    fun withoutASecretStoreTheScreenSaysSoAndKeepsTheWarning() = runComposeUiTest {
+        val schedule = FakeSchedule(ScheduleState(loaded = true, folder = folder, encryptionAvailable = false))
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
+        onNodeWithText(NO_SECRET_STORE).performScrollTo().assertExists()
+        onNodeWithText("Encrypt copies").assertDoesNotExist()
+        onNodeWithText(UNENCRYPTED_COPY_WARNING).performScrollTo().assertExists()
+        onNodeWithText("I understand").performScrollTo().performClick()
+        onNodeWithText("Back up daily").performScrollTo().performClick()
+        assertEquals(listOf("turnOn 7 false false true"), schedule.calls)
+    }
+
+    @Test
+    fun theRecoverySecretIsShownUntilThePersonSavesIt() = runComposeUiTest {
+        val secret = RecoverySecretText("secret-text-for-the-screen")
+        val schedule = FakeSchedule(ScheduleState(loaded = true, folder = folder, scheduled = true, schedule = running.copy(encrypted = true), recoverySecret = secret))
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
+        onNodeWithText("Save your recovery secret").assertExists()
+        assertEquals(secret.text, onNodeWithTag(RECOVERY_SECRET_TAG).fetchSemanticsNode().config[SemanticsProperties.Text].joinToString())
+        onNodeWithText("Renkan can't show it again", substring = true).assertExists()
+        onNodeWithText("Copies are encrypted.").performScrollTo().assertExists()
+        onNodeWithText("I've saved it").performScrollTo().performClick()
+        assertEquals(listOf("secretSaved"), schedule.calls)
+        schedule.state.value = schedule.state.value.copy(recoverySecret = null)
+        waitForIdle()
+        onNodeWithTag(RECOVERY_SECRET_TAG).assertDoesNotExist()
+        assertFalse(secret.text in secret.toString())
+    }
+
+    @Test
+    fun encryptedCopiesAskForTheRecoverySecretAndSayWhenItIsWrong() = runComposeUiTest {
+        val locked = RecoveryState.Found(emptyList(), mapOf(CopyFileProblem.Locked to 2))
+        val schedule = FakeSchedule(ScheduleState(loaded = true, recovery = locked))
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
+        onNodeWithText("This folder has no intact copy.").performScrollTo().assertExists()
+        onNodeWithText("2 files in this folder can't be used: 2 encrypted.").performScrollTo().assertExists()
+        val open = onNodeWithText("Open encrypted copies")
+        open.performScrollTo().assertIsNotEnabled()
+        onNodeWithText("Recovery secret", substring = true).performScrollTo().performTextReplacement("typed")
+        open.performScrollTo().assertIsEnabled().performClick()
+        assertEquals(listOf("unlock typed"), schedule.calls)
+        onNodeWithText("That recovery secret doesn't open", substring = true).assertDoesNotExist()
+        schedule.state.value = ScheduleState(loaded = true, recovery = RecoveryState.Checking)
+        waitForIdle()
+        schedule.state.value = ScheduleState(loaded = true, recovery = locked.copy(wrongSecret = true))
+        waitForIdle()
+        onNodeWithText("That recovery secret doesn't open the encrypted copies in this folder. Check it and try again.").performScrollTo().assertExists()
+        open.performScrollTo().assertIsEnabled().performClick()
+        assertEquals(listOf("unlock typed", "unlock typed"), schedule.calls)
+        schedule.state.value = ScheduleState(loaded = true, recovery = RecoveryState.Found(emptyList(), mapOf(CopyFileProblem.Damaged to 1)))
+        waitForIdle()
+        onNodeWithText("Open encrypted copies").assertDoesNotExist()
+    }
+
+    @Test
+    fun aTypedSecretIsClearedForAnotherFolderOrARefusal() = runComposeUiTest {
+        val locked = RecoveryState.Found(emptyList(), mapOf(CopyFileProblem.Locked to 1))
+        val schedule = FakeSchedule(ScheduleState(loaded = true, recovery = locked))
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
+        val open = onNodeWithText("Open encrypted copies")
+        onNodeWithText("Recovery secret", substring = true).performScrollTo().performTextReplacement("typed")
+        onNodeWithText("Choose a folder to recover from").performScrollTo().performClick()
+        schedule.state.value = ScheduleState(loaded = true, recovery = RecoveryState.Checking)
+        waitForIdle()
+        schedule.state.value = ScheduleState(loaded = true, recovery = locked)
+        waitForIdle()
+        open.performScrollTo().assertIsNotEnabled()
+        onNodeWithText("Recovery secret", substring = true).performScrollTo().performTextReplacement("typed")
+        schedule.state.value = ScheduleState(loaded = true, recovery = RecoveryState.Refused(RecoveryProblem.Failed))
+        waitForIdle()
+        schedule.state.value = ScheduleState(loaded = true, recovery = locked)
+        waitForIdle()
+        open.performScrollTo().assertIsNotEnabled()
     }
 
     @Test

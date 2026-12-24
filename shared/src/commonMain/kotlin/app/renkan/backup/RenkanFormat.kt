@@ -9,10 +9,17 @@ import kotlin.uuid.Uuid
 internal data class ScheduledRun(val schedule: Uuid, val number: Long)
 internal data class CopyHeader(val id: Uuid, val createdAtMillis: Long, val run: ScheduledRun? = null)
 internal data class RenkanCopy(val header: CopyHeader, val rows: List<BackupRow>)
-internal data class CopyLimits(val totalBytes: Long, val recordBytes: Int, val snapshot: SnapshotLimits) {
+/**
+ * [encryptedBytes], when set, limits the plain bytes of an encrypted copy below [totalBytes], because an encrypted copy
+ * is held in memory while its tag is checked.
+ */
+internal data class CopyLimits(val totalBytes: Long, val recordBytes: Int, val snapshot: SnapshotLimits, val encryptedBytes: Long? = null) {
     init {
-        require(totalBytes >= 0 && recordBytes >= 0)
+        require(totalBytes >= 0 && recordBytes >= 0 && (encryptedBytes == null || encryptedBytes >= 0))
     }
+
+    /** The most plain bytes an encrypted copy may hold. */
+    val encryptedTotal get() = minOf(totalBytes, encryptedBytes ?: totalBytes)
 }
 
 internal class InvalidCopy : Exception()
@@ -29,8 +36,8 @@ private const val END_BYTES = 29 * 4 + 8 + 32
 /** The bytes before a copy's first record: its header, and the run when the copy is scheduled. */
 internal fun copyHeaderBytes(scheduled: Boolean) = HEADER_BYTES + if (scheduled) RUN_BYTES else 0
 
-/** The length of a scheduled copy of [records], from its header through its end. */
-internal fun copyBytes(records: CopyRecords) = copyHeaderBytes(scheduled = true) + records.bytes + FRAME_BYTES + END_BYTES
+/** The length of a copy of [records], from its header through its end, with a run in the header when [scheduled]. */
+internal fun copyBytes(records: CopyRecords, scheduled: Boolean = true) = copyHeaderBytes(scheduled) + records.bytes + FRAME_BYTES + END_BYTES
 
 /** The records of a snapshot, encoded and checked, in the order a copy holds them between its header and its end. */
 internal interface CopyRecords {

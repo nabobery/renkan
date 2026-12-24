@@ -11,7 +11,12 @@ import app.renkan.backup.DESKTOP_COPY_CAPACITY
 import app.renkan.backup.DailyOptions
 import app.renkan.backup.DesktopRestores
 import app.renkan.backup.DesktopSchedule
+import app.renkan.backup.RecoverySecret
 import app.renkan.backup.StagedSnapshot
+import app.renkan.backup.forget
+import app.renkan.backup.keep
+import app.renkan.backup.loadOrNull
+import app.renkan.backup.platformSecretStore
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
@@ -62,6 +67,7 @@ class NativeCopyCapacityTest {
         val java = Path.of(System.getProperty("java.home"), "bin", "java")
         val runs = System.getProperty("renkan.capacityRuns", "1").toInt()
         val heap = System.getProperty("renkan.capacityHeaps", "1g")
+        val encrypted = System.getProperty("renkan.capacityEncrypted", "false").toBooleanStrict()
         require(runs > 0 && heap.matches(Regex("[0-9]+[mg]")))
         for (shape in request.removePrefix("native:").split(',')) repeat(runs) { run ->
             val (chapters, pages, revisions) = shape.split('x').map(String::toInt).also { require(it.size == 3) }
@@ -69,7 +75,7 @@ class NativeCopyCapacityTest {
             val log = Files.createTempFile(out, "copy-$shape-$heap-$run-", ".log")
             val child = ProcessBuilder(
                 java.toString(), "-Xmx$heap", "-cp", System.getProperty("java.class.path"), NativeCopyTrial::class.java.name,
-                chapters.toString(), pages.toString(), revisions.toString(),
+                chapters.toString(), pages.toString(), revisions.toString(), encrypted.toString(),
             ).redirectErrorStream(true).redirectOutput(log.toFile()).start()
             try {
                 check(child.waitFor(30, TimeUnit.MINUTES)) { "Trial timed out. See $log" }
@@ -85,6 +91,8 @@ class NativeCopyCapacityTest {
  * Copies a library of local chapters with pages on a schedule while a chapter is open, into a folder that already holds
  * the schedule's two previous copies, then recovers the newest copy into an empty library. The copy uses the desktop's
  * limits for one row and the desktop app's heap budget for backups, with room for libraries beyond its other limits.
+ * When asked to encrypt, the recovery secret goes through this system's secret store under a name of the trial's own,
+ * which is removed however the trial ends.
  */
 internal object NativeCopyTrial {
     private const val MIB = 1024L * 1024
@@ -95,7 +103,8 @@ internal object NativeCopyTrial {
 
     @JvmStatic
     fun main(args: Array<String>) = libraryTest { path ->
-        val (chapters, pages, revisions) = args.map(String::toInt)
+        val (chapters, pages, revisions) = args.take(3).map(String::toInt)
+        val encrypted = args.getOrNull(3).toBoolean()
         val shape = PageHeavyLibrary(chapters, pages, revisions, textLength = 200)
         withLibrary(path) { }
         val filling = System.nanoTime()
@@ -127,6 +136,8 @@ internal object NativeCopyTrial {
         val times = linkedMapOf<String, Long>()
         val endHeap = linkedMapOf<String, Long>()
         val liveHeap = linkedMapOf<String, Long>()
+        val store = platformSecretStore(root.resolve("data"))
+        val trialSecret = "renkan-trial-${kotlin.uuid.Uuid.random()}"
         suspend fun <T> measure(phase: String, block: suspend () -> T): T {
             sampler.at(phase)
             val start = System.nanoTime()
@@ -164,8 +175,9 @@ internal object NativeCopyTrial {
             val capacity = CopyCapacity(trial, DESKTOP_COPY_CAPACITY.heapBytes, DESKTOP_COPY_CAPACITY.recoveryBytes, DESKTOP_COPY_CAPACITY.maxFiles)
             val memory = restores.memory
             var now = 0L
-            val schedule = DesktopSchedule(root.resolve("state"), folder, memory, capacity, { now })
-            val id = schedule.confirm(DailyOptions(2), 0, acknowledged = true)
+            if (encrypted) check(store.keep(trialSecret, RecoverySecret.generate())) { "This system's secret store can't keep the trial's secret" }
+            val schedule = DesktopSchedule(root.resolve("state"), folder, memory, capacity, { now }, secret = { store.loadOrNull(trialSecret) })
+            val id = schedule.confirm(DailyOptions(2, encrypted = encrypted), 0, acknowledged = true)
             for (earlier in 0 until 2) {
                 now = earlier * DAY
                 check(schedule.onForeground(db) == CopyResult.Saved)
@@ -174,7 +186,7 @@ internal object NativeCopyTrial {
             val recovered = destination.openDatabase()
             rawExecute(target.toString(), "CREATE TRIGGER rollback_copy BEFORE INSERT ON recovery_receipt BEGIN SELECT RAISE(ABORT, 'stop'); END")
             live("initial")
-            println("chapters=$chapters pages=$pages revisions=$revisions heap=${Runtime.getRuntime().maxMemory()} available=$available initial=${liveHeap["initial"]}")
+            println("chapters=$chapters pages=$pages revisions=$revisions encrypted=$encrypted heap=${Runtime.getRuntime().maxMemory()} available=$available initial=${liveHeap["initial"]}")
             sampler.start()
             var read = 0
             measure("readOnly") { db.backupSnapshot(capacity.limits.snapshot, BackupSelection()) { read++ } }
@@ -214,6 +226,7 @@ internal object NativeCopyTrial {
             println("endHeap=$endHeap liveHeap=$liveHeap databaseBytes=${Files.size(target)}")
             println("verified=true")
         } finally {
+            if (encrypted) store.forget(trialSecret)
             sampler.stop()
             println("peaks=${sampler.peaks()} disk=${sampler.disk()}")
             restores.end()

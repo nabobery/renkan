@@ -74,7 +74,7 @@ internal class RenkanFiles(private val limits: CopyLimits) {
 
     /**
      * Reads a copy, giving each checked row to [visit] as [RenkanFormat.read] does. A plain copy streams. An encrypted
-     * copy is held in memory until its tag is checked, so it stays within [CopyLimits.totalBytes].
+     * copy is held in memory until its tag is checked, so it stays within [CopyLimits.encryptedTotal].
      */
     fun read(input: InputStream, secret: RecoverySecret?, active: () -> Unit = {}, visit: (BackupRow) -> Unit): CopyHeader {
         val source = PushbackInputStream(input, encryptedMagic.size)
@@ -106,7 +106,7 @@ internal class RenkanFiles(private val limits: CopyLimits) {
     private fun InputStream.ciphertext(): ByteArray {
         val bytes = ByteArrayOutputStream()
         val block = ByteArray(8192)
-        val max = minOf(limits.totalBytes, Int.MAX_VALUE.toLong() - TAG_BYTES) + TAG_BYTES
+        val max = minOf(limits.encryptedTotal, Int.MAX_VALUE.toLong() - TAG_BYTES) + TAG_BYTES
         while (true) {
             val n = read(block, 0, minOf(block.size.toLong(), max - bytes.size() + 1).toInt())
             if (n == -1) break
