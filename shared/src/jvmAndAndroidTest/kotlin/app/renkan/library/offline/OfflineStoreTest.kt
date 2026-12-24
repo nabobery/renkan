@@ -23,6 +23,7 @@ import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -357,6 +358,39 @@ class OfflineStoreTest {
     }
 
     @Test
+    fun aSinkIsKeptOnceAndIsNotBegunOnceClosed(): Unit = runBlocking {
+        val copy = rows.add()
+        open().use { store ->
+            store.lease(copy).use { lease ->
+                store.sink(lease, rows.page(0)).use { sink ->
+                    sink.begin(bytes[0].size.toLong())
+                    sink.write(bytes[0], 0, bytes[0].size)
+                    val recording = CompletableDeferred<Unit>()
+                    val recorded = CompletableDeferred<Unit>()
+                    rows.beforeKeep = {
+                        recording.complete(Unit)
+                        recorded.await()
+                    }
+                    val first = async { store.keep(lease, sink) }
+                    recording.await()
+                    assertFailsWith<IllegalStateException> { store.keep(lease, sink) }
+                    assertEquals(listOf("0"), names(copy))
+                    recorded.complete(Unit)
+                    assertEquals(OfflineCopyState.Partial, first.await())
+                    assertFailsWith<IllegalStateException> { store.keep(lease, sink) }
+                }
+                rows.beforeKeep = {}
+                val closed = store.sink(lease, rows.page(1))
+                closed.close()
+                assertFailsWith<IllegalStateException> { closed.begin(bytes[1].size.toLong()) }
+                store.sink(lease, rows.page(1)).close()
+            }
+        }
+        assertEquals(listOf("0"), names(copy))
+        assertEquals(listOf(0), rows.pagesOf(copy))
+    }
+
+    @Test
     fun aMarkForDeletionThatWasNotStoredLeavesTheCopyInUse(): Unit = runBlocking {
         val copy = rows.add()
         open().use { store ->
@@ -377,13 +411,17 @@ class OfflineStoreTest {
         val copy = rows.add(OfflineCopyState.Partial, 0)
         Files.createDirectories(folder(copy))
         folder(copy).resolve("0").writeBytes(bytes[0])
-        files.unreadable.add(folder(copy).resolve("0"))
+        val page = folder(copy).toRealPath().resolve("0")
 
+        files.unreadable.add(page)
+        assertFailsWith<IOException> { open() }
+        files.unreadable.clear()
+        files.unreadableAfter[page] = 1
         assertFailsWith<IOException> { open() }
 
         assertEquals(listOf("0"), names(copy))
         assertEquals(listOf(0), rows.pagesOf(copy))
-        files.unreadable.clear()
+        files.unreadableAfter.clear()
         open().close()
         assertEquals(listOf(0), rows.pagesOf(copy))
     }

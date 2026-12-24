@@ -103,14 +103,16 @@ class OfflineStore private constructor(
 
     /**
      * Moves the page of [sink] into place and records it for the leased copy, and returns the copy's state. When the
-     * record is refused, fails or is cancelled, the moved file is deleted unless a row names it.
+     * record is refused, fails or is cancelled, the moved file is deleted unless a row names it. Each sink is kept once.
      *
+     * @throws IllegalStateException when [sink] was kept already or is closed.
      * @throws OfflineStorageException when the page could not be kept.
      * @throws OfflineCopyStaleException when the library refused the page.
      */
     suspend fun keep(lease: OfflineLease, sink: PartialFileSink): OfflineCopyState {
         requireOwn(lease)
         require(sink.store === this && sink.copy == lease.copy) { "The page is not one of this lease's." }
+        sink.claim()
         try {
             val byteCount = withContext(Dispatchers.IO) { sink.finish() }
             return rows.keepPage(lease.copy, sink.page, byteCount, clock())

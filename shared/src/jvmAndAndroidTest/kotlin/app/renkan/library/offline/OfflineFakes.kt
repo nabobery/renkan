@@ -26,6 +26,7 @@ internal class FakeOfflineRows(private val pages: List<ByteArray>) : OfflineRows
     val calls = mutableListOf<String>()
     var refuseKeep: Throwable? = null
     var beforeForget: (Collection<OfflineCopyId>) -> Unit = {}
+    var beforeKeep: suspend () -> Unit = {}
 
     /** Makes the next mark for deletion fail, before or after it is stored. */
     var failMark: Commit? = null
@@ -73,6 +74,7 @@ internal class FakeOfflineRows(private val pages: List<ByteArray>) : OfflineRows
     }
 
     override suspend fun keepPage(copy: OfflineCopyId, page: PageToKeep, byteCount: Long, at: Instant): OfflineCopyState {
+        beforeKeep()
         calls += "keep ${page.pageId.value}"
         refuseKeep?.let { throw it }
         if (cancelKeep == Commit.Before) throw CancellationException("cancelled before the record")
@@ -123,6 +125,9 @@ internal class FaultyFiles : OfflineFiles {
     var afterMove: () -> Unit = {}
     val unreadable = mutableSetOf<Path>()
 
+    /** Paths that can be inspected this many times before inspecting them fails. */
+    val unreadableAfter = HashMap<Path, Int>()
+
     override fun create(path: Path): PartialFile {
         val real = OfflineFiles.System.create(path)
         return object : PartialFile {
@@ -161,6 +166,10 @@ internal class FaultyFiles : OfflineFiles {
 
     override fun attributes(path: Path): BasicFileAttributes? {
         if (path in unreadable) throw IOException("The device could not tell what the file is.")
+        unreadableAfter[path]?.let { left ->
+            if (left == 0) throw IOException("The device could not tell what the file is.")
+            unreadableAfter[path] = left - 1
+        }
         return OfflineFiles.System.attributes(path)
     }
 }

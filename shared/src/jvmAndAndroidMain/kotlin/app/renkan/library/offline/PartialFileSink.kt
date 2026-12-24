@@ -42,10 +42,11 @@ class PartialFileSink internal constructor(
     private var count = 0L
     internal var moved = false
         private set
+    private var claimed = false
     private var closed = false
 
     override fun begin(declaredBytes: Long?) {
-        check(file == null && !moved && count == 0L) { "The page was begun already." }
+        check(!closed && !claimed && file == null && count == 0L) { "The page was begun already or its sink is closed." }
         declared = declaredBytes
         requireRoom(declaredBytes ?: 0)
         file = storing { files.create(partial) }
@@ -56,6 +57,12 @@ class PartialFileSink internal constructor(
         if (declared == null) requireRoom(length.toLong())
         storing { output.write(bytes, offset, length) }
         count += length
+    }
+
+    /** Lets one [OfflineStore.keep] finish the page. A second one, or one after closing, fails before touching files. */
+    internal fun claim() = synchronized(this) {
+        check(!closed && !claimed) { "The page was kept already or its sink is closed." }
+        claimed = true
     }
 
     /** Puts the page in place and returns its size. Leaves nothing behind when it throws, once the sink is closed. */
@@ -78,8 +85,10 @@ class PartialFileSink internal constructor(
 
     /** Deletes what was written unless it was moved into place, and lets the store write the next page. */
     override fun close() {
-        if (closed) return
-        closed = true
+        synchronized(this) {
+            if (closed) return
+            closed = true
+        }
         try {
             file?.close()
         } catch (_: IOException) {
