@@ -32,7 +32,7 @@ internal fun EncryptionChoice(available: Boolean, encrypted: Boolean, onChange: 
     if (!available) {
         Line(NO_SECRET_STORE)
     } else {
-        Choice("Encrypt copies", encrypted, onChange)
+        Choice("Encrypt copies", encrypted, onChange = onChange)
         if (encrypted) Explanation(ENCRYPTED_COPY_NOTE)
     }
 }

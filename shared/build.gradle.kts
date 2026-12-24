@@ -150,7 +150,7 @@ if (backupReplay.isNotEmpty()) {
 providers.gradleProperty("renkan.capacity").orNull?.let { capacity ->
     tasks.withType<Test>().configureEach {
         systemProperty("renkan.capacity", capacity)
-        listOf("renkan.capacityRuns", "renkan.capacityHeaps", "renkan.capacityOut", "renkan.capacityMergeAllowanceMiB")
+        listOf("renkan.capacityRuns", "renkan.capacityHeaps", "renkan.capacityOut", "renkan.capacityMergeAllowanceMiB", "renkan.capacityEncrypted")
             .forEach { property ->
                 providers.gradleProperty(property).orNull?.let { value -> systemProperty(property, value) }
             }

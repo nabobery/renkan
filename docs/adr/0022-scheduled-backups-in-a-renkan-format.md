@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted on desktop. Encrypted desktop copies keep their recovery secret in the system's secret store, as [ADR 0024](./0024-desktop-recovery-secrets.md) describes. Proposed for Android and iOS.
+Accepted on desktop. Encrypted desktop copies keep their recovery secret in the system's secret store, as [ADR 0028](./0028-desktop-recovery-secrets.md) describes. Proposed for Android and iOS.
 
 ## Context
 

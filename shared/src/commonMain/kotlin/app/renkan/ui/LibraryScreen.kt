@@ -90,6 +90,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
+import app.renkan.backup.BackupNotice
 import app.renkan.library.Agreement
 import app.renkan.library.ChapterAvailability
 import app.renkan.library.LibraryActivity
@@ -152,7 +153,8 @@ private sealed interface LibraryDialog {
  *
  * [onRepositories] shows the extension repositories and [onSources] the sources set up with their
  * extensions, on a platform that has them. [onCheckBackup] looks into a backup file, and [onScheduledBackups] shows the
- * daily backup and recovery from one. [onRefresh] asks an edition's source for new chapters.
+ * daily backup and recovery from one. [backupNotice] says under the top bar when the last backup is getting old or
+ * failed. [onRefresh] asks an edition's source for new chapters.
  * An edition says so when its source is one of [sources] and can't be asked now.
  * [onLinkToSource] offers a title from a backup a link to its source, from the title's menu and from
  * Outside the library, on a platform that can ask a source.
@@ -169,6 +171,7 @@ fun LibraryScreen(
     onCheckBackup: (() -> Unit)? = null,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)? = null,
     onScheduledBackups: (() -> Unit)? = null,
+    backupNotice: BackupNotice? = null,
 ) {
     val display = LocalRestoreDisplay.current
     val visibility = display?.visibility
@@ -190,22 +193,25 @@ fun LibraryScreen(
     Scaffold(
         modifier = modifier,
         topBar = {
-            TopAppBar(
-                title = { Text("Library") },
-                actions = {
-                    if (library != null && state.loaded && state.writable && !failedListing) {
-                        if (state.editions.isNotEmpty() || state.categories.isNotEmpty()) {
-                            TextButton(onClick = { dialog = LibraryDialog.ManageCategories }) { Text("Categories") }
+            Column {
+                TopAppBar(
+                    title = { Text("Library") },
+                    actions = {
+                        if (library != null && state.loaded && state.writable && !failedListing) {
+                            if (state.editions.isNotEmpty() || state.categories.isNotEmpty()) {
+                                TextButton(onClick = { dialog = LibraryDialog.ManageCategories }) { Text("Categories") }
+                            }
+                            if (state.removed.isNotEmpty()) {
+                                TextButton(onClick = { dialog = LibraryDialog.Removed }) { Text("Removed (${state.removed.size})") }
+                            }
                         }
-                        if (state.removed.isNotEmpty()) {
-                            TextButton(onClick = { dialog = LibraryDialog.Removed }) { Text("Removed (${state.removed.size})") }
-                        }
-                    }
-                    if (onScheduledBackups != null) TextButton(onClick = onScheduledBackups) { Text("Backups") }
-                    if (onSources != null) TextButton(onClick = onSources) { Text("Sources") }
-                    if (onRepositories != null) IconButton(onClick = onRepositories) { Icon(RepositoriesIcon, contentDescription = "Extension repositories") }
-                },
-            )
+                        if (onScheduledBackups != null) TextButton(onClick = onScheduledBackups) { Text("Backups") }
+                        if (onSources != null) TextButton(onClick = onSources) { Text("Sources") }
+                        if (onRepositories != null) IconButton(onClick = onRepositories) { Icon(RepositoriesIcon, contentDescription = "Extension repositories") }
+                    },
+                )
+                if (backupNotice != null && onScheduledBackups != null) BackupNoticeBar(backupNotice, onScheduledBackups)
+            }
         },
         contentWindowInsets = WindowInsets.safeDrawing,
     ) { innerPadding ->

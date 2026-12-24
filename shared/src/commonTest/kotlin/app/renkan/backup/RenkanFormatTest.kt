@@ -113,6 +113,24 @@ class RenkanFormatTest {
     }
 
     @Test
+    fun categoryNamesDifferBeyondAsciiCaseAndSearchNamesWithinTheirOrigin() {
+        fun category(id: String, name: String) = BackupRow(BackupTable.Category, listOf(id, name, 0L))
+        fun search(id: String, origin: Long, name: String) = BackupRow(BackupTable.Search, listOf(id, origin, name, "query"))
+        for (rows in listOf(
+            listOf(category("a", "Action"), category("b", "Actions"), category("c", "Äction"), category("d", "äction")),
+            listOf(search("a", 1, "Saved"), search("b", 2, "Saved"), search("c", 1, "saved"), search("d", 11, "Saved")),
+        )) {
+            validateRows(rows)
+        }
+        for (rows in listOf(
+            listOf(category("a", "Action"), category("b", "aCTION")),
+            listOf(search("a", 1, "Saved"), search("b", 1, "Saved")),
+        )) {
+            assertFailsWith<InvalidCopy> { validateRows(rows) }
+        }
+    }
+
+    @Test
     fun importedTextMustSurviveTheStorageContract() {
         val collection = BackupRow(BackupTable.Collection, listOf("origin", "android"))
         val source = BackupRow(BackupTable.ImportedSource, listOf("origin", 1L, null, null))

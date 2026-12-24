@@ -1,6 +1,7 @@
 package app.renkan.desktop
 
 import app.renkan.backup.BackupFolderPicker
+import app.renkan.backup.ExportDestinationPicker
 import app.renkan.backup.FileNameDialog
 import app.renkan.backup.desktopBackupPicker
 import app.renkan.library.access.ChapterPicker
@@ -31,6 +32,9 @@ class DesktopChapterPicker : ChapterPicker {
     /** The folder scheduled copies go to or are recovered from. */
     val backupFolders = BackupFolderPicker { choose { chooseFolder("Choose a backup folder") } }
 
+    /** Where an exported backup is saved. The system dialog asks before it replaces a file. */
+    val exportFiles = ExportDestinationPicker { suggested -> choose { chooseDestination(suggested) } }
+
     override suspend fun pickArchive(): LocalDocument? = describe(choose(::chooseArchive))
 
     override suspend fun pickFolder(): LocalDocument? = describe(choose { chooseFolder("Choose a folder") })
@@ -59,6 +63,13 @@ class DesktopChapterPicker : ChapterPicker {
         val dialog = FileDialog(owner, "Choose a CBZ file", FileDialog.LOAD)
         dialog.setFilenameFilter { _, name -> name.endsWith(".cbz", ignoreCase = true) || name.endsWith(".zip", ignoreCase = true) }
         if (!isMac) dialog.file = "*.cbz;*.zip"
+        dialog.isVisible = true
+        return dialog.files.firstOrNull()?.toPath()
+    }
+
+    private fun chooseDestination(suggested: String): Path? {
+        val dialog = FileDialog(owner, "Save the backup", FileDialog.SAVE)
+        dialog.file = suggested
         dialog.isVisible = true
         return dialog.files.firstOrNull()?.toPath()
     }

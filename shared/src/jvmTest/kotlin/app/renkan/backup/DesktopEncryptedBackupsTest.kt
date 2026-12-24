@@ -250,6 +250,77 @@ class DesktopEncryptedBackupsTest {
     }
 
     @Test
+    fun aMovedScheduleKeepsItsKeyAndItsCopiesMadeNowAreEncryptedAndOfferedOnceUnlocked() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val first = Files.createDirectory(root.resolve("first"))
+        val second = Files.createDirectory(root.resolve("second"))
+        val source = Desktop(path, root.resolve("data"), { 0L })
+        val secret = try {
+            source.choose(first)
+            source.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            val shown = assertNotNull(source.await { it.schedule?.latest == CopyOutcome.Saved }.recoverySecret).text
+            val before = source.keys.entries.keys.single()
+            source.backups.pause()
+            source.await { it.paused && !it.working }
+            assertEquals(mapOf(before to shown), source.keys.entries.toMap())
+            source.picked = second
+            source.backups.changeFolder()
+            source.await { it.folder == second.toString() && !it.working }
+            assertEquals(listOf(shown), source.keys.entries.values.toList())
+            assertFalse(source.keys.entries.containsKey(before))
+            source.backups.backUpNow()
+            source.await { !it.backingUp && it.schedule?.latest == CopyOutcome.Saved && files(second).size == 1 }
+            shown
+        } finally {
+            source.close()
+        }
+        assertEncrypted(second)
+        val freshPath = root.resolve("fresh/library.db")
+        Files.createDirectories(freshPath.parent)
+        val fresh = Desktop(freshPath.toString(), root.resolve("fresh-data"), { DAY })
+        try {
+            fresh.picked = second
+            fresh.await { it.loaded }
+            fresh.backups.findCopies()
+            assertEquals(RecoveryState.Found(emptyList(), mapOf(CopyFileProblem.Locked to 1)), fresh.await { it.recovery is RecoveryState.Found }.recovery)
+            fresh.backups.unlockCopies(secret)
+            val opened = fresh.await { (it.recovery as? RecoveryState.Found)?.schedules?.isNotEmpty() == true }.recovery as RecoveryState.Found
+            assertFalse(opened.wrongSecret)
+            assertEquals(emptyMap(), opened.unusable)
+            val made = opened.schedules.single().newest
+            assertNull(made.run)
+            fresh.backups.recover(made)
+            fresh.await { it.recovery == RecoveryState.Recovered }
+        } finally {
+            fresh.close()
+        }
+    }
+
+    @Test
+    fun aStoreThatFailsWhileMovingKeepsTheScheduleInItsFolder() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val first = Files.createDirectory(root.resolve("first"))
+        val second = Files.createDirectory(root.resolve("second"))
+        val desktop = Desktop(path, root.resolve("data"), { 0L })
+        try {
+            desktop.choose(first)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            desktop.await { it.schedule?.latest == CopyOutcome.Saved }
+            val kept = desktop.keys.entries.toMap()
+            desktop.keys.failing = true
+            desktop.picked = second
+            desktop.backups.changeFolder()
+            val refused = desktop.await { it.problem == ScheduleProblem.SecretStoreFailed && !it.working }
+            assertEquals(first.toString(), refused.folder)
+            desktop.keys.failing = false
+            assertEquals(kept, desktop.keys.entries.toMap())
+            assertTrue(files(second).isEmpty())
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
     fun aWrongSecretStaysWrongWhenAnEncryptedFileGoesAwayBeforeItIsTried() = libraryTest { path ->
         val root = Path.of(path).parent
         val folder = Files.createDirectory(root.resolve("copies"))

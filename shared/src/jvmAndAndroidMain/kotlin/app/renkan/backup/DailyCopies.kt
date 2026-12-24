@@ -38,6 +38,9 @@ internal class CopyCapacity(val limits: CopyLimits, val heapBytes: Long, val rec
     }
 
     val writeBytes = Math.multiplyExact(Math.addExact(limits.totalBytes, encryptedOverhead), 2L)
+
+    /** The free space a scheduled copy of [records] needs in its folder: room to stage it and to publish it, encrypted. */
+    fun writeBytes(records: CopyRecords) = Math.multiplyExact(Math.addExact(copyBytes(records), encryptedOverhead), 2L)
 }
 
 internal class CopyRefused(val reason: CopyResult) : Exception()

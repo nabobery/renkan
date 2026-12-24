@@ -1,4 +1,4 @@
-# ADR 0024: Recovery secrets in the desktop's secret store
+# ADR 0028: Recovery secrets in the desktop's secret store
 
 ## Status
 
@@ -24,6 +24,18 @@ A store counts as available when its library loads or its tool is installed. Che
 The secret is shown once after setup, and the screen's state hides it from `toString`. It never goes to a log, a message, the schedule's records or a copy, and errors from the store carry no tool output. A run whose secret is missing, doesn't match the schedule or can't be read reports `KeyUnavailable` and writes nothing. Unencrypted schedules call the store only to check an unfinished attempt, which may have been an encrypted copy made by hand.
 
 Recovery on a fresh install takes the secret the person types or pastes. A secret that is malformed or opens none of the encrypted files changes nothing and shows no contents. Recovery never reads the store.
+
+### Pausing, moving and backing up now
+
+Pausing and resuming ([ADR 0025](./0025-pausing-and-moving-a-backup-schedule.md)) keep the schedule's records, so its secret stays under the same name. Moving a schedule continues it in new records under a new name. The secret is saved and read back under that name before the move is saved, and removed from the old name only once it is. If the store can't keep it, the move is refused and the schedule stays in its folder. A secret that is already missing isn't made again, so the moved schedule still reports that its key is unavailable.
+
+A copy made with **Back up now** ([ADR 0027](./0027-backing-up-now.md)) is encrypted exactly when the schedule's copies are, with the same secret, and fails the same way when the secret can't be read. Once a typed secret opens them, recovery offers such copies alongside the schedule's own, and a secret that opens only those counts as right.
+
+### Staging
+
+The staged snapshot ([ADR 0026](./0026-staging-large-scheduled-copies.md)) holds the portable rows unencrypted among the app's own data, like the library itself. Only the file that reaches the copy folder is encrypted, as it is written. The free-space check for that folder already includes the envelope's 37 bytes.
+
+Writing an encrypted copy streams, but reading one doesn't. AES-GCM releases nothing until it has checked the tag at the end, so read-back, folder scans and recovery hold the whole ciphertext and the decrypted copy in memory, about three times the copy at the peak. An encrypted copy is therefore limited to 64 MiB, a quarter of the 256 MiB a copy reserves, rather than the 256 MiB of an unencrypted one. A larger encrypted copy is refused as too large after the snapshot and before anything reaches the folder, and the reader refuses a larger encrypted file it is asked to check. An envelope that authenticates each chunk as it streams would lift this limit, but it changes the file format and needs a decision of its own.
 
 ### Dependencies
 

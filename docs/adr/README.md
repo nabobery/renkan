@@ -27,6 +27,9 @@ Architecture decision records capture durable technical choices and their conseq
 | [0021](./0021-linking-imported-titles.md) | Imported titles linked to files or one source on request, keeping their IDs, membership and claims |
 | [0022](./0022-scheduled-backups-in-a-renkan-format.md) | Scheduled backups in a Renkan format and recovery into an empty library |
 | [0023](./0023-android-backup-export.md) | Mihon and Komikku export, consent, saved search replay and publication requirements |
-| [0024](./0024-desktop-recovery-secrets.md) | Recovery secrets of encrypted desktop copies kept in the system's secret store |
+| [0025](./0025-pausing-and-moving-a-backup-schedule.md) | Pausing a backup schedule and moving it to another folder, without deletion rights over either folder's existing files |
+| [0026](./0026-staging-large-scheduled-copies.md) | Staging large scheduled copies and recoveries on the desktop in private files, checked as they stream |
+| [0027](./0027-backing-up-now.md) | Backing up now, also while paused, with copies that no schedule deletes and that recovery offers |
+| [0028](./0028-desktop-recovery-secrets.md) | Recovery secrets of encrypted desktop copies kept in the system's secret store |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.

@@ -10,6 +10,8 @@ internal const val MERGE_VERSION = 1
 internal interface DecisionHash {
     fun add(bytes: ByteArray)
 
+    fun add(bytes: ByteArray, offset: Int, length: Int) = add(bytes.copyOfRange(offset, offset + length))
+
     fun finish(): Sha256
 }
 

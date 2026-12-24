@@ -61,6 +61,17 @@ class RenkanFilesTest {
     }
 
     @Test
+    fun anEncryptedCopyIsReadOnlyWithinItsOwnLimit() {
+        val plain = write(CopyProtection.Plain)
+        val encrypted = write(key)
+        val tight = RenkanFiles(limits.copy(encryptedBytes = plain.size.toLong() - 1))
+        assertEquals(copy, tight.read(plain.inputStream()))
+        assertFailsWith<CopyTooLarge> { tight.read(encrypted.inputStream(), key) }
+        assertEquals(copy, RenkanFiles(limits.copy(encryptedBytes = plain.size.toLong())).read(encrypted.inputStream(), key))
+        assertEquals(200, limits.copy(totalBytes = 200, encryptedBytes = 300).encryptedTotal)
+    }
+
+    @Test
     fun anIncompleteEnvelopeIsDamagedAndANewerEnvelopeIsUnsupported() {
         val bytes = write(key)
         assertFailsWith<InvalidCopy> { files.read(bytes.copyOf(8).inputStream(), key) }
