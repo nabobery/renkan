@@ -34,6 +34,9 @@ interface LibraryReader {
     /** What was imported from backups of other apps. */
     val imports: ImportReader
 
+    /** Chapters downloaded on this device. */
+    val offline: OfflineCopiesReader
+
     val display: LibraryDisplay
 
     /** All series in the order they were added. */
@@ -95,6 +98,8 @@ interface LibraryWriter : LibraryReader {
     override val remote: RemoteLibraryWriter
 
     override val imports: ImportWriter
+
+    override val offline: OfflineCopiesWriter
 
     /**
      * Adds an edition or updates one imported before. Existing chapters are found only through

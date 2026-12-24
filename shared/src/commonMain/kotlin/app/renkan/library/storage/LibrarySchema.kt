@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 17
+    const val VERSION = 18
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -796,6 +796,40 @@ internal object LibrarySchema {
             ) STRICT
             """,
             "CREATE INDEX reconnected_origin ON reconnected_edition (origin)",
+        ),
+        // Downloaded chapters, on this device only. A copy is of one revision and is named by its own ID,
+        // which names its folder. Its pages can only be pages of that revision. Rows decide which files
+        // are kept, and a copy being deleted is released before its rows go. See ADR 0029.
+        listOf(
+            "CREATE UNIQUE INDEX manifest_revision_in_chapter ON manifest_revision (chapter_id, id)",
+            "CREATE UNIQUE INDEX page_in_revision ON page (manifest_revision_id, id)",
+            """
+            CREATE TABLE offline_copy (
+                id TEXT NOT NULL PRIMARY KEY CHECK (length(CAST(id AS BLOB)) = 36 AND instr(id, char(0)) = 0
+                    AND id GLOB '????????-????-????-????-????????????' AND length(replace(id, '-', '')) = 32
+                    AND replace(id, '-', '') NOT GLOB '*[^0-9a-f]*'),
+                chapter_id TEXT NOT NULL,
+                manifest_revision_id TEXT NOT NULL,
+                state TEXT NOT NULL CHECK (state IN ('partial', 'complete', 'releasing')),
+                kept INTEGER NOT NULL DEFAULT 0 CHECK (kept IN (0, 1)),
+                created_at INTEGER NOT NULL,
+                UNIQUE (chapter_id, manifest_revision_id),
+                UNIQUE (id, manifest_revision_id),
+                FOREIGN KEY (chapter_id, manifest_revision_id) REFERENCES manifest_revision (chapter_id, id)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE offline_page (
+                copy_id TEXT NOT NULL,
+                manifest_revision_id TEXT NOT NULL,
+                page_id TEXT NOT NULL,
+                byte_count INTEGER NOT NULL CHECK (byte_count > 0),
+                stored_at INTEGER NOT NULL,
+                PRIMARY KEY (copy_id, page_id),
+                FOREIGN KEY (copy_id, manifest_revision_id) REFERENCES offline_copy (id, manifest_revision_id),
+                FOREIGN KEY (page_id, manifest_revision_id) REFERENCES page (id, manifest_revision_id)
+            ) STRICT
+            """,
         ),
     )
 
