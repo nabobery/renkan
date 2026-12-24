@@ -11,6 +11,9 @@ import app.renkan.reader.ResourceBudget
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
@@ -19,6 +22,7 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -61,6 +65,20 @@ internal class MemorySecretStore(@Volatile var isAvailable: Boolean = true) : Se
         check()
         if (failingDeletes) throw SecretStoreFailed()
         entries.remove(name)
+    }
+}
+
+/** Holds the schedule lock at the path it is given until its standard input closes. */
+internal object ScheduleLockHolder {
+    @JvmStatic
+    fun main(args: Array<String>) {
+        java.nio.channels.FileChannel.open(Path.of(args[0]), java.nio.file.StandardOpenOption.CREATE, java.nio.file.StandardOpenOption.WRITE).use { channel ->
+            channel.lock().use {
+                println("locked")
+                System.out.flush()
+                System.`in`.read()
+            }
+        }
     }
 }
 
@@ -664,6 +682,139 @@ class DesktopEncryptedBackupsTest {
             assertEquals(emptyList(), removals(root))
         } finally {
             restarted.close()
+        }
+    }
+
+    @Test
+    fun anotherWindowsRetryLeavesTheSecretASetupHasJustKept() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val keys = MemorySecretStore()
+        val kept = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val pausing = AtomicBoolean(true)
+        val pausingAfterKeeping = object : SecretStore by keys {
+            override fun load(name: String): RecoverySecret? = keys.load(name).also {
+                if (it != null && pausing.compareAndSet(true, false)) {
+                    kept.complete(Unit)
+                    release.await(30, TimeUnit.SECONDS)
+                }
+            }
+        }
+        val desktop = Desktop(path, root.resolve("data"), { 0L }, keys, pausingAfterKeeping)
+        try {
+            desktop.choose(folder)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            withTimeout(20_000) { kept.await() }
+            val name = keys.entries.keys.single()
+            val otherPath = Files.createDirectories(root.resolve("other")).resolve("library.db")
+            val other = Desktop(otherPath.toString(), root.resolve("data"), { 0L }, keys)
+            try {
+                other.await { it.loaded }
+            } finally {
+                other.close()
+            }
+            assertTrue(keys.entries.containsKey(name))
+            release.countDown()
+            desktop.await { it.schedule?.latest == CopyOutcome.Saved }
+            assertEquals(listOf(name), keys.entries.keys.toList())
+        } finally {
+            release.countDown()
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun whileAnotherProcessHoldsTheLockRetrySkipsAndSetupWaits() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val data = Files.createDirectories(root.resolve("data"))
+        val keys = MemorySecretStore()
+        val stale = "0b0c2e7e-4c43-4f1e-9d55-5c7b0c1f9a10"
+        keys.save(stale, RecoverySecret.generate())
+        Files.write(data.resolve("secret-removals.txt"), listOf(stale))
+        val java = Path.of(System.getProperty("java.home"), "bin", "java").toString()
+        val holder = ProcessBuilder(java, "-cp", System.getProperty("java.class.path"), ScheduleLockHolder::class.java.name, data.resolve("scheduled-backups.lock").toString())
+            .redirectError(ProcessBuilder.Redirect.DISCARD)
+            .start()
+        try {
+            assertEquals("locked", holder.inputStream.bufferedReader().readLine())
+            val desktop = Desktop(path, data, { 0L }, keys)
+            try {
+                desktop.choose(folder)
+                assertTrue(keys.entries.containsKey(stale))
+                assertEquals(listOf(stale), removals(root))
+                desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = true)
+                desktop.await { it.working }
+                delay(1_000)
+                assertFalse(desktop.backups.state.value.scheduled)
+                assertFalse(Files.exists(data.resolve("scheduled-backups.properties")))
+                holder.outputStream.close()
+                assertTrue(holder.waitFor(60, TimeUnit.SECONDS))
+                desktop.await { it.schedule?.latest == CopyOutcome.Saved }
+            } finally {
+                desktop.close()
+            }
+        } finally {
+            holder.destroyForcibly().waitFor()
+        }
+    }
+
+    @Test
+    fun withoutTheLockEveryChangeIsRefusedAndStartupStillLoads() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val first = Files.createDirectory(root.resolve("first"))
+        val second = Files.createDirectory(root.resolve("second"))
+        val keys = MemorySecretStore()
+        val lock = root.resolve("data/scheduled-backups.lock")
+        fun blockLock() {
+            Files.deleteIfExists(lock)
+            Files.writeString(Files.createDirectories(lock).resolve("keeps-the-name-taken"), "")
+        }
+        val desktop = Desktop(path, root.resolve("data"), { 0L }, keys)
+        try {
+            desktop.choose(first)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            desktop.await { it.schedule?.latest == CopyOutcome.Saved }
+            blockLock()
+        } finally {
+            desktop.close()
+        }
+        val kept = keys.entries.toMap()
+        val settings = Files.readString(root.resolve("data/scheduled-backups.properties"))
+        val changes = listOf<suspend (Desktop) -> Unit>(
+            { it.backups.pause() },
+            {
+                it.picked = second
+                it.backups.changeFolder()
+            },
+            { it.backups.turnOff() },
+        )
+        for (change in changes) {
+            val restarted = Desktop(path, root.resolve("data"), { 0L }, keys)
+            try {
+                restarted.await { it.loaded && it.schedule != null }
+                change(restarted)
+                val refused = restarted.await { it.problem == ScheduleProblem.SettingsFailed && !it.working && it.schedule != null }
+                assertEquals(first.toString(), refused.folder)
+                assertFalse(refused.paused)
+                assertEquals(kept, keys.entries.toMap())
+                assertEquals(settings, Files.readString(root.resolve("data/scheduled-backups.properties")))
+            } finally {
+                restarted.close()
+            }
+        }
+        val fresh = Files.createDirectories(root.resolve("fresh")).resolve("library.db")
+        val elsewhere = root.resolve("fresh-data/scheduled-backups.lock")
+        Files.writeString(Files.createDirectories(elsewhere).resolve("keeps-the-name-taken"), "")
+        val setup = Desktop(fresh.toString(), root.resolve("fresh-data"), { 0L })
+        try {
+            setup.choose(first)
+            setup.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            assertFalse(setup.await { it.problem == ScheduleProblem.SettingsFailed && !it.working }.scheduled)
+            assertEquals(0, setup.keys.calls.get())
+        } finally {
+            setup.close()
         }
     }
 }

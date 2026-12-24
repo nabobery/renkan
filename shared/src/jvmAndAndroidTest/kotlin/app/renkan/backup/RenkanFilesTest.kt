@@ -17,6 +17,34 @@ class RenkanFilesTest {
     private val key = RecoverySecret.generate()
     private fun write(protection: CopyProtection) = ByteArrayOutputStream().also { files.write(copy, protection, it) }.toByteArray()
 
+    /**
+     * Version 1 of the encrypted envelope, recorded once: the marker, the version, the nonce `a0` to `ab`, then the
+     * frozen version 1 copy of `RenkanCompatibilityTest` sealed with AES-GCM under [frozenSecret]. These bytes are
+     * frozen. Never regenerate them, since copies people already hold must keep opening.
+     */
+    private val frozenEncrypted = (
+        "524e4b454e430d0a01" +
+        "a0a1a2a3a4a5a6a7a8a9aaab" +
+        "b45d326604850fb5626587d2077bc2dd74a95f179abe48679003288980548afe2d89b800af23533d5f9104c8097bf0f9" +
+        "471b45aefe7c1a7e415e0bc2a47085b1b4bc856f30a5e4e0f4e2ff188fceccbacd0baba4c5c1997aee753e9ab19a4d94" +
+        "8f842bab03ae8f9b9edb06508588ed28245061aede359b3c2fcfdea4b455f24dc511b07fd34280173759fe8b124a91d6" +
+        "88d9ad6bbed0fa8cfdcdbdf5afc7342bc6181fb1b66a4016820a2b226fd2b6e17726fd980266ae09b12a77f629ac6322" +
+        "96decb0f21165e256b8ea1b6bf8764df45589d0c63581d8b65f2b97cd8601e8a4a19bc48aeca9048"
+    ).hexToByteArray()
+    private val frozenSecret = RecoverySecret.parse("AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8")
+
+    @Test
+    fun opensTheFrozenVersionOneEnvelopeAndRefusesItChanged() {
+        assertEquals(RenkanCopy(manual, listOf(seriesRow)), files.read(frozenEncrypted.inputStream(), frozenSecret))
+        assertFailsWith<SecretRequired> { files.read(frozenEncrypted.inputStream()) }
+        assertFailsWith<CopyAuthenticationFailed> { files.read(frozenEncrypted.inputStream(), RecoverySecret.generate()) }
+        fun changed(index: Int) = frozenEncrypted.copyOf().apply { this[index]++ }
+        assertFailsWith<UnsupportedCopyVersion> { files.read(changed(8).inputStream(), frozenSecret) }
+        for (index in listOf(9, 20, frozenEncrypted.size - 16, frozenEncrypted.lastIndex)) {
+            assertFailsWith<CopyAuthenticationFailed>("byte $index") { files.read(changed(index).inputStream(), frozenSecret) }
+        }
+    }
+
     @Test
     fun unencryptedFileIsExactlyThePortableStream() {
         val bytes = write(CopyProtection.Plain)

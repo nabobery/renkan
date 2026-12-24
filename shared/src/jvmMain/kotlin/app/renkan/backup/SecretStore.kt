@@ -155,7 +155,7 @@ internal class SecretRemovals(private val keys: SecretStore, private val file: P
         }
     }
 
-    /** Windows on the same data each have their own removals, so they share one lock. */
+    /** Callers hold the schedule's lock, and this keeps the file whole for one that doesn't, within the JVM. */
     private companion object {
         val LOCK = Any()
     }

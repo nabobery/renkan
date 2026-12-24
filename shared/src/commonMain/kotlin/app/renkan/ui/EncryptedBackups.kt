@@ -22,6 +22,7 @@ import app.renkan.backup.RecoveryState
 
 internal const val RECOVERY_SECRET_TAG = "recovery-secret"
 internal const val NO_SECRET_STORE = "This device has no secret store Renkan can use, so copies can't be encrypted here."
+internal const val ENCRYPTED_COPY_LIMIT = "Encrypted copies hold up to 64 MiB of copy data, and copies without encryption up to 256 MiB."
 internal const val ENCRYPTED_COPY_NOTE =
     "Renkan makes a recovery secret, keeps it in this device's secret store and shows it to you once. You need it to " +
         "recover the copies on another device or after reinstalling."
@@ -33,6 +34,7 @@ internal fun EncryptionChoice(available: Boolean, encrypted: Boolean, onChange: 
         Line(NO_SECRET_STORE)
     } else {
         Choice("Encrypt copies", encrypted, onChange = onChange)
+        Explanation(ENCRYPTED_COPY_LIMIT)
         if (encrypted) Explanation(ENCRYPTED_COPY_NOTE)
     }
 }
