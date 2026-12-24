@@ -168,6 +168,15 @@ if (providers.environmentVariable("RENKAN_EXPORT_CHAPTERS").isPresent ||
     }
 }
 
+// An Aidoku export measurement runs with the desktop app's heap.
+if (providers.environmentVariable("RENKAN_AIDOKU_EXPORT_CHAPTERS").isPresent) {
+    tasks.withType<Test>().matching { it.name == "jvmTest" }.configureEach {
+        maxHeapSize = "1g"
+        outputs.upToDateWhen { false }
+        outputs.cacheIf { false }
+    }
+}
+
 providers.gradleProperty("renkan.iosSimulator").orNull?.let { simulator ->
     tasks.withType<KotlinNativeSimulatorTest>().configureEach {
         device = simulator

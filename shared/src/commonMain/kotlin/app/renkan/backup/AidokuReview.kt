@@ -159,31 +159,6 @@ internal class AidokuReview(
         return if (converted.isEmpty()) exact else ranks(List(texts.size) { converted[exact[it]] ?: texts[it] })
     }
 
-    /**
-     * A normalizer sorts each run of combining marks, some in quadratic time and none so that it can be
-     * cancelled. No writing system stacks many.
-     */
-    private fun hasEndlessMarks(text: String): Boolean {
-        var run = 0
-        for (index in text.indices) {
-            val character = text[index]
-            if (character.isLowSurrogate()) continue
-            run = if (character.category in MARKS || mayBeNewer(character) || isVariationSelector(text, index)) run + 1 else 0
-            if (run > MAX_MARKS) return true
-        }
-        return false
-    }
-
-    /** U+E0100 to U+E01EF, the only marks above the emoji. */
-    private fun isVariationSelector(text: String, index: Int): Boolean = text[index] == '\uDB40' && text[index + 1] in '\uDD00'..'\uDDEF'
-
-    /**
-     * Whether [character] may be a mark that the platform's tables do not have yet, so that it can't tell
-     * which texts are equal. Common code can't look up a surrogate pair, so all below the emoji count.
-     */
-    private fun mayBeNewer(character: Char): Boolean =
-        character.category == CharCategory.UNASSIGNED || character.isHighSurrogate() && character < FIRST_EMOJI_SURROGATE
-
     private fun distinct(keys: Collection<LongArray>): LongArray {
         val all = LongArray(keys.sumOf { it.size })
         var size = 0
@@ -389,11 +364,35 @@ internal class AidokuReview(
         hide(isHidden, reason)
     }
 
-    private companion object {
-        const val MAX_MARKS = 100
-
-        /** Starts the pairs from U+1F000. */
-        const val FIRST_EMOJI_SURROGATE = '\uD83C'
-        val MARKS = setOf(CharCategory.NON_SPACING_MARK, CharCategory.COMBINING_SPACING_MARK, CharCategory.ENCLOSING_MARK)
-    }
 }
+
+internal const val MAX_MARKS = 100
+
+/** Starts the pairs from U+1F000. */
+private const val FIRST_EMOJI_SURROGATE = '\uD83C'
+private val MARKS = setOf(CharCategory.NON_SPACING_MARK, CharCategory.COMBINING_SPACING_MARK, CharCategory.ENCLOSING_MARK)
+
+/**
+ * Whether [text] has a run of more than [limit] combining marks. A normalizer sorts each run, some in quadratic time and
+ * none so that it can be cancelled. No writing system stacks many.
+ */
+internal fun hasEndlessMarks(text: String, limit: Int = MAX_MARKS): Boolean {
+    var run = 0
+    for (index in text.indices) {
+        val character = text[index]
+        if (character.isLowSurrogate()) continue
+        run = if (character.category in MARKS || mayBeNewer(character) || isVariationSelector(text, index)) run + 1 else 0
+        if (run > limit) return true
+    }
+    return false
+}
+
+/** U+E0100 to U+E01EF, the only marks above the emoji. */
+private fun isVariationSelector(text: String, index: Int): Boolean = text[index] == '\uDB40' && text.getOrNull(index + 1)?.let { it in '\uDD00'..'\uDDEF' } == true
+
+/**
+ * Whether [character] may be a mark that the platform's tables do not have yet, so that it can't tell
+ * which texts are equal. Common code can't look up a surrogate pair, so all below the emoji count.
+ */
+internal fun mayBeNewer(character: Char): Boolean =
+    character.category == CharCategory.UNASSIGNED || character.isHighSurrogate() && character < FIRST_EMOJI_SURROGATE

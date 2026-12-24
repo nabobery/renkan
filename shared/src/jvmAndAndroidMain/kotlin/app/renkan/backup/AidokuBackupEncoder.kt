@@ -6,60 +6,27 @@ import java.io.OutputStream
 import java.io.Writer
 import java.nio.file.Files
 import java.nio.file.Path
+import java.security.MessageDigest
 import kotlin.coroutines.CoroutineContext
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 
-internal data class AidokuExport(
-    val name: String,
-    val createdAtMillis: Long,
-    val categories: List<String>,
-    val books: List<AidokuExportBook>,
-)
-
-internal data class AidokuExportBook(
-    val source: ImportedSourceKey.Scoped,
-    val id: String,
-    val title: String,
-    val status: Short,
-    val contentRating: Short,
-    val viewer: Short,
-    val addedAtMillis: Long?,
-    val openedAtMillis: Long?,
-    val updatedAtMillis: Long?,
-    val categories: Set<String>,
-    val chapters: List<AidokuExportChapter>,
-)
-
-internal data class AidokuExportChapter(
-    val id: String,
-    val language: String,
-    val order: Short,
-    val title: String?,
-    val number: Float?,
-    val volume: Float?,
-    val history: AidokuExportHistory?,
-)
-
-internal data class AidokuExportHistory(
-    val readAtMillis: Long?,
-    val progress: Short?,
-    val total: Short?,
-    val completed: Boolean,
-)
-
 /**
- * Stages a named JSON backup under a generated filename in a private directory. The caller supplies
+ * Stages a named JSON backup under a generated `.part` filename in [directory], which nothing else reads. The caller supplies
  * a stable, already approved projection and a dedicated memory budget sized for verification at [limits].
  * [stage] lends the file to its callback only and holds the whole budget until it returns. The callback
  * must not reserve from that budget. The name in the backup never determines its path.
+ *
+ * [stage] counts the backup first and throws [AidokuExportTooLargeException] before it creates a file when the backup
+ * would hold more titles, records or bytes than [limits] allow. Records are counted as the decoder counts them.
  */
 internal class AidokuBackupEncoder(private val directory: Path, private val memory: ResourceBudget, private val limits: BackupLimits) {
     suspend fun <T> stage(export: AidokuExport, use: suspend (Path, Long) -> T): T = withContext(Dispatchers.IO) {
         val reservation = memory.reserve(memory.capacity)
         try {
-            val path = Files.createTempFile(directory, "renkan-", ".aib")
+            counted(export, limits, coroutineContext) { _, _, _ -> }
+            val path = Files.createTempFile(directory, "renkan-", ".aib.part")
             StagedFile(path).use {
                 Files.newOutputStream(path).use { stream ->
                     val bounded = BoundedOutput(stream, minOf(limits.maxCompressedBytes, limits.maxInflatedBytes, Int.MAX_VALUE.toLong()))
@@ -83,6 +50,35 @@ internal class AidokuBackupEncoder(private val directory: Path, private val memo
     }
 }
 
+/**
+ * A digest of the JSON [AidokuBackupEncoder.stage] writes for [export], which is the same for the same records. Throws
+ * [AidokuExportTooLargeException] as staging would, without writing a file.
+ */
+internal suspend fun aidokuDigest(export: AidokuExport, limits: BackupLimits): ByteArray = withContext(Dispatchers.Default) {
+    val digest = MessageDigest.getInstance("SHA-256")
+    counted(export, limits, coroutineContext) { bytes, offset, length -> digest.update(bytes, offset, length) }
+    digest.digest()
+}
+
+/** Writes [export] to [sink] and refuses it once the bytes are counted, if they pass [limits]. */
+private fun counted(export: AidokuExport, limits: BackupLimits, context: CoroutineContext, sink: (ByteArray, Int, Int) -> Unit) {
+    val counted = CountingOutput(sink)
+    counted.bufferedWriter().use { AidokuJson(it, limits, context).write(export) }
+    if (counted.size > minOf(limits.maxCompressedBytes, limits.maxInflatedBytes, Int.MAX_VALUE.toLong())) throw AidokuExportTooLargeException()
+}
+
+private class CountingOutput(private val sink: (ByteArray, Int, Int) -> Unit) : OutputStream() {
+    var size = 0L
+        private set
+
+    override fun write(value: Int) = write(byteArrayOf(value.toByte()), 0, 1)
+
+    override fun write(bytes: ByteArray, offset: Int, length: Int) {
+        sink(bytes, offset, length)
+        size += length
+    }
+}
+
 private class BoundedOutput(private val stream: OutputStream, private var remaining: Long) : OutputStream() {
     override fun write(value: Int) {
         require(remaining > 0)
@@ -101,10 +97,12 @@ private class AidokuJson(private val out: Writer, private val limits: BackupLimi
     private var remaining = limits.maxRecords
 
     fun write(export: AidokuExport) {
-        require(export.books.size in 1..limits.maxSeries && limits.maxDepth >= 4)
+        require(export.books.isNotEmpty() && limits.maxDepth >= 4)
         require(export.categories.size <= Short.MAX_VALUE)
+        if (export.books.size > limits.maxSeries) throw AidokuExportTooLargeException()
         out.write("{\"name\":")
-        key(export.name)
+        require(isUsableIdentity(export.name))
+        text(export.name)
         out.write(",\"date\":")
         date(export.createdAtMillis)
         table("categories", export.categories.asSequence()) { key(it) }
@@ -117,14 +115,14 @@ private class AidokuJson(private val out: Writer, private val limits: BackupLimi
             text(book.title)
             out.write(",\"status\":${book.status},\"nsfw\":${book.contentRating},\"viewer\":${book.viewer}}")
         }
-        table("library", export.books.asSequence()) { book ->
+        table("library", export.books.asSequence().filter { it.inLibrary }) { book ->
             series(book)
             out.write(",\"dateAdded\":")
-            date(book.addedAtMillis, NEVER_SET)
+            date(book.addedAtMillis, AIDOKU_NEVER_SET)
             out.write(",\"lastOpened\":")
-            date(book.openedAtMillis, NEVER_SET)
+            date(book.openedAtMillis, AIDOKU_NEVER_SET)
             out.write(",\"lastUpdated\":")
-            date(book.updatedAtMillis, NEVER_SET)
+            date(book.updatedAtMillis, AIDOKU_NEVER_SET)
             out.write(",\"categories\":[")
             book.categories.forEachIndexed { index, category ->
                 record()
@@ -160,7 +158,7 @@ private class AidokuJson(private val out: Writer, private val limits: BackupLimi
             out.write(",\"chapterId\":")
             key(chapter.id)
             out.write(",\"dateRead\":")
-            date(history.readAtMillis, NEVER_READ)
+            date(history.readAtMillis, AIDOKU_NEVER_READ)
             history.progress?.let { out.write(",\"progress\":$it") }
             history.total?.let { out.write(",\"total\":$it") }
             out.write(",\"completed\":${history.completed}}")
@@ -180,9 +178,8 @@ private class AidokuJson(private val out: Writer, private val limits: BackupLimi
             out.write((requireNotNull(reserved) / 1000).toString())
             return
         }
-        val seconds = millis / 1000.0
-        require(millis != reserved && AidokuTime(seconds, TimeEpoch.Since1970, false).epochMilliseconds == millis)
-        out.write(seconds.toString())
+        require(millis != reserved && isAidokuTime(millis))
+        out.write((millis / 1000.0).toString())
     }
 
     private inline fun <T> table(name: String, rows: Sequence<T>, writeRow: (T) -> Unit) {
@@ -198,12 +195,18 @@ private class AidokuJson(private val out: Writer, private val limits: BackupLimi
 
     private fun record() {
         context.ensureActive()
-        require(remaining > 0)
-        remaining--
+        charge(1)
     }
 
+    private fun charge(records: Int) {
+        if (records > remaining) throw AidokuExportTooLargeException()
+        remaining -= records
+    }
+
+    /** A key the decoder pools, which counts one more record for each 1,024 characters, as `RecordBudget.addUse` does. */
     private fun key(value: String) {
         require(isUsableIdentity(value))
+        charge(value.length / 1024)
         text(value)
     }
 
@@ -229,10 +232,5 @@ private class AidokuJson(private val out: Writer, private val limits: BackupLimi
             }
         }
         out.write("\"")
-    }
-
-    private companion object {
-        const val NEVER_SET = 21_600_000L
-        const val NEVER_READ = -62_135_769_600_000L
     }
 }

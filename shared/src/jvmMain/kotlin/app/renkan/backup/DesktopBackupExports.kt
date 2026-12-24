@@ -52,11 +52,12 @@ fun interface ExportDestinationPicker {
 }
 
 /**
- * Exports the desktop [library], or one of its collections, as a Mihon or Komikku backup. Reading and saving reserve
- * their heap from [memory], the budget of backup previews, restores and scheduled copies, so that none of them holds
- * the same heap at once. Nothing is reserved between a review and the save.
+ * Exports the desktop [library], or one of its collections, as a Mihon, Komikku or Aidoku backup. Reading and saving
+ * reserve their heap from [memory], the budget of backup previews, restores and scheduled copies, so that none of them
+ * holds the same heap at once. Nothing is reserved between a review and the save.
  *
- * A library with more than [ExportCapacity.chapters] chapters is refused before anything is written.
+ * A file for Aidoku has its own limits in [aidoku]. A library with more chapters than its target's
+ * [ExportCapacity.chapters] is refused before anything is written.
  */
 class DesktopBackupExports internal constructor(
     private val library: LibraryController,
@@ -69,17 +70,34 @@ class DesktopBackupExports internal constructor(
     /** Runs with the checked file copied next to the destination under [tempName], before it is moved there. */
     private val beforePublish: suspend (Path) -> Unit = {},
     private val tempName: () -> String = ::exportTempName,
+    private val aidoku: ExportCapacity = DESKTOP_AIDOKU_CAPACITY,
+    private val now: () -> Long = System::currentTimeMillis,
 ) : BackupExports {
     constructor(library: LibraryController, restores: DesktopRestores, scope: CoroutineScope, destinations: ExportDestinationPicker) :
         this(library, restores.memory, scope, destinations)
 
-    override val chapterLimit = capacity.chapters
+    override fun chapterLimit(target: ExportTarget) = capacityOf(target).chapters
+
+    private fun capacityOf(target: ExportTarget) = if (target == ExportTarget.Aidoku) aidoku else capacity
 
     private val mutableState = MutableStateFlow(ExportState())
     override val state: StateFlow<ExportState> = mutableState.asStateFlow()
 
-    /** What a save has to find again: the request, the listing it was read from and a digest of the file. */
-    private class Reviewed(val review: ExportReview, val scope: ExportScope, val listingVersion: Long, val digest: ByteArray)
+    /**
+     * What a save has to find again: the request, the listing it was read from and a digest of the file. An Aidoku
+     * file holds its [stamp], so the save writes the one the review made.
+     */
+    private class Reviewed(val review: ExportReview, val scope: ExportScope, val listingVersion: Long, val stamp: Stamp, val digest: ByteArray)
+
+    /** The name and time an Aidoku file records. */
+    private class Stamp(val name: String, val createdAtMillis: Long)
+
+    /** A file prepared for one target. */
+    private sealed interface Prepared {
+        class Android(val export: AndroidExport) : Prepared
+
+        class Aidoku(val plan: AidokuExportPlan) : Prepared
+    }
 
     private val lock = Any()
     private var running: Job? = null
@@ -147,13 +165,21 @@ class DesktopBackupExports internal constructor(
                 val listing = library.state.value
                 if (!listing.agreesToListing(listing.listingVersion) || !listing.canStartAction) throw ExportRefusal(ExportProblem.Changed)
                 val version = listing.listingVersion
-                reserved {
-                    val export = prepare(request, scope)
-                    val review = ExportReview(
-                        request, export.snapshot.series.size, export.snapshot.series.sumOf { it.chapters.size }, export.titlesLeftOut,
-                        export.snapshot.savedSearches.size, export.searchesLeftOut, export.datesAtRisk,
-                    )
-                    reviewed = Reviewed(review, scope, version, digest(export))
+                val stamp = Stamp("Renkan ${today()}", now())
+                reserved(request.target) {
+                    val prepared = prepare(request, scope, stamp)
+                    val review = when (prepared) {
+                        is Prepared.Android -> prepared.export.let { export ->
+                            ExportReview(
+                                request, export.snapshot.series.size, export.snapshot.series.sumOf { it.chapters.size }, export.titlesLeftOut,
+                                export.snapshot.savedSearches.size, export.searchesLeftOut, export.datesAtRisk,
+                            )
+                        }
+                        is Prepared.Aidoku -> prepared.plan.let { plan ->
+                            ExportReview(request, plan.export.books.size, plan.export.books.sumOf { it.chapters.size }, plan.titlesLeftOut, 0, 0, 0)
+                        }
+                    }
+                    reviewed = Reviewed(review, scope, version, stamp, digest(prepared))
                     ExportStep.Reviewed(review)
                 }
             },
@@ -179,22 +205,23 @@ class DesktopBackupExports internal constructor(
             }
             show(ExportStep.Saving(current.review))
             var published = false
-            val step = try {
+            val attempted = try {
                 attempt {
-                    reserved {
+                    reserved(request.target) {
                         val listing = library.state.value
                         if (!listing.agreesToListing(current.listingVersion) || !listing.canStartAction) throw ExportRefusal(ExportProblem.Changed)
-                        val export = prepare(request, current.scope)
-                        if (!MessageDigest.isEqual(digest(export), current.digest)) throw ExportRefusal(ExportProblem.Changed)
-                        publish(export, destination, request.target) { published = true }
+                        val prepared = prepare(request, current.scope, current.stamp)
+                        if (!MessageDigest.isEqual(digest(prepared), current.digest)) throw ExportRefusal(ExportProblem.Changed)
+                        publish(prepared, destination, request.target) { published = true }
                         ExportStep.Saved(current.review)
                     }
                 }
             } catch (failure: CancellationException) {
-                // A file moved into place is reported as saved, even when cancelling came too late to stop it.
                 if (!published) throw failure
-                ExportStep.Saved(current.review)
+                null
             }
+            // A file moved into place is saved, whatever fails or cancels afterwards, such as removing the staged copy.
+            val step = if (published) ExportStep.Saved(current.review) else requireNotNull(attempted)
             if (step !is ExportStep.Reviewed) reviewed = null
             shown(step)
         }
@@ -225,28 +252,38 @@ class DesktopBackupExports internal constructor(
         else -> null
     }
 
-    private suspend fun prepare(request: ExportRequest, scope: ExportScope): AndroidExport {
+    private suspend fun prepare(request: ExportRequest, scope: ExportScope, stamp: Stamp): Prepared {
         refusal(request)?.let { throw ExportRefusal(it) }
+        val limits = capacityOf(request.target)
         val db = library.openDatabase()
-        val projection = db.readExport(scope, capacity.read)
-        if (projection.titles.sumOf { it.chapters.size } > capacity.chapters) throw ExportRefusal(ExportProblem.TooLarge)
+        val projection = db.readExport(scope, limits.read)
+        if (projection.titles.sumOf { it.chapters.size } > limits.chapters) throw ExportRefusal(ExportProblem.TooLarge)
         val choices = ExportChoices(
             privatePaths = request.paths,
             categories = request.categories,
-            notes = request.notes,
+            notes = request.notes && request.target.savesNotes,
             searches = request.searches && request.target.savesSearches,
         )
-        return projection.prepare(request.target.android, choices) ?: throw ExportRefusal(ExportProblem.NothingToExport)
+        val prepared = when (request.target) {
+            ExportTarget.Mihon -> projection.prepare(AndroidBackupApp.Mihon, choices)?.let(Prepared::Android)
+            ExportTarget.Komikku -> projection.prepare(AndroidBackupApp.Komikku, choices)?.let(Prepared::Android)
+            ExportTarget.Aidoku ->
+                projection.prepareAidoku(choices, JavaCanonicalText, limits.file, stamp.name, stamp.createdAtMillis)?.let(Prepared::Aidoku)
+        }
+        return prepared ?: throw ExportRefusal(ExportProblem.NothingToExport)
     }
 
-    private suspend fun digest(export: AndroidExport): ByteArray {
-        val digest = MessageDigest.getInstance("SHA-256")
-        try {
-            AndroidBackupEncoder(capacity.file).encode(export) { bytes, count -> digest.update(bytes, 0, count) }
-        } catch (_: IllegalArgumentException) {
-            throw ExportRefusal(ExportProblem.TooLarge)
+    private suspend fun digest(prepared: Prepared): ByteArray = when (prepared) {
+        is Prepared.Android -> {
+            val digest = MessageDigest.getInstance("SHA-256")
+            try {
+                AndroidBackupEncoder(capacity.file).encode(prepared.export) { bytes, count -> digest.update(bytes, 0, count) }
+            } catch (_: IllegalArgumentException) {
+                throw ExportRefusal(ExportProblem.TooLarge)
+            }
+            digest.digest()
         }
-        return digest.digest()
+        is Prepared.Aidoku -> aidokuDigest(prepared.plan.export, aidoku.file)
     }
 
     /**
@@ -284,11 +321,11 @@ class DesktopBackupExports internal constructor(
      * and moves that into place in one step. A file over the limits is refused as too large, and one that reads back
      * differently as invalid.
      */
-    private suspend fun publish(export: AndroidExport, destination: Path, target: ExportTarget, moved: () -> Unit) {
+    private suspend fun publish(prepared: Prepared, destination: Path, target: ExportTarget, moved: () -> Unit) {
         val folder = destination.parent
         withContext(Dispatchers.IO) { problem(destination, target) }?.let { throw ExportRefusal(it) }
         try {
-            export.withVerifiedFile(staging, capacity.file) { verified ->
+            verified(prepared) { verified ->
                 val temp = folder.resolve(tempName())
                 var created = false
                 var placed = false
@@ -323,15 +360,27 @@ class DesktopBackupExports internal constructor(
             }
         } catch (failure: CancellationException) {
             throw failure
-        } catch (_: IllegalArgumentException) {
+        } catch (_: AidokuExportTooLargeException) {
             throw ExportRefusal(ExportProblem.TooLarge)
+        } catch (_: IllegalArgumentException) {
+            throw ExportRefusal(if (prepared is Prepared.Aidoku) ExportProblem.Invalid else ExportProblem.TooLarge)
         } catch (_: IllegalStateException) {
             throw ExportRefusal(ExportProblem.Invalid)
         }
     }
 
-    private suspend fun <T> reserved(block: suspend () -> T): T {
-        val lease = memory.tryReserve(capacity.heapBytes) ?: throw ExportRefusal(ExportProblem.CapacityUnavailable)
+    /** Writes [prepared] in the app's own data, checks that it reads back as written, and lends it to [use]. */
+    private suspend fun verified(prepared: Prepared, use: suspend (Path) -> Unit) = when (prepared) {
+        is Prepared.Android -> prepared.export.withVerifiedFile(staging, capacity.file, use)
+        is Prepared.Aidoku -> {
+            withContext(Dispatchers.IO) { Files.createDirectories(staging) }
+            // The encoder checks its file with a budget of its own, inside the heap reserved for this export.
+            AidokuBackupEncoder(staging, ResourceBudget(aidoku.heapBytes), aidoku.file).stage(prepared.plan.export) { staged, _ -> use(staged) }
+        }
+    }
+
+    private suspend fun <T> reserved(target: ExportTarget, block: suspend () -> T): T {
+        val lease = memory.tryReserve(capacityOf(target).heapBytes) ?: throw ExportRefusal(ExportProblem.CapacityUnavailable)
         try {
             return block()
         } finally {
@@ -346,7 +395,7 @@ class DesktopBackupExports internal constructor(
             when (failure) {
                 is CancellationException -> throw failure
                 is ExportRefusal -> failure.problem
-                is MergeTooLargeException -> ExportProblem.TooLarge
+                is MergeTooLargeException, is AidokuExportTooLargeException -> ExportProblem.TooLarge
                 is AccessDeniedException, is NoSuchFileException, is NotDirectoryException, is SecurityException -> ExportProblem.LostAccess
                 else -> ExportProblem.Failed
             },
@@ -357,6 +406,7 @@ class DesktopBackupExports internal constructor(
         val app = when (target) {
             ExportTarget.Mihon -> "mihon"
             ExportTarget.Komikku -> "komikku"
+            ExportTarget.Aidoku -> "aidoku"
         }
         return "renkan-$app-${today()}.${target.fileExtension}"
     }
@@ -380,12 +430,6 @@ private fun real(path: Path): Path {
     return existing.toRealPath().resolve(existing.relativize(path))
 }
 
-private val ExportTarget.android: AndroidBackupApp
-    get() = when (this) {
-        ExportTarget.Mihon -> AndroidBackupApp.Mihon
-        ExportTarget.Komikku -> AndroidBackupApp.Komikku
-    }
-
 /** What one desktop export may read, hold and write. */
 internal class ExportCapacity(val chapters: Int, val heapBytes: Long, val read: ExportLimits, val file: BackupLimits) {
     init {
@@ -405,4 +449,20 @@ internal val DESKTOP_EXPORT_CAPACITY = ExportCapacity(
         maxScanSteps = 50_000_000,
     ),
     file = BackupLimits(),
+)
+
+/**
+ * The desktop's limits for one Aidoku export, which stay within the largest measured library and are described in
+ * docs/capacity/aidoku-export.md. That library held 2,000 titles and 198,000 written chapters of 200,000 in 34.75 MB
+ * of JSON, and the heap pools rose at most 321 MiB above the start of the read.
+ */
+internal val DESKTOP_AIDOKU_CAPACITY = ExportCapacity(
+    chapters = 200_000,
+    heapBytes = 384 * MIB,
+    read = ExportLimits(
+        MergeLimits(maxQueries = 30_100, maxRows = 2_240_000, maxTextBytes = 16_500_000, maxTitleBytes = 7_900_000, maxKeptBytes = 74_300_000),
+        maxPatternNodes = 500_000,
+        maxScanSteps = 50_000_000,
+    ),
+    file = BackupLimits(maxCompressedBytes = 36 * MIB, maxInflatedBytes = 36 * MIB, maxRecords = 272_100, maxSeries = 2_000),
 )

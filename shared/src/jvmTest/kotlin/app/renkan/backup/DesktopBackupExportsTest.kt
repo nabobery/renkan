@@ -20,10 +20,12 @@ import java.nio.file.attribute.PosixFilePermission.OWNER_READ
 import java.nio.file.attribute.PosixFilePermission.OWNER_WRITE
 import java.time.LocalDate
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
@@ -38,6 +40,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.withTimeout
 
 private const val MIB = 1024L * 1024
+private val androidTargets = listOf(ExportTarget.Mihon, ExportTarget.Komikku)
 private val testCapacity = ExportCapacity(chapters = 100, heapBytes = MIB, read = exportLimits(), file = BackupLimits())
 
 class DesktopBackupExportsTest {
@@ -154,7 +157,7 @@ class DesktopBackupExportsTest {
             val collection = desktop.ready()
             assertEquals("at ${collection.firstImported.epochMillis}", collection.firstImported.text)
             assertEquals(ExportSource.Library, desktop.exports.state.value.sources.first())
-            for (target in ExportTarget.all) {
+            for (target in androidTargets) {
                 val request = ExportRequest(collection, target, paths = true, searches = true, acknowledged = true)
                 val review = desktop.reviewed(request)
                 assertEquals(ExportReview(request, 2, 3, 0, if (target.savesSearches) 1 else 0, if (target.savesSearches) 2 else 3, if (target == ExportTarget.Komikku) 2 else 0), review)
@@ -188,7 +191,7 @@ class DesktopBackupExportsTest {
                 }
             }
             assertEquals(listOf("renkan-mihon-2026-12-23.tachibk", "renkan-komikku-2026-12-23.tachibk"), desktop.suggested)
-            assertEquals(ExportTarget.all.map { "${it.app}.tachibk" }.sorted(), names(folder))
+            assertEquals(androidTargets.map { "${it.app}.tachibk" }.sorted(), names(folder))
             assertEquals(0L, desktop.memory.inUse)
         } finally {
             desktop.close()
@@ -498,6 +501,26 @@ class DesktopBackupExportsTest {
     }
 
     @Test
+    fun aMovedFileIsSavedEvenWhenItsStagedCopyCannotBeDeleted() = exportTest { path, folder ->
+        seedLibrary(path)
+        val staging = Path.of(path).parent.resolve("export-staging")
+        val blocked = AtomicReference<Path>()
+        val desktop = Desktop(path, beforePublish = { blocked.set(blockStagedDeletion(staging)) })
+        try {
+            val review = desktop.reviewed(ExportRequest(desktop.ready(), ExportTarget.Mihon, paths = true))
+            val chosen = Files.writeString(folder.resolve("export.tachibk"), "earlier")
+            assertEquals(ExportStep.Saved(review), desktop.saved(chosen))
+            assertNotNull(blocked.get())
+            assertEquals(2, decoded(chosen, AndroidBackupApp.Mihon).series.size)
+            assertEquals(listOf("export.tachibk"), names(folder))
+            assertEquals(0L, desktop.memory.inUse)
+        } finally {
+            desktop.close()
+            blocked.get()?.let(::unblock)
+        }
+    }
+
+    @Test
     fun cancellingJustBeforeTheMoveLeavesTheEarlierFile() = exportTest { path, folder ->
         seedLibrary(path)
         val destination = Files.writeString(folder.resolve("export.tachibk"), "earlier")
@@ -540,4 +563,16 @@ class DesktopBackupExportsTest {
             desktop.close()
         }
     }
+}
+
+/** Puts a folder that is not empty in place of the one staged file in [staging], so deleting it fails. Returns its content. */
+internal fun blockStagedDeletion(staging: Path): Path {
+    val staged = Files.list(staging).use { it.toList() }.single()
+    Files.delete(staged)
+    return Files.createFile(Files.createDirectory(staged).resolve("marker"))
+}
+
+internal fun unblock(marker: Path) {
+    Files.delete(marker)
+    Files.delete(marker.parent)
 }
