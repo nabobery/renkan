@@ -4,6 +4,9 @@ import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteStatement
 import kotlin.time.Instant
 
+/** The request's chapter belongs to an edition in the library. */
+private const val LIVE = "chapter_id IN (SELECT c.id FROM chapter c JOIN edition e ON e.id = c.edition_id WHERE e.removed_at IS NULL AND $EDITION_ADDED)"
+
 /** Reads the download queue within a transaction. [requireActive] throws once the transaction has ended. */
 internal open class SqlDownloadsReader(
     private val connection: SQLiteConnection,
@@ -20,7 +23,7 @@ internal open class SqlDownloadsReader(
 
     override fun next(now: Instant): DownloadRequest? = list(
         """
-        $REQUEST_COLUMNS WHERE state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+        $REQUEST_COLUMNS WHERE state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?) AND $LIVE
         ORDER BY position, sequence LIMIT 1
         """,
         now.toEpochMilliseconds(),
@@ -104,13 +107,14 @@ internal class SqlDownloadsWriter(
     }
 
     override fun finish(id: DownloadRequestId, expected: DownloadState, outcome: DownloadOutcome): Boolean = guard.run {
+        if (expected != DownloadState.Queued) return@run false
         val request = request(id)?.takeIf { it.status.state == expected } ?: return@run false
         when (outcome) {
             DownloadOutcome.Downloaded -> delete(request)
-            is DownloadOutcome.RetryAt -> execute(
-                "UPDATE download_request SET state = 'queued', reason = NULL, attempts = attempts + 1, next_attempt_at = ? WHERE id = ?",
+            is DownloadOutcome.RetryAt -> return@run execute(
+                "UPDATE download_request SET attempts = attempts + 1, next_attempt_at = ? WHERE id = ? AND $LIVE",
                 outcome.at.toEpochMilliseconds(), id.value,
-            )
+            ) == 1
             is DownloadOutcome.Wait -> execute(
                 "UPDATE download_request SET state = 'waiting', reason = ?, next_attempt_at = NULL WHERE id = ?",
                 outcome.reason.code, id.value,
@@ -126,9 +130,19 @@ internal class SqlDownloadsWriter(
     override fun usePages(id: DownloadRequestId, expected: DownloadState, revisionId: ManifestRevisionId): Boolean = guard.run {
         if (expected != DownloadState.Failed) return@run false
         val request = request(id)?.takeIf { it.status.state == expected } ?: return@run false
+        setPages(request, revisionId)
+        true
+    }
+
+    private fun setPages(request: DownloadRequest, revisionId: ManifestRevisionId) {
         val ofChapter = list("SELECT 1 FROM manifest_revision WHERE id = ? AND chapter_id = ?", revisionId.value, request.chapterId.value) { true }
         if (ofChapter.isEmpty()) stale("The chapter has no such pages.")
-        execute("UPDATE download_request SET manifest_revision_id = ? WHERE id = ?", revisionId.value, id.value)
+        execute("UPDATE download_request SET manifest_revision_id = ? WHERE id = ?", revisionId.value, request.id.value)
+    }
+
+    override fun pinPages(id: DownloadRequestId, expected: DownloadState, revisionId: ManifestRevisionId): Boolean = guard.run {
+        val request = request(id)?.takeIf { it.status.state == expected && it.revisionId == null } ?: return@run false
+        setPages(request, revisionId)
         true
     }
 
@@ -207,9 +221,6 @@ internal class SqlDownloadsWriter(
     private fun stale(message: String): Nothing = throw DownloadRequestStaleException(message)
 
     private companion object {
-        /** The request's chapter belongs to an edition in the library. */
-        const val LIVE = "chapter_id IN (SELECT c.id FROM chapter c JOIN edition e ON e.id = c.edition_id WHERE e.removed_at IS NULL AND $EDITION_ADDED)"
-
         /** The request does not wait for the person to confirm the source's new account, which only its own resume does. */
         const val NOT_CONFIRMING = "NOT (state = 'waiting' AND reason = 'account_changed')"
     }

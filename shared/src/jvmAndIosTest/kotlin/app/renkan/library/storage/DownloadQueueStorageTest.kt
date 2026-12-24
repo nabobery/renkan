@@ -270,6 +270,115 @@ class DownloadQueueStorageTest {
     }
 
     @Test
+    fun attemptsFinishOnlyQueuedRequestsOfEditionsInTheLibrary() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val (a) = db.add("Live", chapters = 1).chapters
+            val paused = db.add("Paused", chapters = 1)
+            val gone = db.add("Gone", chapters = 1)
+            val (x) = paused.chapters
+            val (z) = gone.chapters
+            db.write { it.downloads.enqueue(listOf(a, x, z), DownloadOrigin.Person, at) }
+            db.change(a) { finish(it, DownloadState.Queued, DownloadOutcome.Wait(DownloadWait.AccountChanged)) }
+            db.write { it.removeEdition(paused.edition, at) }
+            db.write { it.downloads.pauseFor(paused.edition) }
+            db.write { it.removeEdition(gone.edition, at) }
+            val before = db.read { it.downloads.requests() }
+            assertEquals(DownloadStatus.Paused(DownloadPause.EditionRemoved), db.request(x).status)
+
+            val outcomes = listOf(
+                DownloadOutcome.Downloaded,
+                DownloadOutcome.RetryAt(later),
+                DownloadOutcome.Wait(DownloadWait.SignInNeeded),
+                DownloadOutcome.Fail(DownloadFailure.RetriesExhausted),
+            )
+            for (outcome in outcomes) {
+                assertFalse(db.change(a) { finish(it, DownloadState.Waiting, outcome) }, "waiting for the account: $outcome")
+                assertFalse(db.change(x) { finish(it, DownloadState.Paused, outcome) }, "paused for the removal: $outcome")
+            }
+            assertFalse(db.change(z) { finish(it, DownloadState.Queued, DownloadOutcome.RetryAt(later)) }, "a removed edition is not tried again")
+
+            assertEquals(before, db.read { it.downloads.requests() })
+            assertNull(db.read { it.downloads.next(later) })
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun theNextRequestIsOfAnEditionInTheLibrary() = libraryTest { path ->
+        val profile = SourceLinkFixture.addSources(path).first()
+        val ticket = SourceLinkFixture.ticket(path, profile)
+        val (outside, removed, live) = withLibrary(path) { db ->
+            val edition = db.write { it.remote.addEdition(ticket, SourceLinkFixture.listing(listOf("/one")), ImportFixture.at) }
+            val outside = db.read { it.chapters(edition.editionId) }.single().id
+            val removed = db.add("Removed", chapters = 1)
+            val (live) = db.add("Live", chapters = 1).chapters
+            db.write { it.downloads.enqueue(listOf(outside, removed.chapters.single(), live), DownloadOrigin.Rule, at) }
+            db.write { it.removeEdition(removed.edition, at) }
+            Triple(outside, removed.chapters.single(), live)
+        }
+        rawExecute(path, "UPDATE remote_edition SET added = 0")
+        withLibrary(path) { db ->
+            assertEquals(listOf(outside, removed, live), db.queue())
+            assertEquals(DownloadStatus.Queued(), db.request(removed).status)
+            assertEquals(live, db.read { it.downloads.next(at) }?.chapterId)
+        }
+        withLibrary(path) { db -> assertEquals(live, db.read { it.downloads.next(later) }?.chapterId, "reopened") }
+    }
+
+    @Test
+    fun aRequestAskedForBeforeItsPagesWereKnownGetsThemOnce() = libraryTest { path ->
+        val profile = SourceLinkFixture.addSources(path).first()
+        val ticket = SourceLinkFixture.ticket(path, profile)
+        val (first, second) = withLibrary(path) { db ->
+            val edition = db.write { it.remote.addEdition(ticket, SourceLinkFixture.listing(listOf("/one", "/two"), seriesKey = "/series"), ImportFixture.at) }
+            val chapters = db.read { it.chapters(edition.editionId) }.map { it.id }
+            val requests = db.write { it.downloads.enqueue(chapters, DownloadOrigin.Person, at) }
+            assertEquals(listOf(null, null), requests.map { it.revisionId })
+            requests
+        }
+        rawExecute(
+            path,
+            "INSERT INTO manifest_revision (id, chapter_id, revision) VALUES ('one-1', '${first.chapterId.value}', 1), " +
+                "('one-2', '${first.chapterId.value}', 2), ('two-1', '${second.chapterId.value}', 1)",
+        )
+        withLibrary(path) { db ->
+            assertFalse(db.write { it.downloads.pinPages(first.id, DownloadState.Paused, ManifestRevisionId("one-1")) }, "another state")
+            assertTrue(db.write { it.downloads.pinPages(first.id, DownloadState.Queued, ManifestRevisionId("one-1")) })
+            assertFailsWith<DownloadRequestStaleException> {
+                db.write { it.downloads.pinPages(second.id, DownloadState.Queued, ManifestRevisionId("one-1")) }
+            }
+            assertNull(db.request(second.chapterId).revisionId)
+        }
+        withLibrary(path) { db ->
+            assertEquals(first.copy(revisionId = ManifestRevisionId("one-1")), db.request(first.chapterId))
+            assertFalse(db.write { it.downloads.pinPages(first.id, DownloadState.Queued, ManifestRevisionId("one-2")) }, "pages already known")
+            db.change(first.chapterId) { finish(it, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.PagesChanged)) }
+            assertFalse(db.write { it.downloads.pinPages(first.id, DownloadState.Failed, ManifestRevisionId("one-2")) }, "failed too")
+            assertEquals(ManifestRevisionId("one-1"), db.request(first.chapterId).revisionId)
+            assertTrue(db.write { it.downloads.pinPages(second.id, DownloadState.Queued, ManifestRevisionId("two-1")) })
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun resumingEverythingLeavesAPersonsPauseOfARemovedEdition() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val book = db.add(chapters = 1)
+            val (a) = book.chapters
+            db.write { it.downloads.enqueue(book.chapters, DownloadOrigin.Person, at) }
+            assertTrue(db.change(a) { pause(it, DownloadState.Queued) })
+            db.write { it.removeEdition(book.edition, at) }
+
+            assertEquals(0, db.write { it.downloads.resumeAll() })
+            assertEquals(DownloadStatus.Paused(DownloadPause.ByPerson), db.request(a).status)
+
+            db.write { it.restoreEdition(book.edition) }
+            assertEquals(1, db.write { it.downloads.resumeAll() })
+            assertEquals(DownloadStatus.Queued(), db.request(a).status)
+        }
+    }
+
+    @Test
     fun chaptersOfEditionsOutsideTheLibraryCannotBeAskedFor() = libraryTest { path ->
         val profile = SourceLinkFixture.addSources(path).first()
         val ticket = SourceLinkFixture.ticket(path, profile)

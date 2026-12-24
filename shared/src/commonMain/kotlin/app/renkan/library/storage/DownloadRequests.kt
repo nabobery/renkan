@@ -120,7 +120,7 @@ interface DownloadRequestsReader {
 
     fun requestFor(chapterId: ChapterId): DownloadRequest?
 
-    /** The first queued request in queue order that may be tried at [now]. */
+    /** The first queued request of an edition in the library, in queue order, that may be tried at [now]. */
     fun next(now: Instant): DownloadRequest?
 }
 
@@ -137,6 +137,10 @@ interface DownloadRequestsWriter : DownloadRequestsReader {
      */
     fun enqueue(chapters: List<ChapterId>, origin: DownloadOrigin, at: Instant): List<DownloadRequest>
 
+    /**
+     * Records how an attempt ended. Applies only to a request that is still queued, so [expected] other than
+     * [DownloadState.Queued] does nothing. [DownloadOutcome.RetryAt] also does nothing for an edition not in the library.
+     */
     fun finish(id: DownloadRequestId, expected: DownloadState, outcome: DownloadOutcome): Boolean
 
     /**
@@ -145,6 +149,13 @@ interface DownloadRequestsWriter : DownloadRequestsReader {
      * @throws DownloadRequestStaleException when [revisionId] is not a revision of the request's chapter.
      */
     fun usePages(id: DownloadRequestId, expected: DownloadState, revisionId: ManifestRevisionId): Boolean
+
+    /**
+     * Records that the request downloads the pages of [revisionId], once: only while it names no revision yet, in any state.
+     *
+     * @throws DownloadRequestStaleException when [revisionId] is not a revision of the request's chapter.
+     */
+    fun pinPages(id: DownloadRequestId, expected: DownloadState, revisionId: ManifestRevisionId): Boolean
 
     /** Pauses a queued or waiting request for the person. A request waiting on [DownloadWait.AccountChanged] stays as it is. */
     fun pause(id: DownloadRequestId, expected: DownloadState): Boolean
