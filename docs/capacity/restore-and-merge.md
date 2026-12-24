@@ -1,6 +1,6 @@
 # Restore and merge capacity
 
-This records what restoring and merging a backup cost on generated libraries, and proposes the most each platform and heap class should admit. The desktop app restores and merges within the [limits below](#desktop-limits-in-use). Android offers neither yet: [ADR 0020](../adr/0020-merging-a-backup-into-a-collection.md) keeps merging unavailable there until a phone has been measured.
+This records what restoring and merging a backup cost on generated libraries, and proposes the most each platform and heap class should admit. The desktop app restores and merges within the [limits below](#desktop-limits-in-use). Android offers neither yet: [ADR 0020](../adr/0020-merging-a-backup-into-a-collection.md) keeps merging unavailable there until a phone limit is set. One phone has been measured, below.
 
 The harness is in `shared/src/capacityTest`, and the scripts that run it are in [`tools/capacity`](../../tools/capacity/README.md). Each run drives the real `LibraryController` and `RestoreController` through a generated Mihon backup, in a fresh process with fresh data. The raw results stay under `shared/build/capacity/`. No backup, library or path is committed.
 
@@ -249,6 +249,41 @@ From the re-run. The desktop reports no native peak. "Merge share peak" is the m
 | 512 | merge | largesttitle | 200,000 | 5/5 | merged | 6,210 | - | 695 | 917 | - | 1,455 / 27 | 48 | 277 | - | 428 | 134 |
 | 512 | merge | widetext | 200,000 | 5/5 | refusedByPreviewLimits | - | - | 67 | - | - | - | - | 101 | - | 187 | 15 |
 
+### Phone
+
+One phone, measured with the [normal-heap test build](../../tools/capacity/README.md#normal-heap-android-runs) on 2026-12-24 from 07:49 to 08:02 UTC, at revision 98a6486:
+
+| | |
+| --- | --- |
+| Device | Nothing A142, Android 17 (API 37), arm64, 7.2 GiB of memory |
+| Runtime | ART, test APK without `largeHeap`, heap at the regular memory class of 256 MiB (large 512 MiB), no unused allocations |
+| Budget given to the restore | 112/192 of the class: 149.3 MiB. A restore keeps all of it for its preview. A library that can merge splits it into 112.0 MiB for the preview and 37.3 MiB for the merge |
+| Runs | 5 fresh runs of `restore` and `merge` in all four shapes at 1,000 and 20,000 chapters, 80 in all, every one passing and every log matched to its result |
+| Conditions | Charging over USB, 33–34 °C, thermal status 0 throughout, at least 142 GB free on the data volume |
+
+The phone isn't a disposable test device, so the batch left out the cold, rollback, refusal and 200,000 chapter rows, a full disk and a run under heat. Every figure is the worst of the five runs.
+
+| Scenario | Shape | Chapters | Passed | Outcome | Write (ms) | Save waits (ms) | First listing (ms) | Bookmark relist (ms) | Reopen (ms) | Rescan (ms) | Mixed / local-only rescan (ms) | Java peak (MiB) | Native peak (MiB) | PSS (MiB) | Database + journal (MiB) |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| restore | largesttitle | 1,000 | 5/5 | imported | 266 | 343 | 84 | 61 | 74 | 102 | - | 10 | 14 | 86 | 1.3 |
+| restore | largesttitle | 20,000 | 5/5 | imported | 4698 | 5384 | 693 | 391 | 431 | 873 | - | 21 | 17 | 108 | 12 |
+| restore | skew | 1,000 | 5/5 | imported | 309 | 383 | 75 | 66 | 95 | 100 | - | 11 | 14 | 84 | 1.5 |
+| restore | skew | 20,000 | 5/5 | imported | 4867 | 5639 | 772 | 458 | 595 | 982 | - | 19 | 17 | 108 | 13 |
+| restore | uniform | 1,000 | 5/5 | imported | 336 | 412 | 88 | 61 | 116 | 104 | - | 10 | 14 | 86 | 1.4 |
+| restore | uniform | 20,000 | 5/5 | imported | 4934 | 5730 | 797 | 469 | 515 | 982 | - | 18 | 18 | 105 | 13 |
+| restore | widetext | 1,000 | 5/5 | imported | 315 | 387 | 74 | 62 | 75 | 110 | - | 11 | 14 | 88 | 1.5 |
+| restore | widetext | 20,000 | 5/5 | imported | 5006 | 5807 | 803 | 484 | 557 | 995 | - | 19 | 18 | 110 | 14 |
+| merge | largesttitle | 1,000 | 5/5 | merged | 343 | - | 118 | - | 108 | - | 1124 / 1058 | 12 | 14 | 85 | 1.6 |
+| merge | largesttitle | 20,000 | 5/5 | merged | 5116 | - | 739 | - | 569 | - | 2263 / 1116 | 23 | 19 | 107 | 14 |
+| merge | skew | 1,000 | 5/5 | merged | 373 | - | 118 | - | 124 | - | 1250 / 1146 | 12 | 15 | 90 | 1.7 |
+| merge | skew | 20,000 | 5/5 | merged | 5413 | - | 816 | - | 669 | - | 2958 / 935 | 21 | 20 | 114 | 15 |
+| merge | uniform | 1,000 | 5/5 | merged | 379 | - | 123 | - | 97 | - | 1153 / 1094 | 12 | 15 | 88 | 1.7 |
+| merge | uniform | 20,000 | 5/5 | merged | 5620 | - | 860 | - | 697 | - | 2772 / 1019 | 22 | 20 | 116 | 15 |
+| merge | widetext | 1,000 | 5/5 | merged | 390 | - | 124 | - | 113 | - | 1186 / 1108 | 12 | 15 | 84 | 1.7 |
+| merge | widetext | 20,000 | 5/5 | merged | 5535 | - | 835 | - | 658 | - | 2436 / 993 | 23 | 20 | 116 | 16 |
+
+The merge share held at most 28.0 MiB, its two sets, 3/4 of the share.
+
 ### What the results say
 
 On the emulator:
@@ -270,7 +305,14 @@ On the desktop:
 - At 512 MiB the smaller preview now refuses the uniform, skewed and two-byte 200,000 chapter merges, which a restore at that class admits. The largest-title library is fewer records, still merges, and fails only the write gate (5.8–6.2 s).
 - Reopen in a cold run, which leaves out the JVM's own start, takes 150–200 ms even for 1,000 chapters, and at most 997 ms at 200,000.
 
-Both platforms agree on the shape of the cost. Memory is not what limits a large restore or merge here. The limit is the length of the single write transaction, and everything that waits behind it.
+On the phone:
+
+- Every restore and merge at 1,000 and 20,000 chapters completes in all four shapes, and memory is far from any limit. At 20,000 chapters the Java peak is at most 23 MiB of the 256 MiB class, native memory at most 20 MiB, and the process's PSS at most 116 MiB.
+- Every 1,000 chapter run passes every defined gate. Native headroom has no budget yet, so it stays undefined.
+- Every 20,000 chapter run fails only the 2 s gates. A restore writes in 4.4–5.0 s and a save asked for during it waits up to 5.8 s, and a merge writes in 5.0–5.6 s. That is about five times the emulator, which writes through the host's SSD. The first listing, relist, reopen and a restore's rescan with nothing connected stay under their gates.
+- A merge's mixed rescan takes up to 3.0 s and its local-only rescan up to 1.1 s. Neither has a gate.
+
+All three agree on the shape of the cost. Memory is not what limits a large restore or merge here. The limit is the length of the single write transaction, and everything that waits behind it.
 
 The first matrix's raw results carry an `admissibleUnderCurrentAccounting` field, which names the selected budget mode, not admission. The re-run's results drop it, and report `admitted`, both shares and the merge share's peak instead. The admission statements above follow outcomes. Java headroom qualifies a group only if every run actually had at least the requested heap; a group with any smaller heap is `n.a.`. The tables here retain the measured figures and have not been regenerated.
 
@@ -308,7 +350,7 @@ This profile proposes limits. The desktop app applies its 20,000 chapter cap, an
 
 Above 20,000 chapters, the 2 s write gate fails wherever the preview admits the file. Raising the cap needs either a shorter transaction or a decision to relax that gate. The gates say to investigate before relaxing one.
 
-The emulator rows are emulator results. A phone needs its own row before any Android limit is set.
+The emulator rows are emulator results. On the one phone measured, only 1,000 chapters passes every defined gate, with native headroom still undefined, and 20,000 chapters fails only the 2 s write and wait gates. No Android limit is set until the 2 s target is either kept, with a shorter write, or relaxed for phones.
 
 ### Desktop limits in use
 
@@ -322,19 +364,13 @@ These limits were measured through the harness, which hands the backup over dire
 
 ## Still needed from a physical device
 
-No phone results or native reserve have been established. The [normal-heap test build](../../tools/capacity/README.md#normal-heap-android-runs)
-can collect the restore and merge timings, both budget shares, peak merge reservation, native heap
-and process PSS. Record the device model, Android version, regular memory class, build revision,
-test conditions, outcomes and failed attempts alongside each set of results.
+[One phone](#phone) has been measured: a 256 MiB class, its write and wait times, both budget shares, the peak merge reservation, native memory and PSS. No native reserve has been set. Native heap and PSS overlap, and neither isolates the bundled SQLite page cache, so keep the native gate undefined until the cache is measured from the library's own SQLite connections during the write and listing.
 
-Native heap and PSS overlap. Neither isolates the bundled SQLite page cache. Collect cache usage
-from the library's own SQLite connections during the write and listing before choosing a reserve.
-Keep the native gate undefined until the measurements support a tested boundary.
+Record the device model, Android version, regular memory class, build revision, test conditions, outcomes and failed attempts alongside each set of results. Still needed, most of it on a disposable test device:
 
-- Real memory classes, including a low-memory phone below 192 MiB, measured without the unused-allocation stand-in.
-- The preview and merge shares and the peak merge reservation on each device.
-- Native memory and PSS on real hardware, including SQLite's page cache, and a native budget so that the native headroom gate can be judged.
-- Write, competing-wait and listing times on phone storage. The emulator writes through the host's SSD.
+- A low-memory phone below 192 MiB, and a second device of any class.
+- SQLite's page cache, measured on its own, and a native budget so that the native headroom gate can be judged.
+- The cold, rollback and refusal rows on a phone.
 - A cold launch of a release-like build of the app, not only reopening the library in the test process.
 - A full disk on the device's own file system. The harness fills the database by capping its page count, not by running out of space.
 - The system picker and file grants on the restore path. The harness hands the backup over directly.
