@@ -163,10 +163,11 @@ internal class SqlDownloadsWriter(
         ) == 1
     }
 
-    override fun retry(id: DownloadRequestId): Boolean = guard.run {
+    override fun retry(id: DownloadRequestId, expected: DownloadState): Boolean = guard.run {
+        if (expected != DownloadState.Failed) return@run false
         execute(
-            "UPDATE download_request SET state = 'queued', reason = NULL, attempts = 0, next_attempt_at = NULL WHERE id = ? AND state = 'failed' AND $LIVE",
-            id.value,
+            "UPDATE download_request SET state = 'queued', reason = NULL, attempts = 0, next_attempt_at = NULL WHERE id = ? AND state = ? AND $LIVE",
+            id.value, expected.code,
         ) == 1
     }
 

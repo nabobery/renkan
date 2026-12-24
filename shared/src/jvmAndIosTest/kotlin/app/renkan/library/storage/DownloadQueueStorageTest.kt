@@ -162,10 +162,16 @@ class DownloadQueueStorageTest {
             assertEquals(b, db.read { it.downloads.next(at) }?.chapterId)
             assertEquals(DownloadStatus.Queued(), db.request(c).status)
 
-            assertTrue(db.change(d) { retry(it) })
+            val failed = db.request(d)
+            for (state in DownloadState.entries - DownloadState.Failed) {
+                assertFalse(db.change(d) { retry(it, state) }, "retry as $state")
+            }
+            assertEquals(failed, db.request(d))
+            assertTrue(db.change(d) { retry(it, DownloadState.Failed) })
             assertEquals(DownloadStatus.Queued(), db.request(d).status)
             assertEquals(0, db.request(d).attempts)
-            assertFalse(db.change(d) { retry(it) })
+            assertFalse(db.change(d) { retry(it, DownloadState.Failed) })
+            assertFalse(db.change(d) { retry(it, DownloadState.Queued) })
         }
         assertEquals(emptyList(), integrityProblems(path))
     }
@@ -256,14 +262,14 @@ class DownloadQueueStorageTest {
             val before = db.read { it.downloads.requests() }
 
             assertFalse(db.change(a) { resume(it, DownloadState.Paused) }, "paused for the removal")
-            assertFalse(db.change(b) { retry(it) }, "failed, then removed")
+            assertFalse(db.change(b) { retry(it, DownloadState.Failed) }, "failed, then removed")
             assertEquals(0, db.write { it.downloads.resumeAll() })
             assertEquals(before, db.read { it.downloads.requests() })
 
             db.write { it.restoreEdition(book.edition) }
 
             assertTrue(db.change(a) { resume(it, DownloadState.Paused) })
-            assertTrue(db.change(b) { retry(it) })
+            assertTrue(db.change(b) { retry(it, DownloadState.Failed) })
             assertEquals(List(2) { DownloadStatus.Queued() }, db.read { r -> r.downloads.requests().map { it.status } })
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -490,7 +496,7 @@ class DownloadQueueStorageTest {
             assertFalse(db.write { it.downloads.usePages(request.id, DownloadState.Queued, next) })
             assertFailsWith<DownloadRequestStaleException> { db.write { it.downloads.usePages(request.id, DownloadState.Failed, other) } }
             assertTrue(db.write { it.downloads.usePages(request.id, DownloadState.Failed, next) })
-            assertTrue(db.write { it.downloads.retry(request.id) })
+            assertTrue(db.write { it.downloads.retry(request.id, DownloadState.Failed) })
 
             assertEquals(request.copy(revisionId = next), db.request(a))
         }

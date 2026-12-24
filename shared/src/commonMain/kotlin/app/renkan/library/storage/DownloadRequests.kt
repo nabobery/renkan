@@ -163,8 +163,8 @@ interface DownloadRequestsWriter : DownloadRequestsReader {
     /** Queues a paused or waiting request of an edition in the library again. Its attempts still count. */
     fun resume(id: DownloadRequestId, expected: DownloadState): Boolean
 
-    /** Queues a failed request of an edition in the library again with no attempts spent. */
-    fun retry(id: DownloadRequestId): Boolean
+    /** Queues a failed request of an edition in the library again with no attempts spent. Does nothing unless [expected] is [DownloadState.Failed]. */
+    fun retry(id: DownloadRequestId, expected: DownloadState): Boolean
 
     /** Moves the request to [position], or to the end when the queue is shorter. */
     fun moveTo(id: DownloadRequestId, expected: DownloadState, position: Int): Boolean
