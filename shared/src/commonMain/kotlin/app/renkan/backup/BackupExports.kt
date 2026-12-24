@@ -18,12 +18,18 @@ const val EXPORT_CATEGORIES_NOTE = "Importing category assignments may replace a
 const val KOMIKKU_FRESH_LIBRARY_WARNING = "Use this file only with a fresh Komikku library. Restoring it can overwrite dates, move your reading " +
     "position backwards and replace category assignments. Even if your favorites are empty, Komikku can still match titles outside your favorites."
 
+/** Shown, and acknowledged, before a file for Aidoku is prepared. Renkan cannot check the destination. */
+const val AIDOKU_RESTORE_WARNING = "Restoring this file in Aidoku replaces its library, categories, chapters and history. Its titles have no " +
+    "source in Aidoku and can't update."
+
 /** The app a file is written for. Each one says which choices and warnings apply to it. */
 sealed interface ExportTarget {
     /** The app and version the file was checked with. */
     val app: String
 
     val fileExtension: String
+
+    val savesNotes: Boolean
 
     val savesSearches: Boolean
 
@@ -33,6 +39,7 @@ sealed interface ExportTarget {
     data object Mihon : ExportTarget {
         override val app = "Mihon 0.21.3"
         override val fileExtension = "tachibk"
+        override val savesNotes = true
         override val savesSearches = false
         override val warning: String? = null
     }
@@ -40,12 +47,24 @@ sealed interface ExportTarget {
     data object Komikku : ExportTarget {
         override val app = "Komikku 1.14.2"
         override val fileExtension = "tachibk"
+        override val savesNotes = true
         override val savesSearches = true
         override val warning = KOMIKKU_FRESH_LIBRARY_WARNING
     }
 
+    data object Aidoku : ExportTarget {
+        override val app = "Aidoku 0.9.1"
+        override val fileExtension = "aib"
+        override val savesNotes = false
+        override val savesSearches = false
+        override val warning = AIDOKU_RESTORE_WARNING
+    }
+
     companion object {
-        val all: List<ExportTarget> = listOf(Mihon, Komikku)
+        val all: List<ExportTarget> = listOf(Mihon, Komikku, Aidoku)
+
+        /** The apps of [all], as a sentence lists them. */
+        val apps: String = all.map { it.app }.let { apps -> apps.dropLast(1).joinToString(", ") + " or " + apps.last() }
     }
 }
 
@@ -139,8 +158,8 @@ data class ExportState(
 interface BackupExports {
     val state: StateFlow<ExportState>
 
-    /** The most chapters one export holds. A larger library is refused before anything is written. */
-    val chapterLimit: Int
+    /** The most chapters one export for [target] holds. A larger library is refused before anything is written. */
+    fun chapterLimit(target: ExportTarget): Int
 
     /** Looks for the collections a file can be made from. */
     fun findSources()

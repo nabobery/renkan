@@ -104,7 +104,7 @@ internal fun ScheduledBackupsScreen(backups: ScheduledBackups, onBack: () -> Uni
             Recovery(state.recovery, backups)
             onExport?.let { export ->
                 Heading("Export for another app")
-                Explanation("Saves a file of your library or one collection that ${ExportTarget.all.joinToString(" or ") { it.app }} can restore.")
+                Explanation("Saves a file of your library or one collection that ${ExportTarget.apps} can restore.")
                 OutlinedButton(onClick = export, modifier = Modifier.repositoryContent()) { Text("Export a backup") }
             }
         }
