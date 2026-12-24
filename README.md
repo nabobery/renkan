@@ -51,3 +51,7 @@ Renkan is an independent reader. It does not host manga or include a catalog. Re
 ## Acknowledgments
 
 Renkan draws inspiration from Tachiyomi, [Mihon](https://github.com/mihonapp/mihon), and [Komikku](https://github.com/komikku-app/komikku). [Zoukan](https://github.com/JasperNg/zoukan) and [Dōchō](https://github.com/Grillza/docho) have helped inform the desktop and iOS designs.
+
+## License
+
+Renkan is licensed under the [Apache License 2.0](LICENSE). [NOTICE](NOTICE) lists the third-party code and names it includes.
