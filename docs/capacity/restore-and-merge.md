@@ -308,9 +308,9 @@ On the desktop:
 On the phone:
 
 - Every restore and merge at 1,000 and 20,000 chapters completes in all four shapes, and memory is far from any limit. At 20,000 chapters the Java peak is at most 23 MiB of the 256 MiB class, native memory at most 20 MiB, and the process's PSS at most 116 MiB.
-- Every 1,000 chapter run passes every gate.
-- Every 20,000 chapter run fails only the 2 s gates. A restore writes in 4.4–5.0 s and a save asked for during it waits up to 5.8 s, and a merge writes in 5.0–5.6 s. That is about five times the emulator, which writes through the host's SSD. The first listing, relist, reopen and rescans stay under their gates.
-- A merge's mixed rescan takes up to 3.0 s and its local-only rescan up to 1.1 s.
+- Every 1,000 chapter run passes every defined gate. Native headroom has no budget yet, so it stays undefined.
+- Every 20,000 chapter run fails only the 2 s gates. A restore writes in 4.4–5.0 s and a save asked for during it waits up to 5.8 s, and a merge writes in 5.0–5.6 s. That is about five times the emulator, which writes through the host's SSD. The first listing, relist, reopen and a restore's rescan with nothing connected stay under their gates.
+- A merge's mixed rescan takes up to 3.0 s and its local-only rescan up to 1.1 s. Neither has a gate.
 
 All three agree on the shape of the cost. Memory is not what limits a large restore or merge here. The limit is the length of the single write transaction, and everything that waits behind it.
 
@@ -350,7 +350,7 @@ This profile proposes limits. The desktop app applies its 20,000 chapter cap, an
 
 Above 20,000 chapters, the 2 s write gate fails wherever the preview admits the file. Raising the cap needs either a shorter transaction or a decision to relax that gate. The gates say to investigate before relaxing one.
 
-The emulator rows are emulator results. On the one phone measured, only 1,000 chapters passes every gate, and 20,000 chapters fails only the 2 s write and wait gates. No Android limit is set until the 2 s target is either kept, with a shorter write, or relaxed for phones.
+The emulator rows are emulator results. On the one phone measured, only 1,000 chapters passes every defined gate, with native headroom still undefined, and 20,000 chapters fails only the 2 s write and wait gates. No Android limit is set until the 2 s target is either kept, with a shorter write, or relaxed for phones.
 
 ### Desktop limits in use
 
