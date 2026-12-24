@@ -23,7 +23,7 @@ class ScheduleLockTest {
             .redirectError(ProcessBuilder.Redirect.DISCARD)
             .start()
         try {
-            assertEquals("locked", holder.inputStream.bufferedReader().readLine())
+            holder.awaitLocked()
             val lock = ScheduleLock(file)
             val waiting = launch(Dispatchers.Default, start = CoroutineStart.UNDISPATCHED) { lock.holding { } }
             withTimeout(30.seconds) {

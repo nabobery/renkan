@@ -82,6 +82,12 @@ internal object ScheduleLockHolder {
     }
 }
 
+/** Waits for a [ScheduleLockHolder] to say it holds the lock, failing instead of hanging if it never does. */
+internal fun Process.awaitLocked() {
+    val line = java.util.concurrent.CompletableFuture.supplyAsync { inputStream.bufferedReader().readLine() }
+    kotlin.test.assertEquals("locked", line.get(30, TimeUnit.SECONDS))
+}
+
 class DesktopEncryptedBackupsTest {
     private class Desktop(
         databasePath: String,
@@ -738,7 +744,7 @@ class DesktopEncryptedBackupsTest {
             .redirectError(ProcessBuilder.Redirect.DISCARD)
             .start()
         try {
-            assertEquals("locked", holder.inputStream.bufferedReader().readLine())
+            holder.awaitLocked()
             val desktop = Desktop(path, data, { 0L }, keys)
             try {
                 desktop.choose(folder)
