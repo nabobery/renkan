@@ -39,7 +39,10 @@ enum class DownloadWait(internal val code: String) {
     SourceTurnedOff("source_turned_off"),
     RuntimeUnsupported("runtime_unsupported"),
 
-    /** The source has another account than the one the download began with. */
+    /**
+     * The source has another account than the one the download began with. Only the person's own [DownloadRequestsWriter.resume]
+     * of the request, or cancelling it, ends this wait: pausing and removing the edition leave it as it is.
+     */
     AccountChanged("account_changed"),
 }
 
@@ -130,26 +133,26 @@ interface DownloadRequestsWriter : DownloadRequestsReader {
      * Asks for [chapters], in that order, at the end of the queue, and returns their requests. A chapter that has a
      * request keeps it with its place and state. One asked for by a person becomes the person's.
      *
-     * @throws DownloadRequestStaleException when a chapter is missing or its edition was removed. Nothing is stored then.
+     * @throws DownloadRequestStaleException when a chapter is missing or its edition is not in the library. Nothing is stored then.
      */
     fun enqueue(chapters: List<ChapterId>, origin: DownloadOrigin, at: Instant): List<DownloadRequest>
 
     fun finish(id: DownloadRequestId, expected: DownloadState, outcome: DownloadOutcome): Boolean
 
     /**
-     * Makes the request download the pages of [revisionId].
+     * Makes a failed request download the pages of [revisionId]. Does nothing unless [expected] is [DownloadState.Failed].
      *
      * @throws DownloadRequestStaleException when [revisionId] is not a revision of the request's chapter.
      */
     fun usePages(id: DownloadRequestId, expected: DownloadState, revisionId: ManifestRevisionId): Boolean
 
-    /** Pauses a queued or waiting request for the person. */
+    /** Pauses a queued or waiting request for the person. A request waiting on [DownloadWait.AccountChanged] stays as it is. */
     fun pause(id: DownloadRequestId, expected: DownloadState): Boolean
 
-    /** Queues a paused or waiting request again. Its attempts still count. */
+    /** Queues a paused or waiting request of an edition in the library again. Its attempts still count. */
     fun resume(id: DownloadRequestId, expected: DownloadState): Boolean
 
-    /** Queues a failed request again with no attempts spent. */
+    /** Queues a failed request of an edition in the library again with no attempts spent. */
     fun retry(id: DownloadRequestId): Boolean
 
     /** Moves the request to [position], or to the end when the queue is shorter. */
@@ -158,13 +161,16 @@ interface DownloadRequestsWriter : DownloadRequestsReader {
     /** Deletes the request. Its downloaded pages stay. */
     fun cancel(id: DownloadRequestId, expected: DownloadState): Boolean
 
-    /** Pauses every queued and waiting request for the person, and returns how many. */
+    /** Pauses every queued and waiting request for the person but those waiting on [DownloadWait.AccountChanged], and returns how many. */
     fun pauseAll(): Int
 
-    /** Queues every request the person paused again, and returns how many. */
+    /** Queues every request the person paused of an edition in the library again, and returns how many. */
     fun resumeAll(): Int
 
-    /** Pauses every request of the edition that is not failed, because the edition was removed, and returns how many. */
+    /**
+     * Pauses the edition's requests, because it was removed, and returns how many. Failed requests and those waiting on
+     * [DownloadWait.AccountChanged] stay as they are.
+     */
     fun pauseFor(editionId: EditionId): Int
 }
 

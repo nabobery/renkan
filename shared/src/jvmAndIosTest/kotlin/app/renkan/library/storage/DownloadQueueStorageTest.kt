@@ -245,6 +245,95 @@ class DownloadQueueStorageTest {
     }
 
     @Test
+    fun aRemovedEditionsRequestsComeBackOnlyOnceItIsRestored() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val book = db.add(chapters = 2)
+            val (a, b) = book.chapters
+            db.write { it.downloads.enqueue(book.chapters, DownloadOrigin.Person, at) }
+            db.change(b) { finish(it, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.RetriesExhausted)) }
+            db.write { it.removeEdition(book.edition, at) }
+            assertEquals(1, db.write { it.downloads.pauseFor(book.edition) })
+            val before = db.read { it.downloads.requests() }
+
+            assertFalse(db.change(a) { resume(it, DownloadState.Paused) }, "paused for the removal")
+            assertFalse(db.change(b) { retry(it) }, "failed, then removed")
+            assertEquals(0, db.write { it.downloads.resumeAll() })
+            assertEquals(before, db.read { it.downloads.requests() })
+
+            db.write { it.restoreEdition(book.edition) }
+
+            assertTrue(db.change(a) { resume(it, DownloadState.Paused) })
+            assertTrue(db.change(b) { retry(it) })
+            assertEquals(List(2) { DownloadStatus.Queued() }, db.read { r -> r.downloads.requests().map { it.status } })
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun chaptersOfEditionsOutsideTheLibraryCannotBeAskedFor() = libraryTest { path ->
+        val profile = SourceLinkFixture.addSources(path).first()
+        val ticket = SourceLinkFixture.ticket(path, profile)
+        val outside = withLibrary(path) { db ->
+            val edition = db.write { it.remote.addEdition(ticket, SourceLinkFixture.listing(listOf("/one")), ImportFixture.at) }
+            db.read { it.chapters(edition.editionId) }.single().id
+        }
+        rawExecute(path, "UPDATE remote_edition SET added = 0")
+        withLibrary(path) { db ->
+            val (a) = db.add().chapters
+
+            assertFailsWith<DownloadRequestStaleException> { db.write { it.downloads.enqueue(listOf(outside), DownloadOrigin.Rule, at) } }
+            assertFailsWith<DownloadRequestStaleException> { db.write { it.downloads.enqueue(listOf(a, outside), DownloadOrigin.Person, at) } }
+
+            assertEquals(emptyList(), db.queue())
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun aRequestWaitingForTheNewAccountWaitsUntilThePersonResumesIt() = libraryTest { path ->
+        val accountChanged = DownloadStatus.Waiting(DownloadWait.AccountChanged)
+        val (book, waiting) = withLibrary(path) { db ->
+            val book = db.add(chapters = 2)
+            db.write { it.downloads.enqueue(book.chapters, DownloadOrigin.Person, at) }
+            db.change(book.chapters[0]) { finish(it, DownloadState.Queued, DownloadOutcome.Wait(DownloadWait.AccountChanged)) }
+            book to db.request(book.chapters[0])
+        }
+        assertEquals(accountChanged, waiting.status)
+        withLibrary(path) { db ->
+            assertEquals(1, db.write { it.downloads.pauseAll() })
+            assertEquals(waiting, db.request(book.chapters[0]), "pause all")
+        }
+        withLibrary(path) { db ->
+            assertEquals(1, db.write { it.downloads.resumeAll() })
+            assertEquals(waiting, db.request(book.chapters[0]), "pause all, then resume all")
+
+            assertFalse(db.write { it.downloads.pause(waiting.id, DownloadState.Waiting) })
+            assertFalse(db.write { it.downloads.resume(waiting.id, DownloadState.Paused) })
+            assertEquals(waiting, db.request(book.chapters[0]), "pause, then resume")
+
+            db.write { it.removeEdition(book.edition, at) }
+            assertEquals(1, db.write { it.downloads.pauseFor(book.edition) })
+            assertEquals(waiting, db.request(book.chapters[0]), "removed")
+        }
+        withLibrary(path) { db ->
+            assertFalse(db.write { it.downloads.resume(waiting.id, DownloadState.Waiting) }, "not while removed")
+            db.write { it.restoreEdition(book.edition) }
+            db.change(book.chapters[1]) { resume(it, DownloadState.Paused) }
+            assertEquals(1, db.write { it.downloads.pauseAll() })
+            assertEquals(1, db.write { it.downloads.resumeAll() })
+            assertEquals(accountChanged, db.request(book.chapters[0]).status, "restored")
+        }
+        withLibrary(path) { db ->
+            assertEquals(accountChanged, db.request(book.chapters[0]).status, "reopened")
+            assertNull(db.read { it.downloads.next(later) }?.takeIf { it.id == waiting.id })
+
+            assertTrue(db.write { it.downloads.resume(waiting.id, DownloadState.Waiting) })
+            assertEquals(DownloadStatus.Queued(), db.request(book.chapters[0]).status)
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
     fun aRequestTakesNewPagesOnlyOfItsOwnChapter() = libraryTest { path ->
         withLibrary(path) { db ->
             val (a, b) = db.add().chapters
@@ -254,9 +343,13 @@ class DownloadQueueStorageTest {
             assertNotEquals(request.revisionId, next)
 
             val other = db.read { it.manifestRevisions(b).last().id }
-            assertFailsWith<DownloadRequestStaleException> { db.write { it.downloads.usePages(request.id, DownloadState.Queued, other) } }
-            assertFalse(db.write { it.downloads.usePages(request.id, DownloadState.Failed, next) })
-            assertTrue(db.write { it.downloads.usePages(request.id, DownloadState.Queued, next) })
+            assertFalse(db.write { it.downloads.usePages(request.id, DownloadState.Queued, next) }, "a queued request keeps its pages")
+            assertEquals(request, db.request(a))
+            assertTrue(db.write { it.downloads.finish(request.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.PagesChanged)) })
+            assertFalse(db.write { it.downloads.usePages(request.id, DownloadState.Queued, next) })
+            assertFailsWith<DownloadRequestStaleException> { db.write { it.downloads.usePages(request.id, DownloadState.Failed, other) } }
+            assertTrue(db.write { it.downloads.usePages(request.id, DownloadState.Failed, next) })
+            assertTrue(db.write { it.downloads.retry(request.id) })
 
             assertEquals(request.copy(revisionId = next), db.request(a))
         }

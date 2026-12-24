@@ -81,11 +81,11 @@ internal class SqlDownloadsWriter(
     override fun enqueue(chapters: List<ChapterId>, origin: DownloadOrigin, at: Instant): List<DownloadRequest> = guard.run {
         val asked = chapters.distinct()
         for (chapter in asked) {
-            val removed = list(
-                "SELECT e.removed_at IS NOT NULL FROM chapter c JOIN edition e ON e.id = c.edition_id WHERE c.id = ?",
+            val live = list(
+                "SELECT e.removed_at IS NULL AND $EDITION_ADDED FROM chapter c JOIN edition e ON e.id = c.edition_id WHERE c.id = ?",
                 chapter.value,
             ) { it.getLong(0) == 1L }.singleOrNull() ?: stale("The library has no such chapter.")
-            if (removed) stale("The chapter's title was removed from the library.")
+            if (!live) stale("The chapter's title is not in the library.")
             val existing = requestFor(chapter)
             if (existing == null) {
                 execute(
@@ -124,6 +124,7 @@ internal class SqlDownloadsWriter(
     }
 
     override fun usePages(id: DownloadRequestId, expected: DownloadState, revisionId: ManifestRevisionId): Boolean = guard.run {
+        if (expected != DownloadState.Failed) return@run false
         val request = request(id)?.takeIf { it.status.state == expected } ?: return@run false
         val ofChapter = list("SELECT 1 FROM manifest_revision WHERE id = ? AND chapter_id = ?", revisionId.value, request.chapterId.value) { true }
         if (ofChapter.isEmpty()) stale("The chapter has no such pages.")
@@ -135,7 +136,7 @@ internal class SqlDownloadsWriter(
         execute(
             """
             UPDATE download_request SET state = 'paused', reason = ?, next_attempt_at = NULL
-            WHERE id = ? AND state = ? AND state IN ('queued', 'waiting')
+            WHERE id = ? AND state = ? AND state IN ('queued', 'waiting') AND $NOT_CONFIRMING
             """,
             DownloadPause.ByPerson.code, id.value, expected.code,
         ) == 1
@@ -143,14 +144,14 @@ internal class SqlDownloadsWriter(
 
     override fun resume(id: DownloadRequestId, expected: DownloadState): Boolean = guard.run {
         execute(
-            "UPDATE download_request SET state = 'queued', reason = NULL, next_attempt_at = NULL WHERE id = ? AND state = ? AND state IN ('paused', 'waiting')",
+            "UPDATE download_request SET state = 'queued', reason = NULL, next_attempt_at = NULL WHERE id = ? AND state = ? AND state IN ('paused', 'waiting') AND $LIVE",
             id.value, expected.code,
         ) == 1
     }
 
     override fun retry(id: DownloadRequestId): Boolean = guard.run {
         execute(
-            "UPDATE download_request SET state = 'queued', reason = NULL, attempts = 0, next_attempt_at = NULL WHERE id = ? AND state = 'failed'",
+            "UPDATE download_request SET state = 'queued', reason = NULL, attempts = 0, next_attempt_at = NULL WHERE id = ? AND state = 'failed' AND $LIVE",
             id.value,
         ) == 1
     }
@@ -177,13 +178,13 @@ internal class SqlDownloadsWriter(
 
     override fun pauseAll(): Int = guard.run {
         execute(
-            "UPDATE download_request SET state = 'paused', reason = ?, next_attempt_at = NULL WHERE state IN ('queued', 'waiting')",
+            "UPDATE download_request SET state = 'paused', reason = ?, next_attempt_at = NULL WHERE state IN ('queued', 'waiting') AND $NOT_CONFIRMING",
             DownloadPause.ByPerson.code,
         )
     }
 
     override fun resumeAll(): Int = guard.run {
-        execute("UPDATE download_request SET state = 'queued', reason = NULL WHERE state = 'paused' AND reason = ?", DownloadPause.ByPerson.code)
+        execute("UPDATE download_request SET state = 'queued', reason = NULL WHERE state = 'paused' AND reason = ? AND $LIVE", DownloadPause.ByPerson.code)
     }
 
     override fun pauseFor(editionId: EditionId): Int = guard.run {
@@ -191,7 +192,7 @@ internal class SqlDownloadsWriter(
             """
             UPDATE download_request SET state = 'paused', reason = ?1, next_attempt_at = NULL
             WHERE chapter_id IN (SELECT id FROM chapter WHERE edition_id = ?2)
-                AND state IN ('queued', 'waiting', 'paused') AND reason IS NOT ?1
+                AND state IN ('queued', 'waiting', 'paused') AND reason IS NOT ?1 AND $NOT_CONFIRMING
             """,
             DownloadPause.EditionRemoved.code, editionId.value,
         )
@@ -204,4 +205,12 @@ internal class SqlDownloadsWriter(
     }
 
     private fun stale(message: String): Nothing = throw DownloadRequestStaleException(message)
+
+    private companion object {
+        /** The request's chapter belongs to an edition in the library. */
+        const val LIVE = "chapter_id IN (SELECT c.id FROM chapter c JOIN edition e ON e.id = c.edition_id WHERE e.removed_at IS NULL AND $EDITION_ADDED)"
+
+        /** The request does not wait for the person to confirm the source's new account, which only its own resume does. */
+        const val NOT_CONFIRMING = "NOT (state = 'waiting' AND reason = 'account_changed')"
+    }
 }

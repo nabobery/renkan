@@ -64,7 +64,7 @@ A request paused and resumed while an attempt still runs keeps its ID, so the qu
 
 #### Order
 
-A request has a position, counted from 0, and a sequence that grows with each new request. The queue is ordered by position, then sequence. A new request goes to the end. Moving a request shifts those between its old and new place by one, and a request that leaves the queue closes its gap, so positions stay 0 to n − 1. Positions are not unique in the schema, because SQLite checks a unique column row by row while one `UPDATE` shifts them, and the sequence breaks any tie. Moving a request does not change its state, so the attempt that runs it can still finish it.
+`position` is the person's order of the queue, counted from 0. It stays dense, from 0 to n − 1: a new request goes to the end, moving a request shifts those between its old and new place by one, and a request that is cancelled or done closes its gap. `sequence` is given once, when the request is made, only increases from one request to the next, and never changes. The queue is ordered by position, then sequence. Positions are not unique in the schema, because SQLite checks a unique column row by row while one `UPDATE` shifts them, and the sequence breaks any tie. Moving a request does not change its state, so the attempt that runs it can still finish it.
 
 #### States and reasons
 
@@ -83,17 +83,19 @@ A request is `queued`, `waiting`, `paused` or `failed`. Every state but `queued`
 | `failed` | `retries_exhausted` | The chapter could not be opened, or a page read, within the attempts allowed. |
 | `failed` | `pages_changed` | The source lists other pages than the revision the request downloads. |
 
-A source that refuses for now makes the request wait without spending an attempt. Resuming a waiting request queues it again. Turning a source off and its extension going missing are told apart because the person can undo the first in Renkan.
+A source that refuses for now makes the request wait without spending an attempt. Resuming a waiting request queues it again.
+
+A request waiting on `account_changed` needs the person to confirm that the download may go on as the new account. Pausing one request, pausing everything and removing its edition leave such a request as it is, since it does not run anyway, so no later resume of everything or restoration lets it run under the new account. Only the person's own resume of that request, which is the confirmation, or cancelling it ends the wait. Turning a source off and its extension going missing are told apart because the person can undo the first in Renkan.
 
 A failed attempt that will be tried again keeps the request `queued` and sets `next_attempt_at`, and the queue skips it until then. Such an attempt, and one that fails the request, count in `attempts`. Retrying a failed request queues it with no attempts spent.
 
-A request names the revision whose pages it downloads: the chapter's current one when it is asked for, or none until the chapter's pages are first known. A foreign key through `manifest_revision (chapter_id, id)` keeps it a revision of the same chapter. **Use new pages** points a request that failed with `pages_changed` at the new revision and retries it.
+A request names the revision whose pages it downloads: the chapter's current one when it is asked for, or none until the chapter's pages are first known. A foreign key through `manifest_revision (chapter_id, id)` keeps it a revision of the same chapter. Only a failed request can be pointed at other pages, so a late result of an attempt never lands on pages it did not download. **Use new pages** points a request that failed with `pages_changed` at the new revision and retries it.
 
 Whether the network may be used and whether the device is full apply to the whole queue. They are kept in memory and need no reason on any request.
 
 #### Removing an edition
 
-Removing an edition pauses its requests that are queued, waiting or paused by the person, with the reason `edition_removed`. Failed requests stay failed. The edition's downloaded copies are kept, as [ADR 0004](./0004-device-local-file-access-and-relink.md) keeps files, and retention leaves them alone. Resuming everything leaves these requests paused. The queue will make this call when an edition is removed.
+Removing an edition pauses its requests that are queued, waiting or paused by the person, with the reason `edition_removed`. Failed requests stay failed. While the edition is out of the library, none of its requests can be resumed or retried, and none of its chapters asked for; the same holds for an edition that was never added. Once it is restored, resuming one of these requests queues it again. The edition's downloaded copies are kept, as [ADR 0004](./0004-device-local-file-access-and-relink.md) keeps files, and retention leaves them alone. Resuming everything leaves these requests paused. The queue will make this call when an edition is removed.
 
 #### On this device only
 
