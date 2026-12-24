@@ -256,6 +256,28 @@ class SecretStoreTest {
     }
 
     @Test
+    fun aSecretStillReadableAfterItsRemovalStaysRecorded() {
+        val keys = MemorySecretStore()
+        val file = Files.createTempDirectory("data").resolve("secret-removals.txt")
+        keys.save(name, RecoverySecret.generate())
+        val ignoringDeletes = object : SecretStore by keys {
+            override fun delete(name: String) = Unit
+        }
+        val removals = SecretRemovals(ignoringDeletes, file)
+        assertTrue(removals.record(name))
+        removals.remove(name)
+        assertEquals(listOf(name), Files.readAllLines(file))
+        val unreadable = object : SecretStore by keys {
+            override fun load(name: String): RecoverySecret? = throw SecretStoreFailed()
+        }
+        SecretRemovals(unreadable, file).retry(emptySet())
+        assertEquals(listOf(name), Files.readAllLines(file))
+        SecretRemovals(keys, file).retry(emptySet())
+        assertFalse(Files.exists(file))
+        assertNull(keys.entries[name])
+    }
+
+    @Test
     fun aRecordedNameInUseKeepsItsSecretThroughEveryRetry() {
         val keys = MemorySecretStore()
         val removals = SecretRemovals(keys, Files.createTempDirectory("data").resolve("secret-removals.txt"))

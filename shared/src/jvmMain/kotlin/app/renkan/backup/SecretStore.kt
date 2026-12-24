@@ -125,9 +125,10 @@ internal class SecretRemovals(private val keys: SecretStore, private val file: P
         }
     }
 
+    /** Only a read that finds nothing after the deletion counts, so a store that reports success but keeps it fails. */
     private fun removed(name: String) = try {
         keys.delete(name)
-        true
+        keys.load(name) == null
     } catch (_: SecretStoreFailed) {
         false
     }
