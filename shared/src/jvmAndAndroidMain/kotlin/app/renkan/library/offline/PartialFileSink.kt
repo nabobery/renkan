@@ -1,6 +1,8 @@
 package app.renkan.library.offline
 
 import app.renkan.library.index.PageSink
+import app.renkan.library.storage.OfflineCopyId
+import app.renkan.library.storage.PageToKeep
 import java.io.Closeable
 import java.io.IOException
 import java.nio.file.Files
@@ -10,20 +12,24 @@ import java.security.MessageDigest
 import kotlin.uuid.Uuid
 
 /**
- * Writes one page of a copy to a private `.partial` file while it is read and checked. [finish] forces it to the
- * device, reads it back, compares it with the page's digest and moves it over the page's file. Closing the sink
- * deletes what was written unless it was moved into place.
+ * Writes one page of a copy to a private `.partial` file while it is read and checked. Finishing forces it to the
+ * device, reads it back, compares it with the page's digest from the library and moves it over the page's file.
+ * Closing the sink deletes what was written unless it was moved into place. Made by [OfflineStore.sink].
  *
  * File errors are [OfflineStorageException]s. Writing stops with [OfflineStorageFailure.Full] before the free space
  * would fall below [headroomBytes].
  */
 class PartialFileSink internal constructor(
+    internal val store: OfflineStore,
+    internal val copy: OfflineCopyId,
+    internal val page: PageToKeep,
     private val folder: Path,
-    private val ordinal: Int,
-    private val sha256: String,
     private val headroomBytes: Long,
     private val files: OfflineFiles,
 ) : PageSink, Closeable {
+
+    private val ordinal = page.ordinal
+    private val sha256 = page.sha256
 
     init {
         require(ordinal >= 0)
@@ -34,7 +40,9 @@ class PartialFileSink internal constructor(
     private var file: PartialFile? = null
     private var declared: Long? = null
     private var count = 0L
-    private var moved = false
+    internal var moved = false
+        private set
+    private var closed = false
 
     override fun begin(declaredBytes: Long?) {
         check(file == null && !moved && count == 0L) { "The page was begun already." }
@@ -68,7 +76,10 @@ class PartialFileSink internal constructor(
         return count
     }
 
+    /** Deletes what was written unless it was moved into place, and lets the store write the next page. */
     override fun close() {
+        if (closed) return
+        closed = true
         try {
             file?.close()
         } catch (_: IOException) {
@@ -82,6 +93,7 @@ class PartialFileSink internal constructor(
                 // The next start deletes it.
             }
         }
+        store.endWrite()
     }
 
     private fun requireRoom(bytes: Long) {

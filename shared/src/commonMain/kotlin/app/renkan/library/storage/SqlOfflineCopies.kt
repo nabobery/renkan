@@ -18,21 +18,38 @@ internal open class SqlOfflineCopiesReader(
         list("$COPY_COLUMNS WHERE c.chapter_id = ? AND c.manifest_revision_id = ?", chapterId.value, revisionId.value) { it.toCopy() }
             .singleOrNull()
 
-    private fun copies(where: String, arguments: Array<Any?>): List<OfflineCopyPages> {
-        val copies = LinkedHashMap<OfflineCopyId, Pair<OfflineCopy, MutableList<OfflinePage>>>()
+    override fun pageToKeep(copyId: OfflineCopyId, pageId: PageId): PageToKeep? =
         list(
             """
+            SELECT p.ordinal, p.content_sha256 FROM offline_copy c JOIN page p ON p.manifest_revision_id = c.manifest_revision_id
+            WHERE c.id = ? AND p.id = ? AND p.content_sha256 IS NOT NULL AND p.failure IS NULL
+            """,
+            copyId.value, pageId.value,
+        ) { PageToKeep(pageId, it.getLong(0).toInt(), it.getText(1)) }.singleOrNull()
+
+    private fun copies(where: String, arguments: Array<Any?>): List<OfflineCopyPages> {
+        requireActive()
+        val sql = """
             SELECT c.id, c.chapter_id, c.manifest_revision_id, c.state, c.kept, c.created_at, p.id, p.ordinal, o.byte_count, p.content_sha256
             FROM offline_copy c LEFT JOIN offline_page o ON o.copy_id = c.id LEFT JOIN page p ON p.id = o.page_id
             $where ORDER BY c.id, p.ordinal
-            """,
-            *arguments,
-        ) { row ->
-            val copy = row.toCopy()
-            val pages = copies.getOrPut(copy.id) { copy to mutableListOf() }.second
-            if (!row.isNull(6)) pages += OfflinePage(PageId(row.getText(6)), row.getLong(7).toInt(), row.getLong(8), row.getText(9))
+        """
+        return connection.prepare(sql.trimIndent()).use { row ->
+            row.bindAll(*arguments)
+            buildList {
+                var copy: OfflineCopy? = null
+                val pages = mutableListOf<OfflinePage>()
+                while (row.step()) {
+                    if (copy?.id?.value != row.getText(0)) {
+                        copy?.let { add(OfflineCopyPages(it, pages.toList())) }
+                        copy = row.toCopy()
+                        pages.clear()
+                    }
+                    if (!row.isNull(6)) pages += OfflinePage(PageId(row.getText(6)), row.getLong(7).toInt(), row.getLong(8), row.getText(9))
+                }
+                copy?.let { add(OfflineCopyPages(it, pages.toList())) }
+            }
         }
-        return copies.values.map { (copy, pages) -> OfflineCopyPages(copy, pages) }
     }
 
     protected fun SQLiteStatement.toCopy() = OfflineCopy(
@@ -88,17 +105,17 @@ internal class SqlOfflineCopiesWriter(
         copy
     }
 
-    override fun keepPage(copyId: OfflineCopyId, pageId: PageId, byteCount: Long, at: Instant): OfflineCopyState = guard.run {
+    override fun keepPage(copyId: OfflineCopyId, pageId: PageId, sha256: String, byteCount: Long, at: Instant): OfflineCopyState = guard.run {
         require(byteCount > 0) { "A kept page has bytes." }
         val copy = list("$COPY_COLUMNS WHERE c.id = ?", copyId.value) { it.toCopy() }.singleOrNull()
             ?: stale("The download was deleted.")
         if (copy.state == OfflineCopyState.Releasing) stale("The download is being deleted.")
         if (currentRevision(copy.chapterId) != copy.revisionId) stale("The chapter has other pages now.")
         val page = list(
-            "SELECT content_sha256 IS NOT NULL AND failure IS NULL AND ifnull(byte_count = ?, 1) FROM page WHERE id = ? AND manifest_revision_id = ?",
-            byteCount, pageId.value, copy.revisionId.value,
+            "SELECT content_sha256 IS ? AND failure IS NULL AND ifnull(byte_count = ?, 1) FROM page WHERE id = ? AND manifest_revision_id = ?",
+            sha256, byteCount, pageId.value, copy.revisionId.value,
         ) { it.getLong(0) == 1L }.singleOrNull() ?: stale("The chapter has no such page.")
-        if (!page) stale("The page has not been read completely, or it has another size.")
+        if (!page) stale("The page has not been read completely, or it has other bytes or another size.")
         execute(
             """
             INSERT INTO offline_page (copy_id, manifest_revision_id, page_id, byte_count, stored_at) VALUES (?, ?, ?, ?, ?)

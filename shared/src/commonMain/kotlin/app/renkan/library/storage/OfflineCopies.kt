@@ -40,6 +40,9 @@ data class OfflineCopy(
 /** A page a copy has: the file named by [ordinal] in the copy's folder holds [byteCount] bytes with the digest [sha256]. */
 data class OfflinePage(val pageId: PageId, val ordinal: Int, val byteCount: Long, val sha256: String)
 
+/** A page of a copy's revision that can be kept: its file is named by [ordinal] and must have the digest [sha256]. */
+data class PageToKeep(val pageId: PageId, val ordinal: Int, val sha256: String)
+
 /** A copy with the pages it has, in page order. */
 data class OfflineCopyPages(val copy: OfflineCopy, val pages: List<OfflinePage>)
 
@@ -51,6 +54,9 @@ interface OfflineCopiesReader {
 
     /** The copy of [revisionId], whatever its state. */
     fun copyOf(chapterId: ChapterId, revisionId: ManifestRevisionId): OfflineCopy?
+
+    /** Where [pageId] of the copy's revision goes and the digest it must have, or null when it is not such a page or has no digest yet. */
+    fun pageToKeep(copyId: OfflineCopyId, pageId: PageId): PageToKeep?
 }
 
 /**
@@ -66,13 +72,13 @@ interface OfflineCopiesWriter : OfflineCopiesReader {
     fun begin(chapterId: ChapterId, revisionId: ManifestRevisionId, at: Instant): OfflineCopy
 
     /**
-     * Records that the copy has [pageId] in a file of [byteCount] bytes, and returns the copy's state then. A copy that
-     * has every page of its revision is complete.
+     * Records that the copy has [pageId] in a file of [byteCount] bytes with the digest [sha256], and returns the copy's
+     * state then. A copy that has every page of its revision is complete.
      *
      * @throws OfflineCopyStaleException when the copy is missing or being deleted, its revision is no longer current,
-     *   the page is not one of its revision's, or the page has no digest or another size. Nothing is stored then.
+     *   the page is not one of its revision's, or the page has another digest, none, or another size. Nothing is stored then.
      */
-    fun keepPage(copyId: OfflineCopyId, pageId: PageId, byteCount: Long, at: Instant): OfflineCopyState
+    fun keepPage(copyId: OfflineCopyId, pageId: PageId, sha256: String, byteCount: Long, at: Instant): OfflineCopyState
 
     /** Forgets [pages] of the copy, whose files are missing, so the copy is partial again. Does nothing for a missing copy. */
     fun dropPages(copyId: OfflineCopyId, pages: Collection<PageId>)

@@ -5,10 +5,12 @@ import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
 import java.nio.file.StandardOpenOption.CREATE_NEW
 import java.nio.file.StandardOpenOption.WRITE
+import java.nio.file.attribute.BasicFileAttributes
 
 /** Why a page could not be kept. */
 enum class OfflineStorageFailure {
@@ -36,6 +38,9 @@ internal interface OfflineFiles {
 
     /** How many bytes may still be written in [directory]. */
     fun usableSpace(directory: Path): Long
+
+    /** What [path] itself is, without following a link, or null when nothing is there. Throws when that cannot be told. */
+    fun attributes(path: Path): BasicFileAttributes?
 
     companion object {
         val System: OfflineFiles = SystemOfflineFiles
@@ -70,4 +75,10 @@ private object SystemOfflineFiles : OfflineFiles {
     }
 
     override fun usableSpace(directory: Path): Long = directory.toFile().usableSpace
+
+    override fun attributes(path: Path): BasicFileAttributes? = try {
+        Files.readAttributes(path, BasicFileAttributes::class.java, NOFOLLOW_LINKS)
+    } catch (_: NoSuchFileException) {
+        null
+    }
 }

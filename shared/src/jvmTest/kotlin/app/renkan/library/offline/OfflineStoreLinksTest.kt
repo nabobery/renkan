@@ -101,7 +101,7 @@ class OfflineStoreLinksTest {
         open().use { store ->
             link(root.resolve(copy.value), outside)
             store.lease(copy).use { lease ->
-                val failure = assertFailsWith<OfflineStorageException> { store.sink(lease, 0, sha256(bytes[0])) }
+                val failure = assertFailsWith<OfflineStorageException> { store.sink(lease, rows.page(0)) }
                 assertEquals(OfflineStorageFailure.Unavailable, failure.failure)
             }
         }

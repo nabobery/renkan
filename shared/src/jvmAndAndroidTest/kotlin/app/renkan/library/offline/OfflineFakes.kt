@@ -9,8 +9,11 @@ import app.renkan.library.storage.OfflineCopyStaleException
 import app.renkan.library.storage.OfflineCopyState
 import app.renkan.library.storage.OfflinePage
 import app.renkan.library.storage.PageId
+import app.renkan.library.storage.PageToKeep
 import java.io.IOException
 import java.nio.file.Path
+import java.nio.file.attribute.BasicFileAttributes
+import kotlin.coroutines.cancellation.CancellationException
 import java.security.MessageDigest
 import kotlin.time.Instant
 
@@ -23,6 +26,14 @@ internal class FakeOfflineRows(private val pages: List<ByteArray>) : OfflineRows
     val calls = mutableListOf<String>()
     var refuseKeep: Throwable? = null
     var beforeForget: (Collection<OfflineCopyId>) -> Unit = {}
+
+    /** Makes the next mark for deletion fail, before or after it is stored. */
+    var failMark: Commit? = null
+
+    /** Makes the next kept page's record fail as cancelled, before or after it is stored. */
+    var cancelKeep: Commit? = null
+
+    enum class Commit { Before, After }
 
     fun page(ordinal: Int) = PageId("p$ordinal")
 
@@ -55,14 +66,21 @@ internal class FakeOfflineRows(private val pages: List<ByteArray>) : OfflineRows
 
     override suspend fun copy(id: OfflineCopyId): OfflineCopyPages? = copies[id]
 
-    override suspend fun keepPage(copy: OfflineCopyId, page: PageId, byteCount: Long, at: Instant): OfflineCopyState {
-        calls += "keep ${page.value}"
+    override suspend fun pageToKeep(copy: OfflineCopyId, page: PageId): PageToKeep? {
+        if (copy !in copies) return null
+        val ordinal = page.value.removePrefix("p").toInt().takeIf { it in pages.indices } ?: return null
+        return PageToKeep(page, ordinal, sha256(pages[ordinal]))
+    }
+
+    override suspend fun keepPage(copy: OfflineCopyId, page: PageToKeep, byteCount: Long, at: Instant): OfflineCopyState {
+        calls += "keep ${page.pageId.value}"
         refuseKeep?.let { throw it }
+        if (cancelKeep == Commit.Before) throw CancellationException("cancelled before the record")
         val stored = copies[copy]?.takeIf { it.copy.state != OfflineCopyState.Releasing } ?: throw OfflineCopyStaleException("gone")
-        val ordinal = page.value.removePrefix("p").toInt()
-        check(byteCount == pages[ordinal].size.toLong())
-        val settled = settle(stored, stored.pages.filter { it.pageId != page } + stored(ordinal))
+        check(byteCount == pages[page.ordinal].size.toLong() && page.sha256 == sha256(pages[page.ordinal]))
+        val settled = settle(stored, stored.pages.filter { it.pageId != page.pageId } + stored(page.ordinal))
         copies[copy] = settled
+        if (cancelKeep == Commit.After) throw CancellationException("cancelled after the record")
         return settled.copy.state
     }
 
@@ -76,8 +94,11 @@ internal class FakeOfflineRows(private val pages: List<ByteArray>) : OfflineRows
 
     override suspend fun markReleasing(copy: OfflineCopyId): Boolean {
         calls += "release ${copy.value}"
+        val failure = failMark.also { failMark = null }
+        if (failure == Commit.Before) throw IllegalStateException("The mark was not stored.")
         val stored = copies[copy] ?: return false
         copies[copy] = OfflineCopyPages(stored.copy.copy(state = OfflineCopyState.Releasing), stored.pages)
+        if (failure == Commit.After) throw CancellationException("cancelled after the mark")
         return true
     }
 
@@ -99,6 +120,8 @@ internal class FaultyFiles : OfflineFiles {
     var failForce = false
     var corrupt = false
     var failMove = false
+    var afterMove: () -> Unit = {}
+    val unreadable = mutableSetOf<Path>()
 
     override fun create(path: Path): PartialFile {
         val real = OfflineFiles.System.create(path)
@@ -131,7 +154,13 @@ internal class FaultyFiles : OfflineFiles {
     override fun moveIntoPlace(from: Path, to: Path) {
         if (failMove) throw IOException("The file could not be moved.")
         OfflineFiles.System.moveIntoPlace(from, to)
+        afterMove()
     }
 
     override fun usableSpace(directory: Path): Long = free
+
+    override fun attributes(path: Path): BasicFileAttributes? {
+        if (path in unreadable) throw IOException("The device could not tell what the file is.")
+        return OfflineFiles.System.attributes(path)
+    }
 }

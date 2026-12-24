@@ -3,6 +3,7 @@ package app.renkan.library.offline
 import app.renkan.library.storage.OfflineCopyId
 import app.renkan.library.storage.OfflineCopyStaleException
 import app.renkan.library.storage.OfflineCopyState
+import java.io.IOException
 import java.nio.file.Files
 import java.nio.file.Path
 import kotlin.io.path.exists
@@ -21,7 +22,10 @@ import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Instant
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -45,13 +49,18 @@ class OfflineStoreTest {
         if (folder(copy).exists()) folder(copy).listDirectoryEntries().map { it.name }.sorted() else emptyList()
 
     /** Reads page [ordinal] into the store, as the downloader does. */
-    private suspend fun OfflineStore.keepPage(copy: OfflineCopyId, ordinal: Int, declared: Boolean = true, chunk: Int = 4): OfflineCopyState =
+    private suspend fun OfflineStore.keepPage(
+        copy: OfflineCopyId,
+        ordinal: Int,
+        declared: Boolean = true,
+        chunk: Int = 4,
+        page: ByteArray = bytes[ordinal],
+    ): OfflineCopyState =
         lease(copy).use { lease ->
-            sink(lease, ordinal, sha256(bytes[ordinal])).use { sink ->
-                val page = bytes[ordinal]
+            sink(lease, rows.page(ordinal)).use { sink ->
                 sink.begin(if (declared) page.size.toLong() else null)
                 for (start in page.indices step chunk) sink.write(page, start, minOf(chunk, page.size - start))
-                keep(lease, rows.page(ordinal), ordinal, sink)
+                keep(lease, sink)
             }
         }
 
@@ -227,7 +236,7 @@ class OfflineStoreTest {
             release.await()
             assertFalse(folder(copy).exists())
             assertNull(rows.copy(copy))
-            assertFailsWith<IllegalStateException> { store.sink(lease, 0, sha256(bytes[0])) }
+            assertFailsWith<IllegalStateException> { store.sink(lease, rows.page(0)) }
         }
     }
 
@@ -266,6 +275,117 @@ class OfflineStoreTest {
                 assertFailsWith<StoredPageException> { pages.open(rows.page(0)) }
             }
         }
+    }
+
+    @Test
+    fun theBytesOfAnotherPageAreNeitherMovedNorRecorded(): Unit = runBlocking {
+        val copy = rows.add()
+        open().use { store -> assertEquals(OfflineStorageFailure.Unavailable, failure { store.keepPage(copy, 0, page = bytes[1]) }) }
+        assertEquals(emptyList(), names(copy))
+        assertFalse("keep p0" in rows.calls)
+    }
+
+    @Test
+    fun onlyOnePageIsWrittenAtATime(): Unit = runBlocking {
+        val copy = rows.add()
+        open().use { store ->
+            store.lease(copy).use { lease ->
+                store.sink(lease, rows.page(0)).use {
+                    assertFailsWith<IllegalStateException> { store.sink(lease, rows.page(1)) }
+                }
+                store.sink(lease, rows.page(1)).close()
+            }
+        }
+    }
+
+    @Test
+    fun leasesAndSinksBelongToTheStoreThatMadeThem(): Unit = runBlocking {
+        val copy = rows.add()
+        val other = OfflineStore.open(directory.resolve("other"), rows, HEADROOM, files)
+        open().use { store ->
+            other.use {
+                val foreign = other.lease(copy)
+                assertFailsWith<IllegalArgumentException> { store.sink(foreign, rows.page(0)) }
+                assertFailsWith<IllegalArgumentException> { store.pages(foreign) }
+                store.lease(copy).use { lease ->
+                    other.sink(foreign, rows.page(0)).use { sink ->
+                        sink.begin(bytes[0].size.toLong())
+                        sink.write(bytes[0], 0, bytes[0].size)
+                        assertFailsWith<IllegalArgumentException> { store.keep(lease, sink) }
+                    }
+                }
+                foreign.close()
+            }
+        }
+        assertEquals(emptyList(), names(copy))
+    }
+
+    @Test
+    fun aClosedStoreTakesNoMoreWork(): Unit = runBlocking {
+        val copy = rows.add()
+        val store = open()
+        val lease = store.lease(copy)
+        store.close()
+        assertFailsWith<IllegalStateException> { store.lease(copy) }
+        assertFailsWith<IllegalStateException> { store.sink(lease, rows.page(0)) }
+        assertFailsWith<IllegalStateException> { store.pages(lease) }
+        assertFailsWith<IllegalStateException> { store.release(copy) }
+        lease.close()
+        open().close()
+    }
+
+    @Test
+    fun aKeepCancelledAfterTheMoveDeletesTheFileUnlessItsRecordWasStored(): Unit = runBlocking {
+        val copy = rows.add()
+        open().use { store ->
+            lateinit var keeping: Job
+            files.afterMove = { keeping.cancel() }
+            keeping = launch { store.keepPage(copy, 0) }
+            keeping.join()
+            assertTrue(keeping.isCancelled)
+            assertEquals(emptyList(), names(copy))
+            assertFalse("keep p0" in rows.calls)
+
+            files.afterMove = {}
+            rows.cancelKeep = FakeOfflineRows.Commit.After
+            assertFailsWith<CancellationException> { store.keepPage(copy, 1) }
+            rows.cancelKeep = FakeOfflineRows.Commit.Before
+            assertFailsWith<CancellationException> { store.keepPage(copy, 0) }
+        }
+        assertEquals(listOf("1"), names(copy))
+        assertEquals(listOf(1), rows.pagesOf(copy))
+    }
+
+    @Test
+    fun aMarkForDeletionThatWasNotStoredLeavesTheCopyInUse(): Unit = runBlocking {
+        val copy = rows.add()
+        open().use { store ->
+            store.keepPage(copy, 0)
+            rows.failMark = FakeOfflineRows.Commit.Before
+            assertFailsWith<IllegalStateException> { store.release(copy) }
+            store.lease(copy).close()
+            assertEquals(listOf("0"), names(copy))
+
+            rows.failMark = FakeOfflineRows.Commit.After
+            assertFailsWith<CancellationException> { store.release(copy) }
+            assertFailsWith<OfflineCopyStaleException> { store.lease(copy) }
+        }
+    }
+
+    @Test
+    fun aFileThatCannotBeInspectedStopsTheStartWithoutDroppingItsRow(): Unit = runBlocking {
+        val copy = rows.add(OfflineCopyState.Partial, 0)
+        Files.createDirectories(folder(copy))
+        folder(copy).resolve("0").writeBytes(bytes[0])
+        files.unreadable.add(folder(copy).resolve("0"))
+
+        assertFailsWith<IOException> { open() }
+
+        assertEquals(listOf("0"), names(copy))
+        assertEquals(listOf(0), rows.pagesOf(copy))
+        files.unreadable.clear()
+        open().close()
+        assertEquals(listOf(0), rows.pagesOf(copy))
     }
 
     private companion object {

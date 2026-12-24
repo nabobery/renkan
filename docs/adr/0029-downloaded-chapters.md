@@ -26,22 +26,24 @@ A page is stored only against the chapter's current revision, only once its dige
 
 ### Rows decide what is kept
 
-Keeping a page writes it to `<ordinal>.<uuid>.partial` in the copy's folder, forces it to the disk, reads it back and compares its SHA-256 with the page's digest, moves it over `<ordinal>` in one step, and only then commits the page's row. If the commit is refused or its outcome is unknown, Renkan reads the rows again and deletes the moved file only when no row names it.
+Keeping a page writes it to `<ordinal>.<uuid>.partial` in the copy's folder, forces it to the disk, reads it back and compares its SHA-256 with the page's digest, moves it over `<ordinal>` in one step, and only then commits the page's row. The store takes the ordinal and the digest from the page's row, not from the caller, and the commit checks the digest again. If the commit is refused, fails or is cancelled after the move, Renkan reads the rows again and deletes the moved file only when no row names it.
+
+One page is written at a time in a store, from opening its sink until the sink is closed. That keeps a failed page from deleting a file another page just put in place, and keeps two pages from counting on the same free space.
 
 When it starts, before any download, read or deletion, the store compares its files with the rows:
 
 - It deletes every `.partial` file, and every file and folder of a copy that no row names. It never adopts a file because its bytes match a digest: equal bytes do not prove that keeping them was permitted.
-- A page row whose file is missing, is not a plain file or has another size loses its row, and its copy becomes partial.
+- A page row whose file is missing, is not a plain file or has another size loses its row, and its copy becomes partial. A file that cannot be inspected stops the start instead, so a passing device error never costs a row.
 - It finishes deleting copies marked `releasing`.
 - It leaves alone names that are not copy IDs. It follows no symbolic link: a link where a copy folder or page should be is removed as a link, and its pages count as missing.
 
-Deleting a copy has two phases: mark it `releasing` and commit, then delete its files, then delete its rows. A crash at any point either finishes the deletion at the next start or leaves the copy as it was. Nothing deleted comes back.
+Deleting a copy has two phases: mark it `releasing` and commit, then delete its files, then delete its rows. A crash at any point either finishes the deletion at the next start or leaves the copy as it was. Nothing deleted comes back. When marking fails, the store reads the copy again and lets it be used only if the mark was not stored.
 
 ### Leases and one owner
 
 Reading a copy, or adding pages to it, holds a lease on it in the process. Leases are taken under the same lock that marks a copy for deletion, so a copy is never marked while a lease is being taken. Deleting a leased copy waits until its last lease ends. That also keeps Windows from refusing to delete a file that is open.
 
-One process owns the store at a time, through a file lock on `offline/owner.lock`. Only the owner reconciles, downloads and deletes. Another process that finds the lock held, such as a second desktop window's process, gets no store; it may later be given read-only access to complete copies.
+One process owns the store at a time, through a file lock on `offline/owner.lock`, and one store in that process, by the folder's real path. The process checks its own stores before it opens the lock file, because on some systems closing a second channel to a locked file releases the lock. Only the owner reconciles, downloads and deletes. Another process that finds the lock held, such as a second desktop window's process, gets no store; it may later be given read-only access to complete copies. A closed store refuses further work, also through leases taken before, and a lease or sink works only with the store that made it.
 
 ### Failures of the device
 

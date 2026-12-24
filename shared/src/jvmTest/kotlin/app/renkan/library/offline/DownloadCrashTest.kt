@@ -4,6 +4,7 @@ import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.singleChapterEdition
 import app.renkan.library.storage.OfflineCopyId
 import app.renkan.library.storage.OfflineCopyState
+import app.renkan.library.storage.PageToKeep
 import app.renkan.library.storage.READY_TO_BE_KILLED
 import app.renkan.library.storage.awaitKill
 import app.renkan.library.storage.integrityProblems
@@ -71,8 +72,7 @@ class DownloadCrashTest {
         withLibrary(path) { db ->
             OfflineStore.open(root(path), db).close()
             assertNull(db.read { it.offline.copy(copy) })
-            val chapter = db.read { it.offline.all() }
-            assertEquals(emptyList(), chapter)
+            assertEquals(emptyList(), db.read { it.offline.all() })
             val revision = db.read { reader -> reader.series().flatMap { reader.editions(it.id) }.flatMap { reader.chapters(it.id) }.single() }
             val again = db.write { it.offline.begin(revision.id, it.manifestRevisions(revision.id).single().id, Instant.fromEpochSeconds(9)) }
             assertNotEquals(copy, again.id)
@@ -83,8 +83,10 @@ class DownloadCrashTest {
 }
 
 /**
- * Keeps or deletes a page of the only chapter in a separate JVM for [DownloadCrashTest]. Prints the copy's ID and a
- * marker, then waits until the test kills it. Arguments: the scenario and the library path.
+ * Keeps or deletes a page of the only chapter in a separate JVM for [DownloadCrashTest], through the store's own
+ * [OfflineStore.keep] and [OfflineStore.release]. The library's rows are reached through a wrapper that stops at the
+ * scenario's point: before the kept page is recorded, or once the copy is marked for deletion. There it prints the
+ * copy's ID and a marker and waits until the test kills it. Arguments: the scenario and the library path.
  */
 object DownloadCrashChild {
     const val AFTER_MOVE = "after-move"
@@ -95,25 +97,38 @@ object DownloadCrashChild {
     fun main(args: Array<String>): Unit = runBlocking {
         val (scenario, path) = args
         val db = LibraryDatabase.open(path)
-        val store = OfflineStore.open(Path(path).resolveSibling("offline"), db, headroomBytes = 0)
         val chapter = db.read { reader -> reader.series().flatMap { reader.editions(it.id) }.flatMap { reader.chapters(it.id) }.single() }
         val copy = db.write { it.offline.begin(chapter.id, it.manifestRevisions(chapter.id).single().id, Instant.fromEpochSeconds(1)) }
         val page = db.read { it.manifestRevisions(chapter.id).single().pages.single() }
+        val rows = Stopping(LibraryOfflineRows(db), scenario) {
+            println(copy.id.value)
+            println(READY_TO_BE_KILLED)
+            System.out.flush()
+            awaitKill()
+        }
+        val store = OfflineStore.open(Path(path).resolveSibling("offline"), rows, headroomBytes = 0)
         store.lease(copy.id).use { lease ->
-            store.sink(lease, 0, sha256(PAGE)).use { sink ->
+            store.sink(lease, page.id).use { sink ->
                 sink.begin(PAGE.size.toLong())
                 sink.write(PAGE, 0, PAGE.size)
-                when (scenario) {
-                    AFTER_MOVE -> sink.finish()
-                    AFTER_RELEASING -> store.keep(lease, page.id, 0, sink)
-                    else -> error("Unknown scenario $scenario")
-                }
+                store.keep(lease, sink)
             }
         }
-        if (scenario == AFTER_RELEASING) db.write { it.offline.markReleasing(copy.id) }
-        println(copy.id.value)
-        println(READY_TO_BE_KILLED)
-        System.out.flush()
-        awaitKill()
+        check(scenario == AFTER_RELEASING) { "Unknown scenario $scenario" }
+        store.release(copy.id)
+        error("The child was not stopped.")
+    }
+
+    private class Stopping(private val rows: OfflineRows, private val scenario: String, private val stop: () -> Nothing) : OfflineRows by rows {
+        override suspend fun keepPage(copy: OfflineCopyId, page: PageToKeep, byteCount: Long, at: Instant): OfflineCopyState {
+            if (scenario == AFTER_MOVE) stop()
+            return rows.keepPage(copy, page, byteCount, at)
+        }
+
+        override suspend fun markReleasing(copy: OfflineCopyId): Boolean {
+            val marked = rows.markReleasing(copy)
+            if (scenario == AFTER_RELEASING) stop()
+            return marked
+        }
     }
 }

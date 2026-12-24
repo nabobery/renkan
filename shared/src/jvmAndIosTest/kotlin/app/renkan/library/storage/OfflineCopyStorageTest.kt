@@ -50,9 +50,9 @@ class OfflineCopyStorageTest {
             assertEquals(OfflineCopy(copy.id, chapter.id, chapter.revision, OfflineCopyState.Partial, kept = false, createdAt = at), copy)
             assertEquals(copy, db.write { it.offline.begin(chapter.id, chapter.revision, Instant.fromEpochSeconds(2_000)) })
 
-            assertEquals(OfflineCopyState.Partial, db.write { it.offline.keepPage(copy.id, chapter.pages[1], 7, at) })
-            assertEquals(OfflineCopyState.Complete, db.write { it.offline.keepPage(copy.id, chapter.pages[0], 10, at) })
-            assertEquals(OfflineCopyState.Complete, db.write { it.offline.keepPage(copy.id, chapter.pages[1], 8, at) })
+            assertEquals(OfflineCopyState.Partial, db.write { it.offline.keepPage(copy.id, chapter.pages[1], second, 7, at) })
+            assertEquals(OfflineCopyState.Complete, db.write { it.offline.keepPage(copy.id, chapter.pages[0], first, 10, at) })
+            assertEquals(OfflineCopyState.Complete, db.write { it.offline.keepPage(copy.id, chapter.pages[1], second, 8, at) })
 
             val stored = db.read { it.offline.copy(copy.id) }
             assertEquals(
@@ -73,9 +73,9 @@ class OfflineCopyStorageTest {
             db.write { it.importEdition(book.copy(chapters = listOf(book.chapters.single().copy(pages = pagesNamed("next.png"))))) }
             val next = db.read { it.manifestRevisions(chapter.id).last() }
 
-            assertFailsWith<OfflineCopyStaleException> { db.write { it.offline.keepPage(copy.id, chapter.pages[0], 10, at) } }
+            assertFailsWith<OfflineCopyStaleException> { db.write { it.offline.keepPage(copy.id, chapter.pages[0], first, 10, at) } }
             assertFailsWith<OfflineCopyStaleException> { db.write { it.offline.begin(chapter.id, chapter.revision, at) } }
-            assertFailsWith<OfflineCopyStaleException> { db.write { it.offline.keepPage(copy.id, next.pages.single().id, 10, at) } }
+            assertFailsWith<OfflineCopyStaleException> { db.write { it.offline.keepPage(copy.id, next.pages.single().id, first, 10, at) } }
 
             assertEquals(emptyList(), db.read { it.offline.copy(copy.id) }?.pages)
             assertEquals(OfflineCopyState.Partial, db.read { it.offline.copy(copy.id) }?.copy?.state)
@@ -93,23 +93,28 @@ class OfflineCopyStorageTest {
             assertTrue(copy.id != old.id)
 
             assertFailsWith<OfflineCopyStaleException>("page of the old revision") {
-                db.write { it.offline.keepPage(copy.id, chapter.pages[0], 10, at) }
+                db.write { it.offline.keepPage(copy.id, chapter.pages[0], first, 10, at) }
             }
             assertFailsWith<OfflineCopyStaleException>("page without a digest") {
-                db.write { it.offline.keepPage(copy.id, next.pages[0].id, 10, at) }
+                db.write { it.offline.keepPage(copy.id, next.pages[0].id, first, 10, at) }
             }
             assertFailsWith<OfflineCopyStaleException>("missing copy") {
-                db.write { it.offline.keepPage(OfflineCopyId.random(), next.pages[0].id, 10, at) }
+                db.write { it.offline.keepPage(OfflineCopyId.random(), next.pages[0].id, first, 10, at) }
             }
             assertEquals(emptyList(), db.read { it.offline.copy(copy.id) }?.pages)
+            assertNull(db.read { it.offline.pageToKeep(copy.id, chapter.pages[0]) }, "page of the old revision")
+            assertNull(db.read { it.offline.pageToKeep(copy.id, next.pages[0].id) }, "page without a digest")
+            assertEquals(PageToKeep(chapter.pages[1], 1, second), db.read { it.offline.pageToKeep(old.id, chapter.pages[1]) })
         }
         rawExecute(path, "UPDATE page SET content_sha256 = '$first', width = 1, height = 1, byte_count = 10 WHERE entry_name = 'next.png'")
         withLibrary(path) { db ->
             val copy = db.read { it.offline.all() }.single { it.copy.revisionId != chapter.revision }.copy
             val page = db.read { it.manifestRevisions(chapter.id).last() }.pages[0].id
-            assertFailsWith<OfflineCopyStaleException>("another size") { db.write { it.offline.keepPage(copy.id, page, 11, at) } }
-            assertFailsWith<IllegalArgumentException>("no bytes") { db.write { it.offline.keepPage(copy.id, page, 0, at) } }
-            assertEquals(OfflineCopyState.Partial, db.write { it.offline.keepPage(copy.id, page, 10, at) })
+            assertFailsWith<OfflineCopyStaleException>("another size") { db.write { it.offline.keepPage(copy.id, page, first, 11, at) } }
+            assertFailsWith<IllegalArgumentException>("no bytes") { db.write { it.offline.keepPage(copy.id, page, first, 0, at) } }
+            assertFailsWith<OfflineCopyStaleException>("another digest") { db.write { it.offline.keepPage(copy.id, page, second, 10, at) } }
+            assertEquals(PageToKeep(page, 0, first), db.read { it.offline.pageToKeep(copy.id, page) })
+            assertEquals(OfflineCopyState.Partial, db.write { it.offline.keepPage(copy.id, page, first, 10, at) })
         }
     }
 
@@ -118,12 +123,12 @@ class OfflineCopyStorageTest {
         val chapter = chapter(path)
         withLibrary(path) { db ->
             val copy = db.write { it.offline.begin(chapter.id, chapter.revision, at) }
-            db.write { it.offline.keepPage(copy.id, chapter.pages[0], 10, at) }
+            db.write { it.offline.keepPage(copy.id, chapter.pages[0], first, 10, at) }
             assertFailsWith<IllegalStateException> { db.write { it.offline.forget(copy.id) } }
 
             assertTrue(db.write { it.offline.markReleasing(copy.id) })
             assertEquals(OfflineCopyState.Releasing, db.read { it.offline.copy(copy.id) }?.copy?.state)
-            assertFailsWith<OfflineCopyStaleException> { db.write { it.offline.keepPage(copy.id, chapter.pages[1], 7, at) } }
+            assertFailsWith<OfflineCopyStaleException> { db.write { it.offline.keepPage(copy.id, chapter.pages[1], second, 7, at) } }
             assertFailsWith<OfflineCopyStaleException> { db.write { it.offline.begin(chapter.id, chapter.revision, at) } }
             db.write { it.offline.dropPages(copy.id, listOf(chapter.pages[0])) }
             assertEquals(OfflineCopyState.Releasing, db.read { it.offline.copy(copy.id) }?.copy?.state)
@@ -143,7 +148,7 @@ class OfflineCopyStorageTest {
         val chapter = chapter(path)
         withLibrary(path) { db ->
             val copy = db.write { it.offline.begin(chapter.id, chapter.revision, at) }
-            db.write { writer -> chapter.pages.forEach { writer.offline.keepPage(copy.id, it, 10, at) } }
+            db.write { writer -> chapter.pages.zip(listOf(first, second)).forEach { (page, sha) -> writer.offline.keepPage(copy.id, page, sha, 10, at) } }
             assertEquals(OfflineCopyState.Complete, db.read { it.offline.copy(copy.id) }?.copy?.state)
 
             db.write { it.offline.dropPages(copy.id, listOf(chapter.pages[1])) }
@@ -161,7 +166,7 @@ class OfflineCopyStorageTest {
         val limits = SnapshotLimits(rows = 500, textBytes = 50_000)
         withLibrary(path) { db ->
             val copy = db.write { it.offline.begin(chapter.id, chapter.revision, at) }
-            db.write { writer -> chapter.pages.forEach { writer.offline.keepPage(copy.id, it, 10, at) } }
+            db.write { writer -> chapter.pages.zip(listOf(first, second)).forEach { (page, sha) -> writer.offline.keepPage(copy.id, page, sha, 10, at) } }
 
             val rows = db.backupSnapshot(limits, BackupSelection(notes = true, searches = true))
             assertTrue(rows.isNotEmpty())
