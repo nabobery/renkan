@@ -75,17 +75,36 @@ internal fun SecretStore.forget(name: String) {
 }
 
 /**
- * Removes secrets from [keys], and records in [file] the names of those the store failed to remove, so that [retry]
- * removes them later. The file holds only names.
+ * Records in [file] the names of secrets that are about to stop being used, before anything that can't be undone, and
+ * removes them from [keys]. A name leaves the record only once its secret is removed or its schedule is in use, so
+ * [retry] can finish removals that failed or were cut short. The file holds only names.
  */
 internal class SecretRemovals(private val keys: SecretStore, private val file: Path) {
-    /** Removes what is saved under [name], or records the name when the store fails. */
-    fun forget(name: String) {
-        if (removed(name)) return
+    /** Adds [names] to the record durably. False, recording nothing new, when the record can't be written. */
+    fun record(vararg names: String): Boolean = synchronized(LOCK) {
+        try {
+            val recorded = read()
+            val added = names.filter { it !in recorded }
+            if (added.isNotEmpty()) write(recorded + added)
+            true
+        } catch (_: IOException) {
+            false
+        } catch (_: SecurityException) {
+            false
+        }
+    }
+
+    /** Removes the secret saved under [name] and then drops the name, which stays recorded when the store fails. */
+    fun remove(name: String) {
+        if (removed(name)) drop(name)
+    }
+
+    /** Drops [name] from the record where the record can be written, as once its schedule is in use. */
+    fun drop(name: String) {
         synchronized(LOCK) {
             try {
-                val names = read()
-                if (name !in names) write(names + name)
+                val recorded = read()
+                if (name in recorded) write(recorded - name)
             } catch (_: IOException) {
             } catch (_: SecurityException) {
             }

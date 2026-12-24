@@ -105,6 +105,12 @@ class DesktopEncryptedBackupsTest {
 
     private fun removals(root: Path): List<String> = root.resolve("data/secret-removals.txt").let { if (Files.exists(it)) Files.readAllLines(it) else emptyList() }
 
+    /** Keeps the record of secrets to remove from being written, as a full disk would. */
+    private fun blockRemovals(root: Path) {
+        val blocked = Files.createDirectories(root.resolve("data/secret-removals.txt"))
+        Files.writeString(blocked.resolve("keeps-the-name-taken"), "")
+    }
+
     private fun everyFile(root: Path) = Files.walk(root).use { paths -> paths.filter(Files::isRegularFile).toList() }
 
     private fun ByteArray.holds(text: String): Boolean {
@@ -549,6 +555,115 @@ class DesktopEncryptedBackupsTest {
             assertTrue(files(second).isEmpty())
         } finally {
             desktop.close()
+        }
+    }
+
+    @Test
+    fun turningOffIsRefusedWhileTheSecretCannotBeRecordedForRemoval() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        var now = 0L
+        val desktop = Desktop(path, root.resolve("data"), { now })
+        try {
+            desktop.choose(folder)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            desktop.await { it.schedule?.latest == CopyOutcome.Saved }
+            val kept = desktop.keys.entries.toMap()
+            blockRemovals(root)
+            desktop.keys.failingDeletes = true
+            desktop.backups.turnOff()
+            val refused = desktop.await { it.problem == ScheduleProblem.SettingsFailed && !it.working }
+            assertTrue(refused.scheduled)
+            assertTrue(Files.exists(root.resolve("data/scheduled-backups.properties")))
+            assertEquals(kept, desktop.keys.entries.toMap())
+            now = DAY
+            desktop.backups.foreground()
+            desktop.await { it.schedule?.lastSuccess?.epochMillis == DAY }
+            assertEquals(2, files(folder).size)
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun anEncryptedSetupIsRefusedBeforeStoringASecretThatCannotBeRecordedForRemoval() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        blockRemovals(root)
+        val desktop = Desktop(path, root.resolve("data"), { 0L })
+        try {
+            desktop.choose(folder)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            val refused = desktop.await { it.problem == ScheduleProblem.SettingsFailed && !it.working }
+            assertFalse(refused.scheduled)
+            assertNull(refused.recoverySecret)
+            assertEquals(0, desktop.keys.calls.get())
+            assertTrue(desktop.keys.entries.isEmpty())
+            assertFalse(Files.exists(root.resolve("data/scheduled-backups.properties")))
+            assertEquals(0, files(folder).size)
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun aMoveIsRefusedBeforeKeepingASecretThatCannotBeRecordedForRemoval() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val first = Files.createDirectory(root.resolve("first"))
+        val second = Files.createDirectory(root.resolve("second"))
+        val desktop = Desktop(path, root.resolve("data"), { 0L })
+        try {
+            desktop.choose(first)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            desktop.await { it.schedule?.latest == CopyOutcome.Saved }
+            val kept = desktop.keys.entries.toMap()
+            val settings = Files.readString(root.resolve("data/scheduled-backups.properties"))
+            blockRemovals(root)
+            desktop.picked = second
+            desktop.backups.changeFolder()
+            val refused = desktop.await { it.problem == ScheduleProblem.SettingsFailed && !it.working }
+            assertEquals(first.toString(), refused.folder)
+            assertEquals(kept, desktop.keys.entries.toMap())
+            assertEquals(settings, Files.readString(root.resolve("data/scheduled-backups.properties")))
+            assertTrue(files(second).isEmpty())
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun aRecordedNameTheSettingsStillHoldKeepsItsSecretUntilTheScheduleIsTurnedOff() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val keys = MemorySecretStore()
+        val desktop = Desktop(path, root.resolve("data"), { 0L }, keys)
+        val name = try {
+            desktop.choose(folder)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            desktop.await { it.schedule?.latest == CopyOutcome.Saved }
+            assertEquals(emptyList(), removals(root))
+            keys.entries.keys.single()
+        } finally {
+            desktop.close()
+        }
+        // As if turning off had recorded the name and then failed to delete the settings.
+        Files.write(root.resolve("data/secret-removals.txt"), listOf(name))
+        var now = DAY
+        val restarted = Desktop(path, root.resolve("data"), { now }, keys)
+        try {
+            restarted.await { it.loaded && it.scheduled }
+            assertTrue(keys.entries.containsKey(name))
+            assertEquals(listOf(name), removals(root))
+            restarted.backups.foreground()
+            restarted.await { it.schedule?.lastSuccess?.epochMillis == DAY }
+            now = 2 * DAY
+            restarted.backups.turnOff()
+            restarted.await { !it.scheduled && !it.working }
+            assertNull(restarted.backups.state.value.problem)
+            assertTrue(keys.entries.isEmpty())
+            assertEquals(emptyList(), removals(root))
+        } finally {
+            restarted.close()
         }
     }
 }

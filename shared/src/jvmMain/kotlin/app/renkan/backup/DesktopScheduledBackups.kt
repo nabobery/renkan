@@ -80,7 +80,7 @@ class DesktopScheduledBackups internal constructor(
     private val settings = this.data.resolve("scheduled-backups.properties")
     private val schedules = this.data.resolve("schedules")
 
-    /** Secrets of schedules that are gone, which the store failed to remove, are removed again later. */
+    /** Names a secret's schedule stops using are recorded first, so that a removal that fails is tried again later. */
     private val removals = SecretRemovals(keys, this.data.resolve("secret-removals.txt"))
 
     /** Where every schedule and recovery stages its private files, apart from the schedules' records. */
@@ -302,8 +302,13 @@ class DesktopScheduledBackups internal constructor(
             var saved = false
             try {
                 if (secret != null) {
+                    if (!withContext(Dispatchers.IO) { runCatching { keys.available }.getOrDefault(false) }) {
+                        return@background refuse(ScheduleProblem.SecretStoreFailed)
+                    }
+                    // Recorded before anything is stored, so that a secret left by a failed setup is removed later.
+                    if (!withContext(Dispatchers.IO) { removals.record(id) }) return@background refuse(ScheduleProblem.SettingsFailed)
                     // Both flags are set on the IO thread, before a cancelled withContext could throw on its way back.
-                    withContext(Dispatchers.IO) { stored = runCatching { keys.available }.getOrDefault(false) && keys.keep(id, secret, removals::forget) }
+                    withContext(Dispatchers.IO) { stored = keys.keep(id, secret, removals::remove) }
                     if (!stored) return@background refuse(ScheduleProblem.SecretStoreFailed)
                 }
                 val options = DailyOptions(kept, encrypted = encrypted, selection = BackupSelection(notes, searches))
@@ -312,12 +317,13 @@ class DesktopScheduledBackups internal constructor(
                 withContext(Dispatchers.IO) {
                     saveSettings(Settings(folder, id, paused = false))
                     saved = true
+                    if (secret != null) removals.drop(id)
                 }
                 reported = null
                 secret?.let { shown -> mutableState.update { it.copy(recoverySecret = RecoverySecretText(shown.export())) } }
                 start(folder, state, paused = false)
             } catch (failure: Exception) {
-                if (stored && !saved) withContext(NonCancellable + Dispatchers.IO) { removals.forget(id) }
+                if (stored && !saved) withContext(NonCancellable + Dispatchers.IO) { removals.remove(id) }
                 if (failure is CancellationException) throw failure
                 return@background refuse(ScheduleProblem.SettingsFailed)
             }
@@ -354,10 +360,12 @@ class DesktopScheduledBackups internal constructor(
                     ScheduleProblem.CopyUnfinished
                 } else {
                     withContext(Dispatchers.IO) {
+                        // The settings still name the schedule until they are deleted, so a recorded name keeps its secret till then.
+                        if (encrypted && !removals.record(current.id)) return@withContext ScheduleProblem.SettingsFailed
                         Files.deleteIfExists(settings)
-                        if (encrypted) removals.forget(current.id)
+                        if (encrypted) removals.remove(current.id)
+                        null
                     }
-                    null
                 }
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
@@ -480,7 +488,8 @@ class DesktopScheduledBackups internal constructor(
             val id = Uuid.random().toString()
             val state = schedules.resolve(id)
             val encrypted = mutableState.value.schedule?.encrypted == true
-            // Both flags are set on the IO thread, before a cancelled withContext could throw on its way back.
+            // The flags are set on the IO thread, before a cancelled withContext could throw on its way back.
+            var recorded = false
             var moved = false
             var saved = false
             val problem = try {
@@ -496,7 +505,10 @@ class DesktopScheduledBackups internal constructor(
                             if (it is SecretStoreFailed) return@run ScheduleProblem.SecretStoreFailed else throw it
                         }
                         if (key != null) {
-                            withContext(Dispatchers.IO) { moved = keys.keep(id, key, removals::forget) }
+                            // Both names are recorded before the new one is stored, so whichever ends up unused is removed later.
+                            withContext(Dispatchers.IO) { recorded = removals.record(current.id, id) }
+                            if (!recorded) return@run ScheduleProblem.SettingsFailed
+                            withContext(Dispatchers.IO) { moved = keys.keep(id, key, removals::remove) }
                             if (!moved) return@run ScheduleProblem.SecretStoreFailed
                         }
                         schedule(state, folder).continueFrom(schedule(current.state, current.folder))
@@ -512,7 +524,11 @@ class DesktopScheduledBackups internal constructor(
                 ScheduleProblem.SettingsFailed
             } finally {
                 // Once the move is saved the old name holds nothing, and until then the new one doesn't.
-                if (moved) withContext(NonCancellable + Dispatchers.IO) { removals.forget(if (saved) current.id else id) }
+                if (recorded) withContext(NonCancellable + Dispatchers.IO) {
+                    val (unused, inUse) = if (saved) current.id to id else id to current.id
+                    if (saved || moved) removals.remove(unused)
+                    removals.drop(inUse)
+                }
             }
             if (problem != null) {
                 startAgain(current)

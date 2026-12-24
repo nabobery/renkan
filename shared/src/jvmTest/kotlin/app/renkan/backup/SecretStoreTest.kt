@@ -216,23 +216,26 @@ class SecretStoreTest {
     }
 
     @Test
-    fun aSecretTheStoreFailsToRemoveIsRecordedByNameUntilARetryRemovesIt() {
+    fun aNameRecordedBeforeItsSecretIsRemovedStaysUntilTheRemovalSucceeds() {
         val keys = MemorySecretStore()
-        val file = Files.createTempDirectory("data").resolve("secret-removals.txt")
+        val data = Files.createTempDirectory("data")
+        val file = data.resolve("secret-removals.txt")
         val removals = SecretRemovals(keys, file)
         val other = "1d0c2e7e-4c43-4f1e-9d55-5c7b0c1f9a10"
         val secret = RecoverySecret.generate()
         keys.save(name, secret)
         keys.save(other, RecoverySecret.generate())
+        assertTrue(removals.record(name))
+        assertTrue(removals.record(name, other))
+        assertEquals(listOf(name, other), Files.readAllLines(file))
+        assertFalse(secret.export() in Files.readString(file))
         keys.failingDeletes = true
-        removals.forget(name)
-        removals.forget(name)
+        removals.remove(name)
         val misreading = object : SecretStore by keys {
             override fun load(name: String) = RecoverySecret.generate()
         }
-        assertFalse(misreading.keep(other, RecoverySecret.generate(), removals::forget))
+        assertFalse(misreading.keep(other, RecoverySecret.generate(), removals::remove))
         assertEquals(listOf(name, other), Files.readAllLines(file))
-        assertFalse(secret.export() in Files.readString(file))
         removals.retry(emptySet())
         assertEquals(listOf(name, other), Files.readAllLines(file))
         keys.failingDeletes = false
@@ -240,12 +243,40 @@ class SecretStoreTest {
         assertEquals(listOf(other), Files.readAllLines(file))
         assertNull(keys.entries[name])
         assertTrue(keys.entries.containsKey(other))
-        removals.retry(emptySet())
+        removals.drop(other)
+        assertFalse(Files.exists(file))
+        assertTrue(keys.entries.containsKey(other))
+        assertTrue(removals.record(other))
+        removals.remove(other)
         assertFalse(Files.exists(file))
         assertTrue(keys.entries.isEmpty())
         val calls = keys.calls.get()
         removals.retry(emptySet())
         assertEquals(calls, keys.calls.get())
+    }
+
+    @Test
+    fun aRecordedNameInUseKeepsItsSecretThroughEveryRetry() {
+        val keys = MemorySecretStore()
+        val removals = SecretRemovals(keys, Files.createTempDirectory("data").resolve("secret-removals.txt"))
+        val secret = RecoverySecret.generate()
+        keys.save(name, secret)
+        assertTrue(removals.record(name))
+        repeat(2) { removals.retry(setOf(name)) }
+        assertEquals(secret.export(), keys.entries[name])
+        removals.remove(name)
+        assertNull(keys.entries[name])
+    }
+
+    @Test
+    fun aRecordThatCannotBeWrittenSaysSoAndChangesNothing() {
+        val keys = MemorySecretStore()
+        val notAFolder = Files.createTempFile("data", ".file")
+        val removals = SecretRemovals(keys, notAFolder.resolve("secret-removals.txt"))
+        assertFalse(removals.record(name))
+        removals.drop(name)
+        removals.retry(emptySet())
+        assertEquals(0, keys.calls.get())
     }
 
     @Test
