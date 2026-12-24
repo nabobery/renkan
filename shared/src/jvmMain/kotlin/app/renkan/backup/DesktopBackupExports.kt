@@ -205,7 +205,7 @@ class DesktopBackupExports internal constructor(
             }
             show(ExportStep.Saving(current.review))
             var published = false
-            val step = try {
+            val attempted = try {
                 attempt {
                     reserved(request.target) {
                         val listing = library.state.value
@@ -217,10 +217,11 @@ class DesktopBackupExports internal constructor(
                     }
                 }
             } catch (failure: CancellationException) {
-                // A file moved into place is reported as saved, even when cancelling came too late to stop it.
                 if (!published) throw failure
-                ExportStep.Saved(current.review)
+                null
             }
+            // A file moved into place is saved, whatever fails or cancels afterwards, such as removing the staged copy.
+            val step = if (published) ExportStep.Saved(current.review) else requireNotNull(attempted)
             if (step !is ExportStep.Reviewed) reviewed = null
             shown(step)
         }

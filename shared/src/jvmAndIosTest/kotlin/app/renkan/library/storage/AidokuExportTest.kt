@@ -126,6 +126,22 @@ class AidokuExportTest {
     }
 
     @Test
+    fun aNameLeftOutForItsMarksStillKeepsAnEqualNameOut() = libraryTest { path ->
+        val rejected = "a" + "\u0301".repeat(101)
+        val equal = "\u00e1" + "\u0301".repeat(100)
+        assertTrue(hasEndlessMarks(rejected))
+        assertFalse(hasEndlessMarks(equal))
+        assertEquals(platformCanonicalText().nfc(rejected), platformCanonicalText().nfc(equal))
+        seed(path) {
+            category(rejected, 1); category(equal, 2); category("Plain", 3)
+            series(7, "/s") { varint(17, 1); varint(17, 2); varint(17, 3) }
+        }
+        val export = requireNotNull(withLibrary(path) { it.readExport(scope, exportLimits()) }.aidoku()).export
+        assertEquals(listOf("Plain"), export.categories)
+        assertEquals(setOf("Plain"), export.books.single().categories)
+    }
+
+    @Test
     fun textTheEncoderCannotWriteStaysOut() = decoding {
         val shelf = CategoryId("shelf")
         fun title(key: String, name: String) =
@@ -179,6 +195,23 @@ class AidokuExportTest {
         val history = requireNotNull(chapter.history)
         assertNull(history.progress)
         assertTrue(history.completed)
+    }
+
+    @Test
+    fun anUnreadPageAidokuCannotHoldKeepsItsHistoryRow() = libraryTest { path ->
+        seed(path) {
+            series(7, "/in") { chapter("/in/1", "Long") { varint(6, 40_000) } }
+            series(8, "/outside") { varint(100, 0); chapter("/outside/1", "Long") { varint(6, 40_000) } }
+        }
+        val plan = requireNotNull(withLibrary(path) { it.readExport(scope, exportLimits()) }.aidoku())
+        assertEquals(0, plan.titlesLeftOut)
+        assertEquals(setOf("/in", "/outside"), plan.export.books.map { it.id }.toSet())
+        for (book in plan.export.books) {
+            val history = requireNotNull(book.chapters.single().history) { book.id }
+            assertNull(history.progress)
+            assertNull(history.readAtMillis)
+            assertFalse(history.completed)
+        }
     }
 
     @Test

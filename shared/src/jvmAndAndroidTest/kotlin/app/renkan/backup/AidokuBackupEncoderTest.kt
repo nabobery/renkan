@@ -169,17 +169,13 @@ class AidokuBackupEncoderTest {
         assertEquals(6 + 2 * 4 + 1 * 2, accepted)
     }
 
-    /** Refused from the counted size, before the staging folder holds a file. */
+    /** Refused from the counted size, before a file is created: the staging folder does not exist. */
     private suspend fun tooLarge(input: AidokuExport, bounds: BackupLimits = limits) {
-        val folder = Files.createDirectory(directory.resolve("empty"))
-        try {
-            assertFailsWith<AidokuExportTooLargeException> {
-                AidokuBackupEncoder(folder, memory, bounds).stage(input) { _, _ -> fail("Oversized export reached the caller") }
-            }
-            assertTrue(folder.listDirectoryEntries().isEmpty())
-        } finally {
-            Files.delete(folder)
+        val missing = directory.resolve("missing")
+        assertFailsWith<AidokuExportTooLargeException> {
+            AidokuBackupEncoder(missing, memory, bounds).stage(input) { _, _ -> fail("Oversized export reached the caller") }
         }
+        assertFalse(Files.exists(missing))
     }
 
     @Test
@@ -195,6 +191,18 @@ class AidokuBackupEncoderTest {
             assertNull(history.progress)
             assertNull(history.total)
             assertEquals(-1L, history.lastReadAt.epochMilliseconds)
+        }
+    }
+
+    @Test
+    fun aHistoryRowWithoutTimePageOrCompletionIsWritten() = decoding {
+        val row = chapter.copy(history = AidokuExportHistory(null, null, null, false))
+        encoder.stage(export.copy(books = listOf(book.copy(chapters = listOf(row))))) { path, _ ->
+            val file = assertIs<BackupDecoding.AidokuDecoded>(BackupFile().decode { Files.newInputStream(path) })
+            val history = file.snapshot.history!!.single()
+            assertTrue(history.lastReadAt.isUnknown)
+            assertNull(history.progress)
+            assertFalse(history.isCompleted)
         }
     }
 

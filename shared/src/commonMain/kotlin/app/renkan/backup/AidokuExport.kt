@@ -97,11 +97,15 @@ private class AidokuSelection(
         return AidokuExportPlan(AidokuExport(name, createdAtMillis, ordered, books), titlesLeftOut)
     }
 
-    /** By order, the categories that can be written. Names Aidoku would take for one stay out together. */
+    /**
+     * By order, the categories that can be written. Names Aidoku would take for one stay out together, also when only
+     * one of them could be written. A name that can be written has runs of at most [MAX_MARKS] marks and each character
+     * decomposes into at most three, so a name with a run past [COMPARED_MARKS] can't equal it. Nor can an ill-formed name.
+     */
     private fun categories(rows: List<ImportedCategory>): Map<Long, String> {
-        val usable = rows.filter { active(); writable(it.name) }
-        val repeated = repeated(usable) { canonical.nfc(it.name) }
-        return usable.filterIndexed { index, _ -> !repeated[index] }.associate { it.order.value to it.name }
+        val compared = rows.filter { active(); isWellFormed(it.name) && !hasEndlessMarks(it.name, COMPARED_MARKS) }
+        val repeated = repeated(compared) { canonical.nfc(it.name) }
+        return compared.filterIndexed { index, row -> !repeated[index] && writable(row.name) }.associate { it.order.value to it.name }
     }
 
     /** Path consent admits only ASCII keys, so no two keys of a title or its chapters are canonically equal. */
@@ -135,9 +139,10 @@ private class AidokuSelection(
 
     private fun history(chapter: ImportedChapter, readAt: Long?): AidokuExportHistory? {
         val read = chapter.isRead.value
-        val page = chapter.lastPage.takeIf { it.isWritten }?.value?.index?.takeIf { it in 0 until Short.MAX_VALUE }
-        if (!read && readAt == null && (page == null || page == 0L)) return null
-        return AidokuExportHistory(readAt, page?.let { (it + 1).toShort() }, null, read)
+        val page = chapter.lastPage.takeIf { it.isWritten }?.value?.index
+        if (!read && readAt == null && (page == null || page <= 0L)) return null
+        val progress = page?.takeIf { it in 0 until Short.MAX_VALUE }?.let { (it + 1).toShort() }
+        return AidokuExportHistory(readAt, progress, null, read)
     }
 
     private fun leaveOut(series: ImportedSeries): AidokuExportBook? {
@@ -165,6 +170,9 @@ private class AidokuSelection(
         return BooleanArray(rows.size) { counts.getValue(keys[it]) > 1 }
     }
 }
+
+/** The longest run of marks in a category name that is still compared with the others. */
+private const val COMPARED_MARKS = 4 * MAX_MARKS
 
 /** Whether [name] can name an Aidoku backup written within [limits]. */
 internal fun isAidokuBackupName(name: String, limits: BackupLimits): Boolean =

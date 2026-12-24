@@ -20,10 +20,12 @@ import java.nio.file.attribute.PosixFilePermission.OWNER_READ
 import java.nio.file.attribute.PosixFilePermission.OWNER_WRITE
 import java.time.LocalDate
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
@@ -499,6 +501,26 @@ class DesktopBackupExportsTest {
     }
 
     @Test
+    fun aMovedFileIsSavedEvenWhenItsStagedCopyCannotBeDeleted() = exportTest { path, folder ->
+        seedLibrary(path)
+        val staging = Path.of(path).parent.resolve("export-staging")
+        val blocked = AtomicReference<Path>()
+        val desktop = Desktop(path, beforePublish = { blocked.set(blockStagedDeletion(staging)) })
+        try {
+            val review = desktop.reviewed(ExportRequest(desktop.ready(), ExportTarget.Mihon, paths = true))
+            val chosen = Files.writeString(folder.resolve("export.tachibk"), "earlier")
+            assertEquals(ExportStep.Saved(review), desktop.saved(chosen))
+            assertNotNull(blocked.get())
+            assertEquals(2, decoded(chosen, AndroidBackupApp.Mihon).series.size)
+            assertEquals(listOf("export.tachibk"), names(folder))
+            assertEquals(0L, desktop.memory.inUse)
+        } finally {
+            desktop.close()
+            blocked.get()?.let(::unblock)
+        }
+    }
+
+    @Test
     fun cancellingJustBeforeTheMoveLeavesTheEarlierFile() = exportTest { path, folder ->
         seedLibrary(path)
         val destination = Files.writeString(folder.resolve("export.tachibk"), "earlier")
@@ -541,4 +563,16 @@ class DesktopBackupExportsTest {
             desktop.close()
         }
     }
+}
+
+/** Puts a folder that is not empty in place of the one staged file in [staging], so deleting it fails. Returns its content. */
+internal fun blockStagedDeletion(staging: Path): Path {
+    val staged = Files.list(staging).use { it.toList() }.single()
+    Files.delete(staged)
+    return Files.createFile(Files.createDirectory(staged).resolve("marker"))
+}
+
+internal fun unblock(marker: Path) {
+    Files.delete(marker)
+    Files.delete(marker.parent)
 }

@@ -366,23 +366,23 @@ internal class AidokuReview(
 
 }
 
-private const val MAX_MARKS = 100
+internal const val MAX_MARKS = 100
 
 /** Starts the pairs from U+1F000. */
 private const val FIRST_EMOJI_SURROGATE = '\uD83C'
 private val MARKS = setOf(CharCategory.NON_SPACING_MARK, CharCategory.COMBINING_SPACING_MARK, CharCategory.ENCLOSING_MARK)
 
 /**
- * Whether [text] has a run of more than 100 combining marks. A normalizer sorts each run, some in quadratic time and
+ * Whether [text] has a run of more than [limit] combining marks. A normalizer sorts each run, some in quadratic time and
  * none so that it can be cancelled. No writing system stacks many.
  */
-internal fun hasEndlessMarks(text: String): Boolean {
+internal fun hasEndlessMarks(text: String, limit: Int = MAX_MARKS): Boolean {
     var run = 0
     for (index in text.indices) {
         val character = text[index]
         if (character.isLowSurrogate()) continue
         run = if (character.category in MARKS || mayBeNewer(character) || isVariationSelector(text, index)) run + 1 else 0
-        if (run > MAX_MARKS) return true
+        if (run > limit) return true
     }
     return false
 }

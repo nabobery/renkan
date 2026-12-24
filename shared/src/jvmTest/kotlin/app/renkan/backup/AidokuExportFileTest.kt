@@ -19,10 +19,12 @@ import java.nio.file.Files
 import java.nio.file.Path
 import java.time.LocalDate
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.io.path.listDirectoryEntries
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
+import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
@@ -270,6 +272,24 @@ class AidokuExportFileTest {
             assertEquals(ExportStep.Refused(ExportProblem.NotABackup), saved(android))
             assertEquals("android", Files.readString(android))
             assertClean(folder, occupied, android)
+        }
+    }
+
+    @Test
+    fun aMovedFileIsSavedEvenWhenItsStagedCopyCannotBeDeleted() {
+        val blocked = AtomicReference<Path>()
+        desktopTest(beforePublish = { temp -> blocked.set(blockStagedDeletion(temp.parent.resolveSibling("data").resolve("export-staging"))) }) { _, folder, collection ->
+            try {
+                val review = assertIs<ExportStep.Reviewed>(result(aidoku(collection))).review
+                val chosen = Files.writeString(folder.resolve("Library.aib"), "older")
+                assertEquals(ExportStep.Saved(review), saved(chosen))
+                assertNotNull(blocked.get())
+                val decoded = assertIs<BackupDecoding.AidokuDecoded>(BackupFile().decode { Files.newInputStream(chosen) })
+                assertEquals(2, decoded.snapshot.manga!!.size)
+                assertClean(folder, chosen)
+            } finally {
+                blocked.get()?.let(::unblock)
+            }
         }
     }
 
