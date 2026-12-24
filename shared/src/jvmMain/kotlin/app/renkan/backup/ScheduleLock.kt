@@ -24,43 +24,51 @@ internal class ScheduleLock(file: Path) {
     /** Runs [block] holding the lock, waiting for whoever holds it. Throws [IOException] when it can't be taken. */
     suspend fun <T> holding(block: suspend () -> T): T {
         mutex.lock()
+        var held: Held? = null
         try {
-            val (channel, lock) = withContext(Dispatchers.IO) { checkNotNull(open { it.lock() }) }
-            return try {
-                block()
-            } finally {
-                withContext(NonCancellable + Dispatchers.IO) { release(channel, lock) }
-            }
+            // Kept outside the result, which a cancelled withContext drops after the lock is taken.
+            withContext(Dispatchers.IO) { held = checkNotNull(open { it.lock() }) }
+            return block()
         } finally {
-            mutex.unlock()
+            // Returning from the release can throw in a cancelled coroutine, after it has run.
+            try {
+                release(held)
+            } finally {
+                mutex.unlock()
+            }
         }
     }
 
     /** Runs [block] holding the lock, or returns null at once when another holds it or it can't be taken. */
     suspend fun <T : Any> tryHolding(block: suspend () -> T): T? {
         if (!mutex.tryLock()) return null
+        var held: Held? = null
         try {
-            val held = withContext(Dispatchers.IO) {
-                try {
+            withContext(Dispatchers.IO) {
+                held = try {
                     open { it.tryLock() }
                 } catch (_: IOException) {
                     null
                 } catch (_: SecurityException) {
                     null
                 }
-            } ?: return null
-            return try {
-                block()
-            } finally {
-                withContext(NonCancellable + Dispatchers.IO) { release(held.first, held.second) }
             }
+            if (held == null) return null
+            return block()
         } finally {
-            mutex.unlock()
+            // Returning from the release can throw in a cancelled coroutine, after it has run.
+            try {
+                release(held)
+            } finally {
+                mutex.unlock()
+            }
         }
     }
 
+    private class Held(val channel: FileChannel, val lock: FileLock)
+
     /** Opens the file and takes its lock with [take], or null when [take] finds it held. */
-    private fun open(take: (FileChannel) -> FileLock?): Pair<FileChannel, FileLock>? {
+    private fun open(take: (FileChannel) -> FileLock?): Held? {
         Files.createDirectories(file.parent)
         val channel = FileChannel.open(file, CREATE, WRITE)
         val lock = try {
@@ -70,15 +78,18 @@ internal class ScheduleLock(file: Path) {
             throw failure
         }
         if (lock == null) channel.close()
-        return lock?.let { channel to it }
+        return lock?.let { Held(channel, it) }
     }
 
-    private fun release(channel: FileChannel, lock: FileLock) {
-        try {
-            lock.release()
-        } catch (_: IOException) {
-        } finally {
-            runCatching { channel.close() }
+    private suspend fun release(held: Held?) {
+        if (held == null) return
+        withContext(NonCancellable + Dispatchers.IO) {
+            try {
+                held.lock.release()
+            } catch (_: IOException) {
+            } finally {
+                runCatching { held.channel.close() }
+            }
         }
     }
 

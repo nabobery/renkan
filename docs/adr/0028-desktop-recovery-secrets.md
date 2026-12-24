@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted on Windows. Proposed on macOS and Linux, where the store tools are tested only through recorded commands.
+Accepted on Windows. Proposed on macOS and Linux, where the store tools are tested only through recorded commands. Supersedes [ADR 0025](./0025-pausing-and-moving-a-backup-schedule.md) where changes to a schedule from two windows on one data folder are best effort: those changes now hold a lock. Copies still take no lock, and the rest of ADR 0025 still holds.
 
 ## Context
 
