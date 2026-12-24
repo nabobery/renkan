@@ -361,6 +361,38 @@ class DownloadQueueStorageTest {
     }
 
     @Test
+    fun pausedAndFailedRequestsGetTheirFirstPagesOnce() = libraryTest { path ->
+        val profile = SourceLinkFixture.addSources(path).first()
+        val ticket = SourceLinkFixture.ticket(path, profile)
+        val (paused, failed) = withLibrary(path) { db ->
+            val edition = db.write { it.remote.addEdition(ticket, SourceLinkFixture.listing(listOf("/one", "/two"), seriesKey = "/series"), ImportFixture.at) }
+            val chapters = db.read { it.chapters(edition.editionId) }.map { it.id }
+            val requests = db.write { it.downloads.enqueue(chapters, DownloadOrigin.Person, at) }
+            assertTrue(db.write { it.downloads.pause(requests[0].id, DownloadState.Queued) })
+            assertTrue(db.write { it.downloads.finish(requests[1].id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.RetriesExhausted)) })
+            chapters.map { db.request(it) }
+        }
+        assertEquals(DownloadStatus.Paused(DownloadPause.ByPerson), paused.status)
+        assertEquals(DownloadStatus.Failed(DownloadFailure.RetriesExhausted), failed.status)
+        assertEquals(listOf(null, null), listOf(paused.revisionId, failed.revisionId))
+        rawExecute(
+            path,
+            "INSERT INTO manifest_revision (id, chapter_id, revision) VALUES ('one-1', '${paused.chapterId.value}', 1), " +
+                "('two-1', '${failed.chapterId.value}', 1), ('two-2', '${failed.chapterId.value}', 2)",
+        )
+        withLibrary(path) { db ->
+            assertTrue(db.write { it.downloads.pinPages(paused.id, DownloadState.Paused, ManifestRevisionId("one-1")) })
+            assertEquals(paused.copy(revisionId = ManifestRevisionId("one-1")), db.request(paused.chapterId), "status and attempts unchanged")
+
+            assertTrue(db.write { it.downloads.pinPages(failed.id, DownloadState.Failed, ManifestRevisionId("two-1")) })
+            assertFalse(db.write { it.downloads.pinPages(failed.id, DownloadState.Failed, ManifestRevisionId("two-2")) }, "pinned once")
+            assertEquals(failed.copy(revisionId = ManifestRevisionId("two-1")), db.request(failed.chapterId))
+            assertEquals(1, db.request(failed.chapterId).attempts)
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
     fun resumingEverythingLeavesAPersonsPauseOfARemovedEdition() = libraryTest { path ->
         withLibrary(path) { db ->
             val book = db.add(chapters = 1)
