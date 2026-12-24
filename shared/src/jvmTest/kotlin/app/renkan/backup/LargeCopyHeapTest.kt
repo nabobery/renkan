@@ -9,6 +9,7 @@ import app.renkan.library.storage.withLibrary
 import app.renkan.reader.ResourceBudget
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.Properties
 import kotlin.io.path.createTempDirectory
 import kotlin.io.path.deleteRecursively
 import kotlin.io.path.ExperimentalPathApi
@@ -53,7 +54,8 @@ class LargeCopyHeapTest {
 /**
  * Copies a library of about 138,000 rows, which would take well over 64 MiB as rows in memory, and recovers it. A
  * larger library takes its chapters and text length as the second and third arguments. With `encrypted` as the fourth
- * it encrypts the copy within 16 MiB, and reports a copy refused as too large after checking that nothing was written.
+ * it encrypts the copy within 16 MiB, and reports a copy refused as too large after checking that nothing was written
+ * and the refused run never started.
  */
 internal object LargeCopyChild {
     @JvmStatic
@@ -71,10 +73,13 @@ internal object LargeCopyChild {
         val key = RecoverySecret.generate()
         val schedule = DesktopSchedule(root.resolve("state"), folder, ResourceBudget(1), capacity, { 0L }, secret = { key })
         val id = schedule.confirm(DailyOptions(2, encrypted = encrypted), 0, acknowledged = true)
+        fun runNumber() = Properties().apply { Files.newInputStream(root.resolve("state/runs.properties")).use(::load) }.getProperty("number")
+        val number = runNumber()
         val result = withLibrary(path) { schedule.onForeground(it) }
         if (encrypted && result == CopyResult.TooLarge) {
             check(Files.list(folder).use { it.count() } == 0L) { "A refused copy left files in the folder" }
             schedule.close()
+            check(runNumber() == number) { "The refused copy started run ${runNumber()}" }
             println("refused=TooLarge")
             return@runBlocking
         }

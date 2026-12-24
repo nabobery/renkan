@@ -44,15 +44,18 @@ private val storedName = Regex("[A-Za-z0-9][A-Za-z0-9-]{0,63}")
 
 internal fun requireStoredName(name: String) = require(storedName.matches(name))
 
-/** Saves [secret] and reads it back. False, leaving nothing saved under [name], when the store can't keep it. */
-internal fun SecretStore.keep(name: String, secret: RecoverySecret): Boolean {
+/**
+ * Saves [secret] and reads it back. False when the store can't keep it, after passing [name] to [remove] so that
+ * nothing stays saved under it.
+ */
+internal fun SecretStore.keep(name: String, secret: RecoverySecret, remove: (String) -> Unit = { forget(it) }): Boolean {
     val kept = try {
         save(name, secret)
         load(name)?.identifier() == secret.identifier()
     } catch (_: SecretStoreFailed) {
         false
     }
-    if (!kept) forget(name)
+    if (!kept) remove(name)
     return kept
 }
 
@@ -68,6 +71,73 @@ internal fun SecretStore.forget(name: String) {
     try {
         delete(name)
     } catch (_: SecretStoreFailed) {
+    }
+}
+
+/**
+ * Removes secrets from [keys], and records in [file] the names of those the store failed to remove, so that [retry]
+ * removes them later. The file holds only names.
+ */
+internal class SecretRemovals(private val keys: SecretStore, private val file: Path) {
+    /** Removes what is saved under [name], or records the name when the store fails. */
+    fun forget(name: String) {
+        if (removed(name)) return
+        synchronized(LOCK) {
+            try {
+                val names = read()
+                if (name !in names) write(names + name)
+            } catch (_: IOException) {
+            } catch (_: SecurityException) {
+            }
+        }
+    }
+
+    /** Removes each recorded secret again, apart from those [inUse], and keeps recording only those still not removed. */
+    fun retry(inUse: Set<String>) {
+        synchronized(LOCK) {
+            try {
+                val names = read()
+                if (names.isEmpty()) return
+                val left = names.filter { it in inUse || !removed(it) }
+                if (left != names) write(left)
+            } catch (_: IOException) {
+            } catch (_: SecurityException) {
+            }
+        }
+    }
+
+    private fun removed(name: String) = try {
+        keys.delete(name)
+        true
+    } catch (_: SecretStoreFailed) {
+        false
+    }
+
+    private fun read(): List<String> = try {
+        Files.readAllLines(file).filter(storedName::matches).distinct()
+    } catch (_: NoSuchFileException) {
+        emptyList()
+    }
+
+    private fun write(names: List<String>) {
+        if (names.isEmpty()) {
+            Files.deleteIfExists(file)
+            return
+        }
+        Files.createDirectories(file.parent)
+        val pending = Files.createTempFile(file.parent, "secret-removals-", ".tmp")
+        try {
+            Files.write(pending, names)
+            FileChannel.open(pending, WRITE).use { it.force(true) }
+            Files.move(pending, file, ATOMIC_MOVE, REPLACE_EXISTING)
+        } finally {
+            Files.deleteIfExists(pending)
+        }
+    }
+
+    /** Windows on the same data each have their own removals, so they share one lock. */
+    private companion object {
+        val LOCK = Any()
     }
 }
 
@@ -166,8 +236,11 @@ internal class WindowsSecretStore(private val folder: Path, private val dpapi: D
     }
 }
 
-/** The outcome of a store tool: its exit status and what it printed to standard output. */
-internal class CommandResult(val exit: Int, val output: ByteArray)
+/**
+ * The outcome of a store tool: its exit status, what it printed to standard output, and whether it printed anything to
+ * standard error, which is never kept.
+ */
+internal class CommandResult(val exit: Int, val output: ByteArray, val complained: Boolean = false)
 
 /** Runs a store tool. The secret, when there is one, goes only to [input], never to [command]. */
 internal fun interface Commands {
@@ -193,21 +266,20 @@ internal val SystemCommands = ProcessCommands(seconds = 30)
 internal class ProcessCommands(private val seconds: Long) : Commands {
     override fun run(command: List<String>, input: ByteArray): CommandResult {
         val process = try {
-            ProcessBuilder(command).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+            ProcessBuilder(command).start()
         } catch (_: IOException) {
             throw SecretStoreFailed()
         }
         val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(seconds)
         fun left() = maxOf(0L, deadline - System.nanoTime())
-        // A reader thread of its own, so that output held open by the tool or its children never blocks a shared pool.
         var output: CompletableFuture<ByteArray>? = null
+        var complained: CompletableFuture<Boolean>? = null
         try {
-            output = CompletableFuture.supplyAsync({ process.inputStream.use { it.bounded(MOST_OUTPUT) } }) { task ->
-                Thread(task, "secret-store-output").apply { isDaemon = true }.start()
-            }
+            output = reading("secret-store-output") { process.inputStream.use { it.bounded(MOST_OUTPUT) } }
+            complained = reading("secret-store-errors") { process.errorStream.use { it.printedAnything() } }
             process.outputStream.use { it.write(input) }
             if (!process.waitFor(left(), TimeUnit.NANOSECONDS)) throw SecretStoreFailed()
-            return CommandResult(process.exitValue(), output.get(left(), TimeUnit.NANOSECONDS))
+            return CommandResult(process.exitValue(), output.get(left(), TimeUnit.NANOSECONDS), complained.get(left(), TimeUnit.NANOSECONDS))
         } catch (_: IOException) {
             throw SecretStoreFailed()
         } catch (_: ExecutionException) {
@@ -215,16 +287,36 @@ internal class ProcessCommands(private val seconds: Long) : Commands {
         } catch (_: TimeoutException) {
             throw SecretStoreFailed()
         } finally {
-            if (output?.isDone != true || process.isAlive) {
+            if (output?.isDone != true || complained?.isDone != true || process.isAlive) {
                 process.descendants().forEach { it.destroyForcibly() }
                 process.destroyForcibly()
                 runCatching { process.inputStream.close() }
+                runCatching { process.errorStream.close() }
             }
         }
     }
 
+    /** A reader thread of its own, so that output held open by the tool or its children never blocks a shared pool. */
+    private fun <T> reading(name: String, read: () -> T): CompletableFuture<T> =
+        CompletableFuture.supplyAsync(read) { task -> Thread(task, name).apply { isDaemon = true }.start() }
+
     private companion object {
         const val MOST_OUTPUT = 4096
+    }
+}
+
+/** Reads to the end, keeping nothing, and says whether there was anything to read. */
+private fun InputStream.printedAnything(): Boolean {
+    val block = ByteArray(1024)
+    var any = false
+    try {
+        while (true) {
+            val n = read(block)
+            if (n == -1) return any
+            if (n > 0) any = true
+        }
+    } finally {
+        block.fill(0)
     }
 }
 
@@ -314,7 +406,7 @@ internal class SecretServiceStore(private val commands: Commands, private val to
         try {
             return when {
                 result.exit == 0 && result.output.isNotEmpty() -> parseStored(result.output.decodeToString())
-                result.exit == 0 || result.exit == 1 && result.output.isEmpty() -> null
+                result.exit == 0 || result.nothingMatched() -> null
                 else -> throw SecretStoreFailed()
             }
         } finally {
@@ -323,6 +415,11 @@ internal class SecretServiceStore(private val commands: Commands, private val to
     }
 
     override fun delete(name: String) {
-        if (commands.run(listOf(tool, "clear") + attributes(name), ByteArray(0)).exit != 0) throw SecretStoreFailed()
+        val result = commands.run(listOf(tool, "clear") + attributes(name), ByteArray(0))
+        result.output.fill(0)
+        if (result.exit != 0 && !result.nothingMatched()) throw SecretStoreFailed()
     }
+
+    /** `secret-tool` exits 1 both when nothing matches and when the service fails, and prints a message only for a failure. */
+    private fun CommandResult.nothingMatched() = exit == 1 && output.isEmpty() && !complained
 }

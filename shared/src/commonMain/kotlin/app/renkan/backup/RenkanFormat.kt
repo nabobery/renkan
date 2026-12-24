@@ -36,8 +36,8 @@ private const val END_BYTES = 29 * 4 + 8 + 32
 /** The bytes before a copy's first record: its header, and the run when the copy is scheduled. */
 internal fun copyHeaderBytes(scheduled: Boolean) = HEADER_BYTES + if (scheduled) RUN_BYTES else 0
 
-/** The length of a scheduled copy of [records], from its header through its end. */
-internal fun copyBytes(records: CopyRecords) = copyHeaderBytes(scheduled = true) + records.bytes + FRAME_BYTES + END_BYTES
+/** The length of a copy of [records], from its header through its end, with a run in the header when [scheduled]. */
+internal fun copyBytes(records: CopyRecords, scheduled: Boolean = true) = copyHeaderBytes(scheduled) + records.bytes + FRAME_BYTES + END_BYTES
 
 /** The records of a snapshot, encoded and checked, in the order a copy holds them between its header and its end. */
 internal interface CopyRecords {

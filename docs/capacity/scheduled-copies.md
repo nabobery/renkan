@@ -52,7 +52,7 @@ Two things still grow with the library.
 - Checking keeps each row's identity and the position of the row it names, as two numbers for a lowercase UUID, until the copy ends. Category and saved-search names are kept only as 128-bit fingerprints. That takes up to about a hundred bytes for each page, bounded by the row limit. A library at the limit fits within the copy's heap reservation.
 - The single read lasts as long as reading, checking and staging every row, and saves wait that long. A library at the row limit holds saves for about 6 s on this machine.
 
-An encrypted copy is still checked in memory. Its tag is checked only at the end, so reading one holds the ciphertext and the decrypted copy, about three times the copy at the peak. The desktop therefore limits an encrypted copy to 64 MiB, and Android, which doesn't schedule copies yet, keeps its own smaller limits.
+An encrypted copy is still checked in memory. Its tag is checked only at the end, so reading one holds the ciphertext and the decrypted copy, about three times the copy at the peak. The desktop therefore limits an encrypted copy to 64 MiB before encryption, to which the encrypted file adds a 37-byte envelope, and Android, which doesn't schedule copies yet, keeps its own smaller limits.
 
 ## Desktop limits in use
 
@@ -62,7 +62,7 @@ The desktop app runs with a 1 GiB heap (`-Xmx1g` in [desktopApp/build.gradle.kts
 | --- | ---: | --- |
 | Rows in a snapshot | 1,000,000 | Just below the 1,015,080 rows measured. Twice as many rows also copied and recovered, so the limit keeps the wait for saves near 6 s rather than the heap. |
 | Bytes in a copy | 256 MiB | The 1,015,080-row copy held 230.1 MB (219 MiB), and a 460.4 MB copy also verified. Text is limited to the same 256 MiB. |
-| Bytes in an encrypted copy | 64 MiB | A quarter of the heap a copy reserves, because reading an encrypted copy holds it about three times over until its tag is checked. At the 1,015,080-row library's 227 bytes a row, that is about 295,000 rows. |
+| Bytes in an encrypted copy | 64 MiB before encryption | A quarter of the heap a copy reserves, because reading an encrypted copy holds it about three times over until its tag is checked. The encrypted file adds a 37-byte envelope. At the 1,015,080-row library's 227 bytes a row, that is about 295,000 rows; libraries with longer or shorter rows fit fewer or more. |
 | Bytes in one record | 64 KiB | Unchanged. The trial's longest text was 211 characters. |
 | Heap reserved for a copy, a scan or a recovery | 256 MiB | Unchanged. A copy at the row limit leaves the live heap where it was, and the copy, read-back and recovery completed in a 256 MiB JVM. |
 | Free space on the folder's disk before writing | Twice the staged copy plus encryption overhead | Sized from the staged snapshot, for the staging name and the published copy, and checked once after the snapshot, before writing. Before the snapshot, the folder and the app's data must each have some free space. |
@@ -74,7 +74,18 @@ The row limit counts every page. A local chapter of 20 pages with one revision t
 
 The snapshot also needs room in the app's data for the staged file, which is as large as the copy. A disk that fills while staging ends the run before anything reaches the folder, and the staged file is deleted.
 
-An encrypted copy has the same limits apart from its size, which is at most 64 MiB, as [ADR 0028](../adr/0028-desktop-recovery-secrets.md) explains. [LargeCopyHeapTest](../../shared/src/jvmTest/kotlin/app/renkan/backup/LargeCopyHeapTest.kt) limits its child's encrypted copies to a quarter of its 64 MiB heap. On Windows a 15.6 MB encrypted copy, 93% of that limit, was written, checked and recovered, and one of about twice the size was refused before anything reached the folder. Its envelope adds 37 bytes, which the free-space check already includes, and the staged file in the app's data stays unencrypted, like the library itself. The recovery secret is kept in the system's secret store ([ADR 0028](../adr/0028-desktop-recovery-secrets.md)). To run the trial below with encrypted copies, add `-Prenkan.capacityEncrypted=true`. On macOS and Linux that saves and removes a test entry in the keychain or Secret Service.
+An encrypted copy has the same limits apart from its size, which is at most 64 MiB before encryption, as [ADR 0028](../adr/0028-desktop-recovery-secrets.md) explains. [LargeCopyHeapTest](../../shared/src/jvmTest/kotlin/app/renkan/backup/LargeCopyHeapTest.kt) limits its child's encrypted copies to a quarter of its 64 MiB heap. On Windows a 15.6 MB encrypted copy, 93% of that limit, was written, checked and recovered, and one of about twice the size was refused before anything reached the folder. Its envelope adds 37 bytes beyond that limit (an 8-byte marker, a version byte, a 12-byte nonce and a 16-byte tag), which the free-space check already includes, and the staged file in the app's data stays unencrypted, like the library itself. The recovery secret is kept in the system's secret store ([ADR 0028](../adr/0028-desktop-recovery-secrets.md)).
+
+The trial below needs every copy it makes to succeed, and its first shape alone makes a 104.5 MB copy, beyond the encrypted limit. To run it with encrypted copies, add `-Prenkan.capacityEncrypted=true` and choose shapes that fit. At about 10.45 KB a chapter for 20 pages and 2 revisions, these take about 21, 42 and 63 MB, within the limit's 67.1 MB. They haven't been measured encrypted.
+
+```sh
+./gradlew --offline --max-workers=2 --no-daemon :shared:jvmTest \
+  --tests 'app.renkan.capacity.NativeCopyCapacityTest' \
+  -Prenkan.capacity=native:2000x20x2,4000x20x2,6000x20x2 \
+  -Prenkan.capacityHeaps=1g -Prenkan.capacityRuns=1 -Prenkan.capacityEncrypted=true
+```
+
+On macOS and Linux an encrypted trial saves and removes a test entry in the keychain or Secret Service.
 
 The copy reserves its heap from the same budget as a backup preview and a restore. At 1 GiB the launcher leaves 736 MiB for backups, after 96 MiB of reader input, 128 MiB of tiles and 64 MiB for the rest of the app. A merge takes 64 MiB of that, and the preview budget holds the remaining full preview reservation of about 508 MiB. A 256 MiB copy fits, but a copy and an open preview can't hold that heap at the same time. A due copy that finds the heap taken reports that it is waiting and tries again a minute later. A copy that fails for another reason, including free space that can't be read, keeps its due time and waits an hour before the next try. That wait is kept in memory, so starting Renkan again tries at once.
 

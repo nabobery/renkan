@@ -80,6 +80,9 @@ class DesktopScheduledBackups internal constructor(
     private val settings = this.data.resolve("scheduled-backups.properties")
     private val schedules = this.data.resolve("schedules")
 
+    /** Secrets of schedules that are gone, which the store failed to remove, are removed again later. */
+    private val removals = SecretRemovals(keys, this.data.resolve("secret-removals.txt"))
+
     /** Where every schedule and recovery stages its private files, apart from the schedules' records. */
     private val staging = this.data.resolve("staging")
 
@@ -150,6 +153,7 @@ class DesktopScheduledBackups internal constructor(
     private suspend fun load() {
         val encryption = withContext(Dispatchers.IO) { runCatching { keys.available }.getOrDefault(false) }
         mutableState.update { it.copy(encryptionAvailable = encryption) }
+        retryRemovals()
         val stored = withContext(Dispatchers.IO) { readSettings() } ?: return
         start(stored.folder, schedules.resolve(stored.id), stored.paused)
     }
@@ -162,6 +166,17 @@ class DesktopScheduledBackups internal constructor(
         selected: () -> Boolean = owned,
         secret: suspend () -> RecoverySecret? = storedSecret(state.fileName.toString()),
     ) = DesktopSchedule(state, folder, memory, capacity, now, secret, space, retryAfter, owned, selected, staging)
+
+    /** Never removes the secret of the schedule the saved settings or this window run, and skips settings it can't read. */
+    private suspend fun retryRemovals() = withContext(Dispatchers.IO) {
+        val inUse = try {
+            setOfNotNull(readSettings()?.id, active?.id)
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            return@withContext
+        }
+        removals.retry(inUse)
+    }
 
     private fun storedSecret(name: String): suspend () -> RecoverySecret? = { withContext(Dispatchers.IO) { keys.loadOrNull(name) } }
 
@@ -279,6 +294,7 @@ class DesktopScheduledBackups internal constructor(
             val folder = chosen ?: return@background refuse(ScheduleProblem.NoFolder)
             if (!withContext(Dispatchers.IO) { usable(folder) }) return@background refuse(ScheduleProblem.FolderUnusable)
             mutableState.update { it.copy(working = true, problem = null) }
+            retryRemovals()
             val id = Uuid.random().toString()
             val state = schedules.resolve(id)
             val secret = if (encrypted) RecoverySecret.generate() else null
@@ -287,7 +303,7 @@ class DesktopScheduledBackups internal constructor(
             try {
                 if (secret != null) {
                     // Both flags are set on the IO thread, before a cancelled withContext could throw on its way back.
-                    withContext(Dispatchers.IO) { stored = runCatching { keys.available }.getOrDefault(false) && keys.keep(id, secret) }
+                    withContext(Dispatchers.IO) { stored = runCatching { keys.available }.getOrDefault(false) && keys.keep(id, secret, removals::forget) }
                     if (!stored) return@background refuse(ScheduleProblem.SecretStoreFailed)
                 }
                 val options = DailyOptions(kept, encrypted = encrypted, selection = BackupSelection(notes, searches))
@@ -301,7 +317,7 @@ class DesktopScheduledBackups internal constructor(
                 secret?.let { shown -> mutableState.update { it.copy(recoverySecret = RecoverySecretText(shown.export())) } }
                 start(folder, state, paused = false)
             } catch (failure: Exception) {
-                if (stored && !saved) withContext(NonCancellable + Dispatchers.IO) { keys.forget(id) }
+                if (stored && !saved) withContext(NonCancellable + Dispatchers.IO) { removals.forget(id) }
                 if (failure is CancellationException) throw failure
                 return@background refuse(ScheduleProblem.SettingsFailed)
             }
@@ -329,6 +345,7 @@ class DesktopScheduledBackups internal constructor(
         changes.withLock {
             val current = active ?: return@background
             mutableState.update { it.copy(working = true, problem = null) }
+            retryRemovals()
             stop(current)
             // A schedule whose records can't be read may be encrypted, so its secret is removed too.
             val encrypted = mutableState.value.schedule?.encrypted != false
@@ -338,7 +355,7 @@ class DesktopScheduledBackups internal constructor(
                 } else {
                     withContext(Dispatchers.IO) {
                         Files.deleteIfExists(settings)
-                        if (encrypted) keys.forget(current.state.fileName.toString())
+                        if (encrypted) removals.forget(current.id)
                     }
                     null
                 }
@@ -458,6 +475,7 @@ class DesktopScheduledBackups internal constructor(
             }
             refusal()?.let { return@background refuse(it) }
             mutableState.update { it.copy(working = true, problem = null) }
+            retryRemovals()
             stop(current)
             val id = Uuid.random().toString()
             val state = schedules.resolve(id)
@@ -478,7 +496,7 @@ class DesktopScheduledBackups internal constructor(
                             if (it is SecretStoreFailed) return@run ScheduleProblem.SecretStoreFailed else throw it
                         }
                         if (key != null) {
-                            withContext(Dispatchers.IO) { moved = keys.keep(id, key) }
+                            withContext(Dispatchers.IO) { moved = keys.keep(id, key, removals::forget) }
                             if (!moved) return@run ScheduleProblem.SecretStoreFailed
                         }
                         schedule(state, folder).continueFrom(schedule(current.state, current.folder))
@@ -494,7 +512,7 @@ class DesktopScheduledBackups internal constructor(
                 ScheduleProblem.SettingsFailed
             } finally {
                 // Once the move is saved the old name holds nothing, and until then the new one doesn't.
-                if (moved) withContext(NonCancellable + Dispatchers.IO) { keys.forget(if (saved) current.id else id) }
+                if (moved) withContext(NonCancellable + Dispatchers.IO) { removals.forget(if (saved) current.id else id) }
             }
             if (problem != null) {
                 startAgain(current)

@@ -1,6 +1,9 @@
 package app.renkan.backup
 
 import java.nio.file.Files
+import java.nio.file.Path
+import java.nio.file.StandardCopyOption.ATOMIC_MOVE
+import java.util.concurrent.TimeUnit
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
@@ -10,14 +13,57 @@ import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
-/** A store tool that answers at once, or holds its output open without finishing. */
+/**
+ * A store tool that answers at once, fails with or without a message on standard error, floods standard error, or
+ * writes its process ID to the file it is given and then holds its output open without finishing.
+ */
 internal object SilentTool {
     @JvmStatic
     fun main(args: Array<String>) {
-        if (args.single() == "answer") return print("ready")
+        when (args[0]) {
+            "answer" -> return print("ready")
+            "quiet" -> System.exit(1)
+            "complain" -> {
+                System.err.print("secret-tool: the service failed")
+                System.exit(1)
+            }
+            "flood" -> {
+                System.err.write(ByteArray(1 shl 20) { 'x'.code.toByte() })
+                System.err.flush()
+                System.exit(1)
+            }
+        }
+        val target = Path.of(args[1])
+        val pending = target.resolveSibling("pid.tmp")
+        Files.writeString(pending, ProcessHandle.current().pid().toString())
+        Files.move(pending, target, ATOMIC_MOVE)
         Thread.sleep(120_000)
     }
 }
+
+/**
+ * Answers as `secret-tool` does: a lookup or a removal that matches nothing exits 1 and prints nothing to standard
+ * error, and a failing service exits 1 with a message there.
+ */
+internal class FakeSecretTool : Commands {
+    val stored = java.util.concurrent.ConcurrentHashMap<String, String>()
+    @Volatile var lookupFails = false
+    @Volatile var serviceFails = false
+
+    override fun run(command: List<String>, input: ByteArray): CommandResult {
+        val name = command.last()
+        val action = command[1]
+        if (serviceFails || lookupFails && action == "lookup") return CommandResult(1, ByteArray(0), complained = true)
+        return when (action) {
+            "store" -> CommandResult(0, ByteArray(0)).also { stored[name] = input.decodeToString() }
+            "lookup" -> stored[name]?.let { CommandResult(0, it.encodeToByteArray()) } ?: CommandResult(1, ByteArray(0))
+            "clear" -> CommandResult(if (stored.remove(name) != null) 0 else 1, ByteArray(0))
+            else -> error("Unexpected $command")
+        }
+    }
+}
+
+internal val foundTools = Tools { tool -> if (tool.startsWith("/")) tool else "/usr/bin/$tool" }
 
 class SecretStoreTest {
     private class Recorded(val command: List<String>, val input: String)
@@ -31,7 +77,7 @@ class SecretStoreTest {
     }
 
     private val name = "0b0c2e7e-4c43-4f1e-9d55-5c7b0c1f9a10"
-    private val found = Tools { tool -> if (tool.startsWith("/")) tool else "/usr/bin/$tool" }
+    private val found = foundTools
 
     private fun ok(output: String = "") = CommandResult(0, output.encodeToByteArray())
 
@@ -92,6 +138,42 @@ class SecretStoreTest {
     }
 
     @Test
+    fun theSecretServiceRemovesNothingWithoutFailingButReportsAFailingService() {
+        val tool = FakeSecretTool()
+        val store = SecretServiceStore(tool, foundTools)
+        val secret = RecoverySecret.generate()
+        store.save(name, secret)
+        assertEquals(secret.identifier(), store.load(name)?.identifier())
+        store.delete(name)
+        store.delete(name)
+        assertNull(store.load(name))
+        store.save(name, secret)
+        tool.lookupFails = true
+        assertFailsWith<SecretStoreFailed> { store.load(name) }
+        tool.serviceFails = true
+        assertFailsWith<SecretStoreFailed> { store.delete(name) }
+        tool.serviceFails = false
+        tool.lookupFails = false
+        assertEquals(secret.identifier(), store.load(name)?.identifier())
+    }
+
+    @Test
+    fun aToolsStandardErrorSaysOnlyWhetherItPrintedAnything() {
+        val java = Path.of(System.getProperty("java.home"), "bin", "java").toString()
+        val tool = listOf(java, "-cp", System.getProperty("java.class.path"), SilentTool::class.java.name)
+        val commands = ProcessCommands(seconds = 60)
+        val quiet = commands.run(tool + "quiet", ByteArray(0))
+        assertEquals(1, quiet.exit)
+        assertFalse(quiet.complained)
+        for (mode in listOf("complain", "flood")) {
+            val loud = commands.run(tool + mode, ByteArray(0))
+            assertEquals(1, loud.exit, mode)
+            assertTrue(loud.complained, mode)
+            assertEquals(0, loud.output.size, mode)
+        }
+    }
+
+    @Test
     fun aMissingToolLeavesTheStoreUnavailableWithoutRunningAnything() {
         val commands = FakeCommands { error("Nothing should run") }
         for (store in listOf(KeychainSecretStore(commands) { null }, SecretServiceStore(commands) { null })) {
@@ -134,13 +216,51 @@ class SecretStoreTest {
     }
 
     @Test
+    fun aSecretTheStoreFailsToRemoveIsRecordedByNameUntilARetryRemovesIt() {
+        val keys = MemorySecretStore()
+        val file = Files.createTempDirectory("data").resolve("secret-removals.txt")
+        val removals = SecretRemovals(keys, file)
+        val other = "1d0c2e7e-4c43-4f1e-9d55-5c7b0c1f9a10"
+        val secret = RecoverySecret.generate()
+        keys.save(name, secret)
+        keys.save(other, RecoverySecret.generate())
+        keys.failingDeletes = true
+        removals.forget(name)
+        removals.forget(name)
+        val misreading = object : SecretStore by keys {
+            override fun load(name: String) = RecoverySecret.generate()
+        }
+        assertFalse(misreading.keep(other, RecoverySecret.generate(), removals::forget))
+        assertEquals(listOf(name, other), Files.readAllLines(file))
+        assertFalse(secret.export() in Files.readString(file))
+        removals.retry(emptySet())
+        assertEquals(listOf(name, other), Files.readAllLines(file))
+        keys.failingDeletes = false
+        removals.retry(setOf(other))
+        assertEquals(listOf(other), Files.readAllLines(file))
+        assertNull(keys.entries[name])
+        assertTrue(keys.entries.containsKey(other))
+        removals.retry(emptySet())
+        assertFalse(Files.exists(file))
+        assertTrue(keys.entries.isEmpty())
+        val calls = keys.calls.get()
+        removals.retry(emptySet())
+        assertEquals(calls, keys.calls.get())
+    }
+
+    @Test
     fun aToolThatNeverFinishesIsStoppedRatherThanWaitedOnForever() {
-        val java = java.nio.file.Path.of(System.getProperty("java.home"), "bin", "java").toString()
+        val java = Path.of(System.getProperty("java.home"), "bin", "java").toString()
         val tool = listOf(java, "-cp", System.getProperty("java.class.path"), SilentTool::class.java.name)
         assertEquals("ready", ProcessCommands(seconds = 60).run(tool + "answer", ByteArray(0)).output.decodeToString())
+        val pidFile = Files.createTempDirectory("tool").resolve("pid")
         val started = System.nanoTime()
-        assertFailsWith<SecretStoreFailed> { ProcessCommands(seconds = 2).run(tool + "hang", "input".encodeToByteArray()) }
+        assertFailsWith<SecretStoreFailed> { ProcessCommands(seconds = 5).run(tool + listOf("hang", pidFile.toString()), "input".encodeToByteArray()) }
         assertTrue(System.nanoTime() - started < 60_000_000_000L)
+        assertTrue(Files.exists(pidFile), "The tool was stopped before it wrote its process ID")
+        val pid = Files.readString(pidFile).toLong()
+        ProcessHandle.of(pid).ifPresent { it.onExit().get(10, TimeUnit.SECONDS) }
+        assertFalse(ProcessHandle.of(pid).map { it.isAlive }.orElse(false), "The stopped tool is still running")
         assertFailsWith<SecretStoreFailed> { SystemCommands.run(listOf("renkan-no-such-tool"), ByteArray(0)) }
     }
 

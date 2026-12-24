@@ -33,11 +33,12 @@ private const val DAY = 86_400_000L
 private val limits = CopyLimits(100_000, 10_000, SnapshotLimits(500, 50_000))
 private val capacity = CopyCapacity(limits, heapBytes = 1024, recoveryBytes = 200_000, maxFiles = 10)
 
-/** Keeps secrets in memory, and can act as a missing or failing store. */
+/** Keeps secrets in memory, and can act as a missing or failing store, or one that fails only to remove them. */
 internal class MemorySecretStore(@Volatile var isAvailable: Boolean = true) : SecretStore {
     val entries = ConcurrentHashMap<String, String>()
     val calls = AtomicInteger()
     @Volatile var failing = false
+    @Volatile var failingDeletes = false
 
     override val available get() = isAvailable
 
@@ -58,12 +59,19 @@ internal class MemorySecretStore(@Volatile var isAvailable: Boolean = true) : Se
 
     override fun delete(name: String) {
         check()
+        if (failingDeletes) throw SecretStoreFailed()
         entries.remove(name)
     }
 }
 
 class DesktopEncryptedBackupsTest {
-    private class Desktop(databasePath: String, data: Path, clock: () -> Long, val keys: MemorySecretStore = MemorySecretStore()) {
+    private class Desktop(
+        databasePath: String,
+        data: Path,
+        clock: () -> Long,
+        val keys: MemorySecretStore = MemorySecretStore(),
+        store: SecretStore = keys,
+    ) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val library = LibraryController(databasePath, PathDocuments(), object : ChapterPicker {
             override suspend fun pickArchive() = error("Unexpected archive")
@@ -72,7 +80,7 @@ class DesktopEncryptedBackupsTest {
 
         @Volatile var picked: Path? = null
         val backups = DesktopScheduledBackups(
-            library, data, ResourceBudget(1024), scope, { picked }, capacity, clock, { Long.MAX_VALUE }, { "at $it" }, retryAfter = 0, keys = keys,
+            library, data, ResourceBudget(1024), scope, { picked }, capacity, clock, { Long.MAX_VALUE }, { "at $it" }, retryAfter = 0, keys = store,
         )
 
         suspend fun await(condition: (ScheduleState) -> Boolean): ScheduleState =
@@ -94,6 +102,8 @@ class DesktopEncryptedBackupsTest {
     }
 
     private fun files(folder: Path) = Files.list(folder).use { it.toList() }.filter { it.fileName.toString().endsWith(".rkn") }
+
+    private fun removals(root: Path): List<String> = root.resolve("data/secret-removals.txt").let { if (Files.exists(it)) Files.readAllLines(it) else emptyList() }
 
     private fun everyFile(root: Path) = Files.walk(root).use { paths -> paths.filter(Files::isRegularFile).toList() }
 
@@ -395,6 +405,148 @@ class DesktopEncryptedBackupsTest {
             desktop.await { !it.scheduled && !it.working }
             assertTrue(desktop.keys.entries.isEmpty())
             assertEquals(3, files(folder).size)
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun aSecretTheStoreFailsToRemoveWhenTurnedOffIsRecordedAndRemovedLater() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val keys = MemorySecretStore()
+        val desktop = Desktop(path, root.resolve("data"), { 0L }, keys)
+        val first = try {
+            desktop.choose(folder)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            val secret = assertNotNull(desktop.await { it.schedule?.latest == CopyOutcome.Saved }.recoverySecret).text
+            val name = keys.entries.keys.single()
+            keys.failingDeletes = true
+            desktop.backups.turnOff()
+            desktop.await { !it.scheduled && !it.working }
+            assertNull(desktop.backups.state.value.problem)
+            assertFalse(Files.exists(root.resolve("data/scheduled-backups.properties")))
+            assertEquals(listOf(name), keys.entries.keys.toList())
+            assertEquals(listOf(name), removals(root))
+            assertFalse(secret in Files.readString(root.resolve("data/secret-removals.txt")))
+            keys.failingDeletes = false
+            desktop.choose(folder)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = true)
+            desktop.await { it.schedule?.latest == CopyOutcome.Saved }
+            assertTrue(keys.entries.isEmpty())
+            assertEquals(emptyList(), removals(root))
+            keys.failingDeletes = true
+            desktop.backups.turnOff()
+            desktop.await { !it.scheduled && !it.working }
+            desktop.choose(folder)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            desktop.await { it.schedule?.encrypted == true && it.schedule?.latest == CopyOutcome.Saved }
+            keys.entries.keys.single()
+        } finally {
+            desktop.close()
+        }
+        assertEquals(emptyList(), removals(root))
+        keys.failingDeletes = true
+        val again = Desktop(path, root.resolve("data"), { DAY }, keys)
+        try {
+            again.await { it.loaded && it.scheduled }
+            again.backups.turnOff()
+            again.await { !it.scheduled && !it.working }
+            assertEquals(listOf(first), removals(root))
+        } finally {
+            again.close()
+        }
+        keys.failingDeletes = false
+        val restarted = Desktop(path, root.resolve("data"), { DAY }, keys)
+        try {
+            restarted.await { it.loaded }
+            assertTrue(keys.entries.isEmpty())
+            assertEquals(emptyList(), removals(root))
+        } finally {
+            restarted.close()
+        }
+    }
+
+    @Test
+    fun anOldSecretTheStoreFailsToRemoveAfterAMoveIsRemovedAtTheNextStart() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val first = Files.createDirectory(root.resolve("first"))
+        val second = Files.createDirectory(root.resolve("second"))
+        val keys = MemorySecretStore()
+        val desktop = Desktop(path, root.resolve("data"), { 0L }, keys)
+        val (before, after) = try {
+            desktop.choose(first)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            desktop.await { it.schedule?.latest == CopyOutcome.Saved }
+            val before = keys.entries.keys.single()
+            keys.failingDeletes = true
+            desktop.picked = second
+            desktop.backups.changeFolder()
+            desktop.await { it.folder == second.toString() && !it.working }
+            assertNull(desktop.backups.state.value.problem)
+            assertEquals(listOf(before), removals(root))
+            before to keys.entries.keys.single { it != before }
+        } finally {
+            desktop.close()
+        }
+        keys.failingDeletes = false
+        val restarted = Desktop(path, root.resolve("data"), { DAY }, keys)
+        try {
+            restarted.await { it.loaded && it.folder == second.toString() }
+            assertEquals(setOf(after), keys.entries.keys.toSet())
+            assertFalse(keys.entries.containsKey(before))
+            assertEquals(emptyList(), removals(root))
+        } finally {
+            restarted.close()
+        }
+    }
+
+    @Test
+    fun aSecretTheStoreFailsToRemoveAfterAFailedSetupIsRemovedByTheNextOne() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        val blocked = Files.createDirectories(root.resolve("data/scheduled-backups.properties"))
+        Files.writeString(blocked.resolve("keeps-the-name-taken"), "")
+        val keys = MemorySecretStore().apply { failingDeletes = true }
+        val desktop = Desktop(path, root.resolve("data"), { 0L }, keys)
+        try {
+            desktop.choose(folder)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            desktop.await { it.problem == ScheduleProblem.SettingsFailed && !it.working && keys.calls.get() > 0 }
+            val name = keys.entries.keys.single()
+            assertEquals(listOf(name), removals(root))
+            Files.delete(blocked.resolve("keeps-the-name-taken"))
+            Files.delete(blocked)
+            keys.failingDeletes = false
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = true)
+            desktop.await { it.schedule?.latest == CopyOutcome.Saved }
+            assertTrue(keys.entries.isEmpty())
+            assertEquals(emptyList(), removals(root))
+        } finally {
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun aMoveIsRefusedWhenTheSecretServiceFailsToReadTheOldSecret() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val first = Files.createDirectory(root.resolve("first"))
+        val second = Files.createDirectory(root.resolve("second"))
+        val tool = FakeSecretTool()
+        val desktop = Desktop(path, root.resolve("data"), { 0L }, store = SecretServiceStore(tool, foundTools))
+        try {
+            desktop.choose(first)
+            desktop.backups.turnOn(7, notes = false, searches = false, acknowledged = false, encrypted = true)
+            desktop.await { it.schedule?.latest == CopyOutcome.Saved }
+            val kept = tool.stored.toMap()
+            tool.lookupFails = true
+            desktop.picked = second
+            desktop.backups.changeFolder()
+            val refused = desktop.await { it.problem == ScheduleProblem.SecretStoreFailed && !it.working }
+            assertEquals(first.toString(), refused.folder)
+            assertTrue(Files.readString(root.resolve("data/scheduled-backups.properties")).contains(kept.keys.single()))
+            assertEquals(kept, tool.stored.toMap())
+            assertTrue(files(second).isEmpty())
         } finally {
             desktop.close()
         }
