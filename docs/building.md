@@ -49,6 +49,16 @@ The roles are `mihon-` and `komikku-` followed by `seed` for an export of the ex
 
 What a preview counts and hides is tested in `BackupPreviewTest` and `RestoreDecisionsTest` in `shared/src/commonTest`, and how it copies, cancels and cleans up in `BackupControllerTest` in `shared/src/jvmAndAndroidTest`. `PinnedBackupsTest` previews the 17 files too. On a device, `PickedUriTest` reads from a provider that stalls, fails or gives no size. `PickedBackupPreviewTest` checks what the preview shows when the provider denies access, the file changes, a transfer ends early or the backup exceeds the size limit. `PreviewMemoryTest` previews the costliest files the limits allow while it fills the rest of the heap.
 
+The debug app was also checked on an Android 17 phone through the system picker, with test files in a folder of their own under Downloads:
+
+- A chosen file gave Renkan temporary access owned by the activity that chose it, and nothing was persisted.
+- The picker, the question about which app made the file and the preview each kept their place through rotation.
+- Replacing the file, or cutting it to 3 bytes, while Renkan asked which app made it still showed the copy taken when it was chosen. Choosing the replaced file again showed its new content.
+- A file one byte short was refused as damaged, and a 40 MiB file as too large. Neither left a copy behind.
+- Stopping Renkan while it asked which app made the file ended its access. The next start deleted the copy and showed no preview.
+
+Renkan starts copying a file as soon as it is chosen, and on this phone its grant couldn't be withdrawn between choosing and opening. `PickedBackupPreviewTest` checks only the refusal when a test provider denies access on open.
+
 Tests of the Aidoku backup decoder are in the same places, and `LargeAidokuBackupTest` measures its large files. `BackupFileTest` covers how a file's first bytes choose its format. `PinnedAidokuBackupsTest` also replays 3 files that Aidoku's own backup code wrote from generated content, when you have them. They are not published. Pass a list with one `<SHA-256>  <role>  <path relative to the list>` per line:
 
 ```sh
