@@ -21,7 +21,7 @@ An opening for reading goes on as the source's new account after the person sign
 ### Priority
 
 - Every request for a source is either in the foreground or in the background, and says which each time it asks for the process. Nothing holds a source between calls. Reading, browsing, searching, covers, adding, linking and refreshing a title on request are foreground. Downloads are background. A refresh the person did not ask for will be background too.
-- Foreground requests keep the order of ADR 0012 among themselves.
+- Foreground requests take turns in the order they reach the session's turn. One that first has to end a background call of another source can be overtaken meanwhile by one for the source already running, which only shares that source.
 - A background request never waits for a source while the decision of what runs next is held. It waits outside it, and only then takes its turn when nothing has to wait.
 - A background request also reads what its source needs to start, such as the extension's file and the source's key or cookies, before it takes its turn, outside the turn of any source. Keys and cookies are kept in one shared store, so a foreground start of another source may still wait while a background request reads them. In its turn it checks again whether the source may start, under the same permission and, for a download, the same account, and only then starts it. What it read is used for that one turn, and read again for a later one.
 - A background request waits while a foreground request waits. It shares the source that runs when that is its own source.
