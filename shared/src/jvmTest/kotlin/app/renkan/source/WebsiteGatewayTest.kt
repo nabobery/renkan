@@ -617,4 +617,28 @@ class WebsiteGatewayTest {
             assertEquals(if (succeeds) keptAfterSuccess else keptAfterFailure, access.session.header(site))
         }
     }
+
+    @Test
+    fun siteChangeStoredBeforeItsCallerWasCancelledTakesEffectAndIsCounted() = websiteTest {
+        val source = source()
+        gateway.titles(source, SourceQuery.Popular, 1)
+        val running = runner.started.single()
+
+        for (approving in listOf(true, false)) {
+            val counted = gateway.sourceChanges.value
+            val stored = HeldDispatcher()
+            val change = CoroutineScope(stored).async(start = CoroutineStart.UNDISPATCHED) {
+                if (approving) gateway.approveSite(source, images) else gateway.removeSite(source, images)
+            }
+            withTimeout(10.seconds) { stored.holds.await() }
+            change.cancel()
+            stored.release()
+            assertTrue(runCatching { change.await() }.isFailure)
+
+            assertEquals(if (approving) setOf(site, images) else setOf(site), db.read { it.remote.siteOrigins(source) })
+            assertTrue(gateway.sourceChanges.value > counted, "The change was not counted.")
+            assertEquals(if (approving) setOf(site, images) else setOf(site), running.start.access.let { it as SourceAccess.Sites }.origins)
+        }
+        assertFalse(running.alive, "The source went on after a site it used was taken back.")
+    }
 }
