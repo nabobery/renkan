@@ -305,7 +305,7 @@ A second batch on the same phone, at the same revision, ran the rest of the matr
 | merge | uniform | 200,000 | 5/5 | refusedByPreviewLimits | - | 773 | - | 37 | 27 | 137 | 14 |
 | merge | widetext | 200,000 | 5/5 | refusedByPreviewLimits | - | 787 | - | 44 | 30 | 145 | 15 |
 
-A merge refused by the preview limits reports the first listing and peaks of the earlier import it needed first.
+A merge refused by the preview limits reports the first listing of the earlier import it needed first. Its memory peaks are the whole run's, so they include the refused preview.
 
 ### What the results say
 
@@ -332,7 +332,7 @@ On the phone:
 
 - Every restore and merge at 1,000 and 20,000 chapters completes in all four shapes, and memory is far from any limit. At 20,000 chapters the Java peak is at most 23 MiB of the 256 MiB class, native memory at most 20 MiB, and the process's PSS at most 116 MiB.
 - Every 1,000 chapter run passes every defined gate. Native headroom has no budget yet, so it stays undefined.
-- Every 20,000 chapter run fails only the 2 s gates. A restore writes in 4.4–5.0 s and a save asked for during it waits up to 5.8 s, and a merge writes in 5.0–5.6 s. That is about five times the emulator, which writes through the host's SSD. The first listing, relist, reopen and a restore's rescan with nothing connected stay under their gates.
+- Every 20,000 chapter restore and merge fails only the 2 s gates. A restore writes in 4.4–5.0 s and a save asked for during it waits up to 5.8 s, and a merge writes in 5.0–5.6 s. That is about five times the emulator, which writes through the host's SSD. The first listing, relist, reopen and a restore's rescan with nothing connected stay under their gates.
 - A merge's mixed rescan takes up to 3.0 s and its local-only rescan up to 1.1 s. Neither has a gate.
 - A cold reopen takes at most 92 ms at 1,000 chapters and 785 ms at 20,000. A rollback into a database that cannot grow past its first title left no rows at 1,000 and 20,000 chapters, and both refusals stop before anything is written.
 - The preview limits refuse every 200,000 chapter restore, merge, rollback and cold run before a write. The highest peaks of those refusals are 46 MiB of Java heap and 173 MiB of PSS.
