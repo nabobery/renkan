@@ -14,7 +14,8 @@ import kotlin.uuid.Uuid
 /**
  * Writes one page of a copy to a private `.partial` file while it is read and checked. Finishing forces it to the
  * device, reads it back, compares it with the page's digest from the library and moves it over the page's file.
- * Closing the sink deletes what was written unless it was moved into place. Made by [OfflineStore.sink].
+ * Closing the sink deletes what was written unless it was moved into place; while [OfflineStore.keep] runs, that
+ * waits for it to end. Made by [OfflineStore.sink]. Call [begin], [write] and [close] from one caller in turn.
  *
  * File errors are [OfflineStorageException]s. Writing stops with [OfflineStorageFailure.Full] before the free space
  * would fall below [headroomBytes].
@@ -43,6 +44,7 @@ class PartialFileSink internal constructor(
     internal var moved = false
         private set
     private var claimed = false
+    private var keeping = false
     private var closed = false
 
     override fun begin(declaredBytes: Long?) {
@@ -63,6 +65,16 @@ class PartialFileSink internal constructor(
     internal fun claim() = synchronized(this) {
         check(!closed && !claimed) { "The page was kept already or its sink is closed." }
         claimed = true
+        keeping = true
+    }
+
+    /** Ends the claimed keep, and finishes closing the sink when it was closed meanwhile. */
+    internal fun endKeep() {
+        val closedMeanwhile = synchronized(this) {
+            keeping = false
+            closed
+        }
+        if (closedMeanwhile) cleanUp()
     }
 
     /** Puts the page in place and returns its size. Leaves nothing behind when it throws, once the sink is closed. */
@@ -85,10 +97,15 @@ class PartialFileSink internal constructor(
 
     /** Deletes what was written unless it was moved into place, and lets the store write the next page. */
     override fun close() {
-        synchronized(this) {
+        val keepRunning = synchronized(this) {
             if (closed) return
             closed = true
+            keeping
         }
+        if (!keepRunning) cleanUp()
+    }
+
+    private fun cleanUp() {
         try {
             file?.close()
         } catch (_: IOException) {

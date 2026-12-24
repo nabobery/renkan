@@ -119,6 +119,8 @@ class OfflineStore private constructor(
         } catch (failure: Throwable) {
             if (sink.moved) withContext(NonCancellable) { deleteUnlessNamed(lease.copy, sink.page.ordinal, failure) }
             throw failure
+        } finally {
+            sink.endKeep()
         }
     }
 

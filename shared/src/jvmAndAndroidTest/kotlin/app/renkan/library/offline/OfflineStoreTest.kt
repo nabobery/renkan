@@ -391,6 +391,35 @@ class OfflineStoreTest {
     }
 
     @Test
+    fun aSinkClosedWhileItsPageIsKeptHoldsTheWriterUntilTheKeepEnds(): Unit = runBlocking {
+        val copy = rows.add()
+        open().use { store ->
+            store.lease(copy).use { lease ->
+                val sink = store.sink(lease, rows.page(0))
+                sink.begin(bytes[0].size.toLong())
+                sink.write(bytes[0], 0, bytes[0].size)
+                val recording = CompletableDeferred<Unit>()
+                val recorded = CompletableDeferred<Unit>()
+                rows.beforeKeep = {
+                    recording.complete(Unit)
+                    recorded.await()
+                }
+                rows.refuseKeep = OfflineCopyStaleException("refused")
+                val first = async { runCatching { store.keep(lease, sink) } }
+                recording.await()
+                sink.close()
+                assertFailsWith<IllegalStateException> { store.sink(lease, rows.page(0)) }
+                recorded.complete(Unit)
+                assertTrue(first.await().exceptionOrNull() is OfflineCopyStaleException)
+                rows.beforeKeep = {}
+                rows.refuseKeep = null
+                assertEquals(emptyList(), names(copy))
+                store.sink(lease, rows.page(0)).close()
+            }
+        }
+    }
+
+    @Test
     fun aMarkForDeletionThatWasNotStoredLeavesTheCopyInUse(): Unit = runBlocking {
         val copy = rows.add()
         open().use { store ->

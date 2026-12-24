@@ -28,7 +28,7 @@ A page is stored only against the chapter's current revision, only once its dige
 
 Keeping a page writes it to `<ordinal>.<uuid>.partial` in the copy's folder, forces it to the disk, reads it back and compares its SHA-256 with the page's digest, moves it over `<ordinal>` in one step, and only then commits the page's row. The store takes the ordinal and the digest from the page's row, not from the caller, and the commit checks the digest again. If the commit is refused, fails or is cancelled after the move, Renkan reads the rows again and deletes the moved file only when no row names it.
 
-One page is written at a time in a store, from opening its sink until the sink is closed. That keeps a failed page from deleting a file another page just put in place, and keeps two pages from counting on the same free space. A sink is kept once and is not begun again once closed, so a second attempt to keep the same page fails before it touches a file.
+One page is written at a time in a store, from opening its sink until the sink is closed. That keeps a failed page from deleting a file another page just put in place, and keeps two pages from counting on the same free space. A sink is kept once and is not begun again once closed, so a second attempt to keep the same page fails before it touches a file. Closing a sink while its page is being kept waits for the keep to end before the next page can be written.
 
 When it starts, before any download, read or deletion, the store compares its files with the rows:
 
