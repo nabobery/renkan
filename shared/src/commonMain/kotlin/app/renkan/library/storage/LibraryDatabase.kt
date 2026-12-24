@@ -37,6 +37,9 @@ interface LibraryReader {
     /** Chapters downloaded on this device. */
     val offline: OfflineCopiesReader
 
+    /** Chapters asked for to download on this device. */
+    val downloads: DownloadRequestsReader
+
     val display: LibraryDisplay
 
     /** All series in the order they were added. */
@@ -100,6 +103,8 @@ interface LibraryWriter : LibraryReader {
     override val imports: ImportWriter
 
     override val offline: OfflineCopiesWriter
+
+    override val downloads: DownloadRequestsWriter
 
     /**
      * Adds an edition or updates one imported before. Existing chapters are found only through

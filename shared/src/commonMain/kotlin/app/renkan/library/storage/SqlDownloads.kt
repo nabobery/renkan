@@ -1,0 +1,207 @@
+package app.renkan.library.storage
+
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteStatement
+import kotlin.time.Instant
+
+/** Reads the download queue within a transaction. [requireActive] throws once the transaction has ended. */
+internal open class SqlDownloadsReader(
+    private val connection: SQLiteConnection,
+    private val requireActive: () -> Unit,
+) : DownloadRequestsReader {
+
+    override fun requests(): List<DownloadRequest> = list("$REQUEST_COLUMNS ORDER BY position, sequence") { it.toRequest() }
+
+    override fun request(id: DownloadRequestId): DownloadRequest? =
+        list("$REQUEST_COLUMNS WHERE id = ?", id.value) { it.toRequest() }.singleOrNull()
+
+    override fun requestFor(chapterId: ChapterId): DownloadRequest? =
+        list("$REQUEST_COLUMNS WHERE chapter_id = ?", chapterId.value) { it.toRequest() }.singleOrNull()
+
+    override fun next(now: Instant): DownloadRequest? = list(
+        """
+        $REQUEST_COLUMNS WHERE state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?)
+        ORDER BY position, sequence LIMIT 1
+        """,
+        now.toEpochMilliseconds(),
+    ) { it.toRequest() }.singleOrNull()
+
+    private fun SQLiteStatement.toRequest(): DownloadRequest {
+        val reason = if (isNull(5)) null else getText(5)
+        val status = when (val state = getText(4)) {
+            DownloadState.Queued.code -> DownloadStatus.Queued(if (isNull(7)) null else Instant.fromEpochMilliseconds(getLong(7)))
+            DownloadState.Waiting.code -> DownloadStatus.Waiting(DownloadWait.entries.single { it.code == reason })
+            DownloadState.Paused.code -> DownloadStatus.Paused(DownloadPause.entries.single { it.code == reason })
+            DownloadState.Failed.code -> DownloadStatus.Failed(DownloadFailure.entries.single { it.code == reason })
+            else -> error("Unknown download state $state.")
+        }
+        return DownloadRequest(
+            id = DownloadRequestId(getText(0)),
+            chapterId = ChapterId(getText(1)),
+            revisionId = if (isNull(2)) null else ManifestRevisionId(getText(2)),
+            position = getLong(3).toInt(),
+            status = status,
+            attempts = getLong(6).toInt(),
+            origin = DownloadOrigin.entries.single { it.code == getText(8) },
+            requestedAt = Instant.fromEpochMilliseconds(getLong(9)),
+        )
+    }
+
+    protected fun <T> list(sql: String, vararg arguments: Any?, row: (SQLiteStatement) -> T): List<T> {
+        requireActive()
+        return connection.prepare(sql.trimIndent()).use { statement ->
+            statement.bindAll(*arguments)
+            buildList { while (statement.step()) add(row(statement)) }
+        }
+    }
+
+    /** Runs [sql] and returns how many rows it changed. */
+    protected fun execute(sql: String, vararg arguments: Any?): Int {
+        requireActive()
+        connection.prepare(sql.trimIndent()).use { statement ->
+            statement.bindAll(*arguments)
+            statement.step()
+        }
+        return list("SELECT changes()") { it.getLong(0).toInt() }.single()
+    }
+
+    private companion object {
+        const val REQUEST_COLUMNS =
+            "SELECT id, chapter_id, manifest_revision_id, position, state, reason, attempts, next_attempt_at, origin, requested_at FROM download_request"
+    }
+}
+
+/** Writes the download queue. A failure of any statement makes the whole transaction roll back, through [guard]. */
+internal class SqlDownloadsWriter(
+    connection: SQLiteConnection,
+    requireActive: () -> Unit,
+    private val guard: WriteGuard,
+) : SqlDownloadsReader(connection, requireActive), DownloadRequestsWriter {
+
+    override fun enqueue(chapters: List<ChapterId>, origin: DownloadOrigin, at: Instant): List<DownloadRequest> = guard.run {
+        val asked = chapters.distinct()
+        for (chapter in asked) {
+            val removed = list(
+                "SELECT e.removed_at IS NOT NULL FROM chapter c JOIN edition e ON e.id = c.edition_id WHERE c.id = ?",
+                chapter.value,
+            ) { it.getLong(0) == 1L }.singleOrNull() ?: stale("The library has no such chapter.")
+            if (removed) stale("The chapter's title was removed from the library.")
+            val existing = requestFor(chapter)
+            if (existing == null) {
+                execute(
+                    """
+                    INSERT INTO download_request (id, chapter_id, manifest_revision_id, position, sequence, state, attempts, origin, requested_at)
+                    VALUES (?, ?, (SELECT id FROM manifest_revision WHERE chapter_id = ? ORDER BY revision DESC LIMIT 1),
+                        (SELECT count(*) FROM download_request), (SELECT ifnull(max(sequence), 0) + 1 FROM download_request), 'queued', 0, ?, ?)
+                    """,
+                    DownloadRequestId.random().value, chapter.value, chapter.value, origin.code, at.toEpochMilliseconds(),
+                )
+            } else if (origin == DownloadOrigin.Person) {
+                execute("UPDATE download_request SET origin = ? WHERE id = ?", origin.code, existing.id.value)
+            }
+        }
+        asked.map { checkNotNull(requestFor(it)) }
+    }
+
+    override fun finish(id: DownloadRequestId, expected: DownloadState, outcome: DownloadOutcome): Boolean = guard.run {
+        val request = request(id)?.takeIf { it.status.state == expected } ?: return@run false
+        when (outcome) {
+            DownloadOutcome.Downloaded -> delete(request)
+            is DownloadOutcome.RetryAt -> execute(
+                "UPDATE download_request SET state = 'queued', reason = NULL, attempts = attempts + 1, next_attempt_at = ? WHERE id = ?",
+                outcome.at.toEpochMilliseconds(), id.value,
+            )
+            is DownloadOutcome.Wait -> execute(
+                "UPDATE download_request SET state = 'waiting', reason = ?, next_attempt_at = NULL WHERE id = ?",
+                outcome.reason.code, id.value,
+            )
+            is DownloadOutcome.Fail -> execute(
+                "UPDATE download_request SET state = 'failed', reason = ?, attempts = attempts + 1, next_attempt_at = NULL WHERE id = ?",
+                outcome.reason.code, id.value,
+            )
+        }
+        true
+    }
+
+    override fun usePages(id: DownloadRequestId, expected: DownloadState, revisionId: ManifestRevisionId): Boolean = guard.run {
+        val request = request(id)?.takeIf { it.status.state == expected } ?: return@run false
+        val ofChapter = list("SELECT 1 FROM manifest_revision WHERE id = ? AND chapter_id = ?", revisionId.value, request.chapterId.value) { true }
+        if (ofChapter.isEmpty()) stale("The chapter has no such pages.")
+        execute("UPDATE download_request SET manifest_revision_id = ? WHERE id = ?", revisionId.value, id.value)
+        true
+    }
+
+    override fun pause(id: DownloadRequestId, expected: DownloadState): Boolean = guard.run {
+        execute(
+            """
+            UPDATE download_request SET state = 'paused', reason = ?, next_attempt_at = NULL
+            WHERE id = ? AND state = ? AND state IN ('queued', 'waiting')
+            """,
+            DownloadPause.ByPerson.code, id.value, expected.code,
+        ) == 1
+    }
+
+    override fun resume(id: DownloadRequestId, expected: DownloadState): Boolean = guard.run {
+        execute(
+            "UPDATE download_request SET state = 'queued', reason = NULL, next_attempt_at = NULL WHERE id = ? AND state = ? AND state IN ('paused', 'waiting')",
+            id.value, expected.code,
+        ) == 1
+    }
+
+    override fun retry(id: DownloadRequestId): Boolean = guard.run {
+        execute(
+            "UPDATE download_request SET state = 'queued', reason = NULL, attempts = 0, next_attempt_at = NULL WHERE id = ? AND state = 'failed'",
+            id.value,
+        ) == 1
+    }
+
+    override fun moveTo(id: DownloadRequestId, expected: DownloadState, position: Int): Boolean = guard.run {
+        require(position >= 0) { "A position is counted from 0." }
+        val request = request(id)?.takeIf { it.status.state == expected } ?: return@run false
+        val last = list("SELECT count(*) - 1 FROM download_request") { it.getLong(0).toInt() }.single()
+        val target = minOf(position, last)
+        val from = request.position
+        when {
+            target < from -> execute("UPDATE download_request SET position = position + 1 WHERE position >= ? AND position < ?", target, from)
+            target > from -> execute("UPDATE download_request SET position = position - 1 WHERE position > ? AND position <= ?", from, target)
+        }
+        execute("UPDATE download_request SET position = ? WHERE id = ?", target, id.value)
+        true
+    }
+
+    override fun cancel(id: DownloadRequestId, expected: DownloadState): Boolean = guard.run {
+        val request = request(id)?.takeIf { it.status.state == expected } ?: return@run false
+        delete(request)
+        true
+    }
+
+    override fun pauseAll(): Int = guard.run {
+        execute(
+            "UPDATE download_request SET state = 'paused', reason = ?, next_attempt_at = NULL WHERE state IN ('queued', 'waiting')",
+            DownloadPause.ByPerson.code,
+        )
+    }
+
+    override fun resumeAll(): Int = guard.run {
+        execute("UPDATE download_request SET state = 'queued', reason = NULL WHERE state = 'paused' AND reason = ?", DownloadPause.ByPerson.code)
+    }
+
+    override fun pauseFor(editionId: EditionId): Int = guard.run {
+        execute(
+            """
+            UPDATE download_request SET state = 'paused', reason = ?1, next_attempt_at = NULL
+            WHERE chapter_id IN (SELECT id FROM chapter WHERE edition_id = ?2)
+                AND state IN ('queued', 'waiting', 'paused') AND reason IS NOT ?1
+            """,
+            DownloadPause.EditionRemoved.code, editionId.value,
+        )
+    }
+
+    /** Deletes the request and closes the gap it leaves in the queue. */
+    private fun delete(request: DownloadRequest) {
+        execute("DELETE FROM download_request WHERE id = ?", request.id.value)
+        execute("UPDATE download_request SET position = position - 1 WHERE position > ?", request.position)
+    }
+
+    private fun stale(message: String): Nothing = throw DownloadRequestStaleException(message)
+}

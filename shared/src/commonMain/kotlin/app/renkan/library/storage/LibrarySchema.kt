@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 18
+    const val VERSION = 19
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -830,6 +830,37 @@ internal object LibrarySchema {
                 FOREIGN KEY (page_id, manifest_revision_id) REFERENCES page (id, manifest_revision_id)
             ) STRICT
             """,
+        ),
+        // Chapters the person or a rule asked to download, on this device only. Each request has an ID
+        // of its own, so a request that was cancelled and asked for again is not the same one. Positions
+        // may repeat while they shift, and the order of asking breaks ties. Every state but queued says
+        // why, in a fixed set of words. See ADR 0030.
+        listOf(
+            """
+            CREATE TABLE download_request (
+                id TEXT NOT NULL PRIMARY KEY CHECK (length(CAST(id AS BLOB)) = 36 AND instr(id, char(0)) = 0
+                    AND id GLOB '????????-????-????-????-????????????' AND length(replace(id, '-', '')) = 32
+                    AND replace(id, '-', '') NOT GLOB '*[^0-9a-f]*'),
+                chapter_id TEXT NOT NULL UNIQUE REFERENCES chapter (id),
+                manifest_revision_id TEXT,
+                position INTEGER NOT NULL CHECK (position >= 0),
+                sequence INTEGER NOT NULL UNIQUE CHECK (sequence >= 1),
+                state TEXT NOT NULL CHECK (state IN ('queued', 'waiting', 'failed', 'paused')),
+                reason TEXT,
+                attempts INTEGER NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+                next_attempt_at INTEGER,
+                origin TEXT NOT NULL CHECK (origin IN ('person', 'rule')),
+                requested_at INTEGER NOT NULL,
+                CHECK ((state = 'queued') = (reason IS NULL)),
+                CHECK (state <> 'waiting' OR reason IN ('sign_in_needed', 'site_not_approved', 'source_unavailable',
+                    'source_turned_off', 'runtime_unsupported', 'account_changed')),
+                CHECK (state <> 'paused' OR reason IN ('by_person', 'edition_removed')),
+                CHECK (state <> 'failed' OR reason IN ('retries_exhausted', 'pages_changed')),
+                CHECK (next_attempt_at IS NULL OR state = 'queued'),
+                FOREIGN KEY (chapter_id, manifest_revision_id) REFERENCES manifest_revision (chapter_id, id)
+            ) STRICT
+            """,
+            "CREATE INDEX download_request_order ON download_request (position, sequence)",
         ),
     )
 

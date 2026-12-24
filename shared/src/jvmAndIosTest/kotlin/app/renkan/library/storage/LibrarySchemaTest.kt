@@ -17,7 +17,7 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(18, connection.long("PRAGMA user_version"))
+            assertEquals(19, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf(
@@ -26,7 +26,7 @@ class LibrarySchemaTest {
                     "disconnected_imported_edition_text", "disconnected_imported_saved_search", "disconnected_imported_source",
                     "disconnected_remote_chapter", "disconnected_remote_chapter_group", "disconnected_remote_edition", "disconnected_saved_search",
                     "disconnected_saved_search_filter", "disconnected_saved_search_filter_step", "disconnected_series",
-                    "edition", "edition_category", "extension_probe", "extension_version", "import_collection", "import_commit", "import_receipt",
+                    "download_request", "edition", "edition_category", "extension_probe", "extension_version", "import_collection", "import_commit", "import_receipt",
                     "import_receipt_count", "import_receipt_group", "imported_category", "imported_chapter", "imported_edition", "imported_edition_category",
                     "imported_edition_text", "imported_saved_search", "imported_source", "local_file_binding",
                     "manifest_revision", "offline_copy", "offline_page", "page", "reading_history", "reading_progress", "reconnected_edition", "recovery_receipt", "remote_chapter", "remote_chapter_group", "remote_edition", "repository_approved_origin",
@@ -697,16 +697,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 19")
+        rawExecute(path, "PRAGMA user_version = 20")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 19. This build supports version 18.", failure.message)
+        assertEquals("The library uses schema version 20. This build supports version 19.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(19, connection.long("PRAGMA user_version"))
+            assertEquals(20, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 18")
+        rawExecute(path, "PRAGMA user_version = 19")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 
@@ -781,6 +781,88 @@ class LibrarySchemaTest {
             assertFailsWith<SQLiteException>("unknown kind") { connection.execSQL(binding("b1", "grant", "link")) }
             assertFailsWith<SQLiteException>("empty grant reference") { connection.execSQL(binding("b2", "", "folder")) }
             connection.execSQL(binding("b3", "grant", "folder"))
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun schemaRejectsDownloadRequestsThatBreakQueueRules() = libraryTest { path ->
+        withLibrary(path) {}
+        val reasons = mapOf(
+            "waiting" to listOf("sign_in_needed", "site_not_approved", "source_unavailable", "source_turned_off", "runtime_unsupported", "account_changed"),
+            "paused" to listOf("by_person", "edition_removed"),
+            "failed" to listOf("retries_exhausted", "pages_changed"),
+        )
+        val stated = reasons.flatMap { (state, words) -> words.map { state to it } }
+        fun id(index: Int) = index.toString(16).padStart(8, '0') + "-4b5a-4968-8776-a5b4c3d2e1f0"
+        fun request(
+            id: String = id(99),
+            chapter: String = "spare",
+            revision: String = "NULL",
+            position: Any = 0,
+            sequence: Any = 99,
+            state: String = "'queued'",
+            reason: String = "NULL",
+            attempts: Any = 0,
+            next: Any = "NULL",
+            origin: String = "'person'",
+            at: Any = 1,
+        ) = "INSERT INTO download_request (id, chapter_id, manifest_revision_id, position, sequence, state, reason, attempts, next_attempt_at, origin, requested_at) " +
+            "VALUES ('$id', '$chapter', $revision, $position, $sequence, $state, $reason, $attempts, $next, $origin, $at)"
+        val chapters = List(stated.size + 3) { "c$it" } + "spare"
+        val valid = listOf(
+            "INSERT INTO series (id, title) VALUES ('s', 'Series')",
+            "INSERT INTO edition (id, series_id) VALUES ('e', 's')",
+            "INSERT INTO chapter (id, edition_id) VALUES ${chapters.joinToString { "('$it', 'e')" }}",
+            "INSERT INTO manifest_revision (id, chapter_id, revision) VALUES ('r0', 'c0', 1), ('r1', 'c1', 1)",
+            request(id(0), "c0", revision = "'r0'", sequence = 1),
+            request(id(1), "c1", revision = "'r1'", position = 0, sequence = 2, attempts = 3, next = 50, origin = "'rule'"),
+            request(id(2), "c2", position = 2, sequence = 3),
+        ) + stated.mapIndexed { index, (state, reason) ->
+            request(id(index + 3), "c${index + 3}", position = index + 3, sequence = index + 4, state = "'$state'", reason = "'$reason'", attempts = 1)
+        }
+        val invalid = mapOf(
+            "ID that is not a UUID" to request(id = "request"),
+            "ID in upper case" to request(id = id(99).uppercase()),
+            "ID taken" to request(id = id(0)),
+            "second request for one chapter" to request(chapter = "c0"),
+            "missing chapter" to request(chapter = "missing"),
+            "missing revision" to request(revision = "'missing'"),
+            "revision of another chapter" to request(revision = "'r0'"),
+            "negative position" to request(position = -1),
+            "missing position" to request(position = "NULL"),
+            "sequence taken" to request(sequence = 1),
+            "sequence below one" to request(sequence = 0),
+            "missing sequence" to request(sequence = "NULL"),
+            "unknown state" to request(state = "'running'"),
+            "missing state" to request(state = "NULL"),
+            "queued with a reason" to request(reason = "'by_person'"),
+            "unknown reason" to request(state = "'waiting'", reason = "'offline'"),
+            "negative attempts" to request(attempts = -1),
+            "missing attempts" to request(attempts = "NULL"),
+            "unknown origin" to request(origin = "'schedule'"),
+            "missing origin" to request(origin = "NULL"),
+            "missing request time" to request(at = "NULL"),
+            "chapter forgotten under its request" to "DELETE FROM chapter WHERE id = 'c2'",
+            "revision forgotten under its request" to "DELETE FROM manifest_revision WHERE id = 'r0'",
+        ) + reasons.keys.associate { state -> "$state without a reason" to request(state = "'$state'") } +
+            reasons.keys.associate { state -> "$state with a backoff time" to request(state = "'$state'", reason = "'${reasons.getValue(state).first()}'", next = 5) } +
+            reasons.flatMap { (state, _) ->
+                stated.filter { it.first != state }.map { (other, reason) -> "$state with a reason for $other: $reason" to request(state = "'$state'", reason = "'$reason'") }
+            }
+        withRawConnection(path) { connection ->
+            connection.execSQL("PRAGMA foreign_keys = ON")
+            valid.forEach(connection::execSQL)
+            for ((case, sql) in invalid) {
+                val failure = assertFailsWith<SQLiteException>(case) { connection.execSQL(sql) }
+                assertTrue("constraint failed" in failure.message.orEmpty(), "$case: ${failure.message}")
+            }
+            assertEquals(stated.size + 3L, connection.long("SELECT count(*) FROM download_request"))
+            assertEquals(2, connection.long("SELECT count(*) FROM download_request WHERE position = 0"), "positions may repeat")
+            connection.execSQL("UPDATE download_request SET position = position + 1")
+            assertEquals(listOf(id(0), id(1), id(2)), connection.texts("SELECT id FROM download_request ORDER BY position, sequence LIMIT 3"))
+            connection.execSQL("DELETE FROM download_request WHERE id = '${id(2)}'")
+            connection.execSQL("DELETE FROM chapter WHERE id = 'c2'")
         }
         assertEquals(emptyList(), integrityProblems(path))
     }
