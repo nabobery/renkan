@@ -2,7 +2,9 @@ package app.renkan.library.index
 
 import app.renkan.library.storage.PageFailure.ChecksumMismatch
 import app.renkan.library.storage.PageReference
+import java.io.Closeable
 import java.io.InputStream
+import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
@@ -13,8 +15,12 @@ import kotlinx.coroutines.coroutineScope
  * A source's final image for one page, after any transformation the source applies. [byteCount] is
  * the length the source states for [bytes], and [sha256] a digest it states for them in hexadecimal.
  * Closing [bytes] releases the response, and must also end a read of it blocked on another thread.
+ * [readFailed] is called once when reading them failed, other than by being cancelled. Closing
+ * this closes [bytes].
  */
-internal class RemotePageImage(val bytes: InputStream, val byteCount: Long? = null, val sha256: String? = null)
+internal class RemotePageImage(val bytes: InputStream, val byteCount: Long? = null, val sha256: String? = null, val readFailed: () -> Unit = {}) : Closeable {
+    override fun close() = bytes.close()
+}
 
 /** Requests final page images from the source a chapter comes from. */
 internal fun interface RemotePageSource {
@@ -72,6 +78,15 @@ internal class RemotePages(
 
     private suspend fun request(page: PageReference, sink: PageSink): CheckedImage {
         val response = source.open(page)
+        try {
+            return verify(page, sink, response)
+        } catch (failure: Throwable) {
+            if (failure !is CancellationException) response.readFailed()
+            throw failure
+        }
+    }
+
+    private suspend fun verify(page: PageReference, sink: PageSink, response: RemotePageImage): CheckedImage {
         val scanned = response.bytes.use {
             withCancellableReads { reads ->
                 val entry = SourceEntry(page.entryName, 0, EntryRole.Page, response.byteCount?.takeIf { it >= 0 }, crc = null)

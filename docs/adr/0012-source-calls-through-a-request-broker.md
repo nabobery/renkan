@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. [ADR 0029](./0029-downloaded-chapters.md) keeps the pages of chapters the person downloads, so those can be read offline.
+Proposed. [ADR 0029](./0029-downloaded-chapters.md) keeps the pages of chapters the person downloads, so those can be read offline. [ADR 0030](./0030-downloads-give-way-to-reading.md) puts requests the person makes before downloads, where this one serves requests for a source in the order they came.
 
 ## Context
 

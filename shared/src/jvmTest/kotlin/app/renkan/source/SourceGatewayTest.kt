@@ -577,4 +577,25 @@ class SourceGatewayTest {
         withTimeout(10_000) { gateway.titles(two, SourceQuery.Popular, 1) }
         assertEquals(2, runner.started.size)
     }
+
+    @Test
+    fun retryAfterABodyThatEndedShortAsksForThePagesAgain() = gatewayTest {
+        val source = source()
+        val chapter = opened(source)
+        val pages = gateway.open(chapter)
+        val listed = server.pages
+        val asked = AtomicInteger()
+        server.pages = { asked.incrementAndGet(); listed(it) }
+        // Addresses of the first listing have expired.
+        server.response = { page ->
+            if (page.url.substringAfter("token=").toInt() <= images.size) StreamingFakeSources.short(images[page.index]) else StreamingFakeSources.whole(images[page.index])
+        }
+
+        assertTrue(runCatching { pages.bytes(chapter, 0) }.isFailure)
+        assertEquals(0, asked.get())
+        assertContentEquals(images[0], pages.bytes(chapter, 0))
+        assertEquals(1, asked.get())
+        assertContentEquals(images[1], pages.bytes(chapter, 1))
+        assertEquals(1, asked.get())
+    }
 }

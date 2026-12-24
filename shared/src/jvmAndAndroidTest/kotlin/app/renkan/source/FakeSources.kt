@@ -16,6 +16,9 @@ internal class ScriptedServer {
     @Volatile var chapters: suspend (ListedTitle) -> ListedChapters = { ListedChapters(it.title, emptyList()) }
     @Volatile var pages: suspend (ListedChapter) -> List<SourcePage> = { emptyList() }
     @Volatile var image: suspend (SourcePage) -> ByteArray = { ByteArray(0) }
+
+    /** The response to a request for a page, which replaces [image] when set. */
+    @Volatile var response: (suspend (SourcePage) -> RemotePageImage)? = null
     @Volatile var abilities: suspend () -> SourceAbilities = { SourceAbilities(latest = true, filters = emptyList()) }
     @Volatile var cover: suspend (String) -> ByteArray = { ByteArray(0) }
 
@@ -58,7 +61,7 @@ internal class FakeRunner(private val server: (SourceStart) -> ScriptedServer = 
         override suspend fun titles(query: SourceQuery, page: Int) = answer { server.titles(query, page) }
         override suspend fun chapters(title: ListedTitle) = answer { server.chapters(title) }
         override suspend fun pages(chapter: ListedChapter) = answer { server.pages(chapter) }
-        override suspend fun image(page: SourcePage) = answer { RemotePageImage(ByteArrayInputStream(server.image(page))) }
+        override suspend fun image(page: SourcePage) = answer { server.response?.invoke(page) ?: RemotePageImage(ByteArrayInputStream(server.image(page))) }
 
         override suspend fun end() {
             check(told.compareAndSet(false, true)) { "The source was ended twice." }

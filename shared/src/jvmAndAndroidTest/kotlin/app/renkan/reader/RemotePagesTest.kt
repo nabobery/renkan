@@ -368,4 +368,34 @@ class RemotePagesTest {
         assertTrue(withTimeout(5_000) { read.await() }.isFailure)
         assertNothingKept()
     }
+
+    @Test
+    fun everyReadThatFailsAfterItsResponseStartedSaysSoOnceAndOthersDoNot() = runBlocking {
+        val digests = FirstDigests()
+        resources.readPage(remote(digests) { RemotePageImage(Response(image)) }, page).bytes.close()
+        val failures = listOf(
+            "short body" to { RemotePageImage(Response(image.copyOf(image.size / 2)), image.size.toLong()) },
+            "page of a website" to { RemotePageImage(Response("<html>Expired</html>".encodeToByteArray())) },
+            "other bytes than stated" to { RemotePageImage(Response(image), image.size.toLong(), sha256(other)) },
+            "other bytes than before" to { RemotePageImage(Response(other)) },
+        )
+        for ((case, response) in failures) {
+            val told = AtomicInteger()
+            val pages = remote(digests) { response().let { RemotePageImage(it.bytes, it.byteCount, it.sha256) { told.incrementAndGet() } } }
+            assertTrue(runCatching { resources.readPage(pages, page) }.isFailure, case)
+            assertEquals(1, told.get(), case)
+            assertNothingKept()
+        }
+
+        val told = AtomicInteger()
+        resources.readPage(remote(digests) { RemotePageImage(Response(image)) { told.incrementAndGet() } }, page).bytes.close()
+        // Nor does a read that was cancelled, which says nothing about the response.
+        val stalling = Stalling(image.copyOf(100))
+        val cancelled = remote(digests) { RemotePageImage(stalling, image.size.toLong()) { told.incrementAndGet() } }
+        val read = async(Dispatchers.Default) { resources.readPage(cancelled, page) }
+        withTimeout(5_000) { stalling.stalled.await() }
+        read.cancel()
+        withTimeout(5_000) { read.join() }
+        assertEquals(0, told.get())
+    }
 }
