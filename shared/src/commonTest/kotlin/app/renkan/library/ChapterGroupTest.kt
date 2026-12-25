@@ -15,7 +15,7 @@ import kotlin.test.assertTrue
  */
 class ChapterGroupTest {
 
-    private fun chapter(id: String, group: ChapterGroup?, hasPages: Boolean = false) = LibraryChapter(
+    private fun chapter(id: String, group: ChapterGroup?, hasPages: Boolean = false, download: ChapterDownload? = null) = LibraryChapter(
         id = ChapterId(id),
         title = "Chapter $id",
         pageCount = if (hasPages) 1 else 0,
@@ -23,6 +23,7 @@ class ChapterGroupTest {
         availability = ChapterAvailability.Unchecked,
         revision = if (hasPages) ManifestRevisionId("r-$id") else null,
         group = group,
+        download = download,
     )
 
     private fun edition(vararg chapters: LibraryChapter, fromSource: Boolean = true) =
@@ -84,5 +85,35 @@ class ChapterGroupTest {
         assertTrue(state(target).canOpen(target, fromSource))
         assertFalse(state(localEdition).canOpen(localEdition, local))
         assertEquals(fromSource.id, state(target).adjacentChapter(withPages.id, forward = true)?.id)
+    }
+
+    @Test
+    fun aChapterItsSourceStoppedListingOpensOnlyFromACompleteDownload() {
+        val complete = chapter("complete", ChapterGroup.NoLongerListed, hasPages = true, download = ChapterDownload.Complete)
+        val partial = chapter("partial", ChapterGroup.NoLongerListed, hasPages = true, download = ChapterDownload.Partial)
+        val target = edition(complete, partial)
+
+        assertTrue(state(target).canOpen(target, complete))
+        // The pages a partial download lacks would have to come from a source that no longer lists the chapter.
+        assertFalse(state(target).canOpen(target, partial))
+        // A download asks no source, so it opens also where sources can't be read.
+        assertTrue(state(target, readsSources = false).canOpen(target, complete))
+    }
+
+    @Test
+    fun aCompleteDownloadOfADroppedChapterIsANeighbourAndOpensOutsideTheLibrary() {
+        val first = chapter("first", ChapterGroup.Listed, hasPages = true)
+        val downloaded = chapter("downloaded", ChapterGroup.NoLongerListed, hasPages = true, download = ChapterDownload.Complete)
+        val dropped = chapter("dropped", ChapterGroup.NoLongerListed, hasPages = true)
+        val last = chapter("last", ChapterGroup.Listed, hasPages = true)
+        val library = state(edition(first, downloaded, dropped, last))
+
+        assertEquals(downloaded.id, library.adjacentChapter(first.id, forward = true)?.id)
+        assertEquals(last.id, library.adjacentChapter(downloaded.id, forward = true)?.id)
+        assertEquals(downloaded.id, library.adjacentChapter(last.id, forward = false)?.id)
+        // Outside the library, only a linked title has groups, and the same rule decides.
+        assertTrue(library.canOpen(downloaded, fromSource = true))
+        assertFalse(library.canOpen(dropped, fromSource = true))
+        assertFalse(library.canOpen(chapter("backup", ChapterGroup.FromImportOnly, download = ChapterDownload.Complete), fromSource = true))
     }
 }

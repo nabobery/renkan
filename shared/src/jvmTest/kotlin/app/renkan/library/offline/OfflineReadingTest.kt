@@ -1,0 +1,361 @@
+package app.renkan.library.offline
+
+import app.renkan.activation.ActivePackages
+import app.renkan.library.ChapterDownload
+import app.renkan.library.LibraryController
+import app.renkan.library.LibraryState
+import app.renkan.library.access.ArchiveStaging
+import app.renkan.library.access.ChapterPicker
+import app.renkan.library.access.LocalDocument
+import app.renkan.library.access.NoGrants
+import app.renkan.library.access.PathDocuments
+import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.DownloadFailure
+import app.renkan.library.storage.DownloadOrigin
+import app.renkan.library.storage.DownloadOutcome
+import app.renkan.library.storage.DownloadRequest
+import app.renkan.library.storage.DownloadState
+import app.renkan.library.storage.DownloadStatus
+import app.renkan.library.storage.DownloadWait
+import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.OfflineCopy
+import app.renkan.library.storage.SourceInstanceId
+import app.renkan.reader.ChapterReader
+import app.renkan.reader.DesktopPageImaging
+import app.renkan.reader.PageReading
+import app.renkan.reader.ReaderAction
+import app.renkan.reader.ReaderLimits
+import app.renkan.reader.ReaderResources
+import app.renkan.reader.ReaderView
+import app.renkan.reader.RealImages
+import app.renkan.source.FakeRunner
+import app.renkan.source.FakeSecrets
+import app.renkan.source.ListedChapter
+import app.renkan.source.ListedChapters
+import app.renkan.source.ListedTitle
+import app.renkan.source.ScriptedServer
+import app.renkan.source.SourceFailure
+import app.renkan.source.SourceFixture
+import app.renkan.source.SourceFixture.addSource
+import app.renkan.source.SourceGateway
+import app.renkan.source.SourcePage
+import app.renkan.source.SourceProblem
+import app.renkan.source.SourceSessions
+import java.nio.file.Files
+import java.nio.file.Path
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.io.path.exists
+import kotlin.io.path.readBytes
+import kotlin.io.path.writeBytes
+import kotlin.test.Test
+import kotlin.test.assertContains
+import kotlin.test.assertEquals
+import kotlin.test.assertIs
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+import kotlin.time.Instant
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
+
+/**
+ * Downloaded chapters open from the library through the real gateway, offline store, downloader, reader and desktop
+ * decoders, from a scripted source that refuses whatever [Fixture.refusing] says.
+ */
+class OfflineReadingTest {
+    private object NoPicker : ChapterPicker {
+        override suspend fun pickArchive(): LocalDocument? = null
+        override suspend fun pickFolder(): LocalDocument? = null
+    }
+
+    private class Fixture(val root: Path) {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+        /** The colour of each page the server has, per chapter key. */
+        @Volatile var colours = mapOf("/1" to listOf(1, 2, 3), "/2" to listOf(4, 5))
+
+        /** The chapter keys the server lists. */
+        @Volatile var listed = listOf("/1", "/2")
+
+        /** The positions of the images asked for, in order. */
+        val asked = CopyOnWriteArrayList<Int>()
+
+        /** Whether the server refuses the image at a position. */
+        @Volatile var refusing: (Int) -> Boolean = { false }
+
+        val server = ScriptedServer().apply {
+            chapters = { ListedChapters("Seed", listed.map { ListedChapter(it, "Ch. ${it.drop(1)}", it.drop(1).toFloat()) }) }
+            pages = { chapter -> colours.getValue(chapter.key).mapIndexed { index, label -> SourcePage(index, label.toString(), null) } }
+            image = {
+                asked += it.index
+                if (refusing(it.index)) throw SourceFailure(SourceProblem.ServerFailed)
+                image(it.url.toInt())
+            }
+        }
+        val secrets = FakeSecrets()
+        val gateway: SourceGateway = SourceGateway(
+            { library.openDatabase() }, SourceSessions(FakeRunner { server }, scope), { ActivePackages { _, _ -> SourceFixture.code() } }, secrets,
+        )
+        val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
+        private val stores = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
+            OfflineStore.open(root.resolve("offline"), library.openDatabase(), headroomBytes = 0)
+        }
+        val offline = OfflineChapters({ stores.await() })
+        val downloads = Downloads({ library.openDatabase() }, { stores.await() }, gateway, clock = { Instant.fromEpochSeconds(9) })
+        val library: LibraryController = LibraryController(
+            root.resolve("library.db").toString(), PathDocuments(), NoPicker, NoGrants, scope, PageReading(resources, DesktopPageImaging()), gateway,
+            offline = offline, downloads = downloads,
+        )
+
+        suspend fun store(): OfflineStore = stores.await()
+
+        suspend fun db(): LibraryDatabase = library.openDatabase()
+
+        suspend fun state(condition: (LibraryState) -> Boolean): LibraryState = withTimeout(20_000) { library.state.first { it.loaded && condition(it) } }
+
+        suspend fun chapters(): Pair<EditionId, List<ChapterId>> {
+            val source: SourceInstanceId = db().addSource().also { secrets.kept[it] = "key" }
+            val edition = gateway.add(gateway.chapters(source, title), allowSameTitle = true).editionId
+            library.showStored(null)
+            return edition to state { it.editions.isNotEmpty() }.editions.single().chapters.map { it.id }
+        }
+
+        /** Downloads [chapter] as the queue would, and returns how it ended. */
+        suspend fun download(chapter: ChapterId): ChapterDownloadResult =
+            ChapterDownloader(gateway, store(), db(), wait = {}, clock = { Instant.fromEpochSeconds(7) }).download(chapter).also { library.showStored(null) }
+
+        suspend fun copy(chapter: ChapterId): OfflineCopy? = db().read { it.offline.copyOf(chapter, it.manifestRevisions(chapter).last().id) }
+
+        suspend fun kept(chapter: ChapterId): List<Int> = db().read { reader ->
+            reader.offline.copyOf(chapter, reader.manifestRevisions(chapter).last().id)?.let { reader.offline.copy(it.id)!!.pages.map { page -> page.ordinal } }.orEmpty()
+        }
+
+        suspend fun file(chapter: ChapterId, ordinal: Int): Path = root.resolve("offline").resolve(assertNotNull(copy(chapter)).id.value).resolve(ordinal.toString())
+
+        suspend fun open(chapter: ChapterId): ChapterReader {
+            library.openChapter(chapter)
+            return withTimeout(20_000) { library.reader.filterNotNull().first { it.chapterId == chapter } }.also { it.setViewport(400, 600) }
+        }
+
+        suspend fun request(chapter: ChapterId): DownloadRequest? = db().read { it.downloads.requestFor(chapter) }
+
+        suspend fun close() {
+            library.close()
+            if (stores.isCompleted) stores.await().close()
+            scope.cancel()
+        }
+    }
+
+    private fun offlineTest(test: suspend Fixture.() -> Unit) {
+        val root = Files.createTempDirectory("renkan-offline-reading").toRealPath()
+        try {
+            runBlocking {
+                withTimeout(90_000) {
+                    val fixture = Fixture(root)
+                    try {
+                        fixture.test()
+                    } finally {
+                        fixture.close()
+                    }
+                }
+            }
+        } finally {
+            root.toFile().deleteRecursively()
+        }
+    }
+
+    private suspend fun ChapterReader.drawn(): ReaderView.Showing = withTimeout(20_000) {
+        view.first { it is ReaderView.Showing && it.pages.all { page -> page.tiles.isNotEmpty() } } as ReaderView.Showing
+    }
+
+    private suspend fun ChapterReader.failed(): ReaderView.Showing = withTimeout(20_000) {
+        view.first { it is ReaderView.Showing && it.problem != null } as ReaderView.Showing
+    }
+
+    /** Reports every frame as drawn, as the screen does, until [done] or [millis] pass. Returns whether [done]. */
+    private suspend fun ChapterReader.drawFramesUntil(millis: Long = 20_000, done: suspend () -> Boolean): Boolean = withTimeoutOrNull(millis) {
+        while (!done()) {
+            (view.value as? ReaderView.Showing)?.let { drawn(it.frame) }
+            delay(5)
+        }
+        true
+    } ?: false
+
+    private fun assertShows(label: Int, view: ReaderView.Showing) {
+        val tile = view.pages.first().tiles.first().image
+        assertTrue(RealImages.close(RealImages.bandColor(label), with(RealImages) { tile.colorAt(tile.width / 2, 0) }))
+    }
+
+    private suspend fun Fixture.completed(chapter: ChapterId): Boolean = db().read { it.readingProgress(chapter) }.completed
+
+    @Test
+    fun completeDownloadReadsWithoutItsSourceAndCompletesFromItsFilesLikeAFile() = offlineTest {
+        val (_, chapters) = chapters()
+        val chapter = chapters.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        assertEquals(ChapterDownload.Complete, state { it.editions.single().chapters.first().download != null }.editions.single().chapters.first().download)
+        asked.clear()
+        refusing = { true }
+
+        val reader = open(chapter)
+        assertShows(1, reader.drawn())
+        // Skipping to the end leaves page 2 without evidence, which the checks read from its file.
+        reader.scrollBy(100_000f)
+        reader.settle()
+        assertTrue(reader.drawFramesUntil { completed(chapter) }, "The download did not complete from its files.")
+        assertTrue((reader.view.value as ReaderView.Showing).offersReadMark.not())
+        assertEquals(emptyList(), asked.toList(), "The source was asked for a downloaded page.")
+        library.closeChapter()
+        assertTrue(state { it.history.isNotEmpty() }.history.first().downloaded)
+    }
+
+    @Test
+    fun partialDownloadReadsItsKeptPagesFromFilesAndAsksTheSourceOnlyForTheRest() = offlineTest {
+        val (_, chapters) = chapters()
+        val chapter = chapters.first()
+        refusing = { it == 2 }
+        assertIs<ChapterDownloadResult.Failed>(download(chapter))
+        assertEquals(listOf(0, 1), kept(chapter))
+        assertEquals(ChapterDownload.Partial, state { it.editions.single().chapters.first().download != null }.editions.single().chapters.first().download)
+        asked.clear()
+        refusing = { false }
+
+        val reader = open(chapter)
+        assertShows(1, reader.drawn())
+        while (reader.scrollBy(600f) > 0f) reader.drawn()
+        reader.settle()
+        assertTrue(reader.drawFramesUntil { completed(chapter) }, "Reading every page did not complete the chapter.")
+        assertEquals(listOf(2), asked.toList(), "Only the page that wasn't downloaded comes from the source.")
+    }
+
+    @Test
+    fun damagedPageOffersDownloadAgainWhichDownloadsThatPageOnly() = offlineTest {
+        val (_, chapters) = chapters()
+        val chapter = chapters.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        // The device changed the file under the copy: same size, other bytes.
+        val file = file(chapter, 1)
+        file.writeBytes(file.readBytes().also { it[it.size / 2] = (it[it.size / 2] + 1).toByte() })
+        asked.clear()
+
+        val reader = open(chapter)
+        reader.drawn()
+        reader.scrollBy(600f)
+        val problem = assertNotNull(reader.failed().problem)
+        assertContains(problem.actions, ReaderAction.DownloadAgain)
+        assertEquals(emptyList(), asked.toList(), "A damaged download asked the source.")
+
+        library.downloadAgain(chapter)
+        withTimeout(20_000) { while (request(chapter) == null) delay(5) }
+        assertEquals(listOf(0, 2), kept(chapter))
+        assertEquals(DownloadStatus.Queued(), request(chapter)!!.status)
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        assertEquals(listOf(1), asked.toList(), "More than the damaged page was downloaded again.")
+
+        reader.retry()
+        assertShows(2, reader.drawn())
+    }
+
+    @Test
+    fun downloadAgainRetriesAFailedRequestAndResumesOneThePersonPausedButNotOneWaitingForAnAccount() = offlineTest {
+        val (_, chapters) = chapters()
+        val chapter = chapters.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        val enqueued = db().write { it.downloads.enqueue(listOf(chapter), DownloadOrigin.Person, Instant.fromEpochSeconds(1)).single() }
+
+        db().write { it.downloads.finish(enqueued.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.RetriesExhausted)) }
+        assertEquals(DownloadStatus.Queued(), downloads.downloadAgain(chapter)?.status)
+        assertEquals(DownloadStatus.Queued(), request(chapter)!!.status)
+        assertEquals(0, request(chapter)!!.attempts)
+
+        db().write { it.downloads.pause(enqueued.id, DownloadState.Queued) }
+        downloads.downloadAgain(chapter)
+        assertEquals(DownloadStatus.Queued(), request(chapter)!!.status)
+
+        db().write { it.downloads.finish(enqueued.id, DownloadState.Queued, DownloadOutcome.Wait(DownloadWait.AccountChanged)) }
+        downloads.downloadAgain(chapter)
+        // Going on as another account is for the person to confirm in the queue.
+        assertEquals(DownloadStatus.Waiting(DownloadWait.AccountChanged), request(chapter)!!.status)
+        assertEquals(enqueued.id, request(chapter)!!.id)
+    }
+
+    @Test
+    fun deletingADownloadWhileItIsReadWaitsForTheChapterToCloseAndAddsNothingMeanwhile() = offlineTest {
+        val (_, chapters) = chapters()
+        val chapter = chapters.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        val copy = assertNotNull(copy(chapter))
+        asked.clear()
+        refusing = { true }
+
+        val reader = open(chapter)
+        assertShows(1, reader.drawn())
+        val deleting = scope.async { store().release(copy.id) }
+        assertNull(withTimeoutOrNull(300) { deleting.await() }, "The download was deleted under the open chapter.")
+        // Pages read after the deletion began still come from the files the lease keeps, and the source is not asked.
+        reader.scrollBy(600f)
+        assertShows(2, reader.drawn())
+        assertEquals(emptyList(), asked.toList())
+
+        library.closeChapter()
+        withTimeout(20_000) { deleting.await() }
+        assertNull(copy(chapter))
+        assertTrue(!root.resolve("offline").resolve(copy.id.value).exists())
+    }
+
+    @Test
+    fun chapterItsSourceStoppedListingOpensFromItsCompleteDownloadAndAsksNothing() = offlineTest {
+        val (edition, chapters) = chapters()
+        val chapter = chapters.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        listed = listOf("/2")
+        gateway.refresh(edition)
+        library.showStored(null)
+        asked.clear()
+
+        val reader = open(chapter)
+        assertShows(1, reader.drawn())
+        reader.scrollBy(100_000f)
+        reader.settle()
+        assertTrue(reader.drawFramesUntil { completed(chapter) })
+        assertEquals(emptyList(), asked.toList())
+    }
+
+    @Test
+    fun useNewPagesPointsAFailedDownloadAtThePagesTheSourceHasNowAndKeepsTheOldCopy() = offlineTest {
+        val (_, chapters) = chapters()
+        val chapter = chapters.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        val old = assertNotNull(copy(chapter))
+        val enqueued = db().write { it.downloads.enqueue(listOf(chapter), DownloadOrigin.Person, Instant.fromEpochSeconds(1)).single() }
+        db().write { it.downloads.finish(enqueued.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.PagesChanged)) }
+        library.showStored(null)
+        assertTrue(state { it.editions.single().chapters.first().downloadPagesChanged }.editions.isNotEmpty())
+        colours = colours + ("/1" to listOf(6, 7))
+
+        assertTrue(downloads.useNewPages(chapter))
+
+        val current = db().read { it.manifestRevisions(chapter).last() }
+        assertEquals(2, current.pages.size)
+        assertEquals(current.id, request(chapter)!!.revisionId)
+        assertEquals(DownloadStatus.Queued(), request(chapter)!!.status)
+        // The copy of the earlier pages stays until it is released.
+        assertEquals(old, db().read { it.offline.copy(old.id)?.copy })
+    }
+
+    private companion object {
+        val title = ListedTitle("/series", "Seed")
+
+        fun image(label: Int): ByteArray = RealImages.stripedPng(800, 1200, band = 1200, first = label)
+    }
+}

@@ -35,6 +35,7 @@ Architecture decision records capture durable technical choices and their conseq
 | [0029](./0029-downloaded-chapters.md) | Downloaded chapters kept as private files per copy and revision, with rows that decide what is kept, two-phase deletion, leases and one owning process |
 | [0030](./0030-downloads-give-way-to-reading.md) | Downloads give way to reading, an opening lists its pages again after any failed read, download requests keep their order, states and reasons on the device, and a chapter downloads through its opening, which commits each page under the opening's permission and account |
 | [0031](./0031-device-settings.md) | Device settings kept as checked keys on the device, outside backups, with titles that can only be stricter about metered networks |
+| [0032](./0032-reading-downloaded-chapters.md) | Downloaded chapters read from their files and from their source for the rest, completing like files once complete, with Download again for damaged pages and a chapter the source stopped listing opening from a complete download |
 | [0033](./0033-downloads-on-metered-networks.md) | Downloads on metered networks, with Android's default network mapped to a kind, captive portals unknown, a VPN on API 28 metered, the system default network followed on API 26 and 27, and the desktop always unmetered |
 | [0035](./0035-refreshing-the-library-on-a-schedule.md) | Refreshing the library on a schedule, one resumable run at a time with a result per title, the latest finished run kept, and titles and hidden categories chosen on the device |
 

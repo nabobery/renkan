@@ -93,6 +93,7 @@ import androidx.compose.ui.unit.dp
 import app.renkan.backup.BackupNotice
 import app.renkan.library.Agreement
 import app.renkan.library.ChapterAvailability
+import app.renkan.library.ChapterDownload
 import app.renkan.library.LibraryActivity
 import app.renkan.library.LibraryCategory
 import app.renkan.library.LibraryChapter
@@ -869,6 +870,16 @@ internal fun Chapter(
                     },
                 )
             }
+            if (chapter.downloadPagesChanged) {
+                DropdownMenuItem(
+                    text = { Text("Use new pages") },
+                    enabled = writable,
+                    onClick = {
+                        close()
+                        library.useNewDownloadPages(chapter.id)
+                    },
+                )
+            }
             DropdownMenuItem(
                 text = { Text(if (chapter.bookmarked) "Remove bookmark" else "Bookmark") },
                 enabled = writable,
@@ -938,7 +949,15 @@ private fun LibraryChapter.detail(): String = when (availability) {
         if (availability == ChapterAvailability.Unverified) append(" · Not fully checked")
         if (read) append(" · Read") else if (started) append(" · In progress")
         if (bookmarked) append(" · Bookmarked")
+        downloadDetail()?.let { append(" · $it") }
     }
+}
+
+private fun LibraryChapter.downloadDetail(): String? = when {
+    downloadPagesChanged -> "Its source has new pages to download"
+    download == ChapterDownload.Complete -> "Downloaded"
+    download == ChapterDownload.Partial -> "Partly downloaded"
+    else -> null
 }
 
 /**
@@ -986,7 +1005,7 @@ internal fun History(
                     .fillMaxWidth()
                     .clip(MaterialTheme.shapes.small)
                     .then(
-                        if (entry.disconnected) Modifier.semantics(mergeDescendants = true) {}
+                        if (entry.disconnected && !entry.downloaded) Modifier.semantics(mergeDescendants = true) {}
                         else Modifier.clickable(onClickLabel = "Read") { onOpen(entry.chapterId) },
                     )
                     .padding(horizontal = 8.dp, vertical = 8.dp),
@@ -996,7 +1015,7 @@ internal fun History(
                     text = buildString {
                         append("${entry.editionLabel()} · ${readAgo(entry.readAt, now)}")
                         if (entry.fromBackup) append(" · In the other app")
-                        if (entry.disconnected) append(" · Not connected")
+                        if (entry.disconnected) append(if (entry.downloaded) " · Downloaded" else " · Not connected")
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

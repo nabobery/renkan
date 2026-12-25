@@ -171,6 +171,7 @@ fun RenkanApp(
                         onNextChapter = state.adjacentChapter(reader.chapterId, forward = true)?.let { { library.openAdjacentChapter(reader.chapterId, forward = true) } },
                         questionOpen = state.question != null,
                         onUseNewPages = { library.useNewPages(reader.chapterId) },
+                        onDownloadAgain = { library.downloadAgain(reader.chapterId) },
                     ),
                 )
             }

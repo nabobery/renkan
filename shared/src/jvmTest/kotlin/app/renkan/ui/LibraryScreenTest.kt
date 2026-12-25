@@ -42,6 +42,7 @@ import androidx.compose.ui.test.v2.runComposeUiTest
 import app.renkan.activation.Sha256
 import app.renkan.library.Agreement
 import app.renkan.library.ChapterAvailability
+import app.renkan.library.ChapterDownload
 import app.renkan.library.LibraryActivity
 import app.renkan.library.LibraryCategory
 import app.renkan.library.LibraryChapter
@@ -149,6 +150,10 @@ class LibraryScreenTest {
 
         override fun useNewPages(chapterId: ChapterId) {
             calls += "new pages ${chapterId.value}"
+        }
+
+        override fun useNewDownloadPages(chapterId: ChapterId) {
+            calls += "new download pages ${chapterId.value}"
         }
 
         override fun setFavorite(editionId: EditionId, favorite: Boolean) {
@@ -838,6 +843,49 @@ class LibraryScreenTest {
             onNodeWithText("Remove from favorites").performClick()
         }
         assertEquals(listOf("favorite e1 false"), library.calls)
+    }
+
+    @Test
+    fun chapterRowsSayWhatIsDownloadedAndADownloadThatNeedsNewPagesCanUseThem() {
+        val chapters = standard.chapters
+        val edition = standard.copy(
+            chapters = listOf(
+                chapters[0].copy(download = ChapterDownload.Complete),
+                chapters[1].copy(failedPages = 0, download = ChapterDownload.Partial),
+                chapters[0].copy(id = ChapterId("c5"), title = "Ch. 45", downloadPagesChanged = true, download = ChapterDownload.Complete),
+            ),
+        )
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(edition)))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+
+            onNodeWithText("3 pages · Downloaded").assertIsDisplayed()
+            onNodeWithText("14 pages · Partly downloaded").assertIsDisplayed()
+            onNodeWithText("3 pages · Its source has new pages to download").assertIsDisplayed()
+            onNodeWithContentDescription("More actions for Ch. 41 in Standard").performClick()
+            onAllNodesWithText("Use new pages").assertCountEquals(0)
+            onNodeWithText("Bookmark").performClick()
+            onNodeWithContentDescription("More actions for Ch. 45 in Standard").performClick()
+            onNodeWithText("Use new pages").performClick()
+        }
+        assertEquals(listOf("bookmark c1 true", "new download pages c5"), library.calls)
+    }
+
+    @Test
+    fun aDisconnectedChapterInTheHistoryOpensOnceItIsDownloaded() {
+        val opened = mutableListOf<ChapterId>()
+        val entries = listOf(
+            entry("c1", standard, "Ch. 41", minutesAgo = 0).copy(disconnected = true, downloaded = true),
+            entry("c2", standard, "Ch. 42", minutesAgo = 5).copy(disconnected = true),
+        )
+        runComposeUiTest {
+            setContent { History(entries, heading = true, onOpen = { opened += it }) }
+
+            onNodeWithText("Standard · Just now · Downloaded").assertIsDisplayed()
+            onNodeWithText("Ch. 41").performClick()
+            onNodeWithText("Ch. 42").performClick()
+        }
+        assertEquals(listOf(ChapterId("c1")), opened)
     }
 
     @Test

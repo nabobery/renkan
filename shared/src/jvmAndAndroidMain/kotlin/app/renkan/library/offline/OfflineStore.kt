@@ -137,6 +137,36 @@ class OfflineStore private constructor(
     }
 
     /**
+     * Forgets the kept pages of [copy] whose files no longer hold what was kept, so that a download keeps them again, and
+     * returns them. Each file is read whole against its size and digest, and pages that read back intact stay. A damaged
+     * page's file is deleted before its row: while the row is there nothing downloads the page, and a crash between the
+     * two loses only the row at the next start. A folder that became a link loses the rows and keeps what it points to.
+     *
+     * @throws OfflineCopyStaleException when the copy is being deleted.
+     */
+    suspend fun dropDamaged(copy: OfflineCopyId): List<PageId> = lease(copy).use { lease ->
+        val stored = pages(lease) ?: return emptyList()
+        val folder = root.resolve(copy.value)
+        val damaged = withContext(Dispatchers.IO) {
+            val damaged = stored.pages.filterNot { page -> readsBack(stored, page.pageId) }
+            if (files.attributes(folder)?.isSymbolicLink != true) damaged.forEach { Files.deleteIfExists(folder.resolve(it.ordinal.toString())) }
+            damaged.map { it.pageId }
+        }
+        if (damaged.isNotEmpty()) rows.dropPages(mapOf(copy to damaged))
+        damaged
+    }
+
+    private fun readsBack(stored: StoredPages, page: PageId): Boolean = try {
+        stored.open(page).use { stream ->
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (stream.read(buffer) >= 0) Unit
+        }
+        true
+    } catch (_: StoredPageException) {
+        false
+    }
+
+    /**
      * Deletes [copy]: marks it for deletion, waits for its leases to end, deletes its files and then its rows. When this
      * fails or is cancelled once the mark may be stored, the next start finishes the deletion, and until then the copy is
      * not leased.

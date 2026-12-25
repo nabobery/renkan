@@ -116,6 +116,7 @@ class ReaderLibraryActions(
     val onNextChapter: (() -> Unit)? = null,
     val questionOpen: Boolean = false,
     val onUseNewPages: () -> Unit = {},
+    val onDownloadAgain: () -> Unit = {},
 )
 
 /**
@@ -249,6 +250,7 @@ private fun Actions(actions: Set<ReaderAction>, retry: () -> Unit, library: Read
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (ReaderAction.Retry in actions) TextButton(onClick = retry) { Text("Retry", color = color) }
         if (library != null && ReaderAction.UseNewPages in actions) TextButton(onClick = library.onUseNewPages) { Text("Use new pages", color = color) }
+        if (library != null && ReaderAction.DownloadAgain in actions) TextButton(onClick = library.onDownloadAgain) { Text("Download again", color = color) }
         if (library != null && ReaderAction.Rescan in actions) {
             TextButton(onClick = library.onRescan, enabled = library.enabled) { Text("Rescan", color = if (library.enabled) color else color.copy(alpha = 0.5f)) }
         }

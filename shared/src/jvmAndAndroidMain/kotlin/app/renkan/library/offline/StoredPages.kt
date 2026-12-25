@@ -71,3 +71,9 @@ class StoredPages internal constructor(private val folder: Path, val copy: Offli
 
 /** A kept page is missing or no longer holds the bytes that were kept. Download it again. */
 class StoredPageException(cause: IOException?) : IOException("The downloaded page is damaged.", cause)
+
+/** A page of a downloaded chapter that is not in its files, and whose source cannot be asked for it. */
+class PageNotDownloadedException : IOException("The page wasn't downloaded.")
+
+/** A chapter its source no longer lists has a download, which can't be read now. */
+class DownloadUnavailableException : IOException("The download can't be read now.")
