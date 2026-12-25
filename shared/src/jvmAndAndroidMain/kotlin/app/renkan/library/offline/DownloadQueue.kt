@@ -209,14 +209,25 @@ class DownloadQueue(
 
     /**
      * Asks for the person's [chapters] of [source], as [DownloadRequestsWriter.enqueue] does, and lets them go on as the
-     * account [shown], which they were shown as the source's.
+     * account [shown], which they were shown as the source's. Like [resume], it first ends an attempt of these chapters.
      *
      * @throws AccountChangedException when the source has another account than [shown] now. Nothing was stored.
      */
-    suspend fun enqueue(source: SourceInstanceId, shown: AccountToken, chapters: List<ChapterId>): List<DownloadRequest> =
-        this.source.asAccount(source, shown) { writer ->
-            writer.downloads.enqueue(chapters, DownloadOrigin.Person, now(), AccountConfirmation(source, shown))
-        }.also { wake() }
+    suspend fun enqueue(source: SourceInstanceId, shown: AccountToken, chapters: List<ChapterId>): List<DownloadRequest> {
+        val asked = chapters.toSet()
+        return holding({ it.chapterId in asked }) {
+            val earlier = synchronized(lock) { unsaved }
+            this.source.asAccount(source, shown) { writer ->
+                val waiting = asked.mapNotNullTo(HashSet()) { chapter ->
+                    writer.downloads.requestFor(chapter)?.takeIf { it.status == DownloadStatus.Waiting(DownloadWait.AccountChanged) }?.id
+                }
+                writer.downloads.enqueue(chapters, DownloadOrigin.Person, now(), AccountConfirmation(source, shown)).also { requests ->
+                    // A request this confirmed takes no outcome of an attempt before.
+                    if (requests.any { it.id == earlier?.request && it.id in waiting && it.status is DownloadStatus.Queued }) earlier?.dropped = true
+                }
+            }
+        }
+    }
 
     /** Ends the request's download if it runs, then deletes the request. Its kept pages stay. */
     suspend fun cancel(id: DownloadRequestId, expected: DownloadState): Boolean =

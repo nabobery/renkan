@@ -591,8 +591,8 @@ class DownloadQueueTest {
         visible.value = false
         assertTrue(db.write { it.downloads.pause(request.id, DownloadState.Queued) })
 
-        val resumed = scope.async { queue.resume(request.id, DownloadStatus.Paused(DownloadPause.ByPerson)) }
-        delay(QueueFixture.QUIET)
+        // Undispatched, it holds the queue before it first waits.
+        val resumed = scope.async(start = CoroutineStart.UNDISPATCHED) { queue.resume(request.id, DownloadStatus.Paused(DownloadPause.ByPerson)) }
         record.complete(Unit)
 
         assertTrue(withTimeout(10.seconds) { resumed.await() })
@@ -623,6 +623,65 @@ class DownloadQueueTest {
 
         withTimeout(10.seconds) { body.stalled.await() }
         assertEquals(DownloadStatus.Queued() to 0, request(one)?.let { it.status to it.attempts }, "the resumed request runs with no attempt spent")
+        assertNull(queue.state.value.stopped)
+    }
+
+    @Test
+    fun anOutcomeOfAnAttemptThatEndedJustBeforeThePersonConfirmedItsRequestIsNotStored() = queueTest {
+        val source = source()
+        val (one) = chapters(source)
+        val failing = AtomicBoolean(true)
+        respond = { _, index -> if (index == 0 && failing.get()) StreamingFakeSources.short(QueueFixture.IMAGES[0]) else StreamingFakeSources.whole(QueueFixture.IMAGES[index]) }
+        val ended = CompletableDeferred<Unit>()
+        val record = CompletableDeferred<Unit>()
+        queue.beforeRecord = {
+            queue.beforeRecord = {}
+            ended.complete(Unit)
+            withTimeout(10.seconds) { record.await() }
+        }
+        val (request) = enqueue(one)
+        start()
+        withTimeout(10.seconds) { ended.await() }
+        failing.set(false)
+        visible.value = false
+        // As another account of the source makes it wait meanwhile.
+        assertTrue(db.write { it.downloads.finish(request.id, DownloadState.Queued, DownloadOutcome.Wait(DownloadWait.AccountChanged)) })
+        val shown = gateway.account(source)
+
+        val confirmed = scope.async(start = CoroutineStart.UNDISPATCHED) { queue.enqueue(source, shown, listOf(one)) }
+        delay(QueueFixture.QUIET)
+        assertFalse(confirmed.isCompleted, "the confirmation waits for the attempt to end")
+        record.complete(Unit)
+
+        assertEquals(DownloadStatus.Queued(), withTimeout(10.seconds) { confirmed.await() }.single().status)
+        assertEquals(DownloadStatus.Queued() to 0, request(one)?.let { it.status to it.attempts }, "no attempt is spent and no retry is set")
+    }
+
+    @Test
+    fun anOutcomeThatCouldNotBeStoredIsNotStoredOnceThePersonConfirmedItsRequest() = queueTest {
+        val source = source()
+        val (one) = chapters(source)
+        val failing = AtomicBoolean(true)
+        val body = stalled(0)
+        respond = { _, index ->
+            when {
+                index == 0 && failing.get() -> StreamingFakeSources.short(QueueFixture.IMAGES[0])
+                index == 0 -> body.image(QueueFixture.IMAGES[0].size.toLong())
+                else -> StreamingFakeSources.whole(QueueFixture.IMAGES[index])
+            }
+        }
+        whenFree("CREATE TRIGGER refuse_retry BEFORE UPDATE OF attempts ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        val (request) = enqueue(one)
+        start()
+        withTimeout(10.seconds) { queue.state.first { it.stopped == DownloadQueueStop.StatusNotSaved } }
+        failing.set(false)
+        assertTrue(db.write { it.downloads.finish(request.id, DownloadState.Queued, DownloadOutcome.Wait(DownloadWait.AccountChanged)) })
+        whenFree("DROP TRIGGER refuse_retry")
+
+        queue.enqueue(source, gateway.account(source), listOf(one))
+
+        withTimeout(10.seconds) { body.stalled.await() }
+        assertEquals(DownloadStatus.Queued() to 0, request(one)?.let { it.status to it.attempts }, "the confirmed request runs with no attempt spent")
         assertNull(queue.state.value.stopped)
     }
 
