@@ -671,4 +671,26 @@ class LibraryRefreshTest {
         }
     }
 
+    @Test
+    fun aTitleWhoseSourceGetsAnotherAccountWhileItListsIsAskedAgain() = refreshTest {
+        val source = source(0)
+        val edition = title(source, "/a")
+        val listing = CompletableDeferred<Unit>()
+        val released = CompletableDeferred<Unit>()
+        answering = { title ->
+            if (listing.complete(Unit)) released.await()
+            listed(title, chapters = 2)
+        }
+        listen()
+
+        val running = scope.async { refresh.refresh(RefreshTrigger.Scheduled) }
+        listing.await()
+        gateway.changeSecret(source, "another")
+        released.complete(Unit)
+
+        val end = assertIs<RefreshEnd.Finished>(running.await())
+        assertEquals(listOf("/a", "/a"), asked)
+        assertEquals(listOf(RefreshResult(edition, RefreshOutcome.Refreshed, 1)), results(end.run))
+        assertEquals("another", secrets.kept[source])
+    }
 }

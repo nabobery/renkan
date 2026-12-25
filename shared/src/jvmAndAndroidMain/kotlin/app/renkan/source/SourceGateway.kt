@@ -639,8 +639,9 @@ class SourceGateway(
     private class Answer<T>(val ticket: SourceTicket, val value: T)
 
     /**
-     * What [source] lists for [title], asked with [priority]. One in the background asks as the account it has now.
-     * [admit] runs once the source is held, before it is asked. A listing the library cannot take fails with what
+     * What [source] lists for [title], asked with [priority]. One in the background asks as the account it has now,
+     * and fails with [AccountChangedException] once the source got another before it answered. [admit] runs once the
+     * source is held, before it is asked. A listing the library cannot take fails with what
      * [refused] makes of it.
      */
     private suspend fun listing(
@@ -654,7 +655,9 @@ class SourceGateway(
     ): TitleListing {
         val account = accounts.withLock { accountOf(source) }
         val pinned = account.takeIf { priority == SourcePriority.Background }
-        val answer = ask(source, priority, permission, connection, isEmpty = { it.chapters.isEmpty() }, account = pinned, admit = admit) { it.chapters(title) }
+        val asking = suspend { ask(source, priority, permission, connection, isEmpty = { it.chapters.isEmpty() }, account = pinned, admit = admit) { it.chapters(title) } }
+        // Ending the source for another account fails what it was asked, which then says so.
+        val answer = if (pinned != null) pinnedTo(source, pinned, asking) else asking()
         val listing = try {
             RemoteEditionListing(
                 title.key,
