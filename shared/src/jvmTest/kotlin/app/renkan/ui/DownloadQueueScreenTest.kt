@@ -25,6 +25,7 @@ import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.SourceInstanceId
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import kotlin.time.Instant
 
 @OptIn(ExperimentalTestApi::class)
@@ -188,6 +189,7 @@ class DownloadQueueScreenTest {
             val info = shown()
             assertEquals(0f..1f, info.range, "a determinate bar for $kept/$pages")
             assertEquals(expected, info.current, 0.000001f, "$kept/$pages")
+            if (kept > 0) assertTrue(info.current > 0f, "$kept/$pages shows some progress")
             onNodeWithText("$kept/$pages").assertExists()
         }
         assertShows(0.3f, 3, 10)
