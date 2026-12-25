@@ -328,10 +328,10 @@ class LibraryRefresh(
         }
 
     private companion object {
-        /** How often a title is asked in all while its source keeps getting another account, before it counts as failed. */
+        /** How many calls of a title may end with its source getting another account, the last of which makes it count as failed. */
         const val MAX_ACCOUNT_CHANGES = 3
 
-        /** How often a scheduled run asks a title the person's use of the source keeps interrupting, before it stops. */
+        /** How many calls of a title the person's use of the source may interrupt, the last of which stops a scheduled run. Counted apart from [MAX_ACCOUNT_CHANGES]. */
         const val MAX_PREEMPTIONS = 3
     }
 }
