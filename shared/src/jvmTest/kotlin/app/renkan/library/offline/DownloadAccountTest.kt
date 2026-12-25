@@ -15,8 +15,10 @@ import app.renkan.source.AccountChangedException
 import app.renkan.source.DownloadOpening
 import app.renkan.source.DownloadSource
 import app.renkan.source.FakeSecrets
+import app.renkan.source.SiteCookies
 import app.renkan.source.SourceAccess
 import app.renkan.source.StreamingFakeSources
+import java.io.IOException
 import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
@@ -27,6 +29,8 @@ import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
@@ -66,6 +70,13 @@ class DownloadAccountTest {
 
     private suspend fun QueueFixture.tokenOf(chapter: ChapterId): AccountToken? = db.read { reader ->
         reader.offline.copyOf(chapter, reader.manifestRevisions(chapter).last().id)?.accountToken
+    }
+
+    private suspend fun QueueFixture.digests(chapter: ChapterId): List<String?> = db.read { reader -> reader.manifestRevisions(chapter).last().pages.map { it.contentSha256 } }
+
+    /** Ends the sign-in of the source that runs, as an answer of its site does. */
+    private fun QueueFixture.signInEnds() {
+        (runner.started.last().start.access as SourceAccess.Sites).renew(site, "session", null)
     }
 
     /** Refuses every change of a request, so no change of an account can show its downloads wait. */
@@ -293,32 +304,152 @@ class DownloadAccountTest {
     }
 
     @Test
-    fun aSignInThatEndedUnseenKeepsNoPageAsNobodyAlsoBeforeItIsStored() = queueTest {
+    fun aSignInThatEndedUnseenKeepsNoPageAsNobodyWhileItsEndIsBeingStored() = queueTest {
         val source = website()
         signIn(source)
         val (chapter) = chapters(source)
         partial(chapter)
         val signedIn = tokenOf(chapter)
         requested.clear()
-        val saving = CompletableDeferred<Unit>()
-        val saved = CompletableDeferred<Unit>()
-        secrets.deleting = { saving.complete(Unit); withTimeout(10.seconds) { saved.await() } }
+        val deleting = CompletableDeferred<Unit>()
+        val delete = CompletableDeferred<Unit>()
+        val deleted = CompletableDeferred<Unit>()
+        secrets.deleting = { deleting.complete(Unit); delete.await() }
+        secrets.deletedOne = { deleted.complete(Unit) }
         respond = { _, index ->
             // The site ends the sign-in with the answer to the next page, which then comes as anyone's.
-            (runner.started.last().start.access as SourceAccess.Sites).renew(site, "session", null)
+            signInEnds()
+            StreamingFakeSources.whole(QueueFixture.IMAGES[index])
+        }
+        try {
+            visible.value = true
+            withTimeout(10.seconds) { deleting.await() }
+            val read = scope.async(start = CoroutineStart.UNDISPATCHED) { gateway.account(source) }
+            delay(QueueFixture.QUIET)
+            assertFalse(read.isCompleted, "the account is read once its end is stored")
+            assertEquals(listOf(0), kept(chapter), "nothing is kept while the end of the sign-in is not stored")
+            assertEquals(signedIn, tokenOf(chapter))
+            assertEquals(DownloadStatus.Queued(), status(chapter))
+            delete.complete(Unit)
+            withTimeout(10.seconds) { deleted.await() }
+            assertEquals(AccountToken.None, withTimeout(10.seconds) { read.await() })
+        } finally {
+            delete.complete(Unit)
+        }
+        untilStatus(chapter, held)
+        withTimeout(10.seconds) { queue.state.first { it.running == null } }
+        assertEquals(listOf("/b/1" to 1), requested)
+        assertEquals(listOf(0), kept(chapter))
+        assertEquals(signedIn, tokenOf(chapter))
+        assertNull(digests(chapter)[1], "the page that came as anyone's establishes nothing")
+        assertNull(secrets.kept[source])
+    }
+
+    @Test
+    fun aSignInThatEndedUnseenAndCouldNotBeForgottenKeepsNoPageAsNobody() = queueTest {
+        val source = website()
+        signIn(source)
+        val (chapter) = chapters(source)
+        partial(chapter)
+        val signedIn = tokenOf(chapter)
+        requested.clear()
+        secrets.deleting = {
+            secrets.deleting = {}
+            throw IOException("refused")
+        }
+        respond = { _, index ->
+            signInEnds()
             StreamingFakeSources.whole(QueueFixture.IMAGES[index])
         }
 
-        visible.value = true
-        untilStatus(chapter, held)
-        withTimeout(10.seconds) { saving.await() }
-        withTimeout(10.seconds) { queue.state.first { it.running == null } }
-        assertEquals(listOf(0), kept(chapter), "nothing is kept while the end of the sign-in is not stored")
-        assertEquals(signedIn, tokenOf(chapter))
-        saved.complete(Unit)
-        delay(QueueFixture.QUIET)
+        waitsBeforeAnyPage(chapter, asked = 1)
+
         assertEquals(listOf("/b/1" to 1), requested)
-        assertEquals(listOf(0), kept(chapter))
+        assertEquals(signedIn, tokenOf(chapter))
+        assertNull(digests(chapter)[1])
+        assertEquals(signedIn, SiteCookies.decodeStored(checkNotNull(secrets.kept[source]))?.token, "the device still keeps the sign-in")
+        assertEquals(AccountToken.None, gateway.account(source))
+    }
+
+    @Test
+    fun aSignInThatEndsWithTheListingAsksForNoImageAsNobody() = queueTest {
+        val source = website()
+        signIn(source)
+        val (chapter) = chapters(source)
+        partial(chapter)
+        val signedIn = tokenOf(chapter)
+        val digest = digests(chapter)[0]
+        requested.clear()
+        val listedBefore = listings.get()
+        listed = { signInEnds() }
+
+        waitsBeforeAnyPage(chapter)
+
+        assertEquals(listedBefore + 1, listings.get(), "the pages were listed once")
+        assertEquals(listOf(digest, null, null), digests(chapter))
+        assertEquals(signedIn, tokenOf(chapter))
+    }
+
+    @Test
+    fun aSignInThatEndsInAnImagesAnswerEstablishesNoDigest() = queueTest {
+        val source = website()
+        signIn(source)
+        val (chapter) = chapters(source)
+        partial(chapter)
+        val signedIn = tokenOf(chapter)
+        val digest = digests(chapter)[0]
+        requested.clear()
+        respond = { _, index ->
+            signInEnds()
+            StreamingFakeSources.whole(QueueFixture.IMAGES[index])
+        }
+
+        waitsBeforeAnyPage(chapter, asked = 1)
+
+        assertEquals(listOf("/b/1" to 1), requested)
+        assertEquals(listOf(digest, null, null), digests(chapter))
+        assertEquals(signedIn, tokenOf(chapter))
+    }
+
+    @Test
+    fun aSignInThatEndsJustBeforeAPageIsKeptKeepsNoPageAsIt() = queueTest {
+        val source = website()
+        signIn(source)
+        val (chapter) = chapters(source)
+        partial(chapter)
+        val signedIn = tokenOf(chapter)
+        requested.clear()
+        gateway.beforeAccountWrite = {
+            gateway.beforeAccountWrite = {}
+            signInEnds()
+        }
+
+        waitsBeforeAnyPage(chapter, asked = 1)
+
+        assertEquals(signedIn, tokenOf(chapter))
+    }
+
+    @Test
+    fun aSignInThatEndsJustBeforeItsConfirmationIsStoredIsNotConfirmed() = queueTest {
+        val source = website()
+        signIn(source)
+        val (chapter) = chapters(source)
+        partial(chapter)
+        val signedIn = tokenOf(chapter)
+        signIn(source)
+        assertEquals(held, status(chapter))
+        // Starts the source as the new account.
+        gateway.chapters(source, title)
+        val shown = gateway.account(source)
+        gateway.beforeAccountWrite = {
+            gateway.beforeAccountWrite = {}
+            signInEnds()
+        }
+
+        assertFailsWith<AccountChangedException> { queue.resume(request(chapter)!!.id, held, shown) }
+
+        assertEquals(held, status(chapter))
+        assertEquals(signedIn, tokenOf(chapter))
         assertEquals(AccountToken.None, gateway.account(source))
     }
 

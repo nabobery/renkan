@@ -114,6 +114,9 @@ class SourceGateway(
     private val serverTokens = HashMap<SourceInstanceId, AccountToken>()
 
     private val siteSessions = SiteSessions(secrets)
+
+    /** Runs once a write was checked against the source's account, before it is stored, so tests can change something then. */
+    internal var beforeAccountWrite: suspend () -> Unit = {}
     private val mutableRefusals = MutableStateFlow(0L)
     private val mutableAccounts = MutableStateFlow(0L)
     private val mutableEndedSignIns = MutableStateFlow(0L)
@@ -294,20 +297,20 @@ class SourceGateway(
                 reader.remote.source(edition.sourceId)?.configuration?.server != null,
             )
         } ?: throw SourceFailure(SourceProblem.NotFound)
-        val (account, token) = accounts.withLock { accountOf(source) to if (pinned) currentAccount(source, server).token else null }
+        val (account, pin) = accounts.withLock { accountOf(source).let { it to if (pinned) Pin(it, currentAccount(source, server).token, server) else null } }
         val opening = suspend {
             // Pages replaced by an earlier try of the same choice are not replaced again.
             if (known != null && known.id != replacing) {
-                val permission = if (pinned) load { it.remote.sourceTicket(source) }.also { requirePinnedAccount(source, account) } else null
-                OpenedChapter(chapterId, known.id, known.pages.size, source, server, account, token, chapter, priority, pinned, listed = null, permission)
+                val permission = if (pin != null) load { it.remote.sourceTicket(source) }.also { requirePinnedAccount(source, pin) } else null
+                OpenedChapter(chapterId, known.id, known.pages.size, source, account, pin, chapter, priority, listed = null, permission)
             } else {
-                val answer = ask(source, priority, isEmpty = { it.isEmpty() }, account = account.takeIf { pinned }, admit = { if (pinned) requireListed(chapterId) }) { it.pages(chapter) }
+                val answer = ask(source, priority, isEmpty = { it.isEmpty() }, pin = pin, admit = { if (pin != null) requireListed(chapterId) }) { it.pages(chapter) }
                 if (answer.value.isEmpty()) throw SourceFailure(SourceProblem.Failed, "It lists no pages for this chapter.")
-                val revision = storeFrom(source, account) { writer -> storeListedPages(writer, answer, chapterId, known, replacing) }
-                OpenedChapter(chapterId, revision.id, revision.pages.size, source, server, account, token, chapter, priority, pinned, answer)
+                val revision = storeFrom(source, account, pin) { writer -> storeListedPages(writer, answer, chapterId, known, replacing) }
+                OpenedChapter(chapterId, revision.id, revision.pages.size, source, account, pin, chapter, priority, answer)
             }
         }
-        return if (pinned) pinnedTo(source, account, opening) else opening()
+        return if (pin != null) pinnedTo(source, pin, opening) else opening()
     }
 
     /**
@@ -332,21 +335,31 @@ class SourceGateway(
 
     private data class ChapterOfSource(val source: SourceInstanceId, val chapter: ListedChapter, val known: ManifestRevision?, val server: Boolean)
 
-    /** Throws [AccountChangedException] once [source] got another account than [account], with [cause] if given. */
-    private suspend fun requirePinnedAccount(source: SourceInstanceId, account: Int, cause: Throwable? = null) = accounts.withLock {
-        if (accountOf(source) != account) throw AccountChangedException(cause)
+    /**
+     * The one account an opening for a download asks as: the source's [account] changes counted when it opened, and the
+     * account [token] it then made its requests as. A [server] source signs in with a key, any other on websites.
+     */
+    private class Pin(val account: Int, val token: AccountToken, val server: Boolean)
+
+    /** Throws [AccountChangedException] once [source] asks as another account than [pin], with [cause] if given. */
+    private suspend fun requirePinnedAccount(source: SourceInstanceId, pin: Pin, cause: Throwable? = null) = accounts.withLock { checkPin(source, pin, cause) }
+
+    /** Called while holding [accounts]. */
+    private suspend fun checkPin(source: SourceInstanceId, pin: Pin, cause: Throwable? = null) {
+        // A website's sign-in also ends when an answer removed its last cookie, which changes no account count.
+        if (accountOf(source) != pin.account || currentAccount(source, pin.server).token != pin.token) throw AccountChangedException(cause)
     }
 
     /**
-     * Runs [block] for an opening pinned to [account] of [source]. Once the source got another account,
+     * Runs [block] for an opening pinned to [pin] of [source]. Once the source asks as another account,
      * what [block] fails with is [AccountChangedException]. Cancellation and [SourcePreemptedException]
      * stay as they are.
      */
-    private suspend fun <T> pinnedTo(source: SourceInstanceId, account: Int, block: suspend () -> T): T = try {
+    private suspend fun <T> pinnedTo(source: SourceInstanceId, pin: Pin, block: suspend () -> T): T = try {
         block()
     } catch (failure: Throwable) {
         if (failure is CancellationException || failure is SourcePreemptedException || failure is AccountChangedException) throw failure
-        requirePinnedAccount(source, account, failure)
+        requirePinnedAccount(source, pin, failure)
         throw failure
     }
 
@@ -370,12 +383,15 @@ class SourceGateway(
      * Keeps [secret], the key of server source [source], as a new account, and lets nothing go on with the one before. The
      * key and its account are stored in one write.
      */
-    suspend fun changeSecret(source: SourceInstanceId, secret: String) = changingAccount(source) {
+    suspend fun changeSecret(source: SourceInstanceId, secret: String) = changingAccount(source) { keepAsNewAccount(source, secret) }
+
+    /** Stores [key] for server source [source] as a new account, and returns that account. Called while holding [accounts]. */
+    private suspend fun keepAsNewAccount(source: SourceInstanceId, key: String): AccountToken {
         serverTokens -= source
         val token = AccountToken.random()
-        secrets.write(source, ServerKey(secret, token).encode())
+        secrets.write(source, ServerKey(key, token).encode())
         serverTokens[source] = token
-        token
+        return token
     }
 
     /**
@@ -412,17 +428,24 @@ class SourceGateway(
     private suspend fun currentAccount(source: SourceInstanceId, server: Boolean): CurrentAccount {
         return try {
             if (server) {
-                CurrentAccount(serverTokens.getOrPut(source) { secrets.read(source)?.let(ServerKey::decode)?.token ?: AccountToken.None }, unsaved = false)
+                CurrentAccount(serverTokens.getOrPut(source) { secrets.read(source)?.let(ServerKey::decode)?.token ?: AccountToken.None }, unsaved = false, session = null)
             } else {
                 val session = siteSessions.open(source)
-                CurrentAccount(session.token, session.isTokenUnsaved)
+                CurrentAccount(session.token, session.isTokenUnsaved, session)
             }
         } catch (failure: IOException) {
             throw SourceFailure(SourceProblem.Unavailable, cause = failure)
         }
     }
 
-    private class CurrentAccount(val token: AccountToken, val unsaved: Boolean)
+    /**
+     * The account a source makes its requests as, and whether that is [unsaved]. A website's [session] may lose it when
+     * an answer removes the last cookie, which takes no lock, so [isStill] reads it again. A server's changes only under
+     * [accounts].
+     */
+    private class CurrentAccount(val token: AccountToken, val unsaved: Boolean, private val session: SiteSession?) {
+        fun isStill(token: AccountToken) = session == null || session.token == token
+    }
 
     private suspend fun isServer(source: SourceInstanceId): Boolean =
         (load { it.remote.source(source) } ?: throw SourceFailure(SourceProblem.Unavailable)).configuration.server != null
@@ -435,8 +458,13 @@ class SourceGateway(
     override suspend fun <T> asAccount(source: SourceInstanceId, shown: AccountToken, write: (LibraryWriter) -> T): T {
         val server = isServer(source)
         return accounts.withLock {
-            if (currentAccount(source, server).token != shown) throw AccountChangedException()
-            database().write(write)
+            val current = currentAccount(source, server)
+            if (current.token != shown) throw AccountChangedException()
+            beforeAccountWrite()
+            database().write { writer ->
+                if (!current.isStill(shown)) throw AccountChangedException()
+                write(writer)
+            }
         }
     }
 
@@ -566,13 +594,14 @@ class SourceGateway(
     private inner class PinnedPages(private val opened: OpenedChapter) : DownloadOpening {
         private val pages = RemotePages(limits, opened, opened)
         override val revision: ManifestRevisionId get() = opened.revisionId
-        override val token: AccountToken get() = checkNotNull(opened.token)
+        private val pin = checkNotNull(opened.pin)
+        override val token: AccountToken get() = pin.token
 
         override suspend fun read(page: PageReference, sink: PageSink): CheckedImage {
-            requirePinnedAccount(opened.source, opened.account)
+            requirePinnedAccount(opened.source, pin)
             val preemption = ReadPreemption()
             try {
-                return pinnedTo(opened.source, opened.account) { withContext(preemption) { pages.read(page, sink) } }
+                return pinnedTo(opened.source, pin) { withContext(preemption) { pages.read(page, sink) } }
             } catch (failure: Throwable) {
                 currentCoroutineContext().ensureActive()
                 // Closing the response ends its read with whatever reading it then fails with.
@@ -598,15 +627,11 @@ class SourceGateway(
         val revisionId: ManifestRevisionId,
         private val pageCount: Int,
         val source: SourceInstanceId,
-        /** Whether [source] is a server source, which signs in with a key, rather than a website source. */
-        private val server: Boolean,
         val account: Int,
-        /** The account it was opened as, when [pinned]. */
-        val token: AccountToken?,
+        /** The one account it asks as, if any, and ends with [AccountChangedException] once the source asks as another. */
+        val pin: Pin?,
         private val chapter: ListedChapter,
         private val priority: SourcePriority,
-        /** Whether it asks the source only while it has [account], and ends with [AccountChangedException] once it got another. */
-        private val pinned: Boolean,
         listed: Answer<List<SourcePage>>?,
         @Volatile private var permission: SourceTicket? = listed?.ticket,
     ) : RemotePageSource, PageDigests {
@@ -615,27 +640,24 @@ class SourceGateway(
         private val listed = AtomicReference(listed)
 
         /** The same opening under the same permission, with nothing listed yet. */
-        fun askedAs(account: Int) = OpenedChapter(chapterId, revisionId, pageCount, source, server, account, token, chapter, priority, pinned, listed = null, permission)
+        fun askedAs(account: Int) = OpenedChapter(chapterId, revisionId, pageCount, source, account, pin, chapter, priority, listed = null, permission)
 
-        /** The account the source is asked as only, when [pinned]. */
-        private val pinnedAccount = account.takeIf { pinned }
-
-        /** Checked before each request once the source is held: a [pinned] opening asks for nothing once the chapter is no longer listed. */
+        /** Checked before each request once the source is held: a [pin]ned opening asks for nothing once the chapter is no longer listed. */
         private suspend fun admit() {
-            if (pinned) requireListed(chapterId)
+            if (pin != null) requireListed(chapterId)
         }
 
         override suspend fun open(page: PageReference): RemotePageImage {
-            if (pinned) requirePinnedAccount(source, account) else accounts.withLock { requireAccount(source, account) }
+            if (pin != null) requirePinnedAccount(source, pin) else accounts.withLock { requireAccount(source, account) }
             val answer = listing.withLock {
-                listed.get() ?: ask(source, priority, permission, isEmpty = { it.isEmpty() }, account = pinnedAccount, admit = ::admit) { it.pages(chapter) }.also {
+                listed.get() ?: ask(source, priority, permission, isEmpty = { it.isEmpty() }, pin = pin, admit = ::admit) { it.pages(chapter) }.also {
                     permission = it.ticket
                     listed.set(it)
                 }
             }
             try {
                 if (answer.value.size != pageCount) throw ChapterChangedException("The source lists ${answer.value.size} pages instead of $pageCount.")
-                val lease = use(source, priority, answer.ticket, account = pinnedAccount, admit = ::admit).first
+                val lease = use(source, priority, answer.ticket, pin = pin, admit = ::admit).first
                 try {
                     val preemption = currentCoroutineContext()[ReadPreemption]
                     lease.whenPreempted { preemption?.happened = true }
@@ -660,17 +682,19 @@ class SourceGateway(
 
         /**
          * Records a kept page of [copy] in the write that checks [permission], while no other account can begin. The page is
-         * kept only while the source is still the account [token] it was opened as, that is stored, and the copy has no
-         * pages of another one. A copy of another revision is refused like one being deleted.
+         * kept only while the source is still the account it was [pin]ned to, also when the write runs, that is stored, and
+         * the copy has no pages of another one. A copy of another revision is refused like one being deleted.
          */
         suspend fun keep(copy: OfflineCopyId, page: PageToKeep, byteCount: Long, at: Instant): OfflineCopyState = accounts.withLock {
-            val token = checkNotNull(token)
-            val current = currentAccount(source, server)
+            val pin = checkNotNull(pin)
+            val token = pin.token
+            val current = currentAccount(source, pin.server)
             var kept: AccountToken? = null
             val state = if (accountOf(source) != account || current.token != token || current.unsaved) {
                 kept = load { it.offline.copyOf(chapterId, revisionId) }?.takeIf { it.id == copy }?.accountToken
                 null
             } else {
+                beforeAccountWrite()
                 database().write { writer ->
                     val ticket = try {
                         writer.remote.sourceTicket(source)
@@ -681,13 +705,14 @@ class SourceGateway(
                     val stored = writer.offline.copyOf(chapterId, revisionId)?.takeIf { it.id == copy }
                         ?: throw OfflineCopyStaleException("The download is not of these pages.")
                     kept = stored.accountToken
-                    if ((kept ?: token) != token) null else writer.offline.keepPage(copy, page.pageId, page.sha256, byteCount, at, token)
+                    if (!current.isStill(token) || (kept ?: token) != token) null else writer.offline.keepPage(copy, page.pageId, page.sha256, byteCount, at, token)
                 }
             }
             if (state != null) return@withLock state
             // A copy with pages of another account than the source's would make every attempt end here, and so would one
             // whose account went away unsaved, until the person confirms.
-            if (current.unsaved || (kept != null && kept != current.token)) awaitPerson()
+            val now = currentAccount(source, pin.server)
+            if (now.unsaved || (kept != null && kept != now.token)) awaitPerson()
             throw AccountChangedException()
         }
 
@@ -703,7 +728,7 @@ class SourceGateway(
             // Its next attempt waits once it began.
         }
 
-        override suspend fun establish(page: PageReference, sha256: String, image: CheckedImage): String = storeFrom(source, account) {
+        override suspend fun establish(page: PageReference, sha256: String, image: CheckedImage): String = storeFrom(source, account, pin) {
             it.remote.establishPage(
                 checkNotNull(permission), chapterId, revisionId, page.id, sha256, PageSize(image.width, image.height, image.byteCount), image.orientation,
             )
@@ -741,7 +766,7 @@ class SourceGateway(
     }
 
     /**
-     * Asks [source] once, under [permission] if given and only as [account] if given, and returns the
+     * Asks [source] once, under [permission] if given and only as [pin] if given, and returns the
      * answer unless the permission ended meanwhile.
      */
     private suspend fun <T> ask(
@@ -750,11 +775,11 @@ class SourceGateway(
         permission: SourceTicket? = null,
         connection: Long? = null,
         isEmpty: (T) -> Boolean = { false },
-        account: Int? = null,
+        pin: Pin? = null,
         admit: suspend () -> Unit = {},
         request: suspend (RunningSource) -> T,
     ): Answer<T> {
-        val (lease, ticket) = use(source, priority, permission, connection, account, admit)
+        val (lease, ticket) = use(source, priority, permission, connection, pin, admit)
         val value = lease.use { reporting(source, isEmpty) { it.call(request) } }
         if (load { it.remote.sourceTicket(source) } != ticket) throw SourceFailure(SourceProblem.Unavailable)
         return Answer(ticket, value)
@@ -800,27 +825,27 @@ class SourceGateway(
     }
 
     /**
-     * A lease of [source] under [permission] if given, and as [account] if given, which it then refuses to start or use under another one.
-     * [admit] runs once the lease is held, before [account] is checked and anything is asked, and its failure gives the lease back.
+     * A lease of [source] under [permission] if given, and as [pin] if given, which it then refuses to start or use as another account.
+     * [admit] runs once the lease is held, before [pin] is checked and anything is asked, and its failure gives the lease back.
      */
     private suspend fun use(
         source: SourceInstanceId,
         priority: SourcePriority,
         permission: SourceTicket?,
         connection: Long? = null,
-        account: Int? = null,
+        pin: Pin? = null,
         admit: suspend () -> Unit = {},
     ): Pair<SourceSessions.Lease, SourceTicket> {
         // What the background prepares ahead of its turn is checked in it only against an account.
-        require(priority == SourcePriority.Foreground || account != null) { "A request in the background asks as one account." }
+        require(priority == SourcePriority.Foreground || pin != null) { "A request in the background asks as one account." }
         val (ticket, instance) = load { it.remote.sourceTicket(source) to it.remote.source(source)!! }
         if ((permission != null && permission != ticket) || (connection != null && connection != ticket.connection)) throw SourceFailure(SourceProblem.Unavailable)
         websites[source]?.session?.takeIf { it.isUnsaved }?.let { sessions.scope.launch { save(it) } }
-        val lease = reporting(source) { sessions.acquire(ticket, priority) { prepare(instance, ticket, account) } }
+        val lease = reporting(source) { sessions.acquire(ticket, priority) { prepare(instance, ticket, pin) } }
         try {
             admit()
             // One that runs already may have started for another account, and checked last so an account change under way is waited for.
-            if (account != null) requirePinnedAccount(source, account)
+            if (pin != null) requirePinnedAccount(source, pin)
         } catch (failure: Throwable) {
             lease.close()
             throw failure
@@ -830,11 +855,11 @@ class SourceGateway(
 
     /**
      * Reads the extension's file and how Renkan signs in for it. Just before it starts, checks the
-     * permission and [account] if given, since other sources may have had their turn meanwhile, and
+     * permission and [pin] if given, since other sources may have had their turn meanwhile, and
      * lets it use its sites.
      */
-    private suspend fun prepare(instance: SourceInstance, ticket: SourceTicket, account: Int?): SourcePreparation {
-        if (account != null) requirePinnedAccount(instance.id, account)
+    private suspend fun prepare(instance: SourceInstance, ticket: SourceTicket, pin: Pin?): SourcePreparation {
+        if (pin != null) requirePinnedAccount(instance.id, pin)
         val configuration = instance.configuration
         val signIn = ServerSignIn.of(configuration.packageName)
         // One that needs a server has it, and any other reads websites.
@@ -849,7 +874,7 @@ class SourceGateway(
         val site = if (server == null) siteSession(instance.id) else null
         val settings = configuration.server?.let { signIn?.settings(it.address) }.orEmpty()
         return SourcePreparation {
-            if (account != null) requirePinnedAccount(instance.id, account)
+            if (pin != null) requirePinnedAccount(instance.id, pin)
             if (load { it.remote.sourceTicket(instance.id) } != ticket) throw SourceFailure(SourceProblem.Unavailable)
             SourceStart(active.code, configuration.sourceId, settings, server ?: website(instance.id, checkNotNull(site)))
         }
@@ -881,11 +906,14 @@ class SourceGateway(
 
     private suspend fun <T> store(write: (LibraryWriter) -> T): T = permitted { database().write(write) }
 
-    private suspend fun <T> storeListed(listed: TitleListing, write: (LibraryWriter) -> T): T = storeFrom(listed.ticket.sourceId, listed.account, write)
+    private suspend fun <T> storeListed(listed: TitleListing, write: (LibraryWriter) -> T): T = storeFrom(listed.ticket.sourceId, listed.account, write = write)
 
-    /** Stores with [write] what [source] answered, unless it got another account than the [account] it was asked with. */
-    private suspend fun <T> storeFrom(source: SourceInstanceId, account: Int, write: (LibraryWriter) -> T): T = accounts.withLock {
-        requireAccount(source, account)
+    /**
+     * Stores with [write] what [source] answered, unless it got another account than the [account] it was asked with, or
+     * asks as another account than [pin] if given.
+     */
+    private suspend fun <T> storeFrom(source: SourceInstanceId, account: Int, pin: Pin? = null, write: (LibraryWriter) -> T): T = accounts.withLock {
+        if (pin != null) checkPin(source, pin) else requireAccount(source, account)
         store(write)
     }
 
