@@ -1,5 +1,10 @@
 package app.renkan.library.downloads
 
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import java.util.concurrent.atomic.AtomicBoolean
+
 /** What Android reports of a network, without its platform types. */
 internal data class NetworkFacts(
     /** `NET_CAPABILITY_INTERNET`. */
@@ -34,39 +39,66 @@ internal fun networkKind(facts: NetworkFacts?, sdk: Int): NetworkKind = when {
 /**
  * Follows the events of the default-network callback. A change names the default network, so it replaces the one before.
  * A loss counts only for the current default, because the loss of an old default can arrive after the new one's change.
+ * The snapshot taken at the start counts only until the first event, which is always newer.
  */
 internal class DefaultNetworkTracker(private val sdk: Int) {
     private var current: Long? = null
+    private var heard = false
+    private val state = MutableStateFlow(NetworkKind.Unknown)
 
-    @Volatile
-    var kind: NetworkKind = NetworkKind.Unknown
-        private set
+    val kind: StateFlow<NetworkKind> = state.asStateFlow()
 
-    /** Starts from the default network as it is now: [handle] null when there is none, [facts] null when it can't be read. */
+    /** Starts from the default network as it was read: [handle] null when there is none, [facts] null when it can't be read. */
     @Synchronized
     fun start(handle: Long?, facts: NetworkFacts?): NetworkKind {
+        if (heard) return state.value
         current = handle
-        kind = when {
+        state.value = when {
             handle == null -> NetworkKind.None
             facts == null -> NetworkKind.Unknown
             else -> networkKind(facts, sdk)
         }
-        return kind
+        return state.value
     }
 
     @Synchronized
     fun changed(handle: Long, facts: NetworkFacts): NetworkKind {
+        heard = true
         current = handle
-        kind = networkKind(facts, sdk)
-        return kind
+        state.value = networkKind(facts, sdk)
+        return state.value
     }
 
     /** [NetworkKind.None] when [handle] was the default network, or null when it no longer was. */
     @Synchronized
     fun lost(handle: Long): NetworkKind? {
+        heard = true
         if (current != handle) return null
         current = null
-        kind = NetworkKind.None
-        return kind
+        state.value = NetworkKind.None
+        return state.value
+    }
+}
+
+/**
+ * Registers for the default network's events before reading it, so a change between the two is never missed, and
+ * unregisters once however often it is closed.
+ */
+internal class NetworkWatch(
+    tracker: DefaultNetworkTracker,
+    register: () -> Unit,
+    private val unregister: () -> Unit,
+    snapshot: () -> Pair<Long?, NetworkFacts?>,
+) : AutoCloseable {
+    private val closed = AtomicBoolean(false)
+
+    init {
+        register()
+        val (handle, facts) = snapshot()
+        tracker.start(handle, facts)
+    }
+
+    override fun close() {
+        if (closed.compareAndSet(false, true)) unregister()
     }
 }

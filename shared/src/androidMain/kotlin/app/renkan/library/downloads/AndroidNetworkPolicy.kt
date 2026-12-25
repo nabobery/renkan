@@ -7,9 +7,7 @@ import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
 import androidx.annotation.RequiresPermission
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Reports the kind of Android's default network, from the moment it is made until it is closed. See ADR 0033.
@@ -18,28 +16,33 @@ class AndroidNetworkPolicy @RequiresPermission(Manifest.permission.ACCESS_NETWOR
     CurrentNetwork, AutoCloseable {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val tracker = DefaultNetworkTracker(Build.VERSION.SDK_INT)
-    private val state = MutableStateFlow(NetworkKind.Unknown)
-    override val kind: StateFlow<NetworkKind> = state.asStateFlow()
+    override val kind: StateFlow<NetworkKind> = tracker.kind
 
     private val callback = object : ConnectivityManager.NetworkCallback() {
         override fun onCapabilitiesChanged(network: Network, capabilities: NetworkCapabilities) {
-            state.value = tracker.changed(network.networkHandle, capabilities.facts())
+            tracker.changed(network.networkHandle, capabilities.facts())
         }
 
         override fun onLost(network: Network) {
-            tracker.lost(network.networkHandle)?.let { state.value = it }
+            tracker.lost(network.networkHandle)
         }
     }
 
+    private val watch: NetworkWatch
+
     init {
-        val active = connectivity.activeNetwork
-        state.value = tracker.start(active?.networkHandle, active?.let { connectivity.getNetworkCapabilities(it) }?.facts())
-        connectivity.registerDefaultNetworkCallback(callback)
+        watch = NetworkWatch(
+            tracker,
+            register = { connectivity.registerDefaultNetworkCallback(callback) },
+            unregister = { connectivity.unregisterNetworkCallback(callback) },
+            snapshot = {
+                val active = connectivity.activeNetwork
+                active?.networkHandle to active?.let { connectivity.getNetworkCapabilities(it) }?.facts()
+            },
+        )
     }
 
-    override fun close() {
-        connectivity.unregisterNetworkCallback(callback)
-    }
+    override fun close() = watch.close()
 
     private fun NetworkCapabilities.facts() = NetworkFacts(
         internet = hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET),

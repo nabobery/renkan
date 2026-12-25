@@ -10,7 +10,9 @@ A download can move many megabytes while nobody watches it. On a phone's mobile 
 
 Android reports the default network's capabilities through `ConnectivityManager`. `NET_CAPABILITY_NOT_METERED` says a network is not metered, and Ethernet has it as well as most Wi-Fi. `NET_CAPABILITY_VALIDATED` says Android's own check reached the internet, and `NET_CAPABILITY_CAPTIVE_PORTAL` says a sign-in page stands in the way. Some networks block Android's check and never become validated, although they reach the internet.
 
-A VPN is a network of its own on top of another. From API 29, Android counts a VPN as metered unless the VPN says it is not, and takes the metered state from the networks under it when the VPN names them. Before API 29 a VPN's capabilities don't tell whether the network under it is metered.
+A VPN is a network of its own on top of another. From API 29, Android works out whether a VPN is metered, from the VPN app's own declaration or the networks under it, and reports the result as the VPN's `NET_CAPABILITY_NOT_METERED`. Before API 29 a VPN's capabilities don't tell whether the network under it is metered.
+
+On API 26 and 27 the default-network callback reports the physical network a VPN runs over, not the VPN, while a direct read of the active network can see the VPN. From API 28 the callback reports the network the app uses, VPN included.
 
 The desktop has no signal for metered networks.
 
@@ -26,7 +28,7 @@ The desktop has no signal for metered networks.
 
 ### Android
 
-The app asks for `ACCESS_NETWORK_STATE` in its own manifest, as it does every permission. `AndroidNetworkPolicy`'s constructor requires that permission, so lint checks it where the app makes the policy. `AndroidNetworkPolicy` reports the default network's kind as a `StateFlow`. It reads the default network once when it is made, then follows the default-network callback until it is closed. A pure mapping turns the capabilities into a kind:
+The app asks for `ACCESS_NETWORK_STATE` in its own manifest, as it does every permission. `AndroidNetworkPolicy`'s constructor requires that permission, so lint checks it where the app makes the policy. `AndroidNetworkPolicy` reports the default network's kind as a `StateFlow`. It registers the default-network callback first and then reads the default network once, so a change between the two is never missed. The read counts only until the first callback, which is always newer. Closing it more than once unregisters once. A pure mapping turns the capabilities into a kind:
 
 1. No default network, or one without `NET_CAPABILITY_INTERNET`: none.
 2. A captive portal that is not validated: unknown, so the download waits until the person signs in.
@@ -36,7 +38,9 @@ The app asks for `ACCESS_NETWORK_STATE` in its own manifest, as it does every pe
 
 A network that is not validated and is not a captive portal is classified like a validated one, so a network that blocks Android's check still downloads. A download that then fails follows the usual page tries and backoff ([ADR 0030](./0030-downloads-give-way-to-reading.md)).
 
-A VPN before API 29 counts as metered rather than unknown. With **Unmetered networks only** on it waits all the same, and a person who turned that setting off has accepted metered networks, so their downloads still run. From API 29 a VPN follows its own `NET_CAPABILITY_NOT_METERED`.
+A VPN before API 29 counts as metered rather than unknown. With **Unmetered networks only** on it waits all the same, and a person who turned that setting off has accepted metered networks, so their downloads still run. From API 29 Renkan follows the `NET_CAPABILITY_NOT_METERED` that Android reports for the VPN.
+
+On API 26 and 27 Renkan follows the callback, which reports the physical network under a VPN, and whether that network is metered is the real answer. Renkan adds no separate way to watch the VPN there. A first read that sees the VPN counts as metered until the first callback, which errs on the safe side. On API 28 the callback reports the VPN, and it counts as metered.
 
 A change of capabilities names the default network and replaces the one before. The loss of a network counts only while it is the default, since the loss of an old default can arrive after the new one is reported.
 
@@ -46,8 +50,8 @@ A change of capabilities names the default network and replaces the one before. 
 
 ## Consequences
 
-- A VPN app on API 29 or later that says it is unmetered while it runs over mobile data is believed, and downloads run over it.
-- Before API 29 every VPN counts as metered, also one over Wi-Fi, so with the default setting downloads wait while it is on.
+- From API 29 a VPN is as metered as Android says it is.
+- On API 28 every VPN counts as metered, also one over Wi-Fi, so with the default setting downloads wait while it is on. On API 26 and 27 the network under the VPN decides.
 - A network that blocks Android's check is trusted to reach the internet. Failed pages on it cost attempts like any other failure.
 - The source broker's requests use the default network. When the network becomes metered, some bytes can still move before the stop reaches the running page. How many will be measured on a phone.
 - On the desktop, a person on a metered connection must pause downloads themselves.
