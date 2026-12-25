@@ -1062,6 +1062,7 @@ class ReaderSession internal constructor(
             val endSettled = arrangement.atEnd && visible.all { index ->
                 !chapter.canRead(chapter.revision.pages[index]) || index in failures || pages[index]?.showsWhatIsVisible(lastOfChapter = index == last) == true
             }
+            if (endSettled) lookUpBeforeTheReadMark(chapter)
             state.value = ReaderView.Showing(shown, notice, problem(chapter), ++frame, mode, direction, endSettled && offersReadMark(chapter), claimedPageOffered())
         }
     }
@@ -1091,8 +1092,9 @@ class ReaderSession internal constructor(
         val completion = completion!!
         val origin = chapter.origin
         if (!origin.readsSource || !saving || !arrived || declinedReadMark || marking != null || completion.completed) return false
-        // A download's kept pages are checked first, which the first frame that draws the end starts unless a page failed.
-        if (origin is ChapterOrigin.Download && (origin.kept.complete || checks != null || (!checked && completion.failedPages.isEmpty()))) return false
+        // A download's kept pages are checked first, which the first frame that draws the end starts. Once a page failed,
+        // its files are only looked up again, which settling at the end starts.
+        if (origin is ChapterOrigin.Download && (origin.kept.complete || checks != null || !checked)) return false
         return completion.failedPages.isNotEmpty() || completion.unconfirmedPages.any { index ->
             pages[index]?.settled != false && index !in retried &&
                 !(origin is ChapterOrigin.Download && origin.kept.isKept(chapter.revision.pages[index].id))
@@ -1151,6 +1153,26 @@ class ReaderSession internal constructor(
                         if (!readable) break
                     }
                 }
+            } finally {
+                val self = currentCoroutineContext()[Job]
+                synchronized(lock) { if (checks === self) checks = null }
+            }
+            refresh()
+        }
+    }
+
+    /**
+     * Looks the files of [chapter]'s download up again once the person settled at its end while a page failed, which
+     * keeps the checks from running, so a copy that completed meanwhile offers no read mark. Called under lock.
+     */
+    private fun lookUpBeforeTheReadMark(chapter: LoadedChapter) {
+        val origin = chapter.origin as? ChapterOrigin.Download ?: return
+        val completion = completion ?: return
+        if (!saving || !arrived || checked || checks != null || completion.completed || completion.failedPages.isEmpty() || origin.kept.complete) return
+        checked = true
+        checks = pageWork.launch {
+            try {
+                lookUpKeptPages(origin)
             } finally {
                 val self = currentCoroutineContext()[Job]
                 synchronized(lock) { if (checks === self) checks = null }

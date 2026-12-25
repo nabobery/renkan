@@ -3285,6 +3285,41 @@ class ReaderSessionTest {
     }
 
     @Test
+    fun downloadThatCompletedWhileOpenOffersNoReadMarkWhenAPageFailed() = runBlocking {
+        val saves = Saves()
+        // The last page was kept already, so the end draws from its file, and the rest are kept while the chapter is open.
+        val origin = downloaded(kept = setOf(0, 1, 2, online.lastIndex), later = online.indices.toSet())
+        val session = session(online, chapterPages = FakePages(missing = setOf("1.png")), saves = saves, origin = origin)
+        session.setViewport(400, 600)
+        session.showing { it.problem != null }
+        session.rendered(600)
+        session.scrollBy(100_000f)
+        session.settle()
+
+        assertTrue(session.drawFramesUntil(20_000) { (origin.kept as FakeKept).lookups.get() > 0 }, "The copy was not looked up again at the end.")
+        assertTrue(!session.drawFramesUntil(500) { (session.view.value as? ReaderView.Showing)?.offersReadMark == true }, "A download that completed offered the read mark.")
+        assertEquals(0, saves.completions)
+        session.close()
+    }
+
+    @Test
+    fun partialDownloadOffersTheReadMarkWhenAPageFailedOnceItsFilesWereLookedUpAgain() = runBlocking {
+        val origin = downloaded(kept = setOf(0, 1, 2))
+        val session = session(online, chapterPages = FakePages(missing = setOf("11.png")), origin = origin)
+        session.setViewport(400, 600)
+        session.rendered(600)
+        session.scrollBy(100_000f)
+        session.settle()
+
+        assertTrue(
+            session.drawFramesUntil(20_000) { (session.view.value as? ReaderView.Showing)?.offersReadMark == true },
+            "The read mark was not offered for a partial download whose last page failed.",
+        )
+        assertTrue((origin.kept as FakeKept).lookups.get() > 0, "The read mark was offered before the copy was looked up again.")
+        session.close()
+    }
+
+    @Test
     fun damagedDownloadedPageOffersToDownloadItAgainAndBlocksCompletion() = runBlocking {
         val saves = Saves()
         val session = session(online, chapterPages = FakePages(damaged = setOf("1.png")), saves = saves, origin = downloaded())

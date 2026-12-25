@@ -33,7 +33,7 @@ A chapter opened for reading has one of three origins:
 
 - A page counts toward completion only when it was read and decoded in the current visit. Being kept is not evidence.
 - When the person reaches the end, the reader looks the copy's rows up again and then reads the pages without evidence that are in its files. A copy that completed while the chapter was open therefore completes the chapter as a file does. These checks run once at each arrival at the end, as they do for files.
-- The source is never asked for a page only to complete the chapter. A partial download offers **Mark as read** once those checks ended, when a page failed or lacks evidence that no file can bring. A complete download completes like a file and never offers it.
+- The source is never asked for a page only to complete the chapter. A partial download offers **Mark as read** once those checks ended, when a page failed or lacks evidence that no file can bring. A complete download completes like a file and never offers it. A failed page stops the checks, but the copy's rows are still looked up again once the person settles at the end, before **Mark as read** is offered, so a download that completed while the chapter was open doesn't offer it.
 - Every other rule of completion still holds: the person's own arrival at the final edge, a drawn frame covering every visible terminal page, both pages of a final spread among them, and evidence for every page.
 
 ### A damaged download
