@@ -11,8 +11,10 @@ data class NextUnreadChapter(
     val listed: Boolean,
     val completed: Boolean,
     val claimed: Boolean,
-    val kept: Boolean,
-    val queued: Boolean,
+    /** A complete copy of the chapter exists on the device, whether or not it is kept. */
+    val downloaded: Boolean,
+    /** A download request for the chapter exists, in any state. */
+    val requested: Boolean,
 ) {
     val unread: Boolean get() = listed && !completed && !claimed
 }
@@ -20,15 +22,16 @@ data class NextUnreadChapter(
 /** Picks the chapters of one title to download next. */
 object NextUnread {
     /**
-     * Up to [count] chapters of [chapters] that are unread and neither kept nor queued, in the order given.
-     * [chapters] is the title's chapter order at the time of the request; earlier unread chapters come
-     * before later ones even when a later chapter is completed.
+     * Up to [count] chapters of [chapters] that are unread, in the order given. A chapter already
+     * downloaded or requested is skipped and does not count toward [count]. [chapters] is the title's
+     * chapter order at the time of the request; earlier unread chapters come before later ones even when
+     * a later chapter is completed.
      */
     fun pick(chapters: List<NextUnreadChapter>, count: Int): List<ChapterId> {
         require(count > 0) { "A count must be positive" }
         require(chapters.distinctBy { it.id }.size == chapters.size) { "A chapter is given more than once" }
         return chapters.asSequence()
-            .filter { it.unread && !it.kept && !it.queued }
+            .filter { it.unread && !it.downloaded && !it.requested }
             .take(count)
             .map { it.id }
             .toList()

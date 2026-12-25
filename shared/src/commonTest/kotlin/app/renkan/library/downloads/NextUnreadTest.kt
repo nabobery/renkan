@@ -12,9 +12,9 @@ class NextUnreadTest {
         listed: Boolean = true,
         completed: Boolean = false,
         claimed: Boolean = false,
-        kept: Boolean = false,
-        queued: Boolean = false,
-    ) = NextUnreadChapter(ChapterId(id), listed, completed, claimed, kept, queued)
+        downloaded: Boolean = false,
+        requested: Boolean = false,
+    ) = NextUnreadChapter(ChapterId(id), listed, completed, claimed, downloaded, requested)
 
     private fun pick(count: Int, vararg chapters: NextUnreadChapter): List<String> =
         NextUnread.pick(chapters.toList(), count).map { it.value }
@@ -77,16 +77,16 @@ class NextUnreadTest {
     }
 
     @Test
-    fun keptAndQueuedChaptersDoNotCountTowardTheNumber() {
+    fun downloadedAndRequestedChaptersDoNotCountTowardTheNumber() {
         val picked = pick(
             3,
             chapter("1", completed = true),
-            chapter("2", kept = true),
+            chapter("2", downloaded = true),
             chapter("3"),
-            chapter("4", queued = true),
-            chapter("5", kept = true, queued = true),
+            chapter("4", requested = true),
+            chapter("5", downloaded = true, requested = true),
             chapter("6"),
-            chapter("7", queued = true),
+            chapter("7", requested = true),
             chapter("8"),
             chapter("9"),
         )
@@ -94,8 +94,8 @@ class NextUnreadTest {
     }
 
     @Test
-    fun allQueuedPicksNothing() {
-        val picked = pick(5, chapter("1", queued = true), chapter("2", kept = true), chapter("3", queued = true))
+    fun allRequestedPicksNothing() {
+        val picked = pick(5, chapter("1", requested = true), chapter("2", requested = true), chapter("3", requested = true))
         assertEquals(emptyList<String>(), picked)
     }
 
