@@ -73,8 +73,8 @@ private fun holdPhrase(hold: DownloadHold): String = when (hold) {
 }
 
 private fun waitPhrase(reason: DownloadWait, count: Int): String = when (reason) {
-    DownloadWait.SignInNeeded -> counted(count, "needs signing in", "need signing in")
-    DownloadWait.SiteNotApproved -> counted(count, "needs a website approved", "need a website approved")
+    DownloadWait.SignInNeeded -> counted(count, "requires sign-in", "require sign-in")
+    DownloadWait.SiteNotApproved -> counted(count, "requires website approval", "require website approval")
     DownloadWait.SourceUnavailable -> counted(count, "waits for its source", "wait for their sources")
     DownloadWait.SourceTurnedOff -> counted(count, "needs its source turned on", "need their sources turned on")
     DownloadWait.RuntimeUnsupported -> counted(count, "needs a runtime Renkan does not have", "need a runtime Renkan does not have")

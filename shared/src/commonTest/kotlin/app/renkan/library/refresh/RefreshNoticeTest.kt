@@ -46,8 +46,8 @@ class RefreshNoticeTest {
     @Test
     fun eachOutcomeIsToldOrLeftOut() {
         val told = mapOf(
-            SignInNeeded to ("1 title needs signing in" to "2 titles need signing in"),
-            SiteNotApproved to ("1 title needs a website approved" to "2 titles need a website approved"),
+            SignInNeeded to ("1 title requires sign-in" to "2 titles require sign-in"),
+            SiteNotApproved to ("1 title requires website approval" to "2 titles require website approval"),
             SourceUnavailable to ("1 title could not be refreshed" to "2 titles could not be refreshed"),
             RuntimeUnsupported to ("1 title could not be refreshed" to "2 titles could not be refreshed"),
             SourceFailed to ("1 title could not be refreshed" to "2 titles could not be refreshed"),
@@ -56,9 +56,9 @@ class RefreshNoticeTest {
         val silent = setOf(Refreshed, Skipped, SourceTurnedOff)
         assertEquals(RefreshOutcome.entries.toSet(), told.keys + silent)
         for ((outcome, texts) in told) {
-            assertEquals(RefreshNotice("Library not fully refreshed", "No new chapters, ${texts.first}"), notice(result(outcome)), "$outcome")
+            assertEquals(RefreshNotice("Library not fully refreshed", texts.first), notice(result(outcome)), "$outcome")
             assertEquals(
-                RefreshNotice("Library not fully refreshed", "No new chapters, ${texts.second}"),
+                RefreshNotice("Library not fully refreshed", texts.second),
                 notice(result(outcome), result(outcome)),
                 "$outcome",
             )
@@ -71,7 +71,7 @@ class RefreshNoticeTest {
     @Test
     fun outcomesThatCouldNotRefreshAreCountedTogether() {
         assertEquals(
-            "No new chapters, 4 titles could not be refreshed",
+            "4 titles could not be refreshed",
             notice(result(SourceUnavailable), result(RuntimeUnsupported), result(SourceFailed), result(ListingRefused))?.text,
         )
     }
@@ -89,9 +89,37 @@ class RefreshNoticeTest {
         assertEquals(
             RefreshNotice(
                 "Library refreshed",
-                "12 new chapters in 1 title, 2 titles need signing in, 1 title needs a website approved, 1 title could not be refreshed",
+                "12 new chapters in 1 title, 2 titles require sign-in, 1 title requires website approval, 1 title could not be refreshed",
             ),
             notice,
+        )
+    }
+
+    @Test
+    fun aRunWhereEveryTitleFailedDoesNotClaimThereAreNoNewChapters() {
+        assertEquals(
+            RefreshNotice("Library not fully refreshed", "1 title requires sign-in, 2 titles could not be refreshed"),
+            notice(result(SignInNeeded), result(SourceFailed), result(ListingRefused), result(Skipped), result(SourceTurnedOff)),
+        )
+    }
+
+    @Test
+    fun aRunWhereSomeTitlesRefreshedWithNothingNewSaysNoNewChaptersWereFound() {
+        assertEquals(
+            RefreshNotice("Library not fully refreshed", "No new chapters found, 1 title could not be refreshed"),
+            notice(result(Refreshed), result(Refreshed), result(SourceFailed)),
+        )
+        assertEquals(
+            RefreshNotice("Library not fully refreshed", "No new chapters found, 1 title requires website approval"),
+            notice(result(SiteNotApproved), result(Refreshed)),
+        )
+    }
+
+    @Test
+    fun aMixedRunWithNewChaptersIsRefreshedAndTellsItsFailures() {
+        assertEquals(
+            RefreshNotice("Library refreshed", "2 new chapters in 1 title, 1 title could not be refreshed"),
+            notice(result(Refreshed, 2), result(Refreshed), result(SourceUnavailable)),
         )
     }
 
@@ -108,6 +136,11 @@ class RefreshNoticeTest {
         assertEquals(RefreshNotice("Library refreshed", "2 new chapters in 1 title"), shown)
 
         assertNull(notice(RefreshResult(hidden, Refreshed, 7), RefreshResult(alsoHidden, SourceFailed), hidden = setOf(hidden, alsoHidden)))
+
+        assertEquals(
+            RefreshNotice("Library not fully refreshed", "1 title could not be refreshed"),
+            notice(RefreshResult(hidden, Refreshed), result(SourceFailed), hidden = setOf(hidden)),
+        )
     }
 
     @Test
@@ -131,16 +164,16 @@ class RefreshNoticeTest {
     @Test
     fun everyNoticeIsMadeOfFixedPhrasesAndCounts() {
         val titles = setOf("Library refreshed", "Library not fully refreshed")
-        val fixed = setOf("No new chapters")
+        val fixed = setOf("No new chapters found")
         val counted = listOf(
-            "title needs signing in" to "titles need signing in",
-            "title needs a website approved" to "titles need a website approved",
+            "title requires sign-in" to "titles require sign-in",
+            "title requires website approval" to "titles require website approval",
             "title could not be refreshed" to "titles could not be refreshed",
         )
         val newChapters = Regex("([0-9]+) (new chapters?) in ([0-9]+) (titles?)")
         var seen = 0
-        for (outcome in RefreshOutcome.entries) for (count in listOf(1, 2, 12)) for (chapters in listOf(0, 1, 2, 12)) {
-            val results = List(count) { result(outcome) } + listOfNotNull(if (chapters > 0) result(Refreshed, chapters) else null)
+        for (outcome in RefreshOutcome.entries) for (count in listOf(1, 2, 12)) for (chapters in listOf(null, 0, 1, 2, 12)) {
+            val results = List(count) { result(outcome) } + listOfNotNull(chapters?.let { result(Refreshed, it) })
             val notice = refreshNotice(results, emptySet()) ?: continue
             seen++
             assertTrue(notice.title in titles, notice.title)
