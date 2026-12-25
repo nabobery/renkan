@@ -32,8 +32,8 @@ import kotlinx.coroutines.withContext
  * otherwise read from [source], which is opened when the first such page is read. Without a source, such a page fails
  * with [PageNotDownloadedException].
  *
- * Holds the copy's [lease] until it is closed, so deleting the copy waits for the reader. Pages read meanwhile still
- * come from the files the lease keeps, and nothing is added to the copy.
+ * Holds the copy's [lease] until it is closed and no read of a kept file still runs, so deleting the copy waits for the
+ * reader. Pages read meanwhile still come from the files the lease keeps, and nothing is added to the copy.
  */
 internal class MixedPages(
     private val store: OfflineStore,
@@ -57,9 +57,12 @@ internal class MixedPages(
     /** Held while the source's pages are opened, so they are opened once. */
     private val opening = Mutex()
 
-    /** Guards [sourcePages], which [close] closes once it was opened. */
+    /** Guards [sourcePages], which [close] closes once it was opened, and [reading]. */
     private val state = Any()
     private var sourcePages: ChapterPages? = null
+
+    /** How many reads of kept files are running. The last to end after [close] ends the lease. */
+    private var reading = 0
 
     override fun isKept(page: PageId): Boolean = page in snapshot.pages
 
@@ -103,11 +106,21 @@ internal class MixedPages(
 
             override fun close() = Unit
         }
-        return withContext(Dispatchers.IO) {
-            ChapterScan(limits) {
-                caller.ensureActive()
-                owner.ensureActive()
-            }.readPage(entry, chapterSource, digest, sink)
+        synchronized(state) {
+            if (closed.get()) throw CancellationException("The pages were closed.")
+            reading++
+        }
+        try {
+            return withContext(Dispatchers.IO) {
+                ChapterScan(limits) {
+                    caller.ensureActive()
+                    owner.ensureActive()
+                }.readPage(entry, chapterSource, digest, sink)
+            }
+        } finally {
+            // The read's stream is closed once its block ended, even when it was cancelled.
+            val last = synchronized(state) { --reading == 0 && closed.get() }
+            if (last) lease.close()
         }
     }
 
@@ -136,13 +149,17 @@ internal class MixedPages(
         }
     }
 
+    /** Ends the pages. The lease ends now, or once the last read of a kept file still running closed its file. */
     override fun close() {
-        if (!closed.compareAndSet(false, true)) return
+        val idle = synchronized(state) {
+            if (!closed.compareAndSet(false, true)) return
+            reading == 0
+        }
         owner.cancel()
         try {
             synchronized(state) { sourcePages }?.close()
         } finally {
-            lease.close()
+            if (idle) lease.close()
         }
     }
 

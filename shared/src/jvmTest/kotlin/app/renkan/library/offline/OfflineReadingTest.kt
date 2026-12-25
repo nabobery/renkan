@@ -9,6 +9,7 @@ import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.index.PageSink
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DownloadFailure
 import app.renkan.library.storage.DownloadOrigin
@@ -21,6 +22,7 @@ import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.OfflineCopy
+import app.renkan.library.storage.OfflineCopyState
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.reader.ChapterReader
 import app.renkan.reader.DesktopPageImaging
@@ -46,6 +48,7 @@ import app.renkan.source.SourceSessions
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
 import kotlin.io.path.exists
 import kotlin.io.path.readBytes
 import kotlin.io.path.writeBytes
@@ -53,13 +56,14 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -512,6 +516,40 @@ class OfflineReadingTest {
         // The request is not pointed at the new pages when it can't be retried.
         assertEquals(before, request(chapter)!!.revisionId)
         assertEquals(DownloadStatus.Failed(DownloadFailure.PagesChanged), request(chapter)!!.status)
+    }
+
+    @Test
+    fun closedPagesHoldTheDownloadUntilAReadOfItsFileStillRunningEnds() = offlineTest {
+        val (_, chapters) = chapters()
+        val chapter = chapters.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        val copy = assertNotNull(copy(chapter))
+        val revision = db().read { it.manifestRevisions(chapter).last() }
+        val pages = assertNotNull(offline.open(copy, revision.pages.size, source = null))
+        val first = file(chapter, 0)
+        val writing = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        val sink = object : PageSink {
+            override fun begin(declaredBytes: Long?) = Unit
+
+            override fun write(bytes: ByteArray, offset: Int, length: Int) {
+                // A worker the reader cancelled can't stop while it is inside the file's read.
+                if (writing.complete(Unit)) release.await()
+            }
+        }
+        val read = scope.async(Dispatchers.IO) { runCatching { pages.read(revision.pages[0], sink) } }
+        writing.await()
+        pages.close()
+
+        val deleting = scope.async { store().release(copy.id) }
+        withTimeout(20_000) { while (db().read { it.offline.copy(copy.id)?.copy?.state } != OfflineCopyState.Releasing) delay(5) }
+        assertNull(withTimeoutOrNull(500) { deleting.await() }, "The download was deleted while its file was being read.")
+        assertTrue(first.exists())
+
+        release.countDown()
+        read.await()
+        withTimeout(20_000) { deleting.await() }
+        assertNull(db().read { it.offline.copy(copy.id) })
     }
 
     private companion object {
