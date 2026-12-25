@@ -37,6 +37,52 @@ class RefreshJobStartsTest {
         settled()
 
         assertEquals(listOf(1 to true), finished)
+    }
+
+    @Test
+    fun aStopThatArrivesAfterTheEndGetsTheAnswerTheEndGave() = runBlocking {
+        val answer = CompletableDeferred<Boolean>()
+        val starts = RefreshJobStarts<Int>(scope) { retry -> answer.await().also(retry) }
+
+        // Android may deliver a stop queued before it handles the end that was reported first.
+        answer.complete(true)
+        starts.start(1) { finished += 1 to it }
+        settled()
+
+        assertTrue(starts.stop(1))
+        assertEquals(listOf(1 to true), finished)
+    }
+
+    @Test
+    fun aStopAfterAnEndThatAskedForNothingGetsFalse() = runBlocking {
+        val starts = RefreshJobStarts<Int>(scope) { retry -> false.also(retry) }
+
+        starts.start(1) { finished += 1 to it }
+        settled()
+
+        assertFalse(starts.stop(1))
+    }
+
+    @Test
+    fun aNewStartForgetsTheAnswerOfTheOneBefore() = runBlocking {
+        val again = CompletableDeferred<Unit>()
+        var first = true
+        val starts = RefreshJobStarts<Int>(scope) { retry ->
+            if (first) {
+                first = false
+                true.also(retry)
+            } else {
+                retry(false)
+                again.complete(Unit)
+                awaitCancellation()
+            }
+        }
+        starts.start(1) { finished += 1 to it }
+        settled()
+
+        starts.start(1) { finished += 1 to it }
+        withTimeout(10_000) { again.await() }
+
         assertFalse(starts.stop(1))
     }
 
