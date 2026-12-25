@@ -1,19 +1,21 @@
 package app.renkan.library.downloads
 
+import android.Manifest
 import android.content.Context
 import android.net.ConnectivityManager
 import android.net.Network
 import android.net.NetworkCapabilities
 import android.os.Build
+import androidx.annotation.RequiresPermission
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 
 /**
- * Reports the kind of Android's default network, from the moment it is made until it is closed. It needs
- * `ACCESS_NETWORK_STATE`. See ADR 0033.
+ * Reports the kind of Android's default network, from the moment it is made until it is closed. See ADR 0033.
  */
-class AndroidNetworkPolicy(context: Context) : CurrentNetwork, AutoCloseable {
+class AndroidNetworkPolicy @RequiresPermission(Manifest.permission.ACCESS_NETWORK_STATE) constructor(context: Context) :
+    CurrentNetwork, AutoCloseable {
     private val connectivity = context.getSystemService(ConnectivityManager::class.java)
     private val tracker = DefaultNetworkTracker(Build.VERSION.SDK_INT)
     private val state = MutableStateFlow(NetworkKind.Unknown)

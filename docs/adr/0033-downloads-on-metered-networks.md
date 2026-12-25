@@ -26,7 +26,7 @@ The desktop has no signal for metered networks.
 
 ### Android
 
-The app asks for `ACCESS_NETWORK_STATE`. `AndroidNetworkPolicy` reports the default network's kind as a `StateFlow`. It reads the default network once when it is made, then follows the default-network callback until it is closed. A pure mapping turns the capabilities into a kind:
+The app asks for `ACCESS_NETWORK_STATE` in its own manifest, as it does every permission. `AndroidNetworkPolicy`'s constructor requires that permission, so lint checks it where the app makes the policy. `AndroidNetworkPolicy` reports the default network's kind as a `StateFlow`. It reads the default network once when it is made, then follows the default-network callback until it is closed. A pure mapping turns the capabilities into a kind:
 
 1. No default network, or one without `NET_CAPABILITY_INTERNET`: none.
 2. A captive portal that is not validated: unknown, so the download waits until the person signs in.
