@@ -17,21 +17,52 @@ class DefaultNetworkTrackerTest {
     @Test
     fun startingWithoutADefaultNetworkIsNone() {
         val tracker = DefaultNetworkTracker(sdk = 29)
-        assertEquals(NetworkKind.None, tracker.start(handle = null, facts = null))
+        assertEquals(NetworkKind.None, tracker.start(hasNetwork = false))
         assertEquals(NetworkKind.None, tracker.kind.value)
     }
 
     @Test
-    fun startingOnANetworkClassifiesIt() {
+    fun startingOnANetworkIsUnknownUntilItsFirstCallback() {
         val tracker = DefaultNetworkTracker(sdk = 29)
-        assertEquals(NetworkKind.Unmetered, tracker.start(handle = 1, facts = wifi))
-        assertEquals(NetworkKind.None, tracker.lost(1))
+        assertEquals(NetworkKind.Unknown, tracker.start(hasNetwork = true))
+        assertEquals(NetworkKind.Unknown, tracker.kind.value)
+        assertEquals(NetworkKind.Unmetered, tracker.changed(1, wifi))
     }
 
     @Test
-    fun startingOnANetworkWithoutCapabilitiesIsUnknown() {
+    fun aCallbackReplacesAStartWithoutANetwork() {
         val tracker = DefaultNetworkTracker(sdk = 29)
-        assertEquals(NetworkKind.Unknown, tracker.start(handle = 1, facts = null))
+        tracker.start(hasNetwork = false)
+        assertEquals(NetworkKind.Metered, tracker.changed(1, mobile))
+        assertEquals(NetworkKind.Metered, tracker.kind.value)
+    }
+
+    @Test
+    fun aCallbackBeforeTheStartWins() {
+        val tracker = DefaultNetworkTracker(sdk = 29)
+        tracker.changed(2, mobile)
+
+        assertEquals(NetworkKind.Metered, tracker.start(hasNetwork = false))
+        assertEquals(NetworkKind.Metered, tracker.kind.value)
+        assertEquals(NetworkKind.None, tracker.lost(2))
+    }
+
+    @Test
+    fun aLossBeforeTheStartWins() {
+        val tracker = DefaultNetworkTracker(sdk = 29)
+        tracker.changed(1, wifi)
+        tracker.lost(1)
+
+        assertEquals(NetworkKind.None, tracker.start(hasNetwork = true))
+        assertEquals(NetworkKind.None, tracker.kind.value)
+    }
+
+    @Test
+    fun aLossOfANetworkNeverReportedLeavesTheKind() {
+        val tracker = DefaultNetworkTracker(sdk = 29)
+        tracker.start(hasNetwork = true)
+        assertNull(tracker.lost(7))
+        assertEquals(NetworkKind.Unknown, tracker.kind.value)
     }
 
     @Test
@@ -72,46 +103,10 @@ class DefaultNetworkTrackerTest {
     }
 
     @Test
-    fun aCallbackBeforeTheStartingSnapshotWins() {
-        val tracker = DefaultNetworkTracker(sdk = 29)
-        tracker.changed(2, mobile)
-
-        assertEquals(NetworkKind.Metered, tracker.start(handle = 1, facts = wifi))
-        assertEquals(NetworkKind.Metered, tracker.kind.value)
-        assertNull(tracker.lost(1))
-    }
-
-    @Test
-    fun aLossBeforeTheStartingSnapshotWins() {
-        val tracker = DefaultNetworkTracker(sdk = 29)
-        tracker.changed(1, wifi)
-        tracker.lost(1)
-
-        assertEquals(NetworkKind.None, tracker.start(handle = 1, facts = wifi))
-        assertEquals(NetworkKind.None, tracker.kind.value)
-    }
-
-    @Test
-    fun aSnapshotWithoutANetworkAfterRegisteringIsNone() {
-        val tracker = DefaultNetworkTracker(sdk = 29)
-        assertEquals(NetworkKind.None, tracker.start(handle = null, facts = null))
-        assertEquals(NetworkKind.Unmetered, tracker.changed(1, wifi))
-    }
-
-    @Test
-    fun aCallbackAfterTheStartingSnapshotReplacesIt() {
-        val tracker = DefaultNetworkTracker(sdk = 29)
-        assertEquals(NetworkKind.Unmetered, tracker.start(handle = 1, facts = wifi))
-        assertEquals(NetworkKind.Metered, tracker.changed(2, mobile))
-        assertEquals(NetworkKind.Metered, tracker.kind.value)
-    }
-
-    @Test
-    fun onApi27ACallbackForTheNetworkUnderAVpnReplacesASnapshotOfTheVpn() {
+    fun onApi27TheFirstCallbackForTheDefaultNetworkDecides() {
         val tracker = DefaultNetworkTracker(sdk = 27)
-        assertEquals(NetworkKind.Metered, tracker.start(handle = 5, facts = wifi.copy(vpn = true)))
+        assertEquals(NetworkKind.Unknown, tracker.start(hasNetwork = true))
         assertEquals(NetworkKind.Unmetered, tracker.changed(3, wifi))
-        assertEquals(NetworkKind.Unmetered, tracker.kind.value)
     }
 
     @Test

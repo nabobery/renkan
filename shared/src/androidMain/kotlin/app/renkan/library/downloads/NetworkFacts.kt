@@ -39,7 +39,8 @@ internal fun networkKind(facts: NetworkFacts?, sdk: Int): NetworkKind = when {
 /**
  * Follows the events of the default-network callback. A change names the default network, so it replaces the one before.
  * A loss counts only for the current default, because the loss of an old default can arrive after the new one's change.
- * The snapshot taken at the start counts only until the first event, which is always newer.
+ * Only a callback makes the kind known: Android may still be about to report a change of the network read at the
+ * start, so that read can only tell there is none. It counts only until the first event, which is always newer.
  */
 internal class DefaultNetworkTracker(private val sdk: Int) {
     private var current: Long? = null
@@ -48,16 +49,10 @@ internal class DefaultNetworkTracker(private val sdk: Int) {
 
     val kind: StateFlow<NetworkKind> = state.asStateFlow()
 
-    /** Starts from the default network as it was read: [handle] null when there is none, [facts] null when it can't be read. */
+    /** Starts from whether the device had a default network when it was read: none without one, else still unknown. */
     @Synchronized
-    fun start(handle: Long?, facts: NetworkFacts?): NetworkKind {
-        if (heard) return state.value
-        current = handle
-        state.value = when {
-            handle == null -> NetworkKind.None
-            facts == null -> NetworkKind.Unknown
-            else -> networkKind(facts, sdk)
-        }
+    fun start(hasNetwork: Boolean): NetworkKind {
+        if (!heard && !hasNetwork) state.value = NetworkKind.None
         return state.value
     }
 
@@ -81,21 +76,29 @@ internal class DefaultNetworkTracker(private val sdk: Int) {
 }
 
 /**
- * Registers for the default network's events before reading it, so a change between the two is never missed, and
- * unregisters once however often it is closed.
+ * Registers for the default network's events, then reads whether there is a default network at all. It unregisters
+ * once however often it is closed, and once when the read fails.
  */
 internal class NetworkWatch(
     tracker: DefaultNetworkTracker,
     register: () -> Unit,
     private val unregister: () -> Unit,
-    snapshot: () -> Pair<Long?, NetworkFacts?>,
+    hasNetwork: () -> Boolean,
 ) : AutoCloseable {
     private val closed = AtomicBoolean(false)
 
     init {
         register()
-        val (handle, facts) = snapshot()
-        tracker.start(handle, facts)
+        try {
+            tracker.start(hasNetwork())
+        } catch (failure: Throwable) {
+            try {
+                close()
+            } catch (unregistering: Throwable) {
+                failure.addSuppressed(unregistering)
+            }
+            throw failure
+        }
     }
 
     override fun close() {

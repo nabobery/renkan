@@ -35,10 +35,7 @@ class AndroidNetworkPolicy @RequiresPermission(Manifest.permission.ACCESS_NETWOR
             tracker,
             register = { connectivity.registerDefaultNetworkCallback(callback) },
             unregister = { connectivity.unregisterNetworkCallback(callback) },
-            snapshot = {
-                val active = connectivity.activeNetwork
-                active?.networkHandle to active?.let { connectivity.getNetworkCapabilities(it) }?.facts()
-            },
+            hasNetwork = { connectivity.activeNetwork != null },
         )
     }
 

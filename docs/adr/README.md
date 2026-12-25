@@ -35,6 +35,6 @@ Architecture decision records capture durable technical choices and their conseq
 | [0029](./0029-downloaded-chapters.md) | Downloaded chapters kept as private files per copy and revision, with rows that decide what is kept, two-phase deletion, leases and one owning process |
 | [0030](./0030-downloads-give-way-to-reading.md) | Downloads give way to reading, an opening lists its pages again after any failed read, download requests keep their order, states and reasons on the device, and a chapter downloads through its opening, which commits each page under the opening's permission and account |
 | [0031](./0031-device-settings.md) | Device settings kept as checked keys on the device, outside backups, with titles that can only be stricter about metered networks |
-| [0033](./0033-downloads-on-metered-networks.md) | Downloads on metered networks, with Android's default network mapped to a kind, captive portals unknown, VPNs before API 29 metered, and the desktop always unmetered |
+| [0033](./0033-downloads-on-metered-networks.md) | Downloads on metered networks, with Android's default network mapped to a kind, captive portals unknown, a VPN on API 28 metered, the system default network followed on API 26 and 27, and the desktop always unmetered |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.

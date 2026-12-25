@@ -12,7 +12,9 @@ Android reports the default network's capabilities through `ConnectivityManager`
 
 A VPN is a network of its own on top of another. From API 29, Android works out whether a VPN is metered, from the VPN app's own declaration or the networks under it, and reports the result as the VPN's `NET_CAPABILITY_NOT_METERED`. Before API 29 a VPN's capabilities don't tell whether the network under it is metered.
 
-On API 26 and 27 the default-network callback reports the physical network a VPN runs over, not the VPN, while a direct read of the active network can see the VPN. From API 28 the callback reports the network the app uses, VPN included.
+On API 26 and 27 the default-network callback reports the system's default network, not a VPN on top of it. From API 28 the callback reports the network the app uses, VPN included.
+
+Android installs a new callback a little after the call to register it returns, while a direct read of the active network sees the state at once. A network lost in between is never reported to the new callback, so a direct read can't say a network is usable.
 
 The desktop has no signal for metered networks.
 
@@ -28,7 +30,7 @@ The desktop has no signal for metered networks.
 
 ### Android
 
-The app asks for `ACCESS_NETWORK_STATE` in its own manifest, as it does every permission. `AndroidNetworkPolicy`'s constructor requires that permission, so lint checks it where the app makes the policy. `AndroidNetworkPolicy` reports the default network's kind as a `StateFlow`. It registers the default-network callback first and then reads the default network once, so a change between the two is never missed. The read counts only until the first callback, which is always newer. Closing it more than once unregisters once. A pure mapping turns the capabilities into a kind:
+The app asks for `ACCESS_NETWORK_STATE` in its own manifest, as it does every permission. `AndroidNetworkPolicy`'s constructor requires that permission, so lint checks it where the app makes the policy. `AndroidNetworkPolicy` reports the default network's kind as a `StateFlow`. It registers the default-network callback first and then reads whether there is a default network. The kind is none when there is no network, and unknown until Android first reports the default network through the callback, which it does as soon as the callback is installed. Only the callback can make the kind metered or unmetered, and any callback replaces what the read said. When the read fails, the callback is unregistered and the failure goes on to the caller. Closing it more than once unregisters once. A pure mapping turns the capabilities into a kind:
 
 1. No default network, or one without `NET_CAPABILITY_INTERNET`: none.
 2. A captive portal that is not validated: unknown, so the download waits until the person signs in.
@@ -38,9 +40,9 @@ The app asks for `ACCESS_NETWORK_STATE` in its own manifest, as it does every pe
 
 A network that is not validated and is not a captive portal is classified like a validated one, so a network that blocks Android's check still downloads. A download that then fails follows the usual page tries and backoff ([ADR 0030](./0030-downloads-give-way-to-reading.md)).
 
-A VPN before API 29 counts as metered rather than unknown. With **Unmetered networks only** on it waits all the same, and a person who turned that setting off has accepted metered networks, so their downloads still run. From API 29 Renkan follows the `NET_CAPABILITY_NOT_METERED` that Android reports for the VPN.
+A VPN that the callback reports before API 29, which happens on API 28, counts as metered rather than unknown. With **Unmetered networks only** on it waits all the same, and a person who turned that setting off has accepted metered networks, so their downloads still run. From API 29 Renkan follows the `NET_CAPABILITY_NOT_METERED` that Android reports for the VPN.
 
-On API 26 and 27 Renkan follows the callback, which reports the physical network under a VPN, and whether that network is metered is the real answer. Renkan adds no separate way to watch the VPN there. A first read that sees the VPN counts as metered until the first callback, which errs on the safe side. On API 28 the callback reports the VPN, and it counts as metered.
+On API 26 and 27 Renkan follows the system's default network, which the callback reports, and adds no separate way to watch a VPN. A VPN normally runs over that network. On API 28 the callback reports the VPN, and it counts as metered.
 
 A change of capabilities names the default network and replaces the one before. The loss of a network counts only while it is the default, since the loss of an old default can arrive after the new one is reported.
 
@@ -51,7 +53,9 @@ A change of capabilities names the default network and replaces the one before. 
 ## Consequences
 
 - From API 29 a VPN is as metered as Android says it is.
-- On API 28 every VPN counts as metered, also one over Wi-Fi, so with the default setting downloads wait while it is on. On API 26 and 27 the network under the VPN decides.
+- On API 28 every VPN counts as metered, also one over Wi-Fi, so with the default setting downloads wait while it is on.
+- On API 26 and 27 the system's default network decides. A VPN that routes over another network, such as mobile data while Wi-Fi is the default, is classified by the default network, so its downloads may use mobile data.
+- Downloads wait for the first callback after start-up, even on a network that is already unmetered.
 - A network that blocks Android's check is trusted to reach the internet. Failed pages on it cost attempts like any other failure.
 - The source broker's requests use the default network. When the network becomes metered, some bytes can still move before the stop reaches the running page. How many will be measured on a phone.
 - On the desktop, a person on a metered connection must pause downloads themselves.
