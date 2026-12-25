@@ -22,6 +22,7 @@ import app.renkan.source.FakeSecrets
 import app.renkan.source.ListedChapter
 import app.renkan.source.ListedChapters
 import app.renkan.source.ListedTitle
+import app.renkan.source.ListedTitles
 import app.renkan.source.ScriptedServer
 import app.renkan.source.SourceFailure
 import app.renkan.source.SourceFixture
@@ -456,7 +457,7 @@ class LibraryRefreshTest {
         val later = CompletableDeferred<Unit>()
         val calls = AtomicInteger()
         val cleaning = object : RefreshSource {
-            override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, alsoStore: (LibraryWriter, RefreshedEdition) -> T): T {
+            override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshedEdition) -> T): T {
                 if (calls.getAndIncrement() == 0) {
                     entered.complete(Unit)
                     try {
@@ -466,7 +467,7 @@ class LibraryRefreshTest {
                     }
                 }
                 later.complete(Unit)
-                return gateway.refreshTitle(editionId, askedByPerson, alsoStore)
+                return gateway.refreshTitle(editionId, askedByPerson, admit, alsoStore)
             }
         }
         val runner = LibraryRefresh({ db }, cleaning, network, batteryLow, scope)
@@ -595,5 +596,57 @@ class LibraryRefreshTest {
             ),
             results(run).toSet(),
         )
+    }
+    @Test
+    fun aTitleExcludedWhileItsRequestWaitsBehindTheForegroundIsSkipped() = refreshTest {
+        val (refreshed, browsed) = listOf(source(0), source(1))
+        val edition = title(refreshed, "/a")
+        db.write { it.settings.setNewChapters(edition, NewChapterRule.Queue) }
+        val browsing = CompletableDeferred<Unit>()
+        val gate = CompletableDeferred<Unit>()
+        server.titles = { _, _ ->
+            browsing.complete(Unit)
+            gate.await()
+            ListedTitles(emptyList(), hasMore = false)
+        }
+        val calling = CompletableDeferred<Unit>()
+        val signalling = object : RefreshSource {
+            override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshedEdition) -> T): T {
+                calling.complete(Unit)
+                return gateway.refreshTitle(editionId, askedByPerson, admit, alsoStore)
+            }
+        }
+        val runner = LibraryRefresh({ db }, signalling, network, batteryLow, scope)
+        listen()
+
+        val browse = scope.async { gateway.titles(browsed, SourceQuery.Popular, page = 1) }
+        browsing.await()
+        val running = scope.async { runner.refresh(RefreshTrigger.Scheduled) }
+        calling.await()
+        db.write { it.refresh.setExcluded(edition, true) }
+        gate.complete(Unit)
+        browse.await()
+
+        val end = assertIs<RefreshEnd.Finished>(running.await())
+        assertEquals(emptyList(), asked)
+        assertEquals(listOf(RefreshResult(edition, RefreshOutcome.Skipped)), results(end.run))
+        assertEquals(emptyList(), db.read { it.downloads.requests() })
+    }
+
+    @Test
+    fun aTitleExcludedWhileItsSourceAnswersIsSkippedAndQueuesNothing() = refreshTest {
+        val edition = title(source(0), "/a")
+        db.write { it.settings.setNewChapters(edition, NewChapterRule.Queue) }
+        answering = { title ->
+            db.write { it.refresh.setExcluded(edition, true) }
+            listed(title, chapters = 2)
+        }
+        listen()
+
+        val end = assertIs<RefreshEnd.Finished>(refresh.refresh(RefreshTrigger.Manual))
+
+        assertEquals(listOf("/a"), asked)
+        assertEquals(listOf(RefreshResult(edition, RefreshOutcome.Skipped)), results(end.run))
+        assertEquals(emptyList(), db.read { it.downloads.requests() })
     }
 }

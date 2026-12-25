@@ -250,10 +250,10 @@ class SourceGateway(
         return storeListed(fresh) { writer -> storeRefresh(writer, ticket, fresh.listing).newChapterIds.size }
     }
 
-    override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, alsoStore: (LibraryWriter, RefreshedEdition) -> T): T {
+    override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshedEdition) -> T): T {
         val priority = if (askedByPerson) SourcePriority.Foreground else SourcePriority.Background
         val ticket = store { it.remote.beginRefresh(editionId) }
-        val fresh = listing(ticket.source.sourceId, load { it.listedTitle(editionId) }, ticket.source, priority = priority, refused = ::ListingRefusedException)
+        val fresh = listing(ticket.source.sourceId, load { it.listedTitle(editionId) }, ticket.source, priority = priority, admit = admit, refused = ::ListingRefusedException)
         return storeListed(fresh) { writer ->
             val refreshed = try {
                 storeRefresh(writer, ticket, fresh.listing)
@@ -640,7 +640,8 @@ class SourceGateway(
 
     /**
      * What [source] lists for [title], asked with [priority]. One in the background asks as the account it has now.
-     * A listing the library cannot take fails with what [refused] makes of it.
+     * [admit] runs once the source is held, before it is asked. A listing the library cannot take fails with what
+     * [refused] makes of it.
      */
     private suspend fun listing(
         source: SourceInstanceId,
@@ -648,11 +649,12 @@ class SourceGateway(
         permission: SourceTicket?,
         connection: Long? = null,
         priority: SourcePriority = SourcePriority.Foreground,
+        admit: suspend () -> Unit = {},
         refused: (IllegalArgumentException) -> Exception = { SourceFailure(SourceProblem.Failed, it.message, it) },
     ): TitleListing {
         val account = accounts.withLock { accountOf(source) }
         val pinned = account.takeIf { priority == SourcePriority.Background }
-        val answer = ask(source, priority, permission, connection, isEmpty = { it.chapters.isEmpty() }, account = pinned) { it.chapters(title) }
+        val answer = ask(source, priority, permission, connection, isEmpty = { it.chapters.isEmpty() }, account = pinned, admit = admit) { it.chapters(title) }
         val listing = try {
             RemoteEditionListing(
                 title.key,

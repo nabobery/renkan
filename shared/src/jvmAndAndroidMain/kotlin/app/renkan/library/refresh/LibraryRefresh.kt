@@ -4,6 +4,7 @@ import app.renkan.library.downloads.NetworkKind
 import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.LibraryReader
 import app.renkan.library.storage.LibraryStaleStateException
 import app.renkan.library.storage.RefreshOutcome
 import app.renkan.library.storage.RefreshResult
@@ -248,15 +249,22 @@ class LibraryRefresh(
         var preemptions = 0
         while (true) {
             var notStarted = false
-            val eligible = library.read { it.refresh.candidate(edition)?.isEligible(it.refresh.includedHiddenCategories()) == true }
-            if (!eligible) return Asked.Recorded(record(library, run, edition, RefreshOutcome.Skipped))
+            if (!library.read { it.isRefreshed(edition) }) return Asked.Recorded(record(library, run, edition, RefreshOutcome.Skipped))
             val failure = try {
+                // Again once the source is held and when storing, since the title may have left the run while it waited.
                 return Asked.Recorded(
-                    source.refreshTitle(edition, running.askedByPerson) { writer, refreshed ->
+                    source.refreshTitle(
+                        edition,
+                        running.askedByPerson,
+                        admit = { if (!library.read { it.isRefreshed(edition) }) throw LeftTheRunException() },
+                    ) { writer, refreshed ->
+                        if (!writer.isRefreshed(edition)) throw LeftTheRunException()
                         writer.refresh.record(run, RefreshResult(edition, RefreshOutcome.Refreshed, refreshed.newChapterIds.size))
                         RefreshOutcome.Refreshed
                     },
                 )
+            } catch (_: LeftTheRunException) {
+                RefreshOutcome.Skipped
             } catch (_: SourcePreemptedException) {
                 if (++preemptions == MAX_PREEMPTIONS) endUnlessJoined(running, RefreshEnd.Preempted)?.let { return Asked.Stopped(it) }
                 null
@@ -303,11 +311,16 @@ class LibraryRefresh(
         RefreshOutcome.Refreshed, RefreshOutcome.SourceFailed, RefreshOutcome.ListingRefused, RefreshOutcome.Skipped -> false
     }
 
+    /** Whether a run refreshes [edition] now. */
+    private fun LibraryReader.isRefreshed(edition: EditionId): Boolean = refresh.candidate(edition)?.isEligible(refresh.includedHiddenCategories()) == true
+
+    /** A title left the run while its source was asked, so nothing of its refresh is stored. */
+    private class LeftTheRunException : Exception("The title is no longer refreshed.")
+
     /** Records [outcome] for [edition], or [RefreshOutcome.Skipped] once a run no longer refreshes it, and returns what it recorded. */
     private suspend fun record(library: LibraryDatabase, run: RefreshRunId, edition: EditionId, outcome: RefreshOutcome): RefreshOutcome =
         library.write { writer ->
-            val eligible = writer.refresh.candidate(edition)?.isEligible(writer.refresh.includedHiddenCategories()) == true
-            val recorded = if (eligible) outcome else RefreshOutcome.Skipped
+            val recorded = if (writer.isRefreshed(edition)) outcome else RefreshOutcome.Skipped
             writer.refresh.record(run, RefreshResult(edition, recorded))
             recorded
         }
