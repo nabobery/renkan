@@ -5,6 +5,7 @@ import app.renkan.activation.Sha256
 import app.renkan.library.Agreement
 import app.renkan.library.RemoteChapters
 import app.renkan.library.RemoteLinks
+import app.renkan.library.downloads.DownloadRules
 import app.renkan.library.index.ChapterChangedException
 import app.renkan.library.index.ChapterIndexLimits
 import app.renkan.library.index.ChapterPages
@@ -14,13 +15,17 @@ import app.renkan.library.index.PageSink
 import app.renkan.library.index.RemotePageImage
 import app.renkan.library.index.RemotePageSource
 import app.renkan.library.index.RemotePages
+import app.renkan.library.refresh.ListingRefusedException
+import app.renkan.library.refresh.RefreshSource
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.EditionRefreshTicket
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.LibraryReader
 import app.renkan.library.storage.LibraryStaleStateException
 import app.renkan.library.storage.LibraryWriter
+import app.renkan.library.storage.LinkedChapterKeyException
 import app.renkan.library.storage.ManifestRevision
 import app.renkan.library.storage.ManifestRevisionId
 import app.renkan.library.storage.OfflineCopyId
@@ -30,6 +35,7 @@ import app.renkan.library.storage.PageReference
 import app.renkan.library.storage.PageToKeep
 import app.renkan.library.storage.PageSize
 import app.renkan.library.storage.ReconnectionResult
+import app.renkan.library.storage.RefreshedEdition
 import app.renkan.library.storage.RemoteAddOutcome
 import app.renkan.library.storage.RemoteAddResult
 import app.renkan.library.storage.RemoteChapterListing
@@ -95,7 +101,7 @@ class SourceGateway(
     private val packages: () -> ActivePackages,
     private val secrets: SourceSecrets,
     private val limits: ChapterIndexLimits = ChapterIndexLimits(),
-) : RemoteChapters, RemoteLinks, DownloadSource {
+) : RemoteChapters, RemoteLinks, DownloadSource, RefreshSource {
     /**
      * Held while a source gets another account, until the one before can answer nothing more, and while
      * storing what an account sent. So that is stored before such a change begins, or not at all.
@@ -219,7 +225,7 @@ class SourceGateway(
         }
         if (opening == null) return load { it.chapter(editionId, chapterKey) } ?: throw SourceFailure(SourceProblem.NotFound)
         val fresh = listing(opening.source.sourceId, ListedTitle(title.listing.seriesKey, title.listing.seriesTitle), opening.source)
-        storeListed(fresh) { it.remote.refreshEdition(opening, fresh.listing, Clock.System.now()) }
+        storeListed(fresh) { storeRefresh(it, opening, fresh.listing) }
         return load { it.chapter(editionId, chapterKey) } ?: throw SourceFailure(SourceProblem.NotFound)
     }
 
@@ -240,16 +246,28 @@ class SourceGateway(
     /** Looks for changes of [editionId], which is in the library, and returns how many chapters are new. */
     suspend fun refresh(editionId: EditionId): Int {
         val ticket = store { it.remote.beginRefresh(editionId) }
-        val title = load { reader ->
-            val key = reader.remote.remoteEdition(editionId)!!.seriesKey
-            ListedTitle(key, reader.seriesTitle(editionId))
-        }
-        val fresh = listing(ticket.source.sourceId, title, ticket.source)
+        val fresh = listing(ticket.source.sourceId, load { it.listedTitle(editionId) }, ticket.source)
+        return storeListed(fresh) { writer -> storeRefresh(writer, ticket, fresh.listing).newChapterIds.size }
+    }
+
+    override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, alsoStore: (LibraryWriter, RefreshedEdition) -> T): T {
+        val priority = if (askedByPerson) SourcePriority.Foreground else SourcePriority.Background
+        val ticket = store { it.remote.beginRefresh(editionId) }
+        val fresh = listing(ticket.source.sourceId, load { it.listedTitle(editionId) }, ticket.source, priority = priority, refused = ::ListingRefusedException)
         return storeListed(fresh) { writer ->
-            val known = writer.remote.remoteChapters(editionId).size
-            writer.remote.refreshEdition(ticket, fresh.listing, Clock.System.now())
-            writer.remote.remoteChapters(editionId).size - known
+            val refreshed = try {
+                storeRefresh(writer, ticket, fresh.listing)
+            } catch (contradiction: LinkedChapterKeyException) {
+                throw ListingRefusedException(contradiction)
+            }
+            alsoStore(writer, refreshed)
         }
+    }
+
+    /** Stores a refresh of the edition [ticket] names, with the downloads its rules ask for, in [writer]'s write. */
+    private fun storeRefresh(writer: LibraryWriter, ticket: EditionRefreshTicket, listing: RemoteEditionListing): RefreshedEdition {
+        val at = Clock.System.now()
+        return writer.remote.refreshEdition(ticket, listing, at).also { DownloadRules.queueNewChapters(writer, ticket.editionId, it.newChapterIds, at) }
     }
 
     override suspend fun open(chapterId: ChapterId, replacing: ManifestRevisionId?): ChapterPages =
@@ -620,9 +638,21 @@ class SourceGateway(
 
     private class Answer<T>(val ticket: SourceTicket, val value: T)
 
-    private suspend fun listing(source: SourceInstanceId, title: ListedTitle, permission: SourceTicket?, connection: Long? = null): TitleListing {
+    /**
+     * What [source] lists for [title], asked with [priority]. One in the background asks as the account it has now.
+     * A listing the library cannot take fails with what [refused] makes of it.
+     */
+    private suspend fun listing(
+        source: SourceInstanceId,
+        title: ListedTitle,
+        permission: SourceTicket?,
+        connection: Long? = null,
+        priority: SourcePriority = SourcePriority.Foreground,
+        refused: (IllegalArgumentException) -> Exception = { SourceFailure(SourceProblem.Failed, it.message, it) },
+    ): TitleListing {
         val account = accounts.withLock { accountOf(source) }
-        val answer = ask(source, SourcePriority.Foreground, permission, connection, isEmpty = { it.chapters.isEmpty() }) { it.chapters(title) }
+        val pinned = account.takeIf { priority == SourcePriority.Background }
+        val answer = ask(source, priority, permission, connection, isEmpty = { it.chapters.isEmpty() }, account = pinned) { it.chapters(title) }
         val listing = try {
             RemoteEditionListing(
                 title.key,
@@ -632,7 +662,7 @@ class SourceGateway(
                 },
             )
         } catch (failure: IllegalArgumentException) {
-            throw SourceFailure(SourceProblem.Failed, failure.message, failure)
+            throw refused(failure)
         }
         return TitleListing(answer.ticket, listing, account, answer.value.details)
     }
@@ -803,6 +833,10 @@ class SourceGateway(
 
         fun LibraryReader.chapter(editionId: EditionId, key: String): ChapterId? =
             remote.remoteChapters(editionId).firstOrNull { it.key == key }?.chapterId
+
+        /** What a source is asked to list for [editionId] again. */
+        fun LibraryReader.listedTitle(editionId: EditionId): ListedTitle =
+            ListedTitle(remote.remoteEdition(editionId)!!.seriesKey, seriesTitle(editionId))
 
         fun LibraryReader.seriesTitle(editionId: EditionId): String {
             val series = edition(editionId)!!.seriesId

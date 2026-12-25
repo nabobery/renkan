@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. [ADR 0011](./0011-source-instances-and-remote-editions.md) already lets titles in the library be refreshed without the person asking. This decision adds, within that rule, the schedule, the choice of titles a run refreshes and the results it keeps. The storage and the choice of titles a run refreshes are built. The scheduler and its platform jobs, the refresh that stores a listing, its result and the requests a rule asks for in one transaction, the notices and the settings screens are not built yet.
+Proposed. [ADR 0011](./0011-source-instances-and-remote-editions.md) already lets titles in the library be refreshed without the person asking. This decision adds, within that rule, the schedule, the choice of titles a run refreshes and the results it keeps. The storage, the choice of titles a run refreshes, when a scheduled run is due, and the runner that refreshes the titles of a run are built, with the refresh that stores a listing, its result and the requests a rule asks for in one transaction. The platform jobs that start scheduled runs, the notices and the settings screens are not built yet.
 
 ## Context
 
@@ -40,19 +40,30 @@ Every outcome but `refreshed` has no new chapters, which the schema checks. A ti
 
 Finishing a run deletes every other finished run and its results. The library keeps the latest finished run and the unfinished one, which is enough to resume and to show the latest results, and the tables do not grow.
 
-The listing, the IDs of the chapters it added, the requests a rule asks for and the title's result commit in one transaction, so a run that stops never leaves a stored listing without its result, or a result without its requests. This is to be built with the refresh itself.
+The listing, the IDs of the chapters it added, the requests a rule asks for and the title's result commit in one transaction, so a run that stops never leaves a stored listing without its result, or a result without its requests.
 
 ### Which titles a run refreshes
 
 A run refreshes titles from sources that are in the library: added, not removed and not excluded. A title in a hidden category is hidden. It is refreshed only when the person included every hidden category it belongs to, in `refresh_hidden_category (category_id)`. Only a hidden category can be included. Showing the category again leaves its row, which then changes nothing, and deleting the category deletes its row in the same write.
 
-Titles are grouped by source instance and refreshed one source after another, in order of instance ID and edition ID, so a resumed run goes on in the same order. Scheduled runs use the background priority of source requests. Both are to be built with the scheduler.
+Titles are grouped by source instance and refreshed one source after another, in order of instance ID and edition ID, so a resumed run goes on in the same order.
+
+### The runner
+
+One runner refreshes the library on each device, one run at a time.
+
+- **Joining.** A refresh asked for while one runs joins it and ends as it ends. A scheduled refresh that joins changes nothing. A refresh the person asks for that joins a scheduled one makes the rest of it the person's: it no longer waits for the schedule or its conditions, and asks its next titles in the foreground. The title being asked when it joins finishes as it began.
+- **Priority.** A run nobody asked for asks each title in the background ([ADR 0030](./0030-downloads-give-way-to-reading.md)), so reading, browsing and the person's own requests come first. A call that the foreground ended, because it needed the process for another source, asks that title again once the background may go on, and the title still gets one result. A refresh the person asks for asks in the foreground, as refreshing one title on request does.
+- **Conditions.** A scheduled run asks whether it is due, with the schedule, the latest finished run, the network and the battery, before it begins and again before each title. One that is not due, waits for a condition, or finds the schedule turned off begins no run, or stops before its next title and leaves its run unfinished. The platform reports the network and whether the battery is low; the runner does not watch them during a title.
+- **One title.** A title that is no longer in the library, was excluded, or is in a hidden category no longer included gets `skipped` without its source being asked. Otherwise its source is asked for its chapters, outside any transaction, and the listing, the rule's requests and the result commit in one write. A title whose source failed gets its outcome in a write of its own, which reads again whether the title is still refreshed and records `skipped` when it is not. A source that got another account during a background call is asked again, at most three times, and the title then counts as `source_failed`.
+- **The source of a title.** When a source can't be asked at all, because the person must sign in, a site is not approved, the extension needs the Keiyoushi Runtime, or the source is turned off or can't be used, its other titles in the run get the same outcome without it being asked again. A source that fails for one title is still asked for the next.
+- **Stopping and resuming.** The run stops where it is when every call waiting for it was cancelled, as when the system ends the job that started it. A later refresh, or resuming after a restart, finds the run unfinished and goes on with the titles that have no result. Resuming runs as a scheduled refresh, so it waits for the schedule and its conditions; a refresh the person asks for goes on with the same run without waiting. A run whose every title has a result is only finished.
 
 ### Titles' choices
 
 `refresh_exclusion (edition_id)` leaves a title out of every run. Only a title in the library can be excluded. Taking it back always works.
 
-`download_rule.new_chapters` is `off` or `queue`, and `off` by default and for rules stored before. With `queue`, a refresh asks to download the chapters it adds, as a rule request ([ADR 0030](./0030-downloads-give-way-to-reading.md)), in the refresh transaction. Only a title in the library takes this choice. It sits beside `only_unmetered`, and setting one never changes the other.
+`download_rule.new_chapters` is `off` or `queue`, and `off` by default and for rules stored before. With `queue`, a refresh asks to download the chapters it adds, as a rule request ([ADR 0030](./0030-downloads-give-way-to-reading.md)), in the refresh transaction. This holds for every refresh: a scheduled or requested run, refreshing one title, and the update when a title is opened from its source. A chapter it adds is asked for only when it is unread as choosing the next unread chapters sees it, that is, not completed in its current generation and without an active read claim from a backup, and when it is neither downloaded nor requested already. A chapter that has a request keeps it. A title that is removed or not added asks for nothing, and a hidden title only when every hidden category it is in is included. Leaving a title out of runs does not stop its rule when it is refreshed on its own. Only a title in the library takes this choice. It sits beside `only_unmetered`, and setting one never changes the other.
 
 ### Removing and deleting
 

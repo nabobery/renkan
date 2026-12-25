@@ -473,7 +473,7 @@ internal class SqlRemoteLibraryWriter(
         beginUpdate(edition(editionId) ?: stale("The edition has no source."))
     }
 
-    override fun refreshEdition(ticket: EditionRefreshTicket, listing: RemoteEditionListing, at: Instant) = guard.run {
+    override fun refreshEdition(ticket: EditionRefreshTicket, listing: RemoteEditionListing, at: Instant): RefreshedEdition = guard.run {
         val edition = listing.snapshot()
         requireCurrent(ticket.source)
         val stored = remoteEdition(ticket.editionId) ?: stale("The edition has no source.")
@@ -483,7 +483,7 @@ internal class SqlRemoteLibraryWriter(
             ticket.editionId.value, ticket.source.sourceId.value, ticket.request,
         ) {}
         if (current.isEmpty()) stale("The edition was refreshed again or removed meanwhile.")
-        store(ticket.editionId, edition, at)
+        RefreshedEdition(store(ticket.editionId, edition, at))
     }
 
     override fun storePages(ticket: SourceTicket, chapterId: ChapterId, replacing: ManifestRevisionId?, pageCount: Int): ManifestRevision = guard.run {
@@ -535,8 +535,11 @@ internal class SqlRemoteLibraryWriter(
             ManifestRevisionId(it.getText(0)) to it.getLong(1).toInt()
         }.singleOrNull()
 
-    /** Stores what [listing] says about [editionId], keeping every identity, and ends its earlier refreshes. */
-    private fun store(editionId: EditionId, listing: RemoteEditionListing, at: Instant) {
+    /**
+     * Stores what [listing] says about [editionId], keeping every identity, and ends its earlier refreshes. Returns
+     * the chapters it listed for the first time.
+     */
+    private fun store(editionId: EditionId, listing: RemoteEditionListing, at: Instant): List<ChapterId> {
         val imported = hasImportedOrigin(editionId)
         // A title from a backup keeps the name the file gave it, and so does the series it belongs to.
         if (!seriesCameFromABackup(editionId)) {
@@ -544,16 +547,18 @@ internal class SqlRemoteLibraryWriter(
         }
         if (!imported) execute("UPDATE edition SET name = ? WHERE id = ?", listing.editionName, editionId.value)
         execute("UPDATE remote_edition SET request = request + 1, refreshed_at = ? WHERE edition_id = ?", at.toEpochMilliseconds(), editionId.value)
-        storeChapters(editionId, listing)
+        return storeChapters(editionId, listing)
     }
 
-    internal fun storeChapters(editionId: EditionId, listing: RemoteEditionListing) {
+    /** Stores the chapters [listing] has and returns those listed for the first time, in its order. */
+    internal fun storeChapters(editionId: EditionId, listing: RemoteEditionListing): List<ChapterId> {
         val known = remoteChapters(editionId).associate { it.key to it.chapterId }
         val fromBackup = importedChapterKeys(editionId)
         // A key another chapter of this edition already holds is a contradiction, not a rename of one chapter.
         fromBackup.forEach { (key, chapterId) -> if (known[key] != null && known[key] != chapterId) throw LinkedChapterKeyException() }
         // Positions are unique among listed chapters, so all leave the order before any takes a new place.
         execute("UPDATE remote_chapter SET listed = 0 WHERE edition_id = ?", editionId.value)
+        val added = mutableListOf<ChapterId>()
         listing.chapters.forEachIndexed { position, chapter ->
             val listed = known[chapter.key]
             val reused = listed ?: fromBackup[chapter.key]
@@ -573,7 +578,7 @@ internal class SqlRemoteLibraryWriter(
                         "INSERT INTO remote_chapter (chapter_id, edition_id, chapter_key, name, position, listed) VALUES (?, ?, ?, ?, ?, 1)",
                         reused.value, editionId.value, chapter.key, chapter.name, position,
                     )
-                    reused
+                    reused.also(added::add)
                 }
                 else -> {
                     val created = ChapterId(newId())
@@ -582,13 +587,14 @@ internal class SqlRemoteLibraryWriter(
                         "INSERT INTO remote_chapter (chapter_id, edition_id, chapter_key, name, position, listed) VALUES (?, ?, ?, ?, ?, 1)",
                         created.value, editionId.value, chapter.key, chapter.name, position,
                     )
-                    created
+                    created.also(added::add)
                 }
             }
             chapter.groups.forEachIndexed { index, group ->
                 execute("INSERT INTO remote_chapter_group (chapter_id, position, name) VALUES (?, ?, ?)", chapterId.value, index, group)
             }
         }
+        return added
     }
 
     /**
