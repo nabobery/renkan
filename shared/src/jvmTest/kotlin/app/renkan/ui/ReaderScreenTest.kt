@@ -259,8 +259,8 @@ class ReaderScreenTest {
             onNodeWithText("Asking for the damaged pages…").assertIsDisplayed()
             onNodeWithText("Download again").assertIsNotEnabled()
             pending = false
-            outcome = "The damaged pages will be downloaded again. Retry once they are."
-            onNodeWithText("The damaged pages will be downloaded again. Retry once they are.").assertIsDisplayed()
+            outcome = "The damaged pages are queued to download again."
+            onNodeWithText("The damaged pages are queued to download again.").assertIsDisplayed()
             onAllNodesWithText("Asking for the damaged pages…").assertCountEquals(0)
         }
         assertEquals(listOf("download again"), calls)

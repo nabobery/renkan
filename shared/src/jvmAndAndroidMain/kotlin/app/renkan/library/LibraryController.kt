@@ -1922,9 +1922,8 @@ class LibraryController internal constructor(
     }
 
     private companion object {
-        const val DOWNLOADING_AGAIN = "The damaged pages will be downloaded again. Retry once they are."
-        const val DOWNLOAD_AWAITS_ACCOUNT =
-            "The damaged pages were set to download again, but their source now uses another account, so the download waits. Renkan can't go on with another account yet."
+        const val DOWNLOADING_AGAIN = "The damaged pages are queued to download again."
+        const val DOWNLOAD_AWAITS_ACCOUNT = "The source now uses a different account. This download waits for you to confirm it, which Renkan can't do yet."
         const val DOWNLOAD_NOT_IN_LIBRARY = "Add the title to your library to download it again."
         const val DOWNLOAD_NOT_CHECKED = "This device couldn't read the download to find its damaged pages. Nothing was deleted. Try again."
         const val DOWNLOAD_NOT_ASKED = "The download couldn't be asked for. Try again."

@@ -363,7 +363,7 @@ class OfflineReadingTest {
             release.countDown()
         }
         val ended = state { it.downloadAgain?.pending == false }.downloadAgain!!
-        assertEquals("The damaged pages will be downloaded again. Retry once they are.", ended.outcome)
+        assertEquals("The damaged pages are queued to download again.", ended.outcome)
         assertEquals(listOf(0, 2), kept(chapter))
         assertEquals(DownloadStatus.Queued(), request(chapter)!!.status)
         assertEquals(ChapterDownloadResult.Complete, download(chapter))
