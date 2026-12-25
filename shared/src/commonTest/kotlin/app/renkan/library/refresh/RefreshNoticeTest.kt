@@ -136,6 +136,7 @@ class RefreshNoticeTest {
         assertEquals(RefreshNotice("Library refreshed", "2 new chapters in 1 title"), shown)
 
         assertNull(notice(RefreshResult(hidden, Refreshed, 7), RefreshResult(alsoHidden, SourceFailed), hidden = setOf(hidden, alsoHidden)))
+        assertNull(notice(RefreshResult(hidden, Refreshed, 7), result(Skipped), result(SourceTurnedOff), hidden = setOf(hidden)))
 
         assertEquals(
             RefreshNotice("Library not fully refreshed", "1 title could not be refreshed"),
@@ -145,7 +146,7 @@ class RefreshNoticeTest {
 
     @Test
     fun noticesNameNoTitleOrSource() {
-        // This line stops compiling if the function starts taking anything that can carry a name.
+        // This line stops compiling if the function's parameter types change.
         val word: (List<RefreshResult>, Set<EditionId>) -> RefreshNotice? = ::refreshNotice
 
         val marker = "Moonlit Garden"
