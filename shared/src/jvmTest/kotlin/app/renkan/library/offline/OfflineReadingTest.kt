@@ -14,6 +14,7 @@ import app.renkan.library.storage.DownloadFailure
 import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.DownloadOutcome
 import app.renkan.library.storage.DownloadRequest
+import app.renkan.library.storage.DownloadRequestStaleException
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
@@ -50,7 +51,9 @@ import kotlin.io.path.readBytes
 import kotlin.io.path.writeBytes
 import kotlin.test.Test
 import kotlin.test.assertContains
+import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -264,6 +267,26 @@ class OfflineReadingTest {
 
         reader.retry()
         assertShows(2, reader.drawn())
+    }
+
+    @Test
+    fun downloadAgainOfAnEditionOutsideTheLibraryDropsNothingAndSaysItIsNotInTheLibrary() = offlineTest {
+        val (edition, chapters) = chapters()
+        val chapter = chapters.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        val file = file(chapter, 1)
+        val damaged = file.readBytes().also { it[it.size / 2] = (it[it.size / 2] + 1).toByte() }
+        file.writeBytes(damaged)
+        db().write { it.removeEdition(edition, Instant.fromEpochSeconds(8)) }
+
+        assertFailsWith<DownloadRequestStaleException> { downloads.downloadAgain(chapter) }
+        library.downloadAgain(chapter)
+        state { it.notice == "Add the title to your library to download it again." }
+
+        assertEquals(listOf(0, 1, 2), kept(chapter), "A refused Download again forgot the damaged page.")
+        assertTrue(file.exists(), "A refused Download again deleted the damaged page's file.")
+        assertContentEquals(damaged, file.readBytes())
+        assertNull(request(chapter))
     }
 
     @Test

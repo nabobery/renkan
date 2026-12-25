@@ -6,6 +6,7 @@ import app.renkan.library.storage.DownloadFailure
 import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.DownloadPause
 import app.renkan.library.storage.DownloadRequest
+import app.renkan.library.storage.DownloadRequestStaleException
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.LibraryDatabase
@@ -30,11 +31,16 @@ class Downloads(
      * the person paused is resumed. Any other request stays as it is, so one that waits for the person to confirm another
      * account keeps waiting. Returns the request.
      *
-     * @throws app.renkan.library.storage.DownloadRequestStaleException when the chapter's edition is not in the library.
+     * @throws DownloadRequestStaleException when the chapter's edition is not in the library. Nothing is forgotten then.
      */
     suspend fun downloadAgain(chapterId: ChapterId): DownloadRequest {
         val db = database()
-        val copy = db.read { reader -> reader.manifestRevisions(chapterId).lastOrNull()?.let { reader.offline.copyOf(chapterId, it.id) } }
+        val copy = db.read { reader ->
+            val edition = reader.chapterEdition(chapterId)?.let(reader::edition) ?: throw DownloadRequestStaleException("The library has no such chapter.")
+            // The queue takes only chapters of editions in the library, so a request it would refuse drops no pages first.
+            if (edition.removedAt != null || !edition.added) throw DownloadRequestStaleException("The chapter's title is not in the library.")
+            reader.manifestRevisions(chapterId).lastOrNull()?.let { reader.offline.copyOf(chapterId, it.id) }
+        }
         if (copy != null && copy.state != OfflineCopyState.Releasing) {
             try {
                 store()?.dropDamaged(copy.id)
