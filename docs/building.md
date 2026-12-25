@@ -110,6 +110,35 @@ It allows each further site the source asks for, and logs every step it reached 
 
 Run each task once with network access to cache its dependencies. Then repeat the same tasks with `--offline`.
 
+## Helper scripts
+
+`tools/gradle.sh` runs the Gradle wrapper with a JDK 21, offline unless you pass `--online`, with two workers and a plain console. It writes the whole output to a log in `build/gradle-logs/`, prints the failing tasks, compiler errors, test counts and the result, and returns Gradle's own exit status. Arguments reach Gradle unchanged.
+
+```sh
+tools/gradle.sh :shared:jvmTest --tests 'app.renkan.reader.ReaderSessionTest'
+tools/gradle.sh --online -- :androidApp:assembleDebug
+```
+
+To set up your own shell the same way, source `tools/device/env.sh`. It sets `JAVA_HOME` to a JDK 21 that is not from Homebrew, keeping the one you have if it already is, and sets `ANDROID_HOME` with `platform-tools` and `emulator` first on `PATH` when it finds the SDK.
+
+### Driving an emulator
+
+```sh
+tools/device/emu.sh up                     # boot the first AVD headless, or reuse an attached emulator
+tools/device/emu.sh test --class app.renkan.reader.AndroidWebpTest
+tools/device/ui.py labels                  # visible text and descriptions, with their centres
+tools/device/ui.py tap 'Library'
+tools/device/ui.py wait-for 'Downloads' --fail-on 'error' --timeout 60
+tools/device/ui.py shot build/device/screen.png
+tools/device/emu.sh down                   # stop the emulator emu.sh started, and nothing else
+```
+
+Every wait ends. Booting stops as soon as the emulator process exits and gives up after ten minutes, and each adb call ends after `RENKAN_ADB_TIMEOUT` seconds, 30 by default. `emu.sh test` fails when Gradle or a test fails and when no test ran. `ui.py wait-for` exits 1 when a `--fail-on` label appears, 2 on timeout, 3 when the process given by `--watch-pid` has exited and 4 when the device goes away. `ui.py` uses `--serial`, then `ANDROID_SERIAL`, then the only attached device.
+
+When a machine-wide `agent-heavy` lock is on `PATH`, the scripts run Gradle, emulator boots and device test runs under it, so parallel builds on one machine take turns. Exit status 75 then means the lock stayed busy and nothing started. Without it, they run directly, and two `emu.sh test` runs at once in one checkout can count each other's results.
+
+The scripts' own tests use fake tools and need no device: `python3 -B -m unittest tools/device/test_device_tools.py`.
+
 ## Local files
 
 Android and desktop support **Add CBZ file** and **Add folder**. The iPhone and iPad app still shows an empty library.
