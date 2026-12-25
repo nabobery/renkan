@@ -152,7 +152,8 @@ class RefreshJobDeviceTest {
             val network = MutableStateFlow(NetworkKind.Unmetered)
             val batteryLow = MutableStateFlow(false)
             val notices = Notices()
-            val runner = RecordingRunner(LibraryRefresh({ db }, gateway, network, batteryLow, scope).asRunner())
+            val refresh = LibraryRefresh({ db }, gateway, network, batteryLow, scope)
+            val runner = RecordingRunner(refresh.asRunner())
             val jobs = RefreshJobs({ db }, RefreshJob({ db }, runner, notices, network, batteryLow), RefreshJobScheduler(context)) { sessions.endIdle() }
             application.refreshJobs = jobs
 
@@ -173,9 +174,11 @@ class RefreshJobDeviceTest {
 
             suspend fun state(): String {
                 val (finished, unfinished) = db.read { it.refresh.latestFinishedRun() to it.refresh.unfinishedRun() }
+                val recorded = unfinished?.let { run -> db.read { it.refresh.results(run.id) }.map { it.outcome } }
                 val reasons = if (Build.VERSION.SDK_INT >= 36) scheduler.getPendingJobReasons(ONCE).joinToString() else "unknown before API 36"
-                return "${jobs.describe()}; runner: ${runner.calls}; " +
-                    "latest finished run: $finished; unfinished run: $unfinished; " +
+                return "Service starts: ${RefreshJobService.startCalls.get()}, without jobs: ${RefreshJobService.startsWithoutJobs.get()}; " +
+                    "${jobs.describe()}; runner: ${runner.calls}; active: ${refresh.active.value}; " +
+                    "latest finished run: $finished; unfinished run: $unfinished, results so far: $recorded; " +
                     "pending: ${scheduler.getPendingJob(ONCE)}; pending reasons: $reasons; notices: ${notices.posted.size}"
             }
 

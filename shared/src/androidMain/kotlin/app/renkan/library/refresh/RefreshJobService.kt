@@ -4,6 +4,7 @@ import android.app.job.JobParameters
 import android.app.job.JobService
 import android.util.Log
 import app.renkan.library.storage.LibraryDatabase
+import java.util.concurrent.atomic.AtomicInteger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -128,8 +129,12 @@ class RefreshJobService : JobService() {
     private var starts: RefreshJobStarts<Int>? = null
 
     override fun onStartJob(params: JobParameters): Boolean {
+        startCalls.incrementAndGet()
         val starts = starts ?: (application as? HasRefreshJobs)?.refreshJobs?.let { jobs -> RefreshJobStarts<Int>(scope) { retry -> jobs.run(retry) } }?.also { starts = it }
-        starts ?: return false
+        if (starts == null) {
+            startsWithoutJobs.incrementAndGet()
+            return false
+        }
         starts.start(params.jobId) { again -> jobFinished(params, again) }
         return true
     }
@@ -139,5 +144,11 @@ class RefreshJobService : JobService() {
     override fun onDestroy() {
         scope.cancel()
         super.onDestroy()
+    }
+
+    internal companion object {
+        /** How often Android started the job in this process, and how often the application held nothing to run then. */
+        val startCalls = AtomicInteger()
+        val startsWithoutJobs = AtomicInteger()
     }
 }
