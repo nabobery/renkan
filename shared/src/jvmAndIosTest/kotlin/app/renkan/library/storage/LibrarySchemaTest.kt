@@ -17,16 +17,16 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(19, connection.long("PRAGMA user_version"))
+            assertEquals(20, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf(
                     "catalog_choice", "catalog_package", "catalog_source", "catalog_source_mirror", "category", "chapter", "chapter_bookmark",
-                    "chapter_completion", "disconnected_imported_chapter", "disconnected_imported_edition", "disconnected_imported_edition_category",
+                    "chapter_completion", "device_setting", "disconnected_imported_chapter", "disconnected_imported_edition", "disconnected_imported_edition_category",
                     "disconnected_imported_edition_text", "disconnected_imported_saved_search", "disconnected_imported_source",
                     "disconnected_remote_chapter", "disconnected_remote_chapter_group", "disconnected_remote_edition", "disconnected_saved_search",
                     "disconnected_saved_search_filter", "disconnected_saved_search_filter_step", "disconnected_series",
-                    "download_request", "edition", "edition_category", "extension_probe", "extension_version", "import_collection", "import_commit", "import_receipt",
+                    "download_request", "download_rule", "edition", "edition_category", "extension_probe", "extension_version", "import_collection", "import_commit", "import_receipt",
                     "import_receipt_count", "import_receipt_group", "imported_category", "imported_chapter", "imported_edition", "imported_edition_category",
                     "imported_edition_text", "imported_saved_search", "imported_source", "local_file_binding",
                     "manifest_revision", "offline_copy", "offline_page", "page", "reading_history", "reading_progress", "reconnected_edition", "recovery_receipt", "remote_chapter", "remote_chapter_group", "remote_edition", "repository_approved_origin",
@@ -697,16 +697,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 20")
+        rawExecute(path, "PRAGMA user_version = 21")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 20. This build supports version 19.", failure.message)
+        assertEquals("The library uses schema version 21. This build supports version 20.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(20, connection.long("PRAGMA user_version"))
+            assertEquals(21, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 19")
+        rawExecute(path, "PRAGMA user_version = 20")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 
@@ -863,6 +863,52 @@ class LibrarySchemaTest {
             assertEquals(listOf(id(0), id(1), id(2)), connection.texts("SELECT id FROM download_request ORDER BY position, sequence LIMIT 3"))
             connection.execSQL("DELETE FROM download_request WHERE id = '${id(2)}'")
             connection.execSQL("DELETE FROM chapter WHERE id = 'c2'")
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun schemaRejectsDeviceSettingsAndDownloadRulesThatBreakTheirRules() = libraryTest { path ->
+        withLibrary(path) {}
+        val valid = listOf(
+            "INSERT INTO series (id, title) VALUES ('s', 'Series')",
+            "INSERT INTO edition (id, series_id) VALUES ('e', 's'), ('f', 's'), ('g', 's')",
+            "INSERT INTO device_setting VALUES ('unmetered_only', 'false')",
+            "INSERT INTO device_setting VALUES ('a key a later build adds', '')",
+            "INSERT INTO download_rule VALUES ('e', 1)",
+            "INSERT INTO download_rule VALUES ('f', 0)",
+        )
+        val invalid = mapOf(
+            "empty key" to "INSERT INTO device_setting VALUES ('', 'true')",
+            "key with NUL" to "INSERT INTO device_setting VALUES ('unmetered' || char(0), 'true')",
+            "missing key" to "INSERT INTO device_setting VALUES (NULL, 'true')",
+            "key taken" to "INSERT INTO device_setting VALUES ('unmetered_only', 'true')",
+            "blob as key" to "INSERT INTO device_setting VALUES (x'6b', 'true')",
+            "missing value" to "INSERT INTO device_setting VALUES ('downloads_paused', NULL)",
+            "value with NUL" to "INSERT INTO device_setting VALUES ('downloads_paused', 'true' || char(0))",
+            "blob as value" to "INSERT INTO device_setting VALUES ('downloads_paused', x'74')",
+            "missing edition" to "INSERT INTO download_rule VALUES ('missing', 1)",
+            "no edition" to "INSERT INTO download_rule VALUES (NULL, 1)",
+            "second rule for one edition" to "INSERT INTO download_rule VALUES ('e', 0)",
+            "rule other than 0 or 1" to "INSERT INTO download_rule VALUES ('g', 2)",
+            "missing rule" to "INSERT INTO download_rule VALUES ('g', NULL)",
+            "text as rule" to "INSERT INTO download_rule VALUES ('g', 'yes')",
+            "edition deleted under its rule" to "DELETE FROM edition WHERE id = 'e'",
+        )
+        withRawConnection(path) { connection ->
+            connection.execSQL("PRAGMA foreign_keys = ON")
+            valid.forEach(connection::execSQL)
+            for ((case, sql) in invalid) {
+                val failure = assertFailsWith<SQLiteException>(case) { connection.execSQL(sql) }
+                assertTrue("constraint failed" in failure.message.orEmpty() || "cannot store" in failure.message.orEmpty(), "$case: ${failure.message}")
+            }
+            assertEquals(listOf("a key a later build adds|", "unmetered_only|false"), connection.rows("SELECT key, value FROM device_setting ORDER BY key"))
+            assertEquals(listOf("e|1", "f|0"), connection.rows("SELECT edition_id, only_unmetered FROM download_rule ORDER BY edition_id"))
+            connection.execSQL("UPDATE edition SET removed_at = 5 WHERE id = 'e'")
+            assertEquals(listOf("e|1"), connection.rows("SELECT edition_id, only_unmetered FROM download_rule WHERE edition_id = 'e'"))
+            connection.execSQL("DELETE FROM edition WHERE id = 'g'")
+            connection.execSQL("DELETE FROM download_rule WHERE edition_id = 'f'")
+            connection.execSQL("DELETE FROM edition WHERE id = 'f'")
         }
         assertEquals(emptyList(), integrityProblems(path))
     }

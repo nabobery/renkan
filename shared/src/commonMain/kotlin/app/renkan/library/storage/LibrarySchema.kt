@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 19
+    const val VERSION = 20
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -861,6 +861,22 @@ internal object LibrarySchema {
             ) STRICT
             """,
             "CREATE INDEX download_request_order ON download_request (position, sequence)",
+        ),
+        // Settings of this device, and titles that download on unmetered networks only. The writer checks the
+        // keys, so later settings need no new table. Neither table is backed up. See ADR 0031.
+        listOf(
+            """
+            CREATE TABLE device_setting (
+                key TEXT NOT NULL PRIMARY KEY CHECK (key <> '' AND instr(key, char(0)) = 0),
+                value TEXT NOT NULL CHECK (instr(value, char(0)) = 0)
+            ) STRICT
+            """,
+            """
+            CREATE TABLE download_rule (
+                edition_id TEXT NOT NULL PRIMARY KEY REFERENCES edition (id),
+                only_unmetered INTEGER NOT NULL CHECK (only_unmetered IN (0, 1))
+            ) STRICT
+            """,
         ),
     )
 
