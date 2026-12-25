@@ -649,4 +649,26 @@ class LibraryRefreshTest {
         assertEquals(listOf(RefreshResult(edition, RefreshOutcome.Skipped)), results(end.run))
         assertEquals(emptyList(), db.read { it.downloads.requests() })
     }
+    @Test
+    fun aSourceThatFailsToStartIsStartedOnceForAllItsTitles() {
+        for (problem in listOf(SourceProblem.TimedOut, SourceProblem.Failed)) refreshTest {
+            val source = source(0)
+            val titles = order(listOf(title(source, "/a"), title(source, "/b")))
+            // Ends the source that added the titles, so the refresh has to start it.
+            gateway.changeSecret(source, "key-again")
+            val starts = AtomicInteger()
+            runner.starting = {
+                starts.incrementAndGet()
+                throw SourceFailure(problem)
+            }
+            listen()
+
+            val end = assertIs<RefreshEnd.Finished>(refresh.refresh(RefreshTrigger.Manual))
+
+            assertEquals(1, starts.get(), "$problem")
+            assertEquals(emptyList(), asked)
+            assertEquals(titles.map { RefreshResult(it, RefreshOutcome.SourceFailed) }, results(end.run), "$problem")
+        }
+    }
+
 }

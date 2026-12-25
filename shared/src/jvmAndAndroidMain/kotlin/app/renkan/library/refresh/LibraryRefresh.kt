@@ -296,7 +296,8 @@ class LibraryRefresh(
 
     /**
      * Whether [outcome] of a title says [instance] itself can't be asked for any title. A source that is unavailable
-     * can't be when it [notStarted] or the library can't use it any more, and otherwise only for that title.
+     * can't be when it [notStarted] or the library can't use it any more, and one that failed only when it
+     * [notStarted]. Otherwise the outcome is that title's.
      */
     private suspend fun LibraryDatabase.isOfTheSource(instance: SourceInstanceId, outcome: RefreshOutcome, notStarted: Boolean): Boolean = when (outcome) {
         RefreshOutcome.SignInNeeded, RefreshOutcome.SiteNotApproved, RefreshOutcome.RuntimeUnsupported -> true
@@ -308,7 +309,8 @@ class LibraryRefresh(
                 true
             }
         }
-        RefreshOutcome.Refreshed, RefreshOutcome.SourceFailed, RefreshOutcome.ListingRefused, RefreshOutcome.Skipped -> false
+        RefreshOutcome.SourceFailed -> notStarted
+        RefreshOutcome.Refreshed, RefreshOutcome.ListingRefused, RefreshOutcome.Skipped -> false
     }
 
     /** Whether a run refreshes [edition] now. */
