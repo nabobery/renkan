@@ -17,6 +17,8 @@ import app.renkan.library.storage.OfflineCopyState
 import app.renkan.source.ChapterNotListedException
 import app.renkan.source.TitleNotInLibraryException
 import kotlin.time.Clock
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlin.time.Instant
 
 /**
@@ -29,29 +31,55 @@ class Downloads(
     private val remote: RemoteChapters?,
     private val clock: () -> Instant = Clock.System::now,
 ) {
+    /** Held while a title leaves the library, and by [downloadAgain] from its last check of the title until it asked for it. */
+    private val membership = Mutex()
+
+    /** Runs [removal], which may take titles out of the library, while no [downloadAgain] is deleting pages or asking for them. */
+    suspend fun <T> removingTitles(removal: suspend () -> T): T = membership.withLock { removal() }
+
     /**
      * Forgets the pages of [chapterId]'s download of its current pages whose files no longer hold what was kept, and asks
      * for the chapter again as the person, so only those are downloaded again. A request that failed is retried and one
      * the person paused is resumed. Any other request stays as it is, so one that waits for the person to confirm another
      * account keeps waiting. Returns the request.
      *
-     * @throws DownloadRequestStaleException when the chapter's edition is not in the library. Nothing is forgotten then.
+     * @throws DownloadRequestStaleException when the chapter's edition is not in the library. Nothing is forgotten then,
+     *   also when the title is removed while the pages are read back.
      */
     suspend fun downloadAgain(chapterId: ChapterId): DownloadRequest {
         val db = database()
-        val copy = db.read { reader ->
-            // The queue takes only chapters of editions in the library, so a request it would refuse drops no pages first.
-            if (!reader.titleInLibrary(chapterId)) throw DownloadRequestStaleException("The chapter's title is not in the library.")
-            reader.manifestRevisions(chapterId).lastOrNull()?.let { reader.offline.copyOf(chapterId, it.id) }
+        // The queue takes only chapters of editions in the library, so a request it would refuse drops no pages first.
+        suspend fun requireInLibrary() {
+            if (!db.read { it.titleInLibrary(chapterId) }) throw DownloadRequestStaleException("The chapter's title is not in the library.")
         }
-        if (copy != null && copy.state != OfflineCopyState.Releasing) {
-            try {
-                store()?.dropDamaged(copy.id)
-            } catch (_: OfflineCopyStaleException) {
-                // The download is being deleted, so the chapter is downloaded again from its first page.
+        requireInLibrary()
+        val copy = db.read { reader -> reader.manifestRevisions(chapterId).lastOrNull()?.let { reader.offline.copyOf(chapterId, it.id) } }
+        var held = false
+        // From the last check of the title until the request is written, the title stays in the library.
+        suspend fun holdTitle() {
+            if (!held) {
+                membership.lock()
+                held = true
+                requireInLibrary()
             }
         }
-        return db.write { writer ->
+        try {
+            if (copy != null && copy.state != OfflineCopyState.Releasing) {
+                try {
+                    store()?.dropDamaged(copy.id, beforeDeleting = { holdTitle() })
+                } catch (_: OfflineCopyStaleException) {
+                    // The download is being deleted, so the chapter is downloaded again from its first page.
+                }
+            }
+            holdTitle()
+            return enqueueAgain(db, chapterId)
+        } finally {
+            if (held) membership.unlock()
+        }
+    }
+
+    private suspend fun enqueueAgain(db: LibraryDatabase, chapterId: ChapterId): DownloadRequest =
+        db.write { writer ->
             val request = writer.downloads.enqueue(listOf(chapterId), DownloadOrigin.Person, clock()).single()
             when (request.status) {
                 is DownloadStatus.Failed -> writer.downloads.retry(request.id, DownloadState.Failed)
@@ -60,7 +88,6 @@ class Downloads(
             }
             writer.downloads.request(request.id)!!
         }
-    }
 
     /**
      * Points the download of [chapterId] that failed because its source lists other pages at the pages the library has

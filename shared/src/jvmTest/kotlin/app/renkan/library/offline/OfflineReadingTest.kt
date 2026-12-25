@@ -129,8 +129,10 @@ class OfflineReadingTest {
             { library.openDatabase() }, sessions, { ActivePackages { _, _ -> SourceFixture.code() } }, secrets,
         )
         val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
+        /** The store's file operations, which a test can hold up. */
+        val files = FaultyFiles().apply { free = Long.MAX_VALUE }
         private val stores = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
-            OfflineStore.open(root.resolve("offline"), library.openDatabase(), headroomBytes = 0)
+            OfflineStore.open(root.resolve("offline"), LibraryOfflineRows(library.openDatabase()), headroomBytes = 0, files)
         }
         val offline = OfflineChapters({ stores.await() })
         val downloads = Downloads({ library.openDatabase() }, { stores.await() }, gateway, clock = { Instant.fromEpochSeconds(9) })
@@ -375,6 +377,34 @@ class OfflineReadingTest {
 
         assertEquals(listOf(0, 1, 2), kept(chapter), "A refused Download again forgot the damaged page.")
         assertTrue(file.exists(), "A refused Download again deleted the damaged page's file.")
+        assertContentEquals(damaged, file.readBytes())
+        assertNull(request(chapter))
+    }
+
+    @Test
+    fun downloadAgainOfATitleRemovedWhileItsPagesAreReadBackDeletesAndForgetsNothing() = offlineTest {
+        val (edition, chapters) = chapters()
+        val chapter = chapters.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        val file = file(chapter, 1)
+        val damaged = file.readBytes().also { it[it.size / 2] = (it[it.size / 2] + 1).toByte() }
+        file.writeBytes(damaged)
+        val first = file(chapter, 0)
+        val reading = CompletableDeferred<Unit>()
+        val removed = CountDownLatch(1)
+        files.opening = { path -> if (path == first && reading.complete(Unit)) removed.await() }
+
+        val asking = scope.async { runCatching { downloads.downloadAgain(chapter) } }
+        try {
+            reading.await()
+            library.removeEdition(edition)
+            withTimeout(20_000) { while (db().read { it.edition(edition)!!.removedAt } == null) delay(5) }
+        } finally {
+            removed.countDown()
+        }
+
+        assertIs<DownloadRequestStaleException>(asking.await().exceptionOrNull())
+        assertEquals(listOf(0, 1, 2), kept(chapter), "A refused Download again forgot the damaged page.")
         assertContentEquals(damaged, file.readBytes())
         assertNull(request(chapter))
     }

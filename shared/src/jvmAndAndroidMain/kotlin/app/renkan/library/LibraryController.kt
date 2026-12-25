@@ -670,7 +670,7 @@ class LibraryController internal constructor(
         val edition = state.value.editions.firstOrNull { it.id == editionId } ?: return
         val title = if (edition.importedFrom == null) edition.label() else "Imported title"
         editAlone(refusal = "“$title” wasn't removed because another action was running. Try again.") { db ->
-            db.write { it.removeEdition(editionId, Clock.System.now()) }
+            removingTitles { db.write { it.removeEdition(editionId, Clock.System.now()) } }
             val kept = if (edition.importedFrom != null) {
                 "Renkan keeps the imported chapters and reading data so you can restore them."
             } else if (edition.fromSource) {
@@ -1002,6 +1002,9 @@ class LibraryController internal constructor(
         }
         publishSession()
     }
+
+    /** Runs [removal] while no Download again deletes pages of a title it checked is in the library, or asks for it. */
+    private suspend fun <T> removingTitles(removal: suspend () -> T): T = downloads.let { if (it != null) it.removingTitles(removal) else removal() }
 
     override fun downloadAgain(chapterId: ChapterId) {
         val downloads = downloads ?: return

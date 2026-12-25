@@ -144,16 +144,18 @@ class OfflineStore private constructor(
      * returns them. Each file is read whole against its size and digest, and pages that read back intact stay. A damaged
      * page's file is deleted before its row: while the row is there nothing downloads the page, and a crash between the
      * two loses only the row at the next start.
-     * One repair runs at a time, and a download that kept a page before it was forgotten keeps it again.
+     * One repair runs at a time, and a download that kept a page before it was forgotten keeps it again. [beforeDeleting]
+     * runs once damaged pages were found and before anything is deleted, and when it throws, nothing is deleted or forgotten.
      *
      * @throws OfflineCopyStaleException when the copy is being deleted.
      * @throws OfflineStorageException when the copy's folder became a link. Nothing is deleted or forgotten then.
      * @throws StoredPageUnreadableException when the device failed to read a page, so what is damaged can't be told.
      *   Nothing is deleted or forgotten then.
      */
-    suspend fun dropDamaged(copy: OfflineCopyId): List<PageId> = repairs.withLock { lease(copy).use { lease -> repair(lease) } }
+    suspend fun dropDamaged(copy: OfflineCopyId, beforeDeleting: suspend () -> Unit = {}): List<PageId> =
+        repairs.withLock { lease(copy).use { lease -> repair(lease, beforeDeleting) } }
 
-    private suspend fun repair(lease: OfflineLease): List<PageId> {
+    private suspend fun repair(lease: OfflineLease, beforeDeleting: suspend () -> Unit): List<PageId> {
         val copy = lease.copy
         val stored = pages(lease) ?: return emptyList()
         val folder = root.resolve(copy.value)
@@ -161,6 +163,7 @@ class OfflineStore private constructor(
             stored.pages.filterNot { page -> readsBack(stored, page.pageId) }
         }
         if (damaged.isEmpty()) return emptyList()
+        beforeDeleting()
         return withContext(Dispatchers.IO) {
             if (files.attributes(folder)?.isSymbolicLink == true) {
                 throw OfflineStorageException(OfflineStorageFailure.Unavailable, "The download's folder is a link.")
