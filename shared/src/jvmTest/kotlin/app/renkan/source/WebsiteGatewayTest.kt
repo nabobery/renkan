@@ -550,7 +550,26 @@ class WebsiteGatewayTest {
 
         gateway.titles(source, SourceQuery.Popular, 1)
         assertNull(access.session.header(site))
-        assertEquals(emptyMap(), secrets.kept.toMap())
+        assertEquals(mapOf(source to SiteSessions.UNCONFIRMED_SIGN_OUT), secrets.kept.toMap(), "its downloads still wait to be held")
+        assertFalse(gateway.isSignedIn(source))
+    }
+
+    @Test
+    fun aSignOutThatCanStoreNeitherTheHoldNorThatItWaitsChangesNothing() = websiteTest {
+        val source = source()
+        gateway.signIn(source, connection(source), cookies("one"))
+        val accounts = gateway.accountsChanged.value
+
+        database = { throw IOException("full") }
+        secrets.keeping = { throw IOException("full") }
+        assertFailsWith<IOException> { gateway.signOut(source) }
+        database = { db }
+        secrets.keeping = {}
+
+        assertEquals(accounts, gateway.accountsChanged.value)
+        assertTrue(gateway.isSignedIn(source))
+        gateway.titles(source, SourceQuery.Popular, 1)
+        assertEquals("session=one", access.session.header(site))
     }
 
     @Test

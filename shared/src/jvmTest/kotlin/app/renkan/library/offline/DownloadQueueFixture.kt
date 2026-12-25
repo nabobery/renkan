@@ -63,7 +63,7 @@ import kotlinx.coroutines.withTimeout
  * pages. The queue's clock moves only when it waits, by what it waits for, and waits between the tries of a page are
  * recorded instead of waited.
  */
-internal class QueueFixture(val db: LibraryDatabase, val path: String, val root: Path) {
+internal class QueueFixture(val db: LibraryDatabase, val path: String, val root: Path, val secrets: FakeSecrets = FakeSecrets()) {
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     val title = ListedTitle("/series/1", "Seed")
     val site = SiteOrigin.of("https://manga.example")!!
@@ -96,7 +96,6 @@ internal class QueueFixture(val db: LibraryDatabase, val path: String, val root:
     }
 
     val runner = FakeRunner { server }
-    val secrets = FakeSecrets()
     val sessions = SourceSessions(runner, scope, idle = 500.milliseconds)
     val gateway = SourceGateway({ db }, sessions, { ActivePackages { _, _ -> SourceFixture.code() } }, secrets)
     val files = FaultyFiles()
@@ -219,10 +218,10 @@ internal fun queueTest(body: suspend QueueFixture.() -> Unit) = libraryTest { pa
     withLibrary(path) { db -> queueFixture(db, path) { body() } }
 }
 
-/** Runs [body] with a fixture for [db] at [path], as after a start of the app. */
-internal suspend fun <T> queueFixture(db: LibraryDatabase, path: String, body: suspend QueueFixture.() -> T): T {
+/** Runs [body] with a fixture for [db] at [path] and the device's [secrets], as after a start of the app. */
+internal suspend fun <T> queueFixture(db: LibraryDatabase, path: String, secrets: FakeSecrets = FakeSecrets(), body: suspend QueueFixture.() -> T): T {
     val root = Path.of(path).resolveSibling("offline")
-    val fixture = QueueFixture(db, path, root)
+    val fixture = QueueFixture(db, path, root, secrets)
     try {
         val rows = LibraryOfflineRows(db)
         val marking = object : OfflineRows by rows {

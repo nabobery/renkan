@@ -6,17 +6,23 @@ import app.renkan.library.storage.DownloadPause
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
+import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
 import app.renkan.source.DownloadOpening
 import app.renkan.source.DownloadSource
+import app.renkan.source.FakeSecrets
+import app.renkan.source.SiteCookies
+import app.renkan.source.SiteSessions
 import app.renkan.source.StreamingFakeSources
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
@@ -200,6 +206,61 @@ class DownloadAccountTest {
 
         untilDownloaded(chapter)
         assertEquals(listOf(0, 1, 2), kept(chapter))
+    }
+
+    /** Signs a website in, keeps the first page of its chapter, then signs out while the hold cannot be stored. */
+    private suspend fun QueueFixture.signedOutUnheld(): Pair<SourceInstanceId, ChapterId> {
+        val source = website()
+        signIn(source)
+        val (chapter) = chapters(source)
+        partial(chapter)
+        rawExecute(path, "CREATE TRIGGER refuse_mark BEFORE UPDATE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        assertFails { gateway.signOut(source) }
+        stop()
+        return source to chapter
+    }
+
+    @Test
+    fun aSignOutWhoseHoldCouldNotBeStoredKeepsNoPageAfterARestartUntilTheHoldIsStored() = libraryTest { path ->
+        val secrets = FakeSecrets()
+        val (source, chapter) = withLibrary(path) { db -> queueFixture(db, path, secrets) { signedOutUnheld() } }
+        withLibrary(path) { db ->
+            queueFixture(db, path, secrets) {
+                // The site serves its pages to anyone signed out as well.
+                assertFalse(gateway.isSignedIn(source))
+                start()
+                withTimeout(10.seconds) { queue.state.first { it.stopped == DownloadQueueStop.StatusNotSaved } }
+                assertEquals(listOf(0), kept(chapter), "nothing is kept signed out while the hold cannot be stored")
+                assertEquals(DownloadStatus.Queued(), status(chapter))
+
+                rawExecute(path, "DROP TRIGGER refuse_mark")
+                queue.shown()
+                untilStatus(chapter, held)
+                withTimeout(10.seconds) { queue.state.first { it.running == null && it.stopped == null } }
+                delay(QueueFixture.QUIET)
+                assertEquals(held, status(chapter))
+                assertEquals(listOf(0), kept(chapter))
+                assertNull(secrets.kept[source], "what waited to be held is forgotten once it is")
+            }
+        }
+    }
+
+    @Test
+    fun aSignInAfterARestartHoldsTheDownloadsOfASignOutWhoseHoldCouldNotBeStored() = libraryTest { path ->
+        val secrets = FakeSecrets()
+        val (source, chapter) = withLibrary(path) { db -> queueFixture(db, path, secrets) { signedOutUnheld() } }
+        withLibrary(path) { db ->
+            queueFixture(db, path, secrets) {
+                assertEquals(SiteSessions.UNCONFIRMED_SIGN_OUT, secrets.kept[source])
+                assertEquals(DownloadStatus.Queued(), status(chapter))
+                rawExecute(path, "DROP TRIGGER refuse_mark")
+
+                signIn(source)
+
+                assertEquals(held, status(chapter))
+                assertNotNull(SiteCookies.decode(secrets.kept[source]!!), "the sign-in's cookies took its place")
+            }
+        }
     }
 
     @Test

@@ -107,6 +107,9 @@ class SourceGateway(
     /** Sources signed out while their downloads could not be made to wait for the person. Guarded by [accounts]. */
     private val unmarked = HashSet<SourceInstanceId>()
 
+    /** Sources whose stored sign-out was read in this process, as [unmarked] says. Guarded by [accounts]. */
+    private val unmarkedRead = HashSet<SourceInstanceId>()
+
     /** How often each source got another account, or may have. Guarded by [accounts]. */
     private val accountChanges = HashMap<SourceInstanceId, Int>()
 
@@ -364,28 +367,37 @@ class SourceGateway(
      * when [change] fails, because part of it may have been stored. First, in its own write, every
      * download of the source that kept pages waits for the person to confirm the new account, so no
      * restart or later opening goes on as it unasked. Nothing changes when that write fails, unless
-     * [evenUnmarked]: then the change still happens and the failure is thrown after it.
+     * [unmarked] is given: then it stores that the downloads still wait to be held, in place of that
+     * write, and [change] runs as unmarked, and the failure is thrown after it. When [unmarked] fails,
+     * nothing changes either.
      */
     private suspend fun changingAccount(
         source: SourceInstanceId,
-        evenUnmarked: Boolean = false,
-        change: suspend () -> Unit,
+        unmarked: (suspend () -> Unit)? = null,
+        change: suspend (marked: Boolean) -> Unit,
     ) = accounts.withLock {
         val markFailure = try {
             database().write { it.downloads.awaitAccount(source) }
-            unmarked -= source
+            this.unmarked -= source
             null
         } catch (failure: CancellationException) {
             throw failure
         } catch (failure: Exception) {
-            if (!evenUnmarked) throw failure
-            unmarked += source
+            if (unmarked == null) throw failure
+            try {
+                unmarked()
+            } catch (storing: Throwable) {
+                storing.addSuppressed(failure)
+                throw storing
+            }
+            this.unmarked += source
+            unmarkedRead += source
             failure
         }
         accountChanges[source] = accountOf(source) + 1
         mutableAccounts.update { it + 1 }
         try {
-            change()
+            change(markFailure == null)
         } catch (failure: Throwable) {
             markFailure?.let(failure::addSuppressed)
             throw failure
@@ -480,10 +492,11 @@ class SourceGateway(
 
     /**
      * Forgets how the person signed in to [source] and ends what it does, also when the library cannot
-     * store that its downloads wait for the person; then that failure is thrown afterwards.
+     * store that its downloads wait for the person: then that is kept in place of the cookies until it
+     * can be, and the failure is thrown afterwards. Only when that cannot be kept either does nothing change.
      */
-    suspend fun signOut(source: SourceInstanceId) = changingAccount(source, evenUnmarked = true) {
-        siteSessions.signOut(source) { database().write { it.remote.endPermission(source) } }
+    suspend fun signOut(source: SourceInstanceId) = changingAccount(source, unmarked = { siteSessions.signOutUnconfirmed(source) }) { marked ->
+        siteSessions.signOut(source, unconfirmedKept = !marked) { database().write { it.remote.endPermission(source) } }
     }
 
     /**
@@ -619,6 +632,15 @@ class SourceGateway(
          * begin. A copy of another revision is refused like one being deleted.
          */
         suspend fun keep(copy: OfflineCopyId, page: PageToKeep, byteCount: Long, at: Instant): OfflineCopyState = accounts.withLock {
+            if (source !in unmarkedRead) {
+                val stored = try {
+                    siteSessions.isUnconfirmed(source)
+                } catch (failure: IOException) {
+                    throw DownloadsNotHeldException(failure)
+                }
+                if (stored) unmarked += source
+                unmarkedRead += source
+            }
             if (source in unmarked) {
                 try {
                     database().write { it.downloads.awaitAccount(source) }
@@ -628,6 +650,11 @@ class SourceGateway(
                     throw DownloadsNotHeldException(failure)
                 }
                 unmarked -= source
+                // A next process holds them again when this is not forgotten, which asks the person once more.
+                try {
+                    siteSessions.confirmed(source)
+                } catch (_: IOException) {
+                }
             }
             if (accountOf(source) != account) throw AccountChangedException()
             database().write { writer ->

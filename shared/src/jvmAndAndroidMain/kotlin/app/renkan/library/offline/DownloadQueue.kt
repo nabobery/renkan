@@ -21,12 +21,12 @@ import kotlin.time.Clock
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Instant
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
-import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
@@ -124,7 +124,8 @@ class DownloadQueue(
 
     @Volatile private var recheckStorage = false
 
-    private class Attempt(val request: DownloadRequest, val job: Deferred<ChapterDownloadResult>)
+    /** [ended] completes once the attempt is over and no longer shown as running. */
+    private class Attempt(val request: DownloadRequest, val job: Deferred<ChapterDownloadResult>, val ended: CompletableDeferred<Unit> = CompletableDeferred())
 
     /** An attempt that [admit] ended, with what to record of it, if anything. */
     private class AttemptEnded(val result: ChapterDownloadResult?) : Exception(null, null, false, false)
@@ -192,7 +193,10 @@ class DownloadQueue(
             attempt?.takeIf { ends(it.request) }
         }
         try {
-            running?.job?.cancelAndJoin()
+            if (running != null) {
+                running.job.cancel()
+                running.ended.await()
+            }
             return block()
         } finally {
             synchronized(lock) { holds-- }
@@ -311,8 +315,9 @@ class DownloadQueue(
             null
         }
         val job = async(start = CoroutineStart.LAZY) { downloader.download(request.chapterId) { revision -> admit(request, revision) } }
+        val current = Attempt(request, job)
         val cancelled = synchronized(lock) {
-            attempt = Attempt(request, job)
+            attempt = current
             holds > 0 || !visible.value
         }
         mutableState.update { it.copy(running = request.id, waitingForTurn = source.waitingForTurn.value) }
@@ -332,6 +337,7 @@ class DownloadQueue(
         } finally {
             synchronized(lock) { attempt = null }
             mutableState.update { it.copy(running = null, waitingForTurn = false) }
+            current.ended.complete(Unit)
         }
         if (result != null) record(request, group, result)
     }

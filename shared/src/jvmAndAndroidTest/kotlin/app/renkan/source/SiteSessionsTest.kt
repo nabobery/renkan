@@ -52,6 +52,42 @@ class SiteSessionsTest {
     }
 
     @Test
+    fun anUnconfirmedSignOutIsKeptInPlaceOfTheCookiesAndIsNoCookies() = runBlocking {
+        sessions.signIn(first, signedIn("one"))
+        sessions.signOutUnconfirmed(first)
+
+        assertEquals(SiteSessions.UNCONFIRMED_SIGN_OUT, secrets.kept[first])
+        assertNull(SiteCookies.decode(SiteSessions.UNCONFIRMED_SIGN_OUT), "nothing of it is ever sent")
+        assertNull(sessions.open(first).header(site))
+        assertFalse(sessions.isSignedIn(first))
+
+        // What a site sets while signed out is used, but does not replace what waits to be held.
+        val session = sessions.open(first)
+        session.changed(site, "session", "visitor")
+        sessions.save(session)
+        sessions.signOut(first, unconfirmedKept = true)
+        assertEquals(SiteSessions.UNCONFIRMED_SIGN_OUT, secrets.kept[first])
+
+        val restarted = SiteSessions(secrets)
+        assertTrue(restarted.isUnconfirmed(first))
+        assertNull(restarted.open(first).header(site))
+        assertFalse(restarted.isUnconfirmed(second))
+        restarted.confirmed(first)
+        assertNull(secrets.kept[first])
+        assertFalse(SiteSessions(secrets).isUnconfirmed(first))
+    }
+
+    @Test
+    fun signingInReplacesAnUnconfirmedSignOut() = runBlocking {
+        sessions.signOutUnconfirmed(first)
+        val restarted = SiteSessions(secrets)
+        restarted.signIn(first, signedIn("two"))
+
+        assertFalse(restarted.isUnconfirmed(first))
+        assertEquals("session=two", stored(first))
+    }
+
+    @Test
     fun renewalIsKeptForTheNextStart() = runBlocking {
         sessions.signIn(first, signedIn("one"))
         val session = sessions.open(first)

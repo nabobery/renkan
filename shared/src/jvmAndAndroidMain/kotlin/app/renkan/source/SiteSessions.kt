@@ -32,9 +32,17 @@ class SiteSession(cookies: SiteCookies) {
 
 /** Keeps the session of each source, on this device and encrypted as [secrets] does it. */
 class SiteSessions(private val secrets: SourceSecrets) {
+    internal companion object {
+        /** What is kept in place of the cookies of a source signed out by [signOutUnconfirmed]. It is no cookies. */
+        const val UNCONFIRMED_SIGN_OUT = "signed out, downloads not held"
+    }
+
     /** Held while reading or writing, so no renewal is written after its session ended. */
     private val gate = Mutex()
     private val current = HashMap<SourceInstanceId, SiteSession>()
+
+    /** Sources whose stored secret is [UNCONFIRMED_SIGN_OUT], as far as this process knows. */
+    private val unconfirmed = HashSet<SourceInstanceId>()
 
     /** The session of [id], which is empty when nobody signed in. */
     @Throws(IOException::class)
@@ -51,13 +59,44 @@ class SiteSessions(private val secrets: SourceSecrets) {
     suspend fun signIn(id: SourceInstanceId, cookies: SiteCookies, check: suspend () -> Unit = {}) = gate.withLock {
         check()
         secrets.write(id, cookies.encode())
+        unconfirmed -= id
         current[id] = SiteSession(cookies)
     }
 
-    /** Forgets the session of [id] and then ends its permission with [end]. */
+    /**
+     * Signs [id] out and keeps, in place of its cookies, that its downloads still wait to be held for the person, for
+     * when the library cannot store that now. What [id] keeps from its answers is not stored until it signs in again.
+     */
     @Throws(IOException::class)
-    suspend fun signOut(id: SourceInstanceId, end: suspend () -> Unit = {}) = gate.withLock {
-        secrets.delete(id)
+    suspend fun signOutUnconfirmed(id: SourceInstanceId) = gate.withLock {
+        secrets.write(id, UNCONFIRMED_SIGN_OUT)
+        unconfirmed += id
+        current[id] = SiteSession(SiteCookies.None)
+    }
+
+    /** Whether [id] was signed out by [signOutUnconfirmed] and its downloads are not held yet. */
+    @Throws(IOException::class)
+    suspend fun isUnconfirmed(id: SourceInstanceId): Boolean = gate.withLock {
+        id in unconfirmed || (secrets.read(id) == UNCONFIRMED_SIGN_OUT).also { if (it) unconfirmed += id }
+    }
+
+    /** Forgets that [id]'s downloads were to be held, once they are. */
+    @Throws(IOException::class)
+    suspend fun confirmed(id: SourceInstanceId) = gate.withLock {
+        if (id in unconfirmed || secrets.read(id) == UNCONFIRMED_SIGN_OUT) secrets.delete(id)
+        unconfirmed -= id
+    }
+
+    /**
+     * Forgets the session of [id] and then ends its permission with [end]. When [unconfirmedKept], what
+     * [signOutUnconfirmed] stored stays.
+     */
+    @Throws(IOException::class)
+    suspend fun signOut(id: SourceInstanceId, unconfirmedKept: Boolean = false, end: suspend () -> Unit = {}) = gate.withLock {
+        if (!unconfirmedKept) {
+            secrets.delete(id)
+            unconfirmed -= id
+        }
         current[id] = SiteSession(SiteCookies.None)
         end()
     }
@@ -67,7 +106,7 @@ class SiteSessions(private val secrets: SourceSecrets) {
     suspend fun save(session: SiteSession) = gate.withLock {
         val id = current.entries.firstOrNull { it.value === session }?.key ?: return@withLock
         val cookies = session.cookies
-        if (cookies == session.stored) return@withLock
+        if (cookies == session.stored || id in unconfirmed) return@withLock
         if (cookies.isEmpty) secrets.delete(id) else secrets.write(id, cookies.encode())
         session.stored = cookies
     }
