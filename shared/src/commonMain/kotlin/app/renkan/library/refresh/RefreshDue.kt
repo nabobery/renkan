@@ -37,10 +37,11 @@ enum class RefreshHold {
  * Decides whether a scheduled refresh may start at [now].
  *
  * [lastFinishedAt] is when the latest finished run of any trigger finished, or null when none has. The next run is
- * due one [interval] after it, so a changed interval counts from the same finish. A clock set back before it waits
- * at most one [interval] from [now]. With no finished run, a refresh is due now.
+ * due one [interval] after it, so a changed interval counts from the same finish. A clock set back by up to one
+ * [interval] before it still waits until then, so the wait is never longer than two intervals. A clock set back by
+ * more can't be trusted, and a refresh is due now. With no finished run, a refresh is due now.
  *
- * While the schedule is on, an unfinished run is [RefreshDue.Running] however long ago the last run finished.
+ * An unfinished run skips the check of the interval, and is [RefreshDue.Running] once no hold applies.
  * A due or unfinished run waits for the first [RefreshHold], in its order: with no network or an unknown one
  * whatever [unmeteredOnly] says, on a metered network while [unmeteredOnly], and while [batteryLow] if
  * [batteryNotLow]. A run not yet due reports [RefreshDue.NotYet] before any hold, so its caller knows when to ask
@@ -57,9 +58,9 @@ fun refreshDue(
     batteryNotLow: Boolean,
 ): RefreshDue {
     val every = interval.every ?: return RefreshDue.Off
-    if (!runUnfinished && lastFinishedAt != null) {
+    if (!runUnfinished && lastFinishedAt != null && now + every >= lastFinishedAt) {
         val dueAt = lastFinishedAt + every
-        if (now < dueAt) return RefreshDue.NotYet(minOf(dueAt, now + every))
+        if (now < dueAt) return RefreshDue.NotYet(dueAt)
     }
     val hold = when {
         network == NetworkKind.None -> RefreshHold.NoNetwork
