@@ -223,6 +223,7 @@ class RetentionPolicyTest {
     fun anOldRevisionDoesNotCountTowardTheLastCopies() {
         val copies = title(chapter(1), chapter(2), chapter(3), chapter(4, copies = listOf(old(14), copy(4))))
         assertEquals(listOf(id(1), id(2), id(3), id(14)), released(Retention.LastPerTitle(1), later, copies))
+        assertEquals(listOf(id(1), id(2), id(14)), released(Retention.LastPerTitle(2), later, copies))
     }
 
     @Test
