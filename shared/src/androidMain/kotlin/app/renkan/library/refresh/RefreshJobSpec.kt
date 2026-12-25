@@ -30,3 +30,32 @@ fun batteryLow(reportedLow: Boolean?, level: Int, scale: Int): Boolean {
 
 /** Android's own threshold for a low battery, used where it does not say. */
 private const val LOW_PERCENT = 15
+
+/** What keeping the periodic job as the settings say did. None of them names anything of the library. */
+enum class RefreshJobSync {
+    /** The schedule is off, and the job was cancelled. */
+    Cancelled,
+
+    /** The job was already as the settings say, and was left alone so that its period does not start over. */
+    Unchanged,
+
+    /** The job was scheduled anew. */
+    Scheduled,
+
+    /** The system refused to schedule the job. */
+    Rejected,
+
+    /** The settings could not be read, or the system could not be asked. */
+    Failed,
+}
+
+/**
+ * Keeps the job as [wanted] says, given the [pending] one: cancels it when [wanted] is null, leaves it when it
+ * matches, and otherwise schedules [wanted], which [schedule] says the system accepted.
+ */
+fun syncRefreshJob(wanted: RefreshJobSpec?, pending: RefreshJobSpec?, schedule: (RefreshJobSpec) -> Boolean, cancel: () -> Unit): RefreshJobSync = when {
+    wanted == null -> RefreshJobSync.Cancelled.also { cancel() }
+    pending == wanted -> RefreshJobSync.Unchanged
+    schedule(wanted) -> RefreshJobSync.Scheduled
+    else -> RefreshJobSync.Rejected
+}
