@@ -28,6 +28,9 @@ internal class FakeOfflineRows(private val pages: List<ByteArray>) : OfflineRows
     var beforeForget: (Collection<OfflineCopyId>) -> Unit = {}
     var beforeKeep: suspend () -> Unit = {}
 
+    /** Ordinals of pages whose digest no read has established yet. */
+    val withoutDigest = mutableSetOf<Int>()
+
     /** Makes the next mark for deletion fail, before or after it is stored. */
     var failMark: Commit? = null
 
@@ -67,13 +70,22 @@ internal class FakeOfflineRows(private val pages: List<ByteArray>) : OfflineRows
 
     override suspend fun copy(id: OfflineCopyId): OfflineCopyPages? = copies[id]
 
+    override suspend fun ordinal(copy: OfflineCopyId, page: PageId): Int? {
+        if (copy !in copies) return null
+        return page.value.removePrefix("p").toInt().takeIf { it in pages.indices }
+    }
+
     override suspend fun pageToKeep(copy: OfflineCopyId, page: PageId): PageToKeep? {
         if (copy !in copies) return null
         val ordinal = page.value.removePrefix("p").toInt().takeIf { it in pages.indices } ?: return null
+        if (ordinal in withoutDigest) return null
         return PageToKeep(page, ordinal, sha256(pages[ordinal]))
     }
 
-    override suspend fun keepPage(copy: OfflineCopyId, page: PageToKeep, byteCount: Long, at: Instant): OfflineCopyState {
+    /** Commits kept pages to these rows, with none of the checks of a source. */
+    val record = PageRecord { copy, page, byteCount, at -> keepPage(copy, page, byteCount, at) }
+
+    suspend fun keepPage(copy: OfflineCopyId, page: PageToKeep, byteCount: Long, at: Instant): OfflineCopyState {
         beforeKeep()
         calls += "keep ${page.pageId.value}"
         refuseKeep?.let { throw it }
@@ -122,13 +134,18 @@ internal class FaultyFiles : OfflineFiles {
     var failForce = false
     var corrupt = false
     var failMove = false
-    var afterMove: () -> Unit = {}
+    /** Runs once a page's file was moved to [it], before the page is committed. */
+    var afterMove: (Path) -> Unit = {}
+
+    /** Runs before a page's `.partial` file at [it] is made, once its response began. */
+    var creating: (Path) -> Unit = {}
     val unreadable = mutableSetOf<Path>()
 
     /** Paths that can be inspected this many times before inspecting them fails. */
     val unreadableAfter = HashMap<Path, Int>()
 
     override fun create(path: Path): PartialFile {
+        creating(path)
         val real = OfflineFiles.System.create(path)
         return object : PartialFile {
             var written = 0L
@@ -159,7 +176,7 @@ internal class FaultyFiles : OfflineFiles {
     override fun moveIntoPlace(from: Path, to: Path) {
         if (failMove) throw IOException("The file could not be moved.")
         OfflineFiles.System.moveIntoPlace(from, to)
-        afterMove()
+        afterMove(to)
     }
 
     override fun usableSpace(directory: Path): Long = free

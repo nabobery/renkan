@@ -27,6 +27,15 @@ internal open class SqlOfflineCopiesReader(
             copyId.value, pageId.value,
         ) { PageToKeep(pageId, it.getLong(0).toInt(), it.getText(1)) }.singleOrNull()
 
+    override fun ordinalOf(copyId: OfflineCopyId, pageId: PageId): Int? =
+        list(
+            """
+            SELECT p.ordinal FROM offline_copy c JOIN page p ON p.manifest_revision_id = c.manifest_revision_id
+            WHERE c.id = ? AND p.id = ? AND p.failure IS NULL
+            """,
+            copyId.value, pageId.value,
+        ) { it.getLong(0).toInt() }.singleOrNull()
+
     private fun copies(where: String, arguments: Array<Any?>): List<OfflineCopyPages> {
         requireActive()
         val sql = """

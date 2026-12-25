@@ -36,8 +36,10 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Opens chapters for downloads through the real library database and session sharing. */
 class DownloadOpeningTest {
@@ -312,6 +314,45 @@ class DownloadOpeningTest {
         assertIs<AccountChangedException>(withTimeout(10_000) { opening.await() }.exceptionOrNull())
         assertEquals(started, runner.started.size)
         assertEquals(1, listings.get())
+    }
+
+    @Test
+    fun accountThatChangesWhileAnOpeningChecksItsChapterIsListedEndsItBeforeItsNextRequest() = openingTest {
+        val source = source()
+        val chapter = chapter(source)
+        val opening = gateway.openForDownload(chapter)
+        assertContentEquals(images[0], opening.bytes(chapter, 0))
+        val asked = requests.get()
+        val requested = CompletableDeferred<Unit>()
+        respond = { page, _ ->
+            requested.complete(Unit)
+            StreamingFakeSources.whole(images[page.index])
+        }
+        val writing = CompletableDeferred<Unit>()
+        val written = CompletableDeferred<Unit>()
+        secrets.keeping = {
+            if (writing.complete(Unit)) written.await()
+        }
+        // The read of the next page looks at the library for its lease, then to see that its chapter is still listed.
+        val looks = AtomicInteger()
+        val admitting = CompletableDeferred<Unit>()
+        turning = {
+            if (looks.incrementAndGet() == 2) {
+                scope.launch { gateway.changeSecret(source, "another") }
+                withTimeout(10_000) { writing.await() }
+                admitting.complete(Unit)
+            }
+        }
+        val read = scope.async { runCatching { opening.bytes(chapter, 1) } }
+        withTimeout(10_000) { admitting.await() }
+
+        // Nothing is asked of the source while the account changes.
+        assertNull(withTimeoutOrNull(1_000) { requested.await() })
+        written.complete(Unit)
+
+        assertIs<AccountChangedException>(withTimeout(10_000) { read.await() }.exceptionOrNull())
+        assertEquals(asked, requests.get())
+        opening.close()
     }
 
     @Test

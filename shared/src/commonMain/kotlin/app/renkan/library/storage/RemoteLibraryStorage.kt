@@ -101,6 +101,9 @@ interface RemoteLibraryReader {
     /** Chapters in the source's order. One it no longer lists comes after the one that took its place. */
     fun remoteChapters(editionId: EditionId): List<RemoteChapter>
 
+    /** Whether the source's last listing of its title has [chapterId], or null for a chapter that comes from no source. */
+    fun isListed(chapterId: ChapterId): Boolean?
+
     /**
      * The editions in the library, from files or any source, whose series has the same title,
      * ignoring case and spacing, except titles from a backup that a hidden category conceals. Use it

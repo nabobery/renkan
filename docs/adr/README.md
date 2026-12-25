@@ -33,6 +33,6 @@ Architecture decision records capture durable technical choices and their conseq
 | [0027](./0027-backing-up-now.md) | Backing up now, also while paused, with copies that no schedule deletes and that recovery offers |
 | [0028](./0028-desktop-recovery-secrets.md) | Recovery secrets of encrypted desktop copies kept in the system's secret store, and a lock on schedule changes across windows |
 | [0029](./0029-downloaded-chapters.md) | Downloaded chapters kept as private files per copy and revision, with rows that decide what is kept, two-phase deletion, leases and one owning process |
-| [0030](./0030-downloads-give-way-to-reading.md) | Downloads give way to reading, an opening lists its pages again after any failed read, and download requests keep their order, states and reasons on the device |
+| [0030](./0030-downloads-give-way-to-reading.md) | Downloads give way to reading, an opening lists its pages again after any failed read, download requests keep their order, states and reasons on the device, and a chapter downloads through its opening, which commits each page under the opening's permission and account |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.

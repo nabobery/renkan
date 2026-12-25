@@ -21,6 +21,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertSame
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
@@ -28,6 +29,7 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
 class OfflineStoreTest {
@@ -61,7 +63,7 @@ class OfflineStoreTest {
             sink(lease, rows.page(ordinal)).use { sink ->
                 sink.begin(if (declared) page.size.toLong() else null)
                 for (start in page.indices step chunk) sink.write(page, start, minOf(chunk, page.size - start))
-                keep(lease, sink)
+                keep(lease, sink, rows.record)
             }
         }
 
@@ -78,6 +80,42 @@ class OfflineStoreTest {
         assertEquals(listOf("0", "1"), names(copy))
         assertContentEquals(bytes[1], folder(copy).resolve("1").readBytes())
         assertEquals(listOf(0, 1), rows.pagesOf(copy))
+    }
+
+    @Test
+    fun aPageReadForTheFirstTimeIsKeptWithTheDigestItsReadEstablished(): Unit = runBlocking {
+        val copy = rows.add()
+        rows.withoutDigest += 0
+        open().use { store ->
+            store.lease(copy).use { lease ->
+                store.sink(lease, rows.page(0)).use { sink ->
+                    sink.begin(bytes[0].size.toLong())
+                    sink.write(bytes[0], 0, bytes[0].size)
+                    // The read that streamed into the sink establishes the digest once it ends.
+                    rows.withoutDigest -= 0
+                    store.keep(lease, sink, rows.record)
+                }
+            }
+        }
+        assertEquals(listOf("0"), names(copy))
+        assertEquals(listOf(0), rows.pagesOf(copy))
+    }
+
+    @Test
+    fun aPageWhoseDigestNoReadEstablishedIsNotKept(): Unit = runBlocking {
+        val copy = rows.add()
+        rows.withoutDigest += 0
+        open().use { store ->
+            store.lease(copy).use { lease ->
+                store.sink(lease, rows.page(0)).use { sink ->
+                    sink.begin(bytes[0].size.toLong())
+                    sink.write(bytes[0], 0, bytes[0].size)
+                    assertFailsWith<OfflineCopyStaleException> { store.keep(lease, sink, rows.record) }
+                }
+            }
+        }
+        assertEquals(emptyList(), names(copy))
+        assertFalse("keep p0" in rows.calls)
     }
 
     @Test
@@ -312,7 +350,7 @@ class OfflineStoreTest {
                     other.sink(foreign, rows.page(0)).use { sink ->
                         sink.begin(bytes[0].size.toLong())
                         sink.write(bytes[0], 0, bytes[0].size)
-                        assertFailsWith<IllegalArgumentException> { store.keep(lease, sink) }
+                        assertFailsWith<IllegalArgumentException> { store.keep(lease, sink, rows.record) }
                     }
                 }
                 foreign.close()
@@ -371,13 +409,13 @@ class OfflineStoreTest {
                         recording.complete(Unit)
                         recorded.await()
                     }
-                    val first = async { store.keep(lease, sink) }
+                    val first = async { store.keep(lease, sink, rows.record) }
                     recording.await()
-                    assertFailsWith<IllegalStateException> { store.keep(lease, sink) }
+                    assertFailsWith<IllegalStateException> { store.keep(lease, sink, rows.record) }
                     assertEquals(listOf("0"), names(copy))
                     recorded.complete(Unit)
                     assertEquals(OfflineCopyState.Partial, first.await())
-                    assertFailsWith<IllegalStateException> { store.keep(lease, sink) }
+                    assertFailsWith<IllegalStateException> { store.keep(lease, sink, rows.record) }
                 }
                 rows.beforeKeep = {}
                 val closed = store.sink(lease, rows.page(1))
@@ -405,12 +443,12 @@ class OfflineStoreTest {
                     recorded.await()
                 }
                 rows.refuseKeep = OfflineCopyStaleException("refused")
-                val first = async { runCatching { store.keep(lease, sink) } }
-                recording.await()
+                val first = async { assertFailsWith<OfflineCopyStaleException> { store.keep(lease, sink, rows.record) } }
+                withTimeout(10.seconds) { recording.await() }
                 sink.close()
                 assertFailsWith<IllegalStateException> { store.sink(lease, rows.page(0)) }
                 recorded.complete(Unit)
-                assertTrue(first.await().exceptionOrNull() is OfflineCopyStaleException)
+                withTimeout(10.seconds) { first.await() }
                 rows.beforeKeep = {}
                 rows.refuseKeep = null
                 assertEquals(emptyList(), names(copy))

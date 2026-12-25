@@ -43,6 +43,9 @@ internal open class SqlRemoteLibraryReader(private val connection: SQLiteConnect
     override fun remoteEditionOf(chapterId: ChapterId): EditionId? =
         list("SELECT edition_id FROM remote_chapter WHERE chapter_id = ?", chapterId.value) { EditionId(it.getText(0)) }.singleOrNull()
 
+    override fun isListed(chapterId: ChapterId): Boolean? =
+        list("SELECT listed FROM remote_chapter WHERE chapter_id = ?", chapterId.value) { it.getLong(0) == 1L }.singleOrNull()
+
     override fun remoteChapters(editionId: EditionId): List<RemoteChapter> {
         val groups = list(
             "SELECT g.chapter_id, g.name FROM remote_chapter_group g JOIN remote_chapter r ON r.chapter_id = g.chapter_id WHERE r.edition_id = ? ORDER BY g.position",
