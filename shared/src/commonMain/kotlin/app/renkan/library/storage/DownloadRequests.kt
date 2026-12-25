@@ -134,7 +134,9 @@ interface DownloadRequestsReader {
 interface DownloadRequestsWriter : DownloadRequestsReader {
     /**
      * Asks for [chapters], in that order, at the end of the queue, and returns their requests. A chapter that has a
-     * request keeps it with its place and state. One asked for by a person becomes the person's.
+     * request keeps it with its place and state. One asked for by a person becomes the person's. A new request of a rule
+     * whose chapter's current copy is partial and kept a page waits on [DownloadWait.AccountChanged], since that page may
+     * be another account's; the person's own request is their confirmation.
      *
      * @throws DownloadRequestStaleException when a chapter is missing or its edition is not in the library. Nothing is stored then.
      */

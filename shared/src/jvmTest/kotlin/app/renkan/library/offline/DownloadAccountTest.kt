@@ -1,5 +1,6 @@
 package app.renkan.library.offline
 
+import androidx.sqlite.SQLiteException
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DownloadFailure
 import app.renkan.library.storage.DownloadPause
@@ -36,6 +37,17 @@ import kotlinx.coroutines.withTimeout
  */
 class DownloadAccountTest {
     private val held = DownloadStatus.Waiting(DownloadWait.AccountChanged)
+
+    /** Runs [sql] on a connection of its own once the queue's connection is not writing, since it waits for none. */
+    private suspend fun QueueFixture.whenFree(sql: String) = until("the library is free for $sql") {
+        try {
+            rawExecute(path, sql)
+            true
+        } catch (busy: SQLiteException) {
+            if (busy.message?.contains("database is locked") != true) throw busy
+            false
+        }
+    }
 
     /** Downloads the first page of [chapter] and stops the queue while page 1 streams, so the copy is partial. */
     private suspend fun QueueFixture.partial(chapter: ChapterId) {
@@ -155,14 +167,14 @@ class DownloadAccountTest {
         val (chapter) = chapters(source)
         partial(chapter)
         val accounts = gateway.accountsChanged.value
-        rawExecute(path, "CREATE TRIGGER refuse_mark BEFORE UPDATE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        whenFree("CREATE TRIGGER refuse_mark BEFORE UPDATE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
 
         assertFails { gateway.changeSecret(source, "another") }
 
         assertEquals("key-0", secrets.kept[source])
         assertEquals(accounts, gateway.accountsChanged.value)
         assertEquals(DownloadStatus.Queued(), status(chapter))
-        rawExecute(path, "DROP TRIGGER refuse_mark")
+        whenFree("DROP TRIGGER refuse_mark")
         visible.value = true
         untilDownloaded(chapter)
     }
@@ -173,7 +185,7 @@ class DownloadAccountTest {
         signIn(source)
         val (chapter) = chapters(source)
         partial(chapter)
-        rawExecute(path, "CREATE TRIGGER refuse_mark BEFORE UPDATE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        whenFree("CREATE TRIGGER refuse_mark BEFORE UPDATE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
         assertFails { gateway.signOut(source) }
         assertEquals(DownloadStatus.Queued(), status(chapter))
 
@@ -181,7 +193,7 @@ class DownloadAccountTest {
         withTimeout(10.seconds) { queue.state.first { it.stopped == DownloadQueueStop.StatusNotSaved } }
         assertEquals(listOf(0), kept(chapter), "nothing is kept signed out while the mark cannot be stored")
 
-        rawExecute(path, "DROP TRIGGER refuse_mark")
+        whenFree("DROP TRIGGER refuse_mark")
         hideAndShow()
         untilStatus(chapter, held)
         withTimeout(10.seconds) { queue.state.first { it.running == null && it.stopped == null } }
@@ -214,7 +226,7 @@ class DownloadAccountTest {
         signIn(source)
         val (chapter) = chapters(source)
         partial(chapter)
-        rawExecute(path, "CREATE TRIGGER refuse_mark BEFORE UPDATE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        whenFree("CREATE TRIGGER refuse_mark BEFORE UPDATE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
         assertFails { gateway.signOut(source) }
         stop()
         return source to chapter
@@ -233,7 +245,7 @@ class DownloadAccountTest {
                 assertEquals(listOf(0), kept(chapter), "nothing is kept signed out while the hold cannot be stored")
                 assertEquals(DownloadStatus.Queued(), status(chapter))
 
-                rawExecute(path, "DROP TRIGGER refuse_mark")
+                whenFree("DROP TRIGGER refuse_mark")
                 queue.shown()
                 untilStatus(chapter, held)
                 withTimeout(10.seconds) { queue.state.first { it.running == null && it.stopped == null } }
@@ -253,12 +265,61 @@ class DownloadAccountTest {
             queueFixture(db, path, secrets) {
                 assertEquals(SiteSessions.UNCONFIRMED_SIGN_OUT, secrets.kept[source])
                 assertEquals(DownloadStatus.Queued(), status(chapter))
-                rawExecute(path, "DROP TRIGGER refuse_mark")
+                whenFree("DROP TRIGGER refuse_mark")
 
                 signIn(source)
 
                 assertEquals(held, status(chapter))
                 assertNotNull(SiteCookies.decode(secrets.kept[source]!!), "the sign-in's cookies took its place")
+            }
+        }
+    }
+
+    @Test
+    fun aSignOutWhoseHoldCouldNotBeStoredHoldsTheDownloadsAfterARestartAlsoWhenWhatItKeptCannotBeRead() = libraryTest { path ->
+        val secrets = FakeSecrets()
+        val (source, chapter) = withLibrary(path) { db -> queueFixture(db, path, secrets) { signedOutUnheld() } }
+        secrets.unreadable += source
+        withLibrary(path) { db ->
+            queueFixture(db, path, secrets) {
+                whenFree("DROP TRIGGER refuse_mark")
+                assertFalse(gateway.isSignedIn(source))
+                start()
+                untilStatus(chapter, held)
+                withTimeout(10.seconds) { queue.state.first { it.running == null && it.stopped == null } }
+                delay(QueueFixture.QUIET)
+                assertEquals(held, status(chapter))
+                assertEquals(listOf(0), kept(chapter), "nothing is kept as the source signed out")
+                assertNull(secrets.kept[source], "what could not be read is forgotten once the downloads are held")
+            }
+        }
+    }
+
+    @Test
+    fun cookiesThatCannotBeReadAfterARestartHoldTheDownloadsOnce() = libraryTest { path ->
+        val secrets = FakeSecrets()
+        val (source, chapter) = withLibrary(path) { db ->
+            queueFixture(db, path, secrets) {
+                val source = website()
+                signIn(source)
+                val (chapter) = chapters(source)
+                partial(chapter)
+                source to chapter
+            }
+        }
+        secrets.unreadable += source
+        withLibrary(path) { db ->
+            queueFixture(db, path, secrets) {
+                start()
+                untilStatus(chapter, held)
+                withTimeout(10.seconds) { queue.state.first { it.running == null && it.stopped == null } }
+                assertEquals(listOf(0), kept(chapter), "the cookies may have been another account's")
+                assertNull(secrets.kept[source])
+
+                assertTrue(queue.resume(request(chapter)!!.id, held))
+
+                untilDownloaded(chapter)
+                assertEquals(listOf(0, 1, 2), kept(chapter), "the person was asked once")
             }
         }
     }

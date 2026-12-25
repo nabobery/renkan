@@ -8,6 +8,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlinx.coroutines.runBlocking
 
 /** The device's real key storage, which no host JVM has. */
@@ -50,5 +51,8 @@ class KeystoreSecretsTest {
         assertNull(secrets.read(one))
         file.writeBytes(ByteArray(3))
         assertNull(secrets.read(one))
+        assertTrue(secrets.exists(one), "a secret that can no longer be read is still there")
+        secrets.delete(one)
+        assertFalse(secrets.exists(one))
     }
 }

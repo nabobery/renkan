@@ -26,6 +26,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
@@ -40,6 +41,7 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
+import kotlinx.coroutines.withContext
 
 /** Why the whole queue stopped. Kept in memory only. */
 enum class DownloadQueueStop {
@@ -122,7 +124,11 @@ class DownloadQueue(
 
     @Volatile private var sourcesChanged = true
 
-    @Volatile private var recheckStorage = false
+    /** How often something asked a queue stopped for its device to check the device again. */
+    private val rechecks = AtomicInteger()
+
+    /** The [rechecks] a check of the device, or a stop for it, has answered. Touched only by the loop. */
+    private var rechecked = 0
 
     /** [ended] completes once the attempt is over and no longer shown as running. */
     private class Attempt(val request: DownloadRequest, val job: Deferred<ChapterDownloadResult>, val ended: CompletableDeferred<Unit> = CompletableDeferred())
@@ -150,8 +156,10 @@ class DownloadQueue(
     }
 
     /** Call each time the app comes to the foreground: a queue stopped for its device checks the device again. */
-    fun shown() {
-        recheckStorage = true
+    fun shown() = recheckStorage()
+
+    private fun recheckStorage() {
+        rechecks.incrementAndGet()
         wake()
     }
 
@@ -165,7 +173,7 @@ class DownloadQueue(
      * confirmation that it may go on as the source's new account.
      */
     suspend fun resume(id: DownloadRequestId, expected: DownloadStatus): Boolean =
-        library.write { it.downloads.resume(id, expected) }.also { if (it) wake() }
+        holding({ it.id == id }) { library.write { it.downloads.resume(id, expected) } }
 
     /** Ends the request's download if it runs, then deletes the request. Its kept pages stay. */
     suspend fun cancel(id: DownloadRequestId, expected: DownloadState): Boolean =
@@ -206,12 +214,11 @@ class DownloadQueue(
 
     private suspend fun run() = coroutineScope {
         launch { source.sourceChanges.drop(1).collect { sourcesHaveChanged() } }
-        launch { store.changes.drop(1).collect { recheckStorage = true; wake() } }
+        launch { store.changes.drop(1).collect { recheckStorage() } }
         launch {
             visible.collect { shown ->
                 if (shown) {
-                    recheckStorage = true
-                    wake()
+                    recheckStorage()
                 } else {
                     synchronized(lock) { attempt }?.job?.cancel()
                     hides.update { it + 1 }
@@ -234,7 +241,7 @@ class DownloadQueue(
                 library.read { reader -> reader.downloads.next(at, blocked) ?: reader.nextDue(after = at) }
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
-                stop(DownloadQueueStop.StatusNotSaved) { library.read { } }
+                stopUnsaved { library.read { } }
                 wakes.receive()
                 continue
             }
@@ -280,8 +287,9 @@ class DownloadQueue(
         when (state.value.stopped) {
             null, DownloadQueueStop.StatusNotSaved -> {}
             DownloadQueueStop.StorageFull, DownloadQueueStop.StorageUnavailable -> {
-                if (!recheckStorage) return false
-                recheckStorage = false
+                val asked = rechecks.get()
+                if (asked == rechecked) return false
+                rechecked = asked
                 if (!store.hasRoom()) return false
             }
         }
@@ -299,10 +307,18 @@ class DownloadQueue(
         false
     }
 
-    /** Stops the queue for [reason], until [check] succeeds when given, or the device is checked again. */
-    private fun stop(reason: DownloadQueueStop, check: (suspend () -> Unit)? = null) {
-        if (check != null) unsaved = check
-        if (reason != DownloadQueueStop.StatusNotSaved) recheckStorage = false
+    /** Stops the queue until [check] succeeds. */
+    private fun stopUnsaved(check: suspend () -> Unit) {
+        unsaved = check
+        mutableState.update { it.copy(stopped = DownloadQueueStop.StatusNotSaved) }
+    }
+
+    /**
+     * Stops the queue for its device until it is checked again, once asked after the first [asked] [rechecks]: one asked
+     * while the attempt ran may have made room after the download saw none.
+     */
+    private fun stopForDevice(reason: DownloadQueueStop, asked: Int) {
+        rechecked = asked
         mutableState.update { it.copy(stopped = reason) }
     }
 
@@ -314,6 +330,7 @@ class DownloadQueue(
             if (failure is CancellationException) throw failure
             null
         }
+        val asked = rechecks.get()
         val job = async(start = CoroutineStart.LAZY) { downloader.download(request.chapterId) { revision -> admit(request, revision) } }
         val current = Attempt(request, job)
         val cancelled = synchronized(lock) {
@@ -331,15 +348,17 @@ class DownloadQueue(
             // The download was cancelled; its request stays as it is.
             if (failure is CancellationException) null else {
                 // The library failed, or an invariant broke: nothing is known of how the request ended.
-                stop(DownloadQueueStop.StatusNotSaved) { library.write { } }
+                stopUnsaved { library.write { } }
                 null
             }
         } finally {
+            // A cancelled queue stops waiting at once, while the download may still be closing what it holds.
+            withContext(NonCancellable) { job.join() }
             synchronized(lock) { attempt = null }
             mutableState.update { it.copy(running = null, waitingForTurn = false) }
             current.ended.complete(Unit)
         }
-        if (result != null) record(request, group, result)
+        if (result != null) record(request, group, result, asked)
     }
 
     /** Checks, once the chapter is open as [revision], that [request] may still be downloaded, and pins its first pages. */
@@ -356,12 +375,15 @@ class DownloadQueue(
         if (ends != null) throw ends
     }
 
-    /** Stores how the attempt of [request] ended, under the request's ID and the state it was seen in. */
-    private suspend fun record(request: DownloadRequest, group: SourceInstanceId?, result: ChapterDownloadResult) {
+    /**
+     * Stores how the attempt of [request] ended, under the request's ID and the state it was seen in. [asked] is how many
+     * [rechecks] there were when it began.
+     */
+    private suspend fun record(request: DownloadRequest, group: SourceInstanceId?, result: ChapterDownloadResult, asked: Int) {
         when (result) {
             ChapterDownloadResult.Preempted, ChapterDownloadResult.Released -> return
-            ChapterDownloadResult.StorageFull -> return stop(DownloadQueueStop.StorageFull)
-            ChapterDownloadResult.StorageUnavailable -> return stop(DownloadQueueStop.StorageUnavailable)
+            ChapterDownloadResult.StorageFull -> return stopForDevice(DownloadQueueStop.StorageFull, asked)
+            ChapterDownloadResult.StorageUnavailable -> return stopForDevice(DownloadQueueStop.StorageUnavailable, asked)
             // The source made the request wait itself, in the same lock, when it kept pages as the account before; one
             // that kept none goes on as the new account.
             is ChapterDownloadResult.Waiting -> if (result.reason == DownloadWait.AccountChanged) return else if (group != null) blocked += group

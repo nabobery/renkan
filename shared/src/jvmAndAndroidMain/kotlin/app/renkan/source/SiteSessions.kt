@@ -74,10 +74,17 @@ class SiteSessions(private val secrets: SourceSecrets) {
         current[id] = SiteSession(SiteCookies.None)
     }
 
-    /** Whether [id] was signed out by [signOutUnconfirmed] and its downloads are not held yet. */
+    /**
+     * Whether [id] was signed out by [signOutUnconfirmed] and its downloads are not held yet. A secret that can no longer
+     * be read may be what it kept, or another account's cookies, so it counts as such.
+     */
     @Throws(IOException::class)
     suspend fun isUnconfirmed(id: SourceInstanceId): Boolean = gate.withLock {
-        id in unconfirmed || (secrets.read(id) == UNCONFIRMED_SIGN_OUT).also { if (it) unconfirmed += id }
+        id in unconfirmed || when (secrets.read(id)) {
+            UNCONFIRMED_SIGN_OUT -> true
+            null -> secrets.exists(id)
+            else -> false
+        }.also { if (it) unconfirmed += id }
     }
 
     /** Forgets that [id]'s downloads were to be held, once they are. */

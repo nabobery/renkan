@@ -96,13 +96,16 @@ internal class SqlDownloadsWriter(
             if (!live) stale("The chapter's title is not in the library.")
             val existing = requestFor(chapter)
             if (existing == null) {
+                val held = origin == DownloadOrigin.Rule && continuesKeptPages(chapter)
                 execute(
                     """
-                    INSERT INTO download_request (id, chapter_id, manifest_revision_id, position, sequence, state, attempts, origin, requested_at)
+                    INSERT INTO download_request (id, chapter_id, manifest_revision_id, position, sequence, state, reason, attempts, origin, requested_at)
                     VALUES (?, ?, (SELECT id FROM manifest_revision WHERE chapter_id = ? ORDER BY revision DESC LIMIT 1),
-                        (SELECT count(*) FROM download_request), (SELECT ifnull(max(sequence), 0) + 1 FROM download_request), 'queued', 0, ?, ?)
+                        (SELECT count(*) FROM download_request), (SELECT ifnull(max(sequence), 0) + 1 FROM download_request), ?, ?, 0, ?, ?)
                     """,
-                    DownloadRequestId.random().value, chapter.value, chapter.value, origin.code, at.toEpochMilliseconds(),
+                    DownloadRequestId.random().value, chapter.value, chapter.value,
+                    if (held) DownloadState.Waiting.code else DownloadState.Queued.code, if (held) DownloadWait.AccountChanged.code else null,
+                    origin.code, at.toEpochMilliseconds(),
                 )
             } else if (origin == DownloadOrigin.Person) {
                 execute("UPDATE download_request SET origin = ? WHERE id = ?", origin.code, existing.id.value)
@@ -247,6 +250,17 @@ internal class SqlDownloadsWriter(
             "UPDATE download_request SET state = 'queued', reason = NULL, next_attempt_at = NULL WHERE state = 'waiting' AND $NOT_CONFIRMING AND $LIVE",
         )
     }
+
+    /** Whether the copy of [chapter]'s current revision is partial and kept a page. */
+    private fun continuesKeptPages(chapter: ChapterId): Boolean = list(
+        """
+        SELECT 1 FROM offline_copy o JOIN offline_page p ON p.copy_id = o.id
+        WHERE o.chapter_id = ?1 AND o.state = 'partial'
+            AND o.manifest_revision_id = (SELECT id FROM manifest_revision WHERE chapter_id = ?1 ORDER BY revision DESC LIMIT 1)
+        LIMIT 1
+        """,
+        chapter.value,
+    ) { true }.isNotEmpty()
 
     /** Deletes the request and closes the gap it leaves in the queue. */
     private fun delete(request: DownloadRequest) {

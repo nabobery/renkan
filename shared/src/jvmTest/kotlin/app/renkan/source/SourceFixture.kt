@@ -63,6 +63,9 @@ internal object SourceFixture {
 internal class FakeSecrets : SourceSecrets {
     val kept = ConcurrentHashMap<SourceInstanceId, String>()
 
+    /** Sources whose kept secret can no longer be read, as after the device lost its key. */
+    val unreadable: MutableSet<SourceInstanceId> = ConcurrentHashMap.newKeySet()
+
     /** Run before and after a secret is kept. One that throws fails the write. */
     @Volatile var keeping: suspend () -> Unit = {}
     @Volatile var keptOne: suspend () -> Unit = {}
@@ -71,17 +74,21 @@ internal class FakeSecrets : SourceSecrets {
     @Volatile var deleting: suspend () -> Unit = {}
     @Volatile var deletedOne: suspend () -> Unit = {}
 
-    override suspend fun read(id: SourceInstanceId): String? = kept[id]
+    override suspend fun read(id: SourceInstanceId): String? = kept[id]?.takeIf { id !in unreadable }
+
+    override suspend fun exists(id: SourceInstanceId): Boolean = kept.containsKey(id)
 
     override suspend fun write(id: SourceInstanceId, secret: String) {
         keeping()
         kept[id] = secret
+        unreadable -= id
         keptOne()
     }
 
     override suspend fun delete(id: SourceInstanceId) {
         deleting()
         kept.remove(id)
+        unreadable -= id
         deletedOne()
     }
 }

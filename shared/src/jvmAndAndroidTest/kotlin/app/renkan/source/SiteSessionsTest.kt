@@ -22,6 +22,7 @@ class SiteSessionsTest {
         @Volatile var writing: suspend () -> Unit = {}
 
         override suspend fun read(id: SourceInstanceId) = kept[id]
+        override suspend fun exists(id: SourceInstanceId) = kept.containsKey(id)
         override suspend fun write(id: SourceInstanceId, secret: String) {
             writing()
             kept[id] = secret

@@ -10,14 +10,19 @@ import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.rawExecute
+import app.renkan.source.DownloadOpening
+import app.renkan.source.DownloadSource
 import app.renkan.source.SourceFailure
 import app.renkan.source.SourceProblem
 import app.renkan.source.StreamingFakeSources
 import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
@@ -29,9 +34,25 @@ import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
 class DownloadQueueTest {
+
+    /** Runs [action] each time a download closes its opening, which it does after its last page or failure and before the queue records it. */
+    private fun QueueFixture.onClose(action: () -> Unit) {
+        downloads = object : DownloadSource by gateway {
+            override suspend fun openForDownload(chapterId: ChapterId): DownloadOpening {
+                val opening = gateway.openForDownload(chapterId)
+                return object : DownloadOpening by opening {
+                    override fun close() {
+                        action()
+                        opening.close()
+                    }
+                }
+            }
+        }
+    }
 
     @Test
     fun queuedChaptersAreDownloadedOneAtATimeInQueueOrder() = queueTest {
@@ -473,5 +494,76 @@ class DownloadQueueTest {
         assertNull(queue.state.value.running)
         assertEquals(DownloadStatus.Paused(DownloadPause.EditionRemoved), status(one))
         assertEquals(listOf(0), kept(one))
+    }
+
+    @Test
+    fun resumingARequestPausedWhileItRanEndsTheEarlierAttemptBeforeTheRequestIsQueued() = queueTest {
+        val (one) = chapters(source())
+        val body = stalled(1)
+        val asked = AtomicInteger()
+        respond = { _, index ->
+            when {
+                index == 1 && asked.incrementAndGet() == 1 -> body.image(QueueFixture.IMAGES[1].size.toLong())
+                // The earlier attempt, the one that asked for page 1 once, fails on page 2.
+                index == 2 && asked.get() == 1 -> StreamingFakeSources.short(QueueFixture.IMAGES[2])
+                else -> StreamingFakeSources.whole(QueueFixture.IMAGES[index])
+            }
+        }
+        val (request) = enqueue(one)
+        start()
+        withTimeout(10.seconds) { body.stalled.await() }
+        assertTrue(db.write { it.downloads.pause(request.id, DownloadState.Queued) })
+
+        assertTrue(queue.resume(request.id, DownloadStatus.Paused(DownloadPause.ByPerson)))
+        body.release()
+
+        untilDownloaded(one)
+        assertEquals(emptyList(), queueWaits, "no outcome of the earlier attempt was stored on the resumed request")
+        assertEquals(2, asked.get())
+    }
+
+    @Test
+    fun aQueueEndedWhileItsDownloadCleansUpStartsNothingElseUntilTheCleanupIsDone() = queueTest {
+        val (one) = chapters(source())
+        val body = stalled(1)
+        respond = { _, index -> if (index == 1) body.image(QueueFixture.IMAGES[1].size.toLong()) else StreamingFakeSources.whole(QueueFixture.IMAGES[index]) }
+        val closing = CompletableDeferred<Unit>()
+        val cleanup = CountDownLatch(1)
+        onClose {
+            closing.complete(Unit)
+            cleanup.await(10, TimeUnit.SECONDS)
+        }
+        enqueue(one)
+        val running = start()
+        withTimeout(10.seconds) { body.stalled.await() }
+
+        running.cancel()
+        withTimeout(10.seconds) { closing.await() }
+        val ran = CompletableDeferred<Unit>()
+        scope.launch { queue.stopping(one) { ran.complete(Unit) } }
+
+        delay(QueueFixture.QUIET)
+        assertFalse(ran.isCompleted, "the download still holds its opening")
+        cleanup.countDown()
+        withTimeout(10.seconds) { ran.await() }
+    }
+
+    @Test
+    fun roomMadeWhileAFullDeviceIsBeingRecordedLetsTheQueueGoOn() = queueTest {
+        val (one) = chapters(source())
+        files.free = QueueFixture.HEADROOM
+        val first = AtomicBoolean(true)
+        // The download saw the device full; room is made and the app shown before the queue records it.
+        onClose {
+            if (first.getAndSet(false)) {
+                files.free = 1_000_000
+                queue.shown()
+            }
+        }
+        enqueue(one)
+        start()
+
+        untilDownloaded(one)
+        assertNull(queue.state.value.stopped)
     }
 }

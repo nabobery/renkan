@@ -11,6 +11,7 @@ import kotlin.time.Instant
 class DownloadAccountStorageTest {
     private val at = Instant.fromEpochSeconds(1_000)
     private val digest = "c".repeat(64)
+    private val held = DownloadStatus.Waiting(DownloadWait.AccountChanged)
 
     private class Source(val id: SourceInstanceId, val edition: EditionId, val chapters: List<ChapterId>)
 
@@ -84,6 +85,53 @@ class DownloadAccountStorageTest {
             assertEquals(0, db.write { it.downloads.awaitAccount(one.id) })
 
             for (chapter in listOf(none, empty, complete)) assertEquals(DownloadStatus.Queued(), db.status(chapter))
+        }
+    }
+
+    @Test
+    fun aRuleAskingAgainForAChapterWhoseCopyKeptAPageWaitsForThePerson() = libraryTest { path ->
+        val (one) = sources(path)
+        withLibrary(path) { db ->
+            val (cancelled, cancelledWhileHeld, nothingKept) = one.chapters
+            val chapters = listOf(cancelled, cancelledWhileHeld, nothingKept)
+            db.write { it.downloads.enqueue(chapters, DownloadOrigin.Person, at) }
+            db.copy(cancelled)
+            db.copy(cancelledWhileHeld)
+            db.copy(nothingKept, kept = false)
+            assertTrue(db.change(cancelled) { cancel(it, DownloadState.Queued) })
+            assertEquals(1, db.write { it.downloads.awaitAccount(one.id) }, "the cancelled request is not there to be held")
+            assertTrue(db.change(cancelledWhileHeld) { cancel(it, DownloadState.Waiting) })
+            assertTrue(db.change(nothingKept) { cancel(it, DownloadState.Queued) })
+
+            val asked = db.write { it.downloads.enqueue(chapters, DownloadOrigin.Rule, at) }
+
+            assertEquals(listOf(held, held, DownloadStatus.Queued()), asked.map { it.status })
+            assertEquals(listOf(held, held, DownloadStatus.Queued()), chapters.map { db.status(it) })
+            assertEquals(0, db.write { it.downloads.resumeWaiting() })
+            assertEquals(nothingKept, db.read { it.downloads.next(at) }?.chapterId)
+            assertTrue(db.change(cancelled) { resume(it, held) })
+            assertEquals(DownloadStatus.Queued(), db.status(cancelled))
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun aPersonAskingAgainForAChapterWhoseCopyKeptAPageConfirmsIt() = libraryTest { path ->
+        val (one) = sources(path)
+        withLibrary(path) { db ->
+            val (cancelled, ruleKept) = one.chapters
+            db.write { it.downloads.enqueue(listOf(cancelled), DownloadOrigin.Person, at) }
+            db.write { it.downloads.enqueue(listOf(ruleKept), DownloadOrigin.Rule, at) }
+            db.copy(cancelled)
+            db.copy(ruleKept)
+            assertTrue(db.change(cancelled) { cancel(it, DownloadState.Queued) })
+
+            val asked = db.write { it.downloads.enqueue(listOf(cancelled), DownloadOrigin.Person, at) }
+            val again = db.write { it.downloads.enqueue(listOf(ruleKept), DownloadOrigin.Rule, at) }
+
+            assertEquals(DownloadStatus.Queued(), asked.single().status)
+            assertEquals(DownloadStatus.Queued(), again.single().status, "a request that is there keeps its state")
+            assertEquals(DownloadOrigin.Rule, again.single().origin)
         }
     }
 
