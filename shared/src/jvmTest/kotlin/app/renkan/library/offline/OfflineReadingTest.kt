@@ -2,6 +2,7 @@ package app.renkan.library.offline
 
 import app.renkan.activation.ActivePackages
 import app.renkan.library.ChapterDownload
+import app.renkan.library.DownloadAgainState
 import app.renkan.library.LibraryController
 import app.renkan.library.LibraryState
 import app.renkan.library.access.ArchiveStaging
@@ -306,7 +307,10 @@ class OfflineReadingTest {
         assertEquals(emptyList(), asked.toList(), "A damaged download asked the source.")
 
         library.downloadAgain(chapter)
-        withTimeout(20_000) { while (request(chapter) == null) delay(5) }
+        // The reader says the pages are being asked for, and then what came of it.
+        assertEquals(DownloadAgainState(chapter, pending = true), library.state.value.downloadAgain)
+        val ended = state { it.downloadAgain?.pending == false }.downloadAgain!!
+        assertEquals("The damaged pages will be downloaded again. Retry once they are.", ended.outcome)
         assertEquals(listOf(0, 2), kept(chapter))
         assertEquals(DownloadStatus.Queued(), request(chapter)!!.status)
         assertEquals(ChapterDownloadResult.Complete, download(chapter))
@@ -328,7 +332,7 @@ class OfflineReadingTest {
 
         assertFailsWith<DownloadRequestStaleException> { downloads.downloadAgain(chapter) }
         library.downloadAgain(chapter)
-        state { it.notice == "Add the title to your library to download it again." }
+        state { it.downloadAgain?.outcome == "Add the title to your library to download it again." }
 
         assertEquals(listOf(0, 1, 2), kept(chapter), "A refused Download again forgot the damaged page.")
         assertTrue(file.exists(), "A refused Download again deleted the damaged page's file.")

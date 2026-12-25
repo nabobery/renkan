@@ -43,6 +43,7 @@ A chapter opened for reading has one of three origins:
 - **Download again** reads every kept page of the copy back. It deletes the file of each page that does not read back, then forgets its row, so a download keeps only those pages again. While the row is there, no download writes the page, and a crash between the two loses only the row at the next start. Pages that read back stay. One repair runs at a time, so none forgets a page that was downloaded again after another one judged it, and a download running meanwhile keeps again the pages a repair forgot before it ends. Of an edition outside the library, which the queue does not take, it forgets nothing and says to add the title.
 - It then asks for the chapter as the person, with `enqueue`. A request that failed is retried, and one the person paused is resumed. Any other request stays as it is: one waiting for the person to confirm another account keeps waiting, since that confirmation belongs to the queue.
 - **Retry** opens the chapter's pages again, which reads the pages kept since.
+- While **Download again** is being asked for, the reader says so and doesn't offer it again. Then it says what came of it: that the pages will be downloaded, that the download waits because the source uses another account, that the title must be in the library, or that the device couldn't read the download. Leaving the chapter clears what it said.
 
 ### Deleting a download that is being read
 

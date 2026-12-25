@@ -1005,20 +1005,32 @@ class LibraryController internal constructor(
 
     override fun downloadAgain(chapterId: ChapterId) {
         val downloads = downloads ?: return
+        val asking = DownloadAgainState(chapterId, pending = true)
+        // One is asked for at a time, so a second tap while it runs does nothing.
+        while (true) {
+            val before = mutableState.value
+            if (before.downloadAgain?.pending == true) return
+            if (mutableState.compareAndSet(before, before.copy(downloadAgain = asking))) break
+        }
         scope.launch {
-            val notice = try {
-                val request = downloads.downloadAgain(chapterId)
-                if (request.status == DownloadStatus.Waiting(DownloadWait.AccountChanged)) DOWNLOAD_AWAITS_ACCOUNT else DOWNLOADING_AGAIN
-            } catch (cancelled: CancellationException) {
-                throw cancelled
-            } catch (_: DownloadRequestStaleException) {
-                DOWNLOAD_NOT_IN_LIBRARY
-            } catch (_: StoredPageUnreadableException) {
-                DOWNLOAD_NOT_CHECKED
-            } catch (_: Exception) {
-                DOWNLOAD_NOT_ASKED
+            var outcome = DOWNLOAD_NOT_ASKED
+            try {
+                outcome = try {
+                    val request = downloads.downloadAgain(chapterId)
+                    if (request.status == DownloadStatus.Waiting(DownloadWait.AccountChanged)) DOWNLOAD_AWAITS_ACCOUNT else DOWNLOADING_AGAIN
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: DownloadRequestStaleException) {
+                    DOWNLOAD_NOT_IN_LIBRARY
+                } catch (_: StoredPageUnreadableException) {
+                    DOWNLOAD_NOT_CHECKED
+                } catch (_: Exception) {
+                    DOWNLOAD_NOT_ASKED
+                }
+            } finally {
+                mutableState.update { if (it.downloadAgain === asking) it.copy(downloadAgain = DownloadAgainState(chapterId, pending = false, outcome)) else it }
             }
-            publishListing(Outcome(notice))
+            publishListing()
         }
     }
 
@@ -1074,6 +1086,8 @@ class LibraryController internal constructor(
             attached = null
             startClosing(session)
         }
+        // What came of Download again was for the chapter that closed; one still being asked for says it once it ends.
+        mutableState.update { if (it.downloadAgain?.pending == false) it.copy(downloadAgain = null) else it }
         publishSession()
     }
 
@@ -1895,8 +1909,9 @@ class LibraryController internal constructor(
     }
 
     private companion object {
-        const val DOWNLOADING_AGAIN = "The damaged pages will be downloaded again."
-        const val DOWNLOAD_AWAITS_ACCOUNT = "The damaged pages will be downloaded once you confirm the source's new account in Downloads."
+        const val DOWNLOADING_AGAIN = "The damaged pages will be downloaded again. Retry once they are."
+        const val DOWNLOAD_AWAITS_ACCOUNT =
+            "The damaged pages were set to download again, but their source now uses another account, so the download waits. Renkan can't go on with another account yet."
         const val DOWNLOAD_NOT_IN_LIBRARY = "Add the title to your library to download it again."
         const val DOWNLOAD_NOT_CHECKED = "This device couldn't read the download to find its damaged pages. Nothing was deleted. Try again."
         const val DOWNLOAD_NOT_ASKED = "The download couldn't be asked for. Try again."

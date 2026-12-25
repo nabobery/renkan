@@ -255,6 +255,8 @@ data class LibraryState(
     val activity: LibraryActivity? = null,
     val question: LibraryQuestion? = null,
     val notice: String? = null,
+    /** The last **Download again** asked from the reader, which the reader shows while its chapter is open. */
+    val downloadAgain: DownloadAgainState? = null,
     val removed: List<LibraryEdition> = emptyList(),
     val categories: List<LibraryCategory> = emptyList(),
     val history: List<LibraryHistoryEntry> = emptyList(),
@@ -401,6 +403,9 @@ data class LibraryChapter(
     val unlisted: Boolean = false,    /** A file on this device is linked to the chapter, so it opens from the file's pages, whatever its edition. */
     val hasFile: Boolean = false,
 )
+
+/** **Download again** of [chapterId]: [pending] until it ended, and then what came of it in [outcome]. */
+data class DownloadAgainState(val chapterId: ChapterId, val pending: Boolean, val outcome: String? = null)
 
 /** How much of a chapter's current pages a download on this device has. */
 enum class ChapterDownload {

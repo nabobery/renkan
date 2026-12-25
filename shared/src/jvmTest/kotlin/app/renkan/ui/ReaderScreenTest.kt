@@ -1,45 +1,48 @@
 package app.renkan.ui
 
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.test.ExperimentalTestApi
-import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.test.MouseButton
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.performKeyInput
-import androidx.compose.ui.test.pressKey
-import androidx.compose.ui.test.requestFocus
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.click
+import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasProgressBarRangeInfo
-import androidx.compose.ui.test.onNodeWithContentDescription
-import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.onParent
+import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
-import androidx.compose.ui.test.MouseButton
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performMouseInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.swipeDown
 import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.test.swipeUp
-import androidx.compose.ui.test.assertIsSelected
-import androidx.compose.ui.test.click
-import androidx.compose.ui.test.onParent
-import androidx.compose.ui.test.onRoot
-import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.unit.LayoutDirection
+import app.renkan.library.LibraryActivity
 import app.renkan.library.storage.ReadingDirection
 import app.renkan.library.storage.ReadingMode
 import app.renkan.reader.PageTurn
-import androidx.compose.ui.test.v2.runComposeUiTest
-import app.renkan.library.LibraryActivity
 import app.renkan.reader.ReaderAction
 import app.renkan.reader.ReaderProblem
 import app.renkan.reader.ReaderView
 import app.renkan.reader.VisiblePage
-import androidx.compose.runtime.CompositionLocalProvider
-import androidx.compose.ui.platform.LocalLayoutDirection
-import androidx.compose.ui.test.getBoundsInRoot
-import androidx.compose.ui.unit.LayoutDirection
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -233,6 +236,40 @@ class ReaderScreenTest {
         }
         assertEquals(listOf("new pages"), calls)
     }
+
+    @Test
+    fun downloadAgainSaysItIsBeingAskedForAndThenWhatCameOfItAndIsTakenOnce() {
+        val problem = ReaderProblem("Page 2: This downloaded page is damaged. Download it again to read it.", setOf(ReaderAction.DownloadAgain, ReaderAction.Retry))
+        val reader = FakeReader("Ch. 7", showing.copy(notice = null, problem = problem))
+        val calls = mutableListOf<String>()
+        var pending by mutableStateOf(false)
+        var outcome by mutableStateOf<String?>(null)
+        runComposeUiTest {
+            setContent {
+                RenkanTheme(darkTheme = false) {
+                    ReaderScreen(
+                        reader, onBack = {},
+                        library = libraryActions(calls).copyWith(onDownloadAgain = { calls += "download again" }, downloadingAgain = pending, downloadAgainOutcome = outcome),
+                    )
+                }
+            }
+
+            onNodeWithText("Download again").performClick()
+            pending = true
+            onNodeWithText("Asking for the damaged pages…").assertIsDisplayed()
+            onNodeWithText("Download again").assertIsNotEnabled()
+            pending = false
+            outcome = "The damaged pages will be downloaded again. Retry once they are."
+            onNodeWithText("The damaged pages will be downloaded again. Retry once they are.").assertIsDisplayed()
+            onAllNodesWithText("Asking for the damaged pages…").assertCountEquals(0)
+        }
+        assertEquals(listOf("download again"), calls)
+    }
+
+    private fun ReaderLibraryActions.copyWith(onDownloadAgain: () -> Unit, downloadingAgain: Boolean, downloadAgainOutcome: String?) = ReaderLibraryActions(
+        activity, enabled, onRescan, onRelink, onCancel, onPreviousChapter, onNextChapter, questionOpen, onUseNewPages,
+        onDownloadAgain = onDownloadAgain, downloadingAgain = downloadingAgain, downloadAgainOutcome = downloadAgainOutcome,
+    )
 
     @Test
     fun problemWithPagesOutsideTheViewOffersWhatCanBeDoneFromTheKeyboardToo() {
