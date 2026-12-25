@@ -461,7 +461,7 @@ class OfflineReadingTest {
         assertTrue(state { it.editions.single().chapters.first().downloadPagesChanged }.editions.isNotEmpty())
         colours = colours + ("/1" to listOf(6, 7))
 
-        assertTrue(downloads.useNewPages(chapter))
+        assertEquals(NewDownloadPages.Queued, downloads.useNewPages(chapter))
 
         val current = db().read { it.manifestRevisions(chapter).last() }
         assertEquals(2, current.pages.size)
@@ -486,10 +486,30 @@ class OfflineReadingTest {
         listings.clear()
         asked.clear()
 
-        assertFalse(downloads.useNewPages(chapter))
+        assertEquals(NewDownloadPages.NotListed, downloads.useNewPages(chapter))
 
         assertEquals(emptyList(), listings.toList(), "The source was asked to list a chapter it no longer lists.")
         assertEquals(emptyList(), asked.toList())
+        assertEquals(before, request(chapter)!!.revisionId)
+        assertEquals(DownloadStatus.Failed(DownloadFailure.PagesChanged), request(chapter)!!.status)
+    }
+
+    @Test
+    fun useNewPagesOfATitleRemovedFromTheLibraryChangesNothingAndSaysTheDownloadIsStale() = offlineTest {
+        val (edition, chapters) = chapters()
+        val chapter = chapters.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        val before = db().read { it.manifestRevisions(chapter).last().id }
+        val enqueued = db().write { it.downloads.enqueue(listOf(chapter), DownloadOrigin.Person, Instant.fromEpochSeconds(1)).single() }
+        db().write { it.downloads.finish(enqueued.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.PagesChanged)) }
+        // The reader took the new pages already, so nothing more is asked of the source.
+        colours = colours + ("/1" to listOf(6, 7))
+        gateway.open(chapter, replacing = before).close()
+        db().write { it.removeEdition(edition, Instant.fromEpochSeconds(8)) }
+
+        assertEquals(NewDownloadPages.Stale, downloads.useNewPages(chapter))
+
+        // The request is not pointed at the new pages when it can't be retried.
         assertEquals(before, request(chapter)!!.revisionId)
         assertEquals(DownloadStatus.Failed(DownloadFailure.PagesChanged), request(chapter)!!.status)
     }

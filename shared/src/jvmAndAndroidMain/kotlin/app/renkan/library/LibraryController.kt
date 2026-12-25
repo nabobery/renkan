@@ -28,6 +28,7 @@ import app.renkan.library.index.EntryRole
 import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.offline.DownloadUnavailableException
 import app.renkan.library.offline.Downloads
+import app.renkan.library.offline.NewDownloadPages
 import app.renkan.library.offline.OfflineChapters
 import app.renkan.library.offline.StoredPageUnreadableException
 import app.renkan.library.storage.CategoryImpact
@@ -1025,7 +1026,12 @@ class LibraryController internal constructor(
         val downloads = downloads ?: return
         scope.launch {
             val notice = try {
-                if (downloads.useNewPages(chapterId)) DOWNLOADING_NEW_PAGES else DOWNLOAD_PAGES_SAME
+                when (downloads.useNewPages(chapterId)) {
+                    NewDownloadPages.Queued -> DOWNLOADING_NEW_PAGES
+                    NewDownloadPages.SamePages -> DOWNLOAD_PAGES_SAME
+                    NewDownloadPages.NotListed -> DOWNLOAD_NOT_LISTED
+                    NewDownloadPages.Stale -> DOWNLOAD_CHANGED
+                }
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
@@ -1895,6 +1901,8 @@ class LibraryController internal constructor(
         const val DOWNLOAD_NOT_CHECKED = "This device couldn't read the download to find its damaged pages. Nothing was deleted. Try again."
         const val DOWNLOAD_NOT_ASKED = "The download couldn't be asked for. Try again."
         const val DOWNLOADING_NEW_PAGES = "The chapter's new pages will be downloaded."
+        const val DOWNLOAD_NOT_LISTED = "Its source no longer lists the chapter, so its new pages can't be downloaded."
+        const val DOWNLOAD_CHANGED = "The download changed meanwhile, so nothing was changed. Try again from the chapter."
         const val DOWNLOAD_PAGES_SAME = "The source lists the same pages, so nothing changed."
         const val NAME_NEEDED = "Enter a name for the category."
 
