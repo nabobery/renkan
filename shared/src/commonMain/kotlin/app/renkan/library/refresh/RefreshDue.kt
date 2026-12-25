@@ -41,7 +41,8 @@ enum class RefreshHold {
  * [interval] before it still waits until then, so the wait is never longer than two intervals. A clock set back by
  * more can't be trusted, and a refresh is due now. With no finished run, a refresh is due now.
  *
- * An unfinished run skips the check of the interval, and is [RefreshDue.Running] once no hold applies.
+ * While the schedule is on, an unfinished run skips the check of the interval, and is [RefreshDue.Running] once no
+ * hold applies.
  * A due or unfinished run waits for the first [RefreshHold], in its order: with no network or an unknown one
  * whatever [unmeteredOnly] says, on a metered network while [unmeteredOnly], and while [batteryLow] if
  * [batteryNotLow]. A run not yet due reports [RefreshDue.NotYet] before any hold, so its caller knows when to ask
