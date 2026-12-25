@@ -42,12 +42,15 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.fail
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -479,5 +482,77 @@ class LibraryRefreshTest {
         assertNull(withTimeoutOrNull(300) { later.await() })
         cleanup.complete(Unit)
         assertIs<RefreshEnd.Finished>(third.await())
+    }
+    @Test
+    fun aTitleTheForegroundKeepsInterruptingLeavesTheRunUnfinishedForLater() = refreshTest {
+        val (background, foreground) = listOf(source(0), source(1))
+        val edition = title(background, "/a")
+        val entries = Channel<Unit>(Channel.UNLIMITED)
+        answering = {
+            entries.send(Unit)
+            awaitCancellation()
+        }
+        listen()
+
+        val running = scope.async { refresh.refresh(RefreshTrigger.Scheduled) }
+        repeat(3) {
+            entries.receive()
+            gateway.titles(foreground, SourceQuery.Popular, page = 1)
+        }
+        val end = select {
+            running.onAwait { it }
+            entries.onReceive { fail("The title was asked a fourth time.") }
+        }
+
+        assertEquals(RefreshEnd.Preempted, end)
+        val run = db.read { it.refresh.unfinishedRun() }!!.id
+        assertEquals(emptyList(), results(run))
+        answering = { listed(it, chapters = 2) }
+        assertEquals(RefreshEnd.Finished(run), refresh.resume())
+        assertEquals(listOf(RefreshResult(edition, RefreshOutcome.Refreshed, 1)), results(run))
+    }
+
+    @Test
+    fun aScheduledRunChecksItsConditionsBeforeAskingAnInterruptedTitleAgain() = refreshTest {
+        val (background, foreground) = listOf(source(0), source(1))
+        title(background, "/a")
+        val entries = Channel<Unit>(Channel.UNLIMITED)
+        answering = {
+            entries.send(Unit)
+            awaitCancellation()
+        }
+        listen()
+
+        val running = scope.async { refresh.refresh(RefreshTrigger.Scheduled) }
+        entries.receive()
+        network.value = NetworkKind.Metered
+        gateway.titles(foreground, SourceQuery.Popular, page = 1)
+        val end = select {
+            running.onAwait { it }
+            entries.onReceive { fail("The title was asked again on a metered network.") }
+        }
+
+        assertEquals(RefreshEnd.Held(RefreshHold.Metered), end)
+        assertEquals(emptyList(), results(db.read { it.refresh.unfinishedRun() }!!.id))
+    }
+
+    @Test
+    fun aSourceThatKeepsGettingAnotherAccountIsTriedThreeTimesInAll() = refreshTest {
+        val source = source(0)
+        val edition = title(source, "/a")
+        // Ends the source that added the title, so the refresh has to prepare it.
+        gateway.changeSecret(source, "key-again")
+        preparations.set(0)
+        code = {
+            gateway.changeSecret(source, "key-${preparations.get()}")
+            SourceFixture.code()
+        }
+        listen()
+
+        val end = assertIs<RefreshEnd.Finished>(refresh.refresh(RefreshTrigger.Scheduled))
+
+        assertEquals(3, preparations.get())
+        assertEquals(emptyList(), asked)
+        assertEquals(listOf(RefreshResult(edition, RefreshOutcome.SourceFailed)), results(end.run))
     }
 }
