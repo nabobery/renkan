@@ -25,6 +25,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -349,6 +350,36 @@ class OfflineStoreTest {
                 fault.clear()
             }
         }
+    }
+
+    @Test
+    fun aRepairStartedWhileAnotherRunsComparesThePagesTheFirstLeft(): Unit = runBlocking {
+        val copy = rows.add()
+        open().use { store ->
+            store.keepPage(copy, 0)
+            store.keepPage(copy, 1)
+            folder(copy).resolve("0").writeBytes(bytes[0].copyOf().also { it[0] = 'X'.code.toByte() })
+            val second = folder(copy).toRealPath().resolve("1")
+            val reading = CompletableDeferred<Unit>()
+            val release = java.util.concurrent.CountDownLatch(1)
+            // The first repair found page 0 damaged and is reading page 1 when the second starts.
+            files.opening = { path ->
+                if (path == second && reading.complete(Unit)) release.await()
+            }
+            val first = async(Dispatchers.IO) { store.dropDamaged(copy) }
+            reading.await()
+            val next = async(Dispatchers.IO) { store.dropDamaged(copy) }
+            // Unless it waits for the first, the second forgets page 0 too, and the download that keeps it again meanwhile.
+            val overlapped = withTimeoutOrNull(500) { next.await() } != null
+            if (overlapped) store.keepPage(copy, 0)
+            release.countDown()
+            assertEquals(listOf(rows.page(0)), first.await())
+            next.await()
+            if (!overlapped) store.keepPage(copy, 0)
+        }
+        assertEquals(listOf("0", "1"), names(copy))
+        assertEquals(listOf(0, 1), rows.pagesOf(copy))
+        assertContentEquals(bytes[0], folder(copy).resolve("0").readBytes())
     }
 
     @Test

@@ -47,10 +47,12 @@ import java.util.concurrent.atomic.AtomicInteger
 import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.name
 import kotlin.io.path.readBytes
+import kotlin.io.path.writeBytes
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -185,6 +187,37 @@ class ChapterDownloaderTest {
         // Once complete, nothing more is asked for.
         assertEquals(ChapterDownloadResult.Complete, downloader.download(chapter))
         assertEquals(3, requested.size)
+    }
+
+    @Test
+    fun pagesARepairForgetsWhileTheChapterDownloadsAreKeptAgainBeforeItEnds() = downloaderTest {
+        val chapter = chapter(source())
+        respond = { page, _ -> if (page.index == 2) throw SourceFailure(SourceProblem.ServerFailed) else StreamingFakeSources.whole(images[page.index]) }
+        assertIs<ChapterDownloadResult.Failed>(downloader.download(chapter))
+        assertEquals(listOf(0, 1), kept(chapter))
+        val copy = assertNotNull(db.read { it.offline.copyOf(chapter, it.manifestRevisions(chapter).last().id) })
+        root.resolve(copy.id.value).resolve("0").writeBytes(images[1])
+        val reached = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        respond = { page, _ ->
+            if (page.index == 2) {
+                reached.complete(Unit)
+                release.await()
+            }
+            StreamingFakeSources.whole(images[page.index])
+        }
+        requested.clear()
+
+        val download = scope.async { downloader.download(chapter) }
+        reached.await()
+        // The person asks for the damaged page again while the download fetches the last one.
+        assertEquals(listOf(revision(chapter).pages[0].id), store.dropDamaged(copy.id))
+        release.complete(Unit)
+
+        assertEquals(ChapterDownloadResult.Complete, download.await())
+        assertEquals(listOf(0, 1, 2), kept(chapter))
+        assertEquals(listOf(2, 0), requested)
+        images.forEachIndexed { index, image -> assertContentEquals(image, page(chapter, index)) }
     }
 
     @Test
