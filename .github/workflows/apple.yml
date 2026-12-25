@@ -10,6 +10,14 @@ on:
       - '*.gradle.kts'
       - iosApp/**
       - shared/**
+      - '!shared/src/androidDeviceTest/**'
+      - '!shared/src/androidHostTest/**'
+      - '!shared/src/androidMain/**'
+      - '!shared/src/capacityTest/**'
+      - '!shared/src/jvmAndAndroidMain/**'
+      - '!shared/src/jvmAndAndroidTest/**'
+      - '!shared/src/jvmMain/**'
+      - '!shared/src/jvmTest/**'
   push:
     branches: [main]
     paths:
@@ -20,6 +28,14 @@ on:
       - '*.gradle.kts'
       - iosApp/**
       - shared/**
+      - '!shared/src/androidDeviceTest/**'
+      - '!shared/src/androidHostTest/**'
+      - '!shared/src/androidMain/**'
+      - '!shared/src/capacityTest/**'
+      - '!shared/src/jvmAndAndroidMain/**'
+      - '!shared/src/jvmAndAndroidTest/**'
+      - '!shared/src/jvmMain/**'
+      - '!shared/src/jvmTest/**'
   workflow_dispatch:
 
 permissions:
