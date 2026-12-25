@@ -161,9 +161,12 @@ class OfflineStore private constructor(
         }
         leased?.await()
         withContext(Dispatchers.IO) { deleteTree(root.resolve(copy.value)) }
-        rows.forget(listOf(copy))
-        synchronized(state) { releasing -= copy }
-        freed.update { it + 1 }
+        // Once the rows are gone, whatever waits for room must hear of it, also when the deletion was cancelled meanwhile.
+        withContext(NonCancellable) {
+            rows.forget(listOf(copy))
+            synchronized(state) { releasing -= copy }
+            freed.update { it + 1 }
+        }
     }
 
     private val freed = MutableStateFlow(0L)

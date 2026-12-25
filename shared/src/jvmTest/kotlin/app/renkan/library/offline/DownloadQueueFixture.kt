@@ -1,5 +1,6 @@
 package app.renkan.library.offline
 
+import androidx.sqlite.SQLiteException
 import app.renkan.activation.ActivePackages
 import app.renkan.library.index.RemotePageImage
 import app.renkan.library.index.TestImages
@@ -15,6 +16,7 @@ import app.renkan.library.storage.SourceConfiguration
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceLabels
 import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
 import app.renkan.source.DownloadSource
 import app.renkan.source.FakeRunner
@@ -109,6 +111,9 @@ internal class QueueFixture(val db: LibraryDatabase, val path: String, val root:
     /** Runs once a copy's deletion committed its mark, before its files go. */
     @Volatile var releasingMarked: suspend () -> Unit = {}
 
+    /** Runs once a copy's deletion forgot its rows, before the store says a copy was deleted. */
+    @Volatile var forgotten: suspend () -> Unit = {}
+
     /** What the queue waited for, in order. */
     val queueWaits = CopyOnWriteArrayList<Duration>()
 
@@ -188,6 +193,17 @@ internal class QueueFixture(val db: LibraryDatabase, val path: String, val root:
         }
     }
 
+    /** Runs [sql] on a connection of its own once the queue's connection is not writing, since it waits for none. */
+    suspend fun whenFree(sql: String) = until("the library is free for $sql") {
+        try {
+            rawExecute(path, sql)
+            true
+        } catch (busy: SQLiteException) {
+            if (busy.message?.contains("database is locked") != true) throw busy
+            false
+        }
+    }
+
     /** Waits until the request of [chapter] is gone, which is how a finished download ends. */
     suspend fun untilDownloaded(chapter: ChapterId) = until("$chapter is downloaded") { request(chapter) == null }
 
@@ -226,6 +242,7 @@ internal suspend fun <T> queueFixture(db: LibraryDatabase, path: String, secrets
         val rows = LibraryOfflineRows(db)
         val marking = object : OfflineRows by rows {
             override suspend fun markReleasing(copy: OfflineCopyId): Boolean = rows.markReleasing(copy).also { fixture.releasingMarked() }
+            override suspend fun forget(copies: Collection<OfflineCopyId>) = rows.forget(copies).also { fixture.forgotten() }
         }
         fixture.store = OfflineStore.open(root, marking, QueueFixture.HEADROOM, fixture.files)
         return fixture.store.use {

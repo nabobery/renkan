@@ -1,6 +1,5 @@
 package app.renkan.library.offline
 
-import androidx.sqlite.SQLiteException
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DownloadFailure
 import app.renkan.library.storage.DownloadPause
@@ -9,7 +8,6 @@ import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.libraryTest
-import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
 import app.renkan.source.DownloadOpening
 import app.renkan.source.DownloadSource
@@ -37,17 +35,6 @@ import kotlinx.coroutines.withTimeout
  */
 class DownloadAccountTest {
     private val held = DownloadStatus.Waiting(DownloadWait.AccountChanged)
-
-    /** Runs [sql] on a connection of its own once the queue's connection is not writing, since it waits for none. */
-    private suspend fun QueueFixture.whenFree(sql: String) = until("the library is free for $sql") {
-        try {
-            rawExecute(path, sql)
-            true
-        } catch (busy: SQLiteException) {
-            if (busy.message?.contains("database is locked") != true) throw busy
-            false
-        }
-    }
 
     /** Downloads the first page of [chapter] and stops the queue while page 1 streams, so the copy is partial. */
     private suspend fun QueueFixture.partial(chapter: ChapterId) {

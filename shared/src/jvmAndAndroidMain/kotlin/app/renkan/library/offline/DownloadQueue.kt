@@ -105,12 +105,15 @@ class DownloadQueue(
     /** Runs each time the queue may start a download, before it reads which one, so tests can change something then. */
     internal var beforePick: () -> Unit = {}
 
+    /** Runs once an attempt ended with an outcome, before the queue stores it, so tests can change something then. */
+    internal var beforeRecord: suspend () -> Unit = {}
+
     /** How often the queue saw the app hidden, so tests can show it again only once it did. */
     internal val hides = MutableStateFlow(0)
 
     private val wakes = Channel<Unit>(Channel.CONFLATED)
 
-    /** Guards [started], [attempt] and [holds]. Never held across a suspension. */
+    /** Guards [started], [attempt], [holds] and [unsaved]. Never held across a suspension. */
     private val lock = Any()
     private var started = false
     private var attempt: Attempt? = null
@@ -118,9 +121,11 @@ class DownloadQueue(
     /** Callers of [holding] under way, while which no attempt starts. */
     private var holds = 0
 
+    /** What the library refused to store, which is stored again before anything else starts. */
+    private var unsaved: Unsaved? = null
+
     // Touched only by the loop.
     private val blocked = HashSet<SourceInstanceId>()
-    private var unsaved: (suspend () -> Unit)? = null
 
     @Volatile private var sourcesChanged = true
 
@@ -132,6 +137,14 @@ class DownloadQueue(
 
     /** [ended] completes once the attempt is over and no longer shown as running. */
     private class Attempt(val request: DownloadRequest, val job: Deferred<ChapterDownloadResult>, val ended: CompletableDeferred<Unit> = CompletableDeferred())
+
+    /**
+     * A write the library refused. One that stores the outcome of an attempt of [request] stores nothing once [dropped],
+     * which a resume of the request sets in the write that resumes it.
+     */
+    private class Unsaved(val request: DownloadRequestId?, val write: suspend (Unsaved) -> Unit) {
+        @Volatile var dropped = false
+    }
 
     /** An attempt that [admit] ended, with what to record of it, if anything. */
     private class AttemptEnded(val result: ChapterDownloadResult?) : Exception(null, null, false, false)
@@ -172,8 +185,11 @@ class DownloadQueue(
      * Queues a paused or waiting request again. For one waiting on [DownloadWait.AccountChanged] this is the person's
      * confirmation that it may go on as the source's new account.
      */
-    suspend fun resume(id: DownloadRequestId, expected: DownloadStatus): Boolean =
-        holding({ it.id == id }) { library.write { it.downloads.resume(id, expected) } }
+    suspend fun resume(id: DownloadRequestId, expected: DownloadStatus): Boolean = holding({ it.id == id }) {
+        // An outcome of an earlier attempt would otherwise land on the resumed request, which has its ID and state again.
+        val earlier = synchronized(lock) { unsaved?.takeIf { it.request == id } }
+        library.write { writer -> writer.downloads.resume(id, expected).also { if (it) earlier?.dropped = true } }
+    }
 
     /** Ends the request's download if it runs, then deletes the request. Its kept pages stay. */
     suspend fun cancel(id: DownloadRequestId, expected: DownloadState): Boolean =
@@ -272,9 +288,9 @@ class DownloadQueue(
 
     /** Whether the queue may start a download: what could not be stored is stored, and the device has room. */
     private suspend fun ready(): Boolean {
-        unsaved?.let { write ->
-            if (!saved(write)) return false
-            unsaved = null
+        synchronized(lock) { unsaved }?.let { pending ->
+            if (!saved { pending.write(pending) }) return false
+            synchronized(lock) { if (unsaved === pending) unsaved = null }
         }
         if (sourcesChanged) {
             sourcesChanged = false
@@ -309,7 +325,7 @@ class DownloadQueue(
 
     /** Stops the queue until [check] succeeds. */
     private fun stopUnsaved(check: suspend () -> Unit) {
-        unsaved = check
+        synchronized(lock) { unsaved = Unsaved(null) { check() } }
         mutableState.update { it.copy(stopped = DownloadQueueStop.StatusNotSaved) }
     }
 
@@ -338,18 +354,25 @@ class DownloadQueue(
             holds > 0 || !visible.value
         }
         mutableState.update { it.copy(running = request.id, waitingForTurn = source.waitingForTurn.value) }
-        val result = try {
-            if (cancelled) job.cancel()
-            job.await()
-        } catch (ended: AttemptEnded) {
-            ended.result
-        } catch (failure: Throwable) {
-            currentCoroutineContext().ensureActive()
-            // The download was cancelled; its request stays as it is.
-            if (failure is CancellationException) null else {
-                // The library failed, or an invariant broke: nothing is known of how the request ended.
-                stopUnsaved { library.write { } }
-                null
+        try {
+            val result = try {
+                if (cancelled) job.cancel()
+                job.await()
+            } catch (ended: AttemptEnded) {
+                ended.result
+            } catch (failure: Throwable) {
+                currentCoroutineContext().ensureActive()
+                // The download was cancelled; its request stays as it is.
+                if (failure is CancellationException) null else {
+                    // The library failed, or an invariant broke: nothing is known of how the request ended.
+                    stopUnsaved { library.write { } }
+                    null
+                }
+            }
+            // The attempt is over only once its outcome is stored, so whatever waits for it to end comes after that.
+            if (result != null) {
+                beforeRecord()
+                record(request, group, result, asked)
             }
         } finally {
             // A cancelled queue stops waiting at once, while the download may still be closing what it holds.
@@ -358,7 +381,6 @@ class DownloadQueue(
             mutableState.update { it.copy(running = null, waitingForTurn = false) }
             current.ended.complete(Unit)
         }
-        if (result != null) record(request, group, result, asked)
     }
 
     /** Checks, once the chapter is open as [revision], that [request] may still be downloaded, and pins its first pages. */
@@ -389,8 +411,8 @@ class DownloadQueue(
             is ChapterDownloadResult.Waiting -> if (result.reason == DownloadWait.AccountChanged) return else if (group != null) blocked += group
             else -> {}
         }
-        val write: suspend () -> Unit = { library.write { writer -> finish(writer, request, group, result) } }
-        if (!saved(write)) unsaved = write
+        val pending = Unsaved(request.id) { self -> library.write { writer -> if (!self.dropped) finish(writer, request, group, result) } }
+        if (!saved { pending.write(pending) }) synchronized(lock) { unsaved = pending }
     }
 
     /** The write that records [result]. The runner ends its attempt whatever [DownloadRequestsWriter.finish] returns. */

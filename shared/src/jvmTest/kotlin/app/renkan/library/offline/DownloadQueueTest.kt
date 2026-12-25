@@ -16,6 +16,7 @@ import app.renkan.source.SourceFailure
 import app.renkan.source.SourceProblem
 import app.renkan.source.StreamingFakeSources
 import java.io.IOException
+import java.nio.file.Files
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -32,10 +33,13 @@ import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 
 class DownloadQueueTest {
 
@@ -476,7 +480,8 @@ class DownloadQueueTest {
         queue.stopping(one) { store.release(copy) }
 
         assertNull(db.read { it.offline.copy(copy) })
-        assertEquals(emptyList(), names())
+        // The request is still queued, so a new copy of it may be under way by now.
+        assertFalse(Files.exists(root.resolve(copy.value)), "the deleted copy's files are gone")
     }
 
     @Test
@@ -565,5 +570,83 @@ class DownloadQueueTest {
 
         untilDownloaded(one)
         assertNull(queue.state.value.stopped)
+    }
+
+    @Test
+    fun anOutcomeOfAnAttemptThatEndedJustBeforeItsRequestWasPausedAndResumedIsNotStored() = queueTest {
+        val (one) = chapters(source())
+        val failing = AtomicBoolean(true)
+        respond = { _, index -> if (index == 0 && failing.get()) StreamingFakeSources.short(QueueFixture.IMAGES[0]) else StreamingFakeSources.whole(QueueFixture.IMAGES[index]) }
+        val ended = CompletableDeferred<Unit>()
+        val record = CompletableDeferred<Unit>()
+        queue.beforeRecord = {
+            queue.beforeRecord = {}
+            ended.complete(Unit)
+            withTimeout(10.seconds) { record.await() }
+        }
+        val (request) = enqueue(one)
+        start()
+        withTimeout(10.seconds) { ended.await() }
+        failing.set(false)
+        visible.value = false
+        assertTrue(db.write { it.downloads.pause(request.id, DownloadState.Queued) })
+
+        val resumed = scope.async { queue.resume(request.id, DownloadStatus.Paused(DownloadPause.ByPerson)) }
+        delay(QueueFixture.QUIET)
+        record.complete(Unit)
+
+        assertTrue(withTimeout(10.seconds) { resumed.await() })
+        assertEquals(DownloadStatus.Queued() to 0, request(one)?.let { it.status to it.attempts }, "no attempt is spent and no retry is set")
+    }
+
+    @Test
+    fun anOutcomeThatCouldNotBeStoredIsNotStoredOnceItsRequestWasPausedAndResumed() = queueTest {
+        val (one) = chapters(source())
+        val failing = AtomicBoolean(true)
+        val body = stalled(0)
+        respond = { _, index ->
+            when {
+                index == 0 && failing.get() -> StreamingFakeSources.short(QueueFixture.IMAGES[0])
+                index == 0 -> body.image(QueueFixture.IMAGES[0].size.toLong())
+                else -> StreamingFakeSources.whole(QueueFixture.IMAGES[index])
+            }
+        }
+        whenFree("CREATE TRIGGER refuse_retry BEFORE UPDATE OF attempts ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        val (request) = enqueue(one)
+        start()
+        withTimeout(10.seconds) { queue.state.first { it.stopped == DownloadQueueStop.StatusNotSaved } }
+        failing.set(false)
+        assertTrue(db.write { it.downloads.pause(request.id, DownloadState.Queued) })
+        whenFree("DROP TRIGGER refuse_retry")
+
+        assertTrue(queue.resume(request.id, DownloadStatus.Paused(DownloadPause.ByPerson)))
+
+        withTimeout(10.seconds) { body.stalled.await() }
+        assertEquals(DownloadStatus.Queued() to 0, request(one)?.let { it.status to it.attempts }, "the resumed request runs with no attempt spent")
+        assertNull(queue.state.value.stopped)
+    }
+
+    @Test
+    fun aDeletionCancelledJustAfterItForgotTheCopyStillLetsAFullQueueGoOn() = queueTest {
+        val source = source()
+        val (one, other) = chapters(source)
+        gateway.open(other).close()
+        val copy = db.write { it.offline.begin(other, it.manifestRevisions(other).last().id, now) }
+        files.free = QueueFixture.HEADROOM
+        enqueue(one)
+        start()
+        withTimeout(10.seconds) { queue.state.first { it.stopped == DownloadQueueStop.StorageFull } }
+        files.free = 1_000_000
+        val deleting = scope.launch(start = CoroutineStart.LAZY) { store.release(copy.id) }
+        // The rows are gone and the deletion is cancelled as their write returns.
+        forgotten = {
+            deleting.cancel()
+            yield()
+        }
+
+        deleting.join()
+
+        assertNull(db.read { it.offline.copy(copy.id) })
+        untilDownloaded(one)
     }
 }
