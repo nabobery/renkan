@@ -69,23 +69,27 @@ class RefreshDueTest {
     }
 
     @Test
-    fun aClockThatWentBackWaitsForOneIntervalAfterTheLastFinish() {
+    fun aClockThatWentBackWaitsOneIntervalFromNow() {
         for (interval in scheduled) {
             for (back in listOf(1.milliseconds, 1.hours, 30.days)) {
-                assertEquals(
-                    RefreshDue.NotYet(finished + interval.every!!),
-                    due(interval, now = finished - back),
-                    "$interval, clock back $back",
-                )
+                val now = finished - back
+                assertEquals(RefreshDue.NotYet(now + interval.every!!), due(interval, now = now), "$interval, clock back $back")
             }
         }
+    }
+
+    @Test
+    fun aClockThatWentBackAYearWaitsOnlyOneInterval() {
+        val now = finished - 365.days
+        assertEquals(RefreshDue.NotYet(now + 1.days), due(RefreshInterval.Daily, now = now))
+        assertEquals(RefreshDue.NotYet(now + 7.days), due(RefreshInterval.Weekly, now = now))
     }
 
     @Test
     fun aFinishAtTheEndOfTimeIsNotYetDueAndDoesNotOverflow() {
         val last = Instant.fromEpochSeconds(Long.MAX_VALUE)
         val result = due(RefreshInterval.Weekly, lastFinishedAt = last, now = finished)
-        assertEquals(RefreshDue.NotYet(last), result)
+        assertEquals(RefreshDue.NotYet(finished + 7.days), result)
     }
 
     @Test
