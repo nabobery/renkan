@@ -24,6 +24,8 @@ import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.OfflineCopy
 import app.renkan.library.storage.OfflineCopyState
+import app.renkan.library.storage.RemoteChapterListing
+import app.renkan.library.storage.RemoteEditionListing
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.reader.ChapterReader
 import app.renkan.reader.DesktopPageImaging
@@ -121,8 +123,10 @@ class OfflineReadingTest {
             }
         }
         val secrets = FakeSecrets()
+        val runner = FakeRunner { server }
+        val sessions = SourceSessions(runner, scope)
         val gateway: SourceGateway = SourceGateway(
-            { library.openDatabase() }, SourceSessions(FakeRunner { server }, scope), { ActivePackages { _, _ -> SourceFixture.code() } }, secrets,
+            { library.openDatabase() }, sessions, { ActivePackages { _, _ -> SourceFixture.code() } }, secrets,
         )
         val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
         private val stores = scope.async(start = kotlinx.coroutines.CoroutineStart.LAZY) {
@@ -166,6 +170,12 @@ class OfflineReadingTest {
         }
 
         suspend fun request(chapter: ChapterId): DownloadRequest? = db().read { it.downloads.requestFor(chapter) }
+
+        /** Stores a listing of [edition] without chapter `/1`, as a refresh would, without asking the source. */
+        suspend fun unlistFirst(edition: EditionId) = db().write { writer ->
+            val ticket = writer.remote.beginRefresh(edition)
+            writer.remote.refreshEdition(ticket, RemoteEditionListing(title.key, title.title, listOf(RemoteChapterListing("/2", "Ch. 2", "2"))), Instant.fromEpochSeconds(8))
+        }
 
         suspend fun close() {
             library.close()
@@ -267,6 +277,35 @@ class OfflineReadingTest {
         reader.settle()
         assertTrue(reader.drawFramesUntil { completed(chapter) }, "Reading every page did not complete the chapter.")
         assertEquals(listOf(2), asked.toList(), "Only the page that wasn't downloaded comes from the source.")
+    }
+
+    @Test
+    fun partialDownloadAsksItsSourceForNoPageOnceTheSourceStoppedListingTheChapter() = offlineTest {
+        // Enough pages that the last ones are read only once the person gets to them.
+        colours = colours + ("/1" to (1..12).toList())
+        val (edition, chapters) = chapters()
+        val chapter = chapters.first()
+        refusing = { it == 2 }
+        assertIs<ChapterDownloadResult.Failed>(download(chapter))
+        assertEquals(listOf(0, 1), kept(chapter))
+        refusing = { false }
+        listings.clear()
+        asked.clear()
+
+        val reader = open(chapter)
+        assertShows(1, reader.drawn())
+        reader.scrollBy(600f * 2)
+        assertShows(3, reader.drawn())
+        assertContains(asked.toList(), 2, "The page that wasn't downloaded did not come from the source.")
+        assertEquals(listOf("/1"), listings.toList())
+
+        listed = listOf("/2")
+        gateway.refresh(edition)
+        listings.clear()
+        reader.scrollBy(600f * 9)
+        assertContains(assertNotNull(reader.failed().problem).message, "wasn't downloaded")
+        assertFalse(11 in asked, "A page was asked of a source that no longer lists the chapter.")
+        assertEquals(emptyList(), listings.toList())
     }
 
     @Test
@@ -501,6 +540,39 @@ class OfflineReadingTest {
 
         assertEquals(emptyList(), listings.toList(), "The source was asked to list a chapter it no longer lists.")
         assertEquals(emptyList(), asked.toList())
+        assertEquals(before, request(chapter)!!.revisionId)
+        assertEquals(DownloadStatus.Failed(DownloadFailure.PagesChanged), request(chapter)!!.status)
+    }
+
+    @Test
+    fun useNewPagesAsksNothingOfASourceThatStoppedListingTheChapterWhileItWaitedForTheSource() = offlineTest {
+        val (edition, chapters) = chapters()
+        val chapter = chapters.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        val before = db().read { it.manifestRevisions(chapter).last().id }
+        val enqueued = db().write { it.downloads.enqueue(listOf(chapter), DownloadOrigin.Person, Instant.fromEpochSeconds(1)).single() }
+        db().write { it.downloads.finish(enqueued.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.PagesChanged)) }
+        colours = colours + ("/1" to listOf(6, 7))
+        sessions.end { true }
+        val starting = CompletableDeferred<Unit>()
+        val started = CompletableDeferred<Unit>()
+        runner.starting = {
+            starting.complete(Unit)
+            started.await()
+        }
+        listings.clear()
+        asked.clear()
+
+        val using = scope.async { downloads.useNewPages(chapter) }
+        // The source is starting for it when the refresh stops listing the chapter.
+        starting.await()
+        unlistFirst(edition)
+        started.complete(Unit)
+
+        assertEquals(NewDownloadPages.NotListed, using.await())
+        assertEquals(emptyList(), listings.toList(), "The source was asked to list a chapter it no longer lists.")
+        assertEquals(emptyList(), asked.toList())
+        assertEquals(before, db().read { it.manifestRevisions(chapter).last().id })
         assertEquals(before, request(chapter)!!.revisionId)
         assertEquals(DownloadStatus.Failed(DownloadFailure.PagesChanged), request(chapter)!!.status)
     }

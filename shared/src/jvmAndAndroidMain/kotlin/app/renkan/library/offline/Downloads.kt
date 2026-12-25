@@ -1,5 +1,6 @@
 package app.renkan.library.offline
 
+import app.renkan.library.ChapterRequirement
 import app.renkan.library.RemoteChapters
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DownloadFailure
@@ -13,6 +14,7 @@ import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.LibraryReader
 import app.renkan.library.storage.OfflineCopyStaleException
 import app.renkan.library.storage.OfflineCopyState
+import app.renkan.source.ChapterNotListedException
 import kotlin.time.Clock
 import kotlin.time.Instant
 
@@ -75,7 +77,11 @@ class Downloads(
         var pages = current.id
         if (request.revisionId == current.id) {
             val remote = remote ?: return NewDownloadPages.Stale
-            remote.open(chapterId, replacing = current.id).close()
+            try {
+                remote.open(chapterId, replacing = current.id, requires = setOf(ChapterRequirement.Listed)).close()
+            } catch (_: ChapterNotListedException) {
+                return NewDownloadPages.NotListed
+            }
             pages = db.read { it.manifestRevisions(chapterId).last().id }
             if (pages == current.id) return NewDownloadPages.SamePages
         }

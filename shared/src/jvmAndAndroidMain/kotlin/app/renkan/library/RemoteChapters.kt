@@ -11,7 +11,16 @@ interface RemoteChapters {
      * many there are, and records that, only when the library does not know yet or when the person
      * chose to replace revision [replacing], so a chapter that was opened before opens offline.
      *
+     * Each of [requires] is checked when the pages are opened, and again once the source is held, before each request.
+     *
      * @throws java.io.IOException when the source does not answer.
+     * @throws app.renkan.source.ChapterNotListedException when [ChapterRequirement.Listed] no longer holds.
      */
-    suspend fun open(chapterId: ChapterId, replacing: ManifestRevisionId? = null): ChapterPages
+    suspend fun open(chapterId: ChapterId, replacing: ManifestRevisionId? = null, requires: Set<ChapterRequirement> = emptySet()): ChapterPages
+}
+
+/** What an opening of a chapter from its source requires before it asks the source anything. */
+enum class ChapterRequirement {
+    /** The source's last listing of the chapter's title has the chapter. */
+    Listed,
 }

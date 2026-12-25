@@ -1178,15 +1178,16 @@ class LibraryController internal constructor(
 
     /**
      * [chapterId] read from its download of the current revision, or null when it has none that can be read now. The
-     * pages it lacks come from its source while the source lists the chapter. One the source no longer lists asks it
-     * nothing, so it opens only when every page is in the download as the store leased it.
+     * pages it lacks come from its source while the source lists the chapter, which is checked again before each request.
+     * One the source no longer lists asks it nothing, so it opens only when every page is in the download as the store
+     * leased it.
      */
     private suspend fun loadDownloaded(chapterId: ChapterId, carried: CarriedLayout?, stored: StoredChapter): LoadedChapter? {
         val copy = stored.copy ?: return null
         val current = stored.revisions.last()
         val listed = stored.listed != false
         val remote = remoteChapters?.takeIf { listed }
-        val pages = offline?.open(copy, current.pages.size, remote?.let { { it.open(chapterId) } }, wholeOnly = !listed) ?: return null
+        val pages = offline?.open(copy, current.pages.size, remote?.let { { it.open(chapterId, requires = setOf(ChapterRequirement.Listed)) } }, wholeOnly = !listed) ?: return null
         try {
             return loadChapter(chapterId, carried, stored, ChapterOrigin.Download(pages)) { pages }
         } catch (failure: Throwable) {

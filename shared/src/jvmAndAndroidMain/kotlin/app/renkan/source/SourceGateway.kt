@@ -3,6 +3,7 @@ package app.renkan.source
 import app.renkan.activation.ActivePackages
 import app.renkan.activation.Sha256
 import app.renkan.library.Agreement
+import app.renkan.library.ChapterRequirement
 import app.renkan.library.RemoteChapters
 import app.renkan.library.RemoteLinks
 import app.renkan.library.index.ChapterChangedException
@@ -252,12 +253,12 @@ class SourceGateway(
         }
     }
 
-    override suspend fun open(chapterId: ChapterId, replacing: ManifestRevisionId?): ChapterPages =
-        OpenedPages(opening(chapterId, replacing, SourcePriority.Foreground))
+    override suspend fun open(chapterId: ChapterId, replacing: ManifestRevisionId?, requires: Set<ChapterRequirement>): ChapterPages =
+        OpenedPages(opening(chapterId, replacing, SourcePriority.Foreground, requires = requires))
 
     /** Opens [chapterId] in the background, under the permission it has now even when its pages are known. */
     override suspend fun openForDownload(chapterId: ChapterId): DownloadOpening =
-        PinnedPages(opening(chapterId, replacing = null, SourcePriority.Background, pinned = true))
+        PinnedPages(opening(chapterId, replacing = null, SourcePriority.Background, pinned = true, requires = setOf(ChapterRequirement.Listed)))
 
     override suspend fun group(chapterId: ChapterId): SourceInstanceId? = load { reader ->
         reader.remote.remoteEditionOf(chapterId)?.let(reader.remote::remoteEdition)?.sourceId
@@ -266,17 +267,30 @@ class SourceGateway(
     private val mutableSourceChanges = MutableStateFlow(0L)
     override val sourceChanges: StateFlow<Long> = mutableSourceChanges.asStateFlow()
 
-    /** Throws [ChapterNotListedException] unless the source's last listing of its title has [chapterId]. */
-    private suspend fun requireListed(chapterId: ChapterId) {
-        if (load { it.remote.isListed(chapterId) } != true) throw ChapterNotListedException()
+    /** Throws [ChapterNotListedException] when [requires] has [ChapterRequirement.Listed] and the source's last listing of its title lacks [chapterId]. */
+    private suspend fun requireChapter(chapterId: ChapterId, requires: Set<ChapterRequirement>) {
+        if (requires.isNotEmpty()) load { reader -> requireChapter(reader, chapterId, requires) }
     }
 
-    /** An opening of [chapterId]. One [pinned] keeps the permission it has now also when its pages are known, and lists them only under that one. */
-    private suspend fun opening(chapterId: ChapterId, replacing: ManifestRevisionId?, priority: SourcePriority, pinned: Boolean = false): OpenedChapter {
+    private fun requireChapter(reader: LibraryReader, chapterId: ChapterId, requires: Set<ChapterRequirement>) {
+        if (ChapterRequirement.Listed in requires && reader.remote.isListed(chapterId) != true) throw ChapterNotListedException()
+    }
+
+    /**
+     * An opening of [chapterId] that asks for nothing unless [requires] holds. One [pinned] keeps the permission it has
+     * now also when its pages are known, and lists them only under that one.
+     */
+    private suspend fun opening(
+        chapterId: ChapterId,
+        replacing: ManifestRevisionId?,
+        priority: SourcePriority,
+        pinned: Boolean = false,
+        requires: Set<ChapterRequirement> = emptySet(),
+    ): OpenedChapter {
         val (source, chapter, known) = load { reader ->
             val edition = reader.remote.remoteEditionOf(chapterId)?.let(reader.remote::remoteEdition) ?: return@load null
             val stored = reader.remote.remoteChapters(edition.editionId).first { it.chapterId == chapterId }
-            if (pinned && !stored.listed) throw ChapterNotListedException()
+            requireChapter(reader, chapterId, requires)
             Triple(edition.sourceId, ListedChapter(stored.key, stored.name.orEmpty(), stored.number?.toFloatOrNull(), stored.groups), reader.manifestRevisions(chapterId).lastOrNull())
         } ?: throw SourceFailure(SourceProblem.NotFound)
         val account = accounts.withLock { accountOf(source) }
@@ -284,12 +298,12 @@ class SourceGateway(
             // Pages replaced by an earlier try of the same choice are not replaced again.
             if (known != null && known.id != replacing) {
                 val permission = if (pinned) load { it.remote.sourceTicket(source) }.also { requirePinnedAccount(source, account) } else null
-                OpenedChapter(chapterId, known.id, known.pages.size, source, account, chapter, priority, pinned, listed = null, permission)
+                OpenedChapter(chapterId, known.id, known.pages.size, source, account, chapter, priority, pinned, requires, listed = null, permission)
             } else {
-                val answer = ask(source, priority, isEmpty = { it.isEmpty() }, account = account.takeIf { pinned }, admit = { if (pinned) requireListed(chapterId) }) { it.pages(chapter) }
+                val answer = ask(source, priority, isEmpty = { it.isEmpty() }, account = account.takeIf { pinned }, admit = { requireChapter(chapterId, requires) }) { it.pages(chapter) }
                 if (answer.value.isEmpty()) throw SourceFailure(SourceProblem.Failed, "It lists no pages for this chapter.")
                 val revision = storeFrom(source, account) { writer -> storeListedPages(writer, answer, chapterId, known, replacing) }
-                OpenedChapter(chapterId, revision.id, revision.pages.size, source, account, chapter, priority, pinned, answer)
+                OpenedChapter(chapterId, revision.id, revision.pages.size, source, account, chapter, priority, pinned, requires, answer)
             }
         }
         return if (pinned) pinnedTo(source, account, opening) else opening()
@@ -531,6 +545,8 @@ class SourceGateway(
         private val priority: SourcePriority,
         /** Whether it asks the source only while it has [account], and ends with [AccountChangedException] once it got another. */
         private val pinned: Boolean,
+        /** Checked before each request once the source is held. */
+        private val requires: Set<ChapterRequirement>,
         listed: Answer<List<SourcePage>>?,
         @Volatile private var permission: SourceTicket? = listed?.ticket,
     ) : RemotePageSource, PageDigests {
@@ -539,15 +555,12 @@ class SourceGateway(
         private val listed = AtomicReference(listed)
 
         /** The same opening under the same permission, with nothing listed yet. */
-        fun askedAs(account: Int) = OpenedChapter(chapterId, revisionId, pageCount, source, account, chapter, priority, pinned, listed = null, permission)
+        fun askedAs(account: Int) = OpenedChapter(chapterId, revisionId, pageCount, source, account, chapter, priority, pinned, requires, listed = null, permission)
 
         /** The account the source is asked as only, when [pinned]. */
         private val pinnedAccount = account.takeIf { pinned }
 
-        /** Checked before each request once the source is held: a [pinned] opening asks for nothing once the chapter is no longer listed. */
-        private suspend fun admit() {
-            if (pinned) requireListed(chapterId)
-        }
+        private suspend fun admit() = requireChapter(chapterId, requires)
 
         override suspend fun open(page: PageReference): RemotePageImage {
             if (pinned) requirePinnedAccount(source, account) else accounts.withLock { requireAccount(source, account) }

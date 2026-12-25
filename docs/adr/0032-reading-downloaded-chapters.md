@@ -27,7 +27,7 @@ A chapter opened for reading has one of three origins:
 - A chapter opens from its download when it has no file, the person did not choose **Use new pages**, and the copy of its current revision is not being deleted. The copy is leased before its rows are read.
 - A page the copy keeps is read from its file, through the checks indexing makes and against the digest it was kept with. A page it lacks is looked up in the copy's rows again, since the download may have kept it since, and otherwise read from the source.
 - The source is opened only when the first page the copy lacks is read, so a complete download asks nothing of it.
-- A chapter whose source no longer lists it gets no source. A page its copy lacks then fails, and asks nothing.
+- A chapter whose source no longer lists it gets no source. A page its copy lacks then fails, and asks nothing. The source checks that it still lists the chapter once it is held, before each request, so a chapter a refresh stopped listing while it was open asks nothing more either.
 
 ### Completion
 
@@ -52,7 +52,7 @@ The open chapter holds the copy's lease until it closes or a retry replaces its 
 ### New pages at the source
 
 - **Use new pages** in the reader reads the source's new pages, as before, and leaves the download of the earlier pages as it is.
-- **Use new pages** on a chapter whose download failed because its source lists other pages works outside the reader. When the library still has the pages the download began with, Renkan asks the source for the new ones, as the reader would. It then points the request at the pages the library has now and retries it, with `usePages` and `retry`. It isn't offered for a chapter its source no longer lists, and when the source stopped listing it after the offer was shown, the source is asked nothing. The write checks again that the request still failed for that reason with the same pages, that the source lists the chapter and that its title is in the library, and rolls both steps back when either changes nothing, so the person is told the download changed rather than that the pages are the same.
+- **Use new pages** on a chapter whose download failed because its source lists other pages works outside the reader. When the library still has the pages the download began with, Renkan asks the source for the new ones, as the reader would. It then points the request at the pages the library has now and retries it, with `usePages` and `retry`. It isn't offered for a chapter its source no longer lists, and when the source stopped listing it after the offer was shown, even while Renkan waited for the source, the source is asked nothing. The write checks again that the request still failed for that reason with the same pages, that the source lists the chapter and that its title is in the library, and rolls both steps back when either changes nothing, so the person is told the download changed rather than that the pages are the same.
 - The copy of the earlier pages stays. A copy the person chose to keep stays until the person releases it, as [ADR 0029](./0029-downloaded-chapters.md) decides.
 
 ### Where a downloaded chapter opens

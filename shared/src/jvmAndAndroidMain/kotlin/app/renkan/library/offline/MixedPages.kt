@@ -13,6 +13,7 @@ import app.renkan.library.storage.OfflinePage
 import app.renkan.library.storage.PageId
 import app.renkan.library.storage.PageReference
 import app.renkan.reader.KeptPages
+import app.renkan.source.ChapterNotListedException
 import java.io.IOException
 import java.io.InputStream
 import java.util.concurrent.atomic.AtomicBoolean
@@ -29,8 +30,8 @@ import kotlinx.coroutines.withContext
 /**
  * The pages of a downloaded chapter. A page its copy keeps is read from its file, through the checks indexing made and
  * against the digest it was kept with. A page it lacks is looked up again, since a download may have kept it since, and
- * otherwise read from [source], which is opened when the first such page is read. Without a source, such a page fails
- * with [PageNotDownloadedException].
+ * otherwise read from [source], which is opened when the first such page is read. Without a source, or once the source
+ * no longer lists the chapter, such a page fails with [PageNotDownloadedException].
  *
  * Holds the copy's [lease] until it is closed and no read of a kept file still runs, so deleting the copy waits for the
  * reader. Pages read meanwhile still come from the files the lease keeps, and nothing is added to the copy.
@@ -79,7 +80,7 @@ internal class MixedPages(
         owner.ensureActive()
         if (!isKept(page.id)) lookAgainQuietly()
         val current = snapshot
-        val kept = current.pages[page.id] ?: return sourcePages().read(page, sink)
+        val kept = current.pages[page.id] ?: return readFromSource(page, sink)
         return readKept(current.files, kept, page, sink, caller)
     }
 
@@ -132,6 +133,13 @@ internal class MixedPages(
         } catch (_: Exception) {
             // The pages kept when the copy was last looked up are still read from their files.
         }
+    }
+
+    /** Reads a page the copy lacks from the source, which asks for nothing once it no longer lists the chapter. */
+    private suspend fun readFromSource(page: PageReference, sink: PageSink): CheckedImage = try {
+        sourcePages().read(page, sink)
+    } catch (_: ChapterNotListedException) {
+        throw PageNotDownloadedException()
     }
 
     private suspend fun sourcePages(): ChapterPages {
