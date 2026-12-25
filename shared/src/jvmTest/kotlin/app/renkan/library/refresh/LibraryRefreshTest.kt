@@ -555,4 +555,45 @@ class LibraryRefreshTest {
         assertEquals(emptyList(), asked)
         assertEquals(listOf(RefreshResult(edition, RefreshOutcome.SourceFailed)), results(end.run))
     }
+    @Test
+    fun aSourceWhoseExtensionCannotStartIsPreparedOnceForAllItsTitles() = refreshTest {
+        val source = source(0)
+        val titles = order(listOf(title(source, "/a"), title(source, "/b")))
+        // Ends the source that added the titles, so the refresh has to prepare it.
+        gateway.changeSecret(source, "key-again")
+        preparations.set(0)
+        code = { null }
+        listen()
+
+        val end = assertIs<RefreshEnd.Finished>(refresh.refresh(RefreshTrigger.Manual))
+
+        assertEquals(1, preparations.get())
+        assertEquals(emptyList(), asked)
+        assertEquals(titles.map { RefreshResult(it, RefreshOutcome.SourceUnavailable) }, results(end.run))
+    }
+
+    @Test
+    fun aResumedRunGivesWhatItLearnedOfASourceToItsOtherTitles() = refreshTest {
+        val (signedOut, fine) = listOf(source(0), source(1))
+        val (first, second) = order(listOf(title(signedOut, "/a"), title(signedOut, "/b")))
+        val other = title(fine, "/c")
+        val run = db.write {
+            val run = it.refresh.beginRun(RefreshTrigger.Scheduled, Clock.System.now()).id
+            it.refresh.record(run, RefreshResult(first, RefreshOutcome.SignInNeeded))
+            run
+        }
+        listen()
+
+        assertEquals(RefreshEnd.Finished(run), refresh.resume())
+
+        assertEquals(listOf("/c"), asked)
+        assertEquals(
+            setOf(
+                RefreshResult(first, RefreshOutcome.SignInNeeded),
+                RefreshResult(second, RefreshOutcome.SignInNeeded),
+                RefreshResult(other, RefreshOutcome.Refreshed, 1),
+            ),
+            results(run).toSet(),
+        )
+    }
 }

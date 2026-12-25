@@ -743,7 +743,13 @@ class SourceGateway(
         val (ticket, instance) = load { it.remote.sourceTicket(source) to it.remote.source(source)!! }
         if ((permission != null && permission != ticket) || (connection != null && connection != ticket.connection)) throw SourceFailure(SourceProblem.Unavailable)
         websites[source]?.session?.takeIf { it.isUnsaved }?.let { sessions.scope.launch { save(it) } }
-        val lease = reporting(source) { sessions.acquire(ticket, priority) { prepare(instance, ticket, account) } }
+        val lease = try {
+            reporting(source) { sessions.acquire(ticket, priority) { prepare(instance, ticket, account) } }
+        } catch (failure: SourceFailure) {
+            // Under a permission that changed meanwhile, the next call may start it.
+            if (failure.notStarted || load { it.remote.sourceTicket(source) } != ticket) throw failure
+            throw SourceFailure(failure.problem, failure.detail, failure, failure.refused, notStarted = true)
+        }
         try {
             admit()
             // One that runs already may have started for another account, and checked last so an account change under way is waited for.

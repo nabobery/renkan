@@ -160,21 +160,29 @@ class LibraryRefresh(
         stopping(library, running)?.let { return it }
         val run = library.write { it.refresh.beginRun(trigger, clock.now()) }.id
         lock.withLock { if (current === running) mutableActive.value = ActiveRefresh(run, running.askedByPerson) }
-        val plan = library.read { reader ->
-            planRefresh(reader.refresh.candidates(), reader.refresh.includedHiddenCategories(), reader.refresh.results(run).mapTo(HashSet()) { it.editionId })
+        val (plan, recorded) = library.read { reader ->
+            val candidates = reader.refresh.candidates()
+            val results = reader.refresh.results(run)
+            val instances = candidates.associate { it.editionId to it.sourceInstance }
+            val plan = planRefresh(candidates, reader.refresh.includedHiddenCategories(), results.mapTo(HashSet()) { it.editionId })
+            plan to results.mapNotNull { result -> instances[result.editionId]?.let { it to result.outcome } }
+        }
+        // What the run already learned of a source, also before it stopped.
+        val learned = HashMap<SourceInstanceId, RefreshOutcome>()
+        for ((instance, outcome) in recorded) {
+            if (instance !in learned && library.isOfTheSource(instance, outcome, notStarted = false)) learned[instance] = outcome
         }
         for (group in plan) {
-            // Once the source itself can't be asked, its other titles get the same outcome without asking it again.
-            var sourceOutcome: RefreshOutcome? = null
             for (edition in group.editions) {
                 stopping(library, running)?.let { return it }
-                val known = sourceOutcome
+                // Once the source itself can't be asked, its other titles get the same outcome without asking it again.
+                val known = learned[group.sourceInstance]
                 if (known != null) {
                     record(library, run, edition, known)
                 } else {
                     when (val asked = refreshTitle(library, running, run, edition)) {
                         is Asked.Stopped -> return asked.end
-                        is Asked.Recorded -> if (asked.outcome.isOfTheSource() && library.isUnusable(group.sourceInstance, asked.outcome)) sourceOutcome = asked.outcome
+                        is Asked.Recorded -> if (library.isOfTheSource(group.sourceInstance, asked.outcome, asked.notStarted)) learned[group.sourceInstance] = asked.outcome
                     }
                 }
             }
@@ -220,9 +228,12 @@ class LibraryRefresh(
         }
     }
 
-    /** What became of asking a title: the outcome it recorded, or how the run ended before the title got one. */
+    /**
+     * What became of asking a title: the outcome it recorded, or how the run ended before the title got one.
+     * [Recorded.notStarted] says the source could not be started.
+     */
     private sealed interface Asked {
-        data class Recorded(val outcome: RefreshOutcome) : Asked
+        data class Recorded(val outcome: RefreshOutcome, val notStarted: Boolean = false) : Asked
 
         data class Stopped(val end: RefreshEnd) : Asked
     }
@@ -236,6 +247,7 @@ class LibraryRefresh(
         var accountChanges = 0
         var preemptions = 0
         while (true) {
+            var notStarted = false
             val eligible = library.read { it.refresh.candidate(edition)?.isEligible(it.refresh.includedHiddenCategories()) == true }
             if (!eligible) return Asked.Recorded(record(library, run, edition, RefreshOutcome.Skipped))
             val failure = try {
@@ -253,11 +265,12 @@ class LibraryRefresh(
             } catch (_: ListingRefusedException) {
                 RefreshOutcome.ListingRefused
             } catch (failure: SourceFailure) {
+                notStarted = failure.notStarted
                 outcomeOf(library, failure.problem, edition)
             } catch (_: IOException) {
                 RefreshOutcome.SourceFailed
             }
-            if (failure != null) return Asked.Recorded(record(library, run, edition, failure))
+            if (failure != null) return Asked.Recorded(record(library, run, edition, failure), notStarted)
             stopping(library, running)?.let { return Asked.Stopped(it) }
         }
     }
@@ -273,10 +286,13 @@ class LibraryRefresh(
         else -> RefreshOutcome.SourceFailed
     }
 
-    /** Whether [outcome] says the source itself can't be asked: it can't for any title, or the library can't use it. */
-    private suspend fun LibraryDatabase.isUnusable(instance: SourceInstanceId, outcome: RefreshOutcome): Boolean {
-        if (outcome != RefreshOutcome.SourceUnavailable && outcome != RefreshOutcome.SourceTurnedOff) return true
-        return read { reader ->
+    /**
+     * Whether [outcome] of a title says [instance] itself can't be asked for any title. A source that is unavailable
+     * can't be when it [notStarted] or the library can't use it any more, and otherwise only for that title.
+     */
+    private suspend fun LibraryDatabase.isOfTheSource(instance: SourceInstanceId, outcome: RefreshOutcome, notStarted: Boolean): Boolean = when (outcome) {
+        RefreshOutcome.SignInNeeded, RefreshOutcome.SiteNotApproved, RefreshOutcome.RuntimeUnsupported -> true
+        RefreshOutcome.SourceUnavailable, RefreshOutcome.SourceTurnedOff -> notStarted || read { reader ->
             try {
                 reader.remote.sourceTicket(instance)
                 false
@@ -284,11 +300,6 @@ class LibraryRefresh(
                 true
             }
         }
-    }
-
-    private fun RefreshOutcome.isOfTheSource() = when (this) {
-        RefreshOutcome.SignInNeeded, RefreshOutcome.SiteNotApproved, RefreshOutcome.SourceUnavailable,
-        RefreshOutcome.SourceTurnedOff, RefreshOutcome.RuntimeUnsupported -> true
         RefreshOutcome.Refreshed, RefreshOutcome.SourceFailed, RefreshOutcome.ListingRefused, RefreshOutcome.Skipped -> false
     }
 
