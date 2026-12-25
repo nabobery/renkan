@@ -4,6 +4,9 @@
     <!-- Fetches the catalogs and packages of extension repositories the person adds. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
+    <!-- Tells whether the network is metered, so downloads can wait for an unmetered one. -->
+    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+
     <application
         android:name=".RenkanApplication"
         android:allowBackup="false"

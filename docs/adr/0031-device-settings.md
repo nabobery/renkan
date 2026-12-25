@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. The storage and the decision of whether a download may run are built. The settings screen, the adapter that reports Android's network, and the queue that asks the decision are not built yet.
+Proposed. The storage and the decision of whether a download may run are built, and so are the adapters that report the network on Android and the desktop ([ADR 0033](./0033-downloads-on-metered-networks.md)). The settings screen and the queue that asks the decision are not built yet.
 
 ## Context
 
