@@ -22,6 +22,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -143,7 +145,8 @@ class OfflineStore private constructor(
      * Forgets the kept pages of [copy] whose files no longer hold what was kept, so that a download keeps them again, and
      * returns them. Each file is read whole against its size and digest, and pages that read back intact stay. A damaged
      * page's file is deleted before its row: while the row is there nothing downloads the page, and a crash between the
-     * two loses only the row at the next start.
+     * two loses only the row at the next start. A repair cancelled before it deletes anything changes nothing, and one
+     * that began deleting finishes.
      * One repair runs at a time, and a download that kept a page before it was forgotten keeps it again. [beforeDeleting]
      * runs once damaged pages were found and before anything is deleted, and when it throws, nothing is deleted or forgotten.
      *
@@ -164,7 +167,9 @@ class OfflineStore private constructor(
         }
         if (damaged.isEmpty()) return emptyList()
         beforeDeleting()
-        return withContext(Dispatchers.IO) {
+        currentCoroutineContext().ensureActive()
+        // Once a file is deleted, its row is forgotten too, so a download keeps the page again.
+        return withContext(NonCancellable + Dispatchers.IO) {
             if (files.attributes(folder)?.isSymbolicLink == true) {
                 throw OfflineStorageException(OfflineStorageFailure.Unavailable, "The download's folder is a link.")
             }

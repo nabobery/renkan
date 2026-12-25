@@ -354,6 +354,56 @@ class OfflineStoreTest {
     }
 
     @Test
+    fun aRepairCancelledWhileItReadsPagesBackDeletesAndForgetsNothing(): Unit = runBlocking {
+        val copy = rows.add()
+        open().use { store ->
+            store.keepPage(copy, 0)
+            store.keepPage(copy, 1)
+            folder(copy).resolve("0").writeBytes(bytes[0].copyOf().also { it[0] = 'X'.code.toByte() })
+            val second = folder(copy).toRealPath().resolve("1")
+            val reading = CompletableDeferred<Unit>()
+            val release = java.util.concurrent.CountDownLatch(1)
+            files.opening = { path -> if (path == second && reading.complete(Unit)) release.await() }
+            val repair = async(Dispatchers.IO) { store.dropDamaged(copy) }
+            try {
+                reading.await()
+                repair.cancel()
+            } finally {
+                release.countDown()
+            }
+            assertFailsWith<CancellationException> { repair.await() }
+        }
+        assertEquals(listOf("0", "1"), names(copy))
+        assertEquals(listOf(0, 1), rows.pagesOf(copy))
+    }
+
+    @Test
+    fun aRepairCancelledOnceItBeganDeletingStillForgetsWhatItDeleted(): Unit = runBlocking {
+        val copy = rows.add()
+        open().use { store ->
+            store.keepPage(copy, 0)
+            store.keepPage(copy, 1)
+            folder(copy).resolve("0").writeBytes(bytes[0].copyOf().also { it[0] = 'X'.code.toByte() })
+            val dropping = CompletableDeferred<Unit>()
+            val cancelled = CompletableDeferred<Unit>()
+            rows.beforeDrop = {
+                dropping.complete(Unit)
+                cancelled.await()
+            }
+            val repair = async(Dispatchers.IO) { store.dropDamaged(copy) }
+            try {
+                dropping.await()
+                repair.cancel()
+            } finally {
+                cancelled.complete(Unit)
+            }
+            runCatching { repair.await() }
+        }
+        assertEquals(listOf("1"), names(copy))
+        assertEquals(listOf(1), rows.pagesOf(copy), "The file was deleted and its row kept, so nothing downloads the page.")
+    }
+
+    @Test
     fun aRepairStartedWhileAnotherRunsComparesThePagesTheFirstLeft(): Unit = runBlocking {
         val copy = rows.add()
         open().use { store ->

@@ -29,6 +29,9 @@ internal class FakeOfflineRows(private val pages: List<ByteArray>) : OfflineRows
     var beforeForget: (Collection<OfflineCopyId>) -> Unit = {}
     var beforeKeep: suspend () -> Unit = {}
 
+    /** Runs before pages are dropped. */
+    var beforeDrop: suspend () -> Unit = {}
+
     /** Ordinals of pages whose digest no read has established yet. */
     val withoutDigest = mutableSetOf<Int>()
 
@@ -100,6 +103,7 @@ internal class FakeOfflineRows(private val pages: List<ByteArray>) : OfflineRows
     }
 
     override suspend fun dropPages(missing: Map<OfflineCopyId, Collection<PageId>>) {
+        beforeDrop()
         calls += "drop " + missing.entries.joinToString { (copy, pages) -> "${copy.value}=${pages.joinToString(",") { it.value }}" }
         for ((copy, gone) in missing) {
             val stored = copies[copy] ?: continue
