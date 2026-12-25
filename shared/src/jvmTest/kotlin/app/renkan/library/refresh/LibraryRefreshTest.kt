@@ -413,6 +413,7 @@ class LibraryRefreshTest {
         assertEquals(run, db.read { it.refresh.latestFinishedRun() }!!.id)
         assertEquals(listOf(RefreshResult(edition, RefreshOutcome.Refreshed, 3)), results(run))
     }
+
     @Test
     fun aPersonWhoJoinsWhileAScheduledRunChecksItsConditionsGetsARefresh() = refreshTest {
         val edition = title(source(0), "/a")
@@ -484,6 +485,7 @@ class LibraryRefreshTest {
         cleanup.complete(Unit)
         assertIs<RefreshEnd.Finished>(third.await())
     }
+
     @Test
     fun aTitleTheForegroundKeepsInterruptingLeavesTheRunUnfinishedForLater() = refreshTest {
         val (background, foreground) = listOf(source(0), source(1))
@@ -556,6 +558,7 @@ class LibraryRefreshTest {
         assertEquals(emptyList(), asked)
         assertEquals(listOf(RefreshResult(edition, RefreshOutcome.SourceFailed)), results(end.run))
     }
+
     @Test
     fun aSourceWhoseExtensionCannotStartIsPreparedOnceForAllItsTitles() = refreshTest {
         val source = source(0)
@@ -597,35 +600,38 @@ class LibraryRefreshTest {
             results(run).toSet(),
         )
     }
+
     @Test
     fun aTitleExcludedWhileItsRequestWaitsBehindTheForegroundIsSkipped() = refreshTest {
         val (refreshed, browsed) = listOf(source(0), source(1))
         val edition = title(refreshed, "/a")
         db.write { it.settings.setNewChapters(edition, NewChapterRule.Queue) }
         val browsing = CompletableDeferred<Unit>()
-        val gate = CompletableDeferred<Unit>()
+        val answered = CompletableDeferred<Unit>()
         server.titles = { _, _ ->
             browsing.complete(Unit)
-            gate.await()
+            answered.await()
             ListedTitles(emptyList(), hasMore = false)
         }
-        val calling = CompletableDeferred<Unit>()
-        val signalling = object : RefreshSource {
-            override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshedEdition) -> T): T {
-                calling.complete(Unit)
-                return gateway.refreshTitle(editionId, askedByPerson, admit, alsoStore)
+        val starting = CompletableDeferred<Unit>()
+        val started = CompletableDeferred<Unit>()
+        runner.starting = { start ->
+            if (start.sourceId == sourceIds[0]) {
+                starting.complete(Unit)
+                started.await()
             }
         }
-        val runner = LibraryRefresh({ db }, signalling, network, batteryLow, scope)
         listen()
 
         val browse = scope.async { gateway.titles(browsed, SourceQuery.Popular, page = 1) }
         browsing.await()
-        val running = scope.async { runner.refresh(RefreshTrigger.Scheduled) }
-        calling.await()
-        db.write { it.refresh.setExcluded(edition, true) }
-        gate.complete(Unit)
+        val running = scope.async { refresh.refresh(RefreshTrigger.Scheduled) }
+        answered.complete(Unit)
         browse.await()
+        // The refresh holds its turn and starts the source when the title leaves the run.
+        starting.await()
+        db.write { it.refresh.setExcluded(edition, true) }
+        started.complete(Unit)
 
         val end = assertIs<RefreshEnd.Finished>(running.await())
         assertEquals(emptyList(), asked)
@@ -637,6 +643,7 @@ class LibraryRefreshTest {
     fun aTitleExcludedWhileItsSourceAnswersIsSkippedAndQueuesNothing() = refreshTest {
         val edition = title(source(0), "/a")
         db.write { it.settings.setNewChapters(edition, NewChapterRule.Queue) }
+        val stored = db.read { reader -> reader.remote.remoteChapters(edition).map { it.key } }
         answering = { title ->
             db.write { it.refresh.setExcluded(edition, true) }
             listed(title, chapters = 2)
@@ -648,7 +655,10 @@ class LibraryRefreshTest {
         assertEquals(listOf("/a"), asked)
         assertEquals(listOf(RefreshResult(edition, RefreshOutcome.Skipped)), results(end.run))
         assertEquals(emptyList(), db.read { it.downloads.requests() })
+        assertEquals(listOf("/a/1"), stored)
+        assertEquals(stored, db.read { reader -> reader.remote.remoteChapters(edition).map { it.key } })
     }
+
     @Test
     fun aSourceThatFailsToStartIsStartedOnceForAllItsTitles() {
         for (problem in listOf(SourceProblem.TimedOut, SourceProblem.Failed)) refreshTest {
