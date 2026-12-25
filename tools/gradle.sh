@@ -8,8 +8,9 @@
 # new log under build/gradle-logs/; --verbose also streams it. The summary keeps failing tasks,
 # compiler errors, test counts and the build result, then names the log.
 #
-# When a machine-wide `agent-heavy` lock is on PATH, Gradle runs under it, so parallel sessions on one
-# machine take turns. Exit status 75 then means Gradle did not start because the lock stayed busy.
+# When `agent-heavy` is on PATH, Gradle runs in one of its machine-wide slots, so parallel sessions on
+# one machine share a bounded number of heavy jobs. Exit status 75 then means Gradle did not start
+# because every slot stayed busy.
 set -uo pipefail
 
 root=$(cd "$(dirname "$0")/.." && pwd)
@@ -68,7 +69,7 @@ fi
 status=$?
 
 if [ "$status" = 75 ] && [ ! -s "$log" ]; then
-    echo "Gradle did not start: the machine's heavy-job lock stayed busy. Retry once later."
+    echo "Gradle did not start: the machine's heavy-job slots stayed busy. Retry once later."
     exit 75
 fi
 

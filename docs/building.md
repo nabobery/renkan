@@ -135,7 +135,7 @@ tools/device/emu.sh down                   # stop the emulator emu.sh started, a
 
 Every wait ends. Booting stops as soon as the emulator process exits and gives up after ten minutes, and each adb call ends after `RENKAN_ADB_TIMEOUT` seconds, 30 by default. `emu.sh test` fails when Gradle or a test fails and when no test ran. `ui.py wait-for` exits 1 when a `--fail-on` label appears, 2 on timeout, 3 when the process given by `--watch-pid` has exited and 4 when the device goes away. `ui.py` uses `--serial`, then `ANDROID_SERIAL`, then the only attached device.
 
-When a machine-wide `agent-heavy` lock is on `PATH`, the scripts run Gradle, emulator boots and device test runs under it, so parallel builds on one machine take turns. Exit status 75 then means the lock stayed busy and nothing started. Without it, they run directly, and two `emu.sh test` runs at once in one checkout can count each other's results.
+When `agent-heavy` is on `PATH`, the scripts run Gradle, emulator boots and device test runs under it, so parallel sessions on one machine share a bounded number of heavy jobs. Emulator boots and device tests also hold its `android-device` resource, so only one of them runs at a time; inside another `agent-heavy run` that lacks it, they refuse to start. Exit status 75 then means it stayed busy and nothing started. Without it, they run directly, and two `emu.sh test` runs at once in one checkout can count each other's results.
 
 The scripts' own tests use fake tools and need no device: `python3 -B -m unittest tools/device/test_device_tools.py`.
 

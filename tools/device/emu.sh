@@ -13,9 +13,11 @@
 # recorded. `test` fails when Gradle fails, when a test fails, and when no test ran at all. Each adb
 # call ends after RENKAN_ADB_TIMEOUT seconds, 30 by default.
 #
-# When a machine-wide `agent-heavy` lock is on PATH, `up` and `test` run under it, so parallel sessions
-# on one machine take turns, and `up` checks again for an attached emulator once it holds the lock.
-# Without the lock, two `test` runs at once in one checkout can count each other's results.
+# When `agent-heavy` is on PATH, `up` and `test` run under it holding its `android-device` resource, so
+# only one boot or device test runs at a time on the machine, and `up` checks again for an attached
+# emulator once it holds the resource. Inside another `agent-heavy run` that lacks the resource,
+# agent-heavy refuses to start them. Without agent-heavy, two `test` runs at once in one checkout can
+# count each other's results.
 set -uo pipefail
 
 root=$(cd "$(dirname "$0")/../.." && pwd)
@@ -131,6 +133,11 @@ boot() {
     printf 'Booted %s as %s (pid %s). Stop it with tools/device/emu.sh down.\n' "$avd" "$serial" "$pid"
 }
 
+holds_device() {
+    case ",${AGENT_HEAVY_RESOURCES:-}," in *,android-device,*) return 0 ;; esac
+    return 1
+}
+
 up() {
     local running avd
     running=$(attached_emulators) || exit 1
@@ -138,8 +145,8 @@ up() {
         printf 'Using the emulator already attached: %s\n' "$(printf '%s' "$running" | tr '\n' ' ')"
         return 0
     fi
-    if [ "${AGENT_HEAVY_HELD:-0}" != 1 ] && command -v agent-heavy >/dev/null 2>&1; then
-        exec agent-heavy run --label "emulator boot" -- "$0" up "$@"
+    if ! holds_device && command -v agent-heavy >/dev/null 2>&1; then
+        exec agent-heavy run --label "emulator boot" --resource android-device -- "$0" up "$@"
     fi
     avd=${1:-$("$ANDROID_HOME/emulator/emulator" -list-avds </dev/null 2>/dev/null | head -n 1)}
     [ -n "$avd" ] || die "No AVD exists. Create one in Android Studio's Device Manager or with avdmanager."
@@ -191,9 +198,10 @@ device_test() {
         esac
     done
     select_device
-    if [ "${AGENT_HEAVY_HELD:-0}" != 1 ] && command -v agent-heavy >/dev/null 2>&1; then
-        # Holding the lock from here on means every result newer than the marker is this run's.
-        exec agent-heavy run --label "device test" -- "$0" test ${class:+--class "$class"}
+    if ! holds_device && command -v agent-heavy >/dev/null 2>&1; then
+        # Holding the android-device resource from here on means every result newer than the marker
+        # is this run's.
+        exec agent-heavy run --label "device test" --resource android-device -- "$0" test ${class:+--class "$class"}
     fi
     marker=$(mktemp "$state/test-start.XXXXXX")
     local args=(:shared:connectedAndroidDeviceTest)

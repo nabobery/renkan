@@ -71,7 +71,7 @@ printf '%s\\n' "$@" > "$OUT/heavy-args"
 {before}
 while [ "$1" != -- ]; do shift; done
 shift
-AGENT_HEAVY_HELD=1 exec "$@"
+AGENT_HEAVY_HELD=1 AGENT_HEAVY_RESOURCES=android-device exec "$@"
 """)
 
     def gradlew(self, body):
@@ -380,6 +380,7 @@ esac
         result = self.box.run(["tools/device/emu.sh", "up"])
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("already attached", result.stdout)
+        self.assertIn("--resource\nandroid-device\n", (self.box.out / "heavy-args").read_text())
         self.assertFalse((self.box.out / "launched").exists())
 
     def test_boot_waits_for_the_emulator_it_launched(self):
@@ -528,6 +529,16 @@ sleep 1""")
         result = self.box.run(["tools/device/emu.sh", "test"], FAKE_DEVICES="emulator-5554\tdevice\n")
         self.assertNotEqual(result.returncode, 0, result.stdout)
         self.assertIn("No device tests ran", result.stderr)
+        self.assertIn("--resource\nandroid-device\n", (self.box.out / "heavy-args").read_text())
+
+    def test_device_tests_inside_a_slot_still_ask_for_the_device(self):
+        write_exe(self.box.bin / "agent-heavy", "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$OUT/heavy-args\"\nexit 2\n")
+        self.box.gradlew("echo ran > \"$OUT/ran\"\n")
+        result = self.box.run(["tools/device/emu.sh", "test"], AGENT_HEAVY_HELD="1",
+                              FAKE_DEVICES="emulator-5554\tdevice\n")
+        self.assertEqual(result.returncode, 2, result.stdout + result.stderr)
+        self.assertIn("--resource\nandroid-device\n", (self.box.out / "heavy-args").read_text())
+        self.assertFalse((self.box.out / "ran").exists())
 
     def test_boot_fails_fast_when_the_emulator_exits(self):
         write_exe(self.emulator, """#!/bin/sh
