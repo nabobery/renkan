@@ -56,13 +56,13 @@ class RefreshJobs(
     suspend fun run(retry: (Boolean) -> Unit = {}): Boolean {
         mutableStarts.update { it + 1 }
         val end = try {
-            attempt {
+            attempt(RUN_FAILED) {
                 prepare()
                 job.run(retry)
             }.onFailure { retry(false) }
         } finally {
             withContext(NonCancellable) {
-                attempt { release() }
+                attempt(RELEASE_FAILED) { release() }
                 sync()
             }
         }
@@ -72,8 +72,8 @@ class RefreshJobs(
 
     /** Schedules or cancels the periodic job as the settings say now, and returns what it did. */
     suspend fun sync(): RefreshJobSync {
-        val synced = attempt { scheduler.apply(database().read(RefreshJobScheduler::specOf)) }.getOrDefault(RefreshJobSync.Failed)
-        if (synced == RefreshJobSync.Rejected) Log.w(TAG, "The system refused the scheduled refresh job")
+        val synced = attempt(SYNC_FAILED) { scheduler.apply(database().read(RefreshJobScheduler::specOf)) }.getOrDefault(RefreshJobSync.Failed)
+        if (synced == RefreshJobSync.Rejected) Log.w(TAG, SYNC_REFUSED)
         mutableLastSync.value = synced
         return synced
     }
@@ -81,13 +81,19 @@ class RefreshJobs(
     private companion object {
         const val TAG = "RenkanRefresh"
 
-        /** [block]'s result, or its failure, which the log names only by its class, as it may quote a source. */
-        suspend fun <T> attempt(block: suspend () -> T): Result<T> = try {
+        // What the log says, which is all it says: a failure may quote a source or the library.
+        const val RUN_FAILED = "A scheduled refresh failed"
+        const val RELEASE_FAILED = "Ending the source process after a scheduled refresh failed"
+        const val SYNC_FAILED = "Setting the scheduled refresh job failed"
+        const val SYNC_REFUSED = "The system refused the scheduled refresh job"
+
+        /** [block]'s result, or its failure, which is logged as [failed] says and no more. */
+        suspend fun <T> attempt(failed: String, block: suspend () -> T): Result<T> = try {
             Result.success(block())
         } catch (stopped: CancellationException) {
             throw stopped
         } catch (failure: Exception) {
-            Log.w(TAG, "A scheduled refresh failed with ${failure::class.java.name}")
+            Log.w(TAG, failed)
             Result.failure(failure)
         }
     }
