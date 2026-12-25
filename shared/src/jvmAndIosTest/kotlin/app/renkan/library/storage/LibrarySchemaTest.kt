@@ -1082,9 +1082,14 @@ class LibrarySchemaTest {
             connection.execSQL("DELETE FROM offline_page WHERE copy_id = '$first'")
             connection.execSQL("DELETE FROM offline_copy WHERE id = '$first'")
             connection.execSQL(copy(first, "c", "r1"))
-            connection.execSQL("UPDATE offline_copy SET account_token = 'none' WHERE id = '$first'")
         }
         assertEquals(emptyList(), integrityProblems(path))
+        rawExecute(path, "UPDATE offline_copy SET account_token = 'none' WHERE id = '$first'")
+        assertEquals(listOf("offline_copy $first has an account without pages"), integrityProblems(path))
+        rawExecute(path, "UPDATE offline_copy SET account_token = NULL WHERE id = '$first'", page(page = "p1", bytes = 10))
+        assertEquals(listOf("offline_copy $first has pages without an account"), integrityProblems(path))
+        rawExecute(path, "UPDATE offline_copy SET state = 'releasing' WHERE id = '$first'")
+        assertEquals(emptyList(), integrityProblems(path), "a copy being deleted keeps what it had")
     }
 
     @Test
