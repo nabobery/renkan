@@ -598,6 +598,59 @@ class OfflineReadingTest {
     }
 
     @Test
+    fun useNewPagesAsksNothingOfTheSourceForATitleRemovedFromTheLibrary() = offlineTest {
+        val (edition, chapters) = chapters()
+        val chapter = chapters.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        val before = db().read { it.manifestRevisions(chapter).last().id }
+        val enqueued = db().write { it.downloads.enqueue(listOf(chapter), DownloadOrigin.Person, Instant.fromEpochSeconds(1)).single() }
+        db().write { it.downloads.finish(enqueued.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.PagesChanged)) }
+        colours = colours + ("/1" to listOf(6, 7))
+        db().write { it.removeEdition(edition, Instant.fromEpochSeconds(8)) }
+        listings.clear()
+
+        assertEquals(NewDownloadPages.Stale, downloads.useNewPages(chapter))
+
+        assertEquals(emptyList(), listings.toList(), "The source was asked for the pages of a title outside the library.")
+        assertEquals(before, db().read { it.manifestRevisions(chapter).last().id })
+        assertEquals(before, request(chapter)!!.revisionId)
+    }
+
+    @Test
+    fun useNewPagesOfATitleRemovedWhileItsSourceListsThePagesStoresNoNewPages() = offlineTest {
+        val (edition, chapters) = chapters()
+        val chapter = chapters.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        val before = db().read { it.manifestRevisions(chapter).last().id }
+        val old = assertNotNull(copy(chapter))
+        val enqueued = db().write { it.downloads.enqueue(listOf(chapter), DownloadOrigin.Person, Instant.fromEpochSeconds(1)).single() }
+        db().write { it.downloads.finish(enqueued.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.PagesChanged)) }
+        colours = colours + ("/1" to listOf(6, 7))
+        val listing = CompletableDeferred<Unit>()
+        val removed = CompletableDeferred<Unit>()
+        val listPages = server.pages
+        server.pages = { listed ->
+            listing.complete(Unit)
+            removed.await()
+            listPages(listed)
+        }
+
+        val using = scope.async { downloads.useNewPages(chapter) }
+        try {
+            listing.await()
+            db().write { it.removeEdition(edition, Instant.fromEpochSeconds(8)) }
+        } finally {
+            removed.complete(Unit)
+        }
+
+        assertEquals(NewDownloadPages.Stale, using.await())
+        assertEquals(before, db().read { it.manifestRevisions(chapter).last().id }, "The new pages were stored for a title outside the library.")
+        assertEquals(old, copy(chapter))
+        assertEquals(before, request(chapter)!!.revisionId)
+        assertEquals(DownloadStatus.Failed(DownloadFailure.PagesChanged), request(chapter)!!.status)
+    }
+
+    @Test
     fun closedPagesHoldTheDownloadUntilAReadOfItsFileStillRunningEnds() = offlineTest {
         val (_, chapters) = chapters()
         val chapter = chapters.first()

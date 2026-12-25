@@ -6,6 +6,7 @@ import app.renkan.library.Agreement
 import app.renkan.library.ChapterRequirement
 import app.renkan.library.RemoteChapters
 import app.renkan.library.RemoteLinks
+import app.renkan.library.titleInLibrary
 import app.renkan.library.index.ChapterChangedException
 import app.renkan.library.index.ChapterIndexLimits
 import app.renkan.library.index.ChapterPages
@@ -267,13 +268,14 @@ class SourceGateway(
     private val mutableSourceChanges = MutableStateFlow(0L)
     override val sourceChanges: StateFlow<Long> = mutableSourceChanges.asStateFlow()
 
-    /** Throws [ChapterNotListedException] when [requires] has [ChapterRequirement.Listed] and the source's last listing of its title lacks [chapterId]. */
+    /** Throws [ChapterNotListedException] or [TitleNotInLibraryException] unless [chapterId] meets [requires]. */
     private suspend fun requireChapter(chapterId: ChapterId, requires: Set<ChapterRequirement>) {
         if (requires.isNotEmpty()) load { reader -> requireChapter(reader, chapterId, requires) }
     }
 
     private fun requireChapter(reader: LibraryReader, chapterId: ChapterId, requires: Set<ChapterRequirement>) {
         if (ChapterRequirement.Listed in requires && reader.remote.isListed(chapterId) != true) throw ChapterNotListedException()
+        if (ChapterRequirement.InLibrary in requires && !reader.titleInLibrary(chapterId)) throw TitleNotInLibraryException()
     }
 
     /**
@@ -302,7 +304,11 @@ class SourceGateway(
             } else {
                 val answer = ask(source, priority, isEmpty = { it.isEmpty() }, account = account.takeIf { pinned }, admit = { requireChapter(chapterId, requires) }) { it.pages(chapter) }
                 if (answer.value.isEmpty()) throw SourceFailure(SourceProblem.Failed, "It lists no pages for this chapter.")
-                val revision = storeFrom(source, account) { writer -> storeListedPages(writer, answer, chapterId, known, replacing) }
+                val revision = storeFrom(source, account) { writer ->
+                    // A title that left the library while the source listed its pages gets none of them.
+                    if (ChapterRequirement.InLibrary in requires && !writer.titleInLibrary(chapterId)) throw TitleNotInLibraryException()
+                    storeListedPages(writer, answer, chapterId, known, replacing)
+                }
                 OpenedChapter(chapterId, revision.id, revision.pages.size, source, account, chapter, priority, pinned, requires, answer)
             }
         }

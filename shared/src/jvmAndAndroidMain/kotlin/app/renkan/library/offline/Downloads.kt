@@ -2,6 +2,7 @@ package app.renkan.library.offline
 
 import app.renkan.library.ChapterRequirement
 import app.renkan.library.RemoteChapters
+import app.renkan.library.titleInLibrary
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DownloadFailure
 import app.renkan.library.storage.DownloadOrigin
@@ -11,10 +12,10 @@ import app.renkan.library.storage.DownloadRequestStaleException
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.LibraryDatabase
-import app.renkan.library.storage.LibraryReader
 import app.renkan.library.storage.OfflineCopyStaleException
 import app.renkan.library.storage.OfflineCopyState
 import app.renkan.source.ChapterNotListedException
+import app.renkan.source.TitleNotInLibraryException
 import kotlin.time.Clock
 import kotlin.time.Instant
 
@@ -40,7 +41,7 @@ class Downloads(
         val db = database()
         val copy = db.read { reader ->
             // The queue takes only chapters of editions in the library, so a request it would refuse drops no pages first.
-            if (!reader.inLibrary(chapterId)) throw DownloadRequestStaleException("The chapter's title is not in the library.")
+            if (!reader.titleInLibrary(chapterId)) throw DownloadRequestStaleException("The chapter's title is not in the library.")
             reader.manifestRevisions(chapterId).lastOrNull()?.let { reader.offline.copyOf(chapterId, it.id) }
         }
         if (copy != null && copy.state != OfflineCopyState.Releasing) {
@@ -70,7 +71,11 @@ class Downloads(
      */
     suspend fun useNewPages(chapterId: ChapterId): NewDownloadPages {
         val db = database()
-        val (request, current, listed) = db.read { Triple(it.downloads.requestFor(chapterId), it.manifestRevisions(chapterId).lastOrNull(), it.remote.isListed(chapterId)) }
+        // The queue takes only chapters of titles in the library, so the source is asked nothing for one outside it.
+        val (request, current, listed) = db.read { reader ->
+            Triple(reader.downloads.requestFor(chapterId), reader.manifestRevisions(chapterId).lastOrNull(), reader.remote.isListed(chapterId))
+                .takeIf { reader.titleInLibrary(chapterId) }
+        } ?: return NewDownloadPages.Stale
         if (request == null || current == null || request.status != DownloadStatus.Failed(DownloadFailure.PagesChanged)) return NewDownloadPages.Stale
         // A source that no longer lists the chapter is asked nothing of it.
         if (listed != true) return NewDownloadPages.NotListed
@@ -78,9 +83,11 @@ class Downloads(
         if (request.revisionId == current.id) {
             val remote = remote ?: return NewDownloadPages.Stale
             try {
-                remote.open(chapterId, replacing = current.id, requires = setOf(ChapterRequirement.Listed)).close()
+                remote.open(chapterId, replacing = current.id, requires = setOf(ChapterRequirement.Listed, ChapterRequirement.InLibrary)).close()
             } catch (_: ChapterNotListedException) {
                 return NewDownloadPages.NotListed
+            } catch (_: TitleNotInLibraryException) {
+                return NewDownloadPages.Stale
             }
             pages = db.read { it.manifestRevisions(chapterId).last().id }
             if (pages == current.id) return NewDownloadPages.SamePages
@@ -90,7 +97,7 @@ class Downloads(
             db.write { writer ->
                 val now = writer.downloads.request(request.id)
                 val stillFailed = now != null && now.status == request.status && now.revisionId == request.revisionId
-                if (!stillFailed || writer.remote.isListed(chapterId) != true || !writer.inLibrary(chapterId)) throw DownloadRequestStaleException("The download changed.")
+                if (!stillFailed || writer.remote.isListed(chapterId) != true || !writer.titleInLibrary(chapterId)) throw DownloadRequestStaleException("The download changed.")
                 if (!writer.downloads.usePages(request.id, DownloadState.Failed, pages)) throw DownloadRequestStaleException("The download changed.")
                 // Throwing rolls back the new pages too, so the request stays as the person saw it.
                 if (!writer.downloads.retry(request.id, DownloadState.Failed)) throw DownloadRequestStaleException("The download can't be retried.")
@@ -100,10 +107,6 @@ class Downloads(
             NewDownloadPages.Stale
         }
     }
-
-    /** Whether [chapterId]'s edition is in the library, which is all the queue takes. */
-    private fun LibraryReader.inLibrary(chapterId: ChapterId): Boolean =
-        chapterEdition(chapterId)?.let(::edition)?.let { it.removedAt == null && it.added } == true
 }
 
 /** How [Downloads.useNewPages] ended. */

@@ -83,5 +83,8 @@ class SourcePreemptedException(cause: Throwable? = null) : Exception("The source
 /** The source's last listing of the title did not have the chapter, so a download does not ask the source for it. */
 class ChapterNotListedException : Exception("The source no longer lists the chapter.")
 
+/** The chapter's title left the library, so its source is asked nothing more for it and nothing it sent is stored. */
+class TitleNotInLibraryException : Exception("The chapter's title is not in the library.")
+
 /** The source got another account after the opening began, so nothing more is read or stored through it. */
 class AccountChangedException(cause: Throwable? = null) : Exception("The source got another account.", cause)
