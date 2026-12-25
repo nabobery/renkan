@@ -9,10 +9,6 @@ interface SourceSecrets {
     @Throws(IOException::class)
     suspend fun read(id: SourceInstanceId): String?
 
-    /** Whether [id] has a secret, also one that [read] can no longer read. */
-    @Throws(IOException::class)
-    suspend fun exists(id: SourceInstanceId): Boolean
-
     @Throws(IOException::class)
     suspend fun write(id: SourceInstanceId, secret: String)
 

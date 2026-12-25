@@ -310,7 +310,6 @@ class RuntimeRecoveryDeviceTest {
         val starts = AtomicInteger()
         val secrets = object : SourceSecrets {
             override suspend fun read(id: SourceInstanceId): String? = null
-            override suspend fun exists(id: SourceInstanceId) = false
             override suspend fun write(id: SourceInstanceId, secret: String) = Unit
             override suspend fun delete(id: SourceInstanceId) = Unit
         }

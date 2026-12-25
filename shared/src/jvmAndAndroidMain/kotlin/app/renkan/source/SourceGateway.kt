@@ -14,8 +14,11 @@ import app.renkan.library.index.PageSink
 import app.renkan.library.index.RemotePageImage
 import app.renkan.library.index.RemotePageSource
 import app.renkan.library.index.RemotePages
+import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.DownloadOutcome
+import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.EditionId
@@ -104,14 +107,11 @@ class SourceGateway(
      */
     private val accounts = Mutex()
 
-    /** Sources signed out while their downloads could not be made to wait for the person. Guarded by [accounts]. */
-    private val unmarked = HashSet<SourceInstanceId>()
-
-    /** Sources whose stored sign-out was read in this process, as [unmarked] says. Guarded by [accounts]. */
-    private val unmarkedRead = HashSet<SourceInstanceId>()
-
     /** How often each source got another account, or may have. Guarded by [accounts]. */
     private val accountChanges = HashMap<SourceInstanceId, Int>()
+
+    /** The account of each server source, as its stored key says once it was read. Guarded by [accounts]. */
+    private val serverTokens = HashMap<SourceInstanceId, AccountToken>()
 
     private val siteSessions = SiteSessions(secrets)
     private val mutableRefusals = MutableStateFlow(0L)
@@ -283,23 +283,28 @@ class SourceGateway(
 
     /** An opening of [chapterId]. One [pinned] keeps the permission it has now also when its pages are known, and lists them only under that one. */
     private suspend fun opening(chapterId: ChapterId, replacing: ManifestRevisionId?, priority: SourcePriority, pinned: Boolean = false): OpenedChapter {
-        val (source, chapter, known) = load { reader ->
+        val (source, chapter, known, server) = load { reader ->
             val edition = reader.remote.remoteEditionOf(chapterId)?.let(reader.remote::remoteEdition) ?: return@load null
             val stored = reader.remote.remoteChapters(edition.editionId).first { it.chapterId == chapterId }
             if (pinned && !stored.listed) throw ChapterNotListedException()
-            Triple(edition.sourceId, ListedChapter(stored.key, stored.name.orEmpty(), stored.number?.toFloatOrNull(), stored.groups), reader.manifestRevisions(chapterId).lastOrNull())
+            ChapterOfSource(
+                edition.sourceId,
+                ListedChapter(stored.key, stored.name.orEmpty(), stored.number?.toFloatOrNull(), stored.groups),
+                reader.manifestRevisions(chapterId).lastOrNull(),
+                reader.remote.source(edition.sourceId)?.configuration?.server != null,
+            )
         } ?: throw SourceFailure(SourceProblem.NotFound)
-        val account = accounts.withLock { accountOf(source) }
+        val (account, token) = accounts.withLock { accountOf(source) to if (pinned) currentAccount(source, server).token else null }
         val opening = suspend {
             // Pages replaced by an earlier try of the same choice are not replaced again.
             if (known != null && known.id != replacing) {
                 val permission = if (pinned) load { it.remote.sourceTicket(source) }.also { requirePinnedAccount(source, account) } else null
-                OpenedChapter(chapterId, known.id, known.pages.size, source, account, chapter, priority, pinned, listed = null, permission)
+                OpenedChapter(chapterId, known.id, known.pages.size, source, server, account, token, chapter, priority, pinned, listed = null, permission)
             } else {
                 val answer = ask(source, priority, isEmpty = { it.isEmpty() }, account = account.takeIf { pinned }, admit = { if (pinned) requireListed(chapterId) }) { it.pages(chapter) }
                 if (answer.value.isEmpty()) throw SourceFailure(SourceProblem.Failed, "It lists no pages for this chapter.")
                 val revision = storeFrom(source, account) { writer -> storeListedPages(writer, answer, chapterId, known, replacing) }
-                OpenedChapter(chapterId, revision.id, revision.pages.size, source, account, chapter, priority, pinned, answer)
+                OpenedChapter(chapterId, revision.id, revision.pages.size, source, server, account, token, chapter, priority, pinned, answer)
             }
         }
         return if (pinned) pinnedTo(source, account, opening) else opening()
@@ -324,6 +329,8 @@ class SourceGateway(
         if (first.pages.size != answer.value.size) throw ChapterChangedException("The source lists ${answer.value.size} pages instead of ${first.pages.size}.")
         return first
     }
+
+    private data class ChapterOfSource(val source: SourceInstanceId, val chapter: ListedChapter, val known: ManifestRevision?, val server: Boolean)
 
     /** Throws [AccountChangedException] once [source] got another account than [account], with [cause] if given. */
     private suspend fun requirePinnedAccount(source: SourceInstanceId, account: Int, cause: Throwable? = null) = accounts.withLock {
@@ -359,48 +366,29 @@ class SourceGateway(
         }
     }
 
-    /** Keeps [secret] for [source] and lets nothing go on with the one before. */
-    suspend fun changeSecret(source: SourceInstanceId, secret: String) = changingAccount(source) { secrets.write(source, secret) }
+    /**
+     * Keeps [secret], the key of server source [source], as a new account, and lets nothing go on with the one before. The
+     * key and its account are stored in one write.
+     */
+    suspend fun changeSecret(source: SourceInstanceId, secret: String) = changingAccount(source) {
+        serverTokens -= source
+        val token = AccountToken.random()
+        secrets.write(source, ServerKey(secret, token).encode())
+        serverTokens[source] = token
+        token
+    }
 
     /**
-     * Runs [change], then ends [source], so nothing the account before listed is stored any more. Also
-     * when [change] fails, because part of it may have been stored. First, in its own write, every
-     * download of the source that kept pages waits for the person to confirm the new account, so no
-     * restart or later opening goes on as it unasked. Nothing changes when that write fails, unless
-     * [unmarked] is given: then it stores that the downloads still wait to be held, in place of that
-     * write, and [change] runs as unmarked, and the failure is thrown after it. When [unmarked] fails,
-     * nothing changes either.
+     * Runs [change], which gives [source] the account it returns, then ends [source], so nothing the account before listed
+     * is stored any more. Also when [change] fails, because part of it may have been stored. Then, as far as the library
+     * can store it now, the downloads whose copies kept pages as another account show that they wait for the person. Each
+     * would wait once it began anyway.
      */
-    private suspend fun changingAccount(
-        source: SourceInstanceId,
-        unmarked: (suspend () -> Unit)? = null,
-        change: suspend (marked: Boolean) -> Unit,
-    ) = accounts.withLock {
-        val markFailure = try {
-            database().write { it.downloads.awaitAccount(source, app.renkan.library.storage.AccountToken.Unknown) }
-            this.unmarked -= source
-            null
-        } catch (failure: CancellationException) {
-            throw failure
-        } catch (failure: Exception) {
-            if (unmarked == null) throw failure
-            try {
-                unmarked()
-            } catch (storing: Throwable) {
-                storing.addSuppressed(failure)
-                throw storing
-            }
-            this.unmarked += source
-            unmarkedRead += source
-            failure
-        }
+    private suspend fun changingAccount(source: SourceInstanceId, change: suspend () -> AccountToken) = accounts.withLock {
         accountChanges[source] = accountOf(source) + 1
         mutableAccounts.update { it + 1 }
-        try {
-            change(markFailure == null)
-        } catch (failure: Throwable) {
-            markFailure?.let(failure::addSuppressed)
-            throw failure
+        val token = try {
+            change()
         } finally {
             try {
                 withContext(NonCancellable) { sessions.end { (it as SourceTicket).sourceId == source } }
@@ -408,7 +396,48 @@ class SourceGateway(
                 mutableSourceChanges.update { it + 1 }
             }
         }
-        if (markFailure != null) throw markFailure
+        try {
+            database().write { it.downloads.awaitAccount(source, token) }
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: Exception) {
+            // Shown once the download begins.
+        }
+    }
+
+    /**
+     * The account [source], a [server] source or a website source, makes its requests as now, and whether that is not
+     * stored yet. Called while holding [accounts].
+     */
+    private suspend fun currentAccount(source: SourceInstanceId, server: Boolean): CurrentAccount {
+        return try {
+            if (server) {
+                CurrentAccount(serverTokens.getOrPut(source) { secrets.read(source)?.let(ServerKey::decode)?.token ?: AccountToken.None }, unsaved = false)
+            } else {
+                val session = siteSessions.open(source)
+                CurrentAccount(session.token, session.isTokenUnsaved)
+            }
+        } catch (failure: IOException) {
+            throw SourceFailure(SourceProblem.Unavailable, cause = failure)
+        }
+    }
+
+    private class CurrentAccount(val token: AccountToken, val unsaved: Boolean)
+
+    private suspend fun isServer(source: SourceInstanceId): Boolean =
+        (load { it.remote.source(source) } ?: throw SourceFailure(SourceProblem.Unavailable)).configuration.server != null
+
+    override suspend fun account(source: SourceInstanceId): AccountToken {
+        val server = isServer(source)
+        return accounts.withLock { currentAccount(source, server).token }
+    }
+
+    override suspend fun <T> asAccount(source: SourceInstanceId, shown: AccountToken, write: (LibraryWriter) -> T): T {
+        val server = isServer(source)
+        return accounts.withLock {
+            if (currentAccount(source, server).token != shown) throw AccountChangedException()
+            database().write(write)
+        }
     }
 
     /** Called while holding [accounts]. */
@@ -490,13 +519,10 @@ class SourceGateway(
         }
     }
 
-    /**
-     * Forgets how the person signed in to [source] and ends what it does, also when the library cannot
-     * store that its downloads wait for the person: then that is kept in place of the cookies until it
-     * can be, and the failure is thrown afterwards. Only when that cannot be kept either does nothing change.
-     */
-    suspend fun signOut(source: SourceInstanceId) = changingAccount(source, unmarked = { siteSessions.signOutUnconfirmed(source) }) { marked ->
-        siteSessions.signOut(source, unconfirmedKept = !marked) { database().write { it.remote.endPermission(source) } }
+    /** Forgets how the person signed in to [source], which then has no account, and ends what it does. */
+    suspend fun signOut(source: SourceInstanceId) = changingAccount(source) {
+        siteSessions.signOut(source) { database().write { it.remote.endPermission(source) } }
+        AccountToken.None
     }
 
     /**
@@ -540,6 +566,7 @@ class SourceGateway(
     private inner class PinnedPages(private val opened: OpenedChapter) : DownloadOpening {
         private val pages = RemotePages(limits, opened, opened)
         override val revision: ManifestRevisionId get() = opened.revisionId
+        override val token: AccountToken get() = checkNotNull(opened.token)
 
         override suspend fun read(page: PageReference, sink: PageSink): CheckedImage {
             requirePinnedAccount(opened.source, opened.account)
@@ -571,7 +598,11 @@ class SourceGateway(
         val revisionId: ManifestRevisionId,
         private val pageCount: Int,
         val source: SourceInstanceId,
+        /** Whether [source] is a server source, which signs in with a key, rather than a website source. */
+        private val server: Boolean,
         val account: Int,
+        /** The account it was opened as, when [pinned]. */
+        val token: AccountToken?,
         private val chapter: ListedChapter,
         private val priority: SourcePriority,
         /** Whether it asks the source only while it has [account], and ends with [AccountChangedException] once it got another. */
@@ -584,7 +615,7 @@ class SourceGateway(
         private val listed = AtomicReference(listed)
 
         /** The same opening under the same permission, with nothing listed yet. */
-        fun askedAs(account: Int) = OpenedChapter(chapterId, revisionId, pageCount, source, account, chapter, priority, pinned, listed = null, permission)
+        fun askedAs(account: Int) = OpenedChapter(chapterId, revisionId, pageCount, source, server, account, token, chapter, priority, pinned, listed = null, permission)
 
         /** The account the source is asked as only, when [pinned]. */
         private val pinnedAccount = account.takeIf { pinned }
@@ -628,46 +659,48 @@ class SourceGateway(
         }
 
         /**
-         * Records a kept page of [copy] in the write that checks [account] and [permission], while no other account can
-         * begin. A copy of another revision is refused like one being deleted.
+         * Records a kept page of [copy] in the write that checks [permission], while no other account can begin. The page is
+         * kept only while the source is still the account [token] it was opened as, that is stored, and the copy has no
+         * pages of another one. A copy of another revision is refused like one being deleted.
          */
         suspend fun keep(copy: OfflineCopyId, page: PageToKeep, byteCount: Long, at: Instant): OfflineCopyState = accounts.withLock {
-            if (source !in unmarkedRead) {
-                val stored = try {
-                    siteSessions.isUnconfirmed(source)
-                } catch (failure: IOException) {
-                    throw DownloadsNotHeldException(failure)
-                }
-                if (stored) unmarked += source
-                unmarkedRead += source
-            }
-            if (source in unmarked) {
-                try {
-                    database().write { it.downloads.awaitAccount(source, app.renkan.library.storage.AccountToken.Unknown) }
-                } catch (failure: CancellationException) {
-                    throw failure
-                } catch (failure: Exception) {
-                    throw DownloadsNotHeldException(failure)
-                }
-                unmarked -= source
-                // A next process holds them again when this is not forgotten, which asks the person once more.
-                try {
-                    siteSessions.confirmed(source)
-                } catch (_: IOException) {
+            val token = checkNotNull(token)
+            val current = currentAccount(source, server)
+            var kept: AccountToken? = null
+            val state = if (accountOf(source) != account || current.token != token || current.unsaved) {
+                kept = load { it.offline.copyOf(chapterId, revisionId) }?.takeIf { it.id == copy }?.accountToken
+                null
+            } else {
+                database().write { writer ->
+                    val ticket = try {
+                        writer.remote.sourceTicket(source)
+                    } catch (failure: LibraryStaleStateException) {
+                        throw SourceFailure(SourceProblem.Unavailable, cause = failure)
+                    }
+                    if (ticket != checkNotNull(permission)) throw SourceFailure(SourceProblem.Unavailable)
+                    val stored = writer.offline.copyOf(chapterId, revisionId)?.takeIf { it.id == copy }
+                        ?: throw OfflineCopyStaleException("The download is not of these pages.")
+                    kept = stored.accountToken
+                    if ((kept ?: token) != token) null else writer.offline.keepPage(copy, page.pageId, page.sha256, byteCount, at, token)
                 }
             }
-            if (accountOf(source) != account) throw AccountChangedException()
+            if (state != null) return@withLock state
+            // A copy with pages of another account than the source's would make every attempt end here, and so would one
+            // whose account went away unsaved, until the person confirms.
+            if (current.unsaved || (kept != null && kept != current.token)) awaitPerson()
+            throw AccountChangedException()
+        }
+
+        /** Makes the chapter's queued request wait for the person, as far as the library can store that now. */
+        private suspend fun awaitPerson() = try {
             database().write { writer ->
-                if (writer.downloads.requestFor(chapterId)?.status == DownloadStatus.Waiting(DownloadWait.AccountChanged)) throw AccountChangedException()
-                val current = try {
-                    writer.remote.sourceTicket(source)
-                } catch (failure: LibraryStaleStateException) {
-                    throw SourceFailure(SourceProblem.Unavailable, cause = failure)
-                }
-                if (current != checkNotNull(permission)) throw SourceFailure(SourceProblem.Unavailable)
-                if (writer.offline.copyOf(chapterId, revisionId)?.id != copy) throw OfflineCopyStaleException("The download is not of these pages.")
-                writer.offline.keepPage(copy, page.pageId, page.sha256, byteCount, at)
+                val request = writer.downloads.requestFor(chapterId)?.takeIf { it.status is DownloadStatus.Queued } ?: return@write
+                writer.downloads.finish(request.id, DownloadState.Queued, DownloadOutcome.Wait(DownloadWait.AccountChanged))
             }
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: Exception) {
+            // Its next attempt waits once it began.
         }
 
         override suspend fun establish(page: PageReference, sha256: String, image: CheckedImage): String = storeFrom(source, account) {
@@ -826,7 +859,7 @@ class SourceGateway(
         secrets.read(source)
     } catch (failure: IOException) {
         throw SourceFailure(SourceProblem.SignInNeeded, cause = failure)
-    } ?: throw SourceFailure(SourceProblem.SignInNeeded)
+    }?.let(ServerKey::decode)?.key ?: throw SourceFailure(SourceProblem.SignInNeeded)
 
     private suspend fun siteSession(source: SourceInstanceId): SiteSession = try {
         siteSessions.open(source)

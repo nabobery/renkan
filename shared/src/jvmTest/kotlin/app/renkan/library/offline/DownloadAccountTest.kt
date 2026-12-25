@@ -1,7 +1,9 @@
 package app.renkan.library.offline
 
+import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DownloadFailure
+import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.DownloadPause
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
@@ -9,18 +11,18 @@ import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.withLibrary
+import app.renkan.source.AccountChangedException
 import app.renkan.source.DownloadOpening
 import app.renkan.source.DownloadSource
 import app.renkan.source.FakeSecrets
-import app.renkan.source.SiteCookies
-import app.renkan.source.SiteSessions
+import app.renkan.source.SourceAccess
 import app.renkan.source.StreamingFakeSources
+import java.nio.file.Files
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFails
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
-import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
@@ -30,8 +32,8 @@ import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 
 /**
- * A download that kept pages as one account goes on as another only once the person confirms it, also after a
- * restart, a pause or a preemption.
+ * A download goes on only as the account its copy's pages were kept as, and as another only once the person confirms the
+ * account they were shown, also after a restart, a pause, a preemption or an account that went away unseen.
  */
 class DownloadAccountTest {
     private val held = DownloadStatus.Waiting(DownloadWait.AccountChanged)
@@ -51,28 +53,48 @@ class DownloadAccountTest {
         assertEquals(DownloadStatus.Queued(), status(chapter))
     }
 
+    /** Lets the queue run, and checks that the request of [chapter] waits for the person while nothing more was kept or asked for. */
+    private suspend fun QueueFixture.waitsBeforeAnyPage(chapter: ChapterId, kept: List<Int> = listOf(0), asked: Int = 0) {
+        visible.value = true
+        untilStatus(chapter, held)
+        withTimeout(10.seconds) { queue.state.first { it.running == null } }
+        delay(QueueFixture.QUIET)
+        assertEquals(held, status(chapter))
+        assertEquals(kept, kept(chapter))
+        assertEquals(asked, requested.size, "pages asked for: $requested")
+    }
+
+    private suspend fun QueueFixture.tokenOf(chapter: ChapterId): AccountToken? = db.read { reader ->
+        reader.offline.copyOf(chapter, reader.manifestRevisions(chapter).last().id)?.accountToken
+    }
+
+    /** Refuses every change of a request, so no change of an account can show its downloads wait. */
+    private suspend fun QueueFixture.refuseHolds() =
+        whenFree("CREATE TRIGGER refuse_hold BEFORE UPDATE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
+
+    private suspend fun QueueFixture.allowHolds() = whenFree("DROP TRIGGER refuse_hold")
+
     @Test
     fun aRequestThatKeptPagesAsAnotherAccountWaitsForThePersonAcrossARestart() = libraryTest { path ->
+        val secrets = FakeSecrets()
         val (source, chapter) = withLibrary(path) { db ->
-            queueFixture(db, path) {
+            queueFixture(db, path, secrets) {
                 val source = source()
                 val (chapter) = chapters(source)
                 partial(chapter)
                 gateway.changeSecret(source, "another")
                 assertEquals(held, status(chapter))
-                stop()
                 source to chapter
             }
         }
         withLibrary(path) { db ->
-            queueFixture(db, path) {
-                secrets.kept[source] = "another"
+            queueFixture(db, path, secrets) {
                 start()
                 delay(QueueFixture.QUIET)
                 assertEquals(emptyList(), requested, "a restart asks nothing")
                 assertEquals(held, status(chapter))
 
-                assertTrue(queue.resume(request(chapter)!!.id, held))
+                assertTrue(queue.resume(request(chapter)!!.id, held, gateway.account(source)))
 
                 untilDownloaded(chapter)
                 assertEquals(listOf("/b/1" to 1, "/b/1" to 2), requested)
@@ -93,11 +115,12 @@ class DownloadAccountTest {
 
         assertEquals(held, status(chapter))
         assertFalse(queue.resume(request.id, DownloadStatus.Paused(DownloadPause.ByPerson)), "resuming the pause the person saw is not a confirmation")
+        assertFailsWith<IllegalArgumentException> { queue.resume(request.id, held) }
         assertEquals(0, db.write { it.downloads.resumeAll() })
         delay(QueueFixture.QUIET)
         assertEquals(listOf("/b/1" to 0, "/b/1" to 1), requested)
 
-        assertTrue(queue.resume(request.id, held))
+        assertTrue(queue.resume(request.id, held, gateway.account(source)))
         untilDownloaded(chapter)
     }
 
@@ -149,44 +172,37 @@ class DownloadAccountTest {
     }
 
     @Test
-    fun anAccountChangeWhoseMarkCannotBeStoredDoesNotHappen() = queueTest {
+    fun aKeyChangeWhoseDownloadsCannotShowTheyWaitStillHoldsThemBeforeAnyPage() = queueTest {
         val source = source()
         val (chapter) = chapters(source)
         partial(chapter)
+        requested.clear()
         val accounts = gateway.accountsChanged.value
-        whenFree("CREATE TRIGGER refuse_mark BEFORE UPDATE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        refuseHolds()
 
-        assertFails { gateway.changeSecret(source, "another") }
+        gateway.changeSecret(source, "another")
 
-        assertEquals("key-0", secrets.kept[source])
-        assertEquals(accounts, gateway.accountsChanged.value)
-        assertEquals(DownloadStatus.Queued(), status(chapter))
-        whenFree("DROP TRIGGER refuse_mark")
-        visible.value = true
-        untilDownloaded(chapter)
+        assertEquals(accounts + 1, gateway.accountsChanged.value)
+        assertEquals(DownloadStatus.Queued(), status(chapter), "the library refused to show it")
+        allowHolds()
+        waitsBeforeAnyPage(chapter)
     }
 
     @Test
-    fun aSignOutWhoseMarkCannotBeStoredKeepsNoPageOfItsDownloadsUntilTheMarkIsStored() = queueTest {
+    fun aSignOutWhoseDownloadsCannotShowTheyWaitKeepsNoPageSignedOut() = queueTest {
         val source = website()
         signIn(source)
         val (chapter) = chapters(source)
         partial(chapter)
-        whenFree("CREATE TRIGGER refuse_mark BEFORE UPDATE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
-        assertFails { gateway.signOut(source) }
+        requested.clear()
+        refuseHolds()
+
+        gateway.signOut(source)
+
+        assertNull(secrets.kept[source])
         assertEquals(DownloadStatus.Queued(), status(chapter))
-
-        visible.value = true
-        withTimeout(10.seconds) { queue.state.first { it.stopped == DownloadQueueStop.StatusNotSaved } }
-        assertEquals(listOf(0), kept(chapter), "nothing is kept signed out while the mark cannot be stored")
-
-        whenFree("DROP TRIGGER refuse_mark")
-        hideAndShow()
-        untilStatus(chapter, held)
-        withTimeout(10.seconds) { queue.state.first { it.running == null && it.stopped == null } }
-        delay(QueueFixture.QUIET)
-        assertEquals(held, status(chapter))
-        assertEquals(listOf(0), kept(chapter), "the download waits for the person once the mark is stored")
+        allowHolds()
+        waitsBeforeAnyPage(chapter)
     }
 
     @Test
@@ -207,80 +223,47 @@ class DownloadAccountTest {
         assertEquals(listOf(0, 1, 2), kept(chapter))
     }
 
-    /** Signs a website in, keeps the first page of its chapter, then signs out while the hold cannot be stored. */
-    private suspend fun QueueFixture.signedOutUnheld(): Pair<SourceInstanceId, ChapterId> {
-        val source = website()
-        signIn(source)
-        val (chapter) = chapters(source)
-        partial(chapter)
-        whenFree("CREATE TRIGGER refuse_mark BEFORE UPDATE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
-        assertFails { gateway.signOut(source) }
-        stop()
-        return source to chapter
-    }
-
-    @Test
-    fun aSignOutWhoseHoldCouldNotBeStoredKeepsNoPageAfterARestartUntilTheHoldIsStored() = libraryTest { path ->
+    /**
+     * Keeps the first page of a chapter, changes the source's account with [change] while nothing can show its downloads
+     * wait, as when the app ends just after storing the account, and checks that the next start asks for no page until
+     * the person confirms the account.
+     */
+    private fun changedThenRestarted(website: Boolean, change: suspend QueueFixture.(SourceInstanceId) -> Unit) = libraryTest { path ->
         val secrets = FakeSecrets()
-        val (source, chapter) = withLibrary(path) { db -> queueFixture(db, path, secrets) { signedOutUnheld() } }
-        withLibrary(path) { db ->
+        val (source, chapter) = withLibrary(path) { db ->
             queueFixture(db, path, secrets) {
-                // The site serves its pages to anyone signed out as well.
-                assertFalse(gateway.isSignedIn(source))
-                start()
-                withTimeout(10.seconds) { queue.state.first { it.stopped == DownloadQueueStop.StatusNotSaved } }
-                assertEquals(listOf(0), kept(chapter), "nothing is kept signed out while the hold cannot be stored")
+                val source = if (website) website().also { signIn(it) } else source()
+                val (chapter) = chapters(source)
+                partial(chapter)
+                refuseHolds()
+                change(source)
                 assertEquals(DownloadStatus.Queued(), status(chapter))
-
-                whenFree("DROP TRIGGER refuse_mark")
-                queue.shown()
-                untilStatus(chapter, held)
-                withTimeout(10.seconds) { queue.state.first { it.running == null && it.stopped == null } }
-                delay(QueueFixture.QUIET)
-                assertEquals(held, status(chapter))
-                assertEquals(listOf(0), kept(chapter))
-                assertNull(secrets.kept[source], "what waited to be held is forgotten once it is")
+                stop()
+                allowHolds()
+                source to chapter
             }
         }
-    }
-
-    @Test
-    fun aSignInAfterARestartHoldsTheDownloadsOfASignOutWhoseHoldCouldNotBeStored() = libraryTest { path ->
-        val secrets = FakeSecrets()
-        val (source, chapter) = withLibrary(path) { db -> queueFixture(db, path, secrets) { signedOutUnheld() } }
         withLibrary(path) { db ->
             queueFixture(db, path, secrets) {
-                assertEquals(SiteSessions.UNCONFIRMED_SIGN_OUT, secrets.kept[source])
-                assertEquals(DownloadStatus.Queued(), status(chapter))
-                whenFree("DROP TRIGGER refuse_mark")
-
-                signIn(source)
-
-                assertEquals(held, status(chapter))
-                assertNotNull(SiteCookies.decode(secrets.kept[source]!!), "the sign-in's cookies took its place")
-            }
-        }
-    }
-
-    @Test
-    fun aSignOutWhoseHoldCouldNotBeStoredHoldsTheDownloadsAfterARestartAlsoWhenWhatItKeptCannotBeRead() = libraryTest { path ->
-        val secrets = FakeSecrets()
-        val (source, chapter) = withLibrary(path) { db -> queueFixture(db, path, secrets) { signedOutUnheld() } }
-        secrets.unreadable += source
-        withLibrary(path) { db ->
-            queueFixture(db, path, secrets) {
-                whenFree("DROP TRIGGER refuse_mark")
-                assertFalse(gateway.isSignedIn(source))
                 start()
-                untilStatus(chapter, held)
-                withTimeout(10.seconds) { queue.state.first { it.running == null && it.stopped == null } }
-                delay(QueueFixture.QUIET)
-                assertEquals(held, status(chapter))
-                assertEquals(listOf(0), kept(chapter), "nothing is kept as the source signed out")
-                assertNull(secrets.kept[source], "what could not be read is forgotten once the downloads are held")
+                waitsBeforeAnyPage(chapter)
+
+                assertTrue(queue.resume(request(chapter)!!.id, held, gateway.account(source)))
+
+                untilDownloaded(chapter)
+                assertEquals(listOf("/b/1" to 1, "/b/1" to 2), requested, "the person was asked once")
             }
         }
     }
+
+    @Test
+    fun aSignInFollowedByARestartHoldsTheDownload() = changedThenRestarted(website = true) { signIn(it) }
+
+    @Test
+    fun aKeyChangeFollowedByARestartHoldsTheDownload() = changedThenRestarted(website = false) { gateway.changeSecret(it, "another") }
+
+    @Test
+    fun aSignOutFollowedByARestartHoldsTheDownload() = changedThenRestarted(website = true) { gateway.signOut(it) }
 
     @Test
     fun cookiesThatCannotBeReadAfterARestartHoldTheDownloadsOnce() = libraryTest { path ->
@@ -298,17 +281,121 @@ class DownloadAccountTest {
         withLibrary(path) { db ->
             queueFixture(db, path, secrets) {
                 start()
-                untilStatus(chapter, held)
-                withTimeout(10.seconds) { queue.state.first { it.running == null && it.stopped == null } }
-                assertEquals(listOf(0), kept(chapter), "the cookies may have been another account's")
-                assertNull(secrets.kept[source])
+                waitsBeforeAnyPage(chapter)
+                assertEquals(AccountToken.None, gateway.account(source), "the source asks as nobody")
 
-                assertTrue(queue.resume(request(chapter)!!.id, held))
+                assertTrue(queue.resume(request(chapter)!!.id, held, gateway.account(source)))
 
                 untilDownloaded(chapter)
                 assertEquals(listOf(0, 1, 2), kept(chapter), "the person was asked once")
             }
         }
+    }
+
+    @Test
+    fun aSignInThatEndedUnseenKeepsNoPageAsNobodyAlsoBeforeItIsStored() = queueTest {
+        val source = website()
+        signIn(source)
+        val (chapter) = chapters(source)
+        partial(chapter)
+        val signedIn = tokenOf(chapter)
+        requested.clear()
+        val saving = CompletableDeferred<Unit>()
+        val saved = CompletableDeferred<Unit>()
+        secrets.deleting = { saving.complete(Unit); withTimeout(10.seconds) { saved.await() } }
+        respond = { _, index ->
+            // The site ends the sign-in with the answer to the next page, which then comes as anyone's.
+            (runner.started.last().start.access as SourceAccess.Sites).renew(site, "session", null)
+            StreamingFakeSources.whole(QueueFixture.IMAGES[index])
+        }
+
+        visible.value = true
+        untilStatus(chapter, held)
+        withTimeout(10.seconds) { saving.await() }
+        withTimeout(10.seconds) { queue.state.first { it.running == null } }
+        assertEquals(listOf(0), kept(chapter), "nothing is kept while the end of the sign-in is not stored")
+        assertEquals(signedIn, tokenOf(chapter))
+        saved.complete(Unit)
+        delay(QueueFixture.QUIET)
+        assertEquals(listOf("/b/1" to 1), requested)
+        assertEquals(listOf(0), kept(chapter))
+        assertEquals(AccountToken.None, gateway.account(source))
+    }
+
+    @Test
+    fun aCompleteCopyThatLostAPageWaitsForThePersonAfterAnotherAccount() = libraryTest { path ->
+        val secrets = FakeSecrets()
+        val (source, chapter) = withLibrary(path) { db ->
+            queueFixture(db, path, secrets) {
+                val source = source()
+                val (chapter) = chapters(source)
+                enqueue(chapter)
+                start()
+                untilDownloaded(chapter)
+                val copy = db.read { reader -> reader.offline.copyOf(chapter, reader.manifestRevisions(chapter).last().id)!!.id }
+                stop()
+                Files.delete(root.resolve(copy.value).resolve("2"))
+                source to chapter
+            }
+        }
+        withLibrary(path) { db ->
+            queueFixture(db, path, secrets) {
+                assertEquals(listOf(0, 1), kept(chapter))
+                assertEquals(AccountToken.Legacy, tokenOf(chapter), "the copy keeps its account while it has a page")
+                gateway.changeSecret(source, "another")
+
+                db.write { it.downloads.enqueue(listOf(chapter), DownloadOrigin.Rule, now) }
+                start()
+
+                waitsBeforeAnyPage(chapter, kept = listOf(0, 1))
+            }
+        }
+    }
+
+    @Test
+    fun aConfirmationOfAnAccountTheSourceNoLongerHasIsRefused() = queueTest {
+        val source = source()
+        val (chapter) = chapters(source)
+        partial(chapter)
+        gateway.changeSecret(source, "second")
+        val shown = gateway.account(source)
+        val id = request(chapter)!!.id
+
+        gateway.changeSecret(source, "third")
+
+        assertFailsWith<AccountChangedException> { queue.resume(id, held, shown) }
+        assertEquals(held, status(chapter))
+        assertEquals(AccountToken.Legacy, tokenOf(chapter))
+        visible.value = true
+        delay(QueueFixture.QUIET)
+        assertEquals(listOf("/b/1" to 0, "/b/1" to 1), requested)
+
+        assertTrue(queue.resume(id, held, gateway.account(source)))
+        untilDownloaded(chapter)
+        assertEquals(listOf(0, 1, 2), kept(chapter))
+    }
+
+    @Test
+    fun aPersonsRequestAsTheAccountTheySawConfirmsItAndARulesNeverDoes() = queueTest {
+        val source = source()
+        val (chapter) = chapters(source)
+        partial(chapter)
+        gateway.changeSecret(source, "another")
+        assertTrue(queue.cancel(request(chapter)!!.id, DownloadState.Waiting))
+        requested.clear()
+
+        db.write { it.downloads.enqueue(listOf(chapter), DownloadOrigin.Rule, now) }
+        waitsBeforeAnyPage(chapter)
+        assertTrue(queue.cancel(request(chapter)!!.id, DownloadState.Waiting))
+        val before = gateway.account(source)
+        gateway.changeSecret(source, "third")
+        assertFailsWith<AccountChangedException> { queue.enqueue(source, before, listOf(chapter)) }
+        assertNull(request(chapter))
+
+        assertEquals(DownloadStatus.Queued(), queue.enqueue(source, gateway.account(source), listOf(chapter)).single().status)
+
+        untilDownloaded(chapter)
+        assertEquals(listOf("/b/1" to 1, "/b/1" to 2), requested)
     }
 
     @Test
@@ -323,10 +410,10 @@ class DownloadAccountTest {
         untilStatus(chapter, DownloadStatus.Failed(DownloadFailure.PagesChanged))
 
         gateway.changeSecret(source, "another")
-        assertEquals(held, status(chapter), "the mark replaces the failed request's reason")
+        assertEquals(held, status(chapter), "the hold replaces the failed request's reason")
         val id = request(chapter)!!.id
 
-        assertTrue(queue.resume(id, held))
+        assertTrue(queue.resume(id, held, gateway.account(source)))
         untilStatus(chapter, DownloadStatus.Failed(DownloadFailure.PagesChanged))
         assertTrue(db.write { it.downloads.usePages(id, DownloadState.Failed, new) })
         assertTrue(db.write { it.downloads.retry(id, DownloadState.Failed) })

@@ -1,7 +1,10 @@
 package app.renkan.library.offline
 
+import app.renkan.library.storage.AccountConfirmation
+import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DownloadFailure
+import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.DownloadOutcome
 import app.renkan.library.storage.DownloadRequest
 import app.renkan.library.storage.DownloadRequestId
@@ -81,10 +84,12 @@ data class RequestTries(val attempts: Int = 4, val waits: List<Duration> = listO
  * result that arrives late changes nothing (ADR 0030).
  *
  * A source that refuses for now makes its request wait and holds its other requests back until [DownloadSource.sourceChanges]
- * counts a change, after which every wait but [DownloadWait.AccountChanged] is queued again. Only the person's own
- * [resume] of such a request lets it go on as the source's new account. A full or failing device stops the whole queue
- * until a copy is deleted or the app is shown again, and so does an outcome the library could not store, which is stored
- * again before anything else starts.
+ * counts a change, after which every wait but [DownloadWait.AccountChanged] is queued again. A download goes on only as
+ * the account its copy's pages were kept as: one whose source has another waits on [DownloadWait.AccountChanged] before
+ * it asks for a page, until the person's own [resume] or [enqueue] confirms the account they were shown.
+ *
+ * A full or failing device stops the whole queue until a copy is deleted or the app is shown again, and so does an outcome
+ * the library could not store, which is stored again before anything else starts.
  */
 class DownloadQueue(
     private val library: LibraryDatabase,
@@ -183,13 +188,35 @@ class DownloadQueue(
 
     /**
      * Queues a paused or waiting request again. For one waiting on [DownloadWait.AccountChanged] this is the person's
-     * confirmation that it may go on as the source's new account.
+     * confirmation that it may go on as the account [shown], which they were shown as the source's.
+     *
+     * @throws AccountChangedException when the source has another account than [shown] now. Nothing changed.
+     * @throws IllegalArgumentException when confirming without [shown].
      */
-    suspend fun resume(id: DownloadRequestId, expected: DownloadStatus): Boolean = holding({ it.id == id }) {
+    suspend fun resume(id: DownloadRequestId, expected: DownloadStatus, shown: AccountToken? = null): Boolean = holding({ it.id == id }) {
         // An outcome of an earlier attempt would otherwise land on the resumed request, which has its ID and state again.
         val earlier = synchronized(lock) { unsaved?.takeIf { it.request == id } }
-        library.write { writer -> writer.downloads.resume(id, expected).also { if (it) earlier?.dropped = true } }
+        if (expected != DownloadStatus.Waiting(DownloadWait.AccountChanged)) {
+            return@holding library.write { writer -> writer.downloads.resume(id, expected).also { if (it) earlier?.dropped = true } }
+        }
+        requireNotNull(shown) { "Only the account the person was shown is confirmed." }
+        val chapter = library.read { it.downloads.request(id) }?.chapterId ?: return@holding false
+        val group = source.group(chapter) ?: return@holding false
+        source.asAccount(group, shown) { writer ->
+            writer.downloads.confirm(id, AccountConfirmation(group, shown)).also { if (it) earlier?.dropped = true }
+        }
     }
+
+    /**
+     * Asks for the person's [chapters] of [source], as [DownloadRequestsWriter.enqueue] does, and lets them go on as the
+     * account [shown], which they were shown as the source's.
+     *
+     * @throws AccountChangedException when the source has another account than [shown] now. Nothing was stored.
+     */
+    suspend fun enqueue(source: SourceInstanceId, shown: AccountToken, chapters: List<ChapterId>): List<DownloadRequest> =
+        this.source.asAccount(source, shown) { writer ->
+            writer.downloads.enqueue(chapters, DownloadOrigin.Person, now(), AccountConfirmation(source, shown))
+        }.also { wake() }
 
     /** Ends the request's download if it runs, then deletes the request. Its kept pages stay. */
     suspend fun cancel(id: DownloadRequestId, expected: DownloadState): Boolean =
@@ -347,7 +374,7 @@ class DownloadQueue(
             null
         }
         val asked = rechecks.get()
-        val job = async(start = CoroutineStart.LAZY) { downloader.download(request.chapterId) { revision -> admit(request, revision) } }
+        val job = async(start = CoroutineStart.LAZY) { downloader.download(request.chapterId) { opening -> admit(request, opening.revision, opening.token) } }
         val current = Attempt(request, job)
         val cancelled = synchronized(lock) {
             attempt = current
@@ -383,16 +410,22 @@ class DownloadQueue(
         }
     }
 
-    /** Checks, once the chapter is open as [revision], that [request] may still be downloaded, and pins its first pages. */
-    private suspend fun admit(request: DownloadRequest, revision: ManifestRevisionId) {
+    /**
+     * Checks, once the chapter is open as [revision] and the account [token], that [request] may still be downloaded, and
+     * pins its first pages. One whose copy has pages of another account waits for the person before anything is asked.
+     */
+    private suspend fun admit(request: DownloadRequest, revision: ManifestRevisionId, token: AccountToken) {
         val ends = library.write { writer ->
             val current = writer.downloads.request(request.id)
             when {
-                current == null || current.status !is DownloadStatus.Queued -> AttemptEnded(null)
-                current.revisionId == null -> if (writer.downloads.pinPages(request.id, DownloadState.Queued, revision)) null else AttemptEnded(null)
-                current.revisionId != revision -> AttemptEnded(ChapterDownloadResult.Superseded)
-                else -> null
+                current == null || current.status !is DownloadStatus.Queued -> return@write AttemptEnded(null)
+                current.revisionId == null -> if (!writer.downloads.pinPages(request.id, DownloadState.Queued, revision)) return@write AttemptEnded(null)
+                current.revisionId != revision -> return@write AttemptEnded(ChapterDownloadResult.Superseded)
             }
+            val kept = writer.offline.copyOf(request.chapterId, revision)?.accountToken
+            if (kept == null || kept == token) return@write null
+            writer.downloads.finish(request.id, DownloadState.Queued, DownloadOutcome.Wait(DownloadWait.AccountChanged))
+            AttemptEnded(null)
         }
         if (ends != null) throw ends
     }
@@ -406,8 +439,8 @@ class DownloadQueue(
             ChapterDownloadResult.Preempted, ChapterDownloadResult.Released -> return
             ChapterDownloadResult.StorageFull -> return stopForDevice(DownloadQueueStop.StorageFull, asked)
             ChapterDownloadResult.StorageUnavailable -> return stopForDevice(DownloadQueueStop.StorageUnavailable, asked)
-            // The source made the request wait itself, in the same lock, when it kept pages as the account before; one
-            // that kept none goes on as the new account.
+            // The source made the request wait itself when its copy has pages of another account; one that has none goes
+            // on as the new account.
             is ChapterDownloadResult.Waiting -> if (result.reason == DownloadWait.AccountChanged) return else if (group != null) blocked += group
             else -> {}
         }

@@ -362,7 +362,7 @@ class WebsiteGatewayTest {
         gateway.titles(source, SourceQuery.Popular, 1)
         withTimeout(10.seconds) { gateway.endedSignIns.first { it == 1L } }
         assertFalse(gateway.isSignedIn(source))
-        assertEquals(cookies("one").encode(), secrets.kept.getValue(source))
+        assertEquals(cookies("one"), SiteCookies.decode(secrets.kept.getValue(source)))
 
         val deleted = CompletableDeferred<Unit>()
         secrets.deletedOne = { deleted.complete(Unit) }
@@ -387,7 +387,7 @@ class WebsiteGatewayTest {
         repeat(2) { gateway.titles(source, SourceQuery.Popular, 1) }
         assertTrue(gateway.isSignedIn(source))
         assertEquals("session=two", access.session.header(site))
-        assertEquals(cookies("two").encode(), secrets.kept.getValue(source))
+        assertEquals(cookies("two"), SiteCookies.decode(secrets.kept.getValue(source)))
     }
 
     @Test
@@ -441,7 +441,7 @@ class WebsiteGatewayTest {
         val release = CompletableDeferred<Unit>()
         val restored = CompletableDeferred<Unit>()
         secrets.keeping = { storing.complete(Unit); release.await() }
-        secrets.keptOne = { if (secrets.kept.getValue(source) == cookies("one").encode()) restored.complete(Unit) }
+        secrets.keptOne = { if (SiteCookies.decode(secrets.kept.getValue(source)) == cookies("one")) restored.complete(Unit) }
         val asked = CompletableDeferred<Unit>()
         val answer = CompletableDeferred<Unit>()
         server.titles = { _, _ -> asked.complete(Unit); answer.await(); access.renew(site, "session", "one"); ListedTitles(listOf(title), false) }
@@ -466,7 +466,7 @@ class WebsiteGatewayTest {
         secrets.keptOne = { stored.complete(Unit) }
         assertTrue(access.renew(site, "session", "renewed"))
         withTimeout(10.seconds) { stored.await() }
-        assertEquals(cookies("renewed").encode(), secrets.kept.getValue(source))
+        assertEquals(cookies("renewed"), SiteCookies.decode(secrets.kept.getValue(source)))
     }
 
     @Test
@@ -550,26 +550,7 @@ class WebsiteGatewayTest {
 
         gateway.titles(source, SourceQuery.Popular, 1)
         assertNull(access.session.header(site))
-        assertEquals(mapOf(source to SiteSessions.UNCONFIRMED_SIGN_OUT), secrets.kept.toMap(), "its downloads still wait to be held")
-        assertFalse(gateway.isSignedIn(source))
-    }
-
-    @Test
-    fun aSignOutThatCanStoreNeitherTheHoldNorThatItWaitsChangesNothing() = websiteTest {
-        val source = source()
-        gateway.signIn(source, connection(source), cookies("one"))
-        val accounts = gateway.accountsChanged.value
-
-        database = { throw IOException("full") }
-        secrets.keeping = { throw IOException("full") }
-        assertFailsWith<IOException> { gateway.signOut(source) }
-        database = { db }
-        secrets.keeping = {}
-
-        assertEquals(accounts, gateway.accountsChanged.value)
-        assertTrue(gateway.isSignedIn(source))
-        gateway.titles(source, SourceQuery.Popular, 1)
-        assertEquals("session=one", access.session.header(site))
+        assertEquals(emptyMap(), secrets.kept.toMap())
     }
 
     @Test

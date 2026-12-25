@@ -10,7 +10,7 @@ import kotlin.uuid.Uuid
 @JvmInline
 value class AccountToken(val value: String) {
     init {
-        require(value in WORDS || (value.length == 32 && value.all { it in '0'..'9' || it in 'a'..'f' })) {
+        require(isToken(value)) {
             "An account token is 32 lowercase hexadecimal characters or one of $WORDS."
         }
     }
@@ -30,5 +30,10 @@ value class AccountToken(val value: String) {
         val None = AccountToken("none")
 
         fun random() = AccountToken(Uuid.random().toHexString())
+
+        /** The token [value] names, or null when it names none. */
+        fun parseOrNull(value: String): AccountToken? = if (isToken(value)) AccountToken(value) else null
+
+        private fun isToken(value: String) = value in WORDS || (value.length == 32 && value.all { it in '0'..'9' || it in 'a'..'f' })
     }
 }

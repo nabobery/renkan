@@ -260,7 +260,7 @@ class SourceControllerTest {
         val source = setUp()
         assertEquals("https://library.example", source.server)
         assertEquals(SourceStanding.Ready, source.standing)
-        assertEquals("the-key", secrets.kept[source.id])
+        assertEquals("the-key", secrets.key(source.id))
         assertFalse("the-key" in sources.state.value.toString())
         library.close()
         val stored = Files.list(root).use { files -> files.filter { it.fileName.toString().startsWith("library.db") }.toList() }
@@ -272,7 +272,7 @@ class SourceControllerTest {
         val first = setUp()
         sources.setUp(sources.state.value.offers[0], "https://LIBRARY.example:443", "other")
         assertTrue("already set up" in until { it.notice != null }.notice!!)
-        assertEquals("the-key", secrets.kept[first.id])
+        assertEquals("the-key", secrets.key(first.id))
         val second = setUp(1)
         assertEquals(listOf(first.id, second.id), until { it.sources.size == 2 }.sources.map { it.id })
     }
@@ -709,7 +709,7 @@ class SourceControllerTest {
         sources.open(ListedTitle("/old", "Old"))
         withTimeout(20_000) { heldUp.await() }
         sources.changeKey(source.id, "another-key")
-        withTimeout(20_000) { while (secrets.kept[source.id] != "another-key") kotlinx.coroutines.yield() }
+        withTimeout(20_000) { while (secrets.key(source.id) != "another-key") kotlinx.coroutines.yield() }
         go.complete(Unit)
         withTimeout(20_000) { reached.await() }
         sources.browse(source.id)
@@ -1221,7 +1221,7 @@ class SourceControllerTest {
         assertNull(early)
         library { "wasn't checked" in it.notice.orEmpty() }
         assertEquals(2, library.openDatabase().read { it.remote.remoteChapters(edition) }.size)
-        assertEquals("new-key", secrets.kept[source.id])
+        assertEquals("new-key", secrets.key(source.id))
     }
 
     @Test

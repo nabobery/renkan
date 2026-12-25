@@ -95,15 +95,15 @@ class ChapterDownloader(
 ) {
     /**
      * Keeps the pages of [chapterId]'s current revision that its copy lacks, in page order, and says how that ended.
-     * [admit] gets the opening's revision once the chapter is open, before anything is kept, and what it throws other
-     * than the failures of a download ends the download with that. Cancelling it keeps the pages kept so far.
+     * [admit] gets the opening once the chapter is open, before anything is kept or read, and what it throws other than
+     * the failures of a download ends the download with that. Cancelling it keeps the pages kept so far.
      */
-    suspend fun download(chapterId: ChapterId, admit: suspend (ManifestRevisionId) -> Unit = {}): ChapterDownloadResult {
+    suspend fun download(chapterId: ChapterId, admit: suspend (DownloadOpening) -> Unit = {}): ChapterDownloadResult {
         var revision: ManifestRevisionId? = null
         return try {
             trying { source.openForDownload(chapterId) }.use { opening ->
                 revision = opening.revision
-                admit(opening.revision)
+                admit(opening)
                 keepMissing(chapterId, opening)
             }
         } catch (failure: Throwable) {

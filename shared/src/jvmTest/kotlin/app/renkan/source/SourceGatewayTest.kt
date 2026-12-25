@@ -451,7 +451,7 @@ class SourceGatewayTest {
             if (!saved) secrets.keeping = { throw IOException("No space left") }
             val changing = scopeAsync { runCatching { gateway.changeSecret(source, "another") } }
             withTimeout(10_000) { ending.await() }
-            assertEquals(if (saved) "another" else "key-0", secrets.kept[source])
+            assertEquals(if (saved) "another" else "key-0", secrets.key(source))
             // The source still ends while the earlier answer is ready to be stored.
             released.complete(Unit)
             val early = withTimeoutOrNull(200) { refreshing.await() }

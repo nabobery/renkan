@@ -76,7 +76,8 @@ internal class FakeSecrets : SourceSecrets {
 
     override suspend fun read(id: SourceInstanceId): String? = kept[id]?.takeIf { id !in unreadable }
 
-    override suspend fun exists(id: SourceInstanceId): Boolean = kept.containsKey(id)
+    /** The server key kept for [id], without the account it is kept with. */
+    fun key(id: SourceInstanceId): String? = kept[id]?.let { ServerKey.decode(it)?.key }
 
     override suspend fun write(id: SourceInstanceId, secret: String) {
         keeping()

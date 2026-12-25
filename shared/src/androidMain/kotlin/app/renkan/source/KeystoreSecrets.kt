@@ -41,8 +41,6 @@ class KeystoreSecrets(private val directory: File) : SourceSecrets {
         }
     }
 
-    override suspend fun exists(id: SourceInstanceId): Boolean = access { fileOf(id).exists() }
-
     override suspend fun write(id: SourceInstanceId, secret: String) = access {
         val cipher = cipher(id) { init(Cipher.ENCRYPT_MODE, key() ?: newKey()) }
         val content = cipher.doFinal(secret.encodeToByteArray())

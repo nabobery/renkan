@@ -92,7 +92,6 @@ class DownloadDeviceTest {
 
     private val secrets = object : SourceSecrets {
         override suspend fun read(id: SourceInstanceId): String = "device-test"
-        override suspend fun exists(id: SourceInstanceId) = true
         override suspend fun write(id: SourceInstanceId, secret: String) = Unit
         override suspend fun delete(id: SourceInstanceId) = Unit
     }
