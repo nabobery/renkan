@@ -3,6 +3,7 @@ package app.renkan.ui
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -127,13 +128,24 @@ class DownloadQueueScreenTest {
     @Test
     fun cancelAndRetryNameTheirRow() = runComposeUiTest {
         show(DownloadQueueState(listOf(row(1), row(2, status = DownloadStatus.Failed(DownloadFailure.RetriesExhausted)), row(3, south))))
-        onNodeWithContentDescription("More actions for Title 3, Chapter 3").performClick()
+        onNodeWithContentDescription("More actions for Title 3, Chapter 3 from South").performClick()
         onNodeWithText("Cancel").performClick()
-        onNodeWithContentDescription("More actions for Title 2, Chapter 2").performClick()
+        onNodeWithContentDescription("More actions for Title 2, Chapter 2 from North").performClick()
         onNodeWithText("Retry").performClick()
-        onNodeWithContentDescription("More actions for Title 2, Chapter 2").performClick()
+        onNodeWithContentDescription("More actions for Title 2, Chapter 2 from North").performClick()
         onNodeWithText("Cancel").performClick()
         assertEquals(listOf("cancel ${id(3).value}", "retry ${id(2).value}", "cancel ${id(2).value}"), calls)
+    }
+
+    @Test
+    fun theSameChapterFromTwoSourcesHasItsOwnMenu() = runComposeUiTest {
+        val twin = { n: Int, source: DownloadSource -> DownloadQueueRow(id(n), source, "Same title", "Chapter 1", DownloadStatus.Failed(DownloadFailure.RetriesExhausted)) }
+        show(DownloadQueueState(listOf(twin(1, north), twin(2, south))))
+        onNodeWithContentDescription("More actions for Same title, Chapter 1 from South").performClick()
+        onNodeWithText("Retry").performClick()
+        onNodeWithContentDescription("More actions for Same title, Chapter 1 from North").performClick()
+        onNodeWithText("Cancel").performClick()
+        assertEquals(listOf("retry ${id(2).value}", "cancel ${id(1).value}"), calls)
     }
 
     @Test
@@ -144,7 +156,7 @@ class DownloadQueueScreenTest {
         statuses.forEachIndexed { n, status ->
             set(DownloadQueueState(listOf(row(n, status = status))))
             waitForIdle()
-            onNodeWithContentDescription("More actions for Title $n, Chapter $n").performClick()
+            onNodeWithContentDescription("More actions for Title $n, Chapter $n from North").performClick()
             onNodeWithText("Cancel").assertExists()
             if (status is DownloadStatus.Failed) onNodeWithText("Retry").assertExists() else onNodeWithText("Retry").assertDoesNotExist()
         }
@@ -163,5 +175,26 @@ class DownloadQueueScreenTest {
         waitForIdle()
         assertEquals(0, onAllNodes(progressBar).fetchSemanticsNodes().size)
         onNodeWithText("3/10").assertDoesNotExist()
+    }
+
+    @Test
+    fun theProgressBarShowsThePagesKept() = runComposeUiTest {
+        var set: (DownloadQueueState) -> Unit = {}
+        show(DownloadQueueState(listOf(row(1, progress = DownloadPageProgress(3, 10))))) { set = it }
+        fun shown(): ProgressBarRangeInfo =
+            onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo), useUnmergedTree = true)
+                .fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo]
+        fun assertShows(expected: Float, kept: Int, pages: Int) {
+            val info = shown()
+            assertEquals(0f..1f, info.range, "a determinate bar for $kept/$pages")
+            assertEquals(expected, info.current, 0.000001f, "$kept/$pages")
+            onNodeWithText("$kept/$pages").assertExists()
+        }
+        assertShows(0.3f, 3, 10)
+        for ((kept, pages) in listOf(7 to 10, 0 to 10, 10 to 10, 1 to 1_000_000, 999_999 to 1_000_000)) {
+            set(DownloadQueueState(listOf(row(1, progress = DownloadPageProgress(kept, pages)))))
+            waitForIdle()
+            assertShows(kept.toFloat() / pages, kept, pages)
+        }
     }
 }

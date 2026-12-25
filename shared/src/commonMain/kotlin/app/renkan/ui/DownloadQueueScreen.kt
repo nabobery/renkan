@@ -171,7 +171,7 @@ private fun QueueItemMenu(row: DownloadQueueRow, onCancel: (DownloadRequestId) -
     var expanded by remember { mutableStateOf(false) }
     val close = { expanded = false }
     Box {
-        IconButton(onClick = { expanded = true }) { Icon(MoreActions, contentDescription = "More actions for ${row.title}, ${row.chapter}") }
+        IconButton(onClick = { expanded = true }) { Icon(MoreActions, contentDescription = "More actions for ${row.title}, ${row.chapter} from ${row.source.name}") }
         DropdownMenu(expanded = expanded, onDismissRequest = close) {
             if (row.status is DownloadStatus.Failed) {
                 DropdownMenuItem(

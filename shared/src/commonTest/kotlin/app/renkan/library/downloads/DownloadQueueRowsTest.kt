@@ -27,6 +27,18 @@ class DownloadQueueRowsTest {
     }
 
     @Test
+    fun theStateKeepsItsOwnRowsWhenTheCallersListChanges() {
+        val given = mutableListOf(row(1, south), row(2, north))
+        val state = DownloadQueueState(given, paused = true)
+        given += row(3, south)
+        given[0] = row(4, north, progress = DownloadPageProgress(1, 2))
+        given += row(5, north, progress = DownloadPageProgress(1, 2))
+        assertEquals(listOf(row(1, south), row(2, north)), state.rows)
+        assertEquals(listOf(DownloadQueueSection(south, listOf(row(1, south))), DownloadQueueSection(north, listOf(row(2, north)))), state.sections)
+        assertEquals(DownloadQueueState(listOf(row(1, south), row(2, north)), paused = true), state)
+    }
+
+    @Test
     fun anEmptyQueueHasNoSections() {
         assertEquals(emptyList(), DownloadQueueState().sections)
     }
