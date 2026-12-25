@@ -1,5 +1,9 @@
 package app.renkan.library.storage
 
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.hours
+
 /**
  * A setting of this device, kept in the library but never backed up or exported. A setting without a row, or whose
  * row cannot be read, has its [default]. See ADR 0031.
@@ -26,9 +30,45 @@ sealed class DeviceSetting<T>(internal val key: String, val default: T) {
     /** No download runs until the person turns this off. Reading is never held. */
     data object DownloadsPaused : Switch("downloads_paused", default = false)
 
-    internal companion object {
-        val all: List<DeviceSetting<*>> get() = listOf(UnmeteredOnly, DownloadsPaused)
+    /** How often the library is refreshed on a schedule. Off by default. See ADR 0035. */
+    data object RefreshSchedule : DeviceSetting<RefreshInterval>("refresh_interval", default = RefreshInterval.Off) {
+        override fun encode(value: RefreshInterval) = value.code
+
+        override fun decode(stored: String) = RefreshInterval.entries.firstOrNull { it.code == stored }
     }
+
+    /** Scheduled refreshes run on unmetered networks only, whatever the download settings say. On by default. */
+    data object RefreshUnmeteredOnly : Switch("refresh_unmetered_only", default = true)
+
+    /** Scheduled refreshes wait while the battery is low. On by default. */
+    data object RefreshBatteryNotLow : Switch("refresh_battery_not_low", default = true)
+
+    internal companion object {
+        val all: List<DeviceSetting<*>>
+            get() = listOf(UnmeteredOnly, DownloadsPaused, RefreshSchedule, RefreshUnmeteredOnly, RefreshBatteryNotLow)
+    }
+}
+
+/** How often a scheduled refresh runs. [every] is null when it is off. */
+enum class RefreshInterval(internal val code: String, val every: Duration?) {
+    Off("off", null),
+    TwelveHours("12h", 12.hours),
+    Daily("1d", 1.days),
+    TwoDays("2d", 2.days),
+    ThreeDays("3d", 3.days),
+    Weekly("7d", 7.days),
+    ;
+
+    companion object {
+        /** The interval a schedule gets when the person turns it on. */
+        val whenTurnedOn = Daily
+    }
+}
+
+/** Whether a refresh asks to download the chapters it finds. Off unless the person asks for it per title. */
+enum class NewChapterRule(internal val code: String) {
+    Off("off"),
+    Queue("queue"),
 }
 
 interface DeviceSettingsReader {
@@ -36,6 +76,9 @@ interface DeviceSettingsReader {
 
     /** Whether the edition's chapters download on unmetered networks only, whatever [DeviceSetting.UnmeteredOnly] says. */
     fun onlyUnmetered(editionId: EditionId): Boolean
+
+    /** What a refresh does with the edition's new chapters. [NewChapterRule.Off] without a rule. */
+    fun newChapters(editionId: EditionId): NewChapterRule
 }
 
 interface DeviceSettingsWriter : DeviceSettingsReader {
@@ -48,4 +91,11 @@ interface DeviceSettingsWriter : DeviceSettingsReader {
      * @throws LibraryStaleStateException when the edition is missing or not in the library.
      */
     fun setOnlyUnmetered(editionId: EditionId, onlyUnmetered: Boolean)
+
+    /**
+     * Sets what a refresh does with the edition's new chapters. Removing the edition keeps the choice.
+     *
+     * @throws LibraryStaleStateException when the edition is missing or not in the library.
+     */
+    fun setNewChapters(editionId: EditionId, rule: NewChapterRule)
 }

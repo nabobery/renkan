@@ -16,6 +16,11 @@ internal open class SqlDeviceSettingsReader(
     override fun onlyUnmetered(editionId: EditionId): Boolean =
         list("SELECT only_unmetered FROM download_rule WHERE edition_id = ?", editionId.value) { it.getLong(0) == 1L }.singleOrNull() ?: false
 
+    override fun newChapters(editionId: EditionId): NewChapterRule =
+        list("SELECT new_chapters FROM download_rule WHERE edition_id = ?", editionId.value) { row ->
+            NewChapterRule.entries.first { it.code == row.getText(0) }
+        }.singleOrNull() ?: NewChapterRule.Off
+
     protected fun <T> list(sql: String, vararg arguments: Any?, row: (SQLiteStatement) -> T): List<T> {
         requireActive()
         return connection.prepare(sql.trimIndent()).use { statement ->
@@ -49,11 +54,7 @@ internal class SqlDeviceSettingsWriter(
     }
 
     override fun setOnlyUnmetered(editionId: EditionId, onlyUnmetered: Boolean) = guard.run {
-        val inLibrary = list(
-            "SELECT e.removed_at IS NULL AND $EDITION_ADDED FROM edition e WHERE e.id = ?",
-            editionId.value,
-        ) { it.getLong(0) == 1L }.singleOrNull() ?: throw LibraryStaleStateException("The library has no edition $editionId.")
-        if (!inLibrary) throw LibraryStaleStateException("The edition is not in the library.")
+        requireInLibrary(editionId)
         execute(
             """
             INSERT INTO download_rule (edition_id, only_unmetered) VALUES (?, ?)
@@ -61,5 +62,24 @@ internal class SqlDeviceSettingsWriter(
             """,
             editionId.value, if (onlyUnmetered) 1 else 0,
         )
+    }
+
+    override fun setNewChapters(editionId: EditionId, rule: NewChapterRule) = guard.run {
+        requireInLibrary(editionId)
+        execute(
+            """
+            INSERT INTO download_rule (edition_id, only_unmetered, new_chapters) VALUES (?, 0, ?)
+            ON CONFLICT (edition_id) DO UPDATE SET new_chapters = excluded.new_chapters
+            """,
+            editionId.value, rule.code,
+        )
+    }
+
+    private fun requireInLibrary(editionId: EditionId) {
+        val inLibrary = list(
+            "SELECT e.removed_at IS NULL AND $EDITION_ADDED FROM edition e WHERE e.id = ?",
+            editionId.value,
+        ) { it.getLong(0) == 1L }.singleOrNull() ?: throw LibraryStaleStateException("The library has no edition $editionId.")
+        if (!inLibrary) throw LibraryStaleStateException("The edition is not in the library.")
     }
 }

@@ -68,6 +68,8 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
 
     override val settings: DeviceSettingsReader = SqlDeviceSettingsReader(connection, ::requireActive)
 
+    override val refresh: RefreshReader = SqlRefreshReader(connection, ::requireActive)
+
     fun merges(budget: MergeBudget) = SqlMergeReader(connection, ::requireActive, budget)
 
     override fun series(): List<SeriesRecord> =
@@ -339,6 +341,8 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
 
     override val settings: DeviceSettingsWriter = SqlDeviceSettingsWriter(connection, ::requireActive, guard)
 
+    override val refresh: RefreshWriter = SqlRefreshWriter(connection, ::requireActive, guard)
+
     private val merging = SqlMergeWriter(connection, ::requireActive, guard, library = this)
 
     private var importFailure: Throwable? = null
@@ -567,6 +571,7 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
     override fun deleteCategory(categoryId: CategoryId) = poisonOnFailure {
         requireCategory(categoryId)
         execute("DELETE FROM edition_category WHERE category_id = ?", categoryId.value)
+        execute("DELETE FROM refresh_hidden_category WHERE category_id = ?", categoryId.value)
         execute("DELETE FROM category WHERE id = ?", categoryId.value)
     }
 

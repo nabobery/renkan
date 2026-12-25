@@ -17,7 +17,7 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(20, connection.long("PRAGMA user_version"))
+            assertEquals(21, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf(
@@ -29,7 +29,8 @@ class LibrarySchemaTest {
                     "download_request", "download_rule", "edition", "edition_category", "extension_probe", "extension_version", "import_collection", "import_commit", "import_receipt",
                     "import_receipt_count", "import_receipt_group", "imported_category", "imported_chapter", "imported_edition", "imported_edition_category",
                     "imported_edition_text", "imported_saved_search", "imported_source", "local_file_binding",
-                    "manifest_revision", "offline_copy", "offline_page", "page", "reading_history", "reading_progress", "reconnected_edition", "recovery_receipt", "remote_chapter", "remote_chapter_group", "remote_edition", "repository_approved_origin",
+                    "manifest_revision", "offline_copy", "offline_page", "page", "reading_history", "reading_progress", "reconnected_edition", "recovery_receipt",
+                    "refresh_exclusion", "refresh_hidden_category", "refresh_result", "refresh_run", "remote_chapter", "remote_chapter_group", "remote_edition", "repository_approved_origin",
                     "saved_search", "saved_search_filter", "saved_search_filter_step", "series", "source_instance", "source_origin", "source_repository",
                 ),
                 connection.texts("SELECT name FROM pragma_table_list WHERE schema = 'main' AND strict = 1 ORDER BY name"),
@@ -697,16 +698,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 21")
+        rawExecute(path, "PRAGMA user_version = 22")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 21. This build supports version 20.", failure.message)
+        assertEquals("The library uses schema version 22. This build supports version 21.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(21, connection.long("PRAGMA user_version"))
+            assertEquals(22, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 20")
+        rawExecute(path, "PRAGMA user_version = 21")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 
@@ -875,8 +876,8 @@ class LibrarySchemaTest {
             "INSERT INTO edition (id, series_id) VALUES ('e', 's'), ('f', 's'), ('g', 's')",
             "INSERT INTO device_setting VALUES ('unmetered_only', 'false')",
             "INSERT INTO device_setting VALUES ('a key a later build adds', '')",
-            "INSERT INTO download_rule VALUES ('e', 1)",
-            "INSERT INTO download_rule VALUES ('f', 0)",
+            "INSERT INTO download_rule (edition_id, only_unmetered) VALUES ('e', 1)",
+            "INSERT INTO download_rule (edition_id, only_unmetered) VALUES ('f', 0)",
         )
         val invalid = mapOf(
             "empty key" to "INSERT INTO device_setting VALUES ('', 'true')",
@@ -887,12 +888,12 @@ class LibrarySchemaTest {
             "missing value" to "INSERT INTO device_setting VALUES ('downloads_paused', NULL)",
             "value with NUL" to "INSERT INTO device_setting VALUES ('downloads_paused', 'true' || char(0))",
             "blob as value" to "INSERT INTO device_setting VALUES ('downloads_paused', x'74')",
-            "missing edition" to "INSERT INTO download_rule VALUES ('missing', 1)",
-            "no edition" to "INSERT INTO download_rule VALUES (NULL, 1)",
-            "second rule for one edition" to "INSERT INTO download_rule VALUES ('e', 0)",
-            "rule other than 0 or 1" to "INSERT INTO download_rule VALUES ('g', 2)",
-            "missing rule" to "INSERT INTO download_rule VALUES ('g', NULL)",
-            "text as rule" to "INSERT INTO download_rule VALUES ('g', 'yes')",
+            "missing edition" to "INSERT INTO download_rule (edition_id, only_unmetered) VALUES ('missing', 1)",
+            "no edition" to "INSERT INTO download_rule (edition_id, only_unmetered) VALUES (NULL, 1)",
+            "second rule for one edition" to "INSERT INTO download_rule (edition_id, only_unmetered) VALUES ('e', 0)",
+            "rule other than 0 or 1" to "INSERT INTO download_rule (edition_id, only_unmetered) VALUES ('g', 2)",
+            "missing rule" to "INSERT INTO download_rule (edition_id, only_unmetered) VALUES ('g', NULL)",
+            "text as rule" to "INSERT INTO download_rule (edition_id, only_unmetered) VALUES ('g', 'yes')",
             "edition deleted under its rule" to "DELETE FROM edition WHERE id = 'e'",
         )
         withRawConnection(path) { connection ->
@@ -909,6 +910,102 @@ class LibrarySchemaTest {
             connection.execSQL("DELETE FROM edition WHERE id = 'g'")
             connection.execSQL("DELETE FROM download_rule WHERE edition_id = 'f'")
             connection.execSQL("DELETE FROM edition WHERE id = 'f'")
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun schemaRejectsRefreshRowsThatBreakTheirRules() = libraryTest { path ->
+        withLibrary(path) {}
+        val valid = listOf(
+            "INSERT INTO series (id, title) VALUES ('s', 'Series')",
+            "INSERT INTO edition (id, series_id) VALUES ('e', 's'), ('f', 's'), ('g', 's'), ('h', 's')",
+            "INSERT INTO category (id, name, hidden) VALUES ('k', 'Shelf', 1), ('m', 'Box', 0), ('n', 'Gone', 1)",
+            "INSERT INTO refresh_run (id, trigger, started_at, finished_at, notified) VALUES (1, 'scheduled', 10, 20, 1)",
+            "INSERT INTO refresh_run (id, trigger, started_at, finished_at) VALUES (2, 'manual', 30, 30)",
+            "INSERT INTO refresh_run (id, trigger, started_at) VALUES (3, 'manual', 40)",
+            "INSERT INTO refresh_result VALUES (1, 'e', 'refreshed', 3)",
+            "INSERT INTO refresh_result VALUES (1, 'f', 'refreshed', 0)",
+            "INSERT INTO refresh_result VALUES (3, 'e', 'source_failed', 0)",
+            "INSERT INTO refresh_result VALUES (3, 'f', 'skipped', 0)",
+            "INSERT INTO refresh_exclusion VALUES ('e')",
+            "INSERT INTO refresh_hidden_category VALUES ('k')",
+            "INSERT INTO refresh_hidden_category VALUES ('m')",
+            "INSERT INTO download_rule (edition_id, only_unmetered) VALUES ('e', 1)",
+            "INSERT INTO download_rule VALUES ('f', 0, 'queue')",
+        )
+        val invalid = mapOf(
+            "run ID of 0" to "INSERT INTO refresh_run (id, trigger, started_at, finished_at) VALUES (0, 'manual', 1, 1)",
+            "run ID taken" to "INSERT INTO refresh_run (id, trigger, started_at, finished_at) VALUES (1, 'manual', 1, 1)",
+            "text as run ID" to "INSERT INTO refresh_run (id, trigger, started_at, finished_at) VALUES ('nine', 'manual', 1, 1)",
+            "unknown trigger" to "INSERT INTO refresh_run (trigger, started_at, finished_at) VALUES ('boot', 1, 1)",
+            "missing trigger" to "INSERT INTO refresh_run (trigger, started_at, finished_at) VALUES (NULL, 1, 1)",
+            "missing start" to "INSERT INTO refresh_run (trigger, started_at, finished_at) VALUES ('manual', NULL, 1)",
+            "text as start" to "INSERT INTO refresh_run (trigger, started_at, finished_at) VALUES ('manual', 'now', 1)",
+            "finished before its start" to "INSERT INTO refresh_run (trigger, started_at, finished_at) VALUES ('manual', 5, 4)",
+            "second unfinished run" to "INSERT INTO refresh_run (trigger, started_at) VALUES ('scheduled', 50)",
+            "notified before finishing" to "UPDATE refresh_run SET notified = 1 WHERE id = 3",
+            "notified other than 0 or 1" to "UPDATE refresh_run SET notified = 2 WHERE id = 2",
+            "missing notified" to "UPDATE refresh_run SET notified = NULL WHERE id = 2",
+            "run deleted under its results" to "DELETE FROM refresh_run WHERE id = 1",
+            "result of a missing run" to "INSERT INTO refresh_result VALUES (9, 'g', 'skipped', 0)",
+            "result of a missing edition" to "INSERT INTO refresh_result VALUES (1, 'missing', 'skipped', 0)",
+            "result without a run" to "INSERT INTO refresh_result VALUES (NULL, 'g', 'skipped', 0)",
+            "result without an edition" to "INSERT INTO refresh_result VALUES (1, NULL, 'skipped', 0)",
+            "second result for a title in a run" to "INSERT INTO refresh_result VALUES (1, 'e', 'skipped', 0)",
+            "unknown outcome" to "INSERT INTO refresh_result VALUES (1, 'g', 'updated', 0)",
+            "missing outcome" to "INSERT INTO refresh_result VALUES (1, 'g', NULL, 0)",
+            "negative new chapters" to "INSERT INTO refresh_result VALUES (1, 'g', 'refreshed', -1)",
+            "missing new chapters" to "INSERT INTO refresh_result VALUES (1, 'g', 'refreshed', NULL)",
+            "text as new chapters" to "INSERT INTO refresh_result VALUES (1, 'g', 'refreshed', 'two')",
+            "new chapters of a failed title" to "INSERT INTO refresh_result VALUES (1, 'g', 'source_failed', 1)",
+            "new chapters of a skipped title" to "INSERT INTO refresh_result VALUES (1, 'g', 'skipped', 2)",
+            "excluded missing edition" to "INSERT INTO refresh_exclusion VALUES ('missing')",
+            "exclusion without an edition" to "INSERT INTO refresh_exclusion VALUES (NULL)",
+            "second exclusion" to "INSERT INTO refresh_exclusion VALUES ('e')",
+            "blob as exclusion" to "INSERT INTO refresh_exclusion VALUES (x'65')",
+            "missing category included" to "INSERT INTO refresh_hidden_category VALUES ('missing')",
+            "inclusion without a category" to "INSERT INTO refresh_hidden_category VALUES (NULL)",
+            "category included twice" to "INSERT INTO refresh_hidden_category VALUES ('k')",
+            "category deleted under its inclusion" to "DELETE FROM category WHERE id = 'k'",
+            "unknown new chapter rule" to "INSERT INTO download_rule VALUES ('g', 0, 'download')",
+            "missing new chapter rule" to "INSERT INTO download_rule VALUES ('g', 0, NULL)",
+            "integer as new chapter rule" to "INSERT INTO download_rule VALUES ('g', 0, 1)",
+            "edition deleted under its result" to "DELETE FROM download_rule WHERE edition_id = 'f'; DELETE FROM edition WHERE id = 'f'",
+            "edition deleted under its exclusion" to "DELETE FROM refresh_result WHERE edition_id = 'e'; DELETE FROM download_rule WHERE edition_id = 'e'; DELETE FROM edition WHERE id = 'e'",
+        )
+        withRawConnection(path) { connection ->
+            connection.execSQL("PRAGMA foreign_keys = ON")
+            valid.forEach(connection::execSQL)
+            for ((case, sql) in invalid) {
+                val failure = assertFailsWith<SQLiteException>(case) {
+                    connection.execSQL("SAVEPOINT attempt")
+                    try {
+                        sql.split("; ").forEach(connection::execSQL)
+                    } finally {
+                        connection.execSQL("ROLLBACK TO attempt")
+                        connection.execSQL("RELEASE attempt")
+                    }
+                }
+                val message = failure.message.orEmpty()
+                assertTrue(listOf("constraint failed", "cannot store", "datatype mismatch").any { it in message }, "$case: $message")
+            }
+            assertEquals(
+                listOf("1|scheduled|10|20|1", "2|manual|30|30|0", "3|manual|40|NULL|0"),
+                connection.rows("SELECT id, trigger, started_at, finished_at, notified FROM refresh_run ORDER BY id"),
+            )
+            assertEquals(4, connection.long("SELECT count(*) FROM refresh_result"))
+            assertEquals(listOf("e|1|off", "f|0|queue"), connection.rows("SELECT * FROM download_rule ORDER BY edition_id"))
+            connection.execSQL("UPDATE edition SET removed_at = 5 WHERE id = 'e'")
+            assertEquals(1, connection.long("SELECT count(*) FROM refresh_exclusion WHERE edition_id = 'e'"))
+            connection.execSQL("UPDATE category SET hidden = 0 WHERE id = 'k'")
+            assertEquals(listOf("k", "m"), connection.texts("SELECT category_id FROM refresh_hidden_category ORDER BY category_id"))
+            connection.execSQL("DELETE FROM edition WHERE id = 'h'")
+            connection.execSQL("DELETE FROM category WHERE id = 'n'")
+            connection.execSQL("DELETE FROM refresh_result WHERE run_id = 1")
+            connection.execSQL("DELETE FROM refresh_run WHERE id = 1")
+            connection.execSQL("INSERT INTO refresh_run (trigger, started_at, finished_at) VALUES ('scheduled', 60, 70)")
+            assertEquals(4, connection.long("SELECT max(id) FROM refresh_run"))
         }
         assertEquals(emptyList(), integrityProblems(path))
     }

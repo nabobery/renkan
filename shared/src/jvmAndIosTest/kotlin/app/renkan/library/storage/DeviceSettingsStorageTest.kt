@@ -61,7 +61,7 @@ class DeviceSettingsStorageTest {
     fun theWriterRefusesKeysItDoesNotKnow() = libraryTest { path ->
         withLibrary(path) { db ->
             db.write { it.settings[DeviceSetting.DownloadsPaused] = true }
-            for (key in listOf("refresh_interval", "", "Unmetered_only", "unmetered_only ")) {
+            for (key in listOf("refresh_every", "", "Unmetered_only", "unmetered_only ", "Refresh_interval")) {
                 assertFailsWith<IllegalArgumentException>(key) {
                     db.write { (it.settings as SqlDeviceSettingsWriter).store(key, "true") }
                 }
@@ -148,6 +148,85 @@ class DeviceSettingsStorageTest {
     }
 
     @Test
+    fun refreshSettingsHaveTheirDefaultsAndKeepEveryInterval() = libraryTest { path ->
+        withLibrary(path) { db ->
+            assertEquals(RefreshInterval.Off, db.read { it.settings[DeviceSetting.RefreshSchedule] })
+            assertTrue(db.read { it.settings[DeviceSetting.RefreshUnmeteredOnly] })
+            assertTrue(db.read { it.settings[DeviceSetting.RefreshBatteryNotLow] })
+            assertEquals(RefreshInterval.Daily, RefreshInterval.whenTurnedOn)
+            assertEquals(null, RefreshInterval.Off.every)
+            assertEquals(listOf(12L, 24L, 48L, 72L, 168L), RefreshInterval.entries.mapNotNull { it.every?.inWholeHours })
+        }
+        assertEquals(emptyList(), stored(path))
+
+        for (interval in RefreshInterval.entries) {
+            withLibrary(path) { db -> db.write { it.settings[DeviceSetting.RefreshSchedule] = interval } }
+            withLibrary(path) { db -> assertEquals(interval, db.read { it.settings[DeviceSetting.RefreshSchedule] }) }
+        }
+        assertEquals(listOf("refresh_interval|7d"), stored(path))
+        withLibrary(path) { db ->
+            db.write {
+                it.settings[DeviceSetting.RefreshUnmeteredOnly] = false
+                it.settings[DeviceSetting.RefreshBatteryNotLow] = false
+            }
+        }
+        assertEquals(listOf("refresh_battery_not_low|false", "refresh_interval|7d", "refresh_unmetered_only|false"), stored(path))
+        withLibrary(path) { db ->
+            assertTrue(db.read { it.settings[DeviceSetting.UnmeteredOnly] })
+            assertFalse(db.read { it.settings[DeviceSetting.RefreshUnmeteredOnly] })
+        }
+    }
+
+    @Test
+    fun anUnreadableIntervalIsOff() = libraryTest { path ->
+        withLibrary(path) {}
+        rawExecute(path, "INSERT INTO device_setting VALUES ('refresh_interval', 'daily')")
+
+        withLibrary(path) { db -> assertEquals(RefreshInterval.Off, db.read { it.settings[DeviceSetting.RefreshSchedule] }) }
+        assertEquals(listOf("refresh_interval|daily"), stored(path))
+    }
+
+    @Test
+    fun aNewChapterRuleIsKeptBesideTheNetworkRule() = libraryTest { path ->
+        fun rules() = withRawConnection(path) { it.rows("SELECT only_unmetered, new_chapters FROM download_rule") }
+        withLibrary(path) { db ->
+            val edition = db.add()
+            assertEquals(NewChapterRule.Off, db.read { it.settings.newChapters(edition) })
+
+            db.write { it.settings.setNewChapters(edition, NewChapterRule.Queue) }
+            assertEquals(NewChapterRule.Queue, db.read { it.settings.newChapters(edition) })
+            assertFalse(db.read { it.settings.onlyUnmetered(edition) })
+        }
+        assertEquals(listOf("0|queue"), rules())
+        withLibrary(path) { db ->
+            val edition = db.read { r -> r.series().flatMap { r.editions(it.id) }.single().id }
+            db.write { it.settings.setOnlyUnmetered(edition, true) }
+            assertEquals(NewChapterRule.Queue, db.read { it.settings.newChapters(edition) })
+            db.write { it.settings.setNewChapters(edition, NewChapterRule.Off) }
+            assertTrue(db.read { it.settings.onlyUnmetered(edition) })
+        }
+        assertEquals(listOf("1|off"), rules())
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun aNewChapterRuleOutlivesRemovingItsEditionAndIsRefusedOutsideTheLibrary() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val edition = db.add()
+            db.write { it.settings.setNewChapters(edition, NewChapterRule.Queue) }
+
+            db.write { it.removeEdition(edition, at) }
+            assertEquals(NewChapterRule.Queue, db.read { it.settings.newChapters(edition) })
+            assertFailsWith<LibraryStaleStateException> { db.write { it.settings.setNewChapters(edition, NewChapterRule.Off) } }
+            assertFailsWith<LibraryStaleStateException> { db.write { it.settings.setNewChapters(EditionId("missing"), NewChapterRule.Queue) } }
+
+            db.write { it.restoreEdition(edition) }
+            assertEquals(NewChapterRule.Queue, db.read { it.settings.newChapters(edition) })
+        }
+        assertEquals(1, withRawConnection(path) { it.long("SELECT count(*) FROM download_rule") })
+    }
+
+    @Test
     fun rulesForEditionsOutsideTheLibraryAreRefused() = libraryTest { path ->
         val profile = SourceLinkFixture.addSources(path).first()
         val ticket = SourceLinkFixture.ticket(path, profile)
@@ -159,6 +238,7 @@ class DeviceSettingsStorageTest {
         withLibrary(path) { db ->
             assertFailsWith<LibraryStaleStateException> { db.write { it.settings.setOnlyUnmetered(EditionId("missing"), true) } }
             assertFailsWith<LibraryStaleStateException> { db.write { it.settings.setOnlyUnmetered(outside, true) } }
+            assertFailsWith<LibraryStaleStateException> { db.write { it.settings.setNewChapters(outside, NewChapterRule.Queue) } }
             assertFalse(db.read { it.settings.onlyUnmetered(outside) })
         }
         assertEquals(0, withRawConnection(path) { it.long("SELECT count(*) FROM download_rule") })
@@ -196,6 +276,8 @@ class DeviceSettingsStorageTest {
                 it.settings[DeviceSetting.DownloadsPaused] = true
                 it.settings.setOnlyUnmetered(exported, true)
                 it.settings.setOnlyUnmetered(local, true)
+                it.settings.setNewChapters(exported, NewChapterRule.Queue)
+                it.settings[DeviceSetting.RefreshSchedule] = RefreshInterval.Daily
             }
 
             assertEquals(rows, db.backupSnapshot(limits, BackupSelection(notes = true, searches = true)))
