@@ -83,9 +83,10 @@ interface RefreshWriter : RefreshReader {
 
     /**
      * Stores one title's result in [run]. A title already recorded in the run keeps its first result, and
-     * this returns false.
+     * this returns false. A title that is removed or not added can only be [RefreshOutcome.Skipped].
      *
-     * @throws LibraryStaleStateException when the run is missing or finished, or the edition is missing.
+     * @throws LibraryStaleStateException when the run is missing or finished, the edition is missing, or a
+     *   title outside the library gets an outcome other than [RefreshOutcome.Skipped].
      */
     fun record(run: RefreshRunId, result: RefreshResult): Boolean
 

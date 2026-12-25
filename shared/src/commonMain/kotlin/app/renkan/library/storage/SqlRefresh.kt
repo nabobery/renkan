@@ -81,11 +81,12 @@ internal class SqlRefreshWriter(
 
     override fun record(run: RefreshRunId, result: RefreshResult): Boolean = guard.run {
         if (requireRun(run).finishedAt != null) throw LibraryStaleStateException("The refresh run has finished.")
-        if (list("SELECT 1 FROM edition WHERE id = ?", result.editionId.value) { true }.isEmpty()) {
-            throw LibraryStaleStateException("The library has no edition ${result.editionId}.")
-        }
+        val inLibrary = inLibrary(result.editionId) ?: throw LibraryStaleStateException("The library has no edition ${result.editionId}.")
         val recorded = list("SELECT 1 FROM refresh_result WHERE run_id = ? AND edition_id = ?", run.value, result.editionId.value) { true }
         if (recorded.isNotEmpty()) return@run false
+        if (!inLibrary && result.outcome != RefreshOutcome.Skipped) {
+            throw LibraryStaleStateException("A title outside the library can only be skipped.")
+        }
         execute(
             "INSERT INTO refresh_result (run_id, edition_id, outcome, new_chapters) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING",
             run.value, result.editionId.value, result.outcome.code, result.newChapters,
@@ -131,11 +132,14 @@ internal class SqlRefreshWriter(
 
     private fun requireRun(id: RefreshRunId): RefreshRun = storedRun(id) ?: throw LibraryStaleStateException("The refresh run is gone.")
 
+    /** Whether the edition is in the library, or null when it is missing. */
+    private fun inLibrary(editionId: EditionId): Boolean? = list(
+        "SELECT e.removed_at IS NULL AND $EDITION_ADDED FROM edition e WHERE e.id = ?",
+        editionId.value,
+    ) { it.getLong(0) == 1L }.singleOrNull()
+
     private fun requireInLibrary(editionId: EditionId) {
-        val inLibrary = list(
-            "SELECT e.removed_at IS NULL AND $EDITION_ADDED FROM edition e WHERE e.id = ?",
-            editionId.value,
-        ) { it.getLong(0) == 1L }.singleOrNull() ?: throw LibraryStaleStateException("The library has no edition $editionId.")
+        val inLibrary = inLibrary(editionId) ?: throw LibraryStaleStateException("The library has no edition $editionId.")
         if (!inLibrary) throw LibraryStaleStateException("The edition is not in the library.")
     }
 }

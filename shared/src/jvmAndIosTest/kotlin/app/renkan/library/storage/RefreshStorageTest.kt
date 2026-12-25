@@ -248,6 +248,62 @@ class RefreshStorageTest {
     }
 
     @Test
+    fun aTitleRemovedDuringARunCanOnlyBeSkipped() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val edition = db.add("One")
+            val run = db.write { it.refresh.beginRun(RefreshTrigger.Scheduled, at) }.id
+            db.write { it.removeEdition(edition, at) }
+
+            for (outcome in RefreshOutcome.entries - RefreshOutcome.Skipped) {
+                val result = RefreshResult(edition, outcome, if (outcome == RefreshOutcome.Refreshed) 7 else 0)
+                assertFailsWith<LibraryStaleStateException>(outcome.name) { db.write { it.refresh.record(run, result) } }
+            }
+            assertTrue(db.write { it.refresh.record(run, RefreshResult(edition, RefreshOutcome.Skipped)) })
+            assertFalse(db.write { it.refresh.record(run, RefreshResult(edition, RefreshOutcome.Skipped)) })
+            assertFalse(db.write { it.refresh.record(run, RefreshResult(edition, RefreshOutcome.Refreshed, 7)) })
+
+            assertEquals(listOf(RefreshResult(edition, RefreshOutcome.Skipped)), db.read { it.refresh.results(run) })
+        }
+        assertEquals(listOf("1|skipped|0"), results(path))
+    }
+
+    @Test
+    fun aTitleOnlyReadFromASourceCanOnlyBeSkipped() = libraryTest { path ->
+        val profile = SourceLinkFixture.addSources(path).first()
+        val ticket = SourceLinkFixture.ticket(path, profile)
+        val outside = withLibrary(path) { db ->
+            db.write { it.remote.addEdition(ticket, SourceLinkFixture.listing(listOf("/one")), ImportFixture.at) }.editionId
+        }
+        rawExecute(path, "UPDATE remote_edition SET added = 0")
+
+        withLibrary(path) { db ->
+            val run = db.write { it.refresh.beginRun(RefreshTrigger.Scheduled, at) }.id
+            assertFailsWith<LibraryStaleStateException> {
+                db.write { it.refresh.record(run, RefreshResult(outside, RefreshOutcome.Refreshed, 1)) }
+            }
+            assertFailsWith<LibraryStaleStateException> {
+                db.write { it.refresh.record(run, RefreshResult(outside, RefreshOutcome.SourceFailed)) }
+            }
+            assertTrue(db.write { it.refresh.record(run, RefreshResult(outside, RefreshOutcome.Skipped)) })
+            assertFalse(db.write { it.refresh.record(run, RefreshResult(outside, RefreshOutcome.Skipped)) })
+        }
+        assertEquals(listOf("1|skipped|0"), results(path))
+    }
+
+    @Test
+    fun aTitleRefreshedBeforeItsRemovalKeepsItsResult() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val edition = db.add("One")
+            val run = db.write { it.refresh.beginRun(RefreshTrigger.Scheduled, at) }.id
+            assertTrue(db.write { it.refresh.record(run, RefreshResult(edition, RefreshOutcome.Refreshed, 2)) })
+            db.write { it.removeEdition(edition, at) }
+
+            assertFalse(db.write { it.refresh.record(run, RefreshResult(edition, RefreshOutcome.Skipped)) })
+            assertEquals(listOf(RefreshResult(edition, RefreshOutcome.Refreshed, 2)), db.read { it.refresh.results(run) })
+        }
+    }
+
+    @Test
     fun aRemovedEditionKeepsItsResultUntilALaterRunFinishes() = libraryTest { path ->
         withLibrary(path) { db ->
             val edition = db.add("One")

@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. Amends [ADR 0011](./0011-source-instances-and-remote-editions.md), which refreshes titles in the library only when the person asks. The storage and the choice of titles a run refreshes are built. The scheduler and its platform jobs, the refresh that stores a listing, its result and the requests a rule asks for in one transaction, the notices and the settings screens are not built yet.
+Proposed. [ADR 0011](./0011-source-instances-and-remote-editions.md) already lets titles in the library be refreshed without the person asking. This decision adds, within that rule, the schedule, the choice of titles a run refreshes and the results it keeps. The storage and the choice of titles a run refreshes are built. The scheduler and its platform jobs, the refresh that stores a listing, its result and the requests a rule asks for in one transaction, the notices and the settings screens are not built yet.
 
 ## Context
 
@@ -56,7 +56,7 @@ Titles are grouped by source instance and refreshed one source after another, in
 
 ### Removing and deleting
 
-Removing a title keeps its exclusion, its `new_chapters` choice and its results, as it keeps its other rows ([ADR 0004](./0004-device-local-file-access-and-relink.md)). Restoring it brings back its choices. A removed title is not refreshed, so it gets no new results, and its old ones go when a later run finishes. The new tables' foreign keys do not cascade: deleting an edition that has a result or an exclusion is refused, as for its rule.
+Removing a title keeps its exclusion, its `new_chapters` choice and its results, as it keeps its other rows ([ADR 0004](./0004-device-local-file-access-and-relink.md)). Restoring it brings back its choices. A removed title is not refreshed, and its old results go when a later run finishes. A title that leaves the library during a run, or one that was never added, gets only `skipped` in that run; a result stored before it left stays. The new tables' foreign keys do not cascade: deleting an edition that has a result or an exclusion is refused, as for its rule.
 
 ### Notices
 
@@ -74,7 +74,7 @@ The four refresh tables and the `new_chapters` column stay out of backups, Renka
 
 ## Consequences
 
-- A refresh stopped by the system goes on from the next title, and asks no source twice for one title in a run.
+- A refresh stopped by the system goes on from the next title, and asks no source again for a title whose result is stored. A title whose source answered but whose result did not commit before the stop is asked again.
 - The latest results are kept until the next run finishes, then replaced. There is no history of earlier runs.
 - New chapters are downloaded only for titles the person chose, and only when a download may run then.
 - A person who moves to another device sets the schedule, exclusions, included categories and new chapter choices again.
