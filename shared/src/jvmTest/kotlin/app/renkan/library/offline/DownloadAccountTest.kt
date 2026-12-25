@@ -9,6 +9,7 @@ import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.SourceInstanceId
+import app.renkan.library.storage.SourceOrigin
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.withLibrary
 import app.renkan.source.AccountChangedException
@@ -77,6 +78,15 @@ class DownloadAccountTest {
     /** Ends the sign-in of the source that runs, as an answer of its site does. */
     private fun QueueFixture.signInEnds() {
         (runner.started.last().start.access as SourceAccess.Sites).renew(site, "session", null)
+    }
+
+    /** Connects [source] again to the extension it has. */
+    private suspend fun QueueFixture.reconnect(source: SourceInstanceId) {
+        val (connection, origin) = db.read { reader ->
+            val stored = checkNotNull(reader.remote.source(source))
+            stored.connection to SourceOrigin(checkNotNull(stored.repositoryId), stored.signer)
+        }
+        gateway.reconnect(source, connection, origin)
     }
 
     /** Refuses every change of a request, so no change of an account can show its downloads wait. */
@@ -277,6 +287,9 @@ class DownloadAccountTest {
     fun aSignOutFollowedByARestartHoldsTheDownload() = changedThenRestarted(website = true) { gateway.signOut(it) }
 
     @Test
+    fun aReconnectionFollowedByARestartHoldsTheDownload() = changedThenRestarted(website = false) { reconnect(it) }
+
+    @Test
     fun cookiesThatCannotBeReadAfterARestartHoldTheDownloadsOnce() = libraryTest { path ->
         val secrets = FakeSecrets()
         val (source, chapter) = withLibrary(path) { db ->
@@ -451,6 +464,40 @@ class DownloadAccountTest {
         assertEquals(held, status(chapter))
         assertEquals(signedIn, tokenOf(chapter))
         assertEquals(AccountToken.None, gateway.account(source))
+    }
+
+    @Test
+    fun aReconnectedServerSourceHoldsItsDownloadsUntilThePersonConfirms() = queueTest {
+        val source = source()
+        val (chapter) = chapters(source)
+        partial(chapter)
+        val before = gateway.account(source)
+
+        reconnect(source)
+
+        assertEquals(held, status(chapter))
+        assertEquals("key-0", secrets.key(source), "the key stays")
+        val after = gateway.account(source)
+        assertTrue(after != before && AccountToken.parseOrNull(after.value) == after)
+        assertTrue(queue.resume(request(chapter)!!.id, held, after))
+        visible.value = true
+        untilDownloaded(chapter)
+        assertEquals(listOf(0, 1, 2), kept(chapter))
+    }
+
+    @Test
+    fun aServerSourceTurnedOffAndOnKeepsItsAccount() = queueTest {
+        val source = source()
+        val (chapter) = chapters(source)
+        partial(chapter)
+        val before = gateway.account(source)
+
+        db.write { it.remote.setSourceEnabled(source, false) }
+        db.write { it.remote.setSourceEnabled(source, true) }
+
+        assertEquals(before, gateway.account(source))
+        visible.value = true
+        untilDownloaded(chapter)
     }
 
     @Test

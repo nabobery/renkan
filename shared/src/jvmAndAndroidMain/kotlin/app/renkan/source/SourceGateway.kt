@@ -39,11 +39,13 @@ import app.renkan.library.storage.RemoteAddOutcome
 import app.renkan.library.storage.RemoteAddResult
 import app.renkan.library.storage.RemoteChapterListing
 import app.renkan.library.storage.RemoteEditionListing
+import app.renkan.library.storage.RemoteLibraryWriter
 import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceLinkRequest
 import app.renkan.library.storage.SourceLinkSourceChangedException
 import app.renkan.library.storage.SourceInstance
 import app.renkan.library.storage.SourceInstanceId
+import app.renkan.library.storage.SourceOrigin
 import app.renkan.library.storage.SourceTicket
 import java.io.FilterInputStream
 import java.io.IOException
@@ -384,6 +386,22 @@ class SourceGateway(
      * key and its account are stored in one write.
      */
     suspend fun changeSecret(source: SourceInstanceId, secret: String) = changingAccount(source) { keepAsNewAccount(source, secret) }
+
+    /**
+     * Connects [source] to the extension of [origin], if it still has [connection], as [RemoteLibraryWriter.reconnectSource]
+     * does. A server source then signs in as a new account with the same key, stored before it is connected, so one
+     * connected again never goes on as the account before. Turning a source off and on changes no account.
+     */
+    suspend fun reconnect(source: SourceInstanceId, connection: Long, origin: SourceOrigin) {
+        if (!isServer(source)) return database().write { it.remote.reconnectSource(source, connection, origin) }
+        changingAccount(source) {
+            serverTokens -= source
+            val key = secrets.read(source)?.let(ServerKey::decode)?.key
+            val token = if (key == null) AccountToken.None.also { serverTokens[source] = it } else keepAsNewAccount(source, key)
+            database().write { it.remote.reconnectSource(source, connection, origin) }
+            token
+        }
+    }
 
     /** Stores [key] for server source [source] as a new account, and returns that account. Called while holding [accounts]. */
     private suspend fun keepAsNewAccount(source: SourceInstanceId, key: String): AccountToken {
