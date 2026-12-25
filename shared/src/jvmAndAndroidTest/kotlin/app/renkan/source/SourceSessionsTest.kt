@@ -323,14 +323,14 @@ class SourceSessionsTest {
     }
 
     @Test
-    fun endingIdleSourcesLeavesOneTheForegroundUsedUntilItsIdleTime() = runBlocking {
-        val sessions = sessions(idle = 20.milliseconds)
+    fun endingIdleSourcesLeavesOneTheForegroundUsed() = runBlocking {
+        val sessions = sessions()
         sessions.source("a").close()
 
         assertFalse(withTimeout(10_000) { sessions.endIdle() })
 
+        // Its own idle time ends it, as sourceNobodyUsesEnds shows.
         assertTrue(runner.started.single().alive)
-        withTimeout(10_000) { runner.started.single().ending.await() }
     }
 
     @Test
@@ -369,7 +369,9 @@ class SourceSessionsTest {
         val reading = async(start = CoroutineStart.UNDISPATCHED) { sessions.source("a") }
         withTimeout(10_000) { entered.await() }
 
-        val ending = async { sessions.endIdle() }
+        // Undispatched, so it runs until it waits for the gate the start holds, before the start goes on.
+        val ending = async(start = CoroutineStart.UNDISPATCHED) { sessions.endIdle() }
+        assertFalse(ending.isCompleted)
         release.complete(Unit)
 
         val lease = withTimeout(10_000) { reading.await() }
