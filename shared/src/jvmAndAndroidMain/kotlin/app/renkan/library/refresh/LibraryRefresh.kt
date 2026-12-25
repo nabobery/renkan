@@ -20,8 +20,12 @@ import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -71,12 +75,12 @@ class LibraryRefresh(
         lateinit var job: Job
     }
 
-    /** Guards [current], [last] and what [active] says. */
+    /** Guards [current] and what [active] says. */
     private val lock = Mutex()
     private var current: Running? = null
 
-    /** The job of the latest refresh, which the next one waits for, so two never overlap while one is stopping. */
-    private var last: Job? = null
+    /** Held while a refresh runs, until it is done stopping, so two never overlap. */
+    private val turn = Mutex()
 
     private val mutableActive = MutableStateFlow<ActiveRefresh?>(null)
     val active: StateFlow<ActiveRefresh?> = mutableActive.asStateFlow()
@@ -90,6 +94,7 @@ class LibraryRefresh(
      */
     suspend fun resume(): RefreshEnd? = join(RefreshTrigger.Scheduled, resumeOnly = true)
 
+    @OptIn(DelicateCoroutinesApi::class)
     private suspend fun join(trigger: RefreshTrigger, resumeOnly: Boolean): RefreshEnd? {
         val askedByPerson = trigger == RefreshTrigger.Manual
         val running = lock.withLock {
@@ -102,14 +107,18 @@ class LibraryRefresh(
                 return@withLock running
             }
             if (resumeOnly && database().read { it.refresh.unfinishedRun() } == null) return null
-            val before = last
             Running(askedByPerson).also { running ->
                 current = running
                 mutableActive.value = ActiveRefresh(run = null, askedByPerson)
-                running.job = scope.launch {
-                    before?.join()
+                // Started atomically, so it ends and settles also when cancelled before it began.
+                running.job = scope.launch(start = CoroutineStart.ATOMIC) {
                     val ended = try {
-                        Result.success(run(running, trigger))
+                        Result.success(
+                            turn.withLock {
+                                currentCoroutineContext().ensureActive()
+                                run(running, trigger)
+                            },
+                        )
                     } catch (failure: Throwable) {
                         Result.failure(failure)
                     }
@@ -118,7 +127,7 @@ class LibraryRefresh(
                     ended.fold({ running.end.complete(it) }, { running.end.completeExceptionally(it) })
                     (ended.exceptionOrNull() as? CancellationException)?.let { throw it }
                 }
-                last = running.job
+                running.job.invokeOnCompletion { cause -> running.end.completeExceptionally(cause ?: CancellationException("The refresh ended unsettled.")) }
             }
         }
         try {
@@ -145,7 +154,7 @@ class LibraryRefresh(
 
     private suspend fun run(running: Running, trigger: RefreshTrigger): RefreshEnd {
         val library = database()
-        if (!running.askedByPerson) stopping(library)?.let { return it }
+        stopping(library, running)?.let { return it }
         val run = library.write { it.refresh.beginRun(trigger, clock.now()) }.id
         lock.withLock { if (current === running) mutableActive.value = ActiveRefresh(run, running.askedByPerson) }
         val plan = library.read { reader ->
@@ -155,7 +164,7 @@ class LibraryRefresh(
             // Once the source itself can't be asked, its other titles get the same outcome without asking it again.
             var sourceOutcome: RefreshOutcome? = null
             for (edition in group.editions) {
-                if (!running.askedByPerson) stopping(library)?.let { return it }
+                stopping(library, running)?.let { return it }
                 val known = sourceOutcome
                 if (known != null) {
                     record(library, run, edition, known)
@@ -169,8 +178,21 @@ class LibraryRefresh(
         return RefreshEnd.Finished(run)
     }
 
-    /** How a scheduled run ends before its next title, or null when it goes on. */
-    private suspend fun stopping(library: LibraryDatabase): RefreshEnd? {
+    /**
+     * How a scheduled run ends before its next title, or null when it goes on. A stop is taken together with
+     * joining, so once a person joined meanwhile the run goes on as theirs, and a person who joins after it gets a
+     * refresh of their own.
+     */
+    private suspend fun stopping(library: LibraryDatabase, running: Running): RefreshEnd? {
+        if (running.askedByPerson) return null
+        val stop = conditions(library) ?: return null
+        return lock.withLock {
+            if (running.askedByPerson) null else stop.also { if (current === running) clear() }
+        }
+    }
+
+    /** How the schedule and its conditions end a scheduled run now, or null when it may go on. */
+    private suspend fun conditions(library: LibraryDatabase): RefreshEnd? {
         val due = library.read { reader ->
             refreshDue(
                 interval = reader.settings[DeviceSetting.RefreshSchedule],

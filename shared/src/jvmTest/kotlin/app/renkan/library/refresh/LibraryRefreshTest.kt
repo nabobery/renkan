@@ -6,6 +6,8 @@ import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.LibraryWriter
+import app.renkan.library.storage.RefreshedEdition
 import app.renkan.library.storage.NewChapterRule
 import app.renkan.library.storage.RefreshInterval
 import app.renkan.library.storage.RefreshOutcome
@@ -29,13 +31,24 @@ import app.renkan.source.SourceGateway
 import app.renkan.source.SourceProblem
 import app.renkan.source.SourceQuery
 import app.renkan.source.SourceSessions
+import app.renkan.activation.ActiveCode
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.time.Clock
+import kotlin.time.Instant
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNull
 import kotlin.time.Duration.Companion.milliseconds
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -49,6 +62,25 @@ import kotlinx.coroutines.withTimeoutOrNull
 
 /** Runs refreshes of the library through the real gateway, session sharing and database, with scripted sources. */
 class LibraryRefreshTest {
+
+    /** The system clock, which holds the thread that next reads it once [hold] was called, until [release]. */
+    private class HeldClock : Clock {
+        private val released = CountDownLatch(1)
+        private val holding = AtomicBoolean()
+        val reading = CompletableDeferred<Unit>()
+
+        fun hold() = holding.set(true)
+
+        fun release() = released.countDown()
+
+        override fun now(): Instant {
+            if (holding.compareAndSet(true, false)) {
+                reading.complete(Unit)
+                released.await()
+            }
+            return Clock.System.now()
+        }
+    }
 
     private inner class Fixture(val db: LibraryDatabase, val scope: CoroutineScope) {
         /** The series keys the sources were asked to list, once [listen] began. */
@@ -72,10 +104,15 @@ class LibraryRefreshTest {
         val runner = FakeRunner { server }
         val secrets = FakeSecrets()
         val sessions = SourceSessions(runner, scope, idle = 50.milliseconds)
-        val gateway = SourceGateway({ db }, sessions, { ActivePackages { _, _ -> SourceFixture.code() } }, secrets)
+
+        /** The code of every source's extension, which counts each time a source is prepared. */
+        @Volatile var code: suspend () -> ActiveCode? = { SourceFixture.code() }
+        val preparations = AtomicInteger()
+        val gateway = SourceGateway({ db }, sessions, { ActivePackages { _, _ -> preparations.incrementAndGet(); code() } }, secrets)
         val network = MutableStateFlow(NetworkKind.Unmetered)
         val batteryLow = MutableStateFlow(false)
-        val refresh = LibraryRefresh({ db }, gateway, network, batteryLow, scope)
+        val clock = HeldClock()
+        val refresh = LibraryRefresh({ db }, gateway, network, batteryLow, scope, clock)
 
         fun listed(title: ListedTitle, chapters: Int) =
             ListedChapters("Title ${title.key}", List(chapters) { ListedChapter("${title.key}/${it + 1}", "${it + 1}", it + 1f) })
@@ -269,7 +306,7 @@ class LibraryRefreshTest {
         val keys = mapOf(key(fine) to fine, key(refused) to refused, key(failing) to failing)
         answering = { title ->
             when (keys[title.key]) {
-                fine -> listed(title, chapters = 3).also { db.write { it.removeEdition(gone, kotlin.time.Clock.System.now()) } }
+                fine -> listed(title, chapters = 3).also { db.write { it.removeEdition(gone, Clock.System.now()) } }
                 refused -> listed(title, chapters = 2).let { it.copy(chapters = it.chapters + it.chapters.first()) }
                 failing -> throw SourceFailure(SourceProblem.ServerFailed)
                 else -> error("${title.key} was asked")
@@ -360,7 +397,7 @@ class LibraryRefreshTest {
         val source = source(0)
         val edition = title(source, "/a")
         val run = db.write {
-            val run = it.refresh.beginRun(RefreshTrigger.Scheduled, kotlin.time.Clock.System.now()).id
+            val run = it.refresh.beginRun(RefreshTrigger.Scheduled, Clock.System.now()).id
             it.refresh.record(run, RefreshResult(edition, RefreshOutcome.Refreshed, 3))
             run
         }
@@ -371,5 +408,76 @@ class LibraryRefreshTest {
         assertEquals(emptyList(), asked)
         assertEquals(run, db.read { it.refresh.latestFinishedRun() }!!.id)
         assertEquals(listOf(RefreshResult(edition, RefreshOutcome.Refreshed, 3)), results(run))
+    }
+    @Test
+    fun aPersonWhoJoinsWhileAScheduledRunChecksItsConditionsGetsARefresh() = refreshTest {
+        val edition = title(source(0), "/a")
+        network.value = NetworkKind.Metered
+        listen()
+
+        clock.hold()
+        val scheduled = scope.async { refresh.refresh(RefreshTrigger.Scheduled) }
+        val manual = try {
+            clock.reading.await()
+            scope.async { refresh.refresh(RefreshTrigger.Manual) }.also {
+                refresh.active.first { it?.askedByPerson == true }
+                scheduled.cancelAndJoin()
+            }
+        } finally {
+            // The database's one thread reads the clock.
+            clock.release()
+        }
+
+        val end = assertIs<RefreshEnd.Finished>(manual.await())
+        assertEquals(listOf("/a"), asked)
+        assertEquals(listOf(RefreshResult(edition, RefreshOutcome.Refreshed, 1)), results(end.run))
+    }
+
+    @Test
+    fun aRefreshWhoseRunnerCannotRunEndsItsCallersAndTheNextCallStartsAgain() = refreshTest {
+        val stopped = LibraryRefresh({ db }, gateway, network, batteryLow, CoroutineScope(Job().apply { cancel() }))
+
+        repeat(2) {
+            val ended = scope.async { runCatching { stopped.refresh(RefreshTrigger.Manual) } }.await()
+            assertIs<CancellationException>(ended.exceptionOrNull())
+            assertNull(stopped.active.value)
+        }
+        assertNull(db.read { it.refresh.unfinishedRun() })
+    }
+
+    @Test
+    fun aRunWaitsUntilEveryRunBeforeItEndedAlsoOneThatNeverBegan() = refreshTest {
+        title(source(0), "/a")
+        val entered = CompletableDeferred<Unit>()
+        val cleanup = CompletableDeferred<Unit>()
+        val later = CompletableDeferred<Unit>()
+        val calls = AtomicInteger()
+        val cleaning = object : RefreshSource {
+            override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, alsoStore: (LibraryWriter, RefreshedEdition) -> T): T {
+                if (calls.getAndIncrement() == 0) {
+                    entered.complete(Unit)
+                    try {
+                        awaitCancellation()
+                    } finally {
+                        withContext(NonCancellable) { cleanup.await() }
+                    }
+                }
+                later.complete(Unit)
+                return gateway.refreshTitle(editionId, askedByPerson, alsoStore)
+            }
+        }
+        val runner = LibraryRefresh({ db }, cleaning, network, batteryLow, scope)
+
+        val first = scope.async { runner.refresh(RefreshTrigger.Scheduled) }
+        entered.await()
+        first.cancelAndJoin()
+        val second = scope.async { runner.refresh(RefreshTrigger.Manual) }
+        runner.active.first { it != null }
+        second.cancelAndJoin()
+        val third = scope.async { runner.refresh(RefreshTrigger.Manual) }
+
+        assertNull(withTimeoutOrNull(300) { later.await() })
+        cleanup.complete(Unit)
+        assertIs<RefreshEnd.Finished>(third.await())
     }
 }
