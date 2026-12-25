@@ -43,6 +43,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
 import app.renkan.ui.drawPages
@@ -3313,7 +3314,9 @@ class ReaderSessionTest {
         // The cover stands alone, so eleven pages end on a spread of pages 10 and 11.
         val chapter = online.take(11)
         val gate = CountDownLatch(1)
-        val imaging = FakeImaging(pageGates = mapOf("9.png" to gate))
+        val holdPageTen = AtomicBoolean(false)
+        // Page 10 is decoded once, which is its evidence, and its bands for the next size of the view wait.
+        val imaging = FakeImaging(during = { if (it.page == "9.png" && holdPageTen.get()) gate.await(10, TimeUnit.SECONDS) })
         val saves = Saves()
         val session = session(
             chapter, imaging = imaging, saves = saves, mode = ReadingMode.TwoPages, direction = ReadingDirection.RightToLeft, atEnd = true,
@@ -3321,9 +3324,13 @@ class ReaderSessionTest {
         )
         try {
             session.setViewport(1200, 900)
-            session.showing { it.numbers == listOf(10, 11) }
+            assertEquals(listOf(10, 11), session.rendered(900).numbers)
+            holdPageTen.set(true)
+            session.setViewport(400, 300)
+            // Only page 11 is drawn at the new size, though both pages have their evidence.
+            session.showing { shown -> shown.numbers == listOf(10, 11) && shown.pages.filter { it.covers(300f) }.map { it.number } == listOf(11) }
             assertEquals(PageTurn.Arrived, session.turn(forward = true))
-            assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "The chapter completed before page 10 was drawn.")
+            assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "The chapter completed while only half its last spread was drawn.")
             gate.countDown()
             assertTrue(session.drawFramesUntil(20_000) { saves.completions > 0 }, "Drawing the last spread did not complete the chapter.")
         } finally {

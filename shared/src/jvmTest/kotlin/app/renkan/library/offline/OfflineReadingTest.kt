@@ -365,6 +365,8 @@ class OfflineReadingTest {
 
     @Test
     fun deletingADownloadWhileItIsReadWaitsForTheChapterToCloseAndAddsNothingMeanwhile() = offlineTest {
+        // Enough pages that the last ones are read only once the person gets to them.
+        colours = colours + ("/1" to (1..12).toList())
         val (_, chapters) = chapters()
         val chapter = chapters.first()
         assertEquals(ChapterDownloadResult.Complete, download(chapter))
@@ -375,10 +377,11 @@ class OfflineReadingTest {
         val reader = open(chapter)
         assertShows(1, reader.drawn())
         val deleting = scope.async { store().release(copy.id) }
+        withTimeout(20_000) { while (db().read { it.offline.copy(copy.id)?.copy?.state } != OfflineCopyState.Releasing) delay(5) }
         assertNull(withTimeoutOrNull(300) { deleting.await() }, "The download was deleted under the open chapter.")
-        // Pages read after the deletion began still come from the files the lease keeps, and the source is not asked.
-        reader.scrollBy(600f)
-        assertShows(2, reader.drawn())
+        // Pages first read after the deletion began still come from the files the lease keeps, and the source is not asked.
+        reader.scrollBy(600f * 10)
+        assertShows(11, reader.drawn())
         assertEquals(emptyList(), asked.toList())
 
         library.closeChapter()
