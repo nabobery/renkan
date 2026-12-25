@@ -1,10 +1,13 @@
 package app.renkan.library.offline
 
+import app.renkan.activation.ActivePackages
+import app.renkan.library.index.TestImages
+import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.PageToKeep
 import app.renkan.library.storage.singleChapterEdition
 import app.renkan.library.storage.OfflineCopyId
 import app.renkan.library.storage.OfflineCopyState
-import app.renkan.library.storage.PageToKeep
 import app.renkan.library.storage.READY_TO_BE_KILLED
 import app.renkan.library.storage.awaitKill
 import app.renkan.library.storage.integrityProblems
@@ -12,7 +15,25 @@ import app.renkan.library.storage.killChildWhenReady
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
+import app.renkan.source.DownloadOpening
+import app.renkan.source.DownloadSource
+import app.renkan.source.FakeRunner
+import app.renkan.source.FakeSecrets
+import app.renkan.source.ListedChapter
+import app.renkan.source.ListedChapters
+import app.renkan.source.ListedTitle
+import app.renkan.source.ListedTitles
+import app.renkan.source.ScriptedServer
+import app.renkan.source.SourceFixture
+import app.renkan.source.SourceFixture.addSource
+import app.renkan.source.SourceGateway
+import app.renkan.source.SourcePage
+import app.renkan.source.SourceSessions
+import app.renkan.source.StreamingFakeSources
+import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.io.path.Path
+import kotlin.io.path.readText
+import kotlin.io.path.writeText
 import kotlin.io.path.exists
 import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.name
@@ -24,9 +45,13 @@ import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
 import kotlin.time.Instant
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.runBlocking
 
-/** Kills a real child JVM between the steps of keeping and deleting a page, then starts the store again in this JVM. */
+/** Kills a real child JVM between the steps of keeping and deleting a page, then starts the store again in this JVM and downloads on. */
 class DownloadCrashTest {
 
     private suspend fun prepare(path: String) {
@@ -80,12 +105,43 @@ class DownloadCrashTest {
         assertFalse(folder.exists())
         assertEquals(emptyList(), integrityProblems(path))
     }
+
+    @Test
+    fun aPageMovedIntoPlaceBeforeItsGuardedKeepCommittedIsNotAdoptedAndTheDownloadResumesAtIt() = libraryTest { path ->
+        val chapter = withLibrary(path) { db -> ScriptedDownloads(db).use { it.chapter() } }
+        Path(path).resolveSibling(GuardedKeepCrashChild.CHAPTER).writeText(chapter.value)
+
+        val copy = OfflineCopyId(killChildWhenReady(GuardedKeepCrashChild::class.java, GuardedKeepCrashChild.BEFORE_GUARDED_KEEP, path).single())
+
+        val folder = root(path).resolve(copy.value)
+        assertEquals(listOf("0", "1"), folder.listDirectoryEntries().map { it.name }.sorted())
+        assertContentEquals(ScriptedDownloads.IMAGES[1], folder.resolve("1").readBytes())
+        withLibrary(path) { db ->
+            // The page's digest was established, so its file would match it, and still no row names it.
+            val revision = db.read { it.manifestRevisions(chapter).single() }
+            assertEquals(sha256(ScriptedDownloads.IMAGES[1]), revision.pages[1].contentSha256)
+            assertEquals(listOf(0), db.read { it.offline.copy(copy) }?.pages?.map { it.ordinal })
+
+            ScriptedDownloads(db).use { downloads ->
+                downloads.knowKey(chapter)
+                OfflineStore.open(root(path), db, headroomBytes = 0).use { store ->
+                    assertEquals(listOf("0"), folder.listDirectoryEntries().map { it.name })
+                    assertEquals(ChapterDownloadResult.Complete, ChapterDownloader(downloads.gateway, store, db).download(chapter))
+                }
+                assertEquals(listOf(1, 2), downloads.requested)
+            }
+            assertEquals(listOf(0, 1, 2), db.read { it.offline.copy(copy) }?.pages?.map { it.ordinal })
+            assertEquals(OfflineCopyState.Complete, db.read { it.offline.copy(copy) }?.copy?.state)
+        }
+        assertEquals(listOf("0", "1", "2"), folder.listDirectoryEntries().map { it.name }.sorted())
+        assertEquals(emptyList(), integrityProblems(path))
+    }
 }
 
 /**
- * Keeps or deletes a page of the only chapter in a separate JVM for [DownloadCrashTest], through the store's own
- * [OfflineStore.keep] and [OfflineStore.release]. The library's rows are reached through a wrapper that stops at the
- * scenario's point: before the kept page is recorded, or once the copy is marked for deletion. There it prints the
+ * Keeps or deletes a page of the only chapter in a separate JVM for [DownloadCrashTest], through [OfflineStore.keep]
+ * with a commit that checks nothing, and [OfflineStore.release]. It stops at the scenario's point: before the kept page
+ * is committed, or once the copy is marked for deletion. There it prints the
  * copy's ID and a marker and waits until the test kills it. Arguments: the scenario and the library path.
  */
 object DownloadCrashChild {
@@ -100,18 +156,22 @@ object DownloadCrashChild {
         val chapter = db.read { reader -> reader.series().flatMap { reader.editions(it.id) }.flatMap { reader.chapters(it.id) }.single() }
         val copy = db.write { it.offline.begin(chapter.id, it.manifestRevisions(chapter.id).single().id, Instant.fromEpochSeconds(1)) }
         val page = db.read { it.manifestRevisions(chapter.id).single().pages.single() }
-        val rows = Stopping(LibraryOfflineRows(db), scenario) {
+        val stop: () -> Nothing = {
             println(copy.id.value)
             println(READY_TO_BE_KILLED)
             System.out.flush()
             awaitKill()
         }
+        val rows = Stopping(LibraryOfflineRows(db), scenario, stop)
         val store = OfflineStore.open(Path(path).resolveSibling("offline"), rows, headroomBytes = 0)
         store.lease(copy.id).use { lease ->
             store.sink(lease, page.id).use { sink ->
                 sink.begin(PAGE.size.toLong())
                 sink.write(PAGE, 0, PAGE.size)
-                store.keep(lease, sink)
+                store.keep(lease, sink) { copy, kept, byteCount, at ->
+                    if (scenario == AFTER_MOVE) stop()
+                    db.write { it.offline.keepPage(copy, kept.pageId, kept.sha256, byteCount, at) }
+                }
             }
         }
         check(scenario == AFTER_RELEASING) { "Unknown scenario $scenario" }
@@ -120,15 +180,91 @@ object DownloadCrashChild {
     }
 
     private class Stopping(private val rows: OfflineRows, private val scenario: String, private val stop: () -> Nothing) : OfflineRows by rows {
-        override suspend fun keepPage(copy: OfflineCopyId, page: PageToKeep, byteCount: Long, at: Instant): OfflineCopyState {
-            if (scenario == AFTER_MOVE) stop()
-            return rows.keepPage(copy, page, byteCount, at)
-        }
-
         override suspend fun markReleasing(copy: OfflineCopyId): Boolean {
             val marked = rows.markReleasing(copy)
             if (scenario == AFTER_RELEASING) stop()
             return marked
         }
+    }
+}
+
+/** One source's scripted server and the gateway to it, with three pages of the same bytes in every process. */
+internal class ScriptedDownloads(private val db: LibraryDatabase) : AutoCloseable {
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
+    /** The pages requested, by index, in order. */
+    val requested = CopyOnWriteArrayList<Int>()
+    private val server = ScriptedServer().apply {
+        titles = { _, _ -> ListedTitles(listOf(TITLE), hasMore = false) }
+        chapters = { ListedChapters("Seed", listOf(ListedChapter("/b/1", "1", 1f))) }
+        pages = { List(IMAGES.size) { SourcePage(it, "https://library.example/p$it", null) } }
+        response = { page ->
+            requested += page.index
+            StreamingFakeSources.whole(IMAGES[page.index])
+        }
+    }
+    private val secrets = FakeSecrets()
+    val gateway = SourceGateway({ db }, SourceSessions(FakeRunner { server }, scope), { ActivePackages { _, _ -> SourceFixture.code() } }, secrets)
+
+    /** Adds the source and keeps its one chapter for reading, without its pages. */
+    suspend fun chapter(): ChapterId {
+        val source = db.addSource()
+        secrets.kept[source] = KEY
+        return gateway.keepForReading(gateway.chapters(source, TITLE), "/b/1")
+    }
+
+    /** Lets the source added before start in this process. */
+    suspend fun knowKey(chapter: ChapterId) {
+        secrets.kept[checkNotNull(gateway.group(chapter))] = KEY
+    }
+
+    override fun close() = scope.cancel()
+
+    companion object {
+        val IMAGES = listOf(TestImages.png(30, 40), TestImages.png(40, 30), TestImages.png(50, 50))
+        private val TITLE = ListedTitle("/series/1", "Seed")
+        private const val KEY = "key"
+    }
+}
+
+/**
+ * Downloads the chapter named in the file [CHAPTER] beside the library in a separate JVM for [DownloadCrashTest]. Its
+ * second page is moved into place and its digest established, and then, before the opening's guarded keep commits it,
+ * the child prints the copy's ID and a marker and waits until the test kills it. Arguments: the scenario and the library
+ * path.
+ */
+object GuardedKeepCrashChild {
+    const val BEFORE_GUARDED_KEEP = "before-guarded-keep"
+    const val CHAPTER = "chapter-to-download"
+
+    @JvmStatic
+    fun main(args: Array<String>): Unit = runBlocking {
+        val (scenario, path) = args
+        check(scenario == BEFORE_GUARDED_KEEP) { "Unknown scenario $scenario" }
+        val chapter = ChapterId(Path(path).resolveSibling(CHAPTER).readText())
+        val db = LibraryDatabase.open(path)
+        ScriptedDownloads(db).use { downloads ->
+            downloads.knowKey(chapter)
+            val stopping = object : DownloadSource by downloads.gateway {
+                override suspend fun openForDownload(chapterId: ChapterId): DownloadOpening {
+                    val opening = downloads.gateway.openForDownload(chapterId)
+                    return object : DownloadOpening by opening {
+                        override suspend fun keep(copy: OfflineCopyId, page: PageToKeep, byteCount: Long, at: Instant): OfflineCopyState {
+                            if (page.ordinal == 1) {
+                                println(copy.value)
+                                println(READY_TO_BE_KILLED)
+                                System.out.flush()
+                                awaitKill()
+                            }
+                            return opening.keep(copy, page, byteCount, at)
+                        }
+                    }
+                }
+            }
+            OfflineStore.open(Path(path).resolveSibling("offline"), db, headroomBytes = 0).use { store ->
+                ChapterDownloader(stopping, store, db).download(chapter)
+            }
+        }
+        error("The child was not stopped.")
     }
 }

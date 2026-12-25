@@ -23,6 +23,7 @@ import app.renkan.library.storage.RemoteAddOutcome.AlreadyInLibrary
 import app.renkan.library.storage.RemoteAddOutcome.Restored
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotEquals
@@ -323,6 +324,21 @@ class RemoteLibraryTest {
             assertEquals(before.first["/seed/42.5"], relisted.single { it.key == "/seed/42.5" && it.listed }.chapterId)
         }
         assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun whetherAChapterIsListedIsReadByItsId() = libraryTest { path ->
+        val edition = withLibrary(path) { db -> db.add(db.addSource()).editionId }
+        withLibrary(path) { db ->
+            val (kept, gone) = db.chapterId(edition, "/seed/42b") to db.chapterId(edition, "/seed/42.5")
+            db.refresh(edition, listing(chapter42B, chapter42A))
+
+            db.read { reader ->
+                assertEquals(true, reader.remote.isListed(kept), "listed")
+                assertEquals(false, reader.remote.isListed(gone), "no longer listed")
+                assertNull(reader.remote.isListed(ChapterId("missing")), "unknown")
+            }
+        }
     }
 
     @Test

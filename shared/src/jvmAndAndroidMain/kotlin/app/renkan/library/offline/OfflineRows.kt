@@ -3,10 +3,8 @@ package app.renkan.library.offline
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.OfflineCopyId
 import app.renkan.library.storage.OfflineCopyPages
-import app.renkan.library.storage.OfflineCopyState
 import app.renkan.library.storage.PageId
 import app.renkan.library.storage.PageToKeep
-import kotlin.time.Instant
 
 /** What [OfflineStore] reads and writes of the library's rows. Each call is one transaction. */
 internal interface OfflineRows {
@@ -14,9 +12,10 @@ internal interface OfflineRows {
 
     suspend fun copy(id: OfflineCopyId): OfflineCopyPages?
 
-    suspend fun pageToKeep(copy: OfflineCopyId, page: PageId): PageToKeep?
+    /** The ordinal of [page] in the copy's revision, also before its digest was established, or null when it is no such page or failed. */
+    suspend fun ordinal(copy: OfflineCopyId, page: PageId): Int?
 
-    suspend fun keepPage(copy: OfflineCopyId, page: PageToKeep, byteCount: Long, at: Instant): OfflineCopyState
+    suspend fun pageToKeep(copy: OfflineCopyId, page: PageId): PageToKeep?
 
     suspend fun dropPages(missing: Map<OfflineCopyId, Collection<PageId>>)
 
@@ -30,10 +29,9 @@ internal class LibraryOfflineRows(private val library: LibraryDatabase) : Offlin
 
     override suspend fun copy(id: OfflineCopyId) = library.read { it.offline.copy(id) }
 
-    override suspend fun pageToKeep(copy: OfflineCopyId, page: PageId) = library.read { it.offline.pageToKeep(copy, page) }
+    override suspend fun ordinal(copy: OfflineCopyId, page: PageId) = library.read { it.offline.ordinalOf(copy, page) }
 
-    override suspend fun keepPage(copy: OfflineCopyId, page: PageToKeep, byteCount: Long, at: Instant) =
-        library.write { it.offline.keepPage(copy, page.pageId, page.sha256, byteCount, at) }
+    override suspend fun pageToKeep(copy: OfflineCopyId, page: PageId) = library.read { it.offline.pageToKeep(copy, page) }
 
     override suspend fun dropPages(missing: Map<OfflineCopyId, Collection<PageId>>) =
         library.write { writer -> missing.forEach { (copy, pages) -> writer.offline.dropPages(copy, pages) } }

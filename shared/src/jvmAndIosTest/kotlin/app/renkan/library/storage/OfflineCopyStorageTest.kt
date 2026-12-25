@@ -119,6 +119,26 @@ class OfflineCopyStorageTest {
     }
 
     @Test
+    fun aPageIsPlacedInItsCopyBeforeItHasADigestButNotInAnotherCopyOrOnceItFailed() = libraryTest { path ->
+        val chapter = chapter(path)
+        val (copy, unread) = withLibrary(path) { db ->
+            val old = db.write { it.offline.begin(chapter.id, chapter.revision, at) }
+            db.write { it.importEdition(book.copy(chapters = listOf(book.chapters.single().copy(pages = pagesNamed("next.png", "last.png"))))) }
+            val next = db.read { it.manifestRevisions(chapter.id).last() }
+            val copy = db.write { it.offline.begin(chapter.id, next.id, at) }
+
+            assertEquals(1, db.read { it.offline.ordinalOf(copy.id, next.pages[1].id) }, "page without a digest")
+            assertEquals(1, db.read { it.offline.ordinalOf(old.id, chapter.pages[1]) }, "page with a digest")
+            assertNull(db.read { it.offline.ordinalOf(copy.id, chapter.pages[0]) }, "page of another copy's revision")
+            assertNull(db.read { it.offline.ordinalOf(old.id, next.pages[0].id) }, "page of a later revision")
+            assertNull(db.read { it.offline.ordinalOf(OfflineCopyId.random(), next.pages[0].id) }, "no such copy")
+            copy to next.pages[0].id
+        }
+        rawExecute(path, "UPDATE page SET failure = 'Undecodable' WHERE id = '${unread.value}'")
+        withLibrary(path) { db -> assertNull(db.read { it.offline.ordinalOf(copy.id, unread) }, "failed page") }
+    }
+
+    @Test
     fun aCopyBeingDeletedTakesNoPagesUntilItsRowsAreForgotten() = libraryTest { path ->
         val chapter = chapter(path)
         withLibrary(path) { db ->

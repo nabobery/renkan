@@ -6,6 +6,7 @@ import app.renkan.library.storage.OfflineCopyPages
 import app.renkan.library.storage.OfflineCopyStaleException
 import app.renkan.library.storage.OfflineCopyState
 import app.renkan.library.storage.PageId
+import app.renkan.library.storage.PageToKeep
 import java.io.Closeable
 import java.io.IOException
 import java.nio.channels.FileChannel
@@ -70,10 +71,11 @@ class OfflineStore private constructor(
     }
 
     /**
-     * A sink for [page] of the leased copy, which knows where the page goes and the digest it must have. Pass it to
-     * [keep] once the page was read completely, and close it in any case.
+     * A sink for [page] of the leased copy, which knows where the page goes. The page needs no digest yet: the read that
+     * streams into the sink may establish it. Pass the sink to [keep] once the page was read completely, and close it in
+     * any case.
      *
-     * @throws OfflineCopyStaleException when the copy has no such page, or the page has no digest yet.
+     * @throws OfflineCopyStaleException when the copy's revision has no such page.
      * @throws IllegalStateException when another page is being written.
      */
     suspend fun sink(lease: OfflineLease, page: PageId): PartialFileSink {
@@ -84,7 +86,7 @@ class OfflineStore private constructor(
             writing = true
         }
         try {
-            val target = rows.pageToKeep(lease.copy, page) ?: throw OfflineCopyStaleException("The download has no such page to keep.")
+            val ordinal = rows.ordinal(lease.copy, page) ?: throw OfflineCopyStaleException("The download has no such page to keep.")
             val folder = root.resolve(lease.copy.value)
             withContext(Dispatchers.IO) {
                 try {
@@ -94,7 +96,7 @@ class OfflineStore private constructor(
                     throw OfflineStorageException(OfflineStorageFailure.Unavailable, "The download's folder could not be made.", failure)
                 }
             }
-            return PartialFileSink(this, lease.copy, target, folder, headroomBytes, files)
+            return PartialFileSink(this, lease.copy, page, ordinal, folder, headroomBytes, files)
         } catch (failure: Throwable) {
             endWrite()
             throw failure
@@ -102,22 +104,25 @@ class OfflineStore private constructor(
     }
 
     /**
-     * Moves the page of [sink] into place and records it for the leased copy, and returns the copy's state. When the
-     * record is refused, fails or is cancelled, the moved file is deleted unless a row names it. Each sink is kept once.
+     * Moves the page of [sink] into place once it reads back with the digest the library has for it now, then has [record]
+     * commit it for the leased copy, and returns the copy's state. When the commit is refused, fails or is cancelled, the
+     * moved file is deleted unless a row names it. Each sink is kept once.
      *
      * @throws IllegalStateException when [sink] was kept already or is closed.
      * @throws OfflineStorageException when the page could not be kept.
-     * @throws OfflineCopyStaleException when the library refused the page.
+     * @throws OfflineCopyStaleException when the page has no digest yet, or the library refused it.
      */
-    suspend fun keep(lease: OfflineLease, sink: PartialFileSink): OfflineCopyState {
+    suspend fun keep(lease: OfflineLease, sink: PartialFileSink, record: PageRecord): OfflineCopyState {
         requireOwn(lease)
         require(sink.store === this && sink.copy == lease.copy) { "The page is not one of this lease's." }
         sink.claim()
         try {
-            val byteCount = withContext(Dispatchers.IO) { sink.finish() }
-            return rows.keepPage(lease.copy, sink.page, byteCount, clock())
+            val page = rows.pageToKeep(lease.copy, sink.page)?.takeIf { it.ordinal == sink.ordinal }
+                ?: throw OfflineCopyStaleException("The page has not been read completely.")
+            val byteCount = withContext(Dispatchers.IO) { sink.finish(page.sha256) }
+            return record.commit(lease.copy, page, byteCount, clock())
         } catch (failure: Throwable) {
-            if (sink.moved) withContext(NonCancellable) { deleteUnlessNamed(lease.copy, sink.page.ordinal, failure) }
+            if (sink.moved) withContext(NonCancellable) { deleteUnlessNamed(lease.copy, sink.ordinal, failure) }
             throw failure
         } finally {
             sink.endKeep()
@@ -357,6 +362,15 @@ class OfflineLease internal constructor(internal val store: OfflineStore, val co
     override fun close() {
         if (open.compareAndSet(true, false)) store.endLease(copy)
     }
+}
+
+/**
+ * Commits a page that [OfflineStore.keep] moved into place: records that [copy] has [page] in a file of [byteCount]
+ * bytes, in one library write that also checks that keeping it is still permitted, and returns the copy's state then.
+ */
+fun interface PageRecord {
+    /** @throws OfflineCopyStaleException when the library refused the page. Other refusals have their own failures. */
+    suspend fun commit(copy: OfflineCopyId, page: PageToKeep, byteCount: Long, at: Instant): OfflineCopyState
 }
 
 /** Another process, or another store in this process, owns the offline store. */

@@ -23,7 +23,11 @@ import app.renkan.library.storage.LibraryStaleStateException
 import app.renkan.library.storage.LibraryWriter
 import app.renkan.library.storage.ManifestRevision
 import app.renkan.library.storage.ManifestRevisionId
+import app.renkan.library.storage.OfflineCopyId
+import app.renkan.library.storage.OfflineCopyStaleException
+import app.renkan.library.storage.OfflineCopyState
 import app.renkan.library.storage.PageReference
+import app.renkan.library.storage.PageToKeep
 import app.renkan.library.storage.PageSize
 import app.renkan.library.storage.ReconnectionResult
 import app.renkan.library.storage.RemoteAddOutcome
@@ -44,6 +48,7 @@ import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.AbstractCoroutineContextElement
 import kotlin.coroutines.CoroutineContext
 import kotlin.time.Clock
+import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
@@ -261,11 +266,17 @@ class SourceGateway(
     private val mutableSourceChanges = MutableStateFlow(0L)
     override val sourceChanges: StateFlow<Long> = mutableSourceChanges.asStateFlow()
 
+    /** Throws [ChapterNotListedException] unless the source's last listing of its title has [chapterId]. */
+    private suspend fun requireListed(chapterId: ChapterId) {
+        if (load { it.remote.isListed(chapterId) } != true) throw ChapterNotListedException()
+    }
+
     /** An opening of [chapterId]. One [pinned] keeps the permission it has now also when its pages are known, and lists them only under that one. */
     private suspend fun opening(chapterId: ChapterId, replacing: ManifestRevisionId?, priority: SourcePriority, pinned: Boolean = false): OpenedChapter {
         val (source, chapter, known) = load { reader ->
             val edition = reader.remote.remoteEditionOf(chapterId)?.let(reader.remote::remoteEdition) ?: return@load null
             val stored = reader.remote.remoteChapters(edition.editionId).first { it.chapterId == chapterId }
+            if (pinned && !stored.listed) throw ChapterNotListedException()
             Triple(edition.sourceId, ListedChapter(stored.key, stored.name.orEmpty(), stored.number?.toFloatOrNull(), stored.groups), reader.manifestRevisions(chapterId).lastOrNull())
         } ?: throw SourceFailure(SourceProblem.NotFound)
         val account = accounts.withLock { accountOf(source) }
@@ -275,7 +286,7 @@ class SourceGateway(
                 val permission = if (pinned) load { it.remote.sourceTicket(source) }.also { requirePinnedAccount(source, account) } else null
                 OpenedChapter(chapterId, known.id, known.pages.size, source, account, chapter, priority, pinned, listed = null, permission)
             } else {
-                val answer = ask(source, priority, isEmpty = { it.isEmpty() }, account = account.takeIf { pinned }) { it.pages(chapter) }
+                val answer = ask(source, priority, isEmpty = { it.isEmpty() }, account = account.takeIf { pinned }, admit = { if (pinned) requireListed(chapterId) }) { it.pages(chapter) }
                 if (answer.value.isEmpty()) throw SourceFailure(SourceProblem.Failed, "It lists no pages for this chapter.")
                 val revision = storeFrom(source, account) { writer -> storeListedPages(writer, answer, chapterId, known, replacing) }
                 OpenedChapter(chapterId, revision.id, revision.pages.size, source, account, chapter, priority, pinned, answer)
@@ -498,6 +509,9 @@ class SourceGateway(
             }
         }
 
+        override suspend fun keep(copy: OfflineCopyId, page: PageToKeep, byteCount: Long, at: Instant): OfflineCopyState =
+            opened.keep(copy, page, byteCount, at)
+
         override fun close() = pages.close()
     }
 
@@ -530,17 +544,22 @@ class SourceGateway(
         /** The account the source is asked as only, when [pinned]. */
         private val pinnedAccount = account.takeIf { pinned }
 
+        /** Checked before each request once the source is held: a [pinned] opening asks for nothing once the chapter is no longer listed. */
+        private suspend fun admit() {
+            if (pinned) requireListed(chapterId)
+        }
+
         override suspend fun open(page: PageReference): RemotePageImage {
             if (pinned) requirePinnedAccount(source, account) else accounts.withLock { requireAccount(source, account) }
             val answer = listing.withLock {
-                listed.get() ?: ask(source, priority, permission, isEmpty = { it.isEmpty() }, account = pinnedAccount) { it.pages(chapter) }.also {
+                listed.get() ?: ask(source, priority, permission, isEmpty = { it.isEmpty() }, account = pinnedAccount, admit = ::admit) { it.pages(chapter) }.also {
                     permission = it.ticket
                     listed.set(it)
                 }
             }
             try {
                 if (answer.value.size != pageCount) throw ChapterChangedException("The source lists ${answer.value.size} pages instead of $pageCount.")
-                val lease = use(source, priority, answer.ticket, account = pinnedAccount).first
+                val lease = use(source, priority, answer.ticket, account = pinnedAccount, admit = ::admit).first
                 try {
                     val preemption = currentCoroutineContext()[ReadPreemption]
                     lease.whenPreempted { preemption?.happened = true }
@@ -561,6 +580,24 @@ class SourceGateway(
         /** Makes the next read list the pages again, unless one did since [answer]. */
         private fun dropListing(answer: Answer<List<SourcePage>>) {
             listed.compareAndSet(answer, null)
+        }
+
+        /**
+         * Records a kept page of [copy] in the write that checks [account] and [permission], while no other account can
+         * begin. A copy of another revision is refused like one being deleted.
+         */
+        suspend fun keep(copy: OfflineCopyId, page: PageToKeep, byteCount: Long, at: Instant): OfflineCopyState = accounts.withLock {
+            if (accountOf(source) != account) throw AccountChangedException()
+            database().write { writer ->
+                val current = try {
+                    writer.remote.sourceTicket(source)
+                } catch (failure: LibraryStaleStateException) {
+                    throw SourceFailure(SourceProblem.Unavailable, cause = failure)
+                }
+                if (current != checkNotNull(permission)) throw SourceFailure(SourceProblem.Unavailable)
+                if (writer.offline.copyOf(chapterId, revisionId)?.id != copy) throw OfflineCopyStaleException("The download is not of these pages.")
+                writer.offline.keepPage(copy, page.pageId, page.sha256, byteCount, at)
+            }
         }
 
         override suspend fun establish(page: PageReference, sha256: String, image: CheckedImage): String = storeFrom(source, account) {
@@ -611,9 +648,10 @@ class SourceGateway(
         connection: Long? = null,
         isEmpty: (T) -> Boolean = { false },
         account: Int? = null,
+        admit: suspend () -> Unit = {},
         request: suspend (RunningSource) -> T,
     ): Answer<T> {
-        val (lease, ticket) = use(source, priority, permission, connection, account)
+        val (lease, ticket) = use(source, priority, permission, connection, account, admit)
         val value = lease.use { reporting(source, isEmpty) { it.call(request) } }
         if (load { it.remote.sourceTicket(source) } != ticket) throw SourceFailure(SourceProblem.Unavailable)
         return Answer(ticket, value)
@@ -658,13 +696,17 @@ class SourceGateway(
         // The session goes on as it is.
     }
 
-    /** A lease of [source] under [permission] if given, and as [account] if given, which it then refuses to start or use under another one. */
+    /**
+     * A lease of [source] under [permission] if given, and as [account] if given, which it then refuses to start or use under another one.
+     * [admit] runs once the lease is held, before [account] is checked and anything is asked, and its failure gives the lease back.
+     */
     private suspend fun use(
         source: SourceInstanceId,
         priority: SourcePriority,
         permission: SourceTicket?,
         connection: Long? = null,
         account: Int? = null,
+        admit: suspend () -> Unit = {},
     ): Pair<SourceSessions.Lease, SourceTicket> {
         // What the background prepares ahead of its turn is checked in it only against an account.
         require(priority == SourcePriority.Foreground || account != null) { "A request in the background asks as one account." }
@@ -672,14 +714,13 @@ class SourceGateway(
         if ((permission != null && permission != ticket) || (connection != null && connection != ticket.connection)) throw SourceFailure(SourceProblem.Unavailable)
         websites[source]?.session?.takeIf { it.isUnsaved }?.let { sessions.scope.launch { save(it) } }
         val lease = reporting(source) { sessions.acquire(ticket, priority) { prepare(instance, ticket, account) } }
-        // One that runs already may have started for another account.
-        if (account != null) {
-            try {
-                requirePinnedAccount(source, account)
-            } catch (failure: Throwable) {
-                lease.close()
-                throw failure
-            }
+        try {
+            admit()
+            // One that runs already may have started for another account, and checked last so an account change under way is waited for.
+            if (account != null) requirePinnedAccount(source, account)
+        } catch (failure: Throwable) {
+            lease.close()
+            throw failure
         }
         return lease to ticket
     }

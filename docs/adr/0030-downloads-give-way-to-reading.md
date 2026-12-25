@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. Amends [ADR 0012](./0012-source-calls-through-a-request-broker.md) where requests for a source take turns in the order they came: requests the person makes now come before downloads. Only one source still runs at a time, never beside a trial, and the rest of ADR 0012 still holds. Openings for downloads keep the rule of ADR 0012 that another key ends an opening, which [ADR 0015](./0015-website-sources.md) replaced for reading. The stored queue of download requests is decided here too; the queue that runs them, and what wakes it, are not built yet.
+Proposed. Amends [ADR 0012](./0012-source-calls-through-a-request-broker.md) where requests for a source take turns in the order they came: requests the person makes now come before downloads. Only one source still runs at a time, never beside a trial, and the rest of ADR 0012 still holds. Openings for downloads keep the rule of ADR 0012 that another key ends an opening, which [ADR 0015](./0015-website-sources.md) replaced for reading. Amends [ADR 0029](./0029-downloaded-chapters.md) in who commits a downloaded page and when its digest is read, as [Downloading a chapter](#downloading-a-chapter) records. The stored queue of download requests is decided here too; the queue that runs them, and what wakes it, are not built yet.
 
 ## Context
 
@@ -17,6 +17,10 @@ A page's address can expire. Before this decision an opening asked for its pages
 An opening for reading goes on as the source's new account after the person signs in again or changes the key, so they can read on. A download started under one account has no person to ask whether it may go on under another.
 
 People ask for chapters to download, and rules will ask for some too, such as the next unread chapter of a title. The queue of those requests must survive a restart, keep the order the person gives it, and say why a request is not moving. A download runs for a long time while the person cancels, reorders, pauses and asks again, so a result that arrives late must never land on a request that has since changed.
+
+A download reads the pages of a chapter through the same checks as reading and keeps each one as a file. The bytes of a page may arrive while the source still had its permission and its account, and be committed after one of them ended: the person signed out, changed the key, turned the source off, removed a site, or the extension changed. [ADR 0011](./0011-source-instances-and-remote-editions.md), [ADR 0012](./0012-source-calls-through-a-request-broker.md) and [ADR 0015](./0015-website-sources.md) store nothing that arrives after its permission or account ended, and a kept page is something stored.
+
+A download also fails in more ways than a reader shows: a page can be damaged, the source can refuse, the person can need the process, the chapter can change, and the device can fill up. The queue has to tell these apart to decide what to do next, and some of them must not count against the chapter.
 
 ## Decision
 
@@ -95,11 +99,48 @@ Whether the network may be used and whether the device is full apply to the whol
 
 #### Removing an edition
 
-Removing an edition pauses its requests that are queued, waiting or paused by the person, with the reason `edition_removed`. Failed requests stay failed. While the edition is out of the library, none of its requests is next, none can be resumed or retried, and none of its chapters can be asked for; the same holds for an edition that was never added. Once it is restored, resuming one of these requests queues it again. The edition's downloaded copies are kept, as [ADR 0004](./0004-device-local-file-access-and-relink.md) keeps files, and retention leaves them alone. Resuming everything leaves these requests paused. The queue will make this call when an edition is removed.
+Removing an edition pauses its requests that are queued, paused by the person, or waiting for any reason but `account_changed`, with the reason `edition_removed`. A request waiting on `account_changed` stays as it is, as the paragraph above says. Failed requests stay failed. While the edition is out of the library, none of its requests is next, none can be resumed or retried, and none of its chapters can be asked for; the same holds for an edition that was never added. Once it is restored, resuming one of these requests queues it again. The edition's downloaded copies are kept, as [ADR 0004](./0004-device-local-file-access-and-relink.md) keeps files, and retention leaves them alone. Resuming everything leaves these requests paused. The queue will make this call when an edition is removed.
 
 #### On this device only
 
 `download_request` is device-only, like the tables of [ADR 0029](./0029-downloaded-chapters.md). Backups, Renkan's own copies, Mihon and Komikku exports and merges leave it out. A request needs a chapter, so it never makes a library count as not fresh.
+
+### Downloading a chapter
+
+One chapter is downloaded into the store of [ADR 0029](./0029-downloaded-chapters.md) through an opening for a download. Which request runs next, and what wakes a waiting one, is not built yet.
+
+- A download asks the source nothing for a chapter that the source's last listing of its title no longer has. That holds when part of the chapter was downloaded before, and when a refresh unlists the chapter after the download began: once the source is held, and before each listing of pages or request for an image, the opening reads whether the chapter is still listed, in a short read outside any request, and ends the download when it is not. The account is checked after that read, so an account change under way is waited for and ends the opening before its request. A page whose bytes were already streaming still finishes and is kept.
+- A download of a chapter opens it for a download, finds or makes the copy of the opening's revision, and keeps the pages that copy has no row for, one at a time in page order. A download that was stopped starts again at the first page without a row. Kept pages are not read again.
+- Downloads reach sources through one narrow port: open a chapter for a download, read a page into a sink, keep a page, the group of sources that pause together, and a count of the changes that may let a waiting download go on. The gateway of [ADR 0012](./0012-source-calls-through-a-request-broker.md) implements it. A source read in another way can implement it without the isolated process.
+- **Keeping goes through the opening.** The store writes the page, forces it to the device, reads it back against the digest the read established, and moves it into place. It then hands the commit to the opening. The opening commits in one library write that checks, while no account change can begin, that the source still has the account and the permission the opening began with, and that the copy belongs to the opening's revision. The copy's own checks follow: it is not being deleted, its revision is still the chapter's, and the page has the digest and size the library recorded. When the commit is refused, fails or is cancelled, the store reads the rows again and deletes the moved file unless a row names it. A page whose bytes arrived before the permission or account ended is not kept either. This amends [ADR 0029](./0029-downloaded-chapters.md) in two ways. The store no longer commits a page itself: whoever keeps the page commits it, and a download does so through its opening. And the store takes the page's digest from its row when the page is kept rather than when its file is begun, since the read that streams into the file may be the one that establishes it. The ordinal still comes from the row when the file is begun.
+- One download at a time uses a store. The store writes one page at a time, and a page begun while another is written fails as a broken invariant.
+- **How a download ends.** A download that is not cancelled and whose library and invariants hold ends in one of these outcomes, which the queue stores without reading exceptions, as the list after them says. Cancellation, a failure of the library database, and a broken invariant such as a second writer still throw.
+
+  | Outcome | When |
+  | --- | --- |
+  | Complete | Every page of the revision has a row. |
+  | Waiting, with a reason | The source needs signing in, asks for a site the person has not allowed, cannot be used now (turned off, connected again, signed out, a site removed, or another extension), needs the Keiyoushi Runtime, or got another account. |
+  | Preempted | The person or a trial needed the source's process. |
+  | Changed | The source sent other bytes, or another number of pages, than the chapter has. The copy stays as it is. |
+  | Not listed | The source's last listing of the title does not have the chapter, whether it was unlisted before the download began or since. Nothing more was asked of the source. |
+  | Superseded | The library has other pages for the chapter now, also when that is why a read's digest could not be stored. |
+  | Released | The download is being deleted. |
+  | Storage full | The device has no room for the next page and the margin. |
+  | Storage unavailable | The device refused the file or gave back other bytes. |
+  | Failed | A page, or the chapter's listing, failed on every try, or a page is too large in bytes or in its image's dimensions. |
+
+- **What a request records of an outcome.** The queue stores the outcome of an attempt on the request that ran it, under the rules of [Download requests](#download-requests). The download itself changes no request.
+  - Complete finishes the request.
+  - Waiting is stored as `waiting` with the reason of the same name. The download does not tell a source the person turned off from one that is otherwise unavailable: the queue stores `source_turned_off` when the source's row is turned off, and `source_unavailable` otherwise.
+  - Preempted leaves the request `queued` and spends no attempt.
+  - Changed and Superseded are stored as `failed` with `pages_changed`, which **Use new pages** retries.
+  - Not listed is stored as `failed` with `retries_exhausted` until a later decision gives it a reason of its own, as the consequences below say.
+  - Storage full and storage unavailable apply to the whole queue, and are kept in memory.
+  - Released changes no request: whatever deleted the download decides about its request.
+  - Failed keeps the request `queued` with a later `next_attempt_at`, or fails it with `retries_exhausted` once its attempts are spent.
+- **Tries.** A page is tried three times. A try fails when the response is not the page (cut short, damaged, a web page, or bytes other than the digest it declared), or when the source does not answer for a reason other than those it waits for. Each failed try lists the pages again before the next, as above. The waits between tries are 2 and then 4 seconds, and they are given to the downloader, so tests take no time. Opening the chapter is tried the same way. Nothing else is tried again: a refusal waits, a preemption or a change ends the download at once, and so does a full device or a page that is too large, which fails after its first try: more bytes than a page or a read may have or the broker accepts, or an image wider, taller or with more pixels than a page may be.
+- **Space.** Before a page is written, the free space must cover its declared size, or the bytes so far when the source declares none, plus a margin of 200 MiB for SQLite and the reader's spill files ([ADR 0029](./0029-downloaded-chapters.md)). The margin has not been measured on a phone yet. A full device ends the download with the page's partial file deleted.
+- Cancelling a download keeps the pages kept so far and deletes the partial file of the page under way.
 
 ## Consequences
 
@@ -116,3 +157,11 @@ Ending a background call relies on cancelling it and on closing its response, as
 The order, states and reasons of download requests survive a restart, and a late result cannot change the wrong request. Every request that leaves the queue or moves rewrites the positions of those after it, which costs one `UPDATE` over the queue.
 
 Ten fixed reasons make the queue's messages exact, at the cost of a table rebuild for an eleventh. A source that stops listing a chapter has no reason of its own; it fails with `retries_exhausted` until a later decision gives it one.
+
+A page that arrived just before the person signed out, or before a site was removed, is downloaded again later under the new account or permission. Every kept page was committed while its permission and account were still those it was read with.
+
+A download that waits for a reason resumes only after something changes that reason. The queue has to wake it on that change, which the port's count of source changes signals.
+
+While a read waits behind the person's reading of another source, the download reports nothing: the read simply has not returned. A queue that shows this state needs a signal the port does not give yet.
+
+The tries and their waits follow common practice and have not been tuned against real sources.

@@ -2,7 +2,7 @@
 
 ## Status
 
-Accepted for the store of downloaded pages. Amends [ADR 0012](./0012-source-calls-through-a-request-broker.md) where it says that images are not kept and that pages cannot be read offline: both stay true except for chapters the person downloads. The queue that downloads chapters, and the reader's use of what it kept, are not built yet and will follow this record.
+Accepted for the store of downloaded pages. Amends [ADR 0012](./0012-source-calls-through-a-request-broker.md) where it says that images are not kept and that pages cannot be read offline: both stay true except for chapters the person downloads. [ADR 0030](./0030-downloads-give-way-to-reading.md) amends how a downloaded page is committed: through its opening, in the write that checks the opening's permission and account, and with the digest read once the page was read. The queue of downloads, and the reader's use of what was kept, are not built yet and will follow this record.
 
 ## Context
 

@@ -2,7 +2,7 @@ package app.renkan.library.offline
 
 import app.renkan.library.index.PageSink
 import app.renkan.library.storage.OfflineCopyId
-import app.renkan.library.storage.PageToKeep
+import app.renkan.library.storage.PageId
 import java.io.Closeable
 import java.io.IOException
 import java.nio.file.Files
@@ -13,7 +13,8 @@ import kotlin.uuid.Uuid
 
 /**
  * Writes one page of a copy to a private `.partial` file while it is read and checked. Finishing forces it to the
- * device, reads it back, compares it with the page's digest from the library and moves it over the page's file.
+ * device, reads it back, compares it with the digest the library has for the page by then, and moves it over the page's
+ * file.
  * Closing the sink deletes what was written unless it was moved into place; while [OfflineStore.keep] runs, that
  * waits for it to end. Made by [OfflineStore.sink]. Call [begin], [write] and [close] from one caller in turn.
  *
@@ -23,14 +24,12 @@ import kotlin.uuid.Uuid
 class PartialFileSink internal constructor(
     internal val store: OfflineStore,
     internal val copy: OfflineCopyId,
-    internal val page: PageToKeep,
+    internal val page: PageId,
+    internal val ordinal: Int,
     private val folder: Path,
     private val headroomBytes: Long,
     private val files: OfflineFiles,
 ) : PageSink, Closeable {
-
-    private val ordinal = page.ordinal
-    private val sha256 = page.sha256
 
     init {
         require(ordinal >= 0)
@@ -77,8 +76,8 @@ class PartialFileSink internal constructor(
         if (closedMeanwhile) cleanUp()
     }
 
-    /** Puts the page in place and returns its size. Leaves nothing behind when it throws, once the sink is closed. */
-    internal fun finish(): Long {
+    /** Puts the page in place, once it reads back as [sha256], and returns its size. Leaves nothing behind when it throws, once the sink is closed. */
+    internal fun finish(sha256: String): Long {
         val output = checkNotNull(file) { "The page was not begun or has ended." }
         check(count > 0 && (declared == null || count == declared)) { "The page ended early." }
         storing {

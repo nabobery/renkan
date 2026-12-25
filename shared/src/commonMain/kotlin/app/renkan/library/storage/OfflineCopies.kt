@@ -57,6 +57,9 @@ interface OfflineCopiesReader {
 
     /** Where [pageId] of the copy's revision goes and the digest it must have, or null when it is not such a page or has no digest yet. */
     fun pageToKeep(copyId: OfflineCopyId, pageId: PageId): PageToKeep?
+
+    /** Where [pageId] of the copy's revision goes, also before it has a digest, or null when it is not such a page or it failed. */
+    fun ordinalOf(copyId: OfflineCopyId, pageId: PageId): Int?
 }
 
 /**
