@@ -19,14 +19,14 @@ internal data class NetworkFacts(
     val vpn: Boolean,
 )
 
-/** From API 29, Android counts a VPN as metered unless it says otherwise, or takes metering from the networks under it. */
+/** From API 29, Android also takes a VPN app's own declaration of whether it is metered, and Renkan follows what Android reports. */
 private const val VPN_METERING_SDK = 29
 
 /**
  * The kind of the default network, or [NetworkKind.None] when there is none. A captive portal that has not been validated
  * is unknown. A network that is not validated for another reason is classified like a validated one, since some networks
- * block Android's check and would otherwise never download. Before API 29 a VPN can't tell whether the network under it
- * is metered, so it counts as metered. See ADR 0033.
+ * block Android's check and would otherwise never download. Before API 29 a VPN counts as metered by Renkan's own choice,
+ * since Android then goes only by the networks the VPN app says it runs over. See ADR 0033.
  */
 internal fun networkKind(facts: NetworkFacts?, sdk: Int): NetworkKind = when {
     facts == null || !facts.internet -> NetworkKind.None
