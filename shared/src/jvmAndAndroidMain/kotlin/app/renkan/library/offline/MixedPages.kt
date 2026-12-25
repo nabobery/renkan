@@ -95,7 +95,7 @@ internal class MixedPages(
             override fun open(entry: SourceEntry): InputStream {
                 val input = try {
                     files.open(page.id)
-                } catch (failure: StoredPageException) {
+                } catch (failure: IOException) {
                     throw SourceReadException(failure)
                 }
                 return DeviceFailures(input)

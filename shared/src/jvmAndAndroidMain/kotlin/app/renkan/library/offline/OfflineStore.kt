@@ -133,7 +133,7 @@ class OfflineStore private constructor(
     suspend fun pages(lease: OfflineLease): StoredPages? {
         requireOwn(lease)
         val stored = rows.copy(lease.copy)?.takeIf { it.copy.state != OfflineCopyState.Releasing } ?: return null
-        return StoredPages(root.resolve(lease.copy.value), stored.copy, stored.pages)
+        return StoredPages(root.resolve(lease.copy.value), stored.copy, stored.pages, files)
     }
 
     /**
@@ -143,6 +143,8 @@ class OfflineStore private constructor(
      * two loses only the row at the next start. A folder that became a link loses the rows and keeps what it points to.
      *
      * @throws OfflineCopyStaleException when the copy is being deleted.
+     * @throws StoredPageUnreadableException when the device failed to read a page, so what is damaged can't be told.
+     *   Nothing is deleted or forgotten then.
      */
     suspend fun dropDamaged(copy: OfflineCopyId): List<PageId> = lease(copy).use { lease ->
         val stored = pages(lease) ?: return emptyList()

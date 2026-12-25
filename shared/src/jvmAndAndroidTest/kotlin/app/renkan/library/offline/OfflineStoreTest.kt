@@ -317,6 +317,41 @@ class OfflineStoreTest {
     }
 
     @Test
+    fun aDamagedPageIsForgottenAfterItsFileIsDeletedAndIntactPagesStay(): Unit = runBlocking {
+        val copy = rows.add()
+        open().use { store ->
+            store.keepPage(copy, 0)
+            store.keepPage(copy, 1)
+            folder(copy).resolve("1").writeBytes(bytes[1].copyOf().also { it[0] = 'X'.code.toByte() })
+            assertEquals(listOf(rows.page(1)), store.dropDamaged(copy))
+        }
+        assertEquals(listOf("0"), names(copy))
+        assertEquals(listOf(0), rows.pagesOf(copy))
+    }
+
+    @Test
+    fun aKeptPageTheDeviceFailsToOpenOrReadIsNotDamagedAndTheRepairDropsNothing(): Unit = runBlocking {
+        val copy = rows.add()
+        open().use { store ->
+            store.keepPage(copy, 0)
+            store.keepPage(copy, 1)
+            // A page found damaged before the device failed is not dropped either: the repair stops whole.
+            folder(copy).resolve("0").writeBytes(bytes[0].copyOf().also { it[0] = 'X'.code.toByte() })
+            for (fault in listOf(files.failingOpens, files.failingReads)) {
+                fault.add(folder(copy).toRealPath().resolve("1"))
+                store.lease(copy).use { lease ->
+                    val pages = assertNotNull(store.pages(lease))
+                    assertFailsWith<StoredPageUnreadableException> { pages.open(rows.page(1)).use { it.readBytes() } }
+                }
+                assertFailsWith<StoredPageUnreadableException> { store.dropDamaged(copy) }
+                assertEquals(listOf("0", "1"), names(copy))
+                assertEquals(listOf(0, 1), rows.pagesOf(copy))
+                fault.clear()
+            }
+        }
+    }
+
+    @Test
     fun theBytesOfAnotherPageAreNeitherMovedNorRecorded(): Unit = runBlocking {
         val copy = rows.add()
         open().use { store -> assertEquals(OfflineStorageFailure.Unavailable, failure { store.keepPage(copy, 0, page = bytes[1]) }) }

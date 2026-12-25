@@ -6,8 +6,7 @@ import app.renkan.library.storage.OfflinePage
 import app.renkan.library.storage.PageId
 import java.io.IOException
 import java.io.InputStream
-import java.nio.file.Files
-import java.nio.file.LinkOption.NOFOLLOW_LINKS
+import java.nio.file.NoSuchFileException
 import java.nio.file.Path
 import java.security.MessageDigest
 
@@ -15,23 +14,37 @@ import java.security.MessageDigest
  * The kept pages of one copy, read from its files only. Valid while the lease it was opened under is held.
  * Every read checks the page's size and digest.
  */
-class StoredPages internal constructor(private val folder: Path, val copy: OfflineCopy, val pages: List<OfflinePage>) {
+class StoredPages internal constructor(
+    private val folder: Path,
+    val copy: OfflineCopy,
+    val pages: List<OfflinePage>,
+    private val files: OfflineFiles = OfflineFiles.System,
+) {
 
     private val byId = pages.associateBy { it.pageId }
 
     /**
      * Streams the bytes of [page]. A file that is missing, is a link, or holds other bytes than were kept fails with
-     * [StoredPageException], at the latest when the stream ends and before it reports the end.
+     * [StoredPageException], at the latest when the stream ends and before it reports the end. When the device fails to
+     * tell what the file is, to open it or to read it, it fails with [StoredPageUnreadableException] instead.
      *
      * @throws IllegalArgumentException when the copy does not have [page].
      */
     fun open(page: PageId): InputStream {
         val stored = requireNotNull(byId[page]) { "The copy does not have this page." }
+        val file = folder.resolve(stored.ordinal.toString())
         val input = try {
-            if (Files.isSymbolicLink(folder)) throw IOException("The copy's folder is a link.")
-            Files.newInputStream(folder.resolve(stored.ordinal.toString()), NOFOLLOW_LINKS)
-        } catch (failure: IOException) {
+            val folderIs = files.attributes(folder) ?: throw StoredPageException(null)
+            if (folderIs.isSymbolicLink) throw StoredPageException(IOException("The copy's folder is a link."))
+            val fileIs = files.attributes(file) ?: throw StoredPageException(null)
+            if (!fileIs.isRegularFile) throw StoredPageException(IOException("The page is not a file."))
+            files.open(file)
+        } catch (failure: StoredPageException) {
+            throw failure
+        } catch (failure: NoSuchFileException) {
             throw StoredPageException(failure)
+        } catch (failure: IOException) {
+            throw StoredPageUnreadableException(failure)
         }
         return CheckedInput(input, stored)
     }
@@ -52,7 +65,7 @@ class StoredPages internal constructor(private val folder: Path, val copy: Offli
             val read = try {
                 input.read(bytes, offset, minOf(length.toLong(), page.byteCount + 1 - count).toInt())
             } catch (failure: IOException) {
-                throw StoredPageException(failure)
+                throw StoredPageUnreadableException(failure)
             }
             if (read < 0) {
                 if (count != page.byteCount || digest.digest().toHex() != page.sha256) throw StoredPageException(null)
@@ -71,6 +84,9 @@ class StoredPages internal constructor(private val folder: Path, val copy: Offli
 
 /** A kept page is missing or no longer holds the bytes that were kept. Download it again. */
 class StoredPageException(cause: IOException?) : IOException("The downloaded page is damaged.", cause)
+
+/** The device failed to open or read a kept page, so whether its file still holds what was kept can't be told. */
+class StoredPageUnreadableException(cause: IOException) : IOException("The device couldn't read the downloaded page.", cause)
 
 /** A page of a downloaded chapter that is not in its files, and whose source cannot be asked for it. */
 class PageNotDownloadedException : IOException("The page wasn't downloaded.")

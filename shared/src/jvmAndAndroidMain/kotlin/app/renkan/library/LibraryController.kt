@@ -29,6 +29,7 @@ import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.offline.DownloadUnavailableException
 import app.renkan.library.offline.Downloads
 import app.renkan.library.offline.OfflineChapters
+import app.renkan.library.offline.StoredPageUnreadableException
 import app.renkan.library.storage.CategoryImpact
 import app.renkan.library.storage.DownloadFailure
 import app.renkan.library.storage.DownloadRequestStaleException
@@ -1011,6 +1012,8 @@ class LibraryController internal constructor(
                 throw cancelled
             } catch (_: DownloadRequestStaleException) {
                 DOWNLOAD_NOT_IN_LIBRARY
+            } catch (_: StoredPageUnreadableException) {
+                DOWNLOAD_NOT_CHECKED
             } catch (_: Exception) {
                 DOWNLOAD_NOT_ASKED
             }
@@ -1881,6 +1884,7 @@ class LibraryController internal constructor(
         const val DOWNLOADING_AGAIN = "The damaged pages will be downloaded again."
         const val DOWNLOAD_AWAITS_ACCOUNT = "The damaged pages will be downloaded once you confirm the source's new account in Downloads."
         const val DOWNLOAD_NOT_IN_LIBRARY = "Add the title to your library to download it again."
+        const val DOWNLOAD_NOT_CHECKED = "This device couldn't read the download to find its damaged pages. Nothing was deleted. Try again."
         const val DOWNLOAD_NOT_ASKED = "The download couldn't be asked for. Try again."
         const val DOWNLOADING_NEW_PAGES = "The chapter's new pages will be downloaded."
         const val DOWNLOAD_PAGES_SAME = "The source lists the same pages, so nothing changed."

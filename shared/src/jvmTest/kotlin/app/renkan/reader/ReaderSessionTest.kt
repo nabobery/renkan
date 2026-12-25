@@ -16,6 +16,7 @@ import app.renkan.library.index.CheckedImage
 import app.renkan.library.index.ImageFormat
 import app.renkan.library.index.PageSink
 import app.renkan.library.offline.StoredPageException
+import app.renkan.library.offline.StoredPageUnreadableException
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ChapterKind
 import app.renkan.library.storage.LibraryDatabase
@@ -116,6 +117,7 @@ class ReaderSessionTest {
         private val orientations: Map<String, PageOrientation> = emptyMap(),
         private val turns: Mutex? = null,
         private val damaged: Set<String> = emptySet(),
+        private val unreadable: Set<String> = emptySet(),
     ) : ChapterPages {
         val reads: MutableList<String> = CopyOnWriteArrayList()
         @Volatile var closed = false
@@ -133,6 +135,7 @@ class ReaderSessionTest {
                 if (page.entryName in missing) throw IOException("${page.entryName} is gone.")
                 if (page.entryName in changed) throw ChapterChangedException("${page.entryName} changed.")
                 if (page.entryName in damaged) throw StoredPageException(null)
+                if (page.entryName in unreadable) throw StoredPageUnreadableException(IOException("Too many open files"))
                 val bytes = page.entryName.encodeToByteArray()
                 sink.begin(bytes.size.toLong())
                 sink.write(bytes, 0, bytes.size)
@@ -3292,6 +3295,16 @@ class ReaderSessionTest {
         assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "A damaged page completed the chapter.")
         // A complete copy completes like a file, so the read mark is not offered either.
         assertTrue(!session.showing().offersReadMark)
+        session.close()
+    }
+
+    @Test
+    fun downloadedPageTheDeviceFailedToReadOffersARetryAndNotADownload() = runBlocking {
+        val session = session(online, chapterPages = FakePages(unreadable = setOf("1.png")), origin = downloaded())
+        session.setViewport(400, 600)
+        val problem = session.showing { it.problem != null }.problem!!
+        assertEquals(setOf(ReaderAction.Retry), problem.actions)
+        assertTrue("source" !in problem.message, problem.message)
         session.close()
     }
 

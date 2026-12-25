@@ -8,6 +8,7 @@ import app.renkan.library.index.PageReadException
 import app.renkan.library.offline.DownloadUnavailableException
 import app.renkan.library.offline.PageNotDownloadedException
 import app.renkan.library.offline.StoredPageException
+import app.renkan.library.offline.StoredPageUnreadableException
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ClaimedPlace
 import app.renkan.library.storage.LibraryStaleStateException
@@ -1700,6 +1701,7 @@ class ReaderSession internal constructor(
     /** A downloaded page whose file no longer holds what was kept is downloaded again, never asked of the source here. */
     private fun describeDownloadedPage(failure: Exception): PageProblem = when (failure) {
         is StoredPageException -> PageProblem("This downloaded page is damaged. Download it again to read it.", DOWNLOAD_AGAIN)
+        is StoredPageUnreadableException -> PageProblem("This device couldn't read the downloaded page. Try again.", RETRY)
         is PageNotDownloadedException -> PageProblem("This page wasn't downloaded, and its source can't be asked for it now.", RETRY)
         else -> describeSourcePage(failure)
     }

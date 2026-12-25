@@ -39,6 +39,7 @@ A chapter opened for reading has one of three origins:
 ### A damaged download
 
 - A kept page whose file is missing, is a link, or reads back with another size or digest fails as a damaged download. The reader offers **Download again** and **Retry**, and says nothing about the source.
+- When the device fails to tell what a kept page's file is, to open it or to read it, the page is not damaged: the reader offers **Retry**, and **Download again** stops without deleting or forgetting anything, as [ADR 0029](0029-downloaded-chapters.md) keeps the rows of a file it can't inspect.
 - **Download again** reads every kept page of the copy back. It deletes the file of each page that does not read back, then forgets its row, so a download keeps only those pages again. While the row is there, no download writes the page, and a crash between the two loses only the row at the next start. Pages that read back stay. Of an edition outside the library, which the queue does not take, it forgets nothing and says to add the title.
 - It then asks for the chapter as the person, with `enqueue`. A request that failed is retried, and one the person paused is resumed. Any other request stays as it is: one waiting for the person to confirm another account keeps waiting, since that confirmation belongs to the queue.
 - **Retry** opens the chapter's pages again, which reads the pages kept since.
