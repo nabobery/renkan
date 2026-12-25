@@ -293,6 +293,22 @@ class ImportStorageTest {
     }
 
     @Test
+    fun deviceSettingsDoNotCountAsContentAndStay() = libraryTest { path ->
+        withLibrary(path) { db ->
+            db.write {
+                it.settings[DeviceSetting.UnmeteredOnly] = false
+                it.settings[DeviceSetting.DownloadsPaused] = true
+            }
+            assertTrue(db.read { it.imports.isFresh() })
+
+            db.restoreFresh()
+
+            assertEquals(false, db.read { it.settings[DeviceSetting.UnmeteredOnly] })
+            assertEquals(true, db.read { it.settings[DeviceSetting.DownloadsPaused] })
+        }
+    }
+
+    @Test
     fun anImportWithNothingToStoreLeavesNoTrace() = libraryTest { path ->
         val counts = mapOf(ImportRecord.Tracker to mapOf(ImportOutcome.Unsupported to 3))
         withLibrary(path) { db ->

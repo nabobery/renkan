@@ -66,6 +66,8 @@ internal open class SqlLibraryReader(private val connection: SQLiteConnection) :
 
     override val downloads: DownloadRequestsReader = SqlDownloadsReader(connection, ::requireActive)
 
+    override val settings: DeviceSettingsReader = SqlDeviceSettingsReader(connection, ::requireActive)
+
     fun merges(budget: MergeBudget) = SqlMergeReader(connection, ::requireActive, budget)
 
     override fun series(): List<SeriesRecord> =
@@ -334,6 +336,8 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
     override val offline: OfflineCopiesWriter = SqlOfflineCopiesWriter(connection, ::requireActive, guard)
 
     override val downloads: DownloadRequestsWriter = SqlDownloadsWriter(connection, ::requireActive, guard)
+
+    override val settings: DeviceSettingsWriter = SqlDeviceSettingsWriter(connection, ::requireActive, guard)
 
     private val merging = SqlMergeWriter(connection, ::requireActive, guard, library = this)
 

@@ -11,6 +11,8 @@ class BackupInventoryTest {
         "offline_copy" to "id chapter_id manifest_revision_id state kept created_at",
         "offline_page" to "copy_id manifest_revision_id page_id byte_count stored_at",
         "download_request" to "id chapter_id manifest_revision_id position sequence state reason attempts next_attempt_at origin requested_at",
+        "device_setting" to "key value",
+        "download_rule" to "edition_id only_unmetered",
         "recovery_receipt" to "attempt_id content_sha256 applied_at",
         "local_file_binding" to "id access_reference edition_id chapter_id file_modified_at grant_reference display_name kind",
         "source_repository" to "id address enabled request snapshot name badge_label signing_key website discord icon_url separate_list_url refreshed_at failure failed_at",
