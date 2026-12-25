@@ -836,12 +836,7 @@ class SourceGateway(
 
         /** What a source is asked to list for [editionId] again. */
         fun LibraryReader.listedTitle(editionId: EditionId): ListedTitle =
-            ListedTitle(remote.remoteEdition(editionId)!!.seriesKey, seriesTitle(editionId))
-
-        fun LibraryReader.seriesTitle(editionId: EditionId): String {
-            val series = edition(editionId)!!.seriesId
-            return series().first { it.id == series }.title
-        }
+            ListedTitle(remote.remoteEdition(editionId)!!.seriesKey, display.seriesTitle(edition(editionId)!!.seriesId))
 
         /** As people write it, such as 12 or 12.5, or null for what is no number of a chapter. */
         fun Float.asText(): String? = when {
