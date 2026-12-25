@@ -1,0 +1,215 @@
+package app.renkan.library.refresh
+
+import app.renkan.library.downloads.NetworkKind
+import app.renkan.library.storage.DeviceSetting
+import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.LocalChapterImport
+import app.renkan.library.storage.LocalEditionImport
+import app.renkan.library.storage.RefreshInterval
+import app.renkan.library.storage.RefreshOutcome
+import app.renkan.library.storage.RefreshResult
+import app.renkan.library.storage.RefreshTrigger
+import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.pagesNamed
+import app.renkan.library.storage.withLibrary
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+import kotlin.time.Clock
+import kotlin.time.Duration.Companion.hours
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.withTimeout
+
+/** What one start of the platform's job does with the runner and the notice, over the real library. */
+class RefreshJobTest {
+
+    /** Stands in for [LibraryRefresh]: records how it was called and does what [doing] says. */
+    private class FakeRunner : RefreshRunner {
+        val calls = CopyOnWriteArrayList<String>()
+        @Volatile var doing: suspend () -> RefreshEnd = { error("not expected") }
+
+        override suspend fun refresh(trigger: RefreshTrigger): RefreshEnd {
+            calls += "refresh ${trigger.name}"
+            return doing()
+        }
+
+        override suspend fun resume(): RefreshEnd? {
+            calls += "resume"
+            return doing()
+        }
+    }
+
+    private class Notices : RefreshNotices {
+        val posted = CopyOnWriteArrayList<RefreshNotice>()
+        override fun post(notice: RefreshNotice) {
+            posted += notice
+        }
+    }
+
+    private inner class Fixture(val db: LibraryDatabase) {
+        val runner = FakeRunner()
+        val notices = Notices()
+        val network = MutableStateFlow(NetworkKind.Unmetered)
+        val batteryLow = MutableStateFlow(false)
+        val job = RefreshJob({ db }, runner, notices, network, batteryLow)
+
+        suspend fun add(name: String): EditionId = db.write {
+            it.importEdition(LocalEditionImport(name, null, name, listOf(LocalChapterImport("$name/1.cbz", "1", null, pagesNamed("1.png"))))).editionId
+        }
+
+        /** Finishes a run of [results] as a runner would, and returns how it ended. */
+        suspend fun finished(vararg results: RefreshResult): RefreshEnd = db.write { writer ->
+            val run = writer.refresh.beginRun(RefreshTrigger.Scheduled, Clock.System.now()).id
+            results.forEach { writer.refresh.record(run, it) }
+            writer.refresh.finishRun(run, Clock.System.now())
+            RefreshEnd.Finished(run)
+        }
+
+        suspend fun notified(): Boolean = db.read { it.refresh.latestFinishedRun()!!.notified }
+    }
+
+    private fun jobTest(body: suspend Fixture.() -> Unit) = libraryTest { path ->
+        withLibrary(path) { db ->
+            db.write { it.settings[DeviceSetting.RefreshSchedule] = RefreshInterval.Daily }
+            withTimeout(30_000) { Fixture(db).body() }
+        }
+    }
+
+    @Test
+    fun aDueRefreshRunsOnceAndItsNoticeIsPostedOnceThenMarked() = jobTest {
+        val shown = add("Shown")
+        val hidden = add("Hidden")
+        db.write { writer ->
+            val category = writer.createCategory("Shelf")
+            writer.setCategoryHidden(category, true)
+            writer.setCategoryMembership(hidden, category, true)
+        }
+        runner.doing = { finished(RefreshResult(shown, RefreshOutcome.Refreshed, 2), RefreshResult(hidden, RefreshOutcome.Refreshed, 5)) }
+
+        assertFalse(job.run())
+
+        assertEquals(listOf("refresh Scheduled"), runner.calls)
+        assertEquals(listOf(RefreshNotice("Library refreshed", "2 new chapters in 1 title")), notices.posted)
+        assertTrue(notified())
+
+        assertFalse(job.run())
+        assertEquals(listOf("refresh Scheduled"), runner.calls)
+        assertEquals(1, notices.posted.size)
+    }
+
+    @Test
+    fun aRefreshWithNothingToTellPostsNothingAndIsStillMarked() = jobTest {
+        val title = add("Quiet")
+        runner.doing = { finished(RefreshResult(title, RefreshOutcome.Refreshed, 0)) }
+
+        assertFalse(job.run())
+
+        assertEquals(emptyList(), notices.posted)
+        assertTrue(notified())
+    }
+
+    @Test
+    fun nothingRunsWhileTheScheduleIsOffOrTheRefreshIsNotDue() = jobTest {
+        db.write { it.settings[DeviceSetting.RefreshSchedule] = RefreshInterval.Off }
+        assertFalse(job.run())
+
+        db.write { it.settings[DeviceSetting.RefreshSchedule] = RefreshInterval.Daily }
+        db.write { writer ->
+            val run = writer.refresh.beginRun(RefreshTrigger.Manual, Clock.System.now() - 1.hours).id
+            writer.refresh.finishRun(run, Clock.System.now() - 1.hours)
+            writer.refresh.markNotified(run)
+        }
+        assertFalse(job.run())
+
+        assertEquals(emptyList(), runner.calls)
+        assertEquals(emptyList(), notices.posted)
+    }
+
+    @Test
+    fun aRefreshThatWaitsForItsConditionsDoesNotStart() = jobTest {
+        network.value = NetworkKind.Metered
+        assertFalse(job.run())
+        network.value = NetworkKind.Unmetered
+        batteryLow.value = true
+        assertFalse(job.run())
+
+        assertEquals(emptyList(), runner.calls)
+    }
+
+    @Test
+    fun anUnfinishedRunIsResumedAndAskedForAgainWhileItStaysUnfinished() = jobTest {
+        db.write { it.refresh.beginRun(RefreshTrigger.Scheduled, Clock.System.now()) }
+        runner.doing = { RefreshEnd.Held(RefreshHold.Metered) }
+
+        assertTrue(job.run())
+
+        assertEquals(listOf("resume"), runner.calls)
+        assertEquals(emptyList(), notices.posted)
+    }
+
+    @Test
+    fun anUnfinishedRunThatTheScheduleStopsWaitsForTheNextPeriod() = jobTest {
+        db.write { it.refresh.beginRun(RefreshTrigger.Scheduled, Clock.System.now()) }
+
+        for (end in listOf(RefreshEnd.Off, RefreshEnd.NotDue(Clock.System.now() + 1.hours))) {
+            runner.doing = { end }
+            assertFalse(job.run(), "$end")
+        }
+
+        assertEquals(listOf("resume", "resume"), runner.calls)
+    }
+
+    @Test
+    fun aNoticeLeftUnpostedIsPostedByTheNextStartEvenWhenNothingIsDue() = jobTest {
+        val title = add("Late")
+        finished(RefreshResult(title, RefreshOutcome.SignInNeeded))
+
+        assertFalse(job.run())
+
+        assertEquals(emptyList(), runner.calls)
+        assertEquals(listOf(RefreshNotice("Library not fully refreshed", "No new chapters, 1 title needs signing in")), notices.posted)
+        assertTrue(notified())
+    }
+
+    @Test
+    fun stoppingTheJobCancelsTheRefreshAndSaysWhetherARunIsUnderWay() = jobTest {
+        val entered = CompletableDeferred<Unit>()
+        val cancelled = CompletableDeferred<Unit>()
+        runner.doing = {
+            entered.complete(Unit)
+            try {
+                awaitCancellation()
+            } catch (stopped: CancellationException) {
+                cancelled.complete(Unit)
+                throw stopped
+            }
+        }
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            assertFalse(job.inRun)
+            val started = scope.async { job.run() }
+            entered.await()
+            assertTrue(job.inRun)
+
+            started.cancelAndJoin()
+
+            cancelled.await()
+            assertFalse(job.inRun)
+            assertEquals(emptyList(), notices.posted)
+        } finally {
+            scope.cancel()
+        }
+    }
+}

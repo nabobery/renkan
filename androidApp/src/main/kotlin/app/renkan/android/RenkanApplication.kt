@@ -1,6 +1,8 @@
 package app.renkan.android
 
+import android.app.Activity
 import android.app.Application
+import android.os.Bundle
 import app.renkan.activation.AndroidPackageInspector
 import app.renkan.activation.ExtensionController
 import app.renkan.activation.IsolatedTrial
@@ -10,6 +12,15 @@ import app.renkan.backup.BackupWindows
 import app.renkan.catalog.RepositoryController
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
+import app.renkan.library.downloads.AndroidNetworkPolicy
+import app.renkan.library.refresh.AndroidBattery
+import app.renkan.library.refresh.AndroidRefreshNotices
+import app.renkan.library.refresh.HasRefreshJobs
+import app.renkan.library.refresh.LibraryRefresh
+import app.renkan.library.refresh.RefreshJob
+import app.renkan.library.refresh.RefreshJobScheduler
+import app.renkan.library.refresh.RefreshJobs
+import app.renkan.library.refresh.asRunner
 import app.renkan.reader.AndroidPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
@@ -24,6 +35,7 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 
 /**
  * Holds the library for the whole process, so imports and an open chapter continue across activity
@@ -32,7 +44,7 @@ import kotlinx.coroutines.SupervisorJob
  *
  * Android also creates this class in the process that runs extension code. Nothing is opened there.
  */
-class RenkanApplication : Application(), HasSignInPages {
+class RenkanApplication : Application(), HasSignInPages, HasRefreshJobs {
 
     lateinit var picker: AndroidChapterPicker
         private set
@@ -50,6 +62,14 @@ class RenkanApplication : Application(), HasSignInPages {
     lateinit var sources: SourceController
         private set
     override val signInPages = SignInPages(this)
+
+    lateinit var refresh: LibraryRefresh
+        private set
+    override lateinit var refreshJobs: RefreshJobs
+        private set
+
+    /** Activities that are started, which the person may be using a source through. */
+    @Volatile private var startedActivities = 0
 
     override fun onCreate() {
         super.onCreate()
@@ -96,6 +116,31 @@ class RenkanApplication : Application(), HasSignInPages {
             allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES, siteSignIn = signInPages,
         )
         signInPages.clearLeftOver()
+        val network = AndroidNetworkPolicy(this)
+        val battery = AndroidBattery(this)
+        refresh = LibraryRefresh(library::openDatabase, gateway, network.kind, battery.low, scope)
+        val job = RefreshJob(library::openDatabase, refresh.asRunner(), AndroidRefreshNotices(this, R.drawable.ic_launcher_monochrome), network.kind, battery.low)
+        // A job may have started the source process with no one else using it. Once it stops, nothing keeps that running.
+        val release: suspend () -> Unit = { if (startedActivities == 0) sessions.end { true } }
+        refreshJobs = RefreshJobs(library::openDatabase, job, RefreshJobScheduler(this), release)
+        registerActivityLifecycleCallbacks(StartedActivities())
+        scope.launch { runCatching { refreshJobs.sync() } }
+    }
+
+    private inner class StartedActivities : ActivityLifecycleCallbacks {
+        override fun onActivityStarted(activity: Activity) {
+            startedActivities++
+        }
+
+        override fun onActivityStopped(activity: Activity) {
+            startedActivities--
+        }
+
+        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
+        override fun onActivityResumed(activity: Activity) = Unit
+        override fun onActivityPaused(activity: Activity) = Unit
+        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
+        override fun onActivityDestroyed(activity: Activity) = Unit
     }
 
     private companion object {

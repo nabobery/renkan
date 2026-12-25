@@ -1,0 +1,160 @@
+package app.renkan.library.refresh
+
+import android.app.job.JobInfo
+import android.app.job.JobScheduler
+import android.content.ComponentName
+import androidx.test.platform.app.InstrumentationRegistry
+import app.renkan.activation.ActiveCode
+import app.renkan.activation.ActivePackages
+import app.renkan.activation.PackageApproval
+import app.renkan.activation.PackageCode
+import app.renkan.activation.Sha256
+import app.renkan.catalog.CatalogPackage
+import app.renkan.catalog.CatalogRepository
+import app.renkan.catalog.CatalogSource
+import app.renkan.catalog.ContentWarning
+import app.renkan.catalog.SourceCatalog
+import app.renkan.catalog.SourceId
+import app.renkan.library.downloads.NetworkKind
+import app.renkan.library.storage.DeviceSetting
+import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.RefreshInterval
+import app.renkan.library.storage.RefreshOutcome
+import app.renkan.library.storage.RefreshResult
+import app.renkan.library.storage.SourceConfiguration
+import app.renkan.library.storage.SourceInstanceId
+import app.renkan.library.storage.SourceLabels
+import app.renkan.library.storage.SourceOrigin
+import app.renkan.source.FixtureSource
+import app.renkan.source.ListedTitle
+import app.renkan.source.SignInTestApplication
+import app.renkan.source.SourceGateway
+import app.renkan.source.SourceSecrets
+import app.renkan.source.isolatedSessions
+import java.io.File
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlin.test.AfterTest
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+import kotlin.time.Instant
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
+
+/**
+ * JobScheduler starts [RefreshJobService], which refreshes a title from the fixture source in the real isolated process,
+ * finishes the run and marks it notified. The test's own process is already running, so this is not a start in a
+ * process made for the job; that one needs the job forced from outside the app.
+ */
+class RefreshJobDeviceTest {
+    private val context = InstrumentationRegistry.getInstrumentation().targetContext
+    private val application = context.applicationContext as SignInTestApplication
+    private val root = File(context.noBackupFilesDir, "refresh-job").apply { deleteRecursively(); mkdirs() }
+    private val scheduler = context.getSystemService(JobScheduler::class.java)
+    private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    private val key = Sha256("ab".repeat(32))
+    private val extension = "app.example.fixture"
+
+    private val secrets = object : SourceSecrets {
+        override suspend fun read(id: SourceInstanceId): String? = null
+        override suspend fun write(id: SourceInstanceId, secret: String) = Unit
+        override suspend fun delete(id: SourceInstanceId) = Unit
+    }
+
+    private class Notices : RefreshNotices {
+        val posted = CopyOnWriteArrayList<RefreshNotice>()
+        override fun post(notice: RefreshNotice) {
+            posted += notice
+        }
+    }
+
+    private fun <T : Any> poll(found: suspend () -> T?): T = runBlocking {
+        withTimeout(120.seconds) {
+            var value = found()
+            while (value == null) {
+                delay(200)
+                value = found()
+            }
+            value
+        }
+    }
+
+    @AfterTest
+    fun stop() {
+        scheduler.cancel(ONCE)
+        scheduler.cancel(RefreshJobScheduler.JOB_ID)
+        scope.cancel()
+        root.deleteRecursively()
+    }
+
+    private fun LibraryDatabase.addFixtureSource(): SourceInstanceId = runBlocking {
+        write { writer ->
+            val repository = writer.catalog.addRepository("https://fixture.example/index.pb")
+            val listed = CatalogPackage(
+                name = extension, packageName = extension, apkUrl = "https://fixture.example/$extension/1", iconUrl = "", jarUrl = "",
+                extensionLibrary = "1.6", versionCode = 1, versionName = "1.6.1", contentWarning = ContentWarning.Safe,
+                sources = listOf(CatalogSource(SourceId(FixtureSource.ID), "Fixture", "en", "https://fixture.example", emptyList(), null)),
+            )
+            writer.catalog.activateCatalog(
+                writer.catalog.beginRefresh(repository),
+                SourceCatalog(CatalogRepository("Fixture", "", key.hex, "", null, null), listOf(listed), null),
+                Instant.fromEpochSeconds(1),
+            )
+            val version = PackageApproval(repository, extension, key, 1, Sha256("1".padStart(64, '0')))
+            writer.activation.startProbe(version, checkNotNull(writer.catalog.repository(repository)).snapshot)
+            writer.activation.activate(version)
+            writer.remote.addSource(SourceConfiguration(extension, SourceId(FixtureSource.ID)), SourceOrigin(repository, key), SourceLabels("Fixture", "en"))
+        }
+    }
+
+    @Test
+    fun aJobTheSystemStartsFinishesARunAndMarksItNotified() {
+        val db = runBlocking { LibraryDatabase.open(File(root, "library.db").path) }
+        try {
+            val sessions = isolatedSessions(context, scope, allowLoopbackHttp = true)
+            val code = ActiveCode(PackageCode(File(context.packageCodePath).toPath(), listOf(FixtureSource::class.java.name)), usesRuntime = false)
+            val gateway = SourceGateway({ db }, sessions, { ActivePackages { _, _ -> code } }, secrets)
+            val network = MutableStateFlow(NetworkKind.Unmetered)
+            val batteryLow = MutableStateFlow(false)
+            val notices = Notices()
+            val refresh = LibraryRefresh({ db }, gateway, network, batteryLow, scope)
+            application.refreshJobs = RefreshJobs({ db }, RefreshJob({ db }, refresh.asRunner(), notices, network, batteryLow), RefreshJobScheduler(context)) {
+                sessions.end { true }
+            }
+
+            val source = db.addFixtureSource()
+            val edition = runBlocking {
+                val added = gateway.add(gateway.chapters(source, ListedTitle("/series", "Seed")), allowSameTitle = false).editionId
+                db.write { it.settings[DeviceSetting.RefreshSchedule] = RefreshInterval.Daily }
+                sessions.end { true }
+                added
+            }
+
+            // Another ID than the periodic job's, which the job schedules after its run and would replace this one.
+            val once = JobInfo.Builder(ONCE, ComponentName(context, RefreshJobService::class.java)).setOverrideDeadline(0).build()
+            assertEquals(JobScheduler.RESULT_SUCCESS, scheduler.schedule(once))
+
+            // The job tells of its end only through the library and the scheduler, so this asks them until a deadline.
+            val run = poll { db.read { it.refresh.latestFinishedRun() }?.takeIf { it.notified } }
+            assertEquals(listOf(RefreshResult(edition, RefreshOutcome.Refreshed, 0)), runBlocking { db.read { it.refresh.results(run.id) } })
+            // Nothing new, so nothing to tell.
+            assertEquals(emptyList(), notices.posted)
+            val periodic = poll { scheduler.getPendingJob(RefreshJobScheduler.JOB_ID) }
+            assertTrue(periodic.isPeriodic && periodic.isPersisted)
+            assertEquals(RefreshInterval.Daily.every!!.inWholeMilliseconds, periodic.intervalMillis)
+        } finally {
+            runBlocking { db.close() }
+        }
+    }
+
+    private companion object {
+        const val ONCE = RefreshJobScheduler.JOB_ID + 1
+    }
+}

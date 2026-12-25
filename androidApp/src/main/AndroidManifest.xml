@@ -7,6 +7,9 @@
     <!-- Tells whether the network is metered, so downloads can wait for an unmetered one. -->
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
+    <!-- Tells of new chapters a scheduled refresh found. Renkan never asks for it from the background. -->
+    <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+
     <application
         android:name=".RenkanApplication"
         android:allowBackup="false"
@@ -46,5 +49,11 @@
             android:exported="false"
             android:isolatedProcess="true"
             android:process=":extensions" />
+
+        <!-- Refreshes the library on the schedule the person set. Only the system may start it. -->
+        <service
+            android:name="app.renkan.library.refresh.RefreshJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 </manifest>
