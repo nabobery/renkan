@@ -6,20 +6,18 @@ import android.content.Intent
 import android.content.IntentFilter
 import android.os.BatteryManager
 import android.os.Build
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 
 /** Whether the battery is low, from Android's battery broadcasts, from the moment it is made until it is closed. */
 class AndroidBattery(private val context: Context) : AutoCloseable {
-    private val mutableLow = MutableStateFlow(false)
-    val low: StateFlow<Boolean> = mutableLow.asStateFlow()
+    private val battery = BatteryLow(::reading)
+    val low: StateFlow<Boolean> = battery.low
 
     private val receiver = object : BroadcastReceiver() {
         override fun onReceive(context: Context, intent: Intent) {
             when (intent.action) {
-                Intent.ACTION_BATTERY_LOW -> mutableLow.value = true
-                Intent.ACTION_BATTERY_OKAY -> mutableLow.value = false
+                Intent.ACTION_BATTERY_LOW -> battery.broadcast(low = true)
+                Intent.ACTION_BATTERY_OKAY -> battery.broadcast(low = false)
             }
         }
     }
@@ -34,14 +32,18 @@ class AndroidBattery(private val context: Context) : AutoCloseable {
         } else {
             context.registerReceiver(receiver, filter)
         }
-        context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.let { changed ->
-            val reported = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && changed.hasExtra(BatteryManager.EXTRA_BATTERY_LOW)) {
-                changed.getBooleanExtra(BatteryManager.EXTRA_BATTERY_LOW, false)
-            } else {
-                null
-            }
-            mutableLow.value = batteryLow(reported, changed.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), changed.getIntExtra(BatteryManager.EXTRA_SCALE, -1))
+    }
+
+    /** Reads the battery again, as a job does when it starts. */
+    fun recheck() = battery.recheck()
+
+    private fun reading(): BatteryReading? = context.registerReceiver(null, IntentFilter(Intent.ACTION_BATTERY_CHANGED))?.let { changed ->
+        val reported = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P && changed.hasExtra(BatteryManager.EXTRA_BATTERY_LOW)) {
+            changed.getBooleanExtra(BatteryManager.EXTRA_BATTERY_LOW, false)
+        } else {
+            null
         }
+        BatteryReading(reported, changed.getIntExtra(BatteryManager.EXTRA_LEVEL, -1), changed.getIntExtra(BatteryManager.EXTRA_SCALE, -1))
     }
 
     override fun close() = context.unregisterReceiver(receiver)
