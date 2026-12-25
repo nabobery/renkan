@@ -6,7 +6,7 @@ Proposed. The storage and the decision of whether a download may run are built. 
 
 ## Context
 
-Downloads need settings that belong to one device: whether they may use a metered network, and whether the person paused them. Later settings, such as how often titles are checked for new chapters and how long downloaded chapters are kept, belong to the device too. Android has no app settings store, and the library database is already on every platform, opened in one process and written by one writer ([ADR 0002](./0002-sqlite-identity-and-forward-only-schema.md)).
+Downloads need settings that belong to one device: whether they may use a metered network, and whether the person paused them. Later settings, such as how often titles are checked for new chapters and how long downloaded chapters are kept, belong to the device too. Android has no app settings store, and the library database is already on every platform. Each `LibraryDatabase` instance serialises its reads and writes ([ADR 0002](./0002-sqlite-identity-and-forward-only-schema.md)), though more than one desktop launch can open the same file.
 
 A setting of one device must not travel. A phone set to download on unmetered networks only should not pass that to a desktop through a backup, and a person restoring a backup into an empty library should not find the library counted as not empty because they changed a setting first.
 
@@ -18,7 +18,7 @@ A person may want one title to be stricter than the device, such as a large titl
 
 Settings are rows of `device_setting (key, value)`. A key is non-empty text without NUL, and a value is text. A setting without a row has its default, and so does a row whose value is not one of the setting's values: no row is written until the person changes a setting.
 
-The table has no CHECK on keys. The writer accepts only keys it knows, as typed `DeviceSetting` values, and refuses any other key. A later setting adds a key in code, not a schema change. A row whose key the build does not know is left as it is and never read.
+SQLite checks that a key is not empty and has no NUL; the writer checks which keys Renkan knows, as typed `DeviceSetting` values, and refuses any other key. A later setting adds a key in code, not a schema change. A row whose key the build does not know is left as it is and never read.
 
 The first settings are:
 

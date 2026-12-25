@@ -1,5 +1,7 @@
 package app.renkan.library.storage
 
+import app.renkan.backup.AndroidBackupApp
+import app.renkan.backup.ExportChoices
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -171,5 +173,33 @@ class DeviceSettingsStorageTest {
             assertFailsWith<IllegalStateException> { writer[DeviceSetting.DownloadsPaused] = true }
         }
         assertEquals(emptyList(), stored(path))
+    }
+
+    @Test
+    fun backupsCopiesAndExportsLeaveSettingsAndRulesOut() = libraryTest { path ->
+        val profile = SourceLinkFixture.addSources(path).first()
+        val ticket = SourceLinkFixture.ticket(path, profile)
+        val limits = SnapshotLimits(rows = 500, textBytes = 50_000)
+        val choices = ExportChoices(privatePaths = true, searches = true)
+        withLibrary(path) { db ->
+            val exported = db.write {
+                it.remote.addEdition(ticket, SourceLinkFixture.listing(listOf("/one", "/two"), seriesKey = "/series"), ImportFixture.at)
+            }.editionId
+            val local = db.add()
+            suspend fun export() = db.readExport(ExportScope.Library(profile), exportLimits())
+            val rows = db.backupSnapshot(limits, BackupSelection(notes = true, searches = true))
+            val exports = AndroidBackupApp.entries.map { requireNotNull(export().prepare(it, choices)).snapshot }
+            assertTrue(exports.all { it.series.single().chapters.size == 2 })
+
+            db.write {
+                it.settings[DeviceSetting.UnmeteredOnly] = false
+                it.settings[DeviceSetting.DownloadsPaused] = true
+                it.settings.setOnlyUnmetered(exported, true)
+                it.settings.setOnlyUnmetered(local, true)
+            }
+
+            assertEquals(rows, db.backupSnapshot(limits, BackupSelection(notes = true, searches = true)))
+            assertEquals(exports, AndroidBackupApp.entries.map { requireNotNull(export().prepare(it, choices)).snapshot })
+        }
     }
 }
