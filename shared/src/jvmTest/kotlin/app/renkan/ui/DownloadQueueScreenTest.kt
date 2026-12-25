@@ -13,7 +13,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.v2.runComposeUiTest
-import app.renkan.library.downloads.DownloadPageProgress
+import app.renkan.library.downloads.DownloadNotice
 import app.renkan.library.downloads.DownloadQueueRow
 import app.renkan.library.downloads.DownloadQueueState
 import app.renkan.library.downloads.DownloadSource
@@ -35,7 +35,7 @@ class DownloadQueueScreenTest {
 
     private fun id(n: Int) = DownloadRequestId("00000000-0000-4000-8000-${n.toString().padStart(12, '0')}")
 
-    private fun row(n: Int, source: DownloadSource = north, status: DownloadStatus = DownloadStatus.Queued(), progress: DownloadPageProgress? = null) =
+    private fun row(n: Int, source: DownloadSource = north, status: DownloadStatus = DownloadStatus.Queued(), progress: DownloadNotice.Progress? = null) =
         DownloadQueueRow(id(n), source, "Title $n", "Chapter $n", status, progress)
 
     private val waitWords = mapOf(
@@ -51,8 +51,8 @@ class DownloadQueueScreenTest {
         DownloadPause.EditionRemoved to "Paused because its title was removed from the library",
     )
     private val failureWords = mapOf(
-        DownloadFailure.RetriesExhausted to "Failed after every attempt allowed",
-        DownloadFailure.PagesChanged to "Failed because the source lists other pages now",
+        DownloadFailure.RetriesExhausted to "Could not be downloaded",
+        DownloadFailure.PagesChanged to "Could not be downloaded because the source lists other pages now",
     )
 
     private fun everyStatus(): List<Pair<DownloadStatus, String>> =
@@ -88,7 +88,7 @@ class DownloadQueueScreenTest {
             waitForIdle()
             assertEquals(listOf(listOf("Title $n", "Chapter $n", words)), texts(DOWNLOAD_ROW_TAG), "$status")
         }
-        set(DownloadQueueState(listOf(row(99, progress = DownloadPageProgress(2, 5)))))
+        set(DownloadQueueState(listOf(row(99, progress = DownloadNotice.Progress(2, 5)))))
         waitForIdle()
         assertEquals(listOf(listOf("Title 99", "2/5", "Chapter 99", "Downloading")), texts(DOWNLOAD_ROW_TAG))
     }
@@ -167,7 +167,7 @@ class DownloadQueueScreenTest {
     fun onlyTheRunningRowShowsProgress() = runComposeUiTest {
         val progressBar = SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo)
         var set: (DownloadQueueState) -> Unit = {}
-        show(DownloadQueueState(listOf(row(1), row(2, progress = DownloadPageProgress(3, 10)), row(3, status = DownloadStatus.Paused(DownloadPause.ByPerson))))) { set = it }
+        show(DownloadQueueState(listOf(row(1), row(2, progress = DownloadNotice.Progress(3, 10)), row(3, status = DownloadStatus.Paused(DownloadPause.ByPerson))))) { set = it }
         assertEquals(1, onAllNodes(progressBar).fetchSemanticsNodes().size)
         assertEquals(listOf("Title 2", "3/10", "Chapter 2", "Downloading"), texts(DOWNLOAD_ROW_TAG)[1])
         onNodeWithText("3/10").assertExists()
@@ -180,7 +180,7 @@ class DownloadQueueScreenTest {
     @Test
     fun theProgressBarShowsThePagesKept() = runComposeUiTest {
         var set: (DownloadQueueState) -> Unit = {}
-        show(DownloadQueueState(listOf(row(1, progress = DownloadPageProgress(3, 10))))) { set = it }
+        show(DownloadQueueState(listOf(row(1, progress = DownloadNotice.Progress(3, 10))))) { set = it }
         fun shown(): ProgressBarRangeInfo =
             onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo), useUnmergedTree = true)
                 .fetchSemanticsNode().config[SemanticsProperties.ProgressBarRangeInfo]
@@ -192,7 +192,7 @@ class DownloadQueueScreenTest {
         }
         assertShows(0.3f, 3, 10)
         for ((kept, pages) in listOf(7 to 10, 0 to 10, 10 to 10, 1 to 1_000_000, 999_999 to 1_000_000)) {
-            set(DownloadQueueState(listOf(row(1, progress = DownloadPageProgress(kept, pages)))))
+            set(DownloadQueueState(listOf(row(1, progress = DownloadNotice.Progress(kept, pages)))))
             waitForIdle()
             assertShows(kept.toFloat() / pages, kept, pages)
         }

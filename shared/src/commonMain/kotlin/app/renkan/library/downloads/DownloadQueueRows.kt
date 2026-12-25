@@ -8,13 +8,6 @@ import app.renkan.library.storage.DownloadRequestId
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.SourceInstanceId
 
-/** The pages kept of the chapter downloading now. */
-data class DownloadPageProgress(val pagesKept: Int, val pages: Int) {
-    init {
-        require(pages > 0 && pagesKept in 0..pages) { "Progress keeps between none and all of a chapter's pages." }
-    }
-}
-
 /** A source of downloads, as the queue screen names it. */
 data class DownloadSource(val id: SourceInstanceId, val name: String)
 
@@ -25,7 +18,7 @@ data class DownloadQueueRow(
     val title: String,
     val chapter: String,
     val status: DownloadStatus,
-    val progress: DownloadPageProgress? = null,
+    val progress: DownloadNotice.Progress? = null,
 ) {
     init {
         require(progress == null || status is DownloadStatus.Queued) { "Only a queued request runs." }
