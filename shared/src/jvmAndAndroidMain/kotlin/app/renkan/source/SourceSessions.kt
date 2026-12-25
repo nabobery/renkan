@@ -383,6 +383,20 @@ class SourceSessions internal constructor(private val runner: SourceRunner, inte
         }
     }
 
+    /**
+     * Ends the source that runs if only the background used it, nobody uses it now, nothing starts and the
+     * foreground waits for nothing, and returns whether it ended one. A source the foreground used stays until it
+     * was idle for its time, as the person may soon use it again. Holds [gate], which whoever takes a source holds
+     * too, so none can take it meanwhile.
+     */
+    suspend fun endIdle(): Boolean = gate.withLock {
+        val idle = synchronized(lock) {
+            running?.let { it.users.value == 0 && !it.servedForeground } == true && starting == null && waitingInForeground == 0
+        }
+        if (idle) finish()
+        idle
+    }
+
     /** Called while holding [gate]. */
     private suspend fun finish() {
         val session = synchronized(lock) { running } ?: return

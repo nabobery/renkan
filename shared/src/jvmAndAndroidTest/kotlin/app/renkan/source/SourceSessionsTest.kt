@@ -312,6 +312,93 @@ class SourceSessionsTest {
     }
 
     @Test
+    fun endingIdleSourcesEndsOneOnlyTheBackgroundUsedOnceNobodyUsesIt() = runBlocking {
+        val sessions = sessions()
+        sessions.background("a").close()
+
+        assertTrue(withTimeout(10_000) { sessions.endIdle() })
+
+        assertFalse(runner.started.single().alive)
+        assertFalse(withTimeout(10_000) { sessions.endIdle() })
+    }
+
+    @Test
+    fun endingIdleSourcesLeavesOneTheForegroundUsedUntilItsIdleTime() = runBlocking {
+        val sessions = sessions(idle = 20.milliseconds)
+        sessions.source("a").close()
+
+        assertFalse(withTimeout(10_000) { sessions.endIdle() })
+
+        assertTrue(runner.started.single().alive)
+        withTimeout(10_000) { runner.started.single().ending.await() }
+    }
+
+    @Test
+    fun endingIdleSourcesLeavesOneTheForegroundUses() = runBlocking {
+        val sessions = sessions()
+        val reading = sessions.source("a")
+
+        assertFalse(withTimeout(10_000) { sessions.endIdle() })
+
+        assertTrue(runner.started.single().alive)
+        reading.close()
+    }
+
+    @Test
+    fun endingIdleSourcesLeavesOneTheBackgroundShares() = runBlocking {
+        val sessions = sessions()
+        val first = sessions.background("a")
+        val second = sessions.background("a")
+        first.close()
+
+        assertFalse(withTimeout(10_000) { sessions.endIdle() })
+
+        assertTrue(runner.started.single().alive)
+        second.close()
+    }
+
+    @Test
+    fun endingIdleSourcesWaitsForAForegroundStartAndLeavesWhatItStarted() = runBlocking {
+        val sessions = sessions()
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        runner.starting = {
+            entered.complete(Unit)
+            release.await()
+        }
+        val reading = async(start = CoroutineStart.UNDISPATCHED) { sessions.source("a") }
+        withTimeout(10_000) { entered.await() }
+
+        val ending = async { sessions.endIdle() }
+        release.complete(Unit)
+
+        val lease = withTimeout(10_000) { reading.await() }
+        assertFalse(withTimeout(10_000) { ending.await() })
+        assertTrue(runner.started.single().alive)
+        lease.close()
+    }
+
+    @Test
+    fun aForegroundRequestRacingTheEndOfAnIdleSourceGetsOneThatRuns() = runBlocking {
+        repeat(50) {
+            val sessions = sessions()
+            sessions.background("a").close()
+            val start = CompletableDeferred<Unit>()
+
+            val ending = async(Dispatchers.Default) { start.await(); sessions.endIdle() }
+            val reading = async(Dispatchers.Default) { start.await(); sessions.source("a") }
+            start.complete(Unit)
+
+            val lease = withTimeout(10_000) { reading.await() }
+            withTimeout(10_000) { ending.await() }
+            val source = lease.source as FakeRunner.FakeSource
+            assertTrue(source.alive, "The source was ended under the foreground.")
+            lease.close()
+            sessions.end { true }
+        }
+    }
+
+    @Test
     fun foregroundRequestForAnotherSourceEndsABackgroundCallAtOnce() = runBlocking {
         val sessions = sessions()
         val call = stalledCall(sessions.background("a"))
