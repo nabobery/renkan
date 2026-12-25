@@ -108,6 +108,7 @@ import app.renkan.library.historyFor
 import app.renkan.library.isHidden
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.CategoryImpact
+import app.renkan.library.storage.ChapterGroup
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.SourceInstanceId
@@ -870,7 +871,7 @@ internal fun Chapter(
                     },
                 )
             }
-            if (chapter.downloadPagesChanged) {
+            if (chapter.offersNewDownloadPages()) {
                 DropdownMenuItem(
                     text = { Text("Use new pages") },
                     enabled = writable,
@@ -953,8 +954,11 @@ private fun LibraryChapter.detail(): String = when (availability) {
     }
 }
 
+/** Whether [LocalLibrary.useNewDownloadPages] is offered, which only a source that still lists the chapter can answer. */
+private fun LibraryChapter.offersNewDownloadPages(): Boolean = downloadPagesChanged && !unlisted && group != ChapterGroup.NoLongerListed
+
 private fun LibraryChapter.downloadDetail(): String? = when {
-    downloadPagesChanged -> "Its source has new pages to download"
+    offersNewDownloadPages() -> "Its source has new pages to download"
     download == ChapterDownload.Complete -> "Downloaded"
     download == ChapterDownload.Partial -> "Partly downloaded"
     else -> null

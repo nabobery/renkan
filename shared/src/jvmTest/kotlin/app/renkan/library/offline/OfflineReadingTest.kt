@@ -94,12 +94,21 @@ class OfflineReadingTest {
         /** The positions of the images asked for, in order. */
         val asked = CopyOnWriteArrayList<Int>()
 
+        /** What the server was asked to list, in order: "title" for its chapters, and a chapter's key for its pages. */
+        val listings = CopyOnWriteArrayList<String>()
+
         /** Whether the server refuses the image at a position. */
         @Volatile var refusing: (Int) -> Boolean = { false }
 
         val server = ScriptedServer().apply {
-            chapters = { ListedChapters("Seed", listed.map { ListedChapter(it, "Ch. ${it.drop(1)}", it.drop(1).toFloat()) }) }
-            pages = { chapter -> colours.getValue(chapter.key).mapIndexed { index, label -> SourcePage(index, label.toString(), null) } }
+            chapters = {
+                listings += "title"
+                ListedChapters("Seed", listed.map { ListedChapter(it, "Ch. ${it.drop(1)}", it.drop(1).toFloat()) })
+            }
+            pages = { chapter ->
+                listings += chapter.key
+                colours.getValue(chapter.key).mapIndexed { index, label -> SourcePage(index, label.toString(), null) }
+            }
             image = {
                 asked += it.index
                 if (refusing(it.index)) throw SourceFailure(SourceProblem.ServerFailed)
@@ -460,6 +469,29 @@ class OfflineReadingTest {
         assertEquals(DownloadStatus.Queued(), request(chapter)!!.status)
         // The copy of the earlier pages stays until it is released.
         assertEquals(old, db().read { it.offline.copy(old.id)?.copy })
+    }
+
+    @Test
+    fun useNewPagesAsksNothingOfASourceThatNoLongerListsTheChapter() = offlineTest {
+        val (edition, chapters) = chapters()
+        val chapter = chapters.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        val before = db().read { it.manifestRevisions(chapter).last().id }
+        val enqueued = db().write { it.downloads.enqueue(listOf(chapter), DownloadOrigin.Person, Instant.fromEpochSeconds(1)).single() }
+        db().write { it.downloads.finish(enqueued.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.PagesChanged)) }
+        // The source drops the chapter after the person saw the offer to use its new pages.
+        listed = listOf("/2")
+        gateway.refresh(edition)
+        colours = colours + ("/1" to listOf(6, 7))
+        listings.clear()
+        asked.clear()
+
+        assertFalse(downloads.useNewPages(chapter))
+
+        assertEquals(emptyList(), listings.toList(), "The source was asked to list a chapter it no longer lists.")
+        assertEquals(emptyList(), asked.toList())
+        assertEquals(before, request(chapter)!!.revisionId)
+        assertEquals(DownloadStatus.Failed(DownloadFailure.PagesChanged), request(chapter)!!.status)
     }
 
     private companion object {

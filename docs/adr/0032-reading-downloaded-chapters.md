@@ -51,7 +51,7 @@ The open chapter holds the copy's lease until it closes or a retry replaces its 
 ### New pages at the source
 
 - **Use new pages** in the reader reads the source's new pages, as before, and leaves the download of the earlier pages as it is.
-- **Use new pages** on a chapter whose download failed because its source lists other pages works outside the reader. When the library still has the pages the download began with, Renkan asks the source for the new ones, as the reader would. It then points the request at the pages the library has now and retries it, with `usePages` and `retry`.
+- **Use new pages** on a chapter whose download failed because its source lists other pages works outside the reader. When the library still has the pages the download began with, Renkan asks the source for the new ones, as the reader would. It then points the request at the pages the library has now and retries it, with `usePages` and `retry`. It isn't offered for a chapter its source no longer lists, and when the source stopped listing it after the offer was shown, the source is asked nothing.
 - The copy of the earlier pages stays. A copy the person chose to keep stays until the person releases it, as [ADR 0029](./0029-downloaded-chapters.md) decides.
 
 ### Where a downloaded chapter opens

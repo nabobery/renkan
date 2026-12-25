@@ -62,14 +62,17 @@ class Downloads(
     /**
      * Points the download of [chapterId] that failed because its source lists other pages at the pages the library has
      * now, first asking the source for them when the library still has the pages the download began with, and retries it.
-     * The copy of the earlier pages stays. Returns false when there was no such download, or the source lists the same pages.
+     * The copy of the earlier pages stays. Returns false when there was no such download, the source no longer lists the
+     * chapter, which it then asks nothing, or the source lists the same pages.
      *
      * @throws java.io.IOException when the source does not answer.
      */
     suspend fun useNewPages(chapterId: ChapterId): Boolean {
         val db = database()
-        val (request, current) = db.read { it.downloads.requestFor(chapterId) to it.manifestRevisions(chapterId).lastOrNull() }
+        val (request, current, listed) = db.read { Triple(it.downloads.requestFor(chapterId), it.manifestRevisions(chapterId).lastOrNull(), it.remote.isListed(chapterId)) }
         if (request == null || current == null || request.status != DownloadStatus.Failed(DownloadFailure.PagesChanged)) return false
+        // A source that no longer lists the chapter is asked nothing of it.
+        if (listed != true) return false
         var pages = current.id
         if (request.revisionId == current.id) {
             val remote = remote ?: return false

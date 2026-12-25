@@ -853,13 +853,14 @@ class LibraryScreenTest {
                 chapters[0].copy(download = ChapterDownload.Complete),
                 chapters[1].copy(failedPages = 0, download = ChapterDownload.Partial),
                 chapters[0].copy(id = ChapterId("c5"), title = "Ch. 45", downloadPagesChanged = true, download = ChapterDownload.Complete),
+                chapters[0].copy(id = ChapterId("c6"), title = "Ch. 46", downloadPagesChanged = true, download = ChapterDownload.Complete, unlisted = true),
             ),
         )
         val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(edition)))
         runComposeUiTest {
             setContent { RenkanApp(library = library, darkTheme = false) }
 
-            onNodeWithText("3 pages · Downloaded").assertIsDisplayed()
+            onNode(hasText("Ch. 41") and hasText("3 pages · Downloaded")).assertIsDisplayed()
             onNodeWithText("14 pages · Partly downloaded").assertIsDisplayed()
             onNodeWithText("3 pages · Its source has new pages to download").assertIsDisplayed()
             onNodeWithContentDescription("More actions for Ch. 41 in Standard").performClick()
@@ -867,6 +868,10 @@ class LibraryScreenTest {
             onNodeWithText("Bookmark").performClick()
             onNodeWithContentDescription("More actions for Ch. 45 in Standard").performClick()
             onNodeWithText("Use new pages").performClick()
+            // A source that no longer lists the chapter is asked nothing of it, so its new pages aren't offered.
+            onNode(hasText("Ch. 46") and hasText("3 pages · Downloaded")).assertIsDisplayed()
+            onNodeWithContentDescription("More actions for Ch. 46 in Standard").performClick()
+            onAllNodesWithText("Use new pages").assertCountEquals(0)
         }
         assertEquals(listOf("bookmark c1 true", "new download pages c5"), library.calls)
     }
