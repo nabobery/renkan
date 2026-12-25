@@ -22,160 +22,217 @@ class RetentionPolicyTest {
 
     private fun copy(
         n: Int,
-        edition: String = "e",
-        chapter: String = "$edition-$n",
-        position: Int = n,
         state: OfflineCopyState = OfflineCopyState.Complete,
         currentRevision: Boolean = true,
-        replacementComplete: Boolean = false,
         kept: Boolean = false,
+        eligibleSince: Instant? = since,
+    ) = RetentionCopy(id(n), state, currentRevision, kept, eligibleSince)
+
+    private fun old(n: Int, state: OfflineCopyState = OfflineCopyState.Complete, kept: Boolean = false) =
+        copy(n, state, currentRevision = false, kept = kept, eligibleSince = null)
+
+    private fun chapter(
+        n: Int,
         bookmarked: Boolean = false,
         read: Boolean = true,
         rereading: Boolean = false,
         open: Boolean = false,
-        editionRemoved: Boolean = false,
-        eligibleSince: Instant? = since,
-    ) = RetentionCopy(
-        id(n), EditionId(edition), ChapterId(chapter), position, state, currentRevision, replacementComplete,
-        kept, bookmarked, read, rereading, open, editionRemoved, eligibleSince,
-    )
+        copies: List<RetentionCopy> = listOf(copy(n)),
+    ) = RetentionChapter(ChapterId("c$n"), bookmarked, read, rereading, open, copies)
 
-    private fun released(retention: Retention, now: Instant, vararg copies: RetentionCopy): List<OfflineCopyId> =
-        RetentionPolicy.release(copies.toList(), retention, now)
+    private fun title(vararg chapters: RetentionChapter, edition: String = "e", removed: Boolean = false) =
+        RetentionTitle(EditionId(edition), removed, chapters.toList())
+
+    private fun released(retention: Retention, now: Instant, vararg titles: RetentionTitle): List<OfflineCopyId> =
+        RetentionPolicy.release(titles.toList(), retention, now)
 
     /**
-     * Copy 1 is changed by [protect]; copies 2 and 3 are plain. Under a delay every plain copy goes; keeping
-     * the last one per title keeps copy 3 and releases copy 2.
+     * Chapter 1 is [protected]; chapters 2 and 3 are plain. Under a delay every plain copy goes; keeping the
+     * last one per title keeps chapter 3 and releases chapter 2.
      */
-    private fun assertProtects(protect: (RetentionCopy) -> RetentionCopy) {
-        val plain = listOf(copy(1), copy(2), copy(3))
-        val changed = listOf(protect(copy(1)), copy(2), copy(3))
+    private fun assertProtects(protected: RetentionChapter) {
+        val plain = title(chapter(1), chapter(2), chapter(3))
+        val changed = title(protected, chapter(2), chapter(3))
 
-        assertEquals(listOf(id(1), id(2), id(3)), RetentionPolicy.release(plain, delay, later))
-        assertEquals(listOf(id(2), id(3)), RetentionPolicy.release(changed, delay, later))
+        assertEquals(listOf(id(1), id(2), id(3)), released(delay, later, plain))
+        assertEquals(listOf(id(2), id(3)), released(delay, later, changed))
 
-        assertEquals(listOf(id(1), id(2)), RetentionPolicy.release(plain, Retention.LastPerTitle(1), later))
-        assertEquals(listOf(id(2)), RetentionPolicy.release(changed, Retention.LastPerTitle(1), later))
+        assertEquals(listOf(id(1), id(2)), released(Retention.LastPerTitle(1), later, plain))
+        assertEquals(listOf(id(2)), released(Retention.LastPerTitle(1), later, changed))
     }
 
     @Test
-    fun aKeptCopyIsNotReleased() = assertProtects { it.copy(kept = true) }
+    fun aKeptCopyIsNotReleased() = assertProtects(chapter(1, copies = listOf(copy(1, kept = true))))
 
     @Test
-    fun aBookmarkedChapterIsNotReleased() = assertProtects { it.copy(bookmarked = true) }
+    fun aBookmarkedChapterIsNotReleased() = assertProtects(chapter(1, bookmarked = true))
 
     @Test
-    fun anUnreadChapterIsNotReleased() = assertProtects { it.copy(read = false) }
+    fun anUnreadChapterIsNotReleased() = assertProtects(chapter(1, read = false))
 
     @Test
-    fun aChapterBeingReadAgainIsNotReleased() = assertProtects { it.copy(rereading = true) }
+    fun aChapterBeingReadAgainIsNotReleased() = assertProtects(chapter(1, rereading = true))
 
     @Test
-    fun aChapterOpenInTheReaderIsNotReleased() = assertProtects { it.copy(open = true) }
+    fun aChapterOpenInTheReaderIsNotReleased() = assertProtects(chapter(1, open = true))
 
     @Test
-    fun aCopyOfARemovedEditionIsNotReleased() = assertProtects { it.copy(editionRemoved = true) }
+    fun aPartialCopyOfTheCurrentRevisionIsNotReleased() =
+        assertProtects(chapter(1, copies = listOf(copy(1, OfflineCopyState.Partial))))
 
     @Test
-    fun aPartialCopyOfTheCurrentRevisionIsNotReleased() = assertProtects { it.copy(state = OfflineCopyState.Partial) }
+    fun aCopyAlreadyBeingReleasedIsNotReturnedAgain() =
+        assertProtects(chapter(1, copies = listOf(copy(1, OfflineCopyState.Releasing))))
 
     @Test
-    fun aCopyAlreadyBeingReleasedIsNotReturnedAgain() = assertProtects { it.copy(state = OfflineCopyState.Releasing) }
+    fun aRemovedEditionKeepsAllItsCopiesWhileAnotherEditionLoses() {
+        fun library(removed: Boolean) = arrayOf(
+            title(chapter(1), chapter(2, copies = listOf(old(12), copy(2))), edition = "a", removed = removed),
+            title(chapter(3), chapter(4), edition = "b"),
+        )
+        assertEquals(listOf(id(3), id(4)), released(delay, later, *library(removed = true)))
+        assertEquals(listOf(id(1), id(12), id(2), id(3), id(4)), released(delay, later, *library(removed = false)))
+
+        assertEquals(listOf(id(3)), released(Retention.LastPerTitle(1), later, *library(removed = true)))
+        assertEquals(listOf(id(1), id(12), id(3)), released(Retention.LastPerTitle(1), later, *library(removed = false)))
+    }
 
     @Test
     fun aDelayReleasesExactlyWhenItEnds() {
-        assertEquals(listOf(id(1)), released(delay, since + 1.days, copy(1)))
-        assertEquals(emptyList(), released(delay, since + 1.days - 1.milliseconds, copy(1)))
+        assertEquals(listOf(id(1)), released(delay, since + 1.days, title(chapter(1))))
+        assertEquals(emptyList(), released(delay, since + 1.days - 1.milliseconds, title(chapter(1))))
     }
 
     @Test
     fun aCopyWithNoEligibleTimeIsNotReleasedAfterADelay() {
-        assertEquals(emptyList(), released(delay, later, copy(1, eligibleSince = null)))
-        assertEquals(listOf(id(1)), released(delay, later, copy(1)))
+        val unknown = chapter(1, copies = listOf(copy(1, eligibleSince = null)))
+        assertEquals(emptyList(), released(delay, later, title(unknown)))
+        assertEquals(listOf(id(1)), released(delay, later, title(chapter(1))))
     }
 
     @Test
     fun aClockThatWentBackReleasesNothing() {
-        assertEquals(emptyList(), released(delay, since - 1.days, copy(1)))
-        assertEquals(emptyList(), released(Retention.AfterDelay(1.milliseconds), since - 1.milliseconds, copy(1)))
+        assertEquals(emptyList(), released(delay, since - 1.days, title(chapter(1))))
+        assertEquals(emptyList(), released(Retention.AfterDelay(1.milliseconds), since - 1.milliseconds, title(chapter(1))))
     }
 
     @Test
-    fun keepingTheLastCopiesKeepsTheLatestInChapterOrder() {
-        val copies = arrayOf(copy(1, position = 3), copy(2, position = 1), copy(3, position = 4), copy(4, position = 2))
-        assertEquals(listOf(id(2), id(4)), released(Retention.LastPerTitle(2), later, *copies))
+    fun keepingTheLastCopiesKeepsTheLatestInTheGivenChapterOrder() {
+        val inOrder = title(chapter(1), chapter(2), chapter(3), chapter(4))
+        val reordered = title(chapter(3), chapter(1), chapter(4), chapter(2))
+        assertEquals(listOf(id(1), id(2)), released(Retention.LastPerTitle(2), later, inOrder))
+        assertEquals(listOf(id(3), id(1)), released(Retention.LastPerTitle(2), later, reordered))
     }
 
     @Test
     fun keepingMoreCopiesThanATitleHasReleasesNone() {
-        assertEquals(emptyList(), released(Retention.LastPerTitle(5), later, copy(1), copy(2), copy(3)))
-        assertEquals(listOf(id(1)), released(Retention.LastPerTitle(2), later, copy(1), copy(2), copy(3)))
+        val copies = title(chapter(1), chapter(2), chapter(3))
+        assertEquals(emptyList(), released(Retention.LastPerTitle(5), later, copies))
+        assertEquals(listOf(id(1)), released(Retention.LastPerTitle(2), later, copies))
     }
 
     @Test
     fun protectedCopiesDoNotCountTowardTheLastCopies() {
-        val copies = arrayOf(copy(1), copy(2), copy(3, bookmarked = true), copy(4), copy(5, read = false), copy(6))
-        assertEquals(listOf(id(1), id(2)), released(Retention.LastPerTitle(2), later, *copies))
+        val copies = title(chapter(1), chapter(2), chapter(3, bookmarked = true), chapter(4), chapter(5, read = false), chapter(6))
+        assertEquals(listOf(id(1), id(2)), released(Retention.LastPerTitle(2), later, copies))
     }
 
     @Test
     fun keepingTheLastCopiesIgnoresTheEligibleTime() {
-        val copies = arrayOf(copy(1, eligibleSince = null), copy(2, eligibleSince = later), copy(3))
-        assertEquals(listOf(id(1), id(2)), released(Retention.LastPerTitle(1), since, *copies))
+        val copies = title(
+            chapter(1, copies = listOf(copy(1, eligibleSince = null))),
+            chapter(2, copies = listOf(copy(2, eligibleSince = later))),
+            chapter(3),
+        )
+        assertEquals(listOf(id(1), id(2)), released(Retention.LastPerTitle(1), since, copies))
     }
 
     @Test
     fun eachTitleKeepsItsOwnLastCopies() {
-        val copies = arrayOf(copy(1, "a"), copy(2, "b"), copy(3, "a"), copy(4, "b"), copy(5, "b"))
-        assertEquals(listOf(id(1), id(2), id(4)), released(Retention.LastPerTitle(1), later, *copies))
+        val a = title(chapter(1), chapter(3), edition = "a")
+        val b = title(chapter(2), chapter(4), chapter(5), edition = "b")
+        assertEquals(listOf(id(1), id(2), id(4)), released(Retention.LastPerTitle(1), later, a, b))
     }
 
     @Test
     fun anOldRevisionIsReleasedOnceItsReplacementIsComplete() {
-        val waiting = copy(1, chapter = "c", currentRevision = false, replacementComplete = false)
-        val replaced = copy(1, chapter = "c", currentRevision = false, replacementComplete = true)
-        assertEquals(emptyList(), released(Retention.Off, later, waiting))
-        assertEquals(listOf(id(1)), released(Retention.Off, later, replaced))
+        val unread = title(chapter(1, read = false, copies = listOf(old(11), copy(1))))
+        val read = title(chapter(1, copies = listOf(old(11), copy(1))))
+        assertEquals(listOf(id(11)), released(Retention.Off, later, unread))
+        assertEquals(listOf(id(11)), released(delay, later, unread))
+        assertEquals(listOf(id(11), id(1)), released(delay, later, read))
+        assertEquals(listOf(id(11)), released(Retention.LastPerTitle(1), later, read))
+    }
+
+    @Test
+    fun anOldRevisionStaysWhileItsReplacementIsPartial() {
+        val partial = title(chapter(1, copies = listOf(old(11), copy(1, OfflineCopyState.Partial))))
+        val complete = title(chapter(1, copies = listOf(old(11), copy(1, OfflineCopyState.Complete))))
+        assertEquals(emptyList(), released(Retention.Off, later, partial))
+        assertEquals(listOf(id(11)), released(Retention.Off, later, complete))
+    }
+
+    @Test
+    fun anOldRevisionStaysWhileItsReplacementIsBeingReleased() {
+        val releasing = title(chapter(1, copies = listOf(old(11), copy(1, OfflineCopyState.Releasing))))
+        val complete = title(chapter(1, copies = listOf(old(11), copy(1, OfflineCopyState.Complete))))
+        assertEquals(emptyList(), released(Retention.Off, later, releasing))
+        assertEquals(listOf(id(11)), released(Retention.Off, later, complete))
+    }
+
+    @Test
+    fun anOldRevisionWithNoCurrentCopyStays() {
+        assertEquals(emptyList(), released(Retention.Off, later, title(chapter(1, copies = listOf(old(11))))))
+        assertEquals(listOf(id(11)), released(Retention.Off, later, title(chapter(1, copies = listOf(old(11), copy(1))))))
     }
 
     @Test
     fun anOldRevisionIsReleasedWhateverTheChapterIsAt() {
-        val unread = copy(1, chapter = "c", currentRevision = false, replacementComplete = true, read = false)
-        val bookmarked = copy(2, chapter = "d", currentRevision = false, replacementComplete = true, bookmarked = true)
-        val rereading = copy(3, chapter = "f", currentRevision = false, replacementComplete = true, rereading = true)
-        val partial = copy(4, chapter = "g", currentRevision = false, replacementComplete = true, state = OfflineCopyState.Partial)
-        val unknown = copy(5, chapter = "h", currentRevision = false, replacementComplete = true, eligibleSince = null)
-        val copies = arrayOf(unread, bookmarked, rereading, partial, unknown)
-        assertEquals(listOf(id(1), id(2), id(3), id(4), id(5)), released(Retention.Off, since, *copies))
+        val copies = title(
+            chapter(1, read = false, copies = listOf(old(11), copy(1))),
+            chapter(2, bookmarked = true, copies = listOf(old(12), copy(2))),
+            chapter(3, rereading = true, copies = listOf(old(13), copy(3))),
+            chapter(4, read = false, copies = listOf(old(14, OfflineCopyState.Partial), copy(4))),
+        )
+        assertEquals(listOf(id(11), id(12), id(13), id(14)), released(Retention.Off, since, copies))
     }
 
     @Test
     fun aKeptOldRevisionIsNotReleased() {
-        val kept = copy(1, chapter = "c", currentRevision = false, replacementComplete = true, kept = true)
+        val kept = title(chapter(1, read = false, copies = listOf(old(11, kept = true), copy(1))))
         assertEquals(emptyList(), released(Retention.Off, later, kept))
         assertEquals(emptyList(), released(delay, later, kept))
         assertEquals(emptyList(), released(Retention.LastPerTitle(1), later, kept))
     }
 
     @Test
-    fun anOldRevisionOpenInTheReaderOrOfARemovedEditionIsNotReleased() {
-        val open = copy(1, chapter = "c", currentRevision = false, replacementComplete = true, open = true)
-        val removed = copy(2, chapter = "d", currentRevision = false, replacementComplete = true, editionRemoved = true)
-        val releasing = copy(3, chapter = "f", currentRevision = false, replacementComplete = true, state = OfflineCopyState.Releasing)
-        assertEquals(emptyList(), released(Retention.Off, later, open, removed, releasing))
+    fun anOldRevisionOfAnOpenChapterStays() {
+        val open = title(chapter(1, read = false, open = true, copies = listOf(old(11), copy(1))))
+        val closed = title(chapter(1, read = false, open = false, copies = listOf(old(11), copy(1))))
+        assertEquals(emptyList(), released(Retention.Off, later, open))
+        assertEquals(listOf(id(11)), released(Retention.Off, later, closed))
+    }
+
+    @Test
+    fun anOldRevisionAlreadyBeingReleasedIsNotReturnedAgain() {
+        val releasing = title(chapter(1, read = false, copies = listOf(old(11, OfflineCopyState.Releasing), copy(1))))
+        assertEquals(emptyList(), released(Retention.Off, later, releasing))
     }
 
     @Test
     fun anOldRevisionDoesNotCountTowardTheLastCopies() {
-        val old = copy(1, chapter = "e-4", position = 4, currentRevision = false, replacementComplete = true)
-        val copies = arrayOf(old, copy(2), copy(3), copy(4))
-        assertEquals(listOf(id(1), id(2), id(3)), released(Retention.LastPerTitle(1), later, *copies))
+        val copies = title(chapter(1), chapter(2), chapter(3), chapter(4, copies = listOf(old(14), copy(4))))
+        assertEquals(listOf(id(1), id(2), id(3), id(14)), released(Retention.LastPerTitle(1), later, copies))
     }
 
     @Test
     fun turnedOffRetentionReleasesNothingElse() {
-        val copies = arrayOf(copy(1), copy(2, eligibleSince = since - 365.days), copy(3, currentRevision = false))
-        assertEquals(emptyList(), released(Retention.Off, later + 365.days, *copies))
+        val copies = title(
+            chapter(1),
+            chapter(2, copies = listOf(copy(2, eligibleSince = since - 365.days))),
+            chapter(3, copies = listOf(old(13))),
+        )
+        assertEquals(emptyList(), released(Retention.Off, later + 365.days, copies))
     }
 
     @Test
@@ -190,11 +247,22 @@ class RetentionPolicyTest {
     }
 
     @Test
-    fun inconsistentCopiesAreRejected() {
-        assertFailsWith<IllegalArgumentException> { released(delay, later, copy(1), copy(1, chapter = "x", position = 9)) }
-        assertFailsWith<IllegalArgumentException> { released(delay, later, copy(1, replacementComplete = true)) }
-        assertFailsWith<IllegalArgumentException> { released(delay, later, copy(1, chapter = "c"), copy(2, chapter = "c")) }
-        assertFailsWith<IllegalArgumentException> { released(delay, later, copy(1, position = 1), copy(2, position = 1)) }
-        assertEquals(listOf(id(1), id(2)), released(delay, later, copy(1, "a", position = 1), copy(2, "b", position = 1)))
+    fun inconsistentLibrariesAreRejected() {
+        assertFailsWith<IllegalArgumentException> {
+            released(delay, later, title(chapter(1), chapter(2, copies = listOf(copy(1)))))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            released(delay, later, title(chapter(1, copies = listOf(copy(1), copy(2)))))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            released(delay, later, title(chapter(1), edition = "a"), title(chapter(1, copies = listOf(copy(2))), edition = "b"))
+        }
+        assertFailsWith<IllegalArgumentException> {
+            released(delay, later, title(chapter(1), edition = "a"), title(chapter(2), edition = "a"))
+        }
+        assertEquals(
+            listOf(id(1), id(2)),
+            released(delay, later, title(chapter(1), edition = "a"), title(chapter(2), edition = "b")),
+        )
     }
 }
