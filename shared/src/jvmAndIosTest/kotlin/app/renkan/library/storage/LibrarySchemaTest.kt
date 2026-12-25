@@ -22,11 +22,11 @@ class LibrarySchemaTest {
             assertEquals(
                 listOf(
                     "catalog_choice", "catalog_package", "catalog_source", "catalog_source_mirror", "category", "chapter", "chapter_bookmark",
-                    "chapter_completion", "disconnected_imported_chapter", "disconnected_imported_edition", "disconnected_imported_edition_category",
+                    "chapter_completion", "device_setting", "disconnected_imported_chapter", "disconnected_imported_edition", "disconnected_imported_edition_category",
                     "disconnected_imported_edition_text", "disconnected_imported_saved_search", "disconnected_imported_source",
                     "disconnected_remote_chapter", "disconnected_remote_chapter_group", "disconnected_remote_edition", "disconnected_saved_search",
                     "disconnected_saved_search_filter", "disconnected_saved_search_filter_step", "disconnected_series",
-                    "device_setting", "download_request", "download_rule", "edition", "edition_category", "extension_probe", "extension_version", "import_collection", "import_commit", "import_receipt",
+                    "download_request", "download_rule", "edition", "edition_category", "extension_probe", "extension_version", "import_collection", "import_commit", "import_receipt",
                     "import_receipt_count", "import_receipt_group", "imported_category", "imported_chapter", "imported_edition", "imported_edition_category",
                     "imported_edition_text", "imported_saved_search", "imported_source", "local_file_binding",
                     "manifest_revision", "offline_copy", "offline_page", "page", "reading_history", "reading_progress", "reconnected_edition", "recovery_receipt", "remote_chapter", "remote_chapter_group", "remote_edition", "repository_approved_origin",
