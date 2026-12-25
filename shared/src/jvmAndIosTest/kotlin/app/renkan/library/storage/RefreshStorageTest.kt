@@ -156,6 +156,19 @@ class RefreshStorageTest {
     }
 
     @Test
+    fun aRunThePersonStartedIsNotifiedWhenItFinishes() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val run = db.write { it.refresh.beginRun(RefreshTrigger.Manual, at) }.id
+            assertFalse(db.read { it.refresh.unfinishedRun() }!!.notified)
+
+            assertTrue(db.write { it.refresh.finishRun(run, at) })
+
+            assertTrue(db.read { it.refresh.latestFinishedRun() }!!.notified)
+            assertFalse(db.write { it.refresh.markNotified(run) })
+        }
+    }
+
+    @Test
     fun aRunIsNotifiedOnceAndOnlyOnceFinished() = libraryTest { path ->
         val run = withLibrary(path) { db ->
             val run = db.write { it.refresh.beginRun(RefreshTrigger.Scheduled, at) }.id

@@ -70,8 +70,8 @@ class RefreshJobTest {
         }
 
         /** Finishes a run of [results] as a runner would, and returns how it ended. */
-        suspend fun finished(vararg results: RefreshResult): RefreshEnd = db.write { writer ->
-            val run = writer.refresh.beginRun(RefreshTrigger.Scheduled, Clock.System.now()).id
+        suspend fun finished(vararg results: RefreshResult, trigger: RefreshTrigger = RefreshTrigger.Scheduled): RefreshEnd = db.write { writer ->
+            val run = writer.refresh.beginRun(trigger, Clock.System.now()).id
             results.forEach { writer.refresh.record(run, it) }
             writer.refresh.finishRun(run, Clock.System.now())
             RefreshEnd.Finished(run)
@@ -180,6 +180,17 @@ class RefreshJobTest {
 
         assertEquals(emptyList(), runner.calls)
         assertEquals(listOf(RefreshNotice("Library not fully refreshed", "No new chapters, 1 title needs signing in")), notices.posted)
+        assertTrue(notified())
+    }
+
+    @Test
+    fun aRunThePersonStartedGetsNoNoticeAtTheNextStart() = jobTest {
+        val title = add("Asked")
+        finished(RefreshResult(title, RefreshOutcome.Refreshed, 3), trigger = RefreshTrigger.Manual)
+
+        assertFalse(job.run())
+
+        assertEquals(emptyList(), notices.posted)
         assertTrue(notified())
     }
 
