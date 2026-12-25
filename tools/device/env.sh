@@ -68,14 +68,15 @@ renkan_find_sdk() {
 }
 
 renkan_path_first() {
-    # The split runs in a subshell, so the caller's IFS and globbing stay as they were.
-    PATH=$1$(
-        IFS=:
-        set -f
-        for entry in $PATH; do
-            [ "$entry" = "$1" ] || printf ':%s' "$entry"
-        done
-    )
+    # Parameter expansion, unlike IFS splitting, keeps a trailing empty entry in every shell and leaves
+    # the caller's IFS and globbing alone.
+    renkan_rest=${PATH:+$PATH:}
+    PATH=$1
+    while [ -n "$renkan_rest" ]; do
+        renkan_entry=${renkan_rest%%:*}
+        renkan_rest=${renkan_rest#*:}
+        [ "$renkan_entry" = "$1" ] || PATH=$PATH:$renkan_entry
+    done
 }
 
 renkan_env() {
@@ -100,7 +101,7 @@ renkan_env() {
 renkan_env
 renkan_env_status=$?
 unset -f renkan_jdk_ok renkan_find_jdk renkan_find_sdk renkan_path_first renkan_env
-unset renkan_jdk renkan_sdk renkan_top renkan_dir renkan_tool renkan_candidate
+unset renkan_jdk renkan_sdk renkan_top renkan_dir renkan_tool renkan_candidate renkan_rest renkan_entry
 if [ "$renkan_env_status" -ne 0 ]; then
     unset renkan_env_status
     # Sourced files return; a file run as a script exits instead.

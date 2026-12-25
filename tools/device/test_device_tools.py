@@ -116,7 +116,7 @@ class EnvTest(unittest.TestCase):
 
     def test_keeps_the_callers_variables(self):
         self.box.gradle_jdk()
-        names = ("jdk", "sdk", "top", "dir", "tool", "candidate")
+        names = ("jdk", "sdk", "top", "dir", "tool", "candidate", "rest", "entry")
         script = " ".join(f"{name}=mine;" for name in names) + " . tools/device/env.sh && echo " + \
             " ".join(f"${name}" for name in names)
         result = self.box.run(["/bin/sh", "-c", script])
@@ -128,6 +128,15 @@ class EnvTest(unittest.TestCase):
                               PATH=f"{self.box.bin}:/usr/bin:/bin:{found}/bin")
         self.assertEqual(result.stdout.strip().split(":")[0], f"{found}/bin")
         self.assertEqual(result.stdout.count(f"{found}/bin"), 1)
+
+    def test_keeps_empty_path_entries_in_every_shell(self):
+        found = self.box.gradle_jdk()
+        shells = [shell for shell in ("/bin/sh", "/bin/dash", "/bin/bash", "/bin/zsh") if os.path.exists(shell)]
+        for shell in shells:
+            with self.subTest(shell=shell):
+                result = self.box.run([shell, "-c", '. tools/device/env.sh && printf "%s\\n" "$PATH"'],
+                                      PATH=f"{self.box.bin}::/usr/bin:/bin:")
+                self.assertEqual(result.stdout.strip(), f"{found}/bin:{self.box.bin}::/usr/bin:/bin:", result.stderr)
 
     def test_accepts_a_jdk_21_that_prints_a_notice_first(self):
         mine = self.box.root / "temurin-21"
@@ -228,6 +237,7 @@ UI_XML = """<?xml version='1.0' encoding='UTF-8' standalone='yes' ?><hierarchy r
 <node text="Library" content-desc="" bounds="[0,0][100,50]" />
 <node text="" content-desc="Open settings" bounds="[200,100][300,200]" />
 <node text="" content-desc="" bounds="[0,0][1,1]" />
+<node text="Reader" content-desc="Open reader" bounds="[0,300][100,400]" />
 </hierarchy>"""
 
 
@@ -236,12 +246,16 @@ class UiTest(unittest.TestCase):
         self.box = Sandbox()
         self.addCleanup(self.box.close)
         (self.box.root / "ui.xml").write_text(UI_XML)
+        # The dump lands in a file standing in for the device's; it stays unwritten while dump-fails exists.
         write_exe(self.box.bin / "adb", f"""#!/bin/sh
 echo "$@" >> "$OUT/adb-calls"
 case "$*" in
-  *devices*) printf 'List of devices attached\\nemulator-5554\\tdevice\\n' ;;
+  *devices*) printf 'List of devices attached\\n%b' "${{FAKE_DEVICES-emulator-5554\\tdevice\\n}}" ;;
   *get-state*) if [ -f "$OUT/gone" ]; then exit 1; fi; echo device ;;
-  *"exec-out cat"*) cat "{self.box.root}/ui.xml" ;;
+  *"uiautomator dump"*)
+    case "$*" in *"rm -f"*) rm -f "$OUT/device-dump.xml" ;; esac
+    [ -f "$OUT/dump-fails" ] || cp "{self.box.root}/ui.xml" "$OUT/device-dump.xml" ;;
+  *"exec-out cat"*) cat "$OUT/device-dump.xml" 2>/dev/null || echo 'cat: No such file or directory' ;;
   *"input tap"*) ;;
   *) ;;
 esac
@@ -256,6 +270,43 @@ esac
         self.assertIn("Library", result.stdout)
         self.assertIn("Open settings", result.stdout)
         self.assertIn("250,150", result.stdout)
+
+    def test_an_element_with_text_and_a_description_answers_to_both(self):
+        self.assertEqual(self.ui("has", "Open reader").returncode, 0)
+        self.assertEqual(self.ui("wait-for", "Open reader", "--timeout", "5").returncode, 0)
+        labels = self.ui("labels").stdout
+        self.assertIn("50,350\tReader", labels)
+        self.assertIn("50,350\tOpen reader", labels)
+        result = self.ui("tap", "reader")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("input tap 50 350", (self.box.out / "adb-calls").read_text())
+
+    def test_a_failed_capture_does_not_reread_the_last_screen(self):
+        self.assertEqual(self.ui("has", "Library").returncode, 0)
+        (self.box.out / "dump-fails").write_text("")
+        result = self.ui("has", "Library")
+        self.assertEqual(result.returncode, 5, result.stderr)
+        self.assertIn("Could not read the screen", result.stderr)
+
+    def test_wait_for_without_a_device_is_not_a_failure_label(self):
+        result = self.box.run([sys.executable, "-I", "tools/device/ui.py", "wait-for", "Downloads", "--fail-on",
+                               "x", "--timeout", "5"], FAKE_DEVICES="")
+        self.assertEqual(result.returncode, 4, result.stderr)
+        self.assertIn("No device is attached", result.stderr)
+
+    def test_more_than_one_device_is_a_setup_error(self):
+        result = self.box.run([sys.executable, "-I", "tools/device/ui.py", "has", "Library"],
+                              FAKE_DEVICES="emulator-5554\tdevice\nemulator-5556\tdevice\n")
+        self.assertEqual(result.returncode, 5, result.stderr)
+        self.assertIn("More than one device", result.stderr)
+
+    def test_wait_for_refuses_waits_that_cannot_end_or_go_backwards(self):
+        for flag, value in (("--interval", "-1"), ("--timeout", "nan"), ("--timeout", "inf"), ("--timeout", "-2")):
+            with self.subTest(flag=flag, value=value):
+                result = self.ui("wait-for", "Downloads", flag, value, timeout=10)
+                self.assertEqual(result.returncode, 5, result.stderr)
+                self.assertIn("finite number of seconds", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
 
     def test_tap_finds_one_label_and_taps_its_centre(self):
         self.assertEqual(self.ui("tap", "settings").returncode, 0)
@@ -299,6 +350,7 @@ esac
         (self.box.bin / "adb").unlink()
         result = self.ui("labels")
         self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(result.returncode, 5)
         self.assertIn("No adb found", result.stderr)
         self.assertNotIn("Traceback", result.stderr)
 
@@ -514,6 +566,21 @@ if [ -f "$OUT/swapped" ]; then echo 'Tue Jan  2 00:00:00 2001'; else exec /bin/p
         time.sleep(0.2)
         self.assertIsNone(emulator.poll())
 
+    def test_down_keeps_the_record_of_an_emulator_that_outlives_it(self):
+        emulator = subprocess.Popen(["sh", "-c", "trap '' TERM; exec sleep 120"])
+        self.addCleanup(stop, emulator)
+        time.sleep(0.2)
+        start = subprocess.run(["ps", "-o", "lstart=", "-p", str(emulator.pid)], capture_output=True,
+                               text=True).stdout.strip()
+        self.state.mkdir(parents=True)
+        record = f"{emulator.pid}\n{start}\nemulator-5554\n"
+        (self.state / "emulator.pid").write_text(record)
+        result = self.box.run(["tools/device/emu.sh", "down"], timeout=60)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        self.assertIn("still running", result.stderr)
+        self.assertIsNone(emulator.poll())
+        self.assertEqual((self.state / "emulator.pid").read_text(), record)
+
     def test_class_without_a_name_is_refused(self):
         result = self.box.run(["tools/device/emu.sh", "test", "--class"], timeout=10,
                               FAKE_DEVICES="emulator-5554\tdevice\n")
@@ -560,10 +627,10 @@ case "$1" in -list-avds) echo renkan_test ;; *) echo 'PANIC: broken AVD'; exit 1
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertIn("No emulator started", result.stdout)
 
-    def device_test(self, tests, failures):
+    def device_test(self, tests, failures, skipped=0):
         results = "shared/build/outputs/androidTest-results/connected/debug/emulator-5554"
         self.box.gradlew(f"""mkdir -p {results}
-printf '<testsuite name="x" tests="{tests}" failures="{failures}" errors="0"></testsuite>' > {results}/TEST-x.xml
+printf '<testsuites><testsuite name="x" tests="{tests}" failures="{failures}" errors="0" skipped="{skipped}"></testsuite></testsuites>' > {results}/TEST-x.xml
 """)
         return self.box.run(["tools/device/emu.sh", "test", "--class", "app.renkan.reader.AndroidWebpTest"],
                             FAKE_DEVICES="emulator-5554\tdevice\n")
@@ -572,6 +639,12 @@ printf '<testsuite name="x" tests="{tests}" failures="{failures}" errors="0"></t
         result = self.device_test(0, 0)
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("No device tests ran", result.stdout + result.stderr)
+
+    def test_device_tests_that_were_all_skipped_did_not_run(self):
+        result = self.device_test(1, 0, skipped=1)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("0 tests, 0 failed, 1 skipped", result.stdout)
+        self.assertIn("No device tests ran", result.stderr)
 
     def test_device_tests_pass_with_results_and_focus_one_class(self):
         result = self.device_test(3, 0)

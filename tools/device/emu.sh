@@ -10,8 +10,9 @@
 # once with the end of its log, and gives up after ten minutes. `up` reuses an emulator that is already
 # attached, and otherwise boots one on a console port of its own, so it never mistakes another emulator
 # for the one it started. `down` stops a process only when its pid and start time match what `up`
-# recorded. `test` fails when Gradle fails, when a test fails, and when no test ran at all. Each adb
-# call ends after RENKAN_ADB_TIMEOUT seconds, 30 by default.
+# recorded, and keeps that record when the process outlives it. `test` fails when Gradle fails, when a
+# test fails, and when no test ran at all; skipped tests do not count as run. Each adb call ends after
+# RENKAN_ADB_TIMEOUT seconds, 30 by default.
 #
 # When `agent-heavy` is on PATH, `up` and `test` run under it holding its `android-device` resource, so
 # only one boot or device test runs at a time on the machine, and `up` checks again for an attached
@@ -91,6 +92,16 @@ owned_record() {
     printf '%s\n' "$record"
 }
 
+# Waits up to $3 seconds for the process with pid $1 and start time $2 to exit. The pid can pass to
+# another process once the emulator exits, so each check compares its start time.
+exits_within() {
+    local deadline=$((SECONDS + $3))
+    while [ "$(process_start "$1")" = "$2" ]; do
+        [ "$SECONDS" -lt "$deadline" ] || return 1
+        sleep 1
+    done
+}
+
 free_port() {
     local port used
     used=$(device_list | awk '$1 ~ /^emulator-[0-9]+$/ {print $1}') || exit 1
@@ -104,7 +115,7 @@ free_port() {
 }
 
 boot() {
-    local avd=$1 log="$state/emulator.log" pid port serial deadline booted
+    local avd=$1 log="$state/emulator.log" pid start port serial deadline booted
     port=$(free_port) || die "No free emulator console port between 5554 and 5584."
     serial=emulator-$port
     printf 'Booting %s headless as %s.\n' "$avd" "$serial"
@@ -113,7 +124,8 @@ boot() {
         "$ANDROID_HOME/emulator/emulator" -avd "$avd" -port "$port" -no-window -no-snapshot-save \
         -no-boot-anim -gpu swiftshader_indirect >"$log" 2>&1 </dev/null &
     pid=$!
-    printf '%s\n%s\n%s\n' "$pid" "$(process_start "$pid")" "$serial" >"$state/emulator.pid"
+    start=$(process_start "$pid")
+    printf '%s\n%s\n%s\n' "$pid" "$start" "$serial" >"$state/emulator.pid"
     deadline=$((SECONDS + 600))
     while :; do
         if ! kill -0 "$pid" 2>/dev/null; then
@@ -125,6 +137,8 @@ boot() {
         [ "$booted" != 1 ] || break
         if [ "$SECONDS" -ge "$deadline" ]; then
             kill "$pid" 2>/dev/null
+            exits_within "$pid" "$start" 10 ||
+                die "The emulator did not boot in ten minutes and is still running (pid $pid). Full log: $log"
             rm -f "$state/emulator.pid"
             die "The emulator did not boot in ten minutes. Full log: $log"
         fi
@@ -163,7 +177,7 @@ status() {
 }
 
 down() {
-    local record pid start serial deadline running
+    local record pid start serial running
     if ! record=$(owned_record); then
         running=$(attached_emulators) || exit 1
         [ -z "$running" ] || die "This script did not start the attached emulator, so it leaves it running."
@@ -172,12 +186,10 @@ down() {
     fi
     { read -r pid; read -r start; read -r serial; } <<<"$record"
     [ -z "$serial" ] || adb -s "$serial" emu kill >/dev/null 2>&1
-    deadline=$((SECONDS + 30))
-    # The pid can pass to another process once the emulator exits, so each check compares its start time.
-    while [ "$(process_start "$pid")" = "$start" ] && [ "$SECONDS" -lt "$deadline" ]; do
-        sleep 1
-    done
-    [ "$(process_start "$pid")" != "$start" ] || kill "$pid"
+    if ! exits_within "$pid" "$start" 30; then
+        kill "$pid" 2>/dev/null
+        exits_within "$pid" "$start" 10 || die "The emulator (pid $pid) is still running. Its record stays, so down can try again."
+    fi
     # A later `up` may have recorded an emulator of its own meanwhile; that record stays.
     if [ "$(cat "$state/emulator.pid" 2>/dev/null)" = "$record" ]; then
         rm -f "$state/emulator.pid"
@@ -186,7 +198,7 @@ down() {
 }
 
 device_test() {
-    local class="" marker status counts tests failed
+    local class="" marker status counts tests failed skipped
     while [ $# -gt 0 ]; do
         case "$1" in
             --class)
@@ -211,15 +223,16 @@ device_test() {
     counts=$(find "$root/shared/build/outputs" -path '*androidTest-results*' -name 'TEST-*.xml' \
         -newer "$marker" -print0 2>/dev/null | python3 -c '
 import sys, xml.etree.ElementTree as ET
-tests = failed = 0
+tests = failed = skipped = 0
 for path in filter(None, sys.stdin.buffer.read().split(b"\0")):
     for suite in ET.parse(path.decode()).getroot().iter("testsuite"):
-        tests += int(suite.get("tests", 0))
+        skipped += int(suite.get("skipped", 0))
+        tests += int(suite.get("tests", 0)) - int(suite.get("skipped", 0))
         failed += int(suite.get("failures", 0)) + int(suite.get("errors", 0))
-print(tests, failed)')
+print(tests, failed, skipped)')
     rm -f "$marker"
-    read -r tests failed <<<"${counts:-0 0}"
-    printf 'Device tests on %s: %s tests, %s failed.\n' "$ANDROID_SERIAL" "$tests" "$failed"
+    read -r tests failed skipped <<<"${counts:-0 0 0}"
+    printf 'Device tests on %s: %s tests, %s failed, %s skipped.\n' "$ANDROID_SERIAL" "$tests" "$failed" "$skipped"
     [ "$status" = 0 ] || exit "$status"
     [ "$tests" -gt 0 ] || die "No device tests ran. Check the class name and that the device is unlocked."
     [ "$failed" = 0 ] || exit 1
