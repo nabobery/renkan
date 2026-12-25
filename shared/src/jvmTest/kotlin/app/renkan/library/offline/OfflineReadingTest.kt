@@ -248,6 +248,7 @@ class OfflineReadingTest {
         assertEquals(ChapterDownloadResult.Complete, download(chapter))
         assertEquals(ChapterDownload.Complete, state { it.editions.single().chapters.first().download != null }.editions.single().chapters.first().download)
         asked.clear()
+        listings.clear()
         refusing = { true }
 
         val reader = open(chapter)
@@ -258,6 +259,7 @@ class OfflineReadingTest {
         assertTrue(reader.drawFramesUntil { completed(chapter) }, "The download did not complete from its files.")
         assertTrue((reader.view.value as ReaderView.Showing).offersReadMark.not())
         assertEquals(emptyList(), asked.toList(), "The source was asked for a downloaded page.")
+        assertEquals(emptyList(), listings.toList(), "The source was asked to list a downloaded chapter.")
         library.closeChapter()
         assertTrue(state { it.history.isNotEmpty() }.history.first().downloaded)
     }
@@ -347,9 +349,19 @@ class OfflineReadingTest {
         assertContains(problem.actions, ReaderAction.DownloadAgain)
         assertEquals(emptyList(), asked.toList(), "A damaged download asked the source.")
 
-        library.downloadAgain(chapter)
-        // The reader says the pages are being asked for, and then what came of it.
-        assertEquals(DownloadAgainState(chapter, pending = true), library.state.value.downloadAgain)
+        // The repair reads the first page back after the reader did, and waits there.
+        val first = file(chapter, 0)
+        val reading = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        files.opening = { path -> if (path == first && reading.complete(Unit)) release.await() }
+        try {
+            library.downloadAgain(chapter)
+            reading.await()
+            // The reader says the pages are being asked for, and then what came of it.
+            assertEquals(DownloadAgainState(chapter, pending = true), library.state.value.downloadAgain)
+        } finally {
+            release.countDown()
+        }
         val ended = state { it.downloadAgain?.pending == false }.downloadAgain!!
         assertEquals("The damaged pages will be downloaded again. Retry once they are.", ended.outcome)
         assertEquals(listOf(0, 2), kept(chapter))
@@ -487,6 +499,7 @@ class OfflineReadingTest {
         assertEquals(ChapterDownloadResult.Complete, download(chapter))
         val copy = assertNotNull(copy(chapter))
         asked.clear()
+        listings.clear()
         refusing = { true }
 
         val reader = open(chapter)
@@ -498,6 +511,7 @@ class OfflineReadingTest {
         reader.scrollBy(600f * 10)
         assertShows(11, reader.drawn())
         assertEquals(emptyList(), asked.toList())
+        assertEquals(emptyList(), listings.toList())
 
         library.closeChapter()
         withTimeout(20_000) { deleting.await() }
@@ -514,6 +528,7 @@ class OfflineReadingTest {
         gateway.refresh(edition)
         library.showStored(null)
         asked.clear()
+        listings.clear()
 
         val reader = open(chapter)
         assertShows(1, reader.drawn())
@@ -521,6 +536,7 @@ class OfflineReadingTest {
         reader.settle()
         assertTrue(reader.drawFramesUntil { completed(chapter) })
         assertEquals(emptyList(), asked.toList())
+        assertEquals(emptyList(), listings.toList())
     }
 
     @Test
@@ -536,11 +552,13 @@ class OfflineReadingTest {
         val shown = state { it.editions.single().chapters.first { row -> row.id == chapter }.unlisted }
         assertFalse(shown.canOpen(shown.editions.single(), shown.editions.single().chapters.first { it.id == chapter }))
         asked.clear()
+        listings.clear()
 
         // Asked for all the same, as from a list shown before the refresh, it neither opens nor asks its source.
         library.openChapter(chapter)
         assertNull(withTimeoutOrNull(500) { library.reader.filterNotNull().first() }, "A chapter its source dropped opened from part of its download.")
         assertEquals(emptyList(), asked.toList())
+        assertEquals(emptyList(), listings.toList())
     }
 
     @Test
@@ -571,6 +589,7 @@ class OfflineReadingTest {
                 assertContains(reader.openingFailed().message, "no longer lists")
                 assertEquals(listOf(0, 2), kept(chapter))
                 assertEquals(emptyList(), asked.toList())
+                assertEquals(emptyList(), listings.toList())
             },
         )
     }

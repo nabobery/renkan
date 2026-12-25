@@ -25,6 +25,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
@@ -362,20 +363,25 @@ class OfflineStoreTest {
             val second = folder(copy).toRealPath().resolve("1")
             val reading = CompletableDeferred<Unit>()
             val release = java.util.concurrent.CountDownLatch(1)
+            val kept = CompletableDeferred<Unit>()
             // The first repair found page 0 damaged and is reading page 1 when the second starts.
             files.opening = { path ->
                 if (path == second && reading.complete(Unit)) release.await()
             }
-            val first = async(Dispatchers.IO) { store.dropDamaged(copy) }
-            reading.await()
-            val next = async(Dispatchers.IO) { store.dropDamaged(copy) }
-            // Unless it waits for the first, the second forgets page 0 too, and the download that keeps it again meanwhile.
-            val overlapped = withTimeoutOrNull(500) { next.await() } != null
-            if (overlapped) store.keepPage(copy, 0)
-            release.countDown()
-            assertEquals(listOf(rows.page(0)), first.await())
-            next.await()
-            if (!overlapped) store.keepPage(copy, 0)
+            try {
+                val first = async(Dispatchers.IO) { store.dropDamaged(copy) }
+                reading.await()
+                // Unless it waits for the first, the second judges page 0 damaged too, and deletes it once a download kept it again.
+                val next = async(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) { store.dropDamaged(copy, beforeDeleting = { kept.await() }) }
+                release.countDown()
+                assertEquals(listOf(rows.page(0)), first.await())
+                store.keepPage(copy, 0)
+                kept.complete(Unit)
+                next.await()
+            } finally {
+                release.countDown()
+                kept.complete(Unit)
+            }
         }
         assertEquals(listOf("0", "1"), names(copy))
         assertEquals(listOf(0, 1), rows.pagesOf(copy))
