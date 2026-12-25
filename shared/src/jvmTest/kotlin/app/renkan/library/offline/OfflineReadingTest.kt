@@ -181,6 +181,10 @@ class OfflineReadingTest {
         view.first { it is ReaderView.Showing && it.pages.all { page -> page.tiles.isNotEmpty() } } as ReaderView.Showing
     }
 
+    private suspend fun ChapterReader.drawnOrFailed(): ReaderView.Showing = withTimeout(20_000) {
+        view.first { it is ReaderView.Showing && (it.problem != null || it.pages.all { page -> page.tiles.isNotEmpty() }) } as ReaderView.Showing
+    }
+
     private suspend fun ChapterReader.failed(): ReaderView.Showing = withTimeout(20_000) {
         view.first { it is ReaderView.Showing && it.problem != null } as ReaderView.Showing
     }
@@ -239,6 +243,26 @@ class OfflineReadingTest {
         reader.settle()
         assertTrue(reader.drawFramesUntil { completed(chapter) }, "Reading every page did not complete the chapter.")
         assertEquals(listOf(2), asked.toList(), "Only the page that wasn't downloaded comes from the source.")
+    }
+
+    @Test
+    fun pageDownloadedWhileTheChapterIsOpenIsReadFromItsFileWithTheDigestItWasKeptWith() = offlineTest {
+        val (_, chapters) = chapters()
+        val chapter = chapters.first()
+        refusing = { it == 2 }
+        assertIs<ChapterDownloadResult.Failed>(download(chapter))
+        refusing = { false }
+        val reader = open(chapter)
+        assertShows(1, reader.drawn())
+
+        // The library learns page 3's digest only once it is downloaded, after the reader took the chapter's pages.
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        asked.clear()
+        refusing = { true }
+        while (reader.scrollBy(600f) > 0f) assertNull(reader.drawnOrFailed().problem?.message)
+        reader.settle()
+        assertTrue(reader.drawFramesUntil { completed(chapter) }, "The page downloaded meanwhile did not read from its file.")
+        assertEquals(emptyList(), asked.toList(), "The source was asked for a downloaded page.")
     }
 
     @Test

@@ -80,9 +80,14 @@ internal class MixedPages(
         return readKept(current.files, kept, page, sink, caller)
     }
 
-    /** Reads the file of [kept], whose stream reports a damaged file as [StoredPageException] and not as a failed check. */
+    /**
+     * Reads the file of [kept], whose stream reports a damaged file as [StoredPageException] and not as a failed check. A
+     * page downloaded after the chapter opened has a digest only in its copy, so the copy's is checked, and the chapter's
+     * too when it had one.
+     */
     private suspend fun readKept(files: StoredPages, kept: OfflinePage, page: PageReference, sink: PageSink, caller: Job): CheckedImage {
-        val digest = page.contentSha256 ?: throw StoredPageException(null)
+        val digest = kept.sha256
+        if (page.contentSha256 != null && page.contentSha256 != digest) throw StoredPageException(null)
         val entry = SourceEntry(page.entryName, 0, EntryRole.Page, kept.byteCount, crc = null)
         val chapterSource = object : ChapterSource {
             override val entries = listOf(entry)
