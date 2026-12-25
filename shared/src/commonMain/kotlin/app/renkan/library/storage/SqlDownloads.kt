@@ -21,12 +21,16 @@ internal open class SqlDownloadsReader(
     override fun requestFor(chapterId: ChapterId): DownloadRequest? =
         list("$REQUEST_COLUMNS WHERE chapter_id = ?", chapterId.value) { it.toRequest() }.singleOrNull()
 
-    override fun next(now: Instant): DownloadRequest? = list(
+    override fun next(now: Instant, skipping: Set<SourceInstanceId>): DownloadRequest? = list(
         """
         $REQUEST_COLUMNS WHERE state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?) AND $LIVE
+            AND chapter_id NOT IN (
+                SELECT c.chapter_id FROM remote_chapter c JOIN remote_edition r ON r.edition_id = c.edition_id
+                WHERE r.source_instance_id IN (${skipping.joinToString { "?" }})
+            )
         ORDER BY position, sequence LIMIT 1
         """,
-        now.toEpochMilliseconds(),
+        now.toEpochMilliseconds(), *skipping.map { it.value }.toTypedArray(),
     ) { it.toRequest() }.singleOrNull()
 
     private fun SQLiteStatement.toRequest(): DownloadRequest {
@@ -210,6 +214,31 @@ internal class SqlDownloadsWriter(
                 AND state IN ('queued', 'waiting', 'paused') AND reason IS NOT ?1 AND $NOT_CONFIRMING
             """,
             DownloadPause.EditionRemoved.code, editionId.value,
+        )
+    }
+
+    override fun awaitAccount(source: SourceInstanceId): Int = guard.run {
+        execute(
+            """
+            UPDATE download_request SET state = 'waiting', reason = ?, next_attempt_at = NULL
+            WHERE $NOT_CONFIRMING
+                AND chapter_id IN (
+                    SELECT c.chapter_id FROM remote_chapter c JOIN remote_edition r ON r.edition_id = c.edition_id
+                    WHERE r.source_instance_id = ?
+                )
+                AND EXISTS (
+                    SELECT 1 FROM offline_copy o JOIN offline_page p ON p.copy_id = o.id
+                    WHERE o.chapter_id = download_request.chapter_id AND o.manifest_revision_id = download_request.manifest_revision_id
+                        AND o.state = 'partial'
+                )
+            """,
+            DownloadWait.AccountChanged.code, source.value,
+        )
+    }
+
+    override fun resumeWaiting(): Int = guard.run {
+        execute(
+            "UPDATE download_request SET state = 'queued', reason = NULL, next_attempt_at = NULL WHERE state = 'waiting' AND $NOT_CONFIRMING AND $LIVE",
         )
     }
 

@@ -94,7 +94,7 @@ class SourceGatewayTest {
         withLibrary(path) { db ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             try {
-                Fixture(db, path, scope).body()
+                withTimeout(60_000) { Fixture(db, path, scope).body() }
             } finally {
                 scope.cancel()
             }
@@ -436,10 +436,7 @@ class SourceGatewayTest {
             val answered = CompletableDeferred<Unit>()
             val released = CompletableDeferred<Unit>()
             server.chapters = { listing ->
-                turning = {
-                    answered.complete(Unit)
-                    released.await()
-                }
+                turning = { if (answered.complete(Unit)) released.await() }
                 listed(listing).let { it.copy(chapters = it.chapters + ListedChapter("/b/3", "3", 3f)) }
             }
             val refreshing = scopeAsync { runCatching { gateway.refresh(edition) } }
@@ -480,15 +477,12 @@ class SourceGatewayTest {
         val answered = CompletableDeferred<Unit>()
         val released = CompletableDeferred<Unit>()
         server.pages = { asked ->
-            turning = {
-                answered.complete(Unit)
-                released.await()
-            }
+            turning = { if (answered.complete(Unit)) released.await() }
             listed(asked)
         }
         val opening = scopeAsync { runCatching { gateway.open(chapter) } }
         withTimeout(10_000) { answered.await() }
-        gateway.changeSecret(source, "another")
+        withTimeout(10_000) { gateway.changeSecret(source, "another") }
         released.complete(Unit)
 
         assertEquals(SourceProblem.Unavailable, (withTimeout(10_000) { opening.await() }.exceptionOrNull() as? SourceFailure)?.problem)

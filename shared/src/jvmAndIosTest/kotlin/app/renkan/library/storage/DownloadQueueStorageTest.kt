@@ -258,7 +258,8 @@ class DownloadQueueStorageTest {
             db.write { it.downloads.enqueue(book.chapters, DownloadOrigin.Person, at) }
             db.change(b) { finish(it, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.RetriesExhausted)) }
             db.write { it.removeEdition(book.edition, at) }
-            assertEquals(1, db.write { it.downloads.pauseFor(book.edition) })
+            assertEquals(DownloadStatus.Paused(DownloadPause.EditionRemoved), db.request(a).status, "paused by the removal")
+            assertEquals(0, db.write { it.downloads.pauseFor(book.edition) })
             val before = db.read { it.downloads.requests() }
 
             assertFalse(db.change(a) { resume(it, DownloadState.Paused) }, "paused for the removal")
@@ -320,9 +321,12 @@ class DownloadQueueStorageTest {
             val (live) = db.add("Live", chapters = 1).chapters
             db.write { it.downloads.enqueue(listOf(outside, removed.chapters.single(), live), DownloadOrigin.Rule, at) }
             db.write { it.removeEdition(removed.edition, at) }
+            assertEquals(DownloadStatus.Paused(DownloadPause.EditionRemoved), db.request(removed.chapters.single()).status)
             Triple(outside, removed.chapters.single(), live)
         }
         rawExecute(path, "UPDATE remote_edition SET added = 0")
+        // As a request of a removed edition would be if anything queued it again.
+        rawExecute(path, "UPDATE download_request SET state = 'queued', reason = NULL WHERE chapter_id = '${removed.value}'")
         withLibrary(path) { db ->
             assertEquals(listOf(outside, removed, live), db.queue())
             assertEquals(DownloadStatus.Queued(), db.request(removed).status)
@@ -399,7 +403,7 @@ class DownloadQueueStorageTest {
     }
 
     @Test
-    fun resumingEverythingLeavesAPersonsPauseOfARemovedEdition() = libraryTest { path ->
+    fun removingAnEditionTakesOverAPersonsPauseThatResumingEverythingLeaves() = libraryTest { path ->
         withLibrary(path) { db ->
             val book = db.add(chapters = 1)
             val (a) = book.chapters
@@ -408,10 +412,11 @@ class DownloadQueueStorageTest {
             db.write { it.removeEdition(book.edition, at) }
 
             assertEquals(0, db.write { it.downloads.resumeAll() })
-            assertEquals(DownloadStatus.Paused(DownloadPause.ByPerson), db.request(a).status)
+            assertEquals(DownloadStatus.Paused(DownloadPause.EditionRemoved), db.request(a).status, "the removal took the person's pause over")
 
             db.write { it.restoreEdition(book.edition) }
-            assertEquals(1, db.write { it.downloads.resumeAll() })
+            assertEquals(0, db.write { it.downloads.resumeAll() })
+            assertTrue(db.change(a) { resume(it, DownloadState.Paused) })
             assertEquals(DownloadStatus.Queued(), db.request(a).status)
         }
     }
@@ -459,7 +464,8 @@ class DownloadQueueStorageTest {
             assertEquals(waiting, db.request(book.chapters[0]), "pause, then resume")
 
             db.write { it.removeEdition(book.edition, at) }
-            assertEquals(1, db.write { it.downloads.pauseFor(book.edition) })
+            assertEquals(DownloadStatus.Paused(DownloadPause.EditionRemoved), db.request(book.chapters[1]).status)
+            assertEquals(0, db.write { it.downloads.pauseFor(book.edition) })
             assertEquals(waiting, db.request(book.chapters[0]), "removed")
         }
         withLibrary(path) { db ->

@@ -1,0 +1,369 @@
+package app.renkan.library.offline
+
+import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.DownloadFailure
+import app.renkan.library.storage.DownloadOutcome
+import app.renkan.library.storage.DownloadRequest
+import app.renkan.library.storage.DownloadRequestId
+import app.renkan.library.storage.DownloadState
+import app.renkan.library.storage.DownloadStatus
+import app.renkan.library.storage.DownloadWait
+import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.LibraryWriter
+import app.renkan.library.storage.ManifestRevisionId
+import app.renkan.library.storage.SourceInstanceId
+import app.renkan.source.DownloadSource
+import java.util.concurrent.atomic.AtomicInteger
+import kotlin.coroutines.cancellation.CancellationException
+import kotlin.time.Clock
+import kotlin.time.Duration
+import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Instant
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Deferred
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.drop
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.supervisorScope
+
+/** Why the whole queue stopped. Kept in memory only. */
+enum class DownloadQueueStop {
+    /** The device has no room for the next page and the margin. */
+    StorageFull,
+
+    /** The device refused a page's file or gave back other bytes. */
+    StorageUnavailable,
+
+    /** The library could not store how an attempt ended, or anything else the queue had to write. */
+    StatusNotSaved,
+}
+
+/**
+ * What the queue does now. [running] is the request being downloaded, [stopped] why nothing runs, if so, and
+ * [waitingForTurn] whether the running download waits for its source's turn.
+ */
+data class DownloadQueueState(
+    val running: DownloadRequestId? = null,
+    val stopped: DownloadQueueStop? = null,
+    val waitingForTurn: Boolean = false,
+)
+
+/**
+ * How many attempts a request gets, and how long the queue waits after each failed one but the last. Starting values,
+ * not measured against real sources.
+ */
+data class RequestTries(val attempts: Int = 4, val waits: List<Duration> = listOf(1.minutes, 5.minutes, 30.minutes)) {
+    init {
+        require(attempts >= 1 && waits.size >= attempts - 1 && waits.none { it.isNegative() })
+    }
+}
+
+/**
+ * Runs the stored download requests through [downloader], one chapter at a time, while [visible] says the app is shown.
+ * Make one per process and [start] it once. Every change of a request names its ID and the state it was seen in, so a
+ * result that arrives late changes nothing (ADR 0030).
+ *
+ * A source that refuses for now makes its request wait and holds its other requests back until [DownloadSource.sourceChanges]
+ * counts a change, after which every wait but [DownloadWait.AccountChanged] is queued again. Only the person's own
+ * [resume] of such a request lets it go on as the source's new account. A full or failing device stops the whole queue
+ * until a copy is deleted or the app is shown again, and so does an outcome the library could not store, which is stored
+ * again before anything else starts.
+ */
+class DownloadQueue(
+    private val library: LibraryDatabase,
+    private val source: DownloadSource,
+    private val downloader: ChapterDownloader,
+    private val store: OfflineStore,
+    private val visible: StateFlow<Boolean>,
+    private val tries: RequestTries = RequestTries(),
+    private val now: () -> Instant = Clock.System::now,
+    private val wait: suspend (Duration) -> Unit = { delay(it) },
+) {
+    private val mutableState = MutableStateFlow(DownloadQueueState())
+    val state: StateFlow<DownloadQueueState> = mutableState.asStateFlow()
+
+    /** How often the queue looked for the next request, so tests can tell it does not spin. */
+    internal val picks = AtomicInteger()
+
+    /** How often the queue saw the app hidden, so tests can show it again only once it did. */
+    internal val hides = MutableStateFlow(0)
+
+    private val wakes = Channel<Unit>(Channel.CONFLATED)
+
+    /** Guards [started], [attempt] and [holds]. Never held across a suspension. */
+    private val lock = Any()
+    private var started = false
+    private var attempt: Attempt? = null
+
+    /** Callers of [holding] under way, while which no attempt starts. */
+    private var holds = 0
+
+    // Touched only by the loop.
+    private val blocked = HashSet<SourceInstanceId>()
+    private var unsaved: (suspend () -> Unit)? = null
+
+    @Volatile private var sourcesChanged = true
+
+    @Volatile private var recheckStorage = false
+
+    private class Attempt(val request: DownloadRequest, val job: Deferred<ChapterDownloadResult>)
+
+    /** An attempt that [admit] ended, with what to record of it, if anything. */
+    private class AttemptEnded(val result: ChapterDownloadResult?) : Exception(null, null, false, false)
+
+    /**
+     * Starts the queue in [scope]. It runs until [scope] ends.
+     *
+     * @throws IllegalStateException when it was started before.
+     */
+    fun start(scope: CoroutineScope): Job {
+        synchronized(lock) {
+            check(!started) { "The download queue runs once per process." }
+            started = true
+        }
+        return scope.launch { run() }
+    }
+
+    /** Looks for a request to download, after one was asked for or resumed. */
+    fun wake() {
+        wakes.trySend(Unit)
+    }
+
+    /**
+     * Queues a paused or waiting request again. For one waiting on [DownloadWait.AccountChanged] this is the person's
+     * confirmation that it may go on as the source's new account.
+     */
+    suspend fun resume(id: DownloadRequestId, expected: DownloadState): Boolean =
+        library.write { it.downloads.resume(id, expected) }.also { if (it) wake() }
+
+    /** Ends the request's download if it runs, then deletes the request. Its kept pages stay. */
+    suspend fun cancel(id: DownloadRequestId, expected: DownloadState): Boolean =
+        holding({ it.id == id }) { library.write { it.downloads.cancel(id, expected) } }
+
+    /**
+     * Runs [block] once no download of [chapterId] runs, and starts no download meanwhile. Use it to delete a copy,
+     * since that waits for the copy's lease.
+     */
+    suspend fun <T> stopping(chapterId: ChapterId, block: suspend () -> T): T = holding({ it.chapterId == chapterId }) { block() }
+
+    /** Ends a running download of [editionId]'s chapters, after the edition was removed and its requests paused. */
+    suspend fun editionRemoved(editionId: EditionId) {
+        val chapters = library.read { reader -> reader.chapters(editionId).mapTo(HashSet()) { it.id } }
+        holding({ it.chapterId in chapters }) {}
+    }
+
+    /**
+     * Ends the running attempt when [ends] says so, and runs [block] once it ended. No attempt starts meanwhile: one
+     * about to start sees the hold and ends at once.
+     */
+    private suspend fun <T> holding(ends: (DownloadRequest) -> Boolean, block: suspend () -> T): T {
+        val running = synchronized(lock) {
+            holds++
+            attempt?.takeIf { ends(it.request) }
+        }
+        try {
+            running?.job?.cancelAndJoin()
+            return block()
+        } finally {
+            synchronized(lock) { holds-- }
+            wake()
+        }
+    }
+
+    private suspend fun run() = coroutineScope {
+        launch { source.sourceChanges.drop(1).collect { sourcesChanged = true; wake() } }
+        launch { store.changes.drop(1).collect { recheckStorage = true; wake() } }
+        launch {
+            visible.collect { shown ->
+                if (shown) {
+                    recheckStorage = true
+                    wake()
+                } else {
+                    synchronized(lock) { attempt }?.job?.cancel()
+                    hides.update { it + 1 }
+                }
+            }
+        }
+        launch { source.waitingForTurn.collect { waiting -> mutableState.update { it.copy(waitingForTurn = waiting && it.running != null) } } }
+        while (true) {
+            visible.first { it }
+            if (synchronized(lock) { holds > 0 } || !ready()) {
+                wakes.receive()
+                continue
+            }
+            // What a wake asked for until now is what this pick reads.
+            while (wakes.tryReceive().isSuccess) continue
+            picks.incrementAndGet()
+            val next = try {
+                library.read { it.downloads.next(now(), blocked) } ?: nextDue()
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                stop(DownloadQueueStop.StatusNotSaved) { library.read { } }
+                wakes.receive()
+                continue
+            }
+            when (next) {
+                is DownloadRequest -> {
+                    download(next)
+                    // A stopped queue checks again only once something may have changed.
+                    if (state.value.stopped != null) wakes.receive()
+                }
+                is Instant -> awaitWake(next - now())
+                else -> wakes.receive()
+            }
+        }
+    }
+
+    /** When the first request that waits for its next attempt may be tried, or null when none does. */
+    private suspend fun nextDue(): Instant? {
+        val from = now()
+        return library.read { reader ->
+            reader.downloads.requests().mapNotNull { (it.status as? DownloadStatus.Queued)?.nextAttemptAt?.takeIf { at -> at > from } }.minOrNull()
+        }
+    }
+
+    private suspend fun awaitWake(delay: Duration) = coroutineScope {
+        val timer = launch { wait(delay); wake() }
+        try {
+            wakes.receive()
+        } finally {
+            timer.cancel()
+        }
+    }
+
+    /** Whether the queue may start a download: what could not be stored is stored, and the device has room. */
+    private suspend fun ready(): Boolean {
+        unsaved?.let { write ->
+            if (!saved(write)) return false
+            unsaved = null
+        }
+        if (sourcesChanged) {
+            sourcesChanged = false
+            blocked.clear()
+            if (!saved { library.write { it.downloads.resumeWaiting() } }) {
+                sourcesChanged = true
+                return false
+            }
+        }
+        when (state.value.stopped) {
+            null, DownloadQueueStop.StatusNotSaved -> {}
+            DownloadQueueStop.StorageFull, DownloadQueueStop.StorageUnavailable -> {
+                if (!recheckStorage) return false
+                recheckStorage = false
+                if (!store.hasRoom()) return false
+            }
+        }
+        mutableState.update { it.copy(stopped = null) }
+        return true
+    }
+
+    /** Runs [write], and stops the queue when the library refused it. */
+    private suspend fun saved(write: suspend () -> Unit): Boolean = try {
+        write()
+        true
+    } catch (failure: Exception) {
+        if (failure is CancellationException) throw failure
+        mutableState.update { it.copy(stopped = DownloadQueueStop.StatusNotSaved) }
+        false
+    }
+
+    /** Stops the queue for [reason], until [check] succeeds when given, or the device is checked again. */
+    private fun stop(reason: DownloadQueueStop, check: (suspend () -> Unit)? = null) {
+        if (check != null) unsaved = check
+        if (reason != DownloadQueueStop.StatusNotSaved) recheckStorage = false
+        mutableState.update { it.copy(stopped = reason) }
+    }
+
+    /** Downloads [request] and records how that ended. */
+    private suspend fun download(request: DownloadRequest) = supervisorScope {
+        val group = try {
+            source.group(request.chapterId)
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            null
+        }
+        val job = async(start = CoroutineStart.LAZY) { downloader.download(request.chapterId) { revision -> admit(request, revision) } }
+        val cancelled = synchronized(lock) {
+            attempt = Attempt(request, job)
+            holds > 0 || !visible.value
+        }
+        mutableState.update { it.copy(running = request.id, waitingForTurn = source.waitingForTurn.value) }
+        val result = try {
+            if (cancelled) job.cancel()
+            job.await()
+        } catch (ended: AttemptEnded) {
+            ended.result
+        } catch (failure: Throwable) {
+            currentCoroutineContext().ensureActive()
+            // The download was cancelled; its request stays as it is.
+            if (failure is CancellationException) null else {
+                // The library failed, or an invariant broke: nothing is known of how the request ended.
+                stop(DownloadQueueStop.StatusNotSaved) { library.write { } }
+                null
+            }
+        } finally {
+            synchronized(lock) { attempt = null }
+            mutableState.update { it.copy(running = null, waitingForTurn = false) }
+        }
+        if (result != null) record(request, group, result)
+    }
+
+    /** Checks, once the chapter is open as [revision], that [request] may still be downloaded, and pins its first pages. */
+    private suspend fun admit(request: DownloadRequest, revision: ManifestRevisionId) {
+        val ends = library.write { writer ->
+            val current = writer.downloads.request(request.id)
+            when {
+                current == null || current.status !is DownloadStatus.Queued -> AttemptEnded(null)
+                current.revisionId == null -> if (writer.downloads.pinPages(request.id, DownloadState.Queued, revision)) null else AttemptEnded(null)
+                current.revisionId != revision -> AttemptEnded(ChapterDownloadResult.Superseded)
+                else -> null
+            }
+        }
+        if (ends != null) throw ends
+    }
+
+    /** Stores how the attempt of [request] ended, under the request's ID and the state it was seen in. */
+    private suspend fun record(request: DownloadRequest, group: SourceInstanceId?, result: ChapterDownloadResult) {
+        when (result) {
+            ChapterDownloadResult.Preempted, ChapterDownloadResult.Released -> return
+            ChapterDownloadResult.StorageFull -> return stop(DownloadQueueStop.StorageFull)
+            ChapterDownloadResult.StorageUnavailable -> return stop(DownloadQueueStop.StorageUnavailable)
+            is ChapterDownloadResult.Waiting -> if (group != null && result.reason != DownloadWait.AccountChanged) blocked += group
+            else -> {}
+        }
+        val write: suspend () -> Unit = { library.write { writer -> finish(writer, request, group, result) } }
+        if (!saved(write)) unsaved = write
+    }
+
+    /** The write that records [result]. The runner ends its attempt whatever [DownloadRequestsWriter.finish] returns. */
+    private fun finish(writer: LibraryWriter, request: DownloadRequest, group: SourceInstanceId?, result: ChapterDownloadResult) {
+        val outcome = when (result) {
+            ChapterDownloadResult.Complete -> DownloadOutcome.Downloaded
+            is ChapterDownloadResult.Waiting -> DownloadOutcome.Wait(
+                if (result.reason == DownloadWait.SourceUnavailable && group != null && writer.remote.source(group)?.enabled == false) DownloadWait.SourceTurnedOff else result.reason,
+            )
+            ChapterDownloadResult.Changed, ChapterDownloadResult.Superseded -> DownloadOutcome.Fail(DownloadFailure.PagesChanged)
+            ChapterDownloadResult.NotListed -> DownloadOutcome.Fail(DownloadFailure.RetriesExhausted)
+            is ChapterDownloadResult.Failed -> {
+                val spent = (writer.downloads.request(request.id) ?: return).attempts + 1
+                if (spent < tries.attempts) DownloadOutcome.RetryAt(now() + tries.waits[spent - 1]) else DownloadOutcome.Fail(DownloadFailure.RetriesExhausted)
+            }
+            ChapterDownloadResult.Preempted, ChapterDownloadResult.Released, ChapterDownloadResult.StorageFull, ChapterDownloadResult.StorageUnavailable -> return
+        }
+        writer.downloads.finish(request.id, DownloadState.Queued, outcome)
+    }
+}

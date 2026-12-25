@@ -16,6 +16,8 @@ import app.renkan.library.index.RemotePageSource
 import app.renkan.library.index.RemotePages
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.DownloadStatus
+import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.LibraryReader
@@ -101,6 +103,9 @@ class SourceGateway(
      * storing what an account sent. So that is stored before such a change begins, or not at all.
      */
     private val accounts = Mutex()
+
+    /** Sources signed out while their downloads could not be made to wait for the person. Guarded by [accounts]. */
+    private val unmarked = HashSet<SourceInstanceId>()
 
     /** How often each source got another account, or may have. Guarded by [accounts]. */
     private val accountChanges = HashMap<SourceInstanceId, Int>()
@@ -266,6 +271,8 @@ class SourceGateway(
     private val mutableSourceChanges = MutableStateFlow(0L)
     override val sourceChanges: StateFlow<Long> = mutableSourceChanges.asStateFlow()
 
+    override val waitingForTurn: StateFlow<Boolean> get() = sessions.backgroundWaiting
+
     /** Throws [ChapterNotListedException] unless the source's last listing of its title has [chapterId]. */
     private suspend fun requireListed(chapterId: ChapterId) {
         if (load { it.remote.isListed(chapterId) } != true) throw ChapterNotListedException()
@@ -354,13 +361,34 @@ class SourceGateway(
 
     /**
      * Runs [change], then ends [source], so nothing the account before listed is stored any more. Also
-     * when [change] fails, because part of it may have been stored.
+     * when [change] fails, because part of it may have been stored. First, in its own write, every
+     * download of the source that kept pages waits for the person to confirm the new account, so no
+     * restart or later opening goes on as it unasked. Nothing changes when that write fails, unless
+     * [evenUnmarked]: then the change still happens and the failure is thrown after it.
      */
-    private suspend fun changingAccount(source: SourceInstanceId, change: suspend () -> Unit) = accounts.withLock {
+    private suspend fun changingAccount(
+        source: SourceInstanceId,
+        evenUnmarked: Boolean = false,
+        change: suspend () -> Unit,
+    ) = accounts.withLock {
+        val markFailure = try {
+            database().write { it.downloads.awaitAccount(source) }
+            unmarked -= source
+            null
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (failure: Exception) {
+            if (!evenUnmarked) throw failure
+            unmarked += source
+            failure
+        }
         accountChanges[source] = accountOf(source) + 1
         mutableAccounts.update { it + 1 }
         try {
             change()
+        } catch (failure: Throwable) {
+            markFailure?.let(failure::addSuppressed)
+            throw failure
         } finally {
             try {
                 withContext(NonCancellable) { sessions.end { (it as SourceTicket).sourceId == source } }
@@ -368,6 +396,7 @@ class SourceGateway(
                 mutableSourceChanges.update { it + 1 }
             }
         }
+        if (markFailure != null) throw markFailure
     }
 
     /** Called while holding [accounts]. */
@@ -449,8 +478,11 @@ class SourceGateway(
         }
     }
 
-    /** Forgets how the person signed in to [source] and ends what it does. */
-    suspend fun signOut(source: SourceInstanceId) = changingAccount(source) {
+    /**
+     * Forgets how the person signed in to [source] and ends what it does, also when the library cannot
+     * store that its downloads wait for the person; then that failure is thrown afterwards.
+     */
+    suspend fun signOut(source: SourceInstanceId) = changingAccount(source, evenUnmarked = true) {
         siteSessions.signOut(source) { database().write { it.remote.endPermission(source) } }
     }
 
@@ -587,8 +619,19 @@ class SourceGateway(
          * begin. A copy of another revision is refused like one being deleted.
          */
         suspend fun keep(copy: OfflineCopyId, page: PageToKeep, byteCount: Long, at: Instant): OfflineCopyState = accounts.withLock {
+            if (source in unmarked) {
+                try {
+                    database().write { it.downloads.awaitAccount(source) }
+                } catch (failure: CancellationException) {
+                    throw failure
+                } catch (failure: Exception) {
+                    throw DownloadsNotHeldException(failure)
+                }
+                unmarked -= source
+            }
             if (accountOf(source) != account) throw AccountChangedException()
             database().write { writer ->
+                if (writer.downloads.requestFor(chapterId)?.status == DownloadStatus.Waiting(DownloadWait.AccountChanged)) throw AccountChangedException()
                 val current = try {
                     writer.remote.sourceTicket(source)
                 } catch (failure: LibraryStaleStateException) {

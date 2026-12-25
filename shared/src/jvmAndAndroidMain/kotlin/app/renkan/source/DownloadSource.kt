@@ -41,6 +41,9 @@ interface DownloadSource {
      * another account, a site approved or removed, or a permission that may have ended.
      */
     val sourceChanges: StateFlow<Long>
+
+    /** Whether a download waits for its turn, because the person or another source has the process. */
+    val waitingForTurn: StateFlow<Boolean>
 }
 
 /** One opening of a chapter for a download, of the pages of [revision]. */
@@ -85,3 +88,9 @@ class ChapterNotListedException : Exception("The source no longer lists the chap
 
 /** The source got another account after the opening began, so nothing more is read or stored through it. */
 class AccountChangedException(cause: Throwable? = null) : Exception("The source got another account.", cause)
+
+/**
+ * The source was signed out while the library could not make its downloads wait for the person, and it still
+ * cannot, so nothing is kept for them. Not a fault of the source or a page: the download ends without a try.
+ */
+class DownloadsNotHeldException(cause: Throwable) : IllegalStateException("The downloads of the signed-out source could not be held.", cause)

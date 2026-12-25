@@ -120,8 +120,11 @@ interface DownloadRequestsReader {
 
     fun requestFor(chapterId: ChapterId): DownloadRequest?
 
-    /** The first queued request of an edition in the library, in queue order, that may be tried at [now]. */
-    fun next(now: Instant): DownloadRequest?
+    /**
+     * The first queued request of an edition in the library, in queue order, that may be tried at [now], of a source
+     * other than those [skipping] names.
+     */
+    fun next(now: Instant, skipping: Set<SourceInstanceId> = emptySet()): DownloadRequest?
 }
 
 /**
@@ -183,6 +186,19 @@ interface DownloadRequestsWriter : DownloadRequestsReader {
      * [DownloadWait.AccountChanged] stay as they are.
      */
     fun pauseFor(editionId: EditionId): Int
+
+    /**
+     * Makes every request of [source] that would continue a partial copy with a kept page wait on
+     * [DownloadWait.AccountChanged], whatever its state, and returns how many. Call it before the source gets another
+     * account, so carrying on as that one needs the person's own [resume]. A failed request loses its reason.
+     */
+    fun awaitAccount(source: SourceInstanceId): Int
+
+    /**
+     * Queues again every waiting request of an edition in the library but those waiting on [DownloadWait.AccountChanged],
+     * after something changed that may end their wait, and returns how many.
+     */
+    fun resumeWaiting(): Int
 }
 
 /** The chapter or revision a download names is not in the library as the caller expected. */
