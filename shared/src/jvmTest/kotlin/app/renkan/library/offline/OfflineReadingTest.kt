@@ -362,6 +362,52 @@ class OfflineReadingTest {
     }
 
     @Test
+    fun downloadAgainSaysWhatCameOfItOnlyInTheVisitThatAskedAndTheNextChapterCanAskForItsOwn() = offlineTest {
+        val (_, chapters) = chapters()
+        val (first, second) = chapters
+        for (chapter in chapters) {
+            assertEquals(ChapterDownloadResult.Complete, download(chapter))
+            val file = file(chapter, 1)
+            file.writeBytes(file.readBytes().also { it[it.size / 2] = (it[it.size / 2] + 1).toByte() })
+        }
+        val held = file(first, 0)
+        val reading = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        try {
+            val reader = open(first)
+            reader.drawn()
+            reader.scrollBy(600f)
+            assertContains(assertNotNull(reader.failed().problem).actions, ReaderAction.DownloadAgain)
+            // The repair reads the first page back after the reader did.
+            files.opening = { path -> if (path == held && reading.complete(Unit)) release.await() }
+            library.downloadAgain(first)
+            reading.await()
+            assertEquals(DownloadAgainState(first, pending = true), library.state.value.downloadAgain)
+
+            // The person goes on to the next chapter while the first one's pages are still read back.
+            val forward = library.state.value.adjacentChapter(first, forward = true)?.id == second
+            library.openAdjacentChapter(first, forward)
+            withTimeout(20_000) { library.reader.filterNotNull().first { it.chapterId == second } }
+            assertNull(library.state.value.downloadAgain, "The next chapter showed what the first one asked for.")
+
+            library.downloadAgain(second)
+            assertEquals(DownloadAgainState(second, pending = true), library.state.value.downloadAgain, "The next chapter's Download again did nothing.")
+        } finally {
+            release.countDown()
+        }
+        val ended = state { it.downloadAgain?.pending == false }.downloadAgain!!
+        assertEquals(second, ended.chapterId)
+        assertEquals(listOf(0, 2), kept(first))
+        assertEquals(listOf(0), kept(second))
+        assertEquals(second, state { it.downloadAgain != null }.downloadAgain!!.chapterId, "The first chapter's outcome replaced the second's.")
+
+        val back = library.state.value.adjacentChapter(second, forward = true)?.id == first
+        library.openAdjacentChapter(second, back)
+        withTimeout(20_000) { library.reader.filterNotNull().first { it.chapterId == first } }
+        assertNull(library.state.value.downloadAgain, "Going back showed what an earlier visit asked for.")
+    }
+
+    @Test
     fun downloadAgainOfAnEditionOutsideTheLibraryDropsNothingAndSaysItIsNotInTheLibrary() = offlineTest {
         val (edition, chapters) = chapters()
         val chapter = chapters.first()

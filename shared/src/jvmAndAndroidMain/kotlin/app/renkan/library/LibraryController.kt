@@ -986,6 +986,7 @@ class LibraryController internal constructor(
             startClosing(leaving)
             attach(chapter, reading, carried)
         }
+        forgetDownloadAgain()
         publishSession()
     }
 
@@ -1000,6 +1001,7 @@ class LibraryController internal constructor(
             startClosing(leaving)
             attach(chapter, reading, CarriedLayout(leaving.readingLayout, atEnd = false), replacing = revision)
         }
+        forgetDownloadAgain()
         publishSession()
     }
 
@@ -1009,7 +1011,7 @@ class LibraryController internal constructor(
     override fun downloadAgain(chapterId: ChapterId) {
         val downloads = downloads ?: return
         val asking = DownloadAgainState(chapterId, pending = true)
-        // One is asked for at a time, so a second tap while it runs does nothing.
+        // One is asked for at a time in a visit, so a second tap while it runs does nothing.
         while (true) {
             val before = mutableState.value
             if (before.downloadAgain?.pending == true) return
@@ -1089,9 +1091,16 @@ class LibraryController internal constructor(
             attached = null
             startClosing(session)
         }
-        // What came of Download again was for the chapter that closed; one still being asked for says it once it ends.
-        mutableState.update { if (it.downloadAgain?.pending == false) it.copy(downloadAgain = null) else it }
+        forgetDownloadAgain()
         publishSession()
+    }
+
+    /**
+     * Forgets Download again once the reader that asked for it is left, however it is left. One still being asked for
+     * goes on, and says nothing more, so the next visit shows nothing of it and can ask for its own.
+     */
+    private fun forgetDownloadAgain() {
+        mutableState.update { if (it.downloadAgain != null) it.copy(downloadAgain = null) else it }
     }
 
     /** Closes [session] after the chapter closing before it, as the latest [closing]. Called under [sessions]. */
