@@ -39,10 +39,10 @@ class RefreshJobs(
     /** How many times the job started in this process. */
     val starts: StateFlow<Int> = mutableStarts.asStateFlow()
 
-    private val mutableLastEnd = MutableStateFlow<Result<Boolean>?>(null)
+    private val mutableLastEnd = MutableStateFlow<RefreshJobEnd?>(null)
 
-    /** How the latest start ended: whether it asked to run again, or what it failed with. Null while none ended. */
-    val lastEnd: StateFlow<Result<Boolean>?> = mutableLastEnd.asStateFlow()
+    /** How the latest start ended. Null while none ended. */
+    val lastEnd: StateFlow<RefreshJobEnd?> = mutableLastEnd.asStateFlow()
 
     private val mutableLastSync = MutableStateFlow<RefreshJobSync?>(null)
 
@@ -66,9 +66,12 @@ class RefreshJobs(
                 sync()
             }
         }
-        mutableLastEnd.value = end
+        mutableLastEnd.value = refreshJobEnd(end)
         return end.getOrDefault(false)
     }
+
+    /** What the job did in this process, in words that name nothing of the library or a source. */
+    fun describe(): String = refreshJobReport(starts.value, lastEnd.value, lastSync.value)
 
     /** Schedules or cancels the periodic job as the settings say now, and returns what it did. */
     suspend fun sync(): RefreshJobSync {
@@ -98,6 +101,20 @@ class RefreshJobs(
         }
     }
 }
+
+/** How one start of the job ended. */
+enum class RefreshJobEnd { RunAgain, Done, RunFailed }
+
+/** How a start that returned [end] ended, which keeps nothing of a failure but that it failed. */
+fun refreshJobEnd(end: Result<Boolean>): RefreshJobEnd = when (end.getOrNull()) {
+    true -> RefreshJobEnd.RunAgain
+    false -> RefreshJobEnd.Done
+    null -> RefreshJobEnd.RunFailed
+}
+
+/** What the job did in this process: how often it started, and how its latest start and sync ended. */
+fun refreshJobReport(starts: Int, lastEnd: RefreshJobEnd?, lastSync: RefreshJobSync?): String =
+    "job starts: $starts; last end: ${lastEnd ?: "none"}; last sync: ${lastSync ?: "none"}"
 
 /**
  * Runs a scheduled refresh when Android starts the periodic job. Android may start it in a process made for it,

@@ -89,7 +89,10 @@ class RefreshJobDeviceTest {
 
         private suspend fun <T> record(call: String, block: suspend () -> T): T {
             calls += call
-            return runCatching { block() }.also { calls += "$call -> ${it.getOrNull() ?: it.exceptionOrNull()?.let { e -> e::class.java.name }}" }.getOrThrow()
+            // An answer names only IDs and fixed words. A failure is told by its class alone, since its message may quote a source.
+            return runCatching { block() }
+                .also { calls += "$call -> ${it.exceptionOrNull()?.let { failure -> "failed: ${failure::class.java.simpleName}" } ?: it.getOrNull()}" }
+                .getOrThrow()
         }
     }
 
@@ -171,9 +174,9 @@ class RefreshJobDeviceTest {
             suspend fun state(): String {
                 val (finished, unfinished) = db.read { it.refresh.latestFinishedRun() to it.refresh.unfinishedRun() }
                 val reasons = if (Build.VERSION.SDK_INT >= 36) scheduler.getPendingJobReasons(ONCE).joinToString() else "unknown before API 36"
-                return "Job starts: ${jobs.starts.value}; last end: ${jobs.lastEnd.value}; last sync: ${jobs.lastSync.value}; runner: ${runner.calls}; " +
-                    "latest finished run: $finished; unfinished run: $unfinished; pending: ${scheduler.getPendingJob(ONCE)}; " +
-                    "pending reasons: $reasons; notices: ${notices.posted.size}"
+                return "${jobs.describe()}; runner: ${runner.calls}; " +
+                    "latest finished run: $finished; unfinished run: $unfinished; " +
+                    "pending: ${scheduler.getPendingJob(ONCE)}; pending reasons: $reasons; notices: ${notices.posted.size}"
             }
 
             // The job tells of its end only through the library and the scheduler, so this asks them until a deadline.
