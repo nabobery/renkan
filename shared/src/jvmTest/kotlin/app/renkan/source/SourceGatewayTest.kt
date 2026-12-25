@@ -517,13 +517,13 @@ class SourceGatewayTest {
         assertEquals("another", runner.started.last().start.access.secret)
         // What it shows is still held to the pages stored before.
         server.pages = { listed(it).take(1) }
-        gateway.changeSecret(source, "a third")
+        gateway.changeSecret(source, "a-third")
         assertFailsWith<ChapterChangedException> { first.bytes(chapter, 2) }
         assertNull(revision(chapter)!!.pages[2].contentSha256)
 
         // Another permission still needs another opening, also when the key changed as well.
         turnOffAndOn(source)
-        gateway.changeSecret(source, "a fourth")
+        gateway.changeSecret(source, "a-fourth")
         server.pages = listed
         assertProblem(SourceProblem.Unavailable) { first.bytes(chapter, 2) }
         assertContentEquals(images[2], gateway.open(chapter).bytes(chapter, 2))

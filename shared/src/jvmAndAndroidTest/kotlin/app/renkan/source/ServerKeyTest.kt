@@ -27,5 +27,19 @@ class ServerKeyTest {
     }
 
     @Test
+    fun aKeyThatCouldNotBeEnteredOrAnAccountNoKeyHasIsUnreadable() {
+        val token = AccountToken.random().value
+        for (
+            text in listOf(
+                "renkan key 2", "key\r", "ke\u0000y", "a key", "key\u007f", "kéy",
+                "renkan key 2\n$token\nkey\r", "renkan key 2\n$token\nke y", "renkan key 2\n$token\nke\u0000y", "renkan key 2\n$token\nkey\nmore",
+                "renkan key 2\r\n$token\nkey", "renkan key 2\n$token\r\nkey", "renkan key 2\nunknown\nkey", "renkan key 2\nnone\nkey",
+            )
+        ) {
+            assertNull(ServerKey.decode(text), text)
+        }
+    }
+
+    @Test
     fun textOfAKeyNamesNoKey() = assertFalse("key-1" in ServerKey("key-1", AccountToken.Legacy).toString())
 }

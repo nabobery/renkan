@@ -14,12 +14,17 @@ internal data class ServerKey(val key: String, val token: AccountToken) {
     companion object {
         private const val FORMAT = "renkan key 2"
 
-        /** Reads what [encode] wrote, or a key kept alone as [AccountToken.Legacy]. Returns null for any other text. */
+        /**
+         * Reads what [encode] wrote, or a key kept alone as [AccountToken.Legacy]. Returns null for any other text, and for a
+         * key the person could not have entered, which is one of the characters `!` to `~`, or an account no key has.
+         */
         fun decode(secret: String): ServerKey? {
-            if ('\n' !in secret) return secret.takeIf { it.isNotEmpty() }?.let { ServerKey(it, AccountToken.Legacy) }
+            if ('\n' !in secret) return secret.takeIf(::isKey)?.let { ServerKey(it, AccountToken.Legacy) }
             val (format, token, key) = secret.split('\n', limit = 3).takeIf { it.size == 3 } ?: return null
-            if (format != FORMAT || key.isEmpty() || '\n' in key) return null
-            return AccountToken.parseOrNull(token)?.let { ServerKey(key, it) }
+            if (format != FORMAT || !isKey(key)) return null
+            return AccountToken.parseOrNull(token)?.takeIf { it != AccountToken.Unknown && it != AccountToken.None }?.let { ServerKey(key, it) }
         }
+
+        private fun isKey(text: String) = text.isNotEmpty() && text.all { it in '!'..'~' }
     }
 }

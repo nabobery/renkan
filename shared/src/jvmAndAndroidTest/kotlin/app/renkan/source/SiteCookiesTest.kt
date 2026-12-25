@@ -68,6 +68,16 @@ class SiteCookiesTest {
     }
 
     @Test
+    fun cookiesNeverCarryAnAccountTheyCannotHave() {
+        val token = AccountToken.random()
+        val stored = cookies.encode(token)
+        for (text in listOf(stored.replace(token.value, "unknown"), stored.replace(token.value, "none"), "site cookies 2\nunknown\nend", "site cookies 2", "site cookies 2\n", "site cookies 2\r\n${token.value}\nend")) {
+            assertNull(SiteCookies.decodeStored(text), text)
+        }
+        assertEquals(SiteCookies.Stored(SiteCookies.None, AccountToken.None), SiteCookies.decodeStored("site cookies 2\nnone\nend"))
+    }
+
+    @Test
     fun nothingTooLargeOrMalformedIsKept() {
         assertTrue(SiteCookies.signedIn(mapOf(site to null)).isEmpty)
         assertTrue(SiteCookies.signedIn(mapOf(site to "a=1\r\nX-Other: 2")).isEmpty)

@@ -81,16 +81,19 @@ class SiteCookies private constructor(private val bySite: Map<SiteOrigin, Map<St
         fun decode(text: String): SiteCookies? = decodeStored(text)?.cookies
 
         /**
-         * Reads what [encode] wrote, or what was kept before accounts had tokens, which is [AccountToken.Legacy]. Returns
-         * null for any other text.
+         * Reads what [encode] wrote: the line `site cookies 2`, the account's token alone on the next line, a line of site,
+         * name and value apart by tabs for each cookie, and `end`. What was kept before accounts had tokens has the line
+         * `site cookies 1` and no token, and is [AccountToken.Legacy]. Returns null for any other text, and for cookies of
+         * an account no sign-in has: [AccountToken.Unknown], or [AccountToken.None] while there are cookies.
          */
         fun decodeStored(text: String): Stored? {
             val first = text.substringBefore('\n')
             if (first == WITHOUT_TOKEN) return decodeWithoutToken(text)?.let { Stored(it, AccountToken.Legacy) }
             if (first != FORMAT) return null
             val rest = text.substringAfter('\n', missingDelimiterValue = "")
-            val token = AccountToken.parseOrNull(rest.substringBefore('\n')) ?: return null
-            return decodeWithoutToken(WITHOUT_TOKEN + "\n" + rest.substringAfter('\n', missingDelimiterValue = ""))?.let { Stored(it, token) }
+            val token = AccountToken.parseOrNull(rest.substringBefore('\n'))?.takeIf { it != AccountToken.Unknown } ?: return null
+            val cookies = decodeWithoutToken(WITHOUT_TOKEN + "\n" + rest.substringAfter('\n', missingDelimiterValue = "")) ?: return null
+            return if (token == AccountToken.None && !cookies.isEmpty) null else Stored(cookies, token)
         }
 
         private fun decodeWithoutToken(text: String): SiteCookies? {
