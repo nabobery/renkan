@@ -4,9 +4,6 @@
     <!-- Fetches the catalogs and packages of extension repositories the person adds. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- Tells whether the network is metered, so downloads can wait for an unmetered one. -->
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-
     <!-- Tells of new chapters a scheduled refresh found. Renkan never asks for it from the background. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
 
