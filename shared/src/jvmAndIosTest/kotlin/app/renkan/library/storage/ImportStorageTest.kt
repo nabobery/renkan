@@ -309,6 +309,30 @@ class ImportStorageTest {
     }
 
     @Test
+    fun refreshRunsAndSettingsDoNotCountAsContentAndStay() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val finished = db.write {
+                it.settings[DeviceSetting.RefreshSchedule] = RefreshInterval.Weekly
+                it.settings[DeviceSetting.RefreshUnmeteredOnly] = false
+                it.settings[DeviceSetting.RefreshBatteryNotLow] = false
+                val run = it.refresh.beginRun(RefreshTrigger.Scheduled, ImportFixture.at).id
+                it.refresh.finishRun(run, ImportFixture.at)
+                run
+            }
+            val unfinished = db.write { it.refresh.beginRun(RefreshTrigger.Manual, ImportFixture.at) }
+            assertTrue(db.read { it.imports.isFresh() })
+
+            db.restoreFresh()
+
+            assertEquals(RefreshInterval.Weekly, db.read { it.settings[DeviceSetting.RefreshSchedule] })
+            assertEquals(false, db.read { it.settings[DeviceSetting.RefreshUnmeteredOnly] })
+            assertEquals(false, db.read { it.settings[DeviceSetting.RefreshBatteryNotLow] })
+            assertEquals(finished, db.read { it.refresh.latestFinishedRun() }?.id)
+            assertEquals(unfinished, db.read { it.refresh.unfinishedRun() })
+        }
+    }
+
+    @Test
     fun anImportWithNothingToStoreLeavesNoTrace() = libraryTest { path ->
         val counts = mapOf(ImportRecord.Tracker to mapOf(ImportOutcome.Unsupported to 3))
         withLibrary(path) { db ->

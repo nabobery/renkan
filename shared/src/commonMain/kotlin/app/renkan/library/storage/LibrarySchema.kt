@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 20
+    const val VERSION = 21
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -877,6 +877,38 @@ internal object LibrarySchema {
                 only_unmetered INTEGER NOT NULL CHECK (only_unmetered IN (0, 1))
             ) STRICT
             """,
+        ),
+        // Refreshing the library, on this device only. A run is finished or not, and is notified only once
+        // finished. Each title gets one result per run in a fixed set of words. Finishing a run deletes the
+        // runs before it, so the latest finished run and the unfinished one stay. See ADR 0035.
+        listOf(
+            """
+            CREATE TABLE refresh_run (
+                id INTEGER NOT NULL PRIMARY KEY CHECK (id >= 1),
+                trigger TEXT NOT NULL CHECK (trigger IN ('scheduled', 'manual')),
+                started_at INTEGER NOT NULL,
+                finished_at INTEGER CHECK (finished_at >= started_at),
+                notified INTEGER NOT NULL DEFAULT 0 CHECK (notified IN (0, 1)),
+                CHECK (notified = 0 OR finished_at IS NOT NULL)
+            ) STRICT
+            """,
+            // An unfinished run is never notified, so this admits one unfinished run at a time.
+            "CREATE UNIQUE INDEX refresh_run_unfinished ON refresh_run (notified) WHERE finished_at IS NULL",
+            """
+            CREATE TABLE refresh_result (
+                run_id INTEGER NOT NULL REFERENCES refresh_run (id),
+                edition_id TEXT NOT NULL REFERENCES edition (id),
+                outcome TEXT NOT NULL CHECK (outcome IN ('refreshed', 'sign_in_needed', 'site_not_approved', 'source_unavailable',
+                    'source_turned_off', 'runtime_unsupported', 'source_failed', 'listing_refused', 'skipped')),
+                new_chapters INTEGER NOT NULL CHECK (new_chapters >= 0),
+                CHECK (outcome = 'refreshed' OR new_chapters = 0),
+                PRIMARY KEY (run_id, edition_id)
+            ) STRICT
+            """,
+            "CREATE INDEX refresh_result_edition ON refresh_result (edition_id)",
+            "CREATE TABLE refresh_exclusion (edition_id TEXT NOT NULL PRIMARY KEY REFERENCES edition (id)) STRICT",
+            "CREATE TABLE refresh_hidden_category (category_id TEXT NOT NULL PRIMARY KEY REFERENCES category (id)) STRICT",
+            "ALTER TABLE download_rule ADD COLUMN new_chapters TEXT NOT NULL DEFAULT 'off' CHECK (new_chapters IN ('off', 'queue'))",
         ),
     )
 

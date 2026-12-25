@@ -43,6 +43,9 @@ interface LibraryReader {
     /** Settings of this device and its titles, never backed up. */
     val settings: DeviceSettingsReader
 
+    /** Refresh runs and what the person chose to refresh on this device, never backed up. */
+    val refresh: RefreshReader
+
     val display: LibraryDisplay
 
     /** All series in the order they were added. */
@@ -110,6 +113,8 @@ interface LibraryWriter : LibraryReader {
     override val downloads: DownloadRequestsWriter
 
     override val settings: DeviceSettingsWriter
+
+    override val refresh: RefreshWriter
 
     /**
      * Adds an edition or updates one imported before. Existing chapters are found only through
@@ -240,7 +245,7 @@ interface LibraryWriter : LibraryReader {
 
     fun setCategoryHidden(categoryId: CategoryId, hidden: Boolean)
 
-    /** Deletes the category and its memberships. Its editions stay in the library. */
+    /** Deletes the category, its memberships and whether refresh includes it. Its editions stay in the library. */
     fun deleteCategory(categoryId: CategoryId)
 
     /** @throws LibraryStaleStateException when the edition or the category does not exist. */
