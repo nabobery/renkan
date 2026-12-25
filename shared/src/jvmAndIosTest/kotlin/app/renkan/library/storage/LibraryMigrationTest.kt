@@ -1311,8 +1311,8 @@ class LibraryMigrationTest {
             assertEquals(0, db.long("SELECT count(*) FROM offline_page"))
             db.execSQL("PRAGMA foreign_keys = ON")
             db.execSQL(
-                "INSERT INTO offline_copy (id, chapter_id, manifest_revision_id, state, kept, created_at) " +
-                    "VALUES ('0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0', '$chapter', '$revisionId', 'partial', 0, 1)",
+                "INSERT INTO offline_copy (id, chapter_id, manifest_revision_id, state, kept, created_at, account_token) " +
+                    "VALUES ('0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0', '$chapter', '$revisionId', 'partial', 0, 1, 'unknown')",
             )
             db.execSQL(
                 "INSERT INTO offline_page SELECT '0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0', manifest_revision_id, id, 1, 1 FROM page " +
