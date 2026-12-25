@@ -45,11 +45,14 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 /**
@@ -117,9 +120,10 @@ class DownloadDeviceTest {
     fun aChapterDownloadsThroughTheBrokerIntoFilesAndRows() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val db = LibraryDatabase.open(File(root, "library.db").path)
+        val sessions = isolatedSessions(context, scope, allowLoopbackHttp = true)
         try {
             val code = ActiveCode(PackageCode(File(context.packageCodePath).toPath(), listOf(FixtureSource::class.java.name)), usesRuntime = false)
-            val gateway = SourceGateway({ db }, isolatedSessions(context, scope, allowLoopbackHttp = true), { ActivePackages { _, _ -> code } }, secrets)
+            val gateway = SourceGateway({ db }, sessions, { ActivePackages { _, _ -> code } }, secrets)
             val source = db.addSource()
             val edition = gateway.add(gateway.chapters(source, ListedTitle("/said", "Fixture title")), allowSameTitle = false).editionId
             val chapter = db.read { reader -> reader.remote.remoteChapters(edition).single { it.key == "/1" }.chapterId }
@@ -127,9 +131,13 @@ class DownloadDeviceTest {
             OfflineStore.open(folder, db).use { store ->
                 val queue = DownloadQueue(db, gateway, ChapterDownloader(gateway, store, db), store, MutableStateFlow(true))
                 db.write { it.downloads.enqueue(listOf(chapter), DownloadOrigin.Person, NOW) }
-                queue.start(scope)
-
-                withTimeout(120.seconds) { while (db.read { it.downloads.requestFor(chapter) } != null) delay(50) }
+                val running = queue.start(scope)
+                try {
+                    withTimeout(120.seconds) { while (db.read { it.downloads.requestFor(chapter) } != null) delay(50) }
+                } finally {
+                    // The queue lets go of the store before it closes.
+                    running.cancelAndJoin()
+                }
 
                 val revision = db.read { it.manifestRevisions(chapter).single() }
                 val copy = assertNotNull(db.read { it.offline.copyOf(chapter, revision.id) })
@@ -145,8 +153,13 @@ class DownloadDeviceTest {
                 assertEquals(null, queue.state.value.stopped)
             }
         } finally {
-            scope.cancel()
-            db.close()
+            try {
+                // Unbinds the isolated process now, rather than leaving it to an idle wait that the scope would cancel.
+                withContext(NonCancellable) { sessions.end { true } }
+            } finally {
+                scope.cancel()
+                db.close()
+            }
         }
     }
 

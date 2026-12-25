@@ -2,6 +2,7 @@ package app.renkan.library.storage
 
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
@@ -87,6 +88,37 @@ class DownloadAccountStorageTest {
     }
 
     @Test
+    fun resumingAnotherWaitThanTheOneTheRequestHasNowLeavesItWaitingForTheNewAccount() = libraryTest { path ->
+        val (one) = sources(path)
+        withLibrary(path) { db ->
+            val chapter = one.chapters[0]
+            db.write { it.downloads.enqueue(listOf(chapter), DownloadOrigin.Person, at) }
+            db.copy(chapter)
+            db.change(chapter) { finish(it, DownloadState.Queued, DownloadOutcome.Wait(DownloadWait.SignInNeeded)) }
+            assertEquals(1, db.write { it.downloads.awaitAccount(one.id) })
+
+            assertFalse(db.change(chapter) { resume(it, DownloadStatus.Waiting(DownloadWait.SignInNeeded)) }, "the person saw the wait before")
+            assertEquals(DownloadStatus.Waiting(DownloadWait.AccountChanged), db.status(chapter))
+            assertTrue(db.change(chapter) { resume(it, DownloadStatus.Waiting(DownloadWait.AccountChanged)) })
+            assertEquals(DownloadStatus.Queued(), db.status(chapter))
+        }
+    }
+
+    @Test
+    fun theNextRequestSkipsOneWhoseCopyIsBeingDeleted() = libraryTest { path ->
+        val (one) = sources(path)
+        withLibrary(path) { db ->
+            val (deleting, other) = one.chapters
+            db.write { it.downloads.enqueue(listOf(deleting, other), DownloadOrigin.Person, at) }
+            db.copy(deleting)
+            db.write { writer -> assertTrue(writer.offline.markReleasing(writer.offline.copyOf(deleting, writer.manifestRevisions(deleting).last().id)!!.id)) }
+
+            assertEquals(other, db.read { it.downloads.next(at) }?.chapterId)
+            assertEquals(DownloadStatus.Queued(), db.status(deleting))
+        }
+    }
+
+    @Test
     fun aRemovedEditionsHeldRequestStaysHeldAndCanBeConfirmedOnceRestored() = libraryTest { path ->
         val (one) = sources(path)
         withLibrary(path) { db ->
@@ -98,10 +130,10 @@ class DownloadAccountStorageTest {
 
             assertEquals(1, db.write { it.downloads.awaitAccount(one.id) })
             assertEquals(DownloadStatus.Waiting(DownloadWait.AccountChanged), db.status(chapter))
-            assertEquals(false, db.change(chapter) { resume(it, DownloadState.Waiting) })
+            assertEquals(false, db.change(chapter) { resume(it, DownloadStatus.Waiting(DownloadWait.AccountChanged)) })
 
             db.write { it.restoreEdition(one.edition) }
-            assertTrue(db.change(chapter) { resume(it, DownloadState.Waiting) })
+            assertTrue(db.change(chapter) { resume(it, DownloadStatus.Waiting(DownloadWait.AccountChanged)) })
             assertEquals(chapter, db.read { it.downloads.next(at) }?.chapterId)
         }
     }

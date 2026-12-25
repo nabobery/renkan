@@ -122,7 +122,7 @@ interface DownloadRequestsReader {
 
     /**
      * The first queued request of an edition in the library, in queue order, that may be tried at [now], of a source
-     * other than those [skipping] names.
+     * other than those [skipping] names. A request whose chapter has a copy being deleted waits until it is gone.
      */
     fun next(now: Instant, skipping: Set<SourceInstanceId> = emptySet()): DownloadRequest?
 }
@@ -163,8 +163,11 @@ interface DownloadRequestsWriter : DownloadRequestsReader {
     /** Pauses a queued or waiting request for the person. A request waiting on [DownloadWait.AccountChanged] stays as it is. */
     fun pause(id: DownloadRequestId, expected: DownloadState): Boolean
 
-    /** Queues a paused or waiting request of an edition in the library again. Its attempts still count. */
-    fun resume(id: DownloadRequestId, expected: DownloadState): Boolean
+    /**
+     * Queues a paused or waiting request of an edition in the library again, while it is still [expected], its reason
+     * included. Its attempts still count.
+     */
+    fun resume(id: DownloadRequestId, expected: DownloadStatus): Boolean
 
     /** Queues a failed request of an edition in the library again with no attempts spent. Does nothing unless [expected] is [DownloadState.Failed]. */
     fun retry(id: DownloadRequestId, expected: DownloadState): Boolean

@@ -2,6 +2,7 @@ package app.renkan.library.offline
 
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DownloadFailure
+import app.renkan.library.storage.DownloadPause
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
@@ -11,6 +12,7 @@ import app.renkan.library.storage.withLibrary
 import app.renkan.source.DownloadOpening
 import app.renkan.source.DownloadSource
 import app.renkan.source.StreamingFakeSources
+import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFails
@@ -65,7 +67,7 @@ class DownloadAccountTest {
                 assertEquals(emptyList(), requested, "a restart asks nothing")
                 assertEquals(held, status(chapter))
 
-                assertTrue(queue.resume(request(chapter)!!.id, DownloadState.Waiting))
+                assertTrue(queue.resume(request(chapter)!!.id, held))
 
                 untilDownloaded(chapter)
                 assertEquals(listOf("/b/1" to 1, "/b/1" to 2), requested)
@@ -85,12 +87,12 @@ class DownloadAccountTest {
         gateway.changeSecret(source, "another")
 
         assertEquals(held, status(chapter))
-        assertFalse(queue.resume(request.id, DownloadState.Paused), "resuming the pause the person saw is not a confirmation")
+        assertFalse(queue.resume(request.id, DownloadStatus.Paused(DownloadPause.ByPerson)), "resuming the pause the person saw is not a confirmation")
         assertEquals(0, db.write { it.downloads.resumeAll() })
         delay(QueueFixture.QUIET)
         assertEquals(listOf("/b/1" to 0, "/b/1" to 1), requested)
 
-        assertTrue(queue.resume(request.id, DownloadState.Waiting))
+        assertTrue(queue.resume(request.id, held))
         untilDownloaded(chapter)
     }
 
@@ -183,6 +185,24 @@ class DownloadAccountTest {
     }
 
     @Test
+    fun anAccountChangeBeforeTheFirstPageIsKeptLeavesTheRequestToTheNewAccount() = queueTest {
+        val source = source()
+        val (chapter) = chapters(source)
+        val body = stalled(0)
+        val stalling = AtomicBoolean(true)
+        val before = respond
+        respond = { key, index -> if (index == 0 && stalling.getAndSet(false)) body.image(QueueFixture.IMAGES[0].size.toLong()) else before(key, index) }
+        enqueue(chapter)
+        start()
+        withTimeout(10.seconds) { body.stalled.await() }
+
+        gateway.changeSecret(source, "another")
+
+        untilDownloaded(chapter)
+        assertEquals(listOf(0, 1, 2), kept(chapter))
+    }
+
+    @Test
     fun aHeldRequestWhosePagesChangedFailsAsChangedOnceConfirmedAndThenTakesTheNewPages() = queueTest {
         val source = source()
         val (chapter) = chapters(source)
@@ -197,7 +217,7 @@ class DownloadAccountTest {
         assertEquals(held, status(chapter), "the mark replaces the failed request's reason")
         val id = request(chapter)!!.id
 
-        assertTrue(queue.resume(id, DownloadState.Waiting))
+        assertTrue(queue.resume(id, held))
         untilStatus(chapter, DownloadStatus.Failed(DownloadFailure.PagesChanged))
         assertTrue(db.write { it.downloads.usePages(id, DownloadState.Failed, new) })
         assertTrue(db.write { it.downloads.retry(id, DownloadState.Failed) })

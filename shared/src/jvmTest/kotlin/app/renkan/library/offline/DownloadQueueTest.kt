@@ -3,6 +3,7 @@ package app.renkan.library.offline
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DownloadFailure
 import app.renkan.library.storage.DownloadOrigin
+import app.renkan.library.storage.DownloadOutcome
 import app.renkan.library.storage.DownloadPause
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
@@ -12,6 +13,9 @@ import app.renkan.library.storage.rawExecute
 import app.renkan.source.SourceFailure
 import app.renkan.source.SourceProblem
 import app.renkan.source.StreamingFakeSources
+import java.io.IOException
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -19,6 +23,7 @@ import kotlin.test.assertNotEquals
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.milliseconds
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CompletableDeferred
@@ -74,6 +79,72 @@ class DownloadQueueTest {
         assertEquals(listOf(1.minutes, 5.minutes, 30.minutes), queueWaits)
         assertEquals(4, request(one)?.attempts)
         assertEquals(listOf(0), kept(one))
+    }
+
+    @Test
+    fun aRetryWhoseTimeComesBetweenTwoLooksAtTheClockIsStillTried() = queueTest {
+        val (one) = chapters(source())
+        enqueue(one)
+        val due = now + 1.minutes
+        db.write { writer -> writer.downloads.finish(writer.downloads.requestFor(one)!!.id, DownloadState.Queued, DownloadOutcome.RetryAt(due)) }
+        // The first look is just before the request is due, every later one at its time.
+        val looks = AtomicInteger()
+        clock = { if (looks.getAndIncrement() == 0) due - 1.milliseconds else due }
+        start()
+
+        untilDownloaded(one)
+    }
+
+    @Test
+    fun aSourceChangeJustBeforeAPickStillLetsItsWaitingRequestGo() = queueTest {
+        val source = source()
+        val (one) = chapters(source)
+        listed = { throw SourceFailure(SourceProblem.Unavailable) }
+        enqueue(one)
+        start()
+        untilStatus(one, DownloadStatus.Waiting(DownloadWait.SourceUnavailable))
+
+        listed = {}
+        val changing = AtomicBoolean(true)
+        queue.beforePick = { if (changing.getAndSet(false)) queue.sourcesHaveChanged() }
+        queue.wake()
+
+        untilDownloaded(one)
+    }
+
+    @Test
+    fun aRequestWhoseCopyIsStillBeingDeletedLetsTheNextOnesGo() = queueTest {
+        val (one, two) = chapters(source())
+        gateway.open(one).close()
+        val copy = db.write { it.offline.begin(one, it.manifestRevisions(one).last().id, now) }
+        releasingMarked = { throw IOException("interrupted") }
+        assertFailsWith<IOException> { store.release(copy.id) }
+        releasingMarked = {}
+        enqueue(one, two)
+        start()
+
+        untilDownloaded(two)
+        val picked = queue.picks.get()
+        delay(QueueFixture.QUIET)
+        assertTrue(queue.picks.get() - picked <= 1, "the queue does not spin")
+        assertEquals(DownloadStatus.Queued(), status(one))
+        assertEquals(emptyList(), kept(one))
+    }
+
+    @Test
+    fun beingShownChecksAFullDeviceAgainAlsoWhenTheQueueSawNoChangeOfVisibility() = queueTest {
+        val (one) = chapters(source())
+        files.free = QueueFixture.HEADROOM
+        enqueue(one)
+        start()
+        withTimeout(10.seconds) { queue.state.first { it.stopped == DownloadQueueStop.StorageFull } }
+
+        files.free = 1_000_000
+        // Hidden and shown again so fast that the queue's view of visibility never changed.
+        queue.shown()
+
+        untilDownloaded(one)
+        assertNull(queue.state.value.stopped)
     }
 
     @Test

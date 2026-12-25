@@ -24,6 +24,7 @@ internal open class SqlDownloadsReader(
     override fun next(now: Instant, skipping: Set<SourceInstanceId>): DownloadRequest? = list(
         """
         $REQUEST_COLUMNS WHERE state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?) AND $LIVE
+            AND NOT EXISTS (SELECT 1 FROM offline_copy o WHERE o.chapter_id = download_request.chapter_id AND o.state = 'releasing')
             AND chapter_id NOT IN (
                 SELECT c.chapter_id FROM remote_chapter c JOIN remote_edition r ON r.edition_id = c.edition_id
                 WHERE r.source_instance_id IN (${skipping.joinToString { "?" }})
@@ -160,10 +161,15 @@ internal class SqlDownloadsWriter(
         ) == 1
     }
 
-    override fun resume(id: DownloadRequestId, expected: DownloadState): Boolean = guard.run {
+    override fun resume(id: DownloadRequestId, expected: DownloadStatus): Boolean = guard.run {
+        val reason = when (expected) {
+            is DownloadStatus.Waiting -> expected.reason.code
+            is DownloadStatus.Paused -> expected.reason.code
+            is DownloadStatus.Queued, is DownloadStatus.Failed -> return@run false
+        }
         execute(
-            "UPDATE download_request SET state = 'queued', reason = NULL, next_attempt_at = NULL WHERE id = ? AND state = ? AND state IN ('paused', 'waiting') AND $LIVE",
-            id.value, expected.code,
+            "UPDATE download_request SET state = 'queued', reason = NULL, next_attempt_at = NULL WHERE id = ? AND state = ? AND reason = ? AND $LIVE",
+            id.value, expected.state.code, reason,
         ) == 1
     }
 

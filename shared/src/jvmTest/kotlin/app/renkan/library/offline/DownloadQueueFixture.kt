@@ -9,6 +9,7 @@ import app.renkan.library.storage.DownloadRequest
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.OfflineCopyId
 import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceConfiguration
 import app.renkan.library.storage.SourceInstanceId
@@ -46,12 +47,14 @@ import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
 /**
@@ -101,6 +104,12 @@ internal class QueueFixture(val db: LibraryDatabase, val path: String, val root:
 
     @Volatile var now: Instant = Instant.fromEpochSeconds(1_000)
 
+    /** What the queue reads as the time. By default [now]. */
+    @Volatile var clock: () -> Instant = { now }
+
+    /** Runs once a copy's deletion committed its mark, before its files go. */
+    @Volatile var releasingMarked: suspend () -> Unit = {}
+
     /** What the queue waited for, in order. */
     val queueWaits = CopyOnWriteArrayList<Duration>()
 
@@ -118,7 +127,7 @@ internal class QueueFixture(val db: LibraryDatabase, val path: String, val root:
         }
         DownloadQueue(
             db, gateway, ChapterDownloader(source, store, db, wait = { pageWaits += it }, clock = { now }), store, visible,
-            now = { now },
+            now = { clock() },
             wait = { queueWaits += it; queueWait(it) },
         )
     }
@@ -215,8 +224,19 @@ internal suspend fun <T> queueFixture(db: LibraryDatabase, path: String, body: s
     val root = Path.of(path).resolveSibling("offline")
     val fixture = QueueFixture(db, path, root)
     try {
-        fixture.store = OfflineStore.open(root, LibraryOfflineRows(db), QueueFixture.HEADROOM, fixture.files)
-        return fixture.store.use { withTimeout(30.seconds) { fixture.body() } }
+        val rows = LibraryOfflineRows(db)
+        val marking = object : OfflineRows by rows {
+            override suspend fun markReleasing(copy: OfflineCopyId): Boolean = rows.markReleasing(copy).also { fixture.releasingMarked() }
+        }
+        fixture.store = OfflineStore.open(root, marking, QueueFixture.HEADROOM, fixture.files)
+        return fixture.store.use {
+            try {
+                withTimeout(30.seconds) { fixture.body() }
+            } finally {
+                // The queue lets go of the store before it closes.
+                withContext(NonCancellable) { fixture.stop() }
+            }
+        }
     } finally {
         fixture.close()
     }

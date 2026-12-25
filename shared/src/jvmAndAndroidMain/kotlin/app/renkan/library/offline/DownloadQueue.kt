@@ -10,6 +10,7 @@ import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.LibraryReader
 import app.renkan.library.storage.LibraryWriter
 import app.renkan.library.storage.ManifestRevisionId
 import app.renkan.library.storage.SourceInstanceId
@@ -99,6 +100,9 @@ class DownloadQueue(
     /** How often the queue looked for the next request, so tests can tell it does not spin. */
     internal val picks = AtomicInteger()
 
+    /** Runs each time the queue may start a download, before it reads which one, so tests can change something then. */
+    internal var beforePick: () -> Unit = {}
+
     /** How often the queue saw the app hidden, so tests can show it again only once it did. */
     internal val hides = MutableStateFlow(0)
 
@@ -138,6 +142,18 @@ class DownloadQueue(
         return scope.launch { run() }
     }
 
+    /** Lets the waiting requests go again, after a source changed. */
+    internal fun sourcesHaveChanged() {
+        sourcesChanged = true
+        wake()
+    }
+
+    /** Call each time the app comes to the foreground: a queue stopped for its device checks the device again. */
+    fun shown() {
+        recheckStorage = true
+        wake()
+    }
+
     /** Looks for a request to download, after one was asked for or resumed. */
     fun wake() {
         wakes.trySend(Unit)
@@ -147,7 +163,7 @@ class DownloadQueue(
      * Queues a paused or waiting request again. For one waiting on [DownloadWait.AccountChanged] this is the person's
      * confirmation that it may go on as the source's new account.
      */
-    suspend fun resume(id: DownloadRequestId, expected: DownloadState): Boolean =
+    suspend fun resume(id: DownloadRequestId, expected: DownloadStatus): Boolean =
         library.write { it.downloads.resume(id, expected) }.also { if (it) wake() }
 
     /** Ends the request's download if it runs, then deletes the request. Its kept pages stay. */
@@ -185,7 +201,7 @@ class DownloadQueue(
     }
 
     private suspend fun run() = coroutineScope {
-        launch { source.sourceChanges.drop(1).collect { sourcesChanged = true; wake() } }
+        launch { source.sourceChanges.drop(1).collect { sourcesHaveChanged() } }
         launch { store.changes.drop(1).collect { recheckStorage = true; wake() } }
         launch {
             visible.collect { shown ->
@@ -201,15 +217,17 @@ class DownloadQueue(
         launch { source.waitingForTurn.collect { waiting -> mutableState.update { it.copy(waitingForTurn = waiting && it.running != null) } } }
         while (true) {
             visible.first { it }
+            // What a wake asked for until now is what the checks and the pick below read; a later one wakes the next turn.
+            while (wakes.tryReceive().isSuccess) continue
             if (synchronized(lock) { holds > 0 } || !ready()) {
                 wakes.receive()
                 continue
             }
-            // What a wake asked for until now is what this pick reads.
-            while (wakes.tryReceive().isSuccess) continue
+            beforePick()
             picks.incrementAndGet()
             val next = try {
-                library.read { it.downloads.next(now(), blocked) } ?: nextDue()
+                val at = now()
+                library.read { reader -> reader.downloads.next(at, blocked) ?: reader.nextDue(after = at) }
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 stop(DownloadQueueStop.StatusNotSaved) { library.read { } }
@@ -222,19 +240,15 @@ class DownloadQueue(
                     // A stopped queue checks again only once something may have changed.
                     if (state.value.stopped != null) wakes.receive()
                 }
-                is Instant -> awaitWake(next - now())
+                is Instant -> (next - now()).let { if (it.isPositive()) awaitWake(it) }
                 else -> wakes.receive()
             }
         }
     }
 
-    /** When the first request that waits for its next attempt may be tried, or null when none does. */
-    private suspend fun nextDue(): Instant? {
-        val from = now()
-        return library.read { reader ->
-            reader.downloads.requests().mapNotNull { (it.status as? DownloadStatus.Queued)?.nextAttemptAt?.takeIf { at -> at > from } }.minOrNull()
-        }
-    }
+    /** When the first request that waits for its next attempt [after] may be tried, or null when none does. */
+    private fun LibraryReader.nextDue(after: Instant): Instant? =
+        downloads.requests().mapNotNull { (it.status as? DownloadStatus.Queued)?.nextAttemptAt?.takeIf { at -> at > after } }.minOrNull()
 
     private suspend fun awaitWake(delay: Duration) = coroutineScope {
         val timer = launch { wait(delay); wake() }
@@ -342,7 +356,9 @@ class DownloadQueue(
             ChapterDownloadResult.Preempted, ChapterDownloadResult.Released -> return
             ChapterDownloadResult.StorageFull -> return stop(DownloadQueueStop.StorageFull)
             ChapterDownloadResult.StorageUnavailable -> return stop(DownloadQueueStop.StorageUnavailable)
-            is ChapterDownloadResult.Waiting -> if (group != null && result.reason != DownloadWait.AccountChanged) blocked += group
+            // The source made the request wait itself, in the same lock, when it kept pages as the account before; one
+            // that kept none goes on as the new account.
+            is ChapterDownloadResult.Waiting -> if (result.reason == DownloadWait.AccountChanged) return else if (group != null) blocked += group
             else -> {}
         }
         val write: suspend () -> Unit = { library.write { writer -> finish(writer, request, group, result) } }
