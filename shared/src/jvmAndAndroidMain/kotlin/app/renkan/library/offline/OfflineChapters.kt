@@ -15,9 +15,11 @@ class OfflineChapters(private val store: suspend () -> OfflineStore?, private va
 
     /**
      * The pages of [copy], a copy of a revision with [pageCount] pages, read from its files and from [source] for the
-     * pages it lacks, or null when the copy is being deleted or the store can't be used. Closing them ends the lease.
+     * pages it lacks, or null when the copy is being deleted or the store can't be used. With [wholeOnly], also null
+     * unless the copy has every page once the store leased it, which may have found files missing since the rows said.
+     * Closing them ends the lease.
      */
-    internal suspend fun open(copy: OfflineCopy, pageCount: Int, source: (suspend () -> ChapterPages)?): MixedPages? {
+    internal suspend fun open(copy: OfflineCopy, pageCount: Int, source: (suspend () -> ChapterPages)?, wholeOnly: Boolean = false): MixedPages? {
         if (copy.state == OfflineCopyState.Releasing) return null
         val store = try {
             store()
@@ -32,7 +34,9 @@ class OfflineChapters(private val store: suspend () -> OfflineStore?, private va
             return null
         }
         try {
-            val stored = store.pages(lease)?.takeIf { it.copy.chapterId == copy.chapterId && it.copy.revisionId == copy.revisionId }
+            val stored = store.pages(lease)?.takeIf {
+                it.copy.chapterId == copy.chapterId && it.copy.revisionId == copy.revisionId && (!wholeOnly || it.pages.size == pageCount)
+            }
             if (stored == null) {
                 lease.close()
                 return null

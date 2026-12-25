@@ -889,6 +889,24 @@ class LibraryScreenTest {
     }
 
     @Test
+    fun aChapterItsSourceNoLongerListsOpensFromTheHistoryOnlyOnceItIsDownloaded() {
+        val opened = mutableListOf<ChapterId>()
+        val entries = listOf(
+            entry("c1", standard, "Ch. 41", minutesAgo = 0).copy(unlisted = true, downloaded = true),
+            entry("c2", standard, "Ch. 42", minutesAgo = 5).copy(unlisted = true),
+        )
+        runComposeUiTest {
+            setContent { History(entries, heading = true, onOpen = { opened += it }) }
+
+            onNodeWithText("Standard · Just now · Downloaded").assertIsDisplayed()
+            onNodeWithText("Standard · 5 minutes ago · No longer listed").assertIsDisplayed()
+            onNodeWithText("Ch. 41").performClick()
+            onNodeWithText("Ch. 42").performClick()
+        }
+        assertEquals(listOf(ChapterId("c1")), opened)
+    }
+
+    @Test
     fun chapterMenuMarksReadAndUnreadAndBookmarks() {
         val chapters = standard.chapters
         val edition = standard.copy(chapters = listOf(chapters[0].copy(read = true, bookmarked = true), chapters[1].copy(started = true)))
@@ -969,7 +987,7 @@ class LibraryScreenTest {
             SourceStanding.KeyMissing to "can't read the key for Komga",
             other to "isn't the one Komga was set up with",
         )
-        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(home, local, work)))
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(home, local, work), readsSources = true))
         val sources = SourcesScreenTest.FakeSources(SourcesState())
         runComposeUiTest {
             setContent { RenkanApp(library = library, darkTheme = false, sources = sources) }
@@ -1063,7 +1081,7 @@ class LibraryScreenTest {
     fun emptyLibraryStillOpensAndLeavesChaptersReadWithoutAddingTheirTitle() {
         val unadded = standard.copy(sourceName = "Komga")
         for ((width, tabs) in listOf(400.dp to true, 1000.dp to false)) {
-            val library = FakeLibrary(LibraryState(loaded = true, history = listOf(entry("c2", unadded, "Ch. 42", minutesAgo = 5))), unlisted = unadded)
+            val library = FakeLibrary(LibraryState(loaded = true, history = listOf(entry("c2", unadded, "Ch. 42", minutesAgo = 5)), readsSources = true), unlisted = unadded)
             runComposeUiTest {
                 setContent { Box(Modifier.size(width, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
 

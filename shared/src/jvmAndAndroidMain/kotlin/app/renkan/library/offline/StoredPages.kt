@@ -91,5 +91,5 @@ class StoredPageUnreadableException(cause: IOException) : IOException("The devic
 /** A page of a downloaded chapter that is not in its files, and whose source cannot be asked for it. */
 class PageNotDownloadedException : IOException("The page wasn't downloaded.")
 
-/** A chapter its source no longer lists has a download, which can't be read now. */
+/** A chapter its source no longer lists opens only from a complete download, which it has none of that can be read now. */
 class DownloadUnavailableException : IOException("The download can't be read now.")

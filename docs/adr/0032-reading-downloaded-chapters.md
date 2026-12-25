@@ -58,7 +58,9 @@ The open chapter holds the copy's lease until it closes or a retry replaces its 
 
 - The chapter list shows whether a chapter's current pages are downloaded, partly downloaded, or have new pages at the source to download.
 - A chapter its source no longer lists opens from the library, from Outside the library, from the history and as a neighbour, when its current pages are completely downloaded. A partial download doesn't open it, since the pages it lacks would have to come from that source. A chapter only the backup has still never opens.
-- The history marks such a chapter as downloaded and opens it.
+- The history marks such a chapter as downloaded and opens it. Without a complete download it shows that the source no longer lists it, and doesn't open, for a title from a source as for a linked title.
+- Whether such a download is complete is decided once the store leased it, after it compared its files with the rows. A download the rows called complete that lost a file before then doesn't open the chapter, and the source is asked nothing.
+- A chapter of a title from a source opens when sources can be read on the device and the source still lists it, or from a complete download. One linked to a file opens from the file's pages.
 
 ### One store, opened late
 

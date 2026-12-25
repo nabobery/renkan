@@ -297,14 +297,14 @@ data class LibraryState(
     fun canOpen(edition: LibraryEdition, chapter: LibraryChapter): Boolean = canOpen(chapter, edition.fromSource)
 
     /**
-     * Whether [chapter], of an edition [fromSource] or not, has known pages, or a source that can be asked for them. A
-     * chapter its source no longer lists opens only from a complete download, which asks the source nothing. One only
-     * the backup has cannot open, since it has no pages (ADR 0032 amends ADR 0021).
+     * Whether [chapter], of an edition [fromSource] or not, can open. A file's chapter opens from its known pages. A
+     * source's opens when the source can be read and still lists it, or from a complete download, which asks the source
+     * nothing. One only the backup has cannot open, since it has no pages (ADR 0032 amends ADR 0021).
      */
-    fun canOpen(chapter: LibraryChapter, fromSource: Boolean): Boolean = when (chapter.group) {
-        ChapterGroup.FromImportOnly -> false
-        ChapterGroup.NoLongerListed -> chapter.download == ChapterDownload.Complete
-        else -> chapter.revision != null || (readsSources && fromSource)
+    fun canOpen(chapter: LibraryChapter, fromSource: Boolean): Boolean = when {
+        chapter.group == ChapterGroup.FromImportOnly -> false
+        !fromSource || chapter.hasFile -> chapter.revision != null
+        else -> chapter.download == ChapterDownload.Complete || (readsSources && !chapter.unlisted && chapter.group != ChapterGroup.NoLongerListed)
     }
 
     /** The edition of [chapterId] in [editions] or [unlisted], or null for another one. */
@@ -397,6 +397,9 @@ data class LibraryChapter(
     val download: ChapterDownload? = null,
     /** The chapter's download failed because its source lists other pages now, which [LocalLibrary.useNewDownloadPages] takes. */
     val downloadPagesChanged: Boolean = false,
+    /** The chapter's source listed it before and no longer does, so it is asked nothing more of it. */
+    val unlisted: Boolean = false,    /** A file on this device is linked to the chapter, so it opens from the file's pages, whatever its edition. */
+    val hasFile: Boolean = false,
 )
 
 /** How much of a chapter's current pages a download on this device has. */
@@ -427,8 +430,10 @@ data class LibraryHistoryEntry(
     val fromBackup: Boolean = false,
     val disconnected: Boolean = false,
     val imported: Boolean = false,
-    /** Whether every page of the chapter is downloaded, so it opens also when it is [disconnected]. */
+    /** Whether every page of the chapter is downloaded, so it opens also when it is [disconnected] or [unlisted]. */
     val downloaded: Boolean = false,
+    /** The chapter's source listed it before and no longer does. */
+    val unlisted: Boolean = false,
 )
 
 enum class ChapterAvailability {

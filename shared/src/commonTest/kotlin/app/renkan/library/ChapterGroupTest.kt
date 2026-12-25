@@ -15,7 +15,13 @@ import kotlin.test.assertTrue
  */
 class ChapterGroupTest {
 
-    private fun chapter(id: String, group: ChapterGroup?, hasPages: Boolean = false, download: ChapterDownload? = null) = LibraryChapter(
+    private fun chapter(
+        id: String,
+        group: ChapterGroup?,
+        hasPages: Boolean = false,
+        download: ChapterDownload? = null,
+        unlisted: Boolean = group == ChapterGroup.NoLongerListed,
+    ) = LibraryChapter(
         id = ChapterId(id),
         title = "Chapter $id",
         pageCount = if (hasPages) 1 else 0,
@@ -24,6 +30,7 @@ class ChapterGroupTest {
         revision = if (hasPages) ManifestRevisionId("r-$id") else null,
         group = group,
         download = download,
+        unlisted = unlisted,
     )
 
     private fun edition(vararg chapters: LibraryChapter, fromSource: Boolean = true) =
@@ -115,5 +122,36 @@ class ChapterGroupTest {
         assertTrue(library.canOpen(downloaded, fromSource = true))
         assertFalse(library.canOpen(dropped, fromSource = true))
         assertFalse(library.canOpen(chapter("backup", ChapterGroup.FromImportOnly, download = ChapterDownload.Complete), fromSource = true))
+    }
+
+    @Test
+    fun aChapterOfASourceOpensWhenItsSourceCanBeReadOrFromACompleteDownload() {
+        val listed = chapter("listed", group = null, hasPages = true)
+        val listedPartial = chapter("listed-partial", group = null, hasPages = true, download = ChapterDownload.Partial)
+        val unlisted = chapter("unlisted", group = null, hasPages = true, unlisted = true)
+        val unlistedPartial = chapter("unlisted-partial", group = null, hasPages = true, download = ChapterDownload.Partial, unlisted = true)
+        val unlistedComplete = chapter("unlisted-complete", group = null, hasPages = true, download = ChapterDownload.Complete, unlisted = true)
+        val target = edition(listed, listedPartial, unlisted, unlistedPartial, unlistedComplete)
+
+        assertTrue(state(target).canOpen(target, listed))
+        assertTrue(state(target).canOpen(target, listedPartial))
+        // Pages the library knows still come from the source, which no longer lists the chapter.
+        assertFalse(state(target).canOpen(target, unlisted))
+        assertFalse(state(target).canOpen(target, unlistedPartial))
+        assertTrue(state(target).canOpen(target, unlistedComplete))
+        // Where sources can't be read, only a complete download opens a chapter of one.
+        val offline = state(target, readsSources = false)
+        assertFalse(offline.canOpen(target, listed))
+        assertFalse(offline.canOpen(target, listedPartial))
+        assertTrue(offline.canOpen(target, unlistedComplete))
+        assertFalse(offline.canOpen(target, chapter("linked", ChapterGroup.Listed, hasPages = true)))
+        assertEquals(unlistedComplete.id, state(target).adjacentChapter(unlistedPartial.id, forward = true)?.id)
+        // A file linked to a chapter of a source opens from its pages, as any file does.
+        val linkedFile = chapter("file", group = null, hasPages = true, unlisted = true).copy(hasFile = true)
+        assertTrue(state(edition(linkedFile), readsSources = false).let { it.canOpen(it.editions.single(), linkedFile) })
+        // A file's chapter opens from its pages wherever it is.
+        val local = chapter("local", group = null, hasPages = true)
+        val localEdition = edition(local, fromSource = false)
+        assertTrue(state(localEdition, readsSources = false).canOpen(localEdition, local))
     }
 }

@@ -1005,7 +1005,7 @@ internal fun History(
                     .fillMaxWidth()
                     .clip(MaterialTheme.shapes.small)
                     .then(
-                        if (entry.disconnected && !entry.downloaded) Modifier.semantics(mergeDescendants = true) {}
+                        if ((entry.disconnected || entry.unlisted) && !entry.downloaded) Modifier.semantics(mergeDescendants = true) {}
                         else Modifier.clickable(onClickLabel = "Read") { onOpen(entry.chapterId) },
                     )
                     .padding(horizontal = 8.dp, vertical = 8.dp),
@@ -1016,6 +1016,7 @@ internal fun History(
                         append("${entry.editionLabel()} · ${readAgo(entry.readAt, now)}")
                         if (entry.fromBackup) append(" · In the other app")
                         if (entry.disconnected) append(if (entry.downloaded) " · Downloaded" else " · Not connected")
+                        else if (entry.unlisted) append(if (entry.downloaded) " · Downloaded" else " · No longer listed")
                     },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,

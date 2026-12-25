@@ -53,6 +53,7 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
@@ -159,22 +160,31 @@ class OfflineReadingTest {
         }
     }
 
-    private fun offlineTest(test: suspend Fixture.() -> Unit) {
+    private fun offlineTest(test: suspend Fixture.() -> Unit) = offlineRuns(test)
+
+    /** Runs each of [runs] in its own app over the same files, one after the other, as when the app starts again. */
+    private fun offlineRuns(vararg runs: suspend Fixture.() -> Unit) {
         val root = Files.createTempDirectory("renkan-offline-reading").toRealPath()
         try {
             runBlocking {
                 withTimeout(90_000) {
-                    val fixture = Fixture(root)
-                    try {
-                        fixture.test()
-                    } finally {
-                        fixture.close()
+                    for (run in runs) {
+                        val fixture = Fixture(root)
+                        try {
+                            fixture.run()
+                        } finally {
+                            fixture.close()
+                        }
                     }
                 }
             }
         } finally {
             root.toFile().deleteRecursively()
         }
+    }
+
+    private suspend fun ChapterReader.openingFailed(): ReaderView.Failed = withTimeout(20_000) {
+        view.first { it is ReaderView.Failed } as ReaderView.Failed
     }
 
     private suspend fun ChapterReader.drawn(): ReaderView.Showing = withTimeout(20_000) {
@@ -376,6 +386,58 @@ class OfflineReadingTest {
         reader.settle()
         assertTrue(reader.drawFramesUntil { completed(chapter) })
         assertEquals(emptyList(), asked.toList())
+    }
+
+    @Test
+    fun chapterItsSourceStoppedListingDoesNotOpenFromAPartialDownloadAndAsksNothing() = offlineTest {
+        val (edition, chapters) = chapters()
+        val chapter = chapters.first()
+        refusing = { it == 2 }
+        assertIs<ChapterDownloadResult.Failed>(download(chapter))
+        refusing = { false }
+        listed = listOf("/2")
+        gateway.refresh(edition)
+        library.showStored(null)
+        val shown = state { it.editions.single().chapters.first { row -> row.id == chapter }.unlisted }
+        assertFalse(shown.canOpen(shown.editions.single(), shown.editions.single().chapters.first { it.id == chapter }))
+        asked.clear()
+
+        // Asked for all the same, as from a list shown before the refresh, it neither opens nor asks its source.
+        library.openChapter(chapter)
+        assertNull(withTimeoutOrNull(500) { library.reader.filterNotNull().first() }, "A chapter its source dropped opened from part of its download.")
+        assertEquals(emptyList(), asked.toList())
+    }
+
+    @Test
+    fun downloadThatLostAPageWhenTheAppStartedDoesNotOpenAChapterItsSourceStoppedListing() {
+        var chapter: ChapterId? = null
+        lateinit var lost: Path
+        offlineRuns(
+            {
+                val (edition, chapters) = chapters()
+                val first = chapters.first().also { chapter = it }
+                assertEquals(ChapterDownloadResult.Complete, download(first))
+                listed = listOf("/2")
+                gateway.refresh(edition)
+                lost = file(first, 1)
+            },
+            {
+                val chapter = assertNotNull(chapter)
+                Files.delete(lost)
+                library.showStored(null)
+                // The rows still say the download is complete, until the store compares them with the files.
+                val shown = state { it.editions.isNotEmpty() }
+                val row = shown.editions.single().chapters.first { it.id == chapter }
+                assertEquals(ChapterDownload.Complete, row.download)
+                assertTrue(shown.canOpen(shown.editions.single(), row))
+
+                library.openChapter(chapter)
+                val reader = withTimeout(20_000) { library.reader.filterNotNull().first { it.chapterId == chapter } }
+                assertContains(reader.openingFailed().message, "no longer lists")
+                assertEquals(listOf(0, 2), kept(chapter))
+                assertEquals(emptyList(), asked.toList())
+            },
+        )
     }
 
     @Test

@@ -1103,9 +1103,9 @@ class LibraryController internal constructor(
         val progress: ReadingProgress,
         val revisions: List<ManifestRevision>,
         val claimedPlace: ClaimedPlace?,
-        /** The download of the current revision, and whether the chapter's source still lists the chapter. */
+        /** The download of the current revision, and whether the chapter's source still lists it, or null for no source's. */
         val copy: OfflineCopy? = null,
-        val listed: Boolean = false,
+        val listed: Boolean? = null,
     )
 
     /**
@@ -1128,7 +1128,7 @@ class LibraryController internal constructor(
             reader.chapterBinding(chapterId) to StoredChapter(
                 reader.readingProgress(chapterId), revisions, reader.claimedPlace(chapterId),
                 copy = revisions.lastOrNull()?.let { reader.offline.copyOf(chapterId, it.id) },
-                listed = reader.remote.isListed(chapterId) == true,
+                listed = reader.remote.isListed(chapterId),
             )
         }
         if (binding != null) {
@@ -1138,6 +1138,8 @@ class LibraryController internal constructor(
         }
         // New pages come from the source, and the download of the earlier ones stays as it is.
         if (replacing == null) loadDownloaded(chapterId, carried, stored)?.let { return it }
+        // A source that no longer lists the chapter is asked nothing of it, so only a complete download opens it.
+        if (stored.listed == false) throw DownloadUnavailableException()
         val remote = remoteChapters ?: throw ChapterUnavailableException("The chapter has no file.")
         val pages = remote.open(chapterId, replacing)
         val loaded = try {
@@ -1157,14 +1159,14 @@ class LibraryController internal constructor(
     /**
      * [chapterId] read from its download of the current revision, or null when it has none that can be read now. The
      * pages it lacks come from its source while the source lists the chapter. One the source no longer lists asks it
-     * nothing, and fails to open when its download can't be read.
+     * nothing, so it opens only when every page is in the download as the store leased it.
      */
     private suspend fun loadDownloaded(chapterId: ChapterId, carried: CarriedLayout?, stored: StoredChapter): LoadedChapter? {
         val copy = stored.copy ?: return null
         val current = stored.revisions.last()
-        val remote = remoteChapters?.takeIf { stored.listed }
-        val pages = offline?.open(copy, current.pages.size, remote?.let { { it.open(chapterId) } })
-            ?: if (stored.listed) return null else throw DownloadUnavailableException()
+        val listed = stored.listed != false
+        val remote = remoteChapters?.takeIf { listed }
+        val pages = offline?.open(copy, current.pages.size, remote?.let { { it.open(chapterId) } }, wholeOnly = !listed) ?: return null
         try {
             return loadChapter(chapterId, carried, stored, ChapterOrigin.Download(pages)) { pages }
         } catch (failure: Throwable) {
@@ -1742,7 +1744,7 @@ class LibraryController internal constructor(
                     entry.chapterId, entry.editionId,
                     if (entry.disconnected && !entry.translation.isNullOrBlank()) "$title · ${entry.translation}" else title,
                     entry.title, entry.editionName, entry.readAt, entry.hidden, entry.fromBackup, entry.disconnected,
-                    entry.imported, entry.downloaded,
+                    entry.imported, entry.downloaded, entry.unlisted,
                 )
             },
         )
@@ -1752,6 +1754,7 @@ class LibraryController internal constructor(
         id, name?.takeIf { it.isNotBlank() } ?: chapterTitle(null, number), pageCount = 0, failedPages = 0,
         availability = ChapterAvailability.Disconnected, bookmarked = bookmark, generation = generation, revision = null,
         translation = translation, number = number, claim = claim, importedDate = readAt, imported = imported, group = group,
+        unlisted = group == ChapterGroup.NoLongerListed,
     )
 
     /**
@@ -1836,7 +1839,7 @@ class LibraryController internal constructor(
                 // A title linked to a source lists its chapters in three groups; one that is not keeps the backup's order.
                 val listed = if (source == null) display.chapters(edition.id) else display.linkedChapters(edition.id)
                 listed.map { it.listed(this) }
-            } else titledChapters(edition.id).map { (chapter, title) ->
+            } else titledChapters(edition.id).map { (chapter, title, listed) ->
                 val current = manifestRevisions(chapter.id).lastOrNull()
                 val pages = current?.pages.orEmpty()
                 val progress = readingProgress(chapter.id)
@@ -1853,6 +1856,8 @@ class LibraryController internal constructor(
                     revision = current?.id,
                     download = current?.let { downloadOf(chapter.id, it.id) },
                     downloadPagesChanged = downloadPagesChanged(chapter.id),
+                    unlisted = !listed,
+                    hasFile = chapterBinding(chapter.id) != null,
                 )
             },
             favorite = edition.favorite,
@@ -1865,18 +1870,21 @@ class LibraryController internal constructor(
         )
     }
 
-    /** The chapters of [editionId] with their titles, in the order the library lists them. */
-    private fun LibraryReader.titledChapters(editionId: EditionId): List<Pair<ChapterRecord, String>> {
+    /**
+     * The chapters of [editionId] with their titles, in the order the library lists them, and whether their source still
+     * lists them, which a chapter of no source always is.
+     */
+    private fun LibraryReader.titledChapters(editionId: EditionId): List<Triple<ChapterRecord, String, Boolean>> {
         val chapters = chapters(editionId)
         if (remote.remoteEdition(editionId) != null) {
             val records = chapters.associateBy { it.id }
             return remote.remoteChapters(editionId).map { entry ->
                 val record = records.getValue(entry.chapterId)
-                record to (entry.name ?: chapterTitle(binding = null, record.number))
+                Triple(record, entry.name ?: chapterTitle(binding = null, record.number), entry.listed)
             }
         }
-        return chapters.map { it to chapterTitle(chapterBinding(it.id), it.number) }.sortedWith(
-            compareBy<Pair<ChapterRecord, String>, String>(NaturalPageOrder) { it.second }.thenBy(nullsFirst(NaturalPageOrder)) { it.first.translation },
+        return chapters.map { Triple(it, chapterTitle(chapterBinding(it.id), it.number), true) }.sortedWith(
+            compareBy<Triple<ChapterRecord, String, Boolean>, String>(NaturalPageOrder) { it.second }.thenBy(nullsFirst(NaturalPageOrder)) { it.first.translation },
         )
     }
 

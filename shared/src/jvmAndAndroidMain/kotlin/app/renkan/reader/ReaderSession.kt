@@ -1681,7 +1681,7 @@ class ReaderSession internal constructor(
 
     private fun describeOpening(failure: Exception): PageProblem = when (failure) {
         is SourceFailure -> PageProblem(failure.problem.explanation(), RETRY)
-        is DownloadUnavailableException -> PageProblem("This chapter's download can't be read now, and its source no longer lists it.", RETRY)
+        is DownloadUnavailableException -> PageProblem("This chapter's source no longer lists it, and its whole download can't be read on this device now.", RETRY)
         is ChapterUnavailableException, is IOException ->
             PageProblem("Renkan can't open this chapter's file. Rescan your library or relink the chapter.", REACH)
         else -> PageProblem("This chapter can't be opened.", RETRY)
