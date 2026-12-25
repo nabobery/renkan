@@ -10,5 +10,5 @@ class SignInTestApplication : Application(), HasSignInPages, HasRefreshJobs {
     override val signInPages by lazy { SignInPages(this) { then -> websiteData.delete(then) } }
 
     /** What the refresh job runs, which a test that starts it sets first. */
-    override lateinit var refreshJobs: RefreshJobs
+    @Volatile override var refreshJobs: RefreshJobs? = null
 }

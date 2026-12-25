@@ -3,6 +3,7 @@ package app.renkan.library.refresh
 import android.app.job.JobInfo
 import android.app.job.JobScheduler
 import android.content.ComponentName
+import android.os.Build
 import androidx.test.platform.app.InstrumentationRegistry
 import app.renkan.activation.ActiveCode
 import app.renkan.activation.ActivePackages
@@ -21,6 +22,7 @@ import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.RefreshInterval
 import app.renkan.library.storage.RefreshOutcome
 import app.renkan.library.storage.RefreshResult
+import app.renkan.library.storage.RefreshTrigger
 import app.renkan.library.storage.SourceConfiguration
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceLabels
@@ -34,9 +36,11 @@ import app.renkan.source.isolatedSessions
 import java.io.File
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.test.AfterTest
+import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
+import kotlin.test.fail
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineScope
@@ -46,7 +50,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
-import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * JobScheduler starts [RefreshJobService], which refreshes a title from the fixture source in the real isolated process,
@@ -75,21 +79,42 @@ class RefreshJobDeviceTest {
         }
     }
 
-    private fun <T : Any> poll(found: suspend () -> T?): T = runBlocking {
-        withTimeout(120.seconds) {
+    /** What the job asked of the runner and what it answered, so a test that waits too long can say where it stopped. */
+    private class RecordingRunner(private val runner: RefreshRunner) : RefreshRunner {
+        val calls = CopyOnWriteArrayList<String>()
+
+        override suspend fun refresh(trigger: RefreshTrigger): RefreshEnd = record("refresh ${trigger.name}") { runner.refresh(trigger) }
+
+        override suspend fun resume(): RefreshEnd? = record("resume") { runner.resume() }
+
+        private suspend fun <T> record(call: String, block: suspend () -> T): T {
+            calls += call
+            return runCatching { block() }.also { calls += "$call -> ${it.getOrNull() ?: it.exceptionOrNull()?.let { e -> e::class.java.name }}" }.getOrThrow()
+        }
+    }
+
+    /** [found] once it is not null, or a failure that [state] explains after two minutes. */
+    private fun <T : Any> poll(state: suspend () -> String, found: suspend () -> T?): T = runBlocking {
+        withTimeoutOrNull(120.seconds) {
             var value = found()
             while (value == null) {
                 delay(200)
                 value = found()
             }
             value
-        }
+        } ?: fail("Timed out after 120 s. ${state()}")
+    }
+
+    @BeforeTest
+    fun clear() {
+        application.refreshJobs = null
+        scheduler.cancelAll()
     }
 
     @AfterTest
     fun stop() {
-        scheduler.cancel(ONCE)
-        scheduler.cancel(RefreshJobScheduler.JOB_ID)
+        scheduler.cancelAll()
+        application.refreshJobs = null
         scope.cancel()
         root.deleteRecursively()
     }
@@ -124,10 +149,9 @@ class RefreshJobDeviceTest {
             val network = MutableStateFlow(NetworkKind.Unmetered)
             val batteryLow = MutableStateFlow(false)
             val notices = Notices()
-            val refresh = LibraryRefresh({ db }, gateway, network, batteryLow, scope)
-            application.refreshJobs = RefreshJobs({ db }, RefreshJob({ db }, refresh.asRunner(), notices, network, batteryLow), RefreshJobScheduler(context)) {
-                sessions.end { true }
-            }
+            val runner = RecordingRunner(LibraryRefresh({ db }, gateway, network, batteryLow, scope).asRunner())
+            val jobs = RefreshJobs({ db }, RefreshJob({ db }, runner, notices, network, batteryLow), RefreshJobScheduler(context)) { sessions.endIdle() }
+            application.refreshJobs = jobs
 
             val source = db.addFixtureSource()
             val edition = runBlocking {
@@ -137,16 +161,27 @@ class RefreshJobDeviceTest {
                 added
             }
 
-            // Another ID than the periodic job's, which the job schedules after its run and would replace this one.
-            val once = JobInfo.Builder(ONCE, ComponentName(context, RefreshJobService::class.java)).setOverrideDeadline(0).build()
+            // Expedited, since a deadline no longer makes the system start a job then. Another ID than the periodic
+            // job's, which the job schedules after its run and would replace this one.
+            val once = JobInfo.Builder(ONCE, ComponentName(context, RefreshJobService::class.java))
+                .apply { if (Build.VERSION.SDK_INT >= 31) setExpedited(true) else setOverrideDeadline(0) }
+                .build()
             assertEquals(JobScheduler.RESULT_SUCCESS, scheduler.schedule(once))
 
+            suspend fun state(): String {
+                val (finished, unfinished) = db.read { it.refresh.latestFinishedRun() to it.refresh.unfinishedRun() }
+                val reasons = if (Build.VERSION.SDK_INT >= 36) scheduler.getPendingJobReasons(ONCE).joinToString() else "unknown before API 36"
+                return "Job starts: ${jobs.starts.value}; last end: ${jobs.lastEnd.value}; last sync: ${jobs.lastSync.value}; runner: ${runner.calls}; " +
+                    "latest finished run: $finished; unfinished run: $unfinished; pending: ${scheduler.getPendingJob(ONCE)}; " +
+                    "pending reasons: $reasons; notices: ${notices.posted.size}"
+            }
+
             // The job tells of its end only through the library and the scheduler, so this asks them until a deadline.
-            val run = poll { db.read { it.refresh.latestFinishedRun() }?.takeIf { it.notified } }
+            val run = poll(::state) { db.read { it.refresh.latestFinishedRun() }?.takeIf { it.notified } }
             assertEquals(listOf(RefreshResult(edition, RefreshOutcome.Refreshed, 0)), runBlocking { db.read { it.refresh.results(run.id) } })
             // Nothing new, so nothing to tell.
             assertEquals(emptyList(), notices.posted)
-            val periodic = poll { scheduler.getPendingJob(RefreshJobScheduler.JOB_ID) }
+            val periodic = poll(::state) { scheduler.getPendingJob(RefreshJobScheduler.JOB_ID) }
             assertTrue(periodic.isPeriodic && periodic.isPersisted)
             assertEquals(RefreshInterval.Daily.every!!.inWholeMilliseconds, periodic.intervalMillis)
         } finally {

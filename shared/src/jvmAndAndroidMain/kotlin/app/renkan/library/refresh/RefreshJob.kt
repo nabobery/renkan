@@ -42,43 +42,42 @@ class RefreshJob(
     private val batteryLow: StateFlow<Boolean>,
     private val clock: Clock = Clock.System,
 ) {
-    /** Whether a call of [run] is refreshing now, and so leaves a run unfinished when it is stopped. */
-    @Volatile var inRun = false
-        private set
-
-    /** Runs the job once, and returns whether it should run again soon: when its run is left unfinished, as when it waits for its conditions. */
-    suspend fun run(): Boolean {
+    /**
+     * Runs the job once, and returns whether it should run again soon: when its run is left unfinished, as when it
+     * waits for its conditions. [retry] hears the answer a stop would get at each moment: whether the run would be
+     * left unfinished then. It hears the answer [run] returns last.
+     */
+    suspend fun run(retry: (Boolean) -> Unit = {}): Boolean {
         val library = database()
         notify(library)
-        val due = library.read { reader ->
+        val (due, unfinished) = library.read { reader ->
+            val unfinished = reader.refresh.unfinishedRun() != null
             refreshDue(
                 interval = reader.settings[DeviceSetting.RefreshSchedule],
                 lastFinishedAt = reader.refresh.latestFinishedRun()?.finishedAt,
-                runUnfinished = reader.refresh.unfinishedRun() != null,
+                runUnfinished = unfinished,
                 now = clock.now(),
                 network = network.value,
                 unmeteredOnly = reader.settings[DeviceSetting.RefreshUnmeteredOnly],
                 batteryLow = batteryLow.value,
                 batteryNotLow = reader.settings[DeviceSetting.RefreshBatteryNotLow],
-            )
+            ) to unfinished
         }
-        val end = try {
-            when (due) {
-                RefreshDue.Off, is RefreshDue.NotYet, is RefreshDue.Waiting -> return false
-                RefreshDue.Running -> {
-                    inRun = true
-                    runner.resume()
-                }
-                RefreshDue.DueNow -> {
-                    inRun = true
-                    runner.refresh(RefreshTrigger.Scheduled)
-                }
+        val end = when (due) {
+            RefreshDue.Off, is RefreshDue.NotYet -> return false.also(retry)
+            is RefreshDue.Waiting -> return unfinished.also(retry)
+            RefreshDue.Running -> {
+                retry(true)
+                runner.resume()
             }
-        } finally {
-            inRun = false
+            RefreshDue.DueNow -> {
+                retry(true)
+                runner.refresh(RefreshTrigger.Scheduled)
+            }
         }
+        retry(!settled(end))
         notify(library)
-        return !settled(end) && library.read { it.refresh.unfinishedRun() != null }
+        return (!settled(end) && library.read { it.refresh.unfinishedRun() != null }).also(retry)
     }
 
     /** Whether [end] leaves nothing for the job to do before its next period. Any other end with a run unfinished asks to run again. */

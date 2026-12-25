@@ -1,8 +1,6 @@
 package app.renkan.android
 
-import android.app.Activity
 import android.app.Application
-import android.os.Bundle
 import app.renkan.activation.AndroidPackageInspector
 import app.renkan.activation.ExtensionController
 import app.renkan.activation.IsolatedTrial
@@ -68,9 +66,6 @@ class RenkanApplication : Application(), HasSignInPages, HasRefreshJobs {
     override lateinit var refreshJobs: RefreshJobs
         private set
 
-    /** Activities that are started, which the person may be using a source through. */
-    @Volatile private var startedActivities = 0
-
     override fun onCreate() {
         super.onCreate()
         if (isIsolatedProcess()) return
@@ -121,26 +116,8 @@ class RenkanApplication : Application(), HasSignInPages, HasRefreshJobs {
         refresh = LibraryRefresh(library::openDatabase, gateway, network.kind, battery.low, scope)
         val job = RefreshJob(library::openDatabase, refresh.asRunner(), AndroidRefreshNotices(this, R.drawable.ic_launcher_monochrome), network.kind, battery.low)
         // A job may have started the source process with no one else using it. Once it stops, nothing keeps that running.
-        val release: suspend () -> Unit = { if (startedActivities == 0) sessions.end { true } }
-        refreshJobs = RefreshJobs(library::openDatabase, job, RefreshJobScheduler(this), release)
-        registerActivityLifecycleCallbacks(StartedActivities())
-        scope.launch { runCatching { refreshJobs.sync() } }
-    }
-
-    private inner class StartedActivities : ActivityLifecycleCallbacks {
-        override fun onActivityStarted(activity: Activity) {
-            startedActivities++
-        }
-
-        override fun onActivityStopped(activity: Activity) {
-            startedActivities--
-        }
-
-        override fun onActivityCreated(activity: Activity, savedInstanceState: Bundle?) = Unit
-        override fun onActivityResumed(activity: Activity) = Unit
-        override fun onActivityPaused(activity: Activity) = Unit
-        override fun onActivitySaveInstanceState(activity: Activity, outState: Bundle) = Unit
-        override fun onActivityDestroyed(activity: Activity) = Unit
+        refreshJobs = RefreshJobs(library::openDatabase, job, RefreshJobScheduler(this), prepare = battery::recheck) { sessions.endIdle() }
+        scope.launch { refreshJobs.sync() }
     }
 
     private companion object {

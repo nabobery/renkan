@@ -139,11 +139,28 @@ class RefreshJobTest {
 
     @Test
     fun aRefreshThatWaitsForItsConditionsDoesNotStart() = jobTest {
-        network.value = NetworkKind.Metered
-        assertFalse(job.run())
+        for (kind in listOf(NetworkKind.Unknown, NetworkKind.Metered, NetworkKind.None)) {
+            network.value = kind
+            assertFalse(job.run(), "$kind")
+        }
         network.value = NetworkKind.Unmetered
         batteryLow.value = true
         assertFalse(job.run())
+
+        assertEquals(emptyList(), runner.calls)
+    }
+
+    @Test
+    fun anUnfinishedRunThatWaitsForItsConditionsAsksToRunAgain() = jobTest {
+        db.write { it.refresh.beginRun(RefreshTrigger.Scheduled, Clock.System.now()) }
+
+        for (kind in listOf(NetworkKind.Unknown, NetworkKind.Metered, NetworkKind.None)) {
+            network.value = kind
+            assertTrue(job.run(), "$kind")
+        }
+        network.value = NetworkKind.Unmetered
+        batteryLow.value = true
+        assertTrue(job.run())
 
         assertEquals(emptyList(), runner.calls)
     }
@@ -195,7 +212,7 @@ class RefreshJobTest {
     }
 
     @Test
-    fun stoppingTheJobCancelsTheRefreshAndSaysWhetherARunIsUnderWay() = jobTest {
+    fun stoppingTheJobCancelsTheRefreshWhichItSaysWouldRunAgain() = jobTest {
         val entered = CompletableDeferred<Unit>()
         val cancelled = CompletableDeferred<Unit>()
         runner.doing = {
@@ -207,20 +224,44 @@ class RefreshJobTest {
                 throw stopped
             }
         }
+        val answers = CopyOnWriteArrayList<Boolean>()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         try {
-            assertFalse(job.inRun)
-            val started = scope.async { job.run() }
+            val started = scope.async { job.run(answers::add) }
             entered.await()
-            assertTrue(job.inRun)
+            assertEquals(listOf(true), answers)
 
             started.cancelAndJoin()
 
             cancelled.await()
-            assertFalse(job.inRun)
+            assertEquals(listOf(true), answers)
             assertEquals(emptyList(), notices.posted)
         } finally {
             scope.cancel()
         }
+    }
+
+    @Test
+    fun aRunThatWaitsSaysItWouldRunAgainFromTheMomentItEndsUntilTheJobReturns() = jobTest {
+        db.write { it.refresh.beginRun(RefreshTrigger.Scheduled, Clock.System.now()) }
+        val events = CopyOnWriteArrayList<String>()
+        runner.doing = {
+            events += "refreshing"
+            RefreshEnd.Held(RefreshHold.Metered)
+        }
+
+        assertTrue(job.run { events += "run again: $it" })
+
+        assertEquals(listOf("run again: true", "refreshing", "run again: true", "run again: true"), events)
+    }
+
+    @Test
+    fun aJobThatRunsNothingSaysItWouldNotRunAgain() = jobTest {
+        val answers = CopyOnWriteArrayList<Boolean>()
+        db.write { it.settings[DeviceSetting.RefreshSchedule] = RefreshInterval.Off }
+
+        assertFalse(job.run(answers::add))
+
+        assertEquals(listOf(false), answers)
     }
 }
