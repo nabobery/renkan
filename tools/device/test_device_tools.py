@@ -254,7 +254,8 @@ case "$*" in
   *get-state*) if [ -f "$OUT/gone" ]; then exit 1; fi; echo device ;;
   *"uiautomator dump"*)
     case "$*" in *"rm -f"*) rm -f "$OUT/device-dump.xml" ;; esac
-    [ -f "$OUT/dump-fails" ] || cp "{self.box.root}/ui.xml" "$OUT/device-dump.xml" ;;
+    if [ -f "$OUT/dump-fails" ]; then echo 'ERROR: could not get idle state.'; exit 1; fi
+    cp "{self.box.root}/ui.xml" "$OUT/device-dump.xml" ;;
   *"exec-out cat"*) cat "$OUT/device-dump.xml" 2>/dev/null || echo 'cat: No such file or directory' ;;
   *"input tap"*) ;;
   *) ;;
@@ -287,6 +288,15 @@ esac
         result = self.ui("has", "Library")
         self.assertEqual(result.returncode, 5, result.stderr)
         self.assertIn("Could not read the screen", result.stderr)
+
+    def test_an_invalid_pattern_is_an_argument_error(self):
+        for args in (("has", "["), ("tap", "("), ("wait-for", "["), ("wait-for", "x", "--fail-on", "[")):
+            with self.subTest(args=args):
+                result = self.ui(*args, "--timeout", "1") if args[0] == "wait-for" else self.ui(*args)
+                self.assertEqual(result.returncode, 5, result.stderr)
+                self.assertIn("not a valid regular expression", result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+        self.assertEqual(self.ui("tap", "10,20").returncode, 0)
 
     def test_wait_for_without_a_device_is_not_a_failure_label(self):
         result = self.box.run([sys.executable, "-I", "tools/device/ui.py", "wait-for", "Downloads", "--fail-on",
@@ -567,9 +577,13 @@ if [ -f "$OUT/swapped" ]; then echo 'Tue Jan  2 00:00:00 2001'; else exec /bin/p
         self.assertIsNone(emulator.poll())
 
     def test_down_keeps_the_record_of_an_emulator_that_outlives_it(self):
-        emulator = subprocess.Popen(["sh", "-c", "trap '' TERM; exec sleep 120"])
+        ready = self.box.out / "ignores-term"
+        emulator = subprocess.Popen(["sh", "-c", f"trap '' TERM; : > '{ready}'; exec sleep 120"])
         self.addCleanup(stop, emulator)
-        time.sleep(0.2)
+        deadline = time.monotonic() + 10
+        while not ready.exists():
+            self.assertLess(time.monotonic(), deadline, "the stand-in emulator never ignored SIGTERM")
+            time.sleep(0.05)
         start = subprocess.run(["ps", "-o", "lstart=", "-p", str(emulator.pid)], capture_output=True,
                                text=True).stdout.strip()
         self.state.mkdir(parents=True)

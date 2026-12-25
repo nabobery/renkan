@@ -51,6 +51,14 @@ class Parser(argparse.ArgumentParser):
         self.exit(5, f"{self.prog}: error: {message}\n")
 
 
+def regex(text):
+    try:
+        re.compile(text)
+    except re.error as error:
+        raise argparse.ArgumentTypeError(f"not a valid regular expression: {error}")
+    return text
+
+
 def seconds(text):
     value = float(text)
     if not math.isfinite(value) or value < 0:
@@ -120,7 +128,8 @@ def pick_serial(requested, deadline=None):
 def elements(serial, deadline=None):
     """Each labelled element on screen as (its distinct labels, x, y of its centre)."""
     # Removing the last dump first means a capture that writes nothing cannot pass off the old screen.
-    adb(["shell", f"rm -f {DUMP}; uiautomator dump {DUMP}"], serial, deadline=deadline)
+    # A failed capture shows up as a missing file below, so its own exit status is not checked.
+    adb(["shell", f"rm -f {DUMP}; uiautomator dump {DUMP}"], serial, check=False, deadline=deadline)
     xml = adb(["exec-out", "cat", DUMP], serial, deadline=deadline)
     start = xml.find("<?xml")
     root = ET.fromstring(xml[start if start >= 0 else 0:])
@@ -239,17 +248,17 @@ def main(argv):
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("labels").set_defaults(func=cmd_labels)
     tap = sub.add_parser("tap")
-    tap.add_argument("target", help="a case-insensitive label regex, or x,y")
+    tap.add_argument("target", type=regex, help="a case-insensitive label regex, or x,y")
     tap.set_defaults(func=cmd_tap)
     has = sub.add_parser("has")
-    has.add_argument("regex")
+    has.add_argument("regex", type=regex)
     has.set_defaults(func=cmd_has)
     shot = sub.add_parser("shot")
     shot.add_argument("out")
     shot.set_defaults(func=cmd_shot)
     wait = sub.add_parser("wait-for")
-    wait.add_argument("regex")
-    wait.add_argument("--fail-on")
+    wait.add_argument("regex", type=regex)
+    wait.add_argument("--fail-on", type=regex)
     wait.add_argument("--timeout", type=seconds, default=30)
     wait.add_argument("--watch-pid", type=int)
     wait.add_argument("--interval", type=seconds, default=1)
