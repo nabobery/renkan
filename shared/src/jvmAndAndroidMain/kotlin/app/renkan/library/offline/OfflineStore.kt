@@ -143,10 +143,11 @@ class OfflineStore private constructor(
      * Forgets the kept pages of [copy] whose files no longer hold what was kept, so that a download keeps them again, and
      * returns them. Each file is read whole against its size and digest, and pages that read back intact stay. A damaged
      * page's file is deleted before its row: while the row is there nothing downloads the page, and a crash between the
-     * two loses only the row at the next start. A folder that became a link loses the rows and keeps what it points to.
+     * two loses only the row at the next start.
      * One repair runs at a time, and a download that kept a page before it was forgotten keeps it again.
      *
      * @throws OfflineCopyStaleException when the copy is being deleted.
+     * @throws OfflineStorageException when the copy's folder became a link. Nothing is deleted or forgotten then.
      * @throws StoredPageUnreadableException when the device failed to read a page, so what is damaged can't be told.
      *   Nothing is deleted or forgotten then.
      */
@@ -157,12 +158,16 @@ class OfflineStore private constructor(
         val stored = pages(lease) ?: return emptyList()
         val folder = root.resolve(copy.value)
         val damaged = withContext(Dispatchers.IO) {
-            val damaged = stored.pages.filterNot { page -> readsBack(stored, page.pageId) }
-            if (files.attributes(folder)?.isSymbolicLink != true) damaged.forEach { Files.deleteIfExists(folder.resolve(it.ordinal.toString())) }
-            damaged.map { it.pageId }
+            stored.pages.filterNot { page -> readsBack(stored, page.pageId) }
         }
-        if (damaged.isNotEmpty()) rows.dropPages(mapOf(copy to damaged))
-        return damaged
+        if (damaged.isEmpty()) return emptyList()
+        return withContext(Dispatchers.IO) {
+            if (files.attributes(folder)?.isSymbolicLink == true) {
+                throw OfflineStorageException(OfflineStorageFailure.Unavailable, "The download's folder is a link.")
+            }
+            damaged.forEach { Files.deleteIfExists(folder.resolve(it.ordinal.toString())) }
+            damaged.map { it.pageId }.also { rows.dropPages(mapOf(copy to it)) }
+        }
     }
 
     private fun readsBack(stored: StoredPages, page: PageId): Boolean = try {
