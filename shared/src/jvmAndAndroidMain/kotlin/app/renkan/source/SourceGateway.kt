@@ -377,7 +377,7 @@ class SourceGateway(
         change: suspend (marked: Boolean) -> Unit,
     ) = accounts.withLock {
         val markFailure = try {
-            database().write { it.downloads.awaitAccount(source) }
+            database().write { it.downloads.awaitAccount(source, app.renkan.library.storage.AccountToken.Unknown) }
             this.unmarked -= source
             null
         } catch (failure: CancellationException) {
@@ -643,7 +643,7 @@ class SourceGateway(
             }
             if (source in unmarked) {
                 try {
-                    database().write { it.downloads.awaitAccount(source) }
+                    database().write { it.downloads.awaitAccount(source, app.renkan.library.storage.AccountToken.Unknown) }
                 } catch (failure: CancellationException) {
                     throw failure
                 } catch (failure: Exception) {

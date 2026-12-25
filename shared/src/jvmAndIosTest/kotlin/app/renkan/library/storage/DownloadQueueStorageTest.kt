@@ -442,7 +442,7 @@ class DownloadQueueStorageTest {
     }
 
     @Test
-    fun aRequestWaitingForTheNewAccountWaitsUntilThePersonResumesIt() = libraryTest { path ->
+    fun aRequestWaitingForTheNewAccountWaitsUntilThePersonConfirmsIt() = libraryTest { path ->
         val accountChanged = DownloadStatus.Waiting(DownloadWait.AccountChanged)
         val (book, waiting) = withLibrary(path) { db ->
             val book = db.add(chapters = 2)
@@ -480,8 +480,8 @@ class DownloadQueueStorageTest {
             assertEquals(accountChanged, db.request(book.chapters[0]).status, "reopened")
             assertNull(db.read { it.downloads.next(later) }?.takeIf { it.id == waiting.id })
 
-            assertTrue(db.write { it.downloads.resume(waiting.id, accountChanged) })
-            assertEquals(DownloadStatus.Queued(), db.request(book.chapters[0]).status)
+            assertFalse(db.write { it.downloads.resume(waiting.id, accountChanged) }, "only a confirmation ends it")
+            assertEquals(accountChanged, db.request(book.chapters[0]).status)
         }
         assertEquals(emptyList(), integrityProblems(path))
     }
