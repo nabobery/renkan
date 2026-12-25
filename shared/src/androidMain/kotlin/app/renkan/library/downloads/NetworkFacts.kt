@@ -40,7 +40,7 @@ internal fun networkKind(facts: NetworkFacts?, sdk: Int): NetworkKind = when {
  * Follows the events of the default-network callback. A change names the default network, so it replaces the one before.
  * A loss counts only for the current default, because the loss of an old default can arrive after the new one's change.
  * Only a callback makes the kind known: Android may still be about to report a change of the network read at the
- * start, so that read can only tell there is none. It counts only until the first event, which is always newer.
+ * start, so that read can only tell there is none. It counts only until the first event, which always takes precedence.
  */
 internal class DefaultNetworkTracker(private val sdk: Int) {
     private var current: Long? = null
