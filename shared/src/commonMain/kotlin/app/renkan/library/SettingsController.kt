@@ -87,6 +87,7 @@ class SettingsController(
     private suspend fun notify(failure: SettingsNotice, listener: suspend () -> Unit) {
         try {
             listener()
+            updateReady { if (notice == failure) copy(notice = null) else this }
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {

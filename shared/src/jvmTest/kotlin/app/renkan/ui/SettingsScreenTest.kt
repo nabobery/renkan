@@ -303,6 +303,19 @@ class SettingsScreenTest {
     }
 
     @Test
+    fun onlySuccessFromTheFailedListenerClearsItsNotice() = withSettings(
+        onDownload = { if (downloadValues.size == 1) error("unavailable") },
+    ) {
+        toggle(pause, true)
+        onNodeWithText("Dismiss").assertExists()
+        toggle(schedule, true)
+        onNodeWithText("Dismiss").assertExists()
+        toggle(pause, false)
+        onNodeWithText("Dismiss").assertDoesNotExist()
+        assertEquals(listOf("downloads", "refresh", "downloads"), calls)
+    }
+
+    @Test
     fun aSlowListenerSeesTheCommitAndHoldsLaterWritesInOrder() {
         val entered = CompletableDeferred<Unit>()
         val release = CompletableDeferred<Unit>()
