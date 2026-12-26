@@ -1,0 +1,71 @@
+package app.renkan.library.offline
+
+import app.renkan.library.storage.DownloadState
+import app.renkan.library.storage.DownloadStatus
+import app.renkan.library.storage.DownloadWait
+import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.withLibrary
+import java.nio.file.Path
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.filterNotNull
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+
+class DownloadRuntimeTest {
+    @Test
+    fun aHiddenTitleKeepsItsControlsWithoutDisclosingItsNames() = queueTest {
+        val (edition, chapters) = edition(source())
+        val (request) = enqueue(chapters.first())
+        db.write { writer ->
+            val category = writer.createCategory("Hidden")
+            writer.setCategoryMembership(edition, category, true)
+            writer.setCategoryHidden(category, true)
+        }
+        val downloads = DownloadController(db, gateway, queue, scope)
+        val row = downloads.state.first { it.rows.isNotEmpty() }.rows.single()
+        assertEquals(request.id, row.id)
+        assertEquals("Hidden title", row.title)
+        assertEquals("Hidden chapter", row.chapter)
+    }
+
+    @Test
+    fun theDesktopWaitsForAnUnavailableSourceAndReleasesOwnershipOnClose() = libraryTest { path ->
+        withLibrary(path) { db ->
+            queueFixture(db, path) { enqueue(chapters(source()).first()) }
+            val root = Path.of(path).resolveSibling("offline")
+            val visible = MutableStateFlow(false)
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val runtime = DownloadRuntime({ db }, root, DesktopDownloadSource, visible, scope, canRequest = false)
+            try {
+                withTimeout(10.seconds) {
+                    val controls = runtime.controller.filterNotNull().first()
+                    val watching = launch(start = CoroutineStart.UNDISPATCHED) { controls.state.collect {} }
+                    assertFalse(controls.canRequest)
+                    val queued = controls.state.first { it.rows.isNotEmpty() }.rows.single()
+                    assertEquals(DownloadStatus.Queued(), queued.status)
+                    visible.value = true
+                    controls.state.first { it.rows.singleOrNull()?.status == DownloadStatus.Waiting(DownloadWait.SourceUnavailable) }
+                    controls.cancel(queued.id, DownloadState.Waiting)
+                    controls.state.first { it.rows.isEmpty() }
+                    watching.cancel()
+                }
+            } finally {
+                runtime.close()
+                scope.cancel()
+            }
+            assertTrue(db.read { it.downloads.requests().isEmpty() })
+            OfflineStore.open(root, db).close()
+        }
+    }
+}

@@ -4,8 +4,10 @@
 
 package app.renkan.library.downloads
 
+import app.renkan.library.storage.DownloadPause
 import app.renkan.library.storage.DownloadRequestId
 import app.renkan.library.storage.DownloadStatus
+import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.SourceInstanceId
 
 /** A source of downloads, as the queue screen names it. */
@@ -19,9 +21,13 @@ data class DownloadQueueRow(
     val chapter: String,
     val status: DownloadStatus,
     val progress: DownloadNotice.Progress? = null,
+    val running: Boolean = progress != null,
 ) {
+    val canPause get() = status is DownloadStatus.Queued || status is DownloadStatus.Waiting && status.reason != DownloadWait.AccountChanged
+
     init {
-        require(progress == null || status is DownloadStatus.Queued) { "Only a queued request runs." }
+        require(progress == null || running)
+        require(!running || status is DownloadStatus.Queued) { "Only a queued request runs." }
     }
 }
 
@@ -39,9 +45,17 @@ class DownloadQueueState(rows: List<DownloadQueueRow> = emptyList(), val paused:
     init {
         val rows = this.rows
         require(rows.distinctBy { it.id }.size == rows.size) { "A request is in the queue once." }
-        require(rows.count { it.progress != null } <= 1) { "One request runs at a time." }
+        require(rows.count { it.running } <= 1) { "One request runs at a time." }
         require(rows.groupBy { it.source.id }.values.all { same -> same.distinctBy { it.source.name }.size == 1 }) { "A source has one name." }
     }
+
+    val running = this.rows.count { it.running }
+    val queued = this.rows.count { it.status is DownloadStatus.Queued } - running
+    val pausedCount = this.rows.count { it.status is DownloadStatus.Paused }
+    val failed = this.rows.count { it.status is DownloadStatus.Failed }
+    val waiting = this.rows.count { it.status is DownloadStatus.Waiting }
+    val canResumeAll = paused || this.rows.any { it.status == DownloadStatus.Paused(DownloadPause.ByPerson) }
+    val canPauseAll = !paused && this.rows.any { it.canPause }
 
     val sections: List<DownloadQueueSection> = this.rows.groupBy { it.source.id }.map { (_, rows) -> DownloadQueueSection(rows.first().source, rows) }
 
