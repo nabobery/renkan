@@ -1,3 +1,9 @@
+// Based on Mihon's app/src/main/java/eu/kanade/presentation/reader/ (https://github.com/mihonapp/mihon,
+// commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e), licensed under the Apache License, Version 2.0.
+// Renkan changed appbars/ReaderAppBars.kt, appbars/ReaderTopBar.kt, appbars/ReaderBottomBar.kt,
+// ReaderPageIndicator.kt and settings/ReaderSettingsDialog.kt to keep chapter controls and visible
+// page numbers together and offer layout and direction in a sheet over Renkan's reader.
+
 package app.renkan.ui
 
 import androidx.compose.foundation.Canvas
@@ -9,11 +15,13 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.foundation.gestures.rememberScrollableState
 import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.absoluteOffset
 import androidx.compose.foundation.layout.Spacer
@@ -22,26 +30,35 @@ import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
-import androidx.compose.material3.DropdownMenu
-import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SheetValue
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
+import androidx.compose.material3.TopAppBarDefaults
+import androidx.compose.material3.rememberBottomSheetState
+import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -54,6 +71,7 @@ import androidx.compose.ui.AbsoluteAlignment
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.draw.scale
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.geometry.Offset
@@ -68,6 +86,7 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.input.key.KeyEventType
 import androidx.compose.ui.input.key.key
 import androidx.compose.ui.input.key.onKeyEvent
+import androidx.compose.ui.input.key.onPreviewKeyEvent
 import androidx.compose.ui.input.key.type
 import androidx.compose.ui.input.pointer.PointerEventType
 import androidx.compose.ui.input.pointer.PointerType
@@ -76,16 +95,20 @@ import androidx.compose.ui.input.pointer.positionChange
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.contentDescription
+import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
-import androidx.compose.ui.semantics.selected
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
 import app.renkan.library.LibraryActivity
 import app.renkan.library.storage.ReadingDirection
 import app.renkan.library.storage.ReadingMode
@@ -97,6 +120,7 @@ import app.renkan.reader.ReaderView
 import app.renkan.reader.VisiblePage
 import app.renkan.reader.drawnColumns
 import app.renkan.reader.drawnRows
+import app.renkan.reader.snapEdge
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -125,7 +149,7 @@ class ReaderLibraryActions(
 
 /**
  * A chapter as one column of pages, or a page or two at a time, as chosen from the Reading mode
- * menu, with buttons for the previous and next chapter. In a column, dragging, the mouse wheel and
+ * sheet, with buttons for the previous and next chapter. In a column, dragging, the mouse wheel and
  * the Page Up, Page Down, Space and arrow keys move through it. A page at a time turns with a tap
  * on the outer thirds, a swipe, a notch of the mouse wheel, Page Up, Page Down, Space, and the arrow
  * keys the way the pages are read; turning past either end opens the neighbouring chapter. The
@@ -134,14 +158,17 @@ class ReaderLibraryActions(
  * chapter that does not count as read by itself offers **Mark as read** over the pages until the
  * person dismisses it or leaves the end. The start of an unread chapter that another app stopped in
  * also offers to go near that page, unless **Mark as read** offers itself instead. The pages keep
- * the keyboard after every button, menu and dialog.
+ * the keyboard after every button, sheet and dialog.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier = Modifier, library: ReaderLibraryActions? = null) {
     val view by reader.view.collectAsState()
     val focus = remember { FocusRequester() }
+    val viewHeight = remember { mutableIntStateOf(0) }
     val shown = view as? ReaderView.Showing
+    val questionOpen = library?.questionOpen == true
+    var modeOpen by remember(questionOpen, shown != null) { mutableStateOf(false) }
     val turn: (Boolean) -> Unit = { forward ->
         when (reader.turn(forward)) {
             PageTurn.PastEnd -> library?.onNextChapter?.invoke()
@@ -149,24 +176,34 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
             else -> Unit
         }
     }
+    val scrolling = rememberScrollableState { delta -> reader.scrollBy(delta) }
+    LaunchedEffect(scrolling, reader) {
+        snapshotFlow { scrolling.isScrollInProgress }.collect { inProgress -> if (!inProgress) reader.settle() }
+    }
     Scaffold(
         modifier = modifier,
         topBar = {
+            val mirrored = if (LocalLayoutDirection.current == LayoutDirection.Rtl) Modifier.scale(-1f, 1f) else Modifier
             TopAppBar(
-                title = { Text(reader.title, maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceColorAtElevation(3.dp)),
+                title = { ReaderTitle(reader.title, shown?.pages?.pageNumbers(viewHeight.intValue)) },
                 navigationIcon = {
-                    IconButton(onClick = onBack) { Icon(BackArrow, contentDescription = "Back to library") }
+                    IconButton(onClick = onBack) { Icon(BackArrow, contentDescription = "Back to library", modifier = mirrored) }
                 },
                 actions = {
                     if (library != null) {
                         IconButton(onClick = { library.onPreviousChapter?.invoke(); focus.requestFocus() }, enabled = library.onPreviousChapter != null) {
-                            Icon(PreviousChapter, contentDescription = "Previous chapter")
+                            Icon(PreviousChapter, contentDescription = "Previous chapter", modifier = mirrored)
                         }
                         IconButton(onClick = { library.onNextChapter?.invoke(); focus.requestFocus() }, enabled = library.onNextChapter != null) {
-                            Icon(NextChapter, contentDescription = "Next chapter")
+                            Icon(NextChapter, contentDescription = "Next chapter", modifier = mirrored)
                         }
                     }
-                    if (shown != null) LayoutMenu(shown.mode, shown.direction, onChoose = reader::setLayout, onClosed = { focus.requestFocus() })
+                    if (shown != null) {
+                        IconButton(onClick = { modeOpen = true }, enabled = !questionOpen) {
+                            Icon(ReadingModeIcon, contentDescription = "Reading mode")
+                        }
+                    }
                 },
             )
         },
@@ -178,23 +215,27 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding),
         ) {
-            Pages(reader, shown, focus, library?.questionOpen == true, turn, onBack)
+            Pages(reader, shown, viewHeight, focus, questionOpen || modeOpen, scrolling, turn, onBack)
             val retry: () -> Unit = {
                 reader.retry()
                 focus.requestFocus()
             }
-            when (val current = view) {
-                ReaderView.Opening -> CircularProgressIndicator(Modifier.align(Alignment.Center))
-                is ReaderView.Failed -> Column(Modifier.align(Alignment.Center), horizontalAlignment = Alignment.CenterHorizontally) {
-                    Message(current.message)
-                    Actions(current.actions, retry, library)
-                }
-                is ReaderView.Showing -> Unit
-            }
+            if (view == ReaderView.Opening) CircularProgressIndicator(Modifier.align(Alignment.Center))
+            val failed = view as? ReaderView.Failed
+            val overlayScroll = rememberScrollState()
+            val overflows = overlayScroll.canScrollForward || overlayScroll.canScrollBackward
             Column(
-                modifier = Modifier.align(Alignment.BottomCenter).padding(16.dp).widthIn(max = 560.dp),
+                modifier = Modifier.align(if (failed == null) Alignment.BottomCenter else Alignment.Center)
+                    .padding(16.dp).widthIn(max = 560.dp)
+                    .verticalScroll(overlayScroll, enabled = overflows)
+                    .then(if (!overflows && shown?.mode == ReadingMode.Continuous) Modifier.columnInput(reader, scrolling) else Modifier),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
             ) {
+                if (failed != null) {
+                    Message(failed.message)
+                    Actions(failed.actions, retry, library)
+                }
                 shown?.problem?.let { Problem(it, retry, library) }
                 if (shown?.offersReadMark == true) {
                     ReadMarkOffer(
@@ -234,6 +275,9 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
             }
         }
     }
+    if (modeOpen && shown != null) {
+        ReadingModeSheet(shown.mode, shown.direction, onChoose = reader::setLayout, close = { modeOpen = false })
+    }
 }
 
 /** Pages of the chapter that cannot be shown, wherever they are, and what can be done about them. */
@@ -256,7 +300,7 @@ private fun Problem(problem: ReaderProblem, retry: () -> Unit, library: ReaderLi
 @Composable
 private fun Actions(actions: Set<ReaderAction>, retry: () -> Unit, library: ReaderLibraryActions?, inverse: Boolean = false) {
     val color = if (inverse) MaterialTheme.colorScheme.inversePrimary else MaterialTheme.colorScheme.primary
-    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (ReaderAction.Retry in actions) TextButton(onClick = retry) { Text("Retry", color = color) }
         if (library != null && ReaderAction.UseNewPages in actions) TextButton(onClick = library.onUseNewPages) { Text("Use new pages", color = color) }
         if (library != null && ReaderAction.DownloadAgain in actions) {
@@ -282,7 +326,7 @@ private fun ReadMarkOffer(onMarkRead: () -> Unit, onDismiss: () -> Unit) {
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = onMarkRead) { Text("Mark as read", color = MaterialTheme.colorScheme.inversePrimary) }
                 TextButton(onClick = onDismiss) { Text("Not now", color = MaterialTheme.colorScheme.inversePrimary) }
             }
@@ -300,7 +344,7 @@ private fun ClaimedPlaceOffer(page: Int, onGo: () -> Unit, onDismiss: () -> Unit
                 style = MaterialTheme.typography.bodyMedium,
                 modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
             )
-            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = onGo) { Text("Go to page $page", color = MaterialTheme.colorScheme.inversePrimary) }
                 TextButton(onClick = onDismiss) { Text("Not now", color = MaterialTheme.colorScheme.inversePrimary) }
             }
@@ -320,68 +364,134 @@ private fun Bar(content: @Composable () -> Unit) {
     }
 }
 
-/** The Reading mode button, and the menu it opens for choosing how pages are laid out and which way they are read. */
+private fun List<VisiblePage>.pageNumbers(viewHeight: Int): String? {
+    fun VisiblePage.hasRows() = maxOf(0, snapEdge(top)) < minOf(viewHeight, snapEdge(bottom))
+    val first = firstOrNull { it.hasRows() }?.number ?: return null
+    val last = last { it.hasRows() }.number
+    return if (first == last) "Page $first" else "Pages $first–$last"
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun LayoutMenu(mode: ReadingMode, direction: ReadingDirection, onChoose: (ReadingMode, ReadingDirection) -> Unit, onClosed: () -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
-    val close = {
-        expanded = false
-        onClosed()
+private fun ReaderTitle(title: String, pageNumbers: String?) {
+    val barHeight = TopAppBarDefaults.TopAppBarExpandedHeight
+    val titleLine = 18.sp
+    val pageLine = 14.sp
+    val showTitle = pageNumbers == null || with(LocalDensity.current) {
+        titleLine.roundToPx() + pageLine.roundToPx() <= barHeight.roundToPx()
     }
-    Box {
-        IconButton(onClick = { expanded = true }) { Icon(ReadingModeIcon, contentDescription = "Reading mode") }
-        DropdownMenu(expanded = expanded, onDismissRequest = close) {
-            val pagedDirection = if (mode == ReadingMode.Continuous) ReadingDirection.RightToLeft else direction
-            for ((choice, label) in listOf(ReadingMode.Continuous to "Continuous", ReadingMode.SinglePage to "Single page", ReadingMode.TwoPages to "Two pages")) {
-                Choice(label, selected = choice == mode, enabled = true) {
-                    close()
-                    onChoose(choice, if (choice == ReadingMode.Continuous) ReadingDirection.TopToBottom else pagedDirection)
+    Column(Modifier.heightIn(max = barHeight).semantics { if (!showTitle) contentDescription = title }) {
+        if (showTitle) {
+            Text(
+                title,
+                style = MaterialTheme.typography.titleSmall,
+                lineHeight = titleLine,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (pageNumbers != null) {
+            Text(
+                pageNumbers,
+                style = MaterialTheme.typography.labelSmall,
+                autoSize = if (showTitle) null else TextAutoSize.StepBased(
+                    minFontSize = 6.sp,
+                    maxFontSize = MaterialTheme.typography.labelSmall.fontSize,
+                ),
+                lineHeight = pageLine,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun ReadingModeSheet(
+    mode: ReadingMode,
+    direction: ReadingDirection,
+    onChoose: (ReadingMode, ReadingDirection) -> Unit,
+    close: () -> Unit,
+) {
+    ModalBottomSheet(
+        onDismissRequest = close,
+        modifier = Modifier.onPreviewKeyEvent { event ->
+            if (event.key != Key.Escape || event.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+            close()
+            true
+        },
+        sheetState = rememberBottomSheetState(
+            initialValue = SheetValue.Hidden,
+            enabledValues = setOf(SheetValue.Hidden, SheetValue.Expanded),
+        ),
+        sheetGesturesEnabled = false,
+        dragHandle = null,
+    ) {
+        Row(Modifier.fillMaxWidth().padding(start = 24.dp, end = 12.dp, top = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+            Text("Reading mode", Modifier.weight(1f).semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+            val closeButton = remember { FocusRequester() }
+            TextButton(onClick = close, modifier = Modifier.focusRequester(closeButton)) { Text("Close") }
+            LaunchedEffect(closeButton) { closeButton.requestFocus() }
+        }
+        Column(
+            Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).padding(horizontal = 24.dp, vertical = 16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+            Text("Layout", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                val pagedDirection = if (mode == ReadingMode.Continuous) ReadingDirection.RightToLeft else direction
+                for ((choice, label) in listOf(ReadingMode.Continuous to "Continuous", ReadingMode.SinglePage to "Single page", ReadingMode.TwoPages to "Two pages")) {
+                    Choice(label, selected = choice == mode, enabled = true) {
+                        close()
+                        onChoose(choice, if (choice == ReadingMode.Continuous) ReadingDirection.TopToBottom else pagedDirection)
+                    }
                 }
             }
             HorizontalDivider()
-            for ((choice, label) in listOf(ReadingDirection.RightToLeft to "Right to left", ReadingDirection.LeftToRight to "Left to right", ReadingDirection.TopToBottom to "Top to bottom")) {
-                Choice(label, selected = choice == direction, enabled = mode != ReadingMode.Continuous) {
-                    close()
-                    onChoose(mode, choice)
+            Text("Reading direction", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                for ((choice, label) in listOf(ReadingDirection.RightToLeft to "Right to left", ReadingDirection.LeftToRight to "Left to right", ReadingDirection.TopToBottom to "Top to bottom")) {
+                    Choice(label, selected = choice == direction, enabled = mode != ReadingMode.Continuous) {
+                        close()
+                        onChoose(mode, choice)
+                    }
                 }
             }
         }
     }
 }
 
-/** One choice of the Reading mode menu, marked when [selected]. */
 @Composable
 private fun Choice(label: String, selected: Boolean, enabled: Boolean, onClick: () -> Unit) {
-    DropdownMenuItem(
-        text = { Text(label) },
+    FilterChip(
+        selected = selected,
+        label = { Text(label) },
         onClick = onClick,
         enabled = enabled,
-        leadingIcon = { if (selected) Icon(Check, contentDescription = null) else Spacer(Modifier.size(24.dp)) },
-        modifier = Modifier.semantics { this.selected = selected },
+        leadingIcon = if (selected) ({ Icon(Check, contentDescription = null, modifier = Modifier.size(18.dp)) }) else null,
     )
 }
 
 /**
  * The area pages are drawn in. It reports its size to [reader], and passes the person's scrolling
  * to it in a column, or their page turns to [turn] a page at a time. It takes the keyboard through
- * [focus] when it appears and whenever a question the library asked closes.
+ * [focus] when it appears and after the reading mode sheet or a library question closes.
  */
 @Composable
 private fun Pages(
     reader: ChapterReader,
     shown: ReaderView.Showing?,
+    viewHeight: MutableIntState,
     focus: FocusRequester,
-    questionOpen: Boolean,
+    modalOpen: Boolean,
+    scrolling: ScrollableState,
     turn: (forward: Boolean) -> Unit,
     onBack: () -> Unit,
 ) {
-    // Reversed, so a positive delta moves towards the end of the chapter, as in a vertical scroll.
-    val scrolling = rememberScrollableState { delta -> reader.scrollBy(delta) }
-    LaunchedEffect(scrolling) {
-        snapshotFlow { scrolling.isScrollInProgress }.collect { inProgress -> if (!inProgress) reader.settle() }
-    }
-    LaunchedEffect(focus, questionOpen) { if (!questionOpen) focus.requestFocus() }
-    val viewHeight = remember { mutableIntStateOf(0) }
+    LaunchedEffect(focus, modalOpen) { if (!modalOpen) focus.requestFocus() }
     val paged = shown != null && shown.mode != ReadingMode.Continuous
     val direction = shown?.direction ?: ReadingDirection.TopToBottom
     val swipeDistance = with(LocalDensity.current) { SWIPE_DISTANCE.toPx() }
@@ -399,7 +509,7 @@ private fun Pages(
                 if (paged) {
                     Modifier.pageTurns(direction, swipeDistance) { latestTurn(it) }
                 } else {
-                    Modifier.scrollable(scrolling, Orientation.Vertical, reverseDirection = true).mouseDrags(reader)
+                    Modifier.columnInput(reader, scrolling)
                 },
             )
             .focusRequester(focus)
@@ -446,6 +556,9 @@ private fun Pages(
         }
     }
 }
+
+private fun Modifier.columnInput(reader: ChapterReader, scrolling: ScrollableState): Modifier =
+    scrollable(scrolling, Orientation.Vertical, reverseDirection = true).mouseDrags(reader)
 
 /**
  * Moves the column of [reader] with the mouse while its primary button drags it, which scrolling
