@@ -1,3 +1,11 @@
+// Based on Mihon (https://github.com/mihonapp/mihon, commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e)
+// app/src/main/java/eu/kanade/presentation/browse/SourcesScreen.kt
+// app/src/main/java/eu/kanade/presentation/browse/components/BaseSourceItem.kt
+// Section headings from Komikku (https://github.com/komikku-app/komikku, commit 1cda457c90aa92fee885c73ecf4037641ca8e107)
+// app/src/main/java/eu/kanade/presentation/browse/SourcesScreen.kt
+// Licensed under the Apache License, Version 2.0.
+// Renkan groups the rows by availability and uses its own source, account and setup actions.
+
 package app.renkan.ui
 
 import androidx.compose.foundation.Image
@@ -34,11 +42,11 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
-import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
@@ -53,6 +61,7 @@ import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -89,63 +98,80 @@ import app.renkan.source.sourceProblem
 /** The sources the person set up, and the ones installed extensions offer. */
 @Composable
 internal fun SourcesScreen(state: SourcesState, sources: Sources, onBack: () -> Unit, onSearch: () -> Unit, modifier: Modifier = Modifier) {
-    // What is typed is never saved with the screen's state, since it holds a key.
-    var settingUp by remember { mutableStateOf<SourceOffer?>(null) }
-    var changingKey by remember { mutableStateOf<ConfiguredSource?>(null) }
+    val canChoose = state.loaded && !state.unread && state.available
+    var settingUp by remember(sources, canChoose) { mutableStateOf<SourceOffer?>(null) }
+    var changingKey by remember(sources, canChoose) { mutableStateOf<ConfiguredSource?>(null) }
     SourceList("Sources", "Back to library", onBack, state, sources, modifier) {
-        if (!state.loaded) {
-            item { Explanation(CHECKING_EXTENSIONS) }
+        if (!state.loaded || state.unread) {
+            item(key = "status") {
+                Explanation(
+                    if (!state.loaded) CHECKING_EXTENSIONS else "Renkan couldn't read its sources. Restart Renkan.",
+                    Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
             return@SourceList
         }
-        if (state.unread) {
-            item { Explanation("Renkan couldn't read its sources. Restart Renkan.") }
-            return@SourceList
+        val (ready, unavailable) = state.sources.partition { state.available && it.standing == SourceStanding.Ready }
+        if (ready.isNotEmpty()) {
+            item(key = "search") { Button(onClick = onSearch, modifier = Modifier.repositoryContent()) { Text("Search all sources") } }
+            item(key = "configured") { SourceHeading("Your sources") }
+            items(ready, key = { "source:${it.id.value}" }) { source ->
+                SourceCard(source, sources, onChangeKey = { changingKey = source })
+            }
         }
-        item {
+        if (!state.available || unavailable.isNotEmpty()) {
+            item(key = "unavailable") { SourceHeading("Unavailable") }
+            if (!state.available) {
+                item(key = "check-failed") {
+                    Explanation(
+                        "Renkan couldn't check its extensions when it started, so no source can be used or set up. Restart Renkan.",
+                        Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                    )
+                }
+            }
+            items(unavailable, key = { "source:${it.id.value}" }) { source ->
+                SourceCard(source, sources, onChangeKey = { changingKey = source }, available = state.available)
+            }
+        }
+        if (!state.available) return@SourceList
+        item(key = "setup") { SourceHeading("Set up a source") }
+        item(key = "about") {
             Explanation("A source is a website or your own server, read through an extension you installed. Renkan asks it only when you browse it, open a chapter or check for new ones.")
         }
-        if (state.sources.any { it.standing == SourceStanding.Ready }) {
-            item { Button(onClick = onSearch, modifier = Modifier.repositoryContent()) { Text("Search all sources") } }
-        }
-        items(state.sources, key = { it.id.value }) { source -> SourceCard(source, sources, onChangeKey = { changingKey = source }) }
-        if (!state.available) {
-            item { Explanation("Renkan couldn't check its extensions when it started, so no source can be used or set up. Restart Renkan.") }
-            return@SourceList
-        }
-        item {
-            Text("Set up a source", Modifier.repositoryContent().semantics { heading() }, style = MaterialTheme.typography.titleLarge)
-        }
         if (state.needingUpdate.isNotEmpty()) {
-            item {
+            item(key = "update") {
                 val names = state.needingUpdate.joinToString(" and ")
                 Explanation("Update $names to set up its sources. The repository lists a newer version than the one you installed. Sources you already set up stay as they are.")
             }
         } else if (state.offers.isEmpty()) {
-            item {
+            item(key = "install") {
                 Explanation("A source needs an extension. Install it from an extension repository first. Some extensions need something Renkan doesn't support yet, so they aren't offered here.")
             }
         }
         items(state.offers, key = { "offer:${it.packageName}:${it.sourceId}" }) { offer ->
-            Row(Modifier.repositoryContent(), verticalAlignment = Alignment.CenterVertically) {
-                Text(if (offer.sites == null) offer.name.ifBlank { offer.sourceId.toString() } else offer.label, Modifier.weight(1f), style = MaterialTheme.typography.bodyLarge)
-                TextButton(onClick = { settingUp = offer }) { Text("Set up ${offer.label}") }
-            }
+            SourceRow(offer.label, if (offer.sites == null) "Your server" else "Website", "Set up") { settingUp = offer }
         }
     }
     settingUp?.let { offer ->
-        if (offer.sites != null) {
+        if (offer !in state.offers) {
+            SideEffect { settingUp = null }
+        } else if (offer.sites != null) {
             WebsiteSetUpDialog(offer, offer.sites, onDismiss = { settingUp = null }) { sites ->
                 settingUp = null
                 sources.setUpWebsite(offer, sites)
             }
         } else {
-            SignInDialog("Set up ${offer.name}", asksAddress = true, confirm = "Set up", onDismiss = { settingUp = null }) { address, key ->
+            SignInDialog("Set up ${offer.label}", asksAddress = true, confirm = "Set up", onDismiss = { settingUp = null }) { address, key ->
                 settingUp = null
                 sources.setUp(offer, address, key)
             }
         }
     }
     changingKey?.let { source ->
+        if (source !in state.sources) {
+            SideEffect { changingKey = null }
+            return@let
+        }
         SignInDialog("Change the key of ${source.name}", asksAddress = false, confirm = "Change key", onDismiss = { changingKey = null }) { _, key ->
             changingKey = null
             sources.changeKey(source.id, key)
@@ -179,36 +205,66 @@ internal fun SourceList(
     }
 }
 
+@Composable
+internal fun SourceHeading(text: String) {
+    Text(
+        text,
+        Modifier.repositoryContent().background(MaterialTheme.colorScheme.surfaceVariant, MaterialTheme.shapes.small)
+            .padding(horizontal = 12.dp, vertical = 8.dp).semantics { heading() },
+        style = MaterialTheme.typography.titleSmall,
+        color = MaterialTheme.colorScheme.onSurfaceVariant,
+    )
+}
+
+@Composable
+private fun SourceRow(name: String, detail: String, action: String, onClick: (() -> Unit)?) {
+    val click = if (onClick == null) Modifier else Modifier.clickable(role = Role.Button, onClickLabel = action, onClick = onClick)
+    Row(
+        Modifier.repositoryContent().then(click).heightIn(min = 48.dp).padding(horizontal = 12.dp, vertical = 6.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(name, style = MaterialTheme.typography.titleMedium)
+            Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        }
+        if (onClick != null) Text(action, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+    }
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SourceCard(source: ConfiguredSource, sources: Sources, onChangeKey: () -> Unit) {
-    var reconnecting by rememberSaveable { mutableStateOf(false) }
+private fun SourceCard(source: ConfiguredSource, sources: Sources, onChangeKey: () -> Unit, available: Boolean = true) {
+    var reconnecting by remember(sources, source, available) { mutableStateOf(false) }
     val standing = source.standing
-    Surface(Modifier.repositoryContent(), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
-        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(source.name, style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
-            Text(source.website?.run { sites.joinToString { it.address }.ifEmpty { "No sites allowed" } } ?: source.server, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
-            standing.explanation()?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-            source.website?.let(::refusedSites)?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                if (standing == SourceStanding.Ready) Button(onClick = { sources.browse(source.id) }) { Text("Browse ${source.name}") }
-                if (standing is SourceStanding.OtherExtension) TextButton(onClick = { reconnecting = true }) { Text("Use the installed extension…") }
-                if (source.website != null) {
-                    SitesButton(source, sources)
-                    if (standing == SourceStanding.Ready) WebsiteSignInButton(source, sources)
-                    if (source.website.signedIn) TextButton(onClick = { sources.signOut(source.id) }) { Text("Sign out") }
-                } else if (standing == SourceStanding.Ready || standing == SourceStanding.KeyMissing) {
-                    TextButton(onClick = onChangeKey) { Text("Change key") }
-                }
-                if (standing == SourceStanding.Off || standing == SourceStanding.OffWithoutExtension) {
-                    TextButton(onClick = { sources.setEnabled(source.id, true) }) { Text("Turn on") }
-                } else if (standing !is SourceStanding.OtherExtension) {
-                    TextButton(onClick = { sources.setEnabled(source.id, false) }) { Text("Turn off") }
-                }
+    val ready = available && standing == SourceStanding.Ready
+    val address = source.website?.run { sites.joinToString { it.address }.ifEmpty { "No sites allowed" } } ?: source.server
+    Column(Modifier.repositoryContent()) {
+        val browse: (() -> Unit)? = if (ready) { { sources.browse(source.id) } } else null
+        SourceRow(source.name, address, "Browse", browse)
+        if (available || standing != SourceStanding.ExtensionsUnavailable) {
+            standing.explanation()?.let { Text(it, Modifier.padding(horizontal = 12.dp), style = MaterialTheme.typography.bodyMedium) }
+        }
+        source.website?.let(::refusedSites)?.let {
+            Text(it, Modifier.padding(horizontal = 12.dp).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
+        }
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (available && standing is SourceStanding.OtherExtension) TextButton(onClick = { reconnecting = true }) { Text("Use the installed extension…") }
+            if (source.website != null) {
+                SitesButton(source, sources)
+                if (ready) WebsiteSignInButton(source, sources)
+                if (source.website.signedIn) TextButton(onClick = { sources.signOut(source.id) }) { Text("Sign out") }
+            } else if (ready || (available && standing == SourceStanding.KeyMissing)) {
+                TextButton(onClick = onChangeKey) { Text("Change key") }
+            }
+            if (standing == SourceStanding.Off || standing == SourceStanding.OffWithoutExtension) {
+                TextButton(onClick = { sources.setEnabled(source.id, true) }) { Text("Turn on") }
+            } else if (standing !is SourceStanding.OtherExtension) {
+                TextButton(onClick = { sources.setEnabled(source.id, false) }) { Text("Turn off") }
             }
         }
     }
-    if (reconnecting && standing is SourceStanding.OtherExtension) {
+    if (available && reconnecting && standing is SourceStanding.OtherExtension) {
         AlertDialog(
             onDismissRequest = { reconnecting = false },
             title = { Text("Use the installed extension for ${source.name}?") },
