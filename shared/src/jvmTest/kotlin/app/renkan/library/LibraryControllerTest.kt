@@ -1552,6 +1552,25 @@ class LibraryControllerTest {
     }
 
     @Test
+    fun aFailedQueueReadAfterRemovalKeepsTheRemovalNoticeAndUndo() = library {
+        remoteEdition("Remote")
+        val controller = LibraryController(databasePath, PathDocuments(), picker, grants, scope, onEditionRemoved = {
+            error("Could not read the queue")
+        })
+        try {
+            val remote = controller.idle().edition("Remote")
+            controller.removeEdition(remote.id)
+            val removed = controller.awaitState { it.removed.any { title -> title.id == remote.id } && !it.savingEditionChange }
+            assertEquals("Removed “Remote” from your library. Renkan keeps its reading data so you can restore it. Nothing changed at its source.", removed.notice)
+            assertEquals(remote.id, removed.undoableRemoval)
+            controller.restoreEdition(remote.id)
+            controller.awaitState { it.removed.isEmpty() && !it.savingEditionChange }
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
     fun removingASourceTitleEndsItsDownloadAfterTheRemovalCommits() = library {
         remoteEdition("Remote")
         val stopped = CompletableDeferred<EditionId>()

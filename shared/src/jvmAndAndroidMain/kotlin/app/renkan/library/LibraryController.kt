@@ -654,7 +654,14 @@ class LibraryController internal constructor(
         val title = if (edition.importedFrom == null) edition.label() else "Imported title"
         editAlone(refusal = "“$title” wasn't removed because another action was running. Try again.") { db ->
             db.write { it.removeEdition(editionId, Clock.System.now()) }
-            if (edition.fromSource) onEditionRemoved(editionId)
+            if (edition.fromSource) {
+                try {
+                    onEditionRemoved(editionId)
+                } catch (failure: Exception) {
+                    if (failure is CancellationException) throw failure
+                    // The removal and the pause of its requests have already committed.
+                }
+            }
             val kept = if (edition.importedFrom != null) {
                 "Renkan keeps the imported chapters and reading data so you can restore them."
             } else if (edition.fromSource) {
