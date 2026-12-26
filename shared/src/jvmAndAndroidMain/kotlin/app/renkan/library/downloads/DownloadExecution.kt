@@ -41,8 +41,9 @@ class DownloadExecution {
     }
 
     @Synchronized
-    internal fun requestIfHeld(id: Int, unmeteredOnly: Boolean): Boolean {
-        val hold = holds[id] ?: return false
+    internal fun requestIfHeld(id: Int, unmeteredOnly: Boolean, pending: () -> Boolean = { false }): Boolean {
+        // Android can still report a job as pending while its hold is closing.
+        val hold = holds[id] ?: return pending()
         if (!hold.accepting || hold.unmeteredOnly != unmeteredOnly) return false
         hold.epoch++
         return true

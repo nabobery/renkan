@@ -29,7 +29,7 @@ internal fun scheduleTransfer(first: Transfer, cancel: (Int) -> Unit = {}, sched
         if (!expedited && !schedule(Transfer.Regular)) return false
     }
 
-    cancel(if (initiated) DownloadJobScheduler.JOB_ID else DownloadJobScheduler.PERSON_ID)
+    if (initiated) cancel(DownloadJobScheduler.JOB_ID)
     cancel(DownloadJobScheduler.CONTINUATION_ID)
     return true
 }
@@ -38,9 +38,10 @@ internal fun scheduleTransfer(first: Transfer, cancel: (Int) -> Unit = {}, sched
 class DownloadJobScheduler internal constructor(
     private val sdk: Int,
     private val cancel: (Int) -> Unit,
+    private val pendingPersonRule: () -> Boolean? = { null },
     private val submit: (Transfer, id: Int, unmeteredOnly: Boolean) -> Boolean,
 ) {
-    private constructor(jobs: AndroidTransfers) : this(Build.VERSION.SDK_INT, jobs::cancel, jobs::submit)
+    private constructor(jobs: AndroidTransfers) : this(Build.VERSION.SDK_INT, jobs::cancel, jobs::pendingPersonRule, jobs::submit)
     constructor(context: Context) : this(AndroidTransfers(context))
 
     @RequiresPermission(Manifest.permission.RUN_USER_INITIATED_JOBS)
@@ -52,8 +53,14 @@ class DownloadJobScheduler internal constructor(
 
     private fun start(execution: DownloadExecution, first: Transfer, unmeteredOnly: Boolean) =
         scheduleTransfer(first, { execution.cancelPending(it, cancel) }) { kind ->
-            val id = if (kind == Transfer.UserInitiated) PERSON_ID else JOB_ID
-            execution.requestIfHeld(id, unmeteredOnly) || submit(kind, id, unmeteredOnly)
+            if (kind == Transfer.UserInitiated) {
+                execution.requestIfHeld(PERSON_ID, unmeteredOnly) || submit(kind, PERSON_ID, unmeteredOnly)
+            } else {
+                execution.requestIfHeld(JOB_ID, unmeteredOnly) ||
+                    execution.requestIfHeld(CONTINUATION_ID, unmeteredOnly) ||
+                    execution.requestIfHeld(PERSON_ID, unmeteredOnly) { sdk >= 34 && pendingPersonRule() == unmeteredOnly } ||
+                    submit(kind, JOB_ID, unmeteredOnly)
+            }
         }
 
     internal fun regular(unmeteredOnly: Boolean) = submit(Transfer.Regular, CONTINUATION_ID, unmeteredOnly)
@@ -63,6 +70,8 @@ class DownloadJobScheduler internal constructor(
         private val service = ComponentName(context, DownloadJobService::class.java)
 
         fun cancel(id: Int) = scheduler.cancel(id)
+
+        fun pendingPersonRule(): Boolean? = scheduler.getPendingJob(PERSON_ID)?.extras?.getBoolean(UNMETERED, true)
 
         @RequiresPermission(Manifest.permission.RUN_USER_INITIATED_JOBS, conditional = true)
         fun submit(transfer: Transfer, id: Int, unmeteredOnly: Boolean): Boolean {

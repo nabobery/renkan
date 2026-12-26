@@ -11,6 +11,44 @@ import kotlinx.coroutines.runBlocking
 
 class DownloadJobPolicyTest {
     @Test
+    fun backgroundWorkKeepsAWaitingUserInitiatedJobEvenWhenTheNetworkRuleDiffers() {
+        val execution = DownloadExecution()
+        val submitted = mutableListOf<Int>()
+        val cancelled = mutableListOf<Int>()
+        val scheduler = DownloadJobScheduler(34, { cancelled += it }, pendingPersonRule = { true }) { _, id, _ ->
+            submitted += id
+            true
+        }
+        assertTrue(scheduler.backgroundStarted(execution))
+        assertTrue(scheduler.personStarted(execution))
+        assertTrue(submitted.isEmpty())
+        assertTrue(scheduler.backgroundStarted(execution, unmeteredOnly = false))
+        assertEquals(listOf(DownloadJobScheduler.JOB_ID), submitted)
+        assertFalse(DownloadJobScheduler.PERSON_ID in cancelled)
+    }
+
+    @Test
+    fun aHiddenStartCanJoinAnyAcceptingTransferAndAdvancesItsEpoch() {
+        for (id in listOf(DownloadJobScheduler.PERSON_ID, DownloadJobScheduler.CONTINUATION_ID, DownloadJobScheduler.JOB_ID)) {
+            val execution = DownloadExecution()
+            execution.acquire(id)
+            val submitted = mutableListOf<Int>()
+            val scheduler = DownloadJobScheduler(34, {}, pendingPersonRule = { if (id == DownloadJobScheduler.PERSON_ID) true else null }) { _, job, _ ->
+                submitted += job
+                true
+            }
+            val epoch = execution.requestEpoch(id)
+            assertTrue(scheduler.backgroundStarted(execution))
+            assertTrue(scheduler.personStarted(execution))
+            assertTrue(submitted.isEmpty())
+            assertEquals(epoch + 2, execution.requestEpoch(id))
+            assertTrue(execution.finishIfUnchanged(id, epoch + 2))
+            assertTrue(scheduler.backgroundStarted(execution))
+            assertEquals(listOf(DownloadJobScheduler.JOB_ID), submitted)
+        }
+    }
+
+    @Test
     fun backgroundStartsReuseTheJobWithItsActualNetworkRule() = runBlocking {
         val execution = DownloadExecution()
         val starts = DownloadJobStarts(this, execution)
@@ -37,7 +75,7 @@ class DownloadJobPolicyTest {
             val execution = DownloadExecution()
             execution.shown(shown)
             val held = if (shown) DownloadJobScheduler.PERSON_ID else DownloadJobScheduler.JOB_ID
-            val other = if (shown) DownloadJobScheduler.JOB_ID else DownloadJobScheduler.PERSON_ID
+            val other = if (shown) listOf(DownloadJobScheduler.JOB_ID) else emptyList()
             execution.acquire(held)
             val cancelled = mutableListOf<Int>()
             val submitted = mutableListOf<Int>()
@@ -46,7 +84,7 @@ class DownloadJobPolicyTest {
                 true
             }
             assertTrue(scheduler.personStarted(execution))
-            assertEquals(listOf(other, DownloadJobScheduler.CONTINUATION_ID), cancelled)
+            assertEquals(other + DownloadJobScheduler.CONTINUATION_ID, cancelled)
             assertTrue(submitted.isEmpty())
             assertTrue(scheduler.personStarted(execution, unmeteredOnly = false))
             assertEquals(listOf(held), submitted)
@@ -104,7 +142,6 @@ class DownloadJobPolicyTest {
     @Test
     fun aFreshTransferReplacesOtherPendingJobsOnlyAfterAcceptance() {
         val cancelled = mutableSetOf<Int>()
-        val person = DownloadJobScheduler.PERSON_ID
         val background = DownloadJobScheduler.JOB_ID
         val continuation = DownloadJobScheduler.CONTINUATION_ID
         assertFalse(scheduleTransfer(Transfer.UserInitiated, { cancelled += it }) { false })
@@ -113,7 +150,7 @@ class DownloadJobPolicyTest {
         assertEquals(setOf(background, continuation), cancelled)
         cancelled.clear()
         assertTrue(scheduleTransfer(Transfer.UserInitiated, { cancelled += it }) { it == Transfer.Expedited })
-        assertEquals(setOf(person, continuation), cancelled)
+        assertEquals(setOf(continuation), cancelled)
     }
 
     @Test
