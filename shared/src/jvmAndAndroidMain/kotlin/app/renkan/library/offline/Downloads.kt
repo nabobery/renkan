@@ -65,7 +65,7 @@ class Downloads(
                 requireInLibrary()
             }
         }
-        val (request, changed) = try {
+        val request = try {
             if (copy != null && copy.state != OfflineCopyState.Releasing) {
                 try {
                     store()?.dropDamaged(copy.id, beforeDeleting = { holdTitle() })
@@ -78,21 +78,19 @@ class Downloads(
         } finally {
             if (held) membership.unlock()
         }
-        if (changed) notifyQueue()
+        notifyQueue()
         return request
     }
 
-    private suspend fun enqueueAgain(db: LibraryDatabase, chapterId: ChapterId): Pair<DownloadRequest, Boolean> =
+    private suspend fun enqueueAgain(db: LibraryDatabase, chapterId: ChapterId): DownloadRequest =
         db.write { writer ->
-            val previous = writer.downloads.requestFor(chapterId)
             val request = writer.downloads.enqueue(listOf(chapterId), DownloadOrigin.Person, clock()).single()
             when (request.status) {
                 is DownloadStatus.Failed -> writer.downloads.retry(request.id, DownloadState.Failed)
                 DownloadStatus.Paused(DownloadPause.ByPerson) -> writer.downloads.resume(request.id, request.status)
                 else -> Unit
             }
-            val current = checkNotNull(writer.downloads.request(request.id))
-            current to (current != previous)
+            checkNotNull(writer.downloads.request(request.id))
         }
 
     /**

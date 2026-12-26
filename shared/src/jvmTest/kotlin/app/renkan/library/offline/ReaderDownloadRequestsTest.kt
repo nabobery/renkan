@@ -10,6 +10,7 @@ import app.renkan.library.storage.DownloadOutcome
 import app.renkan.library.storage.DownloadRequest
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
+import app.renkan.library.storage.rawExecute
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -118,7 +119,27 @@ class ReaderDownloadRequestsTest {
     }
 
     @Test
-    fun onlyChangesSignalAndAFailedSignalKeepsBothCommittedResults() = queueTest {
+    fun askingAgainForTheSameRequestRetriesAnUnsavedOutcome() = queueTest {
+        val chapter = chapters(source()).first()
+        enqueue(chapter)
+        rawExecute(path, "CREATE TRIGGER refuse_finish BEFORE DELETE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        val runtime = runtime(LazyOfflineStore { store })
+        try {
+            val running = checkNotNull(runtime.open()).queue
+            running.state.first { it.stopped == DownloadQueueStop.StatusNotSaved && it.running == null }
+            val unchanged = checkNotNull(request(chapter))
+            rawExecute(path, "DROP TRIGGER refuse_finish")
+            assertEquals(unchanged, runtime.readerRequests.downloadAgain(chapter))
+            withTimeout(5.seconds) { running.state.first { it.stopped == null } }
+            assertNull(request(chapter))
+            assertEquals(listOf(0, 1, 2), requested.map { it.second })
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun everySuccessfulRequestSignalsAndAFailedSignalKeepsTheCommittedResult() = queueTest {
         val (one, two) = chapters(source())
         val failed = changedPages(two)
         val seen = mutableListOf<List<DownloadRequest>>()
@@ -131,14 +152,15 @@ class ReaderDownloadRequestsTest {
         assertEquals(requested, request(one))
         assertEquals(requested, seen.single().single { it.chapterId == one })
         assertEquals(requested, actions.downloadAgain(one))
+        assertEquals(2, seen.size)
         assertEquals(NewDownloadPages.Stale, actions.useNewPages(one))
-        assertEquals(1, seen.size)
+        assertEquals(2, seen.size)
 
         assertEquals(NewDownloadPages.Queued, actions.useNewPages(two))
         val retried = seen.last().single { it.id == failed.id }
         assertEquals(DownloadStatus.Queued(), retried.status)
         assertEquals(retried, request(two))
-        assertEquals(2, seen.size)
+        assertEquals(3, seen.size)
     }
 
     @Test
