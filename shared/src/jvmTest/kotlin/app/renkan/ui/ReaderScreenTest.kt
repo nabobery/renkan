@@ -11,9 +11,13 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.MouseButton
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
@@ -21,7 +25,9 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasProgressBarRangeInfo
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
@@ -41,8 +47,10 @@ import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.test.v2.runDesktopComposeUiTest
+import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
 import app.renkan.library.LibraryActivity
 import app.renkan.library.LibraryQuestion
 import app.renkan.library.storage.ReadingDirection
@@ -54,6 +62,7 @@ import app.renkan.reader.ReaderView
 import app.renkan.reader.VisiblePage
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalTestApi::class)
@@ -625,6 +634,26 @@ class ReaderScreenTest {
     }
 
     @Test
+    fun pageNumbersFitAtTripleTextSizeAndTheChapterTitleRemainsAccessible() = runDesktopComposeUiTest(width = 360, height = 664) {
+        val reader = FakeReader("Ch. 7", showing)
+        setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 3f)) {
+                RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}, library = chapterActions(mutableListOf())) }
+            }
+        }
+        val indicator = onNodeWithText("Pages 3–4").assertIsDisplayed()
+        val layouts = mutableListOf<TextLayoutResult>()
+        indicator.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action!!(layouts)
+        val layout = layouts.single()
+        assertFalse(layout.hasVisualOverflow, "Page numbers overflowed ${layout.size} at ${layout.layoutInput.style.fontSize}")
+        assertFalse(layout.isLineEllipsized(0))
+        indicator.assertHeightIsAtLeast(42.dp)
+        onNodeWithContentDescription(reader.title).assertIsDisplayed()
+        onNodeWithText(reader.title).assertDoesNotExist()
+        assertEquals(listOf(360 to 600), reader.viewports)
+    }
+
+    @Test
     fun largeTypeKeepsTheSheetAndStackedRecoveryActionsReachable() = runDesktopComposeUiTest(width = 360, height = 360) {
         val problem = ReaderProblem("The downloaded page is damaged.", setOf(ReaderAction.Retry, ReaderAction.DownloadAgain))
         val reader = FakeReader("A long chapter title ".repeat(8))
@@ -639,14 +668,25 @@ class ReaderScreenTest {
         waitForIdle()
         val viewport = reader.viewports.toList()
         assertTrue(viewport.isNotEmpty())
-        reader.view.value = showing.copy(problem = problem, offersReadMark = true, claimedPage = 3)
+        reader.view.value = showing.copy(
+            pages = showing.pages.map { it.copy(top = it.top - 200f, bottom = it.bottom - 200f) },
+            problem = problem,
+            offersReadMark = true,
+            claimedPage = 3,
+        )
         onNodeWithText("Pages 3–4").assertIsDisplayed()
         assertEquals(viewport, reader.viewports)
         onNodeWithContentDescription("Reading mode").performClick()
         onNodeWithText("Top to bottom").performScrollTo().assertIsDisplayed().assertIsSelected()
         onNodeWithText("Close").performClick()
+        val overlay = onNode(
+            SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange) and hasAnyDescendant(hasText(problem.message)),
+        )
+        fun scrollOffset() = overlay.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+        val before = scrollOffset()
         onNodeWithText(problem.message).performMouseInput { moveTo(center); scroll(3f) }
         waitForIdle()
+        assertTrue(scrollOffset() > before)
         assertEquals(emptyList(), reader.scrolls)
         for (label in listOf("Retry", "Download again", "Mark as read", "Not now", "Your place couldn't be saved.", "Cancel")) {
             onNodeWithText(label).performScrollTo().assertIsDisplayed()

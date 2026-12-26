@@ -37,6 +37,7 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.text.TextAutoSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -57,6 +58,7 @@ import androidx.compose.material3.rememberBottomSheetState
 import androidx.compose.material3.surfaceColorAtElevation
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.MutableIntState
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -118,6 +120,7 @@ import app.renkan.reader.ReaderView
 import app.renkan.reader.VisiblePage
 import app.renkan.reader.drawnColumns
 import app.renkan.reader.drawnRows
+import app.renkan.reader.snapEdge
 import kotlin.math.abs
 import kotlin.math.roundToInt
 
@@ -162,6 +165,7 @@ class ReaderLibraryActions(
 fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier = Modifier, library: ReaderLibraryActions? = null) {
     val view by reader.view.collectAsState()
     val focus = remember { FocusRequester() }
+    val viewHeight = remember { mutableIntStateOf(0) }
     val shown = view as? ReaderView.Showing
     val questionOpen = library?.questionOpen == true
     var modeOpen by remember(questionOpen, shown != null) { mutableStateOf(false) }
@@ -182,18 +186,7 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
             val mirrored = if (LocalLayoutDirection.current == LayoutDirection.Rtl) Modifier.scale(-1f, 1f) else Modifier
             TopAppBar(
                 colors = TopAppBarDefaults.topAppBarColors(containerColor = MaterialTheme.colorScheme.surfaceColorAtElevation(3.dp)),
-                title = {
-                    Column(Modifier.heightIn(max = TopAppBarDefaults.TopAppBarExpandedHeight)) {
-                        Text(
-                            reader.title,
-                            style = MaterialTheme.typography.titleSmall,
-                            lineHeight = 18.sp,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis,
-                        )
-                        PageIndicator(shown?.pages.orEmpty())
-                    }
-                },
+                title = { ReaderTitle(reader.title, shown?.pages?.pageNumbers(viewHeight.intValue)) },
                 navigationIcon = {
                     IconButton(onClick = onBack) { Icon(BackArrow, contentDescription = "Back to library", modifier = mirrored) }
                 },
@@ -222,7 +215,7 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding),
         ) {
-            Pages(reader, shown, focus, questionOpen || modeOpen, scrolling, turn, onBack)
+            Pages(reader, shown, viewHeight, focus, questionOpen || modeOpen, scrolling, turn, onBack)
             val retry: () -> Unit = {
                 reader.retry()
                 focus.requestFocus()
@@ -371,19 +364,48 @@ private fun Bar(content: @Composable () -> Unit) {
     }
 }
 
+private fun List<VisiblePage>.pageNumbers(viewHeight: Int): String? {
+    fun VisiblePage.hasRows() = maxOf(0, snapEdge(top)) < minOf(viewHeight, snapEdge(bottom))
+    val first = firstOrNull { it.hasRows() }?.number ?: return null
+    val last = last { it.hasRows() }.number
+    return if (first == last) "Page $first" else "Pages $first–$last"
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun PageIndicator(pages: List<VisiblePage>) {
-    if (pages.isEmpty()) return
-    val label = if (pages.size == 1) "Page ${pages.first().number}" else "Pages ${pages.first().number}–${pages.last().number}"
-    Text(
-        label,
-        style = MaterialTheme.typography.labelSmall,
-        lineHeight = 14.sp,
-        fontWeight = FontWeight.Bold,
-        color = MaterialTheme.colorScheme.onSurfaceVariant,
-        maxLines = 1,
-        overflow = TextOverflow.Ellipsis,
-    )
+private fun ReaderTitle(title: String, pageNumbers: String?) {
+    val barHeight = TopAppBarDefaults.TopAppBarExpandedHeight
+    val titleLine = 18.sp
+    val pageLine = 14.sp
+    val showTitle = pageNumbers == null || with(LocalDensity.current) {
+        titleLine.roundToPx() + pageLine.roundToPx() <= barHeight.roundToPx()
+    }
+    Column(Modifier.heightIn(max = barHeight).semantics { if (!showTitle) contentDescription = title }) {
+        if (showTitle) {
+            Text(
+                title,
+                style = MaterialTheme.typography.titleSmall,
+                lineHeight = titleLine,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+        if (pageNumbers != null) {
+            Text(
+                pageNumbers,
+                style = MaterialTheme.typography.labelSmall,
+                autoSize = if (showTitle) null else TextAutoSize.StepBased(
+                    minFontSize = 6.sp,
+                    maxFontSize = MaterialTheme.typography.labelSmall.fontSize,
+                ),
+                lineHeight = pageLine,
+                fontWeight = FontWeight.Bold,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+            )
+        }
+    }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -462,6 +484,7 @@ private fun Choice(label: String, selected: Boolean, enabled: Boolean, onClick: 
 private fun Pages(
     reader: ChapterReader,
     shown: ReaderView.Showing?,
+    viewHeight: MutableIntState,
     focus: FocusRequester,
     modalOpen: Boolean,
     scrolling: ScrollableState,
@@ -469,7 +492,6 @@ private fun Pages(
     onBack: () -> Unit,
 ) {
     LaunchedEffect(focus, modalOpen) { if (!modalOpen) focus.requestFocus() }
-    val viewHeight = remember { mutableIntStateOf(0) }
     val paged = shown != null && shown.mode != ReadingMode.Continuous
     val direction = shown?.direction ?: ReadingDirection.TopToBottom
     val swipeDistance = with(LocalDensity.current) { SWIPE_DISTANCE.toPx() }
