@@ -17,6 +17,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.v2.runComposeUiTest
 import app.renkan.library.offline.DownloadController
+import app.renkan.library.offline.DownloadQueueStop
 import app.renkan.library.offline.QueueFixture
 import app.renkan.library.offline.queueTest
 import app.renkan.library.downloads.DownloadNotice
@@ -29,6 +30,8 @@ import app.renkan.library.storage.DownloadRequestId
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.SourceInstanceId
+import app.renkan.library.storage.rawExecute
+import kotlinx.coroutines.flow.first
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
@@ -171,6 +174,36 @@ class DownloadQueueScreenTest {
             if (status == DownloadStatus.Failed(DownloadFailure.RetriesExhausted)) onNodeWithText("Retry").assertExists() else onNodeWithText("Retry").assertDoesNotExist()
         }
         assertEquals(emptyList(), calls)
+    }
+
+    @Test
+    fun aFullDeviceExplainsWhyDownloadsStopped() = stoppedQueue(
+        DownloadQueueStop.StorageFull, "Downloads stopped because the device is full.",
+    ) { files.free = QueueFixture.HEADROOM }
+
+    @Test
+    fun unavailableStorageExplainsWhyDownloadsStopped() = stoppedQueue(
+        DownloadQueueStop.StorageUnavailable, "Downloads stopped because the device could not store the pages.",
+    ) { files.corrupt = true }
+
+    @Test
+    fun anUnsavedOutcomeExplainsWhyDownloadsStopped() = stoppedQueue(
+        DownloadQueueStop.StatusNotSaved, "Downloads stopped because Renkan could not save the queue status.",
+    ) {
+        rawExecute(path, "CREATE TRIGGER refuse_finish BEFORE DELETE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
+    }
+
+    private fun stoppedQueue(reason: DownloadQueueStop, message: String, prepare: QueueFixture.() -> Unit) = queueTest {
+        enqueue(chapters(source()).first())
+        prepare()
+        val downloads = DownloadController(db, gateway, queue, scope)
+        start()
+        queue.state.first { it.stopped == reason && it.running == null }
+        runComposeUiTest {
+            setContent { DownloadQueueScreen(downloads, onBack = {}) }
+            waitUntil(timeoutMillis = 5_000) { downloads.state.value.rows.size == 1 }
+            onNodeWithText(message).assertExists()
+        }
     }
 
     @Test

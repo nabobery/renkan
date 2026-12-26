@@ -61,6 +61,7 @@ import app.renkan.library.downloads.DownloadQueueSection
 import app.renkan.library.downloads.DownloadQueueState
 import app.renkan.library.downloads.Downloads
 import app.renkan.library.downloads.words
+import app.renkan.library.offline.DownloadQueueStop
 import app.renkan.library.storage.DownloadFailure
 import app.renkan.library.storage.DownloadRequestId
 import app.renkan.library.storage.DownloadState
@@ -121,6 +122,18 @@ fun DownloadQueueScreen(
                         if (state.canPauseAll) TextButton(onClick = onPauseAll) { Text("Pause all") }
                         if (state.canResumeAll) TextButton(onClick = onResumeAll) { Text("Resume all") }
                     }
+                }
+                state.stopped?.let { reason ->
+                    Text(
+                        when (reason) {
+                            DownloadQueueStop.StorageFull -> "Downloads stopped because the device is full."
+                            DownloadQueueStop.StorageUnavailable -> "Downloads stopped because the device could not store the pages."
+                            DownloadQueueStop.StatusNotSaved -> "Downloads stopped because Renkan could not save the queue status."
+                        },
+                        Modifier.padding(horizontal = 16.dp, vertical = 4.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                        color = MaterialTheme.colorScheme.error,
+                    )
                 }
                 if (message != null) DownloadMessage(message, dismissMessage)
             }

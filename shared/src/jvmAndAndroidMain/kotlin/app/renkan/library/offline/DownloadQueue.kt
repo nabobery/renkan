@@ -53,18 +53,6 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
 
-/** Why the whole queue stopped. Kept in memory only. */
-enum class DownloadQueueStop {
-    /** The device has no room for the next page and the margin. */
-    StorageFull,
-
-    /** The device refused a page's file or gave back other bytes. */
-    StorageUnavailable,
-
-    /** The library could not store how an attempt ended, or anything else the queue had to write. */
-    StatusNotSaved,
-}
-
 /**
  * What the queue does now. [running] is the request being downloaded, [stopped] why nothing runs, if so, and
  * [waitingForTurn] whether the running download waits for its source's turn. [hold] says which network rule or

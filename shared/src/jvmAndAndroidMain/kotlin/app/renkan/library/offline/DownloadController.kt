@@ -44,17 +44,18 @@ class DownloadController(
 
     override val state = combine(library.changes, queue.state) { _, current ->
         try {
-            rows(current.running)
+            rows(current)
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
             notice.value = "Could not read the download queue."
-            QueueRows()
+            QueueRows(stopped = current.stopped)
         }
     }.stateIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), QueueRows(loading = true))
 
-    private suspend fun rows(running: DownloadRequestId?) = library.read { reader ->
+    private suspend fun rows(current: DownloadQueueState) = library.read { reader ->
+        val running = current.running
         val requests = reader.downloads.requests()
-        if (requests.isEmpty()) return@read QueueRows()
+        if (requests.isEmpty()) return@read QueueRows(stopped = current.stopped)
         val sources = reader.remote.sources().associate { it.id to ShownSource(it.id, it.displayName) }
         val details = reader.display.downloadDetails(running)
         QueueRows(requests.map { request ->
@@ -65,7 +66,7 @@ class DownloadController(
                 request.id, if (item.hidden) hiddenSource else item.source?.let(sources::get) ?: unknownSource,
                 item.title, item.chapter, request.status, progress, active,
             )
-        })
+        }, stopped = current.stopped)
     }
 
     override suspend fun account(source: SourceInstanceId): AccountToken? = try {

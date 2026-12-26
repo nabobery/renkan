@@ -4,6 +4,7 @@
 
 package app.renkan.library.downloads
 
+import app.renkan.library.offline.DownloadQueueStop
 import app.renkan.library.storage.DownloadPause
 import app.renkan.library.storage.DownloadRequestId
 import app.renkan.library.storage.DownloadStatus
@@ -35,11 +36,16 @@ data class DownloadQueueRow(
 data class DownloadQueueSection(val source: DownloadSource, val rows: List<DownloadQueueRow>)
 
 /**
- * What the download queue screen shows: [rows] in queue order, and whether the person paused the queue. Sections
+ * The [rows] in queue order, whether the person [paused] the queue and why it [stopped], if it did. Sections
  * follow the order in which their sources first appear in the queue. The state keeps its own copy of the rows it is
  * given, so changing the caller's list afterwards changes nothing here.
  */
-class DownloadQueueState(rows: List<DownloadQueueRow> = emptyList(), val paused: Boolean = false, val loading: Boolean = false) {
+class DownloadQueueState(
+    rows: List<DownloadQueueRow> = emptyList(),
+    val paused: Boolean = false,
+    val loading: Boolean = false,
+    val stopped: DownloadQueueStop? = null,
+) {
     val rows: List<DownloadQueueRow> = rows.toList()
 
     init {
@@ -59,9 +65,10 @@ class DownloadQueueState(rows: List<DownloadQueueRow> = emptyList(), val paused:
 
     val sections: List<DownloadQueueSection> = this.rows.groupBy { it.source.id }.map { (_, rows) -> DownloadQueueSection(rows.first().source, rows) }
 
-    override fun equals(other: Any?) = other is DownloadQueueState && rows == other.rows && paused == other.paused && loading == other.loading
+    override fun equals(other: Any?) = other is DownloadQueueState &&
+        rows == other.rows && paused == other.paused && loading == other.loading && stopped == other.stopped
 
-    override fun hashCode() = 31 * (31 * rows.hashCode() + paused.hashCode()) + loading.hashCode()
+    override fun hashCode() = 31 * (31 * (31 * rows.hashCode() + paused.hashCode()) + loading.hashCode()) + stopped.hashCode()
 
-    override fun toString() = "DownloadQueueState(rows=$rows, paused=$paused, loading=$loading)"
+    override fun toString() = "DownloadQueueState(rows=$rows, paused=$paused, loading=$loading, stopped=$stopped)"
 }
