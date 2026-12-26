@@ -73,6 +73,55 @@ class OfflineStoreTest {
         assertFailsWith<OfflineStorageException> { runBlocking { block() } }.failure
 
     @Test
+    fun aFailedDeletionStillReleasesOtherMarkedCopiesAndReportsEachFailure(): Unit = runBlocking {
+        val first = rows.add()
+        val second = rows.add()
+        val third = rows.add()
+        val copies = listOf(first, second, third)
+        open().use { store ->
+            for (copy in copies) store.keepPage(copy, 0)
+            val denied = IOException("Access denied")
+            val unavailable = IOException("Directory unavailable")
+            files.inspecting = { path ->
+                if (path.name == first.value) throw denied
+                if (path.name == third.value) throw unavailable
+            }
+            val failure = assertFailsWith<IOException> {
+                store.releaseSelected {
+                    copies.onEach { assertTrue(rows.markReleasing(it)) }
+                }
+            }
+            assertEquals(denied.message, failure.message)
+            assertFalse(folder(second).exists())
+            assertNull(rows.stateOf(second))
+            assertEquals(1L, store.changes.value)
+            assertEquals(unavailable.message, failure.suppressedExceptions.single().message)
+            for (copy in listOf(first, third)) {
+                assertTrue(folder(copy).exists())
+                assertEquals(OfflineCopyState.Releasing, rows.stateOf(copy))
+            }
+        }
+    }
+
+    @Test
+    fun aFailedDeletionDoesNotHideCancellationOrContinuePastIt(): Unit = runBlocking {
+        val copies = List(3) { rows.add() }
+        open().use { store ->
+            for (copy in copies) store.keepPage(copy, 0)
+            files.inspecting = { path ->
+                if (path.name == copies[0].value) throw IOException("Access denied")
+                if (path.name == copies[1].value) throw CancellationException()
+            }
+            assertFailsWith<CancellationException> {
+                store.releaseSelected { copies.onEach { assertTrue(rows.markReleasing(it)) } }
+            }
+            assertTrue(folder(copies.last()).exists())
+            assertEquals(OfflineCopyState.Releasing, rows.stateOf(copies.last()))
+            assertEquals(0L, store.changes.value)
+        }
+    }
+
+    @Test
     fun keptPagesAreMovedIntoPlaceAndRecordedAfterwards(): Unit = runBlocking {
         val copy = rows.add()
         open().use { store ->

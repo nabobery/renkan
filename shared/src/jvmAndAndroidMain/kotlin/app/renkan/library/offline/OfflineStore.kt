@@ -20,6 +20,7 @@ import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -232,7 +233,18 @@ class OfflineStore private constructor(
                 }
             }
         }
-        for ((copy, leased) in marked) finishRelease(copy, leased)
+        var firstFailure: Exception? = null
+        for ((copy, leased) in marked) {
+            try {
+                finishRelease(copy, leased)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (firstFailure == null) firstFailure = failure
+                else if (failure !== firstFailure) firstFailure.addSuppressed(failure)
+            }
+        }
+        firstFailure?.let { throw it }
     }
 
     private suspend fun finishRelease(copy: OfflineCopyId, leased: CompletableDeferred<Unit>?) {
