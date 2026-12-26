@@ -156,6 +156,9 @@ internal class FaultyFiles : OfflineFiles {
     /** Runs before a kept file at [it] is opened for reading. */
     var opening: (Path) -> Unit = {}
 
+    /** Runs before the device is asked what [it] is. */
+    var inspecting: (Path) -> Unit = {}
+
     override fun create(path: Path): PartialFile {
         creating(path)
         val real = OfflineFiles.System.create(path)
@@ -194,6 +197,7 @@ internal class FaultyFiles : OfflineFiles {
     override fun usableSpace(directory: Path): Long = free
 
     override fun attributes(path: Path): BasicFileAttributes? {
+        inspecting(path)
         if (path in unreadable) throw IOException("The device could not tell what the file is.")
         unreadableAfter[path]?.let { left ->
             if (left == 0) throw IOException("The device could not tell what the file is.")

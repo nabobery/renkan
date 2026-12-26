@@ -469,6 +469,40 @@ class OfflineReadingTest {
     }
 
     @Test
+    fun removingATitleWaitsForADownloadAgainThatCheckedItUntilTheChapterWasAskedFor() = offlineTest {
+        val (edition, chapters) = chapters()
+        val chapter = chapters.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        val file = file(chapter, 1)
+        file.writeBytes(file.readBytes().also { it[it.size / 2] = (it[it.size / 2] + 1).toByte() })
+        val last = file(chapter, 2)
+        val folder = last.parent
+        val readBack = java.util.concurrent.atomic.AtomicBoolean(false)
+        val deleting = CompletableDeferred<Unit>()
+        val release = CountDownLatch(1)
+        files.opening = { path -> if (path == last) readBack.set(true) }
+        // Once every page was read back, the folder is looked at only after the title's last check, as deleting begins.
+        files.inspecting = { path -> if (readBack.get() && path == folder && deleting.complete(Unit)) release.await() }
+
+        val asking = scope.async { downloads.downloadAgain(chapter) }
+        try {
+            deleting.await()
+            library.removeEdition(edition)
+            assertNull(
+                withTimeoutOrNull(500) { while (db().read { it.edition(edition)!!.removedAt } == null) delay(5) },
+                "The title was removed while Download again deleted its pages.",
+            )
+        } finally {
+            release.countDown()
+        }
+
+        // The chapter was asked for while its title was in the library, and the removal came after.
+        assertEquals(DownloadStatus.Queued(), asking.await().status)
+        withTimeout(20_000) { while (db().read { it.edition(edition)!!.removedAt } == null) delay(5) }
+        assertEquals(listOf(0, 2), kept(chapter))
+    }
+
+    @Test
     fun downloadAgainRetriesAFailedRequestAndResumesOneThePersonPausedButNotOneWaitingForAnAccount() = offlineTest {
         val (_, chapters) = chapters()
         val chapter = chapters.first()
