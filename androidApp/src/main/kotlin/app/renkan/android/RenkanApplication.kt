@@ -9,6 +9,7 @@ import app.renkan.backup.BackupController
 import app.renkan.backup.BackupWindows
 import app.renkan.catalog.RepositoryController
 import app.renkan.library.LibraryController
+import app.renkan.library.SettingsController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.offline.Downloads
 import app.renkan.library.offline.OfflineChapters
@@ -43,6 +44,8 @@ class RenkanApplication : Application(), HasSignInPages {
     lateinit var picker: AndroidChapterPicker
         private set
     lateinit var library: LibraryController
+        private set
+    lateinit var settings: SettingsController
         private set
     lateinit var backups: BackupController
         private set
@@ -101,6 +104,7 @@ class RenkanApplication : Application(), HasSignInPages {
         // Each activity chooses with its own picker, so there is none for the whole app.
         backups = BackupController({ null }, File(data, "backups").toPath(), library.state, available, scope)
         backupWindows = BackupWindows(backups)
+        settings = SettingsController(library::openDatabase, scope)
         repositories = RepositoryController(library::openDatabase, scope, allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES)
         extensions = ExtensionController(
             database = library::openDatabase,

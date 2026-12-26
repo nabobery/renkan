@@ -265,6 +265,40 @@ class LibraryScreenTest {
     )
 
     @Test
+    fun aNarrowLibraryKeepsRoomForSettingsAndSourceActions() = runComposeUiTest {
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), removed = listOf(collector)))
+        setContent {
+            Box(Modifier.size(360.dp, 640.dp)) {
+                LibraryScreen(library, onSources = {}, onRepositories = {}, onSettings = {})
+            }
+        }
+        onNode(hasText("Library") and !hasClickAction()).assertIsDisplayed()
+        onNodeWithText("Sources").assertIsDisplayed()
+        onNodeWithContentDescription("Extension repositories").assertIsDisplayed()
+        onNodeWithText("Categories").assertDoesNotExist()
+        onNodeWithText("Removed (1)").assertDoesNotExist()
+        onNodeWithContentDescription("Library menu").performClick()
+        onNodeWithText("Settings").assertIsDisplayed()
+        onNodeWithText("Categories").assertIsDisplayed()
+        onNodeWithText("Removed (1)").performClick()
+        onNodeWithText("Collector").assertIsDisplayed()
+    }
+
+    @Test
+    fun atExpandedWidthTheSettingsMenuLeavesLibraryActionsInTheToolbar() = runComposeUiTest {
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), removed = listOf(collector)))
+        setContent {
+            Box(Modifier.size(600.dp, 640.dp)) {
+                LibraryScreen(library, onSettings = {})
+            }
+        }
+        onNodeWithText("Categories").assertIsDisplayed()
+        onNodeWithText("Removed (1)").assertIsDisplayed()
+        onNodeWithContentDescription("Library menu").performClick()
+        onNodeWithText("Settings").assertIsDisplayed()
+    }
+
+    @Test
     fun staleListingRevokesCategoryFilterAndOpenDialogBeforeRetry() {
         val current = LibraryState(loaded = true, categoriesCurrent = true, listingVersion = 1,
             editions = listOf(standard.copy(categories = setOf(reading.id))), categories = listOf(reading))
