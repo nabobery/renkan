@@ -28,6 +28,7 @@ import app.renkan.library.index.TestImages.png
 import app.renkan.library.index.TestZip
 import app.renkan.library.offline.ChapterDownloader
 import app.renkan.library.offline.ChapterDownloadResult
+import app.renkan.library.offline.OfflineStore
 import app.renkan.library.offline.QueueFixture
 import app.renkan.library.offline.queueFixture
 import app.renkan.library.storage.ChapterId
@@ -194,18 +195,27 @@ class LibraryControllerTest {
             "UPDATE offline_copy SET eligible_since = 1",
             "INSERT INTO device_setting VALUES ('download_retention', 'after:PT24H')",
         )
-        val controller = LibraryController(databasePath, PathDocuments(), picker, grants, scope, offlineRoot = root.resolve("offline"))
-        controller.idle()
-        controller.close()
+        val ready = CompletableDeferred<OfflineStore>()
+        val controller = LibraryController(databasePath, PathDocuments(), picker, grants, scope, offlineStore = ready::await)
+        OfflineStore.open(root.resolve("offline"), controller.openDatabase()).use { store ->
+            ready.complete(store)
+            try {
+                controller.idle()
+            } finally {
+                controller.close()
+            }
+        }
         assertEquals(emptyList(), withLibrary(databasePath) { db -> db.read { it.offline.all() } })
     }
 
     @Test
     fun completingAReplacementWakesTheLibraryStoreAndReleasesTheOlderCopy() = library {
         val folder = root.resolve("offline")
-        val library = LibraryController(databasePath, PathDocuments(), picker, grants, scope, offlineRoot = folder)
+        val ready = CompletableDeferred<OfflineStore>()
+        val library = LibraryController(databasePath, PathDocuments(), picker, grants, scope, offlineStore = ready::await)
         val db = library.openDatabase()
-        val store = checkNotNull(library.openOfflineStore())
+        val store = OfflineStore.open(folder, db)
+        ready.complete(store)
         val downloads = QueueFixture(db, databasePath, folder)
         try {
             val source = downloads.source()
@@ -221,6 +231,7 @@ class LibraryControllerTest {
         } finally {
             downloads.close()
             library.close()
+            store.close()
         }
     }
 

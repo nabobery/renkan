@@ -107,4 +107,34 @@ class OfflineStoreLinksTest {
         }
         assertEquals(emptyList(), Files.list(outside).use { it.toList() })
     }
+
+    @Test
+    fun aRepairOfACopyFolderThatBecameALinkForgetsNothingAndLaterPagesAreKept(): Unit = runBlocking {
+        val copy = rows.add(OfflineCopyState.Partial, 0)
+        val folder = Files.createDirectories(root.resolve(copy.value))
+        folder.resolve("0").writeBytes(bytes[0])
+        open().use { store ->
+            Files.move(folder.resolve("0"), outside.resolve("0"))
+            Files.delete(folder)
+            link(folder, outside)
+
+            val failure = assertFailsWith<OfflineStorageException> { store.dropDamaged(copy) }
+            assertEquals(OfflineStorageFailure.Unavailable, failure.failure)
+            assertEquals(listOf(0), rows.pagesOf(copy))
+            assertContentEquals(bytes[0], outside.resolve("0").readBytes())
+
+            Files.delete(folder)
+            Files.createDirectories(folder)
+            Files.move(outside.resolve("0"), folder.resolve("0"))
+            val state = store.lease(copy).use { lease ->
+                store.sink(lease, rows.page(1)).use { sink ->
+                    sink.begin(bytes[1].size.toLong())
+                    sink.write(bytes[1], 0, bytes[1].size)
+                    store.keep(lease, sink, rows.record)
+                }
+            }
+            assertEquals(OfflineCopyState.Complete, state)
+        }
+        assertEquals(listOf(0, 1), rows.pagesOf(copy))
+    }
 }

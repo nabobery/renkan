@@ -21,7 +21,7 @@ import kotlin.time.Instant
 
 internal class RetentionPass(
     private val db: LibraryDatabase,
-    val store: OfflineStore,
+    private val store: OfflineStore,
     private val open: () -> Set<ChapterId> = { emptySet() },
     private val clock: () -> Instant = Clock.System::now,
 ) : DownloadStorage {

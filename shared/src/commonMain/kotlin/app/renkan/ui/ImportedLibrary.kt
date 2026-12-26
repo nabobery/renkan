@@ -36,7 +36,6 @@ import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.CategoryImpact
-import app.renkan.library.storage.ChapterGroup
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportedOrigin
 import app.renkan.library.storage.ListingPage
@@ -186,13 +185,8 @@ internal fun OutsideDialog(
                             Chapter(
                                 chapter,
                                 details.title.seriesTitle,
-                                // A chapter the source lists opens without pages; one it dropped or never listed does not.
-                                canOpen = when (chapter.group) {
-                                    ChapterGroup.NoLongerListed, ChapterGroup.FromImportOnly -> false
-                                    // The title is linked, since only a linked one has groups, so its source can be asked.
-                                    ChapterGroup.Listed -> state.readsSources
-                                    null -> chapter.revision != null
-                                },
+                                // Only a linked title has groups, so its source can be asked for a chapter it lists.
+                                canOpen = state.canOpen(chapter, fromSource = chapter.group != null),
                                 writable = state.writable,
                                 canRelink = state.canStartAction,
                                 library = actions,

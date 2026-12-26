@@ -122,6 +122,9 @@ enum class ReaderAction {
 
     /** Read the pages the chapter's source has now in place of the ones read before. */
     UseNewPages,
+
+    /** Download the damaged pages of the chapter's download again. */
+    DownloadAgain,
 }
 
 /** A problem with the chapter, whichever page has it, and what can be done about it. */

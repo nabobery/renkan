@@ -70,6 +70,10 @@ internal class ListedHistory(
     val fromBackup: Boolean,
     val disconnected: Boolean,
     val imported: Boolean,
+    /** Every page of the chapter's current revision is downloaded on this device. */
+    val downloaded: Boolean = false,
+    /** The chapter's source listed it before and no longer does. */
+    val unlisted: Boolean = false,
 )
 
 private const val PAGE_SIZE = 50
@@ -296,7 +300,13 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
                     ) THEN 1
                     ELSE 0
                 END,
-                CASE WHEN EXISTS (SELECT 1 FROM imported_edition x WHERE x.edition_id = e.id) THEN 1 ELSE 0 END
+                CASE WHEN EXISTS (SELECT 1 FROM imported_edition x WHERE x.edition_id = e.id) THEN 1 ELSE 0 END,
+                EXISTS (
+                    SELECT 1 FROM offline_copy o
+                    WHERE o.chapter_id = c.id AND o.state = 'complete' AND o.manifest_revision_id =
+                        (SELECT m.id FROM manifest_revision m WHERE m.chapter_id = c.id ORDER BY m.revision DESC LIMIT 1)
+                ),
+                CASE WHEN r.listed = 0 THEN 1 ELSE 0 END
             FROM recent h JOIN chapter c ON c.id = h.chapter_id JOIN edition e ON e.id = c.edition_id
             JOIN series s ON s.id = e.series_id LEFT JOIN remote_chapter r ON r.chapter_id = c.id
             LEFT JOIN imported_chapter i ON i.chapter_id = c.id LEFT JOIN local_file_binding b ON b.chapter_id = c.id
@@ -307,7 +317,7 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
             ListedHistory(
                 ChapterId(it.getText(0)), EditionId(it.getText(1)), it.getText(2), it.textOrNull(3), it.textOrNull(4), it.textOrNull(5),
                 it.textOrNull(6), it.textOrNull(7), Instant.fromEpochMilliseconds(it.getLong(8)), it.getLong(9) == 1L, it.getLong(10) == 1L,
-                it.getLong(11) == 1L, it.getLong(12) == 1L,
+                it.getLong(11) == 1L, it.getLong(12) == 1L, it.getLong(13) == 1L, it.getLong(14) == 1L,
             )
         }
     }

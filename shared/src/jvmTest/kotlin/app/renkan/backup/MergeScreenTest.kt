@@ -113,10 +113,23 @@ class MergeScreenTest {
         waitForIdle()
     }
 
+    private fun ComposeUiTest.awaitText(text: String) {
+        waitUntil(timeoutMillis = 10_000) { onAllNodesWithText(text).fetchSemanticsNodes().size == 1 }
+    }
+
+    private fun ComposeUiTest.awaitFocus(text: String) {
+        waitUntil(timeoutMillis = 10_000) {
+            onAllNodesWithText(text).fetchSemanticsNodes().singleOrNull()?.config?.getOrNull(SemanticsProperties.Focused) == true
+        }
+    }
+
     private fun ComposeUiTest.pick(w: RestoreWindow) {
         onNodeWithText("Choose a file").performClick()
         waitUntil(timeoutMillis = 10_000) { w.frame.value.state is BackupState.AppNeeded || w.frame.value.merge?.collections != null }
-        if (w.frame.value.state is BackupState.AppNeeded) onNodeWithText("Komikku").performClick()
+        if (w.frame.value.state is BackupState.AppNeeded) {
+            awaitText("Komikku")
+            onNodeWithText("Komikku").performClick()
+        }
         await(w) { it.collections != null }
     }
 
@@ -157,7 +170,7 @@ class MergeScreenTest {
             setContent { RenkanApp(library = f.library, backups = w) }
             onNodeWithText("Check a backup").performClick()
             pick(w)
-            onNodeWithText("Nothing was imported. Say where the file belongs.").assertExists()
+            awaitText("Nothing was imported. Say where the file belongs.")
             find("Collection 1").assertIsNotSelected()
             find("A new collection of its own").assertIsNotSelected()
             find("1 source that no listed title uses").assertExists()
@@ -172,8 +185,8 @@ class MergeScreenTest {
             find("Yes, from the same device").performClick()
             find("Compare").assertIsEnabled().performClick()
             await(w) { it.stage == MergeStage.Compared && it.isSettled() }
-            onNodeWithText("This is only a comparison. Nothing was imported.").assertExists()
-            onNodeWithText("What to include").assertIsFocused()
+            awaitText("This is only a comparison. Nothing was imported.")
+            awaitFocus("What to include")
             find("Your library would change like this.").assertExists()
             find("Change 1 title hidden here").assertIsOff().performClick()
             await(w) { it.choices.changesHidden && it.isSettled() }
@@ -211,7 +224,7 @@ class MergeScreenTest {
             answerAndCompare(w)
             find("Review import").performClick()
             await(w) { it.step == MergeStep.Confirm }
-            onNodeWithText("Check what would change, then confirm the import. Nothing was imported yet.").assertExists()
+            awaitText("Check what would change, then confirm the import. Nothing was imported yet.")
             find("Keep the file").assertExists()
             find("Go back").performClick()
             await(w) { it.step == MergeStep.Choosing }
@@ -239,7 +252,7 @@ class MergeScreenTest {
             assertTrue(onAllNodesWithText("Review import").fetchSemanticsNodes().isEmpty())
             find("Check again").performClick()
             await(w) { it.step == MergeStep.Checked }
-            onNodeWithText("Your library was checked again. There is nothing to import.").assertExists()
+            awaitText("Your library was checked again. There is nothing to import.")
             find("Check again").assertIsEnabled()
         }
         assertEquals(before, libraryRows(path))
@@ -342,7 +355,8 @@ class MergeScreenTest {
             next.performClick()
             await(w) { it.preview?.page?.index == 1 }
             find("Titles 51–100 of 111").assertExists()
-            find("Next titles").assertIsFocused()
+            find("Next titles")
+            awaitFocus("Next titles")
         }
     }
 
@@ -396,7 +410,7 @@ class MergeScreenTest {
             find("Yes, from the same device").performClick()
             find("Compare").assertIsEnabled().performTouchInput { down(center) }
             act(w) { answer(it.answers.copy(excluded = setOf(0))) }
-            waitForIdle()
+            await(w) { it.answers.excluded == setOf(0) }
             onRoot().performTouchInput { up() }
             waitForIdle()
             assertEquals(MergeStage.Asking, w.frame.value.merge!!.stage)
@@ -424,7 +438,9 @@ class MergeScreenTest {
             }
             waitForIdle()
             onRoot().performTouchInput { up() }
-            waitForIdle()
+            // A new preview keeps the requested page, including a turn still being processed.
+            act(w) { change(MergeEdit.Group(Q, true)) }
+            await(w) { Q in it.choices.groups && it.isSettled() }
             assertEquals(0, w.frame.value.merge!!.preview!!.page.index)
             find("Titles 1–50 of 111").assertExists()
         }
@@ -506,7 +522,8 @@ class MergeScreenTest {
             await(w) { it !== before && it.stage == MergeStage.Compared && it.step == MergeStep.Choosing && it.isSettled() }
             assertEquals(version, w.frame.value.listingVersion)
             assertFalse("typed-stale" in allText())
-            find("What to include").assertIsFocused()
+            find("What to include")
+            awaitFocus("What to include")
         }
     }
 
@@ -522,7 +539,7 @@ class MergeScreenTest {
             val separate = find("A new collection of its own").retainedSemanticsClick()
             val site = find("Site").retainedSemanticsClick()
             act(w) { answer(it.answers.copy(isSameDevice = true)) }
-            waitForIdle()
+            await(w) { it.answers.isSameDevice == true }
             val shown = w.frame.value
             runOnIdle {
                 separate()
@@ -555,8 +572,7 @@ class MergeScreenTest {
             owner.merge.compare()
             await(owner) { it.stage == MergeStage.Compared && it.isSettled() }
             assertTrue(owner.frame.value.merge?.preview != null)
-            waitForIdle()
-            onNodeWithText("Choose a file").assertExists()
+            awaitText("Choose a file")
             assertTrue(onAllNodesWithText("Where the file belongs").fetchSemanticsNodes().isEmpty())
             val shown = allText()
             for (text in listOf("What to include", "What would happen", "Shown", "Renamed", "New")) assertFalse(text in shown, text)
@@ -577,11 +593,9 @@ class MergeScreenTest {
             answerAndCompare(w)
             find("Use the title in the file").assertExists()
             library = null
-            waitForIdle()
+            awaitText("Reading the backup…")
             assertFalse("Shown" in allText() || "What to include" in allText())
-            onNodeWithText("Reading the backup…").assertExists()
             library = f.library
-            waitForIdle()
             find("What to include").assertExists()
             val entered = CompletableDeferred<Unit>()
             val release = CountDownLatch(1)
@@ -589,13 +603,21 @@ class MergeScreenTest {
                 entered.complete(Unit)
                 check(release.await(10, SECONDS))
             }
-            f.library.hideCategory(f.library.state.value.categories.single { it.name == "Open" }.id)
-            waitUntil(timeoutMillis = 10_000) { entered.isCompleted }
-            waitForIdle()
-            assertFalse("Shown" in allText() || "What to include" in allText())
-            release.countDown()
-            f.driver.beforeListing = {}
-            await(w) { it.stage == MergeStage.Compared && it.isSettled() }
+            val before = w.frame.value.listingVersion
+            try {
+                f.library.hideCategory(f.library.state.value.categories.single { it.name == "Open" }.id)
+                waitUntil(timeoutMillis = 10_000) { entered.isCompleted }
+                awaitText("Reading the backup…")
+                assertFalse("Shown" in allText() || "What to include" in allText())
+            } finally {
+                f.driver.beforeListing = {}
+                release.countDown()
+            }
+            waitUntil(timeoutMillis = 10_000) {
+                val frame = w.frame.value
+                frame.listingVersion != null && frame.listingVersion != before &&
+                    frame.merge?.let { it.stage == MergeStage.Compared && it.isSettled() } == true
+            }
             find("What to include").assertExists()
         }
     }
@@ -667,7 +689,7 @@ class MergeScreenTest {
             runOnIdle { kept = null }
             waitForIdle()
             runOnIdle { kept = SaveableStateRegistry(saved) { true } }
-            onNodeWithText("This is only a comparison. Nothing was imported.").assertExists()
+            awaitText("This is only a comparison. Nothing was imported.")
             find("Use the title in the file: “Renamed”").assertExists()
             assertTrue(w.frame.value === frame)
             assertFalse("typed-Name" in wholeScreen(minimum = 10))
@@ -687,7 +709,7 @@ class MergeScreenTest {
             }
             pick(w)
             answerAndCompare(w)
-            onNodeWithText("What to include").assertIsFocused()
+            awaitFocus("What to include")
             find("Another name for “word”").performTextInput("typed-Name")
             find("Change these answers").requestFocus().assertIsFocused()
             val saved = runOnIdle { kept!!.performSave() }
@@ -699,7 +721,8 @@ class MergeScreenTest {
             find("Change these answers").performClick()
             find("Compare").performClick()
             await(w) { it.stage == MergeStage.Compared && it.isSettled() }
-            find("What to include").assertIsFocused()
+            find("What to include")
+            awaitFocus("What to include")
         }
     }
 
@@ -875,8 +898,7 @@ class MergeScreenTest {
                 w.visit().actions(w.frame.value).merge.compare()
                 runBlocking { withTimeout(10_000) { w.frame.first { it.merge?.let { m -> m.stage == MergeStage.Compared && m.isSettled() } == true } } }
             }
-            waitForIdle()
-            onNodeWithText("What to include").assertIsFocused()
+            awaitFocus("What to include")
         }
     }
 }

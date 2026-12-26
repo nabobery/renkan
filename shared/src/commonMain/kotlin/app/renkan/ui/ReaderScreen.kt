@@ -116,6 +116,11 @@ class ReaderLibraryActions(
     val onNextChapter: (() -> Unit)? = null,
     val questionOpen: Boolean = false,
     val onUseNewPages: () -> Unit = {},
+    val onDownloadAgain: () -> Unit = {},
+    /** **Download again** of this chapter is being asked for, so it isn't offered again until it ends. */
+    val downloadingAgain: Boolean = false,
+    /** What came of the last **Download again** of this chapter. */
+    val downloadAgainOutcome: String? = null,
 )
 
 /**
@@ -237,6 +242,11 @@ private fun Problem(problem: ReaderProblem, retry: () -> Unit, library: ReaderLi
     Bar {
         Column {
             Text(problem.message, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            val downloading = library?.takeIf { ReaderAction.DownloadAgain in problem.actions }
+            val said = if (downloading?.downloadingAgain == true) "Asking for the damaged pages…" else downloading?.downloadAgainOutcome
+            if (said != null) {
+                Text(said, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            }
             Actions(problem.actions, retry, library, inverse = true)
         }
     }
@@ -249,6 +259,10 @@ private fun Actions(actions: Set<ReaderAction>, retry: () -> Unit, library: Read
     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (ReaderAction.Retry in actions) TextButton(onClick = retry) { Text("Retry", color = color) }
         if (library != null && ReaderAction.UseNewPages in actions) TextButton(onClick = library.onUseNewPages) { Text("Use new pages", color = color) }
+        if (library != null && ReaderAction.DownloadAgain in actions) {
+            val offered = !library.downloadingAgain
+            TextButton(onClick = library.onDownloadAgain, enabled = offered) { Text("Download again", color = if (offered) color else color.copy(alpha = 0.5f)) }
+        }
         if (library != null && ReaderAction.Rescan in actions) {
             TextButton(onClick = library.onRescan, enabled = library.enabled) { Text("Rescan", color = if (library.enabled) color else color.copy(alpha = 0.5f)) }
         }

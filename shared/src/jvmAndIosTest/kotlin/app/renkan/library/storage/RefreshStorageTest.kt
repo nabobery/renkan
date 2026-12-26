@@ -375,6 +375,62 @@ class RefreshStorageTest {
     }
 
     @Test
+    fun aRefreshReturnsTheChaptersItAddedInTheSourcesOrder() = libraryTest { path ->
+        val profile = SourceLinkFixture.addSources(path).first()
+        val ticket = SourceLinkFixture.ticket(path, profile)
+        withLibrary(path) { db ->
+            val edition = db.write { it.remote.addEdition(ticket, SourceLinkFixture.listing(listOf("/one", "/two")), ImportFixture.at) }.editionId
+            suspend fun refresh(vararg keys: String, title: String = "Listed title") = db.write {
+                it.remote.refreshEdition(it.remote.beginRefresh(edition), SourceLinkFixture.listing(keys.toList(), title = title), at)
+            }
+            suspend fun chapter(key: String) = db.read { r -> r.remote.remoteChapters(edition).first { it.key == key }.chapterId }
+
+            assertEquals(RefreshedEdition(emptyList()), refresh("/two", "/one", title = "Renamed"))
+            val added = refresh("/four", "/one", "/three").newChapterIds
+            assertEquals(listOf(chapter("/four"), chapter("/three")), added)
+            // A chapter the source lists again after it dropped it is not new.
+            assertEquals(RefreshedEdition(emptyList()), refresh("/two", "/one", "/three", "/four"))
+            assertEquals(4, db.read { it.remote.remoteChapters(edition).size })
+        }
+    }
+
+    @Test
+    fun candidatesAreTheTitlesOfSourcesWithWhatDecidesWhetherARunRefreshesThem() = libraryTest { path ->
+        val (first, second) = SourceLinkFixture.addSources(path)
+        val one = SourceLinkFixture.ticket(path, first)
+        val two = SourceLinkFixture.ticket(path, second)
+        withLibrary(path) { db ->
+            suspend fun add(ticket: SourceTicket, key: String) =
+                db.write { it.remote.addEdition(ticket, SourceLinkFixture.listing(listOf("/1"), seriesKey = key), ImportFixture.at) }.editionId
+            val kept = add(one, "/kept")
+            val excluded = add(one, "/excluded").also { id -> db.write { it.refresh.setExcluded(id, true) } }
+            val removed = add(two, "/removed").also { id -> db.write { it.removeEdition(id, at) } }
+            val hidden = add(two, "/hidden")
+            val read = db.write { it.remote.keepForReading(two, SourceLinkFixture.listing(listOf("/1"), seriesKey = "/read"), ImportFixture.at) }
+            val local = db.add("Local")
+            val shelf = db.write { writer ->
+                val shelf = writer.createCategory("Shelf").also { writer.setCategoryHidden(it, true) }
+                val open = writer.createCategory("Open")
+                listOf(shelf, open).forEach { writer.setCategoryMembership(hidden, it, true) }
+                writer.setCategoryMembership(local, shelf, true)
+                shelf
+            }
+
+            val expected = listOf(
+                RefreshCandidate(kept, first, added = true, removed = false, excluded = false),
+                RefreshCandidate(excluded, first, added = true, removed = false, excluded = true),
+                RefreshCandidate(removed, second, added = true, removed = true, excluded = false),
+                RefreshCandidate(hidden, second, added = true, removed = false, excluded = false, hiddenCategories = setOf(shelf)),
+                RefreshCandidate(read, second, added = false, removed = false, excluded = false),
+            ).sortedBy { it.editionId.value }
+            assertEquals(expected, db.read { it.refresh.candidates() })
+            assertEquals(expected.first { it.editionId == hidden }, db.read { it.refresh.candidate(hidden) })
+            assertNull(db.read { it.refresh.candidate(local) })
+            assertNull(db.read { it.refresh.candidate(EditionId("missing")) })
+        }
+    }
+
+    @Test
     fun refreshCannotBeReadAfterItsTransaction() = libraryTest { path ->
         withLibrary(path) { db ->
             val reader = db.read { it.refresh }

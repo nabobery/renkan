@@ -142,7 +142,7 @@ class ClaimedPlaceSessionTest {
         saves: Saves = Saves(),
         mode: ReadingMode = ReadingMode.Continuous,
         direction: ReadingDirection = ReadingDirection.TopToBottom,
-        fromSource: Boolean = false,
+        origin: ChapterOrigin = ChapterOrigin.Files,
         imaging: PageImaging = FakeImaging(),
         chapterPages: ChapterPages = FakePages(),
     ) = ReaderSession(
@@ -154,7 +154,7 @@ class ClaimedPlaceSessionTest {
         load = {
             LoadedChapter(
                 chapterId, 3, revision(pages), start, chapterPages,
-                mode = mode, direction = direction, atEnd = atEnd, fromSource = fromSource, claimedPlace = claimedPlace,
+                mode = mode, direction = direction, atEnd = atEnd, origin = origin, claimedPlace = claimedPlace,
             )
         },
         save = saves::save,
@@ -615,7 +615,7 @@ class ClaimedPlaceSessionTest {
             pages = listOf(page(0, failure = PageFailure.DamagedImage)) + (1 until 6).map { page(it) },
             claimedPlace = ClaimedPlace(revisionId, 3, 4),
             saves = saves,
-            fromSource = true,
+            origin = ChapterOrigin.Source,
         )
         try {
             session.setViewport(1200, 3600)

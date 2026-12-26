@@ -14,6 +14,7 @@ import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.ChapterRequirement
 import app.renkan.library.RemoteChapters
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.index.ChapterPages
@@ -76,7 +77,7 @@ class LinkSourceScreenTest {
             NoGrants, scope, LocalChapterIndexer(), {},
             reading = pages,
             remoteChapters = object : RemoteChapters {
-                override suspend fun open(chapterId: ChapterId, replacing: ManifestRevisionId?): ChapterPages =
+                override suspend fun open(chapterId: ChapterId, replacing: ManifestRevisionId?, requires: Set<ChapterRequirement>): ChapterPages =
                     throw IOException("No source answers here.")
             },
         )

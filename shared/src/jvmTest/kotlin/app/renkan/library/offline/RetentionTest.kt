@@ -54,7 +54,11 @@ class RetentionTest {
         db.write { it.markRead(chapter, copy.revisionId, 0) }
     }
 
-    private fun QueueFixture.controller(beforeReading: () -> suspend () -> Unit = { {} }): LibraryController {
+    private fun QueueFixture.controller(
+        offlineStore: suspend () -> OfflineStore? = { store },
+        offline: OfflineChapters? = OfflineChapters(offlineStore),
+        beforeReading: () -> suspend () -> Unit = { {} },
+    ): LibraryController {
         val picker = object : ChapterPicker {
             override suspend fun pickArchive() = null
             override suspend fun pickFolder() = null
@@ -63,8 +67,76 @@ class RetentionTest {
         return LibraryController(
             path, PathDocuments(), picker, NoGrants, scope,
             reading = PageReading(ReaderResources(ReaderLimits.Desktop, pages), DesktopPageImaging()),
-            remoteChapters = gateway, offlineRoot = root, beforeReading = beforeReading,
+            remoteChapters = gateway, offlineStore = offlineStore, offline = offline, beforeReading = beforeReading,
         )
+    }
+
+    @Test
+    fun readingADownloadSkipsRetentionAndHoldsDeletionUntilClose() = queueTest {
+        val (chapter, other) = chapters(source())
+        val expired = complete(other)
+        retention().run()
+        val copy = download(chapter)
+        requested.clear()
+        val library = controller()
+        try {
+            library.state.first { it.loaded }
+            val storage = library.downloadStorage!!
+            val shown = storage.usage().copies.single { it.id == copy.id }
+            library.openChapter(chapter)
+            val reader = library.reader.value!!
+            reader.setViewport(400, 600)
+            reader.view.first { it is ReaderView.Showing && it.pages.all { page -> page.tiles.isNotEmpty() } }
+            assertTrue(requested.isEmpty())
+            assertEquals(setOf(copy.id), store.leasedCopies())
+
+            val database = library.openDatabase()
+            database.write {
+                it.markRead(chapter, copy.revisionId, 0)
+                it.offline.observeCompletion(copy.id, now)
+            }
+            val plan = storage.preview(delay)
+            assertEquals(listOf(expired.id), plan.copies.map { it.id })
+            assertEquals(plan, RetentionPass(database, store).preview(delay))
+            assertTrue(storage.apply(plan))
+            assertEquals(listOf(shown), storage.usage().copies)
+            coroutineScope {
+                val deletion = async { storage.delete(shown) }
+                try {
+                    withTimeout(5.seconds) {
+                        while (database.read { it.offline.copy(copy.id)?.copy?.state } != OfflineCopyState.Releasing) yield()
+                    }
+                    assertFalse(deletion.isCompleted)
+                    assertTrue(root.resolve(copy.id.value).exists())
+                } finally {
+                    library.closeChapter()
+                }
+                withTimeout(5.seconds) { deletion.await() }
+            }
+            assertFalse(root.resolve(copy.id.value).exists())
+            assertTrue(storage.usage().copies.isEmpty())
+        } finally {
+            library.close()
+        }
+        assertTrue(store.leasedCopies().isEmpty())
+    }
+
+    @Test
+    fun anUnavailableStoreStillLetsTheReaderUseTheSource() = queueTest {
+        val chapter = chapters(source()).first()
+        download(chapter)
+        requested.clear()
+        val library = controller(offlineStore = { null })
+        try {
+            library.state.first { it.loaded }
+            library.openChapter(chapter)
+            val reader = library.reader.value!!
+            reader.setViewport(400, 600)
+            reader.view.first { it is ReaderView.Showing && it.pages.all { page -> page.tiles.isNotEmpty() } }
+            assertTrue(requested.isNotEmpty())
+        } finally {
+            library.close()
+        }
     }
 
     @Test
@@ -72,7 +144,6 @@ class RetentionTest {
         val chapter = chapters(source()).first()
         val copy = complete(chapter)
         retention().run()
-        store.close()
         val library = controller()
         try {
             library.state.first { it.loaded }
@@ -105,7 +176,6 @@ class RetentionTest {
         val (chapter, next) = chapters(source())
         val copies = listOf(complete(chapter).id, complete(next).id)
         retention().run()
-        store.close()
         val entered = CompletableDeferred<Unit>()
         val closing = CompletableDeferred<Unit>()
         val finish = CompletableDeferred<Unit>()
@@ -189,8 +259,8 @@ class RetentionTest {
         }
         val copy = download(chapter)
         db.write { it.settings[DeviceSetting.DownloadRetention] = Retention.LastPerTitle(1) }
-        store.close()
-        val library = controller()
+        // Only a source opening offers a read mark when the download has every skipped page.
+        val library = if (mark) controller(offline = null) else controller()
         try {
             library.state.first { it.loaded }
             val database = library.openDatabase()
@@ -239,7 +309,6 @@ class RetentionTest {
         val chapter = chapters(source()).first()
         complete(chapter)
         retention().run()
-        store.close()
         val library = controller()
         try {
             val shown = library.state.first { it.loaded }.editions.single().chapters.single { it.id == chapter }
@@ -257,7 +326,6 @@ class RetentionTest {
     fun libraryMarksAndOpeningAnAlreadyReadChapterReachRetention() = queueTest {
         val chapter = chapters(source()).first()
         download(chapter)
-        store.close()
         val library = controller()
         try {
             val shown = library.state.first { it.loaded }.editions.single().chapters.single { it.id == chapter }

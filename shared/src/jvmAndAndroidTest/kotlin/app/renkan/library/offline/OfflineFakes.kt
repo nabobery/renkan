@@ -11,6 +11,7 @@ import app.renkan.library.storage.OfflinePage
 import app.renkan.library.storage.PageId
 import app.renkan.library.storage.PageToKeep
 import java.io.IOException
+import java.io.InputStream
 import java.nio.file.Path
 import java.nio.file.attribute.BasicFileAttributes
 import kotlin.coroutines.cancellation.CancellationException
@@ -27,6 +28,9 @@ internal class FakeOfflineRows(private val pages: List<ByteArray>) : OfflineRows
     var refuseKeep: Throwable? = null
     var beforeForget: (Collection<OfflineCopyId>) -> Unit = {}
     var beforeKeep: suspend () -> Unit = {}
+
+    /** Runs before pages are dropped. */
+    var beforeDrop: suspend () -> Unit = {}
 
     /** Ordinals of pages whose digest no read has established yet. */
     val withoutDigest = mutableSetOf<Int>()
@@ -99,6 +103,7 @@ internal class FakeOfflineRows(private val pages: List<ByteArray>) : OfflineRows
     }
 
     override suspend fun dropPages(missing: Map<OfflineCopyId, Collection<PageId>>) {
+        beforeDrop()
         calls += "drop " + missing.entries.joinToString { (copy, pages) -> "${copy.value}=${pages.joinToString(",") { it.value }}" }
         for ((copy, gone) in missing) {
             val stored = copies[copy] ?: continue
@@ -144,6 +149,16 @@ internal class FaultyFiles : OfflineFiles {
     /** Paths that can be inspected this many times before inspecting them fails. */
     val unreadableAfter = HashMap<Path, Int>()
 
+    /** Kept files the device fails to open, and those it opens but fails to read, as when it runs out of file handles. */
+    val failingOpens = mutableSetOf<Path>()
+    val failingReads = mutableSetOf<Path>()
+
+    /** Runs before a kept file at [it] is opened for reading. */
+    var opening: (Path) -> Unit = {}
+
+    /** Runs before the device is asked what [it] is. */
+    var inspecting: (Path) -> Unit = {}
+
     override fun create(path: Path): PartialFile {
         creating(path)
         val real = OfflineFiles.System.create(path)
@@ -182,11 +197,26 @@ internal class FaultyFiles : OfflineFiles {
     override fun usableSpace(directory: Path): Long = free
 
     override fun attributes(path: Path): BasicFileAttributes? {
+        inspecting(path)
         if (path in unreadable) throw IOException("The device could not tell what the file is.")
         unreadableAfter[path]?.let { left ->
             if (left == 0) throw IOException("The device could not tell what the file is.")
             unreadableAfter[path] = left - 1
         }
         return OfflineFiles.System.attributes(path)
+    }
+
+    override fun open(path: Path): InputStream {
+        opening(path)
+        if (path in failingOpens) throw IOException("Too many open files")
+        val real = OfflineFiles.System.open(path)
+        if (path !in failingReads) return real
+        return object : InputStream() {
+            override fun read(): Int = throw IOException("Input/output error")
+
+            override fun read(bytes: ByteArray, offset: Int, length: Int): Int = throw IOException("Input/output error")
+
+            override fun close() = real.close()
+        }
     }
 }

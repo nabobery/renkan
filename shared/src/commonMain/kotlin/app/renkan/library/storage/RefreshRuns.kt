@@ -1,5 +1,6 @@
 package app.renkan.library.storage
 
+import app.renkan.library.refresh.RefreshCandidate
 import kotlin.jvm.JvmInline
 import kotlin.time.Instant
 
@@ -75,6 +76,15 @@ interface RefreshReader {
 
     /** Hidden categories whose titles the person lets refresh and its rules include. */
     fun includedHiddenCategories(): Set<CategoryId>
+
+    /**
+     * Every edition of a configured source, in the library or not, with what decides whether a run refreshes it,
+     * in order of edition ID. Editions of local files and of sources that are no longer configured are left out.
+     */
+    fun candidates(): List<RefreshCandidate>
+
+    /** What [candidates] says about [editionId], or null when it has no configured source or is missing. */
+    fun candidate(editionId: EditionId): RefreshCandidate?
 }
 
 interface RefreshWriter : RefreshReader {

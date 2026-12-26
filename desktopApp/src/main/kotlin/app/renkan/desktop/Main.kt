@@ -20,6 +20,7 @@ import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.offline.OfflineStore
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
@@ -32,9 +33,12 @@ import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
 import java.nio.file.Files
 import java.nio.file.Path
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
 
 fun main() {
@@ -42,9 +46,13 @@ fun main() {
     val picker = DesktopChapterPicker()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     lateinit var backups: DesktopRestores
+    val libraryReady = CompletableDeferred<LibraryController>()
+    val offlineStore = scope.async(start = CoroutineStart.LAZY) {
+        OfflineStore.open(data.resolve("offline"), libraryReady.await().openDatabase())
+    }
     val library = LibraryController(
         databasePath = data.resolve("library.db").toString(),
-        offlineRoot = data.resolve("offline"),
+        offlineStore = offlineStore::await,
         documents = PathDocuments(),
         picker = picker,
         grants = NoGrants,
@@ -55,6 +63,7 @@ fun main() {
         ),
         beforeReading = { backups.current()::end },
     )
+    libraryReady.complete(library)
     val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Desktop.run { inputBytes + tileBytes } - OTHER_HEAP_BYTES
     backups = DesktopRestores(library, data.resolve("backups"), available, scope)
     val backupWindow = backups.openWindow(picker.backups)
@@ -72,6 +81,10 @@ fun main() {
                     exports.close()
                     backups.end()
                     library.closeInBackground().join()
+                    if (offlineStore.isCompleted && !offlineStore.isCancelled) {
+                        val store = offlineStore.await()
+                        runCatching { store.close() }
+                    }
                     exitApplication()
                 }
             }

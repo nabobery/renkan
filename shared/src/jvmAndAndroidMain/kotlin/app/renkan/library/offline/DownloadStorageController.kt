@@ -7,7 +7,6 @@ import app.renkan.library.downloads.StoredDownload
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.OfflineCopyId
-import java.nio.file.Path
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
@@ -18,9 +17,9 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
-/** Owns one store until the library closes. A failed cleanup never fails a reader save. */
+/** Runs retention against the launcher’s store. A failed cleanup never fails a reader save. */
 internal class DownloadStorageController(
-    root: Path,
+    offlineStore: suspend () -> OfflineStore?,
     scope: CoroutineScope,
     database: suspend () -> LibraryDatabase,
     open: () -> Set<ChapterId>,
@@ -32,7 +31,7 @@ internal class DownloadStorageController(
     private val worker = scope.launch {
         try {
             val db = database()
-            val store = OfflineStore.open(root, db)
+            val store = checkNotNull(offlineStore()) { "Downloads are unavailable." }
             try {
                 store.onCompleted = ::schedule
                 val retention = RetentionPass(db, store, open)
@@ -50,7 +49,7 @@ internal class DownloadStorageController(
                 withContext(NonCancellable) {
                     access.withLock {
                         closed = true
-                        store.close()
+                        store.onCompleted = {}
                     }
                 }
             }
@@ -59,8 +58,6 @@ internal class DownloadStorageController(
             if (failure is CancellationException) throw failure
         }
     }.also { it.invokeOnCompletion { ready.cancel() } }
-
-    suspend fun store() = ready.await().store
 
     fun schedule() {
         passes.trySend(Unit)

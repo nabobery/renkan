@@ -173,7 +173,7 @@ class DesktopWebpTest {
         load = {
             LoadedChapter(
                 ChapterId("c"), 0, ManifestRevision(ManifestRevisionId("r"), ChapterId("c"), 1, references, null), start, pages(),
-                mode = mode, direction = ReadingDirection.LeftToRight, fromSource = references.all { it.contentSha256 == null },
+                mode = mode, direction = ReadingDirection.LeftToRight, origin = if (references.all { it.contentSha256 == null }) ChapterOrigin.Source else ChapterOrigin.Files,
             )
         },
         save = { saves += it },

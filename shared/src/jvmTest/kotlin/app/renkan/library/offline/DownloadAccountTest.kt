@@ -16,6 +16,7 @@ import app.renkan.source.AccountChangedException
 import app.renkan.source.DownloadOpening
 import app.renkan.source.DownloadSource
 import app.renkan.source.FakeSecrets
+import app.renkan.source.ScriptedBody
 import app.renkan.source.SiteCookies
 import app.renkan.source.SourceAccess
 import app.renkan.source.StreamingFakeSources
@@ -35,6 +36,7 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * A download goes on only as the account its copy's pages were kept as, and as another only once the person confirms the
@@ -329,17 +331,18 @@ class DownloadAccountTest {
         val deleted = CompletableDeferred<Unit>()
         secrets.deleting = { deleting.complete(Unit); delete.await() }
         secrets.deletedOne = { deleted.complete(Unit) }
-        respond = { _, index ->
-            // The site ends the sign-in with the answer to the next page, which then comes as anyone's.
+        val bytes = QueueFixture.IMAGES[1]
+        val body = ScriptedBody(bytes)
+        respond = { _, _ ->
             signInEnds()
-            StreamingFakeSources.whole(QueueFixture.IMAGES[index])
+            withTimeout(10.seconds) { deleting.await() }
+            body.image(bytes.size.toLong())
         }
         try {
             visible.value = true
-            withTimeout(10.seconds) { deleting.await() }
+            withTimeout(10.seconds) { body.closed.await() }
             val read = scope.async(start = CoroutineStart.UNDISPATCHED) { gateway.account(source) }
-            delay(QueueFixture.QUIET)
-            assertFalse(read.isCompleted, "the account is read once its end is stored")
+            assertNull(withTimeoutOrNull(QueueFixture.QUIET) { read.await() }, "the account is read once its end is stored")
             assertEquals(listOf(0), kept(chapter), "nothing is kept while the end of the sign-in is not stored")
             assertEquals(signedIn, tokenOf(chapter))
             assertEquals(DownloadStatus.Queued(), status(chapter))

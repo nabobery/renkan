@@ -1,6 +1,7 @@
 package app.renkan.library.offline
 
 import java.io.Closeable
+import java.io.InputStream
 import java.nio.ByteBuffer
 import java.nio.channels.FileChannel
 import java.nio.file.Files
@@ -42,6 +43,9 @@ internal interface OfflineFiles {
     /** What [path] itself is, without following a link, or null when nothing is there. Throws when that cannot be told. */
     fun attributes(path: Path): BasicFileAttributes?
 
+    /** Opens the file at [path] for reading, without following a link. */
+    fun open(path: Path): InputStream
+
     companion object {
         val System: OfflineFiles = SystemOfflineFiles
     }
@@ -81,4 +85,6 @@ private object SystemOfflineFiles : OfflineFiles {
     } catch (_: NoSuchFileException) {
         null
     }
+
+    override fun open(path: Path): InputStream = Files.newInputStream(path, NOFOLLOW_LINKS)
 }

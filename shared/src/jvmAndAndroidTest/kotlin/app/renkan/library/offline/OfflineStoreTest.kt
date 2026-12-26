@@ -25,6 +25,8 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.launch
@@ -314,6 +316,126 @@ class OfflineStoreTest {
                 assertFailsWith<StoredPageException> { pages.open(rows.page(0)) }
             }
         }
+    }
+
+    @Test
+    fun aDamagedPageIsForgottenAfterItsFileIsDeletedAndIntactPagesStay(): Unit = runBlocking {
+        val copy = rows.add()
+        open().use { store ->
+            store.keepPage(copy, 0)
+            store.keepPage(copy, 1)
+            folder(copy).resolve("1").writeBytes(bytes[1].copyOf().also { it[0] = 'X'.code.toByte() })
+            assertEquals(listOf(rows.page(1)), store.dropDamaged(copy))
+        }
+        assertEquals(listOf("0"), names(copy))
+        assertEquals(listOf(0), rows.pagesOf(copy))
+    }
+
+    @Test
+    fun aKeptPageTheDeviceFailsToOpenOrReadIsNotDamagedAndTheRepairDropsNothing(): Unit = runBlocking {
+        val copy = rows.add()
+        open().use { store ->
+            store.keepPage(copy, 0)
+            store.keepPage(copy, 1)
+            // A page found damaged before the device failed is not dropped either: the repair stops whole.
+            folder(copy).resolve("0").writeBytes(bytes[0].copyOf().also { it[0] = 'X'.code.toByte() })
+            for (fault in listOf(files.failingOpens, files.failingReads)) {
+                fault.add(folder(copy).toRealPath().resolve("1"))
+                store.lease(copy).use { lease ->
+                    val pages = assertNotNull(store.pages(lease))
+                    assertFailsWith<StoredPageUnreadableException> { pages.open(rows.page(1)).use { it.readBytes() } }
+                }
+                assertFailsWith<StoredPageUnreadableException> { store.dropDamaged(copy) }
+                assertEquals(listOf("0", "1"), names(copy))
+                assertEquals(listOf(0, 1), rows.pagesOf(copy))
+                fault.clear()
+            }
+        }
+    }
+
+    @Test
+    fun aRepairCancelledWhileItReadsPagesBackDeletesAndForgetsNothing(): Unit = runBlocking {
+        val copy = rows.add()
+        open().use { store ->
+            store.keepPage(copy, 0)
+            store.keepPage(copy, 1)
+            folder(copy).resolve("0").writeBytes(bytes[0].copyOf().also { it[0] = 'X'.code.toByte() })
+            val second = folder(copy).toRealPath().resolve("1")
+            val reading = CompletableDeferred<Unit>()
+            val release = java.util.concurrent.CountDownLatch(1)
+            files.opening = { path -> if (path == second && reading.complete(Unit)) release.await() }
+            val repair = async(Dispatchers.IO) { store.dropDamaged(copy) }
+            try {
+                reading.await()
+                repair.cancel()
+            } finally {
+                release.countDown()
+            }
+            assertFailsWith<CancellationException> { repair.await() }
+        }
+        assertEquals(listOf("0", "1"), names(copy))
+        assertEquals(listOf(0, 1), rows.pagesOf(copy))
+    }
+
+    @Test
+    fun aRepairCancelledOnceItBeganDeletingStillForgetsWhatItDeleted(): Unit = runBlocking {
+        val copy = rows.add()
+        open().use { store ->
+            store.keepPage(copy, 0)
+            store.keepPage(copy, 1)
+            folder(copy).resolve("0").writeBytes(bytes[0].copyOf().also { it[0] = 'X'.code.toByte() })
+            val dropping = CompletableDeferred<Unit>()
+            val cancelled = CompletableDeferred<Unit>()
+            rows.beforeDrop = {
+                dropping.complete(Unit)
+                cancelled.await()
+            }
+            val repair = async(Dispatchers.IO) { store.dropDamaged(copy) }
+            try {
+                dropping.await()
+                repair.cancel()
+            } finally {
+                cancelled.complete(Unit)
+            }
+            runCatching { repair.await() }
+        }
+        assertEquals(listOf("1"), names(copy))
+        assertEquals(listOf(1), rows.pagesOf(copy), "The file was deleted and its row kept, so nothing downloads the page.")
+    }
+
+    @Test
+    fun aRepairStartedWhileAnotherRunsComparesThePagesTheFirstLeft(): Unit = runBlocking {
+        val copy = rows.add()
+        open().use { store ->
+            store.keepPage(copy, 0)
+            store.keepPage(copy, 1)
+            folder(copy).resolve("0").writeBytes(bytes[0].copyOf().also { it[0] = 'X'.code.toByte() })
+            val second = folder(copy).toRealPath().resolve("1")
+            val reading = CompletableDeferred<Unit>()
+            val release = java.util.concurrent.CountDownLatch(1)
+            val kept = CompletableDeferred<Unit>()
+            // The first repair found page 0 damaged and is reading page 1 when the second starts.
+            files.opening = { path ->
+                if (path == second && reading.complete(Unit)) release.await()
+            }
+            try {
+                val first = async(Dispatchers.IO) { store.dropDamaged(copy) }
+                reading.await()
+                // Unless it waits for the first, the second judges page 0 damaged too, and deletes it once a download kept it again.
+                val next = async(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) { store.dropDamaged(copy, beforeDeleting = { kept.await() }) }
+                release.countDown()
+                assertEquals(listOf(rows.page(0)), first.await())
+                store.keepPage(copy, 0)
+                kept.complete(Unit)
+                next.await()
+            } finally {
+                release.countDown()
+                kept.complete(Unit)
+            }
+        }
+        assertEquals(listOf("0", "1"), names(copy))
+        assertEquals(listOf(0, 1), rows.pagesOf(copy))
+        assertContentEquals(bytes[0], folder(copy).resolve("0").readBytes())
     }
 
     @Test

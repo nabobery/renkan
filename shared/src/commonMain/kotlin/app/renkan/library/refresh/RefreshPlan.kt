@@ -15,7 +15,11 @@ data class RefreshCandidate(
     val removed: Boolean,
     val excluded: Boolean,
     val hiddenCategories: Set<CategoryId> = emptySet(),
-)
+) {
+    /** Whether a run refreshes the title: added, not removed, not excluded, and every hidden category of it in [includedHidden]. */
+    fun isEligible(includedHidden: Set<CategoryId>): Boolean =
+        added && !removed && !excluded && includedHidden.containsAll(hiddenCategories)
+}
 
 /** Titles of one source instance, refreshed one after another. */
 data class RefreshGroup(val sourceInstance: SourceInstanceId, val editions: List<EditionId>)
@@ -35,7 +39,7 @@ fun planRefresh(
 ): List<RefreshGroup> {
     require(candidates.map { it.editionId }.toSet().size == candidates.size) { "Each title is a candidate once." }
     return candidates
-        .filter { it.added && !it.removed && !it.excluded && includedHidden.containsAll(it.hiddenCategories) && it.editionId !in recorded }
+        .filter { it.isEligible(includedHidden) && it.editionId !in recorded }
         .groupBy { it.sourceInstance }
         .map { (instance, titles) -> RefreshGroup(instance, titles.map { it.editionId }.sortedBy { it.value }) }
         .sortedBy { it.sourceInstance.value }

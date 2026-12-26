@@ -1,0 +1,7 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+    <uses-feature android:name="tachiyomi.extension" />
+    <application android:label="Renkan offline fixture">
+        <meta-data android:name="tachiyomi.extension.class" android:value=".OfflineSource" />
+        <meta-data android:name="tachiyomix.contentWarning" android:value="0" />
+    </application>
+</manifest>

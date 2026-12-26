@@ -348,7 +348,7 @@ class AndroidWebpTest {
     }
 
     private fun session(
-        references: List<PageReference>, resources: ReaderResources, mode: ReadingMode, start: PageAnchor? = null, fromSource: Boolean = true,
+        references: List<PageReference>, resources: ReaderResources, mode: ReadingMode, start: PageAnchor? = null, origin: ChapterOrigin = ChapterOrigin.Source,
         imaging: PageImaging = AndroidPageImaging(), pages: () -> ChapterPages,
     ) = ReaderSession(
         title = "WebP",
@@ -359,7 +359,7 @@ class AndroidWebpTest {
         load = {
             LoadedChapter(
                 ChapterId("c"), 0, ManifestRevision(ManifestRevisionId("r"), ChapterId("c"), 1, references, null), start, pages(),
-                mode = mode, direction = ReadingDirection.LeftToRight, fromSource = fromSource,
+                mode = mode, direction = ReadingDirection.LeftToRight, origin = origin,
             )
         },
         save = { saves += it },
@@ -400,7 +400,7 @@ class AndroidWebpTest {
         }
         assertEquals(listOf(null, null, null), references.map { it.failure })
         val resources = resources()
-        val session = session(references, resources, ReadingMode.Continuous, PageAnchor(PageId("p1"), 0.45), fromSource = false) { indexer.archivePages { FileChannel.open(archive.toPath()) } }
+        val session = session(references, resources, ReadingMode.Continuous, PageAnchor(PageId("p1"), 0.45), origin = ChapterOrigin.Files) { indexer.archivePages { FileChannel.open(archive.toPath()) } }
         session.setViewport(400, 500)
 
         val tile = session.shows(2).tiles.first().image.asAndroidBitmap()

@@ -3,8 +3,11 @@ package app.renkan.source
 import app.renkan.activation.ActivePackages
 import app.renkan.activation.Sha256
 import app.renkan.library.Agreement
+import app.renkan.library.ChapterRequirement
 import app.renkan.library.RemoteChapters
 import app.renkan.library.RemoteLinks
+import app.renkan.library.downloads.DownloadRules
+import app.renkan.library.titleInLibrary
 import app.renkan.library.index.ChapterChangedException
 import app.renkan.library.index.ChapterIndexLimits
 import app.renkan.library.index.ChapterPages
@@ -14,6 +17,8 @@ import app.renkan.library.index.PageSink
 import app.renkan.library.index.RemotePageImage
 import app.renkan.library.index.RemotePageSource
 import app.renkan.library.index.RemotePages
+import app.renkan.library.refresh.ListingRefusedException
+import app.renkan.library.refresh.RefreshSource
 import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
@@ -22,10 +27,12 @@ import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.EditionRefreshTicket
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.LibraryReader
 import app.renkan.library.storage.LibraryStaleStateException
 import app.renkan.library.storage.LibraryWriter
+import app.renkan.library.storage.LinkedChapterKeyException
 import app.renkan.library.storage.ManifestRevision
 import app.renkan.library.storage.ManifestRevisionId
 import app.renkan.library.storage.OfflineCopyId
@@ -35,6 +42,7 @@ import app.renkan.library.storage.PageReference
 import app.renkan.library.storage.PageToKeep
 import app.renkan.library.storage.PageSize
 import app.renkan.library.storage.ReconnectionResult
+import app.renkan.library.storage.RefreshedEdition
 import app.renkan.library.storage.RemoteAddOutcome
 import app.renkan.library.storage.RemoteAddResult
 import app.renkan.library.storage.RemoteChapterListing
@@ -102,7 +110,7 @@ class SourceGateway(
     private val packages: () -> ActivePackages,
     private val secrets: SourceSecrets,
     private val limits: ChapterIndexLimits = ChapterIndexLimits(),
-) : RemoteChapters, RemoteLinks, DownloadSource {
+) : RemoteChapters, RemoteLinks, DownloadSource, RefreshSource {
     /**
      * Held while a source gets another account, until the one before can answer nothing more, and while
      * storing what an account sent. So that is stored before such a change begins, or not at all.
@@ -232,7 +240,7 @@ class SourceGateway(
         }
         if (opening == null) return load { it.chapter(editionId, chapterKey) } ?: throw SourceFailure(SourceProblem.NotFound)
         val fresh = listing(opening.source.sourceId, ListedTitle(title.listing.seriesKey, title.listing.seriesTitle), opening.source)
-        storeListed(fresh) { it.remote.refreshEdition(opening, fresh.listing, Clock.System.now()) }
+        storeListed(fresh) { storeRefresh(it, opening, fresh.listing) }
         return load { it.chapter(editionId, chapterKey) } ?: throw SourceFailure(SourceProblem.NotFound)
     }
 
@@ -253,24 +261,36 @@ class SourceGateway(
     /** Looks for changes of [editionId], which is in the library, and returns how many chapters are new. */
     suspend fun refresh(editionId: EditionId): Int {
         val ticket = store { it.remote.beginRefresh(editionId) }
-        val title = load { reader ->
-            val key = reader.remote.remoteEdition(editionId)!!.seriesKey
-            ListedTitle(key, reader.seriesTitle(editionId))
-        }
-        val fresh = listing(ticket.source.sourceId, title, ticket.source)
+        val fresh = listing(ticket.source.sourceId, load { it.listedTitle(editionId) }, ticket.source)
+        return storeListed(fresh) { writer -> storeRefresh(writer, ticket, fresh.listing).newChapterIds.size }
+    }
+
+    override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshedEdition) -> T): T {
+        val priority = if (askedByPerson) SourcePriority.Foreground else SourcePriority.Background
+        val ticket = store { it.remote.beginRefresh(editionId) }
+        val fresh = listing(ticket.source.sourceId, load { it.listedTitle(editionId) }, ticket.source, priority = priority, admit = admit, refused = ::ListingRefusedException)
         return storeListed(fresh) { writer ->
-            val known = writer.remote.remoteChapters(editionId).size
-            writer.remote.refreshEdition(ticket, fresh.listing, Clock.System.now())
-            writer.remote.remoteChapters(editionId).size - known
+            val refreshed = try {
+                storeRefresh(writer, ticket, fresh.listing)
+            } catch (contradiction: LinkedChapterKeyException) {
+                throw ListingRefusedException(contradiction)
+            }
+            alsoStore(writer, refreshed)
         }
     }
 
-    override suspend fun open(chapterId: ChapterId, replacing: ManifestRevisionId?): ChapterPages =
-        OpenedPages(opening(chapterId, replacing, SourcePriority.Foreground))
+    /** Stores a refresh of the edition [ticket] names, with the downloads its rules ask for, in [writer]'s write. */
+    private fun storeRefresh(writer: LibraryWriter, ticket: EditionRefreshTicket, listing: RemoteEditionListing): RefreshedEdition {
+        val at = Clock.System.now()
+        return writer.remote.refreshEdition(ticket, listing, at).also { DownloadRules.queueNewChapters(writer, ticket.editionId, it.newChapterIds, at) }
+    }
+
+    override suspend fun open(chapterId: ChapterId, replacing: ManifestRevisionId?, requires: Set<ChapterRequirement>): ChapterPages =
+        OpenedPages(opening(chapterId, replacing, SourcePriority.Foreground, requires = requires))
 
     /** Opens [chapterId] in the background, under the permission it has now even when its pages are known. */
     override suspend fun openForDownload(chapterId: ChapterId): DownloadOpening =
-        PinnedPages(opening(chapterId, replacing = null, SourcePriority.Background, pinned = true))
+        PinnedPages(opening(chapterId, replacing = null, SourcePriority.Background, pinned = true, requires = setOf(ChapterRequirement.Listed)))
 
     override suspend fun group(chapterId: ChapterId): SourceInstanceId? = load { reader ->
         reader.remote.remoteEditionOf(chapterId)?.let(reader.remote::remoteEdition)?.sourceId
@@ -281,17 +301,31 @@ class SourceGateway(
 
     override val waitingForTurn: StateFlow<Boolean> get() = sessions.backgroundWaiting
 
-    /** Throws [ChapterNotListedException] unless the source's last listing of its title has [chapterId]. */
-    private suspend fun requireListed(chapterId: ChapterId) {
-        if (load { it.remote.isListed(chapterId) } != true) throw ChapterNotListedException()
+    /** Throws [ChapterNotListedException] or [TitleNotInLibraryException] unless [chapterId] meets [requires]. */
+    private suspend fun requireChapter(chapterId: ChapterId, requires: Set<ChapterRequirement>) {
+        if (requires.isNotEmpty()) load { reader -> requireChapter(reader, chapterId, requires) }
     }
 
-    /** An opening of [chapterId]. One [pinned] keeps the permission it has now also when its pages are known, and lists them only under that one. */
-    private suspend fun opening(chapterId: ChapterId, replacing: ManifestRevisionId?, priority: SourcePriority, pinned: Boolean = false): OpenedChapter {
+    private fun requireChapter(reader: LibraryReader, chapterId: ChapterId, requires: Set<ChapterRequirement>) {
+        if (ChapterRequirement.Listed in requires && reader.remote.isListed(chapterId) != true) throw ChapterNotListedException()
+        if (ChapterRequirement.InLibrary in requires && !reader.titleInLibrary(chapterId)) throw TitleNotInLibraryException()
+    }
+
+    /**
+     * An opening of [chapterId] that asks for nothing unless [requires] holds. One [pinned] keeps the permission it has
+     * now also when its pages are known, and lists them only under that one.
+     */
+    private suspend fun opening(
+        chapterId: ChapterId,
+        replacing: ManifestRevisionId?,
+        priority: SourcePriority,
+        pinned: Boolean = false,
+        requires: Set<ChapterRequirement> = emptySet(),
+    ): OpenedChapter {
         val (source, chapter, known, server) = load { reader ->
             val edition = reader.remote.remoteEditionOf(chapterId)?.let(reader.remote::remoteEdition) ?: return@load null
             val stored = reader.remote.remoteChapters(edition.editionId).first { it.chapterId == chapterId }
-            if (pinned && !stored.listed) throw ChapterNotListedException()
+            requireChapter(reader, chapterId, requires)
             ChapterOfSource(
                 edition.sourceId,
                 ListedChapter(stored.key, stored.name.orEmpty(), stored.number?.toFloatOrNull(), stored.groups),
@@ -304,12 +338,17 @@ class SourceGateway(
             // Pages replaced by an earlier try of the same choice are not replaced again.
             if (known != null && known.id != replacing) {
                 val permission = if (pin != null) load { it.remote.sourceTicket(source) }.also { requirePinnedAccount(source, pin) } else null
-                OpenedChapter(chapterId, known.id, known.pages.size, source, account, pin, chapter, priority, listed = null, permission)
+                OpenedChapter(chapterId, known.id, known.pages.size, source, account, pin, chapter, priority, requires, listed = null, permission)
             } else {
-                val answer = ask(source, priority, isEmpty = { it.isEmpty() }, pin = pin, admit = { if (pin != null) requireListed(chapterId) }) { it.pages(chapter) }
+                val answer = ask(source, priority, isEmpty = { it.isEmpty() }, pin = pin, admit = { requireChapter(chapterId, requires) }) { it.pages(chapter) }
                 if (answer.value.isEmpty()) throw SourceFailure(SourceProblem.Failed, "It lists no pages for this chapter.")
-                val revision = storeFrom(source, account, pin) { writer -> storeListedPages(writer, answer, chapterId, known, replacing) }
-                OpenedChapter(chapterId, revision.id, revision.pages.size, source, account, pin, chapter, priority, answer)
+                val revision = storeFrom(source, account, pin) { writer ->
+                    // What the person asked for gets no pages once its requirements stopped holding while the source listed them.
+                    // A download keeps the store's own rules, which its pinned permission and account already guard.
+                    if (pin == null) requireChapter(writer, chapterId, requires)
+                    storeListedPages(writer, answer, chapterId, known, replacing)
+                }
+                OpenedChapter(chapterId, revision.id, revision.pages.size, source, account, pin, chapter, priority, requires, answer)
             }
         }
         return if (pin != null) pinnedTo(source, pin, opening) else opening()
@@ -650,6 +689,8 @@ class SourceGateway(
         val pin: Pin?,
         private val chapter: ListedChapter,
         private val priority: SourcePriority,
+        /** Checked before each request once the source is held. */
+        private val requires: Set<ChapterRequirement>,
         listed: Answer<List<SourcePage>>?,
         @Volatile private var permission: SourceTicket? = listed?.ticket,
     ) : RemotePageSource, PageDigests {
@@ -658,12 +699,9 @@ class SourceGateway(
         private val listed = AtomicReference(listed)
 
         /** The same opening under the same permission, with nothing listed yet. */
-        fun askedAs(account: Int) = OpenedChapter(chapterId, revisionId, pageCount, source, account, pin, chapter, priority, listed = null, permission)
+        fun askedAs(account: Int) = OpenedChapter(chapterId, revisionId, pageCount, source, account, pin, chapter, priority, requires, listed = null, permission)
 
-        /** Checked before each request once the source is held: a [pin]ned opening asks for nothing once the chapter is no longer listed. */
-        private suspend fun admit() {
-            if (pin != null) requireListed(chapterId)
-        }
+        private suspend fun admit() = requireChapter(chapterId, requires)
 
         override suspend fun open(page: PageReference): RemotePageImage {
             if (pin != null) requirePinnedAccount(source, pin) else accounts.withLock { requireAccount(source, account) }
@@ -766,9 +804,28 @@ class SourceGateway(
 
     private class Answer<T>(val ticket: SourceTicket, val value: T)
 
-    private suspend fun listing(source: SourceInstanceId, title: ListedTitle, permission: SourceTicket?, connection: Long? = null): TitleListing {
-        val account = accounts.withLock { accountOf(source) }
-        val answer = ask(source, SourcePriority.Foreground, permission, connection, isEmpty = { it.chapters.isEmpty() }) { it.chapters(title) }
+    /**
+     * What [source] lists for [title], asked with [priority]. One in the background asks as the account it has now,
+     * and fails with [AccountChangedException] once the source got another before it answered. [admit] runs once the
+     * source is held, before it is asked. A listing the library cannot take fails with what
+     * [refused] makes of it.
+     */
+    private suspend fun listing(
+        source: SourceInstanceId,
+        title: ListedTitle,
+        permission: SourceTicket?,
+        connection: Long? = null,
+        priority: SourcePriority = SourcePriority.Foreground,
+        admit: suspend () -> Unit = {},
+        refused: (IllegalArgumentException) -> Exception = { SourceFailure(SourceProblem.Failed, it.message, it) },
+    ): TitleListing {
+        val server = priority == SourcePriority.Background && load { it.remote.source(source)?.configuration?.server != null }
+        val (account, pin) = accounts.withLock {
+            accountOf(source).let { it to if (priority == SourcePriority.Background) Pin(it, currentAccount(source, server).token, server) else null }
+        }
+        val asking = suspend { ask(source, priority, permission, connection, isEmpty = { it.chapters.isEmpty() }, pin = pin, admit = admit) { it.chapters(title) } }
+        // Ending the source for another account fails what it was asked, which then says so.
+        val answer = if (pin != null) pinnedTo(source, pin, asking) else asking()
         val listing = try {
             RemoteEditionListing(
                 title.key,
@@ -778,7 +835,7 @@ class SourceGateway(
                 },
             )
         } catch (failure: IllegalArgumentException) {
-            throw SourceFailure(SourceProblem.Failed, failure.message, failure)
+            throw refused(failure)
         }
         return TitleListing(answer.ticket, listing, account, answer.value.details)
     }
@@ -859,7 +916,17 @@ class SourceGateway(
         val (ticket, instance) = load { it.remote.sourceTicket(source) to it.remote.source(source)!! }
         if ((permission != null && permission != ticket) || (connection != null && connection != ticket.connection)) throw SourceFailure(SourceProblem.Unavailable)
         websites[source]?.session?.takeIf { it.isUnsaved }?.let { sessions.scope.launch { save(it) } }
-        val lease = reporting(source) { sessions.acquire(ticket, priority) { prepare(instance, ticket, pin) } }
+        val lease = try {
+            reporting(source) { sessions.acquire(ticket, priority) { prepare(instance, ticket, pin) } }
+        } catch (failure: SourceFailure) {
+            // Under a permission that changed meanwhile, the next call may start it.
+            if (failure.notStarted || load { it.remote.sourceTicket(source) } != ticket) throw failure
+            throw SourceFailure(failure.problem, failure.detail, failure, failure.refused, notStarted = true)
+        } catch (failure: IOException) {
+            // Such as the isolated process's channel that could not be opened.
+            if (load { it.remote.sourceTicket(source) } != ticket) throw failure
+            throw SourceFailure(SourceProblem.Failed, cause = failure, notStarted = true)
+        }
         try {
             admit()
             // One that runs already may have started for another account, and checked last so an account change under way is waited for.
@@ -953,10 +1020,9 @@ class SourceGateway(
         fun LibraryReader.chapter(editionId: EditionId, key: String): ChapterId? =
             remote.remoteChapters(editionId).firstOrNull { it.key == key }?.chapterId
 
-        fun LibraryReader.seriesTitle(editionId: EditionId): String {
-            val series = edition(editionId)!!.seriesId
-            return series().first { it.id == series }.title
-        }
+        /** What a source is asked to list for [editionId] again. */
+        fun LibraryReader.listedTitle(editionId: EditionId): ListedTitle =
+            ListedTitle(remote.remoteEdition(editionId)!!.seriesKey, display.seriesTitle(edition(editionId)!!.seriesId))
 
         /** As people write it, such as 12 or 12.5, or null for what is no number of a chapter. */
         fun Float.asText(): String? = when {
