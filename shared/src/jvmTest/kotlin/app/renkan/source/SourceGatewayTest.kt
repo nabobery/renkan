@@ -94,7 +94,7 @@ class SourceGatewayTest {
         withLibrary(path) { db ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             try {
-                Fixture(db, path, scope).body()
+                withTimeout(60_000) { Fixture(db, path, scope).body() }
             } finally {
                 scope.cancel()
             }
@@ -436,10 +436,7 @@ class SourceGatewayTest {
             val answered = CompletableDeferred<Unit>()
             val released = CompletableDeferred<Unit>()
             server.chapters = { listing ->
-                turning = {
-                    answered.complete(Unit)
-                    released.await()
-                }
+                turning = { if (answered.complete(Unit)) released.await() }
                 listed(listing).let { it.copy(chapters = it.chapters + ListedChapter("/b/3", "3", 3f)) }
             }
             val refreshing = scopeAsync { runCatching { gateway.refresh(edition) } }
@@ -454,7 +451,7 @@ class SourceGatewayTest {
             if (!saved) secrets.keeping = { throw IOException("No space left") }
             val changing = scopeAsync { runCatching { gateway.changeSecret(source, "another") } }
             withTimeout(10_000) { ending.await() }
-            assertEquals(if (saved) "another" else "key-0", secrets.kept[source])
+            assertEquals(if (saved) "another" else "key-0", secrets.key(source))
             // The source still ends while the earlier answer is ready to be stored.
             released.complete(Unit)
             val early = withTimeoutOrNull(200) { refreshing.await() }
@@ -480,15 +477,12 @@ class SourceGatewayTest {
         val answered = CompletableDeferred<Unit>()
         val released = CompletableDeferred<Unit>()
         server.pages = { asked ->
-            turning = {
-                answered.complete(Unit)
-                released.await()
-            }
+            turning = { if (answered.complete(Unit)) released.await() }
             listed(asked)
         }
         val opening = scopeAsync { runCatching { gateway.open(chapter) } }
         withTimeout(10_000) { answered.await() }
-        gateway.changeSecret(source, "another")
+        withTimeout(10_000) { gateway.changeSecret(source, "another") }
         released.complete(Unit)
 
         assertEquals(SourceProblem.Unavailable, (withTimeout(10_000) { opening.await() }.exceptionOrNull() as? SourceFailure)?.problem)
@@ -523,13 +517,13 @@ class SourceGatewayTest {
         assertEquals("another", runner.started.last().start.access.secret)
         // What it shows is still held to the pages stored before.
         server.pages = { listed(it).take(1) }
-        gateway.changeSecret(source, "a third")
+        gateway.changeSecret(source, "a-third")
         assertFailsWith<ChapterChangedException> { first.bytes(chapter, 2) }
         assertNull(revision(chapter)!!.pages[2].contentSha256)
 
         // Another permission still needs another opening, also when the key changed as well.
         turnOffAndOn(source)
-        gateway.changeSecret(source, "a fourth")
+        gateway.changeSecret(source, "a-fourth")
         server.pages = listed
         assertProblem(SourceProblem.Unavailable) { first.bytes(chapter, 2) }
         assertContentEquals(images[2], gateway.open(chapter).bytes(chapter, 2))

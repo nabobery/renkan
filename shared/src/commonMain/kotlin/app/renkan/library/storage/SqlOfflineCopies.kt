@@ -39,7 +39,7 @@ internal open class SqlOfflineCopiesReader(
     private fun copies(where: String, arguments: Array<Any?>): List<OfflineCopyPages> {
         requireActive()
         val sql = """
-            SELECT c.id, c.chapter_id, c.manifest_revision_id, c.state, c.kept, c.created_at, p.id, p.ordinal, o.byte_count, p.content_sha256
+            SELECT c.id, c.chapter_id, c.manifest_revision_id, c.state, c.kept, c.created_at, c.account_token, p.id, p.ordinal, o.byte_count, p.content_sha256
             FROM offline_copy c LEFT JOIN offline_page o ON o.copy_id = c.id LEFT JOIN page p ON p.id = o.page_id
             $where ORDER BY c.id, p.ordinal
         """
@@ -54,7 +54,7 @@ internal open class SqlOfflineCopiesReader(
                         copy = row.toCopy()
                         pages.clear()
                     }
-                    if (!row.isNull(6)) pages += OfflinePage(PageId(row.getText(6)), row.getLong(7).toInt(), row.getLong(8), row.getText(9))
+                    if (!row.isNull(7)) pages += OfflinePage(PageId(row.getText(7)), row.getLong(8).toInt(), row.getLong(9), row.getText(10))
                 }
                 copy?.let { add(OfflineCopyPages(it, pages.toList())) }
             }
@@ -68,6 +68,7 @@ internal open class SqlOfflineCopiesReader(
         OfflineCopyState.entries.single { it.code == getText(3) },
         getLong(4) == 1L,
         Instant.fromEpochMilliseconds(getLong(5)),
+        if (isNull(6)) null else AccountToken(getText(6)),
     )
 
     protected fun <T> list(sql: String, vararg arguments: Any?, row: (SQLiteStatement) -> T): List<T> {
@@ -89,7 +90,7 @@ internal open class SqlOfflineCopiesReader(
     protected fun changes(): Long = list("SELECT changes()") { it.getLong(0) }.single()
 
     protected companion object {
-        const val COPY_COLUMNS = "SELECT c.id, c.chapter_id, c.manifest_revision_id, c.state, c.kept, c.created_at FROM offline_copy c"
+        const val COPY_COLUMNS = "SELECT c.id, c.chapter_id, c.manifest_revision_id, c.state, c.kept, c.created_at, c.account_token FROM offline_copy c"
     }
 }
 
@@ -114,7 +115,14 @@ internal class SqlOfflineCopiesWriter(
         copy
     }
 
-    override fun keepPage(copyId: OfflineCopyId, pageId: PageId, sha256: String, byteCount: Long, at: Instant): OfflineCopyState = guard.run {
+    override fun keepPage(
+        copyId: OfflineCopyId,
+        pageId: PageId,
+        sha256: String,
+        byteCount: Long,
+        at: Instant,
+        token: AccountToken,
+    ): OfflineCopyState = guard.run {
         require(byteCount > 0) { "A kept page has bytes." }
         val copy = list("$COPY_COLUMNS WHERE c.id = ?", copyId.value) { it.toCopy() }.singleOrNull()
             ?: stale("The download was deleted.")
@@ -125,6 +133,8 @@ internal class SqlOfflineCopiesWriter(
             sha256, byteCount, pageId.value, copy.revisionId.value,
         ) { it.getLong(0) == 1L }.singleOrNull() ?: stale("The chapter has no such page.")
         if (!page) stale("The page has not been read completely, or it has other bytes or another size.")
+        if (copy.accountToken != null && copy.accountToken != token) stale("The download has pages of another account.")
+        execute("UPDATE offline_copy SET account_token = ? WHERE id = ?", token.value, copyId.value)
         execute(
             """
             INSERT INTO offline_page (copy_id, manifest_revision_id, page_id, byte_count, stored_at) VALUES (?, ?, ?, ?, ?)
@@ -154,14 +164,18 @@ internal class SqlOfflineCopiesWriter(
         execute("DELETE FROM offline_copy WHERE id = ?", copyId.value)
     }
 
-    /** Makes a copy that is not being deleted complete or partial by the pages it has, and returns its state then. */
+    /**
+     * Makes a copy that is not being deleted complete or partial by the pages it has, and takes its account away once it
+     * has none. Returns its state then.
+     */
     private fun settle(copyId: OfflineCopyId): OfflineCopyState {
         execute(
             """
             UPDATE offline_copy SET state = CASE
                 WHEN (SELECT count(*) FROM page WHERE manifest_revision_id = offline_copy.manifest_revision_id)
                     = (SELECT count(*) FROM offline_page WHERE copy_id = offline_copy.id) THEN 'complete'
-                ELSE 'partial' END
+                ELSE 'partial' END,
+                account_token = CASE WHEN EXISTS (SELECT 1 FROM offline_page WHERE copy_id = offline_copy.id) THEN account_token END
             WHERE id = ? AND state <> 'releasing'
             """,
             copyId.value,

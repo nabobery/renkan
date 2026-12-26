@@ -19,6 +19,7 @@ Renkan is an offline-first manga reader built with Kotlin Multiplatform and Comp
 | `shared/src/androidDeviceTest` | Tests of the isolated process, sign-in page, Keystore and WebP decoding | Needs a device or emulator; see [the build guide](docs/building.md). |
 | `shared/src/capacityTest` | The restore and merge capacity harness, which the desktop JVM and a device both compile through `srcDir` | Test-only and free of platform APIs; it measures only when it is asked to. |
 | `tools/capacity` | Host scripts that measure the capacity harness on an emulator and on the desktop, and summarise what they kept | Measure only when asked; everything they write stays under `build/`. |
+| `tools/device`, `tools/gradle.sh` | Shell setup, Gradle runs, emulator and screen helpers for local work | Local helpers only; the build never calls them. Their tests run without a device. |
 | `androidApp` | Android launcher, SAF picker and grants, `AndroidManifest.xml` | Thin launcher and OS grants only. Keep `allowBackup="false"`. |
 | `desktopApp` | Desktop launcher, AWT and Swing pickers, DMG and MSI packaging | Thin launcher and window wiring only. |
 | `iosApp` | Xcode project and SwiftUI wrapper linking the static `Shared` framework | Thin Apple shell only. |
@@ -34,6 +35,8 @@ Use a vendor JDK 21 (such as Eclipse Temurin) because Compose desktop packaging 
 ./gradlew :androidApp:assembleDebug :shared:lintAndroidMain :androidApp:lintDebug
 ./gradlew :desktopApp:jar :desktopApp:createDistributable
 ```
+
+`tools/gradle.sh` runs any of these with a JDK 21, `--offline`, a short summary and Gradle's own exit status, and `tools/device/` boots and drives an emulator; see [the helper scripts](docs/building.md#helper-scripts).
 
 Run a focused test class during iteration:
 

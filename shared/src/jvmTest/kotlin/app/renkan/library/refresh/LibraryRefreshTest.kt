@@ -25,6 +25,7 @@ import app.renkan.source.ListedChapters
 import app.renkan.source.ListedTitle
 import app.renkan.source.ListedTitles
 import app.renkan.source.ScriptedServer
+import app.renkan.source.ServerKey
 import app.renkan.source.SourceFailure
 import app.renkan.source.SourceFixture
 import app.renkan.source.SourceFixture.addSource
@@ -709,7 +710,7 @@ class LibraryRefreshTest {
         val end = assertIs<RefreshEnd.Finished>(running.await())
         assertEquals(listOf("/a", "/a"), asked)
         assertEquals(listOf(RefreshResult(edition, RefreshOutcome.Refreshed, 1)), results(end.run))
-        assertEquals("another", secrets.kept[source])
+        assertEquals("another", ServerKey.decode(secrets.kept[source]!!)?.key)
     }
     @Test
     fun aPersonWhoJoinsAfterEveryRetryOfATitleGetsItAskedOnceMoreInTheForeground() = refreshTest {
