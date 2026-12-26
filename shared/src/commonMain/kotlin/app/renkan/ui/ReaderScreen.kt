@@ -15,6 +15,7 @@ import androidx.compose.foundation.gestures.detectDragGestures
 import androidx.compose.foundation.gestures.drag
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.gestures.Orientation
+import androidx.compose.foundation.gestures.ScrollableState
 import androidx.compose.foundation.gestures.rememberScrollableState
 import androidx.compose.foundation.gestures.scrollable
 import androidx.compose.foundation.layout.Arrangement
@@ -171,12 +172,10 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
             else -> Unit
         }
     }
-    // Reversed, so a positive delta moves towards the end of the chapter, as in a vertical scroll.
     val scrolling = rememberScrollableState { delta -> reader.scrollBy(delta) }
     LaunchedEffect(scrolling, reader) {
         snapshotFlow { scrolling.isScrollInProgress }.collect { inProgress -> if (!inProgress) reader.settle() }
     }
-    val columnInput = Modifier.scrollable(scrolling, Orientation.Vertical, reverseDirection = true).mouseDrags(reader)
     Scaffold(
         modifier = modifier,
         topBar = {
@@ -223,7 +222,7 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding),
         ) {
-            Pages(reader, shown, focus, questionOpen || modeOpen, columnInput, turn, onBack)
+            Pages(reader, shown, focus, questionOpen || modeOpen, scrolling, turn, onBack)
             val retry: () -> Unit = {
                 reader.retry()
                 focus.requestFocus()
@@ -236,7 +235,7 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
                 modifier = Modifier.align(if (failed == null) Alignment.BottomCenter else Alignment.Center)
                     .padding(16.dp).widthIn(max = 560.dp)
                     .verticalScroll(overlayScroll, enabled = overflows)
-                    .then(if (!overflows && shown?.mode == ReadingMode.Continuous) columnInput else Modifier),
+                    .then(if (!overflows && shown?.mode == ReadingMode.Continuous) Modifier.columnInput(reader, scrolling) else Modifier),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
@@ -465,7 +464,7 @@ private fun Pages(
     shown: ReaderView.Showing?,
     focus: FocusRequester,
     modalOpen: Boolean,
-    columnInput: Modifier,
+    scrolling: ScrollableState,
     turn: (forward: Boolean) -> Unit,
     onBack: () -> Unit,
 ) {
@@ -488,7 +487,7 @@ private fun Pages(
                 if (paged) {
                     Modifier.pageTurns(direction, swipeDistance) { latestTurn(it) }
                 } else {
-                    columnInput
+                    Modifier.columnInput(reader, scrolling)
                 },
             )
             .focusRequester(focus)
@@ -535,6 +534,9 @@ private fun Pages(
         }
     }
 }
+
+private fun Modifier.columnInput(reader: ChapterReader, scrolling: ScrollableState): Modifier =
+    scrollable(scrolling, Orientation.Vertical, reverseDirection = true).mouseDrags(reader)
 
 /**
  * Moves the column of [reader] with the mouse while its primary button drags it, which scrolling
