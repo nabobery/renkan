@@ -7,7 +7,7 @@ import kotlinx.coroutines.launch
 /**
  * The starts of a platform job, each under the key the platform gives it. A start ends either by finishing or by
  * being stopped, never both: whichever comes first takes it. A stop returns the answer the start's [body] last gave
- * through its callback: whether it leaves a run unfinished then. A start that finished keeps its answer until the
+ * through its callback: whether it leaves a run unfinished then, and true before it gave one. A start that finished keeps its answer until the
  * key starts again, since the platform may still deliver a stop it queued before it handled the finish, and that
  * stop's answer then decides whether the job runs again.
  */
@@ -16,7 +16,8 @@ class RefreshJobStarts<K : Any>(
     private val body: suspend (retry: (Boolean) -> Unit) -> Boolean,
 ) {
     private class Start {
-        @Volatile var retry = false
+        /** True until [body] says, since a stop before it read whether a run is unfinished may not lose that run. */
+        @Volatile var retry = true
         var job: Job? = null
     }
 

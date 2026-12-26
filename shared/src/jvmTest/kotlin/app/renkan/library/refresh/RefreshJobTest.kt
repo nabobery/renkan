@@ -264,4 +264,86 @@ class RefreshJobTest {
 
         assertEquals(listOf(false), answers)
     }
+
+    /** Starts of a job whose library opens only once [opened] completes, as Android would make them. */
+    private inner class GatedStarts(fixture: Fixture, scope: CoroutineScope) {
+        val opened = CompletableDeferred<Unit>()
+        val asked = CompletableDeferred<Unit>()
+        val finished = CompletableDeferred<Boolean>()
+        private val job = RefreshJob(
+            { asked.complete(Unit); opened.await(); fixture.db },
+            fixture.runner,
+            fixture.notices,
+            fixture.network,
+            fixture.batteryLow,
+        )
+        val starts = RefreshJobStarts<Int>(scope) { retry -> job.run(retry) }
+
+        fun start() = starts.start(1) { finished.complete(it) }
+    }
+
+    private fun startsTest(body: suspend Fixture.(scope: CoroutineScope) -> Unit) = jobTest {
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        try {
+            body(scope)
+        } finally {
+            scope.cancel()
+        }
+    }
+
+    @Test
+    fun aStopBeforeTheJobReadTheLibraryAsksToRunAgainForAnUnfinishedRun() = startsTest { scope ->
+        db.write { it.refresh.beginRun(RefreshTrigger.Scheduled, Clock.System.now()) }
+        val gated = GatedStarts(this, scope)
+
+        gated.start()
+        gated.asked.await()
+
+        assertTrue(gated.starts.stop(1))
+        assertEquals(emptyList(), runner.calls)
+    }
+
+    @Test
+    fun aStopBeforeTheJobReadTheLibraryAsksToRunAgainAlsoWithNothingToDo() = startsTest { scope ->
+        // An empty library, whose run finishes at once, and then a schedule that is off.
+        runner.doing = { finished() }
+        for (setup in listOf<suspend () -> Unit>({}, { db.write { it.settings[DeviceSetting.RefreshSchedule] = RefreshInterval.Off } })) {
+            setup()
+            val gated = GatedStarts(this, scope)
+            gated.start()
+            gated.asked.await()
+
+            assertTrue(gated.starts.stop(1))
+
+            // The start that follows finds nothing to do and asks for nothing.
+            gated.opened.complete(Unit)
+            gated.start()
+            assertFalse(withTimeout(10_000) { gated.finished.await() })
+        }
+        assertEquals(listOf("refresh Scheduled"), runner.calls)
+    }
+
+    @Test
+    fun aStopAfterTheJobFoundNothingDueAsksForNothing() = startsTest { scope ->
+        val title = add("Fresh")
+        finished(RefreshResult(title, RefreshOutcome.Refreshed, 0))
+        for (setup in listOf<suspend () -> Unit>({}, { db.write { it.settings[DeviceSetting.RefreshSchedule] = RefreshInterval.Off } })) {
+            setup()
+            val decided = CompletableDeferred<Unit>()
+            val cleaning = CompletableDeferred<Unit>()
+            val job = RefreshJob({ db }, runner, notices, network, batteryLow)
+            val starts = RefreshJobStarts<Int>(scope) { retry ->
+                job.run(retry).also {
+                    decided.complete(Unit)
+                    cleaning.await()
+                }
+            }
+            starts.start(1) {}
+            withTimeout(10_000) { decided.await() }
+
+            assertFalse(starts.stop(1))
+            cleaning.complete(Unit)
+        }
+        assertEquals(emptyList(), runner.calls)
+    }
 }
