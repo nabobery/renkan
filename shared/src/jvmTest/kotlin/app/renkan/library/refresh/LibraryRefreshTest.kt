@@ -35,6 +35,7 @@ import app.renkan.source.SourceProblem
 import app.renkan.source.SourceQuery
 import app.renkan.source.SourceSessions
 import app.renkan.activation.ActiveCode
+import java.io.IOException
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.atomic.AtomicBoolean
@@ -663,7 +664,9 @@ class LibraryRefreshTest {
 
     @Test
     fun aSourceThatFailsToStartIsStartedOnceForAllItsTitles() {
-        for (problem in listOf(SourceProblem.TimedOut, SourceProblem.Failed)) refreshTest {
+        val failures = listOf<() -> Exception>({ SourceFailure(SourceProblem.TimedOut) }, { SourceFailure(SourceProblem.Failed) }, { IOException("No socket pair.") })
+        for (failure in failures) refreshTest {
+            val problem = failure()
             val source = source(0)
             val titles = order(listOf(title(source, "/a"), title(source, "/b")))
             // Ends the source that added the titles, so the refresh has to start it.
@@ -671,7 +674,7 @@ class LibraryRefreshTest {
             val starts = AtomicInteger()
             runner.starting = {
                 starts.incrementAndGet()
-                throw SourceFailure(problem)
+                throw failure()
             }
             listen()
 
@@ -740,5 +743,21 @@ class LibraryRefreshTest {
         assertEquals(List(5) { false } + true, calls)
         assertEquals(listOf("/a"), asked)
         assertEquals(listOf(RefreshResult(edition, RefreshOutcome.Refreshed, 1)), results(end.run))
+    }
+    @Test
+    fun aListingThatBreaksOffAfterTheSourceStartedFailsOnlyItsTitle() = refreshTest {
+        val source = source(0)
+        val (broken, next) = order(listOf(title(source, "/a"), title(source, "/b")))
+        val brokenKey = key(broken)
+        answering = { title ->
+            if (title.key == brokenKey) throw IOException("The connection broke off.")
+            listed(title, chapters = 2)
+        }
+        listen()
+
+        val end = assertIs<RefreshEnd.Finished>(refresh.refresh(RefreshTrigger.Manual))
+
+        assertEquals(listOf(broken, next).map { key(it) }, asked)
+        assertEquals(listOf(RefreshResult(broken, RefreshOutcome.SourceFailed), RefreshResult(next, RefreshOutcome.Refreshed, 1)), results(end.run))
     }
 }

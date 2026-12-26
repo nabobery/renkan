@@ -754,6 +754,10 @@ class SourceGateway(
             // Under a permission that changed meanwhile, the next call may start it.
             if (failure.notStarted || load { it.remote.sourceTicket(source) } != ticket) throw failure
             throw SourceFailure(failure.problem, failure.detail, failure, failure.refused, notStarted = true)
+        } catch (failure: IOException) {
+            // Such as the isolated process's channel that could not be opened.
+            if (load { it.remote.sourceTicket(source) } != ticket) throw failure
+            throw SourceFailure(SourceProblem.Failed, cause = failure, notStarted = true)
         }
         try {
             admit()
