@@ -116,7 +116,10 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs {
         val queue = scope.async {
             val db = library.openDatabase()
             val store = OfflineStore.open(File(data, "offline").toPath(), db)
-            DownloadQueue(db, gateway, ChapterDownloader(gateway, store, db), store, downloadExecution.mayRun, network).also { it.start(scope) }
+            DownloadQueue(db, gateway, ChapterDownloader(gateway, store, db), store, downloadExecution.mayRun, network).also {
+                downloadExecution.onShown = it::shown
+                it.start(scope)
+            }
         }
         downloadJobs = DownloadJobs(downloadExecution, queue::await, library::openDatabase, release = {})
         registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
