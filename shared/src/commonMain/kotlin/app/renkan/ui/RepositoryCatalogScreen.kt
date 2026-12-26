@@ -38,9 +38,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
-import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -98,7 +96,11 @@ internal fun RepositoryCatalogScreen(
                 item(key = "loading") { Explanation("Loading repositories…") }
                 return@LazyColumn
             }
-            if (repository == null || !state.available) return@LazyColumn
+            if (!state.available) {
+                item(key = "unavailable") { Explanation(REPOSITORIES_UNAVAILABLE) }
+                return@LazyColumn
+            }
+            if (repository == null) return@LazyColumn
             item(key = "about") { RepositoryCard(repository, repositories, onOpen = null) }
             if (!repository.enabled || repository.published == null) return@LazyColumn
             if (catalog == null || listed == null) {
@@ -115,9 +117,7 @@ internal fun RepositoryCatalogScreen(
                     ).joinToString(" "),
                 )
             }
-            installed?.unreadyExplanation()?.let {
-                item(key = "extensions") { Explanation(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
-            }
+            installed?.unreadyExplanation()?.let { item(key = "extensions") { Explanation(it) } }
             val controls: @Composable (CatalogPackage) -> Unit = { extension ->
                 if (extensions != null && installed != null && installed.unreadyExplanation() == null) {
                     ExtensionControls(installed.of(extension.packageName), extensions, extension.packageName, state.choices, offer = id to extension)
@@ -226,7 +226,6 @@ private fun Extension(listed: ListedPackage, expanded: Boolean, onToggle: () -> 
             "Not supported: ${unsupported.reasons.distinct().joinToString("; ") { it.label() }}",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.error,
-            modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
         )
     }
     val notices = listed.sources.filter { !it.message.isNullOrBlank() }
@@ -235,7 +234,9 @@ private fun Extension(listed: ListedPackage, expanded: Boolean, onToggle: () -> 
         if (notices.size > 1) Explanation("${counted(notices.size - 1, "more notice")}. Show the sources to read them.")
     }
     if (listed.sources.isNotEmpty()) {
-        TextButton(onClick = onToggle) { Text(if (expanded) "Hide sources" else "Show ${counted(listed.sources.size, "source")}") }
+        TextButton(onClick = onToggle, modifier = Modifier.disclosureButton(expanded)) {
+            Text(if (expanded) "Hide sources" else "Show ${counted(listed.sources.size, "source")}")
+        }
     }
 }
 

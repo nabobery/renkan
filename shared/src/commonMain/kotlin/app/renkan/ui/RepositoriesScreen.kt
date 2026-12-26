@@ -19,6 +19,7 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -57,11 +58,13 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.renkan.activation.Extensions
 import app.renkan.activation.ExtensionsState
+import app.renkan.activation.Standing
 import app.renkan.catalog.ContentChoices
 import app.renkan.catalog.OriginUse
 import app.renkan.catalog.RepositoryQuestion
@@ -117,9 +120,7 @@ internal fun RepositoriesScreen(
                 return@LazyColumn
             }
             if (!state.available) {
-                item(key = "unavailable") {
-                    Explanation("Renkan can't open the library on this device, so repositories aren't available.", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
-                }
+                item(key = "unavailable") { Explanation(REPOSITORIES_UNAVAILABLE) }
                 return@LazyColumn
             }
             item(key = "about") {
@@ -129,7 +130,9 @@ internal fun RepositoriesScreen(
             val (enabled, disabled) = state.repositories.partition { it.enabled }
             repositorySection("Enabled repositories", enabled, repositories, onOpen)
             repositorySection("Disabled repositories", disabled, repositories, onOpen)
-            if (extensions != null && installed != null) yourExtensions(installed, extensions, state.choices)
+            if (extensions != null && installed != null) {
+                yourExtensions(installed, extensions, state.choices, enabled.mapTo(mutableSetOf()) { it.id })
+            }
         }
     }
     if (adding && state.loaded && state.available) {
@@ -157,15 +160,22 @@ private fun LazyListScope.repositorySection(
 }
 
 /** Every extension the person installed or is installing, also those no repository lists any more. */
-private fun LazyListScope.yourExtensions(state: ExtensionsState, extensions: Extensions, choices: ContentChoices) {
-    state.unreadyExplanation()?.let {
-        item(key = "extension-status") { Explanation(it, Modifier.semantics { liveRegion = LiveRegionMode.Polite }) }
-    }
+private fun LazyListScope.yourExtensions(state: ExtensionsState, extensions: Extensions, choices: ContentChoices, enabled: Set<RepositoryId>) {
+    state.unreadyExplanation()?.let { item(key = "extension-status") { Explanation(it) } }
     if (state.extensions.isEmpty()) return
     item(key = "installed") { SourceHeading("Your extensions") }
-    items(state.extensions, key = { "extension:${it.packageName}" }) { ExtensionCard(it, extensions, choices, Modifier.repositoryContent()) }
+    items(state.extensions, key = { "extension:${it.packageName}" }) { status ->
+        val staleCheck = status.active != null && status.standing == Standing.Usable && status.active.repositoryId !in enabled
+        val staleQuestion = status.question != null && status.question.repositoryId !in enabled
+        if (staleCheck || staleQuestion) {
+            Text(status.packageName, Modifier.repositoryContent().semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+        } else {
+            ExtensionCard(status, extensions, choices, Modifier.repositoryContent())
+        }
+    }
 }
 
+internal const val REPOSITORIES_UNAVAILABLE = "Renkan can't open the library on this device, so repositories aren't available."
 internal const val CHECKING_EXTENSIONS = "Checking the extensions on this device…"
 
 /** Why nothing can be installed yet, or null when it can. */
@@ -264,9 +274,10 @@ private fun RepositoryStatus(repository: SourceRepository) {
             }
         }
         repository.failure?.let { failure ->
-            if (failure.reason != RefreshProblem.NeedsApproval || (repository.enabled && repository.question == null && !repository.refreshing)) {
+            val needsApproval = failure.reason == RefreshProblem.NeedsApproval
+            if (!needsApproval || !repository.enabled || (repository.question == null && !repository.refreshing)) {
                 val whenFailed = readAgo(failure.at, now)
-                val reason = failure.reason.explanation()
+                val reason = if (needsApproval && !repository.enabled) "It needed your approval." else failure.reason.explanation()
                 Text(
                     text = if (repository.enabled && repository.published != null) {
                         "Last refresh failed: $whenFailed. $reason The last list is still available."
@@ -298,7 +309,9 @@ private fun RepositoryActions(repository: SourceRepository, repositories: Source
             onOpen == null -> Button(onClick = { repositories.refresh(repository.id) }) { Text("Refresh") }
             else -> TextButton(onClick = { repositories.refresh(repository.id) }) { Text("Refresh") }
         }
-        TextButton(onClick = { details = !details }) { Text(if (details) "Hide details" else "Repository details") }
+        TextButton(onClick = { details = !details }, modifier = Modifier.disclosureButton(details)) {
+            Text(if (details) "Hide details" else "Repository details")
+        }
         if (repository.enabled) TextButton(onClick = { repositories.setEnabled(repository.id, false) }) { Text("Turn off") }
         TextButton(onClick = { removing = true }) { Text("Remove") }
     }
@@ -324,6 +337,10 @@ private fun RepositoryActions(repository: SourceRepository, repositories: Source
             dismissButton = { TextButton(onClick = { removing = false }) { Text("Cancel") } },
         )
     }
+}
+
+internal fun Modifier.disclosureButton(expanded: Boolean): Modifier = heightIn(min = 48.dp).semantics {
+    stateDescription = if (expanded) "Expanded" else "Collapsed"
 }
 
 @Composable
