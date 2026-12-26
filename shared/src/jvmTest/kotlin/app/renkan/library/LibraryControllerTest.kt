@@ -20,14 +20,20 @@ import app.renkan.library.access.ListingIncompleteException
 import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.LocalDocuments
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.downloads.DesktopNetworkPolicy
 import app.renkan.library.index.ChapterIndex
 import app.renkan.library.index.ChapterIndexLimits
 import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.index.TestImages.jpeg
 import app.renkan.library.index.TestImages.png
 import app.renkan.library.index.TestZip
+import app.renkan.library.offline.DesktopDownloadSource
+import app.renkan.library.offline.DownloadRuntime
+import app.renkan.library.offline.LazyOfflineStore
+import app.renkan.library.offline.OfflineStore
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ChapterKind
+import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportOutcome
 import app.renkan.library.storage.ImportRecord
@@ -52,12 +58,17 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.mapNotNull
@@ -244,6 +255,35 @@ class LibraryControllerTest {
     private val LibraryState.chapters get() = editions.flatMap { it.chapters }
 
     private suspend fun Library.contents(): List<String> = withLibrary(databasePath) { it.contents() }
+
+    @Test
+    fun closingStopsReaderRequestsBeforeTheLibraryCloses() = library {
+        lateinit var controller: LibraryController
+        val store = LazyOfflineStore { OfflineStore.open(root.resolve("offline"), controller.openDatabase()) }
+        val entered = Channel<Job>(capacity = 2)
+        val runtime = DownloadRuntime({
+            entered.send(checkNotNull(currentCoroutineContext()[Job]))
+            awaitCancellation()
+        }, store::get, DesktopDownloadSource, MutableStateFlow(false), DesktopNetworkPolicy(), scope, canRequest = false)
+        controller = LibraryController(databasePath, PathDocuments(), picker, grants, scope, downloads = runtime.readerRequests)
+        try {
+            controller.idle()
+            val chapter = ChapterId("chapter")
+            controller.downloadAgain(chapter)
+            controller.useNewDownloadPages(chapter)
+            val jobs = listOf(entered.receive(), entered.receive())
+            runtime.close()
+            controller.closeInBackground().join()
+            assertTrue(jobs.all { it.isCompleted })
+            val before = controller.state.value.downloadAgain
+            controller.downloadAgain(chapter)
+            assertEquals(before, controller.state.value.downloadAgain)
+        } finally {
+            runtime.close()
+            controller.close()
+            store.close()
+        }
+    }
 
     @Test
     fun addingTheSameFileTwiceKeepsOneChapterAndOnlyTheNewestGrant() = library {
@@ -1547,6 +1587,41 @@ class LibraryControllerTest {
         val marked = controller.state.first { it.edition("Remote").chapters[0].bookmarked }
         assertEquals(unresolved[0].copy(bookmarked = true), marked.edition("Remote").chapters[0])
         assertEquals(notice, marked.notice)
+        controller.close()
+    }
+
+    @Test
+    fun aFailedQueueReadAfterRemovalKeepsTheRemovalNoticeAndUndo() = library {
+        remoteEdition("Remote")
+        val controller = LibraryController(databasePath, PathDocuments(), picker, grants, scope, onEditionRemoved = {
+            error("Could not read the queue")
+        })
+        try {
+            val remote = controller.idle().edition("Remote")
+            controller.removeEdition(remote.id)
+            val removed = controller.awaitState { it.removed.any { title -> title.id == remote.id } && !it.savingEditionChange }
+            assertEquals("Removed “Remote” from your library. Renkan keeps its reading data so you can restore it. Nothing changed at its source.", removed.notice)
+            assertEquals(remote.id, removed.undoableRemoval)
+            controller.restoreEdition(remote.id)
+            controller.awaitState { it.removed.isEmpty() && !it.savingEditionChange }
+        } finally {
+            controller.close()
+        }
+    }
+
+    @Test
+    fun removingASourceTitleEndsItsDownloadAfterTheRemovalCommits() = library {
+        remoteEdition("Remote")
+        val stopped = CompletableDeferred<EditionId>()
+        lateinit var controller: LibraryController
+        controller = LibraryController(databasePath, PathDocuments(), picker, grants, scope, onEditionRemoved = { id ->
+            if (controller.openDatabase().read { it.edition(id)?.removedAt != null }) stopped.complete(id)
+        })
+        val remote = controller.idle().edition("Remote")
+        controller.removeEdition(remote.id)
+        controller.state.first { it.undoableRemoval != null && !it.savingEditionChange }
+        assertTrue(stopped.isCompleted)
+        assertEquals(remote.id, stopped.await())
         controller.close()
     }
 

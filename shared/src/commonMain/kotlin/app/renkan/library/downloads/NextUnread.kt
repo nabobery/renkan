@@ -11,7 +11,7 @@ data class NextUnreadChapter(
     val listed: Boolean,
     val completed: Boolean,
     val claimed: Boolean,
-    /** A complete copy of the chapter exists on the device, whether or not it is kept. */
+    /** A complete copy of the current revision exists on the device, whether or not it is kept. */
     val downloaded: Boolean,
     /** A download request for the chapter exists, in any state. */
     val requested: Boolean,
