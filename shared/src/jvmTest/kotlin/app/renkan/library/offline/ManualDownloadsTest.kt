@@ -1,5 +1,6 @@
 package app.renkan.library.offline
 
+import app.renkan.library.downloads.CurrentNetwork
 import app.renkan.library.downloads.DownloadHold
 import app.renkan.library.downloads.NetworkKind
 import app.renkan.library.storage.DeviceSetting
@@ -10,6 +11,7 @@ import app.renkan.library.storage.DownloadPause
 import app.renkan.library.storage.DownloadRequestStaleException
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
+import app.renkan.library.storage.rawExecute
 import app.renkan.source.AccountChangedException
 import app.renkan.source.ListedChapter
 import app.renkan.source.ListedChapters
@@ -26,6 +28,40 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 
 class ManualDownloadsTest {
+    @Test
+    fun pausingOneDiscardsAnUnsavedOutcomeBeforeDownloadAgain() = pauseBeforeDownloadAgain(all = false)
+
+    @Test
+    fun pausingAllDiscardsAnUnsavedOutcomeBeforeDownloadAgain() = pauseBeforeDownloadAgain(all = true)
+
+    private fun pauseBeforeDownloadAgain(all: Boolean) = queueTest {
+        val chapter = chapters(source()).first()
+        val original = enqueue(chapter).single()
+        val offlineStore = LazyOfflineStore { store }
+        val policy = object : CurrentNetwork { override val kind = network }
+        val runtime = DownloadRuntime({ db }, offlineStore::get, gateway, visible, policy, scope, remote = gateway)
+        rawExecute(path, "CREATE TRIGGER refuse_finish BEFORE DELETE ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        try {
+            val running = checkNotNull(runtime.open()).queue
+            running.state.first { it.stopped == DownloadQueueStop.StatusNotSaved && it.running == null }
+            visible.value = false
+            running.hides.first { it > 0 }
+            rawExecute(path, "DROP TRIGGER refuse_finish")
+            if (all) assertEquals(1, running.pauseAll()) else assertTrue(running.pause(original.id, DownloadState.Queued))
+            assertEquals(DownloadStatus.Paused(DownloadPause.ByPerson), status(chapter))
+            val resumed = runtime.readerRequests.downloadAgain(chapter)
+            assertEquals(original.id, resumed.id)
+            assertEquals(DownloadStatus.Queued(), resumed.status)
+            network.value = NetworkKind.Metered
+            running.observedNetwork.first { it == NetworkKind.Metered }
+            visible.value = true
+            running.state.first { it.hold == DownloadHold.Metered }
+            assertEquals(resumed, request(chapter))
+        } finally {
+            runtime.close()
+        }
+    }
+
     @Test
     fun aMeteredNetworkHoldsNewResumedAndRetriedChaptersUntilAllowed() = queueTest {
         val source = source()

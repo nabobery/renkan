@@ -305,10 +305,24 @@ class DownloadQueue(
         }
     }
 
-    suspend fun pause(id: DownloadRequestId, expected: DownloadState): Boolean =
-        holding({ it.id == id && it.status.state == expected }) { library.write { it.downloads.pause(id, expected) } }
+    suspend fun pause(id: DownloadRequestId, expected: DownloadState): Boolean = holding({ it.id == id && it.status.state == expected }) {
+        val earlier = synchronized(lock) { unsaved?.takeIf { it.request == id } }
+        library.write { writer -> writer.downloads.pause(id, expected).also { if (it) earlier?.dropped = true } }
+    }
 
-    suspend fun pauseAll(): Int = holding({ true }) { library.write { it.downloads.pauseAll() } }
+    suspend fun pauseAll(): Int = holding({ true }) {
+        val earlier = synchronized(lock) { unsaved }
+        library.write { writer ->
+            val pausable = earlier?.request?.let(writer.downloads::request)?.takeIf {
+                it.status is DownloadStatus.Queued || it.status is DownloadStatus.Waiting
+            }
+            writer.downloads.pauseAll().also {
+                if (earlier != null && pausable != null && writer.downloads.request(pausable.id)?.status == DownloadStatus.Paused(DownloadPause.ByPerson)) {
+                    earlier.dropped = true
+                }
+            }
+        }
+    }
 
     suspend fun resumeAll(): Int = holding({ false }) {
         val earlier = synchronized(lock) { unsaved }
