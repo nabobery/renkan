@@ -4,6 +4,8 @@
 
 Accepted on desktop. Decides the linking that [ADR 0019](./0019-imported-titles-without-pages.md) leaves to a later decision. Narrows what ordinary Add and Read from a source do in [ADR 0011](./0011-source-instances-and-remote-editions.md), and what adding files does in [ADR 0004](./0004-device-local-file-access-and-relink.md), for titles that came from a backup.
 
+[ADR 0032](./0032-reading-downloaded-chapters.md) amends **Chapters of a title linked to a source**: a chapter its source no longer lists opens when its current pages are completely downloaded, and still asks the source nothing.
+
 The library screen offers **Link a file…**, **Link a folder…** and **Add to library** for eligible imported titles. The desktop app creates those titles by restoring or merging a backup. Android can't create them yet, and this stays Proposed there until Android offers restore.
 
 ## Context
@@ -59,12 +61,12 @@ Renkan keeps a source's editions apart by instance and keys (ADR 0011), and an i
 | Chapter | Listed | Opens |
 | --- | --- | --- |
 | Listed by the source now | first, in the source's order | yes |
-| Listed before and no longer | next, by its last place, then in the order it was stored | no, until the source lists it again |
+| Listed before and no longer | next, by its last place, then in the order it was stored | no, until the source lists it again, unless it is completely downloaded ([ADR 0032](./0032-reading-downloaded-chapters.md)) |
 | Only in the backup so far | last, in the imported order | no |
 
 - Each of the three groups is labelled.
 - A chapter only in the backup gets no record of the source, so nothing can ask the source about it.
-- A chapter the source no longer lists asks the source nothing until it is listed again. Images from a source aren't kept (ADR 0012), so a stored page count alone doesn't let it open.
+- A chapter the source no longer lists asks the source nothing until it is listed again. Images from a source aren't kept (ADR 0012), so a stored page count alone doesn't let it open. A complete download of its current pages does ([ADR 0032](./0032-reading-downloaded-chapters.md)), and is read from its files only.
 - Moving to the next or previous chapter skips chapters that can't open. History opens a chapter only when the list could open it.
 - When a later listing, from a refresh or from opening, first includes such a chapter's key, the chapter takes its place with the same ID, claims, bookmark and history. Editions without an imported origin keep the behaviour of ADR 0011.
 - A listing that gives an imported chapter's key to another chapter of the same edition is refused as a whole.

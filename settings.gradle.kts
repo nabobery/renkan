@@ -31,3 +31,8 @@ dependencyResolutionManagement {
 include(":shared")
 include(":androidApp")
 include(":desktopApp")
+
+if (providers.gradleProperty("renkan.demoSource").orNull == "true") {
+    include(":demoSource")
+    project(":demoSource").projectDir = file("tools/device/demoSource")
+}

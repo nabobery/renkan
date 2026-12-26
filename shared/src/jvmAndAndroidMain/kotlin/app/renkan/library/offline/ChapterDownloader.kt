@@ -8,6 +8,7 @@ import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.ManifestRevisionId
+import app.renkan.library.storage.OfflineCopyId
 import app.renkan.library.storage.OfflineCopyStaleException
 import app.renkan.library.storage.OfflineCopyState
 import app.renkan.library.storage.PageFailure
@@ -114,17 +115,25 @@ class ChapterDownloader(
     private suspend fun keepMissing(chapterId: ChapterId, opening: DownloadOpening): ChapterDownloadResult {
         val copy = library.write { it.offline.begin(chapterId, opening.revision, clock()) }
         store.lease(copy.id).use { lease ->
-            val missing = library.read { reader ->
-                val kept = reader.offline.copy(copy.id)?.pages.orEmpty().mapTo(HashSet()) { it.pageId }
-                val pages = reader.manifestRevisions(chapterId).firstOrNull { it.id == opening.revision }?.pages
-                    ?: throw OfflineCopyStaleException("The chapter has other pages now.")
-                pages.filter { it.id !in kept }
-            }
             var state = copy.state
-            for (page in missing) state = trying { keep(lease, opening, page) }
-            check(state == OfflineCopyState.Complete) { "The copy lacks pages after every page was kept." }
+            var missing = missing(chapterId, copy.id, opening.revision)
+            while (missing.isNotEmpty()) {
+                for (page in missing) state = trying { keep(lease, opening, page) }
+                if (state == OfflineCopyState.Complete) break
+                // A repair forgot pages kept before, while this download ran, so they are kept again.
+                missing = missing(chapterId, copy.id, opening.revision)
+            }
+            check(state == OfflineCopyState.Complete || missing.isEmpty()) { "The copy lacks pages after every page was kept." }
             return ChapterDownloadResult.Complete
         }
+    }
+
+    /** The pages of [revision] of [chapterId] that [copy] has no row for, in page order. */
+    private suspend fun missing(chapterId: ChapterId, copy: OfflineCopyId, revision: ManifestRevisionId): List<PageReference> = library.read { reader ->
+        val kept = reader.offline.copy(copy)?.pages.orEmpty().mapTo(HashSet()) { it.pageId }
+        val pages = reader.manifestRevisions(chapterId).firstOrNull { it.id == revision }?.pages
+            ?: throw OfflineCopyStaleException("The chapter has other pages now.")
+        pages.filter { it.id !in kept }
     }
 
     private suspend fun keep(lease: OfflineLease, opening: DownloadOpening, page: PageReference): OfflineCopyState =

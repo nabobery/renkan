@@ -15,6 +15,8 @@ import app.renkan.library.index.ChapterPages
 import app.renkan.library.index.CheckedImage
 import app.renkan.library.index.ImageFormat
 import app.renkan.library.index.PageSink
+import app.renkan.library.offline.StoredPageException
+import app.renkan.library.offline.StoredPageUnreadableException
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ChapterKind
 import app.renkan.library.storage.LibraryDatabase
@@ -41,6 +43,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.coroutines.CoroutineContext
 import app.renkan.ui.drawPages
@@ -114,6 +117,8 @@ class ReaderSessionTest {
         private val missing: Set<String> = emptySet(),
         private val orientations: Map<String, PageOrientation> = emptyMap(),
         private val turns: Mutex? = null,
+        private val damaged: Set<String> = emptySet(),
+        private val unreadable: Set<String> = emptySet(),
     ) : ChapterPages {
         val reads: MutableList<String> = CopyOnWriteArrayList()
         @Volatile var closed = false
@@ -130,6 +135,8 @@ class ReaderSessionTest {
                 held[page.entryName]?.await()
                 if (page.entryName in missing) throw IOException("${page.entryName} is gone.")
                 if (page.entryName in changed) throw ChapterChangedException("${page.entryName} changed.")
+                if (page.entryName in damaged) throw StoredPageException(null)
+                if (page.entryName in unreadable) throw StoredPageUnreadableException(IOException("Too many open files"))
                 val bytes = page.entryName.encodeToByteArray()
                 sink.begin(bytes.size.toLong())
                 sink.write(bytes, 0, bytes.size)
@@ -263,7 +270,7 @@ class ReaderSessionTest {
         mode: ReadingMode = ReadingMode.Continuous,
         direction: ReadingDirection = ReadingDirection.TopToBottom,
         atEnd: Boolean = false,
-        fromSource: Boolean = false,
+        origin: ChapterOrigin = ChapterOrigin.Files,
         marks: Marks = Marks(),
     ) = ReaderSession(
         title = "Chapter",
@@ -271,7 +278,7 @@ class ReaderSessionTest {
         resources = resources,
         imaging = imaging,
         scope = scope,
-        load = load ?: { LoadedChapter(chapterId, generation, revision(pages), start, chapterPages, mode = mode, direction = direction, atEnd = atEnd, fromSource = fromSource) },
+        load = load ?: { LoadedChapter(chapterId, generation, revision(pages), start, chapterPages, mode = mode, direction = direction, atEnd = atEnd, origin = origin) },
         save = saves::save,
         mark = marks::mark,
     )
@@ -2898,7 +2905,7 @@ class ReaderSessionTest {
         val pagesObject = FakePages()
         val saves = Saves()
         val marks = Marks()
-        val session = session(online, chapterPages = pagesObject, saves = saves, marks = marks, fromSource = true)
+        val session = session(online, chapterPages = pagesObject, saves = saves, marks = marks, origin = ChapterOrigin.Source)
         session.setViewport(400, 600)
         session.rendered(600)
         session.markRead()
@@ -2930,7 +2937,7 @@ class ReaderSessionTest {
     @Test
     fun readMarkIsOfferedOnlyOnceThePersonReachesTheEndAndWhileTheyStay() = runBlocking {
         for (mode in ReadingMode.entries) {
-            val session = session(online, fromSource = true, mode = mode, atEnd = true)
+            val session = session(online, origin = ChapterOrigin.Source, mode = mode, atEnd = true)
             session.setViewport(800, 1000)
             session.drawn()
             assertTrue(!session.drawFramesUntil(300) { (session.view.value as ReaderView.Showing).offersReadMark }, "Opening at the end offered it in $mode.")
@@ -2951,7 +2958,7 @@ class ReaderSessionTest {
         for (mode in listOf(ReadingMode.SinglePage, ReadingMode.TwoPages)) {
             val pagesObject = FakePages()
             val saves = Saves()
-            val session = session(online, start = PageAnchor(PageId("p11"), 0.0), chapterPages = pagesObject, saves = saves, fromSource = true, mode = mode)
+            val session = session(online, start = PageAnchor(PageId("p11"), 0.0), chapterPages = pagesObject, saves = saves, origin = ChapterOrigin.Source, mode = mode)
             session.setViewport(800, 1000)
             session.drawn()
             assertTrue(!session.drawFramesUntil(300) { (session.view.value as ReaderView.Showing).offersReadMark }, "Restoring offered it in $mode.")
@@ -2986,7 +2993,7 @@ class ReaderSessionTest {
         val held = CompletableDeferred<Unit>()
         val pagesObject = FakePages(held = mapOf("0.png" to held))
         val saves = Saves()
-        val session = session(online.take(2), start = PageAnchor(PageId("p1"), 0.0), chapterPages = pagesObject, saves = saves, fromSource = true)
+        val session = session(online.take(2), start = PageAnchor(PageId("p1"), 0.0), chapterPages = pagesObject, saves = saves, origin = ChapterOrigin.Source)
         session.setViewport(400, 600)
         session.rendered(600)
         session.scrollBy(40f)
@@ -3004,7 +3011,7 @@ class ReaderSessionTest {
         val pagesObject = FakePages(wholeImageBytesOf = mapOf("0.png" to room))
         val imaging = FakeImaging()
         val session = session(
-            online.take(2), start = PageAnchor(PageId("p1"), 0.0), chapterPages = pagesObject, imaging = imaging, fromSource = true,
+            online.take(2), start = PageAnchor(PageId("p1"), 0.0), chapterPages = pagesObject, imaging = imaging, origin = ChapterOrigin.Source,
             resources = resources(tileBytes = room, tileBytesTarget = 1L shl 20),
         )
         session.setViewport(400, 600)
@@ -3025,7 +3032,7 @@ class ReaderSessionTest {
         val saves = Saves()
         val session = session(long, imaging = imaging, saves = saves, load = {
             val chapterPages = FakePages(held = if (opened.isEmpty()) emptyMap() else mapOf("1.png" to besideTheEnd)).also { opened += it }
-            LoadedChapter(chapterId, 3, revision(long), null, chapterPages, fromSource = true)
+            LoadedChapter(chapterId, 3, revision(long), null, chapterPages, origin = ChapterOrigin.Source)
         })
         session.setViewport(400, 600)
         session.showing { "2 pages" in it.problem?.message.orEmpty() }
@@ -3048,7 +3055,7 @@ class ReaderSessionTest {
         val saves = Saves()
         val session = session(online, saves = saves, load = {
             val chapterPages = FakePages(missing = if (opened.isEmpty()) setOf("1.png") else emptySet()).also { opened += it }
-            LoadedChapter(chapterId, 3, revision(online), null, chapterPages, fromSource = true)
+            LoadedChapter(chapterId, 3, revision(online), null, chapterPages, origin = ChapterOrigin.Source)
         })
         session.setViewport(400, 600)
         session.showing { it.problem != null }
@@ -3071,7 +3078,7 @@ class ReaderSessionTest {
         val resources = resources()
         val session = session(online, imaging = imaging, resources = resources, load = {
             val chapterPages = FakePages(missing = if (opened.isEmpty()) setOf("5.png") else emptySet()).also { opened += it }
-            LoadedChapter(chapterId, 3, revision(online), PageAnchor(PageId("p4"), 0.5), chapterPages, fromSource = true)
+            LoadedChapter(chapterId, 3, revision(online), PageAnchor(PageId("p4"), 0.5), chapterPages, origin = ChapterOrigin.Source)
         })
         session.setViewport(400, 600)
         session.showing { it.problem != null }
@@ -3094,7 +3101,7 @@ class ReaderSessionTest {
         val saves = Saves()
         val session = session(online.take(2), saves = saves, marks = Marks(failWith = IOException("The disk is full.")), load = {
             val chapterPages = FakePages(missing = if (opened.isEmpty()) setOf("1.png") else emptySet()).also { opened += it }
-            LoadedChapter(chapterId, 3, revision(online.take(2)), null, chapterPages, fromSource = true)
+            LoadedChapter(chapterId, 3, revision(online.take(2)), null, chapterPages, origin = ChapterOrigin.Source)
         })
         session.setViewport(400, 600)
         session.showing { it.problem != null }
@@ -3112,7 +3119,7 @@ class ReaderSessionTest {
 
     @Test
     fun declinedReadMarkIsOfferedAgainOnlyOnceTheEndIsReachedAgain() = runBlocking {
-        val session = session(online, fromSource = true)
+        val session = session(online, origin = ChapterOrigin.Source)
         session.setViewport(400, 600)
         session.rendered(600)
         session.scrollBy(100_000f)
@@ -3141,7 +3148,7 @@ class ReaderSessionTest {
     @Test
     fun readMarkThatCannotBeSavedSaysSoAndCanBeAskedForAgain() = runBlocking {
         val marks = Marks(failWith = IOException("The disk is full."))
-        val session = session(online, marks = marks, fromSource = true)
+        val session = session(online, marks = marks, origin = ChapterOrigin.Source)
         session.setViewport(400, 600)
         session.rendered(600)
         session.scrollBy(100_000f)
@@ -3162,7 +3169,7 @@ class ReaderSessionTest {
         for (failure in listOf(LibraryStaleStateException("revised"), ReadingStateResetException("reset"))) {
             val marks = Marks(failWith = failure)
             val saves = Saves()
-            val session = session(online, saves = saves, marks = marks, fromSource = true)
+            val session = session(online, saves = saves, marks = marks, origin = ChapterOrigin.Source)
             session.setViewport(400, 600)
             session.rendered(600)
             session.scrollBy(100_000f)
@@ -3183,7 +3190,7 @@ class ReaderSessionTest {
     fun closingWaitsForAReadMarkTheMomentAfterItWasAskedFor() = runBlocking {
         val hold = CompletableDeferred<Unit>()
         val marks = Marks(hold = hold)
-        val session = session(online, marks = marks, fromSource = true)
+        val session = session(online, marks = marks, origin = ChapterOrigin.Source)
         session.setViewport(400, 600)
         session.rendered(600)
         session.scrollBy(100_000f)
@@ -3196,5 +3203,200 @@ class ReaderSessionTest {
         withTimeout(5_000) { closing.join() }
         assertEquals(1, marks.marked.size)
         assertTrue(session.savedAsRead)
+    }
+
+    /** The pages of a download in its files, which become [later] once looked up again, if given. */
+    private class FakeKept(@Volatile var kept: Set<Int>, private val total: Int, @Volatile var later: Set<Int>? = null) : KeptPages {
+        val lookups = AtomicInteger()
+
+        /** Completed once a look-up began. */
+        val lookingUp = CompletableDeferred<Unit>()
+
+        /** When set, a look-up returns only once it completes. */
+        @Volatile var answer: CompletableDeferred<Unit>? = null
+
+        override fun isKept(page: PageId) = page.value.removePrefix("p").toInt() in kept
+
+        override val complete get() = kept.size == total
+
+        override suspend fun lookAgain() {
+            lookups.incrementAndGet()
+            lookingUp.complete(Unit)
+            answer?.await()
+            later?.let { kept = it }
+        }
+    }
+
+    private fun ReaderSession.offersReadMarkNow(): Boolean = (view.value as? ReaderView.Showing)?.offersReadMark == true
+
+    private fun downloaded(kept: Set<Int> = online.indices.toSet(), later: Set<Int>? = null, total: Int = online.size) =
+        ChapterOrigin.Download(FakeKept(kept, total, later))
+
+    private val skippedOnline get() = online.subList(3, 9).map(PageReference::entryName)
+
+    @Test
+    fun completeDownloadChecksItsSkippedPagesFromItsFilesAndCompletesLikeAFile() = runBlocking {
+        val pagesObject = FakePages()
+        val imaging = FakeImaging()
+        val saves = Saves()
+        val session = session(online, chapterPages = pagesObject, imaging = imaging, saves = saves, origin = downloaded())
+        session.setViewport(400, 600)
+        session.rendered(600)
+        session.scrollBy(100_000f)
+
+        assertTrue(session.drawFramesUntil(20_000) { saves.completions > 0 }, "Checking the skipped pages did not complete the chapter.")
+        assertTrue(!session.showing().offersReadMark)
+        session.close()
+        // Being kept is no evidence: every skipped page was read and decoded in this visit.
+        assertTrue(pagesObject.reads.containsAll(skippedOnline))
+        assertTrue(imaging.decodes.map { it.page }.containsAll(skippedOnline), "A skipped page was not decoded.")
+    }
+
+    @Test
+    fun partialDownloadChecksOnlyItsKeptSkippedPagesAndOffersAReadMarkForTheRest() = runBlocking {
+        val pagesObject = FakePages()
+        val saves = Saves()
+        val marks = Marks()
+        val kept = (0..5).toSet()
+        val session = session(online, chapterPages = pagesObject, saves = saves, marks = marks, origin = downloaded(kept))
+        session.setViewport(400, 600)
+        session.rendered(600)
+        session.scrollBy(100_000f)
+        session.settle()
+        // The read mark waits for the checks of the kept pages, which the first frame that draws the end starts.
+        assertTrue(!session.showing().offersReadMark, "The read mark was offered before the kept pages were checked.")
+        assertTrue(
+            session.drawFramesUntil(20_000) { (session.view.value as? ReaderView.Showing)?.offersReadMark == true },
+            "The read mark was not offered once the kept pages were checked.",
+        )
+
+        assertTrue(!session.drawFramesUntil(300) { saves.completions > 0 }, "The chapter completed without its skipped pages.")
+        session.close()
+        assertTrue(pagesObject.reads.containsAll(online.subList(3, 6).map(PageReference::entryName)), "A kept skipped page was not checked.")
+        // Pages that were not downloaded are not asked of the source only to complete the chapter.
+        assertEquals(emptyList(), pagesObject.reads.filter { it in online.subList(6, 9).map(PageReference::entryName) })
+    }
+
+    @Test
+    fun downloadThatCompletesWhileOpenIsCheckedFromItsFilesAtTheEnd() = runBlocking {
+        val pagesObject = FakePages()
+        val saves = Saves()
+        val origin = downloaded(kept = (0..2).toSet(), later = online.indices.toSet())
+        val session = session(online, chapterPages = pagesObject, saves = saves, origin = origin)
+        session.setViewport(400, 600)
+        session.rendered(600)
+        session.scrollBy(100_000f)
+
+        assertTrue(session.drawFramesUntil(20_000) { saves.completions > 0 }, "The copy that completed was not checked from its files.")
+        assertTrue(!session.showing().offersReadMark)
+        session.close()
+        assertTrue((origin.kept as FakeKept).lookups.get() > 0)
+        assertTrue(pagesObject.reads.containsAll(skippedOnline))
+    }
+
+    @Test
+    fun downloadThatCompletedWhileOpenOffersNoReadMarkWhenAPageFailed() = runBlocking {
+        val saves = Saves()
+        // The last page was kept already, so the end draws from its file, and the rest are kept while the chapter is open.
+        val origin = downloaded(kept = setOf(0, 1, 2, online.lastIndex), later = online.indices.toSet())
+        val kept = origin.kept as FakeKept
+        val answer = CompletableDeferred<Unit>().also { kept.answer = it }
+        val session = session(online, chapterPages = FakePages(missing = setOf("1.png")), saves = saves, origin = origin)
+        try {
+            session.setViewport(400, 600)
+            session.showing { it.problem != null }
+            session.rendered(600)
+            session.scrollBy(100_000f)
+            session.settle()
+
+            assertTrue(session.drawFramesUntil(20_000) { kept.lookingUp.isCompleted }, "The copy was not looked up again at the end.")
+            assertTrue(!session.drawFramesUntil(500) { session.offersReadMarkNow() }, "The read mark was offered while the copy was looked up.")
+            answer.complete(Unit)
+            assertTrue(!session.drawFramesUntil(500) { session.offersReadMarkNow() }, "A download that completed offered the read mark.")
+            assertEquals(0, saves.completions)
+        } finally {
+            answer.complete(Unit)
+            session.close()
+        }
+    }
+
+    @Test
+    fun partialDownloadOffersTheReadMarkWhenAPageFailedOnceItsFilesWereLookedUpAgain() = runBlocking {
+        val origin = downloaded(kept = setOf(0, 1, 2))
+        val kept = origin.kept as FakeKept
+        val answer = CompletableDeferred<Unit>().also { kept.answer = it }
+        val session = session(online, chapterPages = FakePages(missing = setOf("11.png")), origin = origin)
+        try {
+            session.setViewport(400, 600)
+            session.rendered(600)
+            session.scrollBy(100_000f)
+            session.settle()
+
+            assertTrue(session.drawFramesUntil(20_000) { kept.lookingUp.isCompleted }, "The copy was not looked up again at the end.")
+            assertTrue(!session.drawFramesUntil(500) { session.offersReadMarkNow() }, "The read mark was offered while the copy was looked up.")
+            answer.complete(Unit)
+            assertTrue(
+                session.drawFramesUntil(20_000) { session.offersReadMarkNow() },
+                "The read mark was not offered for a partial download whose last page failed.",
+            )
+        } finally {
+            answer.complete(Unit)
+            session.close()
+        }
+    }
+
+    @Test
+    fun damagedDownloadedPageOffersToDownloadItAgainAndBlocksCompletion() = runBlocking {
+        val saves = Saves()
+        val session = session(online, chapterPages = FakePages(damaged = setOf("1.png")), saves = saves, origin = downloaded())
+        session.setViewport(400, 600)
+        val problem = session.showing { it.problem != null }.problem!!
+        assertEquals(setOf(ReaderAction.DownloadAgain, ReaderAction.Retry), problem.actions)
+        assertTrue("source" !in problem.message, problem.message)
+        session.scrollBy(100_000f)
+        assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "A damaged page completed the chapter.")
+        // A complete copy completes like a file, so the read mark is not offered either.
+        assertTrue(!session.showing().offersReadMark)
+        session.close()
+    }
+
+    @Test
+    fun downloadedPageTheDeviceFailedToReadOffersARetryAndNotADownload() = runBlocking {
+        val session = session(online, chapterPages = FakePages(unreadable = setOf("1.png")), origin = downloaded())
+        session.setViewport(400, 600)
+        val problem = session.showing { it.problem != null }.problem!!
+        assertEquals(setOf(ReaderAction.Retry), problem.actions)
+        assertTrue("source" !in problem.message, problem.message)
+        session.close()
+    }
+
+    @Test
+    fun finalSpreadOfADownloadMustBeDrawnBeforeTheChapterCompletes() = runBlocking {
+        // The cover stands alone, so eleven pages end on a spread of pages 10 and 11.
+        val chapter = online.take(11)
+        val gate = CountDownLatch(1)
+        val holdPageTen = AtomicBoolean(false)
+        // Page 10 is decoded once, which is its evidence, and its bands for the next size of the view wait.
+        val imaging = FakeImaging(during = { if (it.page == "9.png" && holdPageTen.get()) gate.await(10, TimeUnit.SECONDS) })
+        val saves = Saves()
+        val session = session(
+            chapter, imaging = imaging, saves = saves, mode = ReadingMode.TwoPages, direction = ReadingDirection.RightToLeft, atEnd = true,
+            origin = downloaded(kept = chapter.indices.toSet(), total = chapter.size),
+        )
+        try {
+            session.setViewport(1200, 900)
+            assertEquals(listOf(10, 11), session.rendered(900).numbers)
+            holdPageTen.set(true)
+            session.setViewport(400, 300)
+            // Only page 11 is drawn at the new size, though both pages have their evidence.
+            session.showing { shown -> shown.numbers == listOf(10, 11) && shown.pages.filter { it.covers(300f) }.map { it.number } == listOf(11) }
+            assertEquals(PageTurn.Arrived, session.turn(forward = true))
+            assertTrue(!session.drawFramesUntil(500) { saves.completions > 0 }, "The chapter completed while only half its last spread was drawn.")
+            gate.countDown()
+            assertTrue(session.drawFramesUntil(20_000) { saves.completions > 0 }, "Drawing the last spread did not complete the chapter.")
+        } finally {
+            gate.countDown()
+            session.close()
+        }
     }
 }

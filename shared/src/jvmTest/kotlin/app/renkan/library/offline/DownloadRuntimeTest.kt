@@ -58,15 +58,17 @@ class DownloadRuntimeTest {
                     }
                     runtime.shown()
                     retrying.await()
-                    val other = async(start = CoroutineStart.UNDISPATCHED) { runtime.open() }
+                    val reader = async(start = CoroutineStart.UNDISPATCHED) { runtime.openStore() }
                     release.complete(Unit)
-                    val controller = assertNotNull(other.await())
+                    val files = assertNotNull(reader.await())
+                    assertSame(files, runtime.store)
+                    val controller = assertNotNull(runtime.open())
                     assertSame(controller, runtime.controller.value)
                     assertSame(controller.queue, runtime.queue)
                     controller.queue.state.first { it.hold == DownloadHold.Metered }
                     network.kind.value = NetworkKind.Unmetered
                     controller.queue.state.first { it.hold == null }
-                    assertNotNull(runtime.store)
+                    assertSame(files, runtime.openStore())
                     assertSame(controller, runtime.open())
                     assertEquals(2, attempts.get())
                 }
@@ -108,9 +110,11 @@ class DownloadRuntimeTest {
             val runtime = DownloadRuntime({ db }, root, DesktopDownloadSource, visible, DesktopNetworkPolicy(), scope, canRequest = false)
             try {
                 withTimeout(10.seconds) {
+                    val files = assertNotNull(runtime.openStore())
                     runtime.shown()
                     val controls = runtime.controller.filterNotNull().first()
                     val watching = launch(start = CoroutineStart.UNDISPATCHED) { controls.state.collect {} }
+                    assertSame(files, runtime.store)
                     assertFalse(controls.canRequest)
                     val queued = controls.state.first { it.rows.isNotEmpty() }.rows.single()
                     assertEquals(DownloadStatus.Queued(), queued.status)

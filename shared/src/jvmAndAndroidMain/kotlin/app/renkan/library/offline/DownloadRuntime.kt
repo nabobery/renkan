@@ -54,6 +54,8 @@ class DownloadRuntime(
     /** Returns null if the store could not be opened. The next access tries again. */
     suspend fun open(): DownloadController? = work.async { initialize() }.await()
 
+    suspend fun openStore(): OfflineStore? = open()?.let { store }
+
     private suspend fun initialize(): DownloadController? = opening.withLock {
         current.value?.let { return@withLock it }
         var files: OfflineStore? = null

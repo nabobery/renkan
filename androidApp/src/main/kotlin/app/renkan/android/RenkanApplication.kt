@@ -12,6 +12,9 @@ import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.downloads.AndroidNetworkPolicy
 import app.renkan.library.offline.DownloadRuntime
+import app.renkan.library.offline.Downloads
+import app.renkan.library.offline.OfflineChapters
+import app.renkan.library.offline.OfflineStore
 import app.renkan.reader.AndroidPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
@@ -32,8 +35,8 @@ import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Holds the library for the whole process, so imports and an open chapter continue across activity
- * recreation. The library, staged copies and pages kept for reading live in the app's no-backup
- * directory, because file grants and the keys of sources only work on this device.
+ * recreation. The library, staged copies, pages kept for reading and downloaded chapters live in the
+ * app's no-backup directory, because file grants and the keys of sources only work on this device.
  *
  * Android also creates this class in the process that runs extension code. Nothing is opened there.
  */
@@ -77,6 +80,7 @@ class RenkanApplication : Application(), HasSignInPages {
             ReaderResources(ReaderLimits.Android, ArchiveStaging(File(data, "pages").toPath(), MAX_STAGED_BYTES)),
             AndroidPageImaging(),
         )
+        val store: suspend () -> OfflineStore? = { downloads.openStore() }
         library = LibraryController(
             databasePath = File(data, "library.db").path,
             documents = documents,
@@ -88,6 +92,8 @@ class RenkanApplication : Application(), HasSignInPages {
             links = gateway,
             onEditionRemoved = { downloads.queue?.editionRemoved(it) },
             beforeReading = { backups.current()::end },
+            offline = OfflineChapters(store),
+            downloads = Downloads({ library.openDatabase() }, store, gateway),
         )
         // Decoded pages don't count, since Android keeps bitmaps outside the heap.
         val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Android.inputBytes - OTHER_HEAP_BYTES

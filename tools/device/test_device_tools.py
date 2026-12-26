@@ -1,8 +1,13 @@
 """Checks the device, environment and Gradle helpers against fake tools, without a JDK, device or Gradle."""
 
+import gzip
+import hashlib
+import http.client
 import os
 from pathlib import Path
+import select
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -670,6 +675,122 @@ printf '<testsuites><testsuite name="x" tests="{tests}" failures="{failures}" er
 
     def test_device_test_failures_fail(self):
         self.assertNotEqual(self.device_test(3, 1).returncode, 0)
+
+
+class DemoSourceTest(unittest.TestCase):
+    def setUp(self):
+        self.box = Sandbox()
+        self.addCleanup(self.box.close)
+        self.script = "tools/device/demo-source.py"
+        shutil.copy2(HERE / "demo-source.py", self.box.repo / self.script)
+        self.build = self.box.repo / "tools/device/demoSource/build"
+        self.apk = self.build / "outputs/apk/release/demoSource-release.apk"
+        self.apk.parent.mkdir(parents=True)
+        self.apk.write_bytes(b"fixture apk")
+        (self.build / "demo.der").write_bytes(b"certificate")
+        self.calls = self.box.out / "calls"
+        self.box.env["ANDROID_SERIAL"] = "fixture-target"
+        write_exe(self.box.bin / "adb", """#!/bin/sh
+[ "$1" = -s ] && [ "$2" = "${EXPECTED:-fixture-target}" ] && [ "$3" = reverse ] || exit 2
+shift 3
+echo "$*" >> "$OUT/calls"
+case "$1" in
+    --no-rebind)
+        if [ -n "$CONFLICT" ]; then echo "$ANDROID_SERIAL busy" >&2; exit 1; fi
+        echo "UsbFfs $2 $3" > "$OUT/rules" ;;
+    --list) cat "$OUT/rules" ;;
+    --remove) test "$2" = tcp:8080 ;;
+    *) exit 2 ;;
+esac
+""")
+
+    def start(self, *args, **env):
+        proc = subprocess.Popen([sys.executable, "-B", self.script, "start", *args],
+                                cwd=self.box.repo, env=dict(self.box.env, **env),
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        self.addCleanup(lambda: proc.poll() is None and stop(proc))
+        self.assertTrue(select.select([proc.stdout], [], [], 10)[0], "server did not start")
+        self.assertIn("http://127.0.0.1:8080/index.pb", proc.stdout.readline())
+        mapping = self.calls.read_text().splitlines()[0].split()
+        self.assertEqual(mapping[:2], ["--no-rebind", "tcp:8080"])
+        self.port = int(mapping[2].split(":")[1])
+        return proc
+
+    def get(self, path, status=200):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=5)
+        try:
+            conn.request("GET", path)
+            response = conn.getresponse()
+            self.assertEqual(response.status, status)
+            return response.read()
+        finally:
+            conn.close()
+
+    def finish(self, proc, sig=signal.SIGINT):
+        proc.send_signal(sig)
+        out, err = proc.communicate(timeout=10)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertNotIn("fixture-target", out + err)
+        self.assertNotIn("override", out + err)
+
+    def test_catalog_downloads_and_restart(self):
+        server = self.start("--delay", "0")
+        catalog = gzip.decompress(self.get("/index.pb"))
+        self.assertIn(b"app.renkan.fixture.offline", catalog)
+        self.assertIn(b"http://127.0.0.1:8080/demo.apk", catalog)
+        self.assertIn(hashlib.sha256(b"certificate").hexdigest().encode(), catalog)
+        self.assertEqual(self.get("/demo.apk"), self.apk.read_bytes())
+        self.assertTrue(self.get("/title").strip())
+        self.assertEqual(self.get("/chapters").splitlines(), [b"6", b"5", b"4", b"3", b"2", b"1"])
+        self.assertEqual(len(self.get("/chapters/1").splitlines()), 24)
+        page = self.get("/chapters/1/1.png")
+        self.assertTrue(page.startswith(b"\x89PNG\r\n\x1a\n"))
+        self.assertNotEqual(page, self.get("/chapters/1/2.png"))
+        self.assertNotEqual(page, self.get("/chapters/6/24.png"))
+        for path in ("/chapters/7", "/chapters/1/25.png", "/demo.der", "/../demo.keystore"):
+            self.get(path, 404)
+        self.finish(server)
+        self.assertEqual(self.calls.read_text().splitlines()[-1], "--remove tcp:8080")
+        log = (self.box.repo / "build/demo-source/pages.log").read_text()
+        self.assertIn("/chapters/1/1.png", log)
+        self.assertNotIn("fixture-target", log)
+        self.calls.unlink()
+        server = self.start("--delay", "0.1")
+        start = time.monotonic()
+        self.assertEqual(page, self.get("/chapters/1/1.png"))
+        self.assertGreaterEqual(time.monotonic() - start, 0.09)
+        self.finish(server, signal.SIGTERM)
+
+    def test_leaves_replaced_mapping_alone(self):
+        server = self.start("--serial", "override", EXPECTED="override")
+        (self.box.out / "rules").write_text("UsbFfs tcp:8080 tcp:1\n")
+        self.finish(server)
+        self.assertNotIn("--remove", self.calls.read_text())
+
+    def test_releases_mapping_when_printing_the_address_fails(self):
+        reader, writer = os.pipe()
+        os.close(reader)
+        try:
+            result = subprocess.run([sys.executable, "-B", self.script, "start"], cwd=self.box.repo,
+                                    env=self.box.env, stdout=writer, stderr=subprocess.PIPE, timeout=10)
+        finally:
+            os.close(writer)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertEqual(self.calls.read_text().splitlines()[-1], "--remove tcp:8080")
+
+    def test_conflict_does_not_remove_or_disclose_device(self):
+        result = self.box.run([sys.executable, "-B", self.script, "start"], CONFLICT="1")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertNotIn("fixture-target", result.stdout + result.stderr)
+        self.assertNotIn("--remove", self.calls.read_text())
+
+    def test_needs_explicit_device_and_built_apk(self):
+        for env in ({"ANDROID_SERIAL": ""}, {"ANDROID_SERIAL": "fixture-target"}):
+            if env["ANDROID_SERIAL"]:
+                self.apk.unlink()
+            result = self.box.run([sys.executable, "-B", self.script, "start"], **env)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertFalse(self.calls.exists())
 
 
 if __name__ == "__main__":
