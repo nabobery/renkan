@@ -2,6 +2,7 @@ package app.renkan.library.offline
 
 import app.renkan.library.RemoteChapters
 import app.renkan.library.downloads.CurrentNetwork
+import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.source.DownloadSource
 import kotlin.coroutines.cancellation.CancellationException
@@ -37,7 +38,9 @@ class DownloadRuntime(
     private val current = MutableStateFlow<DownloadController?>(null)
     val controller = current.asStateFlow()
     val queue get() = current.value?.queue
-    val readerRequests = Downloads(database, store, remote, onRequested = { open()?.personRequested() })
+    val readerRequests = Downloads(database, store, remote, onRequested = {
+        open()?.personRequested() ?: onPersonRequested?.invoke(database().read { it.settings[DeviceSetting.UnmeteredOnly] })
+    })
 
     init {
         owner.invokeOnCompletion { current.value = null }
