@@ -19,6 +19,8 @@ import app.renkan.library.downloads.DownloadJobs
 import app.renkan.library.downloads.HasDownloadJobs
 import app.renkan.library.offline.ChapterDownloader
 import app.renkan.library.offline.DownloadQueue
+import app.renkan.library.offline.Downloads
+import app.renkan.library.offline.OfflineChapters
 import app.renkan.library.offline.OfflineStore
 import app.renkan.reader.AndroidPageImaging
 import app.renkan.reader.PageReading
@@ -31,15 +33,17 @@ import app.renkan.source.SourceController
 import app.renkan.source.SourceGateway
 import app.renkan.source.isolatedSessions
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 
 /**
  * Holds the library for the whole process, so imports and an open chapter continue across activity
- * recreation. The library, staged copies and pages kept for reading live in the app's no-backup
- * directory, because file grants and the keys of sources only work on this device.
+ * recreation. The library, staged copies, pages kept for reading and downloaded chapters live in the
+ * app's no-backup directory, because file grants and the keys of sources only work on this device.
  *
  * Android also creates this class in the process that runs extension code. Nothing is opened there.
  */
@@ -80,6 +84,18 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs {
             ReaderResources(ReaderLimits.Android, ArchiveStaging(File(data, "pages").toPath(), MAX_STAGED_BYTES)),
             AndroidPageImaging(),
         )
+        // The reader and queue share one store, opened when either first needs it.
+        val offlineStore = scope.async(start = CoroutineStart.LAZY) { OfflineStore.open(File(data, "offline").toPath(), library.openDatabase()) }
+        val store: suspend () -> OfflineStore? = {
+            try {
+                offlineStore.await()
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (_: Exception) {
+                // Another process owns the downloads, or they can't be read: chapters open from their sources.
+                null
+            }
+        }
         library = LibraryController(
             databasePath = File(data, "library.db").path,
             documents = documents,
@@ -90,6 +106,8 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs {
             remoteChapters = gateway,
             links = gateway,
             beforeReading = { backups.current()::end },
+            offline = OfflineChapters(store),
+            downloads = Downloads({ library.openDatabase() }, store, gateway),
         )
         // Decoded pages don't count, since Android keeps bitmaps outside the heap.
         val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Android.inputBytes - OTHER_HEAP_BYTES
@@ -113,10 +131,10 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs {
         signInPages.clearLeftOver()
 
         val network = AndroidNetworkPolicy(this)
-        val queue = scope.async {
+        val queue = scope.async(start = CoroutineStart.LAZY) {
             val db = library.openDatabase()
-            val store = OfflineStore.open(File(data, "offline").toPath(), db)
-            DownloadQueue(db, gateway, ChapterDownloader(gateway, store, db), store, downloadExecution.mayRun, network).also {
+            val files = offlineStore.await()
+            DownloadQueue(db, gateway, ChapterDownloader(gateway, files, db), files, downloadExecution.mayRun, network).also {
                 downloadExecution.onShown = it::shown
                 it.start(scope)
             }
@@ -126,7 +144,10 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs {
             private var started = 0
 
             override fun onActivityStarted(activity: Activity) {
-                if (++started == 1) downloadExecution.shown(true)
+                if (++started == 1) {
+                    downloadExecution.shown(true)
+                    queue.start()
+                }
             }
 
             override fun onActivityStopped(activity: Activity) {

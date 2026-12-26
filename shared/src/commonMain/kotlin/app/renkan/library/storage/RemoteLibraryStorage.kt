@@ -16,6 +16,13 @@ data class SourceTicket(val sourceId: SourceInstanceId, val connection: Long, va
 /** Permission to store one refresh of [editionId]. It also ends when another begins or the edition is removed. */
 data class EditionRefreshTicket(val source: SourceTicket, val editionId: EditionId, val request: Long)
 
+/**
+ * What a refresh stored. [newChapterIds] are the chapters the source listed for the first time, in its order, also
+ * those only a backup had until then, which keep their IDs. A chapter listed again after the source dropped it is
+ * not new.
+ */
+data class RefreshedEdition(val newChapterIds: List<ChapterId>)
+
 /** Where an edition comes from. */
 data class RemoteEdition(
     val editionId: EditionId,
@@ -217,7 +224,7 @@ interface RemoteLibraryWriter : RemoteLibraryReader {
      *
      * @throws LibraryStaleStateException when [ticket] has ended.
      */
-    fun refreshEdition(ticket: EditionRefreshTicket, listing: RemoteEditionListing, at: Instant)
+    fun refreshEdition(ticket: EditionRefreshTicket, listing: RemoteEditionListing, at: Instant): RefreshedEdition
 
     /**
      * Records that [chapterId] has [pageCount] pages, whose images are not known yet. The pages are
