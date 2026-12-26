@@ -127,8 +127,10 @@ internal class SqlRefreshWriter(
     }
 
     override fun finishRun(run: RefreshRunId, at: Instant): Boolean = guard.run {
-        if (requireRun(run).finishedAt != null) return@run false
-        execute("UPDATE refresh_run SET finished_at = max(?, started_at) WHERE id = ?", at.toEpochMilliseconds(), run.value)
+        val stored = requireRun(run)
+        if (stored.finishedAt != null) return@run false
+        val notified = if (stored.trigger == RefreshTrigger.Manual) 1 else 0
+        execute("UPDATE refresh_run SET finished_at = max(?, started_at), notified = ? WHERE id = ?", at.toEpochMilliseconds(), notified, run.value)
         val earlier = "SELECT id FROM refresh_run WHERE finished_at IS NOT NULL AND id <> ?"
         execute("DELETE FROM refresh_result WHERE run_id IN ($earlier)", run.value)
         execute("DELETE FROM refresh_run WHERE id IN ($earlier)", run.value)
