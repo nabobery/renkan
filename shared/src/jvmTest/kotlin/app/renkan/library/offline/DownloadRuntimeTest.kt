@@ -1,6 +1,7 @@
 package app.renkan.library.offline
 
 import app.renkan.library.SettingsController
+import app.renkan.library.SettingsNotice
 import app.renkan.library.SettingsState
 import app.renkan.library.downloads.ChapterChoice
 import app.renkan.library.downloads.CurrentNetwork
@@ -36,12 +37,39 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
 class DownloadRuntimeTest {
+    @Test
+    fun aRejectedJobLeavesTheSettingSavedAndAClosedRuntimeIgnoresChanges() = queueTest {
+        enqueue(chapters(source()).first())
+        var reads = 0
+        val runtime = DownloadRuntime(
+            { reads++; db }, { store }, gateway, visible, DesktopNetworkPolicy(), scope,
+            onBackgroundRequested = { error("Scheduling refused") },
+        )
+        val settings = SettingsController({ db }, scope, onDownloadSettingsChanged = runtime::settingsChanged)
+        try {
+            settings.load()
+            settings.state.first { it is SettingsState.Ready }
+            settings.set(DeviceSetting.UnmeteredOnly, false)
+            val saved = settings.state.filterIsInstance<SettingsState.Ready>().first { it.saving.isEmpty() }
+            assertFalse(db.read { it.settings[DeviceSetting.UnmeteredOnly] })
+            assertEquals(setOf(SettingsNotice.Downloads), saved.notices)
+            runtime.close()
+            val before = reads
+            runtime.settingsChanged()
+            assertEquals(before, reads)
+        } finally {
+            settings.close()
+            runtime.close()
+        }
+    }
+
     @Test
     fun settingsRescheduleQueuedWorkWithTheCommittedRuleEvenBeforeTheQueueOpens() = queueTest {
         val scheduled = mutableListOf<Boolean>()

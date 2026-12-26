@@ -54,6 +54,7 @@ class DownloadRuntime(
 
     /** Recheck a running queue and schedule stored work even if the queue hasn't opened yet. */
     suspend fun settingsChanged() {
+        if (!owner.isActive) return
         opening.withLock { queue }?.settingsChanged()
         val schedule = onBackgroundRequested ?: return
         val unmeteredOnly = database().read { reader ->
