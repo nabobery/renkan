@@ -6,6 +6,7 @@ import app.renkan.library.downloads.DownloadQueueRow
 import app.renkan.library.downloads.DownloadQueueState as QueueRows
 import app.renkan.library.downloads.DownloadSource as ShownSource
 import app.renkan.library.downloads.Downloads
+import app.renkan.library.downloads.pick
 import app.renkan.library.storage.AccountConfirmation
 import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.DeviceSetting
@@ -23,6 +24,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -89,17 +91,20 @@ class DownloadController(
         }
     }
 
-    override fun start(confirmed: AccountConfirmation, choice: ChapterChoice) = change {
-        val requests = when (choice) {
-            is ChapterChoice.Next -> queue.enqueueNext(confirmed.source, confirmed.token, choice.edition, choice.count)
-            is ChapterChoice.Selected -> queue.enqueue(confirmed.source, confirmed.token, choice.chapters)
+    override fun preview(source: SourceInstanceId, choice: ChapterChoice) = library.changes.map {
+        try {
+            library.read { reader -> choice.pick(reader, source) }
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            null
         }
-        if (requests.isNotEmpty()) personRequested()
-        notice.value = when (requests.size) {
-            0 -> "No unread chapters left to download."
-            1 -> "Requested a download for 1 chapter."
-            else -> "Requested downloads for ${requests.size} chapters."
-        }
+    }
+
+    override fun start(confirmed: AccountConfirmation, choice: ChapterChoice, shownCount: Int) = change {
+        val added = queue.enqueue(confirmed, choice, shownCount).size
+        if (added > 0) personRequested()
+        val result = if (added == 1) "Added 1 chapter" else "Added $added chapters"
+        notice.value = if (added == shownCount) "$result." else "$result instead of $shownCount."
         true
     }
 

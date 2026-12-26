@@ -1,5 +1,7 @@
 package app.renkan.library.offline
 
+import app.renkan.library.downloads.ChapterChoice
+import app.renkan.library.storage.AccountConfirmation
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DownloadFailure
 import app.renkan.library.storage.DownloadOrigin
@@ -629,7 +631,8 @@ class DownloadQueueTest {
     @Test
     fun anOutcomeOfAnAttemptThatEndedJustBeforeThePersonConfirmedItsRequestIsNotStored() = queueTest {
         val source = source()
-        val (one) = chapters(source)
+        val (edition, ids) = edition(source)
+        val one = ids.first()
         val failing = AtomicBoolean(true)
         respond = { _, index -> if (index == 0 && failing.get()) StreamingFakeSources.short(QueueFixture.IMAGES[0]) else StreamingFakeSources.whole(QueueFixture.IMAGES[index]) }
         val ended = CompletableDeferred<Unit>()
@@ -648,7 +651,9 @@ class DownloadQueueTest {
         assertTrue(db.write { it.downloads.finish(request.id, DownloadState.Queued, DownloadOutcome.Wait(DownloadWait.AccountChanged)) })
         val shown = gateway.account(source)
 
-        val confirmed = scope.async(start = CoroutineStart.UNDISPATCHED) { queue.enqueue(source, shown, listOf(one)) }
+        val confirmed = scope.async(start = CoroutineStart.UNDISPATCHED) {
+            queue.enqueue(AccountConfirmation(source, shown), ChapterChoice.Selected(edition, listOf(one)), 1)
+        }
         delay(QueueFixture.QUIET)
         assertFalse(confirmed.isCompleted, "the confirmation waits for the attempt to end")
         record.complete(Unit)
