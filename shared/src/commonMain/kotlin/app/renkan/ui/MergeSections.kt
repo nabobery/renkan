@@ -36,6 +36,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshots.SnapshotStateMap
 import androidx.compose.ui.Alignment
@@ -373,10 +374,7 @@ private fun CategoryAnswer(
     }
 }
 
-/**
- * Its own composable because, on Compose Multiplatform 1.13.0, these keyed options beside the keyed button in the row of
- * [CategoryAnswer] left that composition with a wrong count of nodes once the actions changed.
- */
+/** Keep the keyed options in a separate composition group from the rename button in [CategoryAnswer]. */
 @Composable
 private fun CategoryOptions(shown: String, canReuse: Boolean, actions: MergeActions, isEnabled: Boolean, choice: CategoryChoice?, onChoice: (CategoryChoice) -> Unit) {
     key(actions) {
@@ -388,8 +386,9 @@ private fun CategoryOptions(shown: String, canReuse: Boolean, actions: MergeActi
 private fun LazyListScope.titles(frame: MergeFrame, preview: MergePreview, actions: MergeActions) {
     val page = preview.page
     val first = page.index * TitlePage.ROWS + 1
-    if (page.rows.isEmpty()) return
-    item(key = "merge titles") { Heading("Titles $first–${first + page.rows.size - 1} of ${page.visible}") }
+    item(key = "merge titles") {
+        Heading(if (page.rows.isEmpty()) "No titles to list" else "Titles $first–${first + page.rows.size - 1} of ${page.visible}")
+    }
     if (page.visible > TitlePage.ROWS) pages("titles", frame.comparison, actions, page.index, (page.index + 1) * TitlePage.ROWS < page.visible, actions::showTitles)
     for (row in page.rows) {
         val chapters = frame.chapters?.takeIf { it.title == row.title }
@@ -464,12 +463,19 @@ private fun LazyListScope.pages(noun: String, scope: Any?, actions: MergeActions
 
 @Composable
 private fun PageButton(label: String, actions: MergeActions, enabled: Boolean, onClick: () -> Unit) {
-    var focused by remember { mutableStateOf(false) }
+    val currentActions by rememberUpdatedState(actions)
+    var focused by remember(enabled) { mutableStateOf(false) }
     key(actions) {
         // Capture focus before the previous button detaches. A held press ends with that button.
         val restoreFocus = remember { focused }
         val requester = remember { FocusRequester() }
-        TextButton(onClick, Modifier.focusRequester(requester).onFocusChanged { focused = it.isFocused }, enabled = enabled) {
+        TextButton(
+            onClick,
+            Modifier.focusRequester(requester).onFocusChanged {
+                if (actions === currentActions) focused = it.isFocused
+            },
+            enabled = enabled,
+        ) {
             Text(label)
         }
         if (restoreFocus && enabled) LaunchedEffect(requester) { requester.requestFocus() }

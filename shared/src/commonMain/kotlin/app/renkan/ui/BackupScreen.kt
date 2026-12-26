@@ -43,6 +43,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -136,12 +137,20 @@ internal fun BackupScreen(
             readyForFocus = true
         }
     }
+    var comparisonReady by remember(comparison) { mutableStateOf(false) }
     LaunchedEffect(comparison, listState) {
-        if (comparison == null) focusedComparison = null
-        else if (focusedComparison != comparison) {
-            // The file and destination can each fill the viewport before the result heading is composed.
-            listState.scrollToItem(2)
+        if (comparison == null) {
+            focusedComparison = null
+        } else if (focusedComparison != comparison) {
+            listState.scrollToItem(0)
+            // The file and destination can fill a small window before the heading is composed.
+            if (listState.layoutInfo.visibleItemsInfo.none { it.index == 2 }) listState.scrollToItem(2)
+            comparisonReady = true
         }
+    }
+    var receiptIsHistory by remember(window, result) { mutableStateOf(false) }
+    if (result is RestoreStatus.Imported && shown !is BackupState.Idle) {
+        SideEffect { receiptIsHistory = true }
     }
     Scaffold(
         modifier = modifier,
@@ -150,7 +159,7 @@ internal fun BackupScreen(
     ) { innerPadding ->
         BoxWithConstraints(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding)) {
             val statusHeight = maxHeight / 3
-            val showOutcome = state == BackupState.Idle() || result == RestoreStatus.Finishing
+            val showOutcome = (state == BackupState.Idle() && !receiptIsHistory) || result == RestoreStatus.Finishing
             val receiptNotice = if (showOutcome) result?.notice() else null
             val notice = receiptNotice ?: merge?.status() ?: state.status()
             Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -206,7 +215,7 @@ internal fun BackupScreen(
                     }
                     if (result == RestoreStatus.Finishing || result == RestoreStatus.Unknown) return@LazyColumn
                     if (merge != null && actions is RestoreActions) {
-                        mergeSections(merge, actions.merge, names, needsFocus = { comparison != null && focusedComparison != comparison }, onFocused = { focusedComparison = comparison })
+                        mergeSections(merge, actions.merge, names, needsFocus = { comparisonReady && focusedComparison != comparison }, onFocused = { focusedComparison = comparison })
                     }
                     if (state is BackupState.Shown) preview(state, actions)
                 }
@@ -285,12 +294,17 @@ private fun Review(frame: RestoreFrame, actions: RestoreActions, preview: Backup
 
 private fun String.words() = replace(Regex("([a-z])([A-Z])"), "$1 $2").lowercase()
 
+private fun MergeRefusal.notice(): String = when (this) {
+    MergeRefusal.Stale -> "Your library changed after the review, so nothing was imported."
+    MergeRefusal.TooLarge -> "Your library is now too large to compare with the file on this device, so nothing was imported."
+}
+
 private fun RestoreStatus.notice(): String? = when (this) {
     RestoreStatus.Empty -> null
     RestoreStatus.Loading -> "Checking the last import…"
     RestoreStatus.Finishing -> "Finishing import…"
     RestoreStatus.NotApplied -> "The import was not applied."
-    is RestoreStatus.NotMerged -> "Nothing was imported."
+    is RestoreStatus.NotMerged -> reason.notice()
     RestoreStatus.Conflict -> "The recorded import does not match."
     RestoreStatus.Unavailable -> "The library could not be opened."
     RestoreStatus.Unknown -> "The import result could not be read, so no new import can start."
@@ -305,12 +319,8 @@ private fun Receipt(result: RestoreStatus, last: RestoreStatus.Imported?, visit:
         RestoreStatus.Loading -> if (!showOutcome) Line("Checking the last import…")
         RestoreStatus.NotApplied -> Line("The import was not applied. Choose the file again to start over.")
         is RestoreStatus.NotMerged -> {
-            Line(
-                when (result.reason) {
-                    MergeRefusal.Stale -> "Your library changed after the review, so nothing was imported. Compare the file again."
-                    MergeRefusal.TooLarge -> "Your library is now too large to compare with the file on this device, so nothing was imported."
-                },
-            )
+            if (!showOutcome) Line(result.reason.notice())
+            if (result.reason == MergeRefusal.Stale) Line("Compare the file again.")
         }
         RestoreStatus.Conflict -> Line("The recorded import does not match. No further import will run.")
         RestoreStatus.Unavailable -> Line("The library could not be opened. Reopen it to check the last import.")

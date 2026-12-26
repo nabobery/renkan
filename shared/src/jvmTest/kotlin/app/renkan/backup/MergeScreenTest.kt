@@ -10,7 +10,6 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalDensity
-import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -18,7 +17,6 @@ import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
-import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
@@ -48,6 +46,7 @@ import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.test.v2.runDesktopComposeUiTest
 import androidx.compose.ui.text.TextLayoutResult
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
@@ -166,15 +165,14 @@ class MergeScreenTest {
         return onAllNodes(isRoot(), useUnmergedTree = true).fetchSemanticsNodes().flatMap { it.texts() }.joinToString("\n")
     }
 
-    private fun ComposeUiTest.wholeScreen(expected: String): String {
-        val polite = SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)
-        val status = onNode(polite, useUnmergedTree = true).fetchSemanticsNode().id
+    private fun ComposeUiTest.wholeScreen(expected: String, notice: String = "This is only a comparison. Nothing was imported."): String {
+        val status = assertOnlyNotice(notice)
         val list = onNode(hasScrollToNodeAction())
         val count = list.fetchSemanticsNode().config[SemanticsProperties.CollectionInfo].rowCount
         val text = StringBuilder(allText())
         for (at in 0 until count) {
             list.performScrollToIndex(at)
-            assertEquals(status, onNode(polite, useUnmergedTree = true).fetchSemanticsNode().id)
+            assertEquals(status, assertOnlyNotice(notice))
             text.append('\n').append(allText())
         }
         assertTrue(expected in text, expected)
@@ -249,12 +247,12 @@ class MergeScreenTest {
             await(w) { it.step == MergeStep.Choosing }
             find("Review import").performClick()
             await(w) { it.step == MergeStep.Confirm }
-            assertFalse("private-" in wholeScreen("Confirm import"))
+            assertFalse("private-" in wholeScreen("Confirm import", "Check what would change, then confirm the import. Nothing was imported yet."))
             find("Confirm import").performClick()
             waitUntil(timeoutMillis = 10_000) { w.status.value.let { it is RestoreStatus.Imported && it.isMerge } }
             find("Merged into your library.").assertExists()
             find("Titles ·").assertExists()
-            assertFalse("private-" in wholeScreen("Merged into your library."))
+            assertFalse("private-" in wholeScreen("Merged into your library.", "Last import · ${(w.status.value as RestoreStatus.Imported).at}"))
         }
         assertEquals(1, f.driver.writes)
     }
@@ -290,8 +288,25 @@ class MergeScreenTest {
             app.renkan.library.storage.rawExecute(path, "UPDATE series SET title = 'Other' WHERE title = 'Shown'")
             find("Confirm import").performClick()
             waitUntil(timeoutMillis = 10_000) { w.status.value is RestoreStatus.NotMerged }
-            find("Your library changed after the review, so nothing was imported.").assertExists()
+            assertOnlyNotice("Your library changed after the review, so nothing was imported.")
             find("Earlier import").assertExists()
+        }
+    }
+
+    @Test
+    fun cancellingAFilePickKeepsThePreviousReceiptOutOfTheNotice() = withWindow { f, _ ->
+        val w = f.controller.openWindow { if (it.claim()) awaitCancellation() else null }
+        val last = "Last import · ${checkNotNull(w.outcome.value.last).at}"
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            assertOnlyNotice(last)
+            onNodeWithText("Choose a file").performClick()
+            awaitText("Waiting for a file…")
+            onNodeWithText("Cancel").performScrollTo().performClick()
+            waitUntil(timeoutMillis = 10_000) { w.frame.value.state == BackupState.Idle() }
+            assertOnlyNotice("No backup is open.")
+            find(last).assertExists()
         }
     }
 
@@ -315,7 +330,7 @@ class MergeScreenTest {
             find("The import result could not be read.").assertExists()
             val receipt = find("Earlier import").fetchSemanticsNode()
             assertEquals(null, receipt.config.getOrNull(SemanticsProperties.LiveRegion))
-            val unresolved = wholeScreen("Earlier import")
+            val unresolved = wholeScreen("Earlier import", "The import result could not be read, so no new import can start.")
             assertFalse("Choose a file" in unresolved || "Confirm import" in unresolved || "private-" in unresolved)
             find("This doesn't tell whether the import that was just confirmed was applied.").assertExists()
             f.driver.refuseReceipt = false
@@ -355,7 +370,7 @@ class MergeScreenTest {
                     onRoot().performTouchInput { up() }
                     runOnIdle { confirm() }
                     awaitText("Working out what would change…")
-                    val pending = wholeScreen("Use the title in the file")
+                    val pending = wholeScreen("Use the title in the file", "Working out what would change…")
                     assertFalse("Change 1 title hidden here" in pending)
                     assertFalse("Confirm import" in pending)
                     assertFalse("What would happen" in pending)
@@ -456,8 +471,7 @@ class MergeScreenTest {
                 find("Confirm import").performClick()
                 waitUntil(timeoutMillis = 10_000) { w.status.value is RestoreStatus.NotMerged }
                 assertEquals(MergeRefusal.TooLarge, (w.status.value as RestoreStatus.NotMerged).reason)
-                val failure = find("Your library is now too large").fetchSemanticsNode()
-                assertEquals(null, failure.config.getOrNull(SemanticsProperties.LiveRegion))
+                assertOnlyNotice("Your library is now too large to compare with the file on this device, so nothing was imported.")
                 val receipt = find("Earlier import · ${earlier.at}").fetchSemanticsNode()
                 assertEquals(null, receipt.config.getOrNull(SemanticsProperties.LiveRegion))
                 assertTrue(w.outcome.value.last === earlier)
@@ -500,7 +514,7 @@ class MergeScreenTest {
             }
             val w = withTimeout(10_000) { f.opened(file) }
             val visit = w.visit()
-            var height by mutableStateOf(640.dp)
+            var height by mutableStateOf(360.dp)
             runComposeUiTest {
                 setContent {
                     CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
@@ -599,6 +613,49 @@ class MergeScreenTest {
             next.performKeyInput { pressKey(Key.Enter) }
             await(w) { it.preview?.page?.index == 2 }
             find("Titles 101–111 of 111").assertExists()
+        }
+    }
+
+    @Test
+    fun consecutivePageFramesKeepFocusUntilTheButtonIsDisabled() = withWindow { f, _ ->
+        val w = f.window(proto { repeat(151) { series(7, "t$it") { text(3, "Title $it") } } })
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            find("Next titles").requestFocus().assertIsFocused()
+            mainClock.autoAdvance = false
+            try {
+                for (page in 1..2) {
+                    w.merge.showTitles(page)
+                    runBlocking { withTimeout(10_000) { w.merging { it.preview?.page?.index == page } } }
+                    mainClock.advanceTimeByFrame()
+                }
+            } finally {
+                mainClock.autoAdvance = true
+            }
+            awaitFocus("Next titles")
+            onNodeWithText("Next titles").performKeyInput { pressKey(Key.Enter) }
+            await(w) { it.preview?.page?.index == 3 }
+            find("Next titles").assertIsNotEnabled()
+            act(w) { showTitles(2) }
+            await(w) { it.preview?.page?.index == 2 }
+            find("Next titles").assertIsEnabled().assertIsNotFocused()
+        }
+    }
+
+    @Test
+    fun aTallWindowKeepsTheDestinationAboveTheComparison() = withWindow { f, _ ->
+        val w = f.window(proto(later))
+        runDesktopComposeUiTest(width = 900, height = 1400) {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            awaitFocus("What to include")
+            onNodeWithText("Choose another file").assertIsDisplayed()
+            onNodeWithText("Compared with collection 1.").assertIsDisplayed()
         }
     }
 
@@ -1016,10 +1073,12 @@ class MergeScreenTest {
             onNodeWithText("Check a backup").performClick()
             pick(w)
             find("1 source that no listed title uses").assertExists()
-            assertFalse("private-" in wholeScreen("Where the file belongs"))
+            assertFalse("private-" in wholeScreen("Where the file belongs", "Nothing was imported. Say where the file belongs."))
             answerAndCompare(w)
             val compared = wholeScreen("What would happen")
-            assertFalse("private-" in compared || "No titles to list" in compared)
+            assertFalse("private-" in compared)
+            find("No titles to list")
+            onNode(hasText("No titles to list") and isHeading()).assertExists()
         }
     }
 

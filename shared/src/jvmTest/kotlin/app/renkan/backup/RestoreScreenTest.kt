@@ -74,6 +74,16 @@ internal fun SemanticsNodeInteraction.retainedClick(): () -> Unit {
 }
 
 @OptIn(ExperimentalTestApi::class)
+internal fun ComposeUiTest.assertOnlyNotice(text: String): Int {
+    val live = SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion)
+    onAllNodes(live and hasAnyAncestor(hasScrollToNodeAction()), useUnmergedTree = true).assertCountEquals(0)
+    val notice = onNode(live, useUnmergedTree = true).fetchSemanticsNode()
+    assertEquals(LiveRegionMode.Polite, notice.config.getOrNull(SemanticsProperties.LiveRegion))
+    assertEquals(text, notice.config[SemanticsProperties.Text].single().text)
+    return notice.id
+}
+
+@OptIn(ExperimentalTestApi::class)
 class RestoreScreenTest {
     private fun withWindow(block: suspend (RestoreFixture) -> Unit) = libraryTest { path ->
         val f = RestoreFixture(path)
@@ -224,14 +234,6 @@ class RestoreScreenTest {
         }
     }
 
-    private fun ComposeUiTest.assertOnlyNotice(text: String) {
-        val live = SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion)
-        onAllNodes(live and hasAnyAncestor(hasScrollToNodeAction()), useUnmergedTree = true).assertCountEquals(0)
-        val notice = onNode(live, useUnmergedTree = true).fetchSemanticsNode().config
-        assertEquals(LiveRegionMode.Polite, notice.getOrNull(SemanticsProperties.LiveRegion))
-        assertEquals(text, notice[SemanticsProperties.Text].single().text)
-    }
-
     @Test
     fun theOuterNoticeAnnouncesOnlyTheCurrentOutcome() = withWindow { f ->
         val w = f.window(byteArrayOf())
@@ -248,8 +250,8 @@ class RestoreScreenTest {
             assertOnlyNotice("Last import · ${last.at}")
             for ((result, text) in listOf(
                 RestoreStatus.NotApplied to "The import was not applied.",
-                RestoreStatus.NotMerged(MergeRefusal.Stale) to "Nothing was imported.",
-                RestoreStatus.NotMerged(MergeRefusal.TooLarge) to "Nothing was imported.",
+                RestoreStatus.NotMerged(MergeRefusal.Stale) to "Your library changed after the review, so nothing was imported.",
+                RestoreStatus.NotMerged(MergeRefusal.TooLarge) to "Your library is now too large to compare with the file on this device, so nothing was imported.",
                 RestoreStatus.Conflict to "The recorded import does not match.",
                 RestoreStatus.Unavailable to "The library could not be opened.",
                 RestoreStatus.Unknown to "The import result could not be read, so no new import can start.",
