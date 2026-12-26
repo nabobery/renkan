@@ -24,6 +24,8 @@ After the requests are stored, Renkan asks JobScheduler for a job with a require
 
 Scheduling the same job again would interrupt the page in progress. If that job is already running with the same network requirement, it takes the new requests and checks the queue again before finishing. Once it has finished checking and begun cleanup, a new request schedules another job.
 
+During a library refresh, each title whose rule added requests wakes the queue and asks for background work after that title's write commits. This also applies when a person started the refresh. The download network setting applies independently of the refresh setting.
+
 | Who starts the download | API 26–30 | API 31–33 | API 34 and later |
 | --- | --- | --- | --- |
 | A person in the visible app | Regular | Expedited | User-initiated data transfer |

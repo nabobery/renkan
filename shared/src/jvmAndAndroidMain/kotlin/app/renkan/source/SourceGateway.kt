@@ -18,6 +18,7 @@ import app.renkan.library.index.RemotePageImage
 import app.renkan.library.index.RemotePageSource
 import app.renkan.library.index.RemotePages
 import app.renkan.library.refresh.ListingRefusedException
+import app.renkan.library.refresh.RefreshChanges
 import app.renkan.library.refresh.RefreshSource
 import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.CategoryId
@@ -42,7 +43,6 @@ import app.renkan.library.storage.PageReference
 import app.renkan.library.storage.PageToKeep
 import app.renkan.library.storage.PageSize
 import app.renkan.library.storage.ReconnectionResult
-import app.renkan.library.storage.RefreshedEdition
 import app.renkan.library.storage.RemoteAddOutcome
 import app.renkan.library.storage.RemoteAddResult
 import app.renkan.library.storage.RemoteChapterListing
@@ -262,10 +262,10 @@ class SourceGateway(
     suspend fun refresh(editionId: EditionId): Int {
         val ticket = store { it.remote.beginRefresh(editionId) }
         val fresh = listing(ticket.source.sourceId, load { it.listedTitle(editionId) }, ticket.source)
-        return storeListed(fresh) { writer -> storeRefresh(writer, ticket, fresh.listing).newChapterIds.size }
+        return storeListed(fresh) { writer -> storeRefresh(writer, ticket, fresh.listing).newChapters }
     }
 
-    override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshedEdition) -> T): T {
+    override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshChanges) -> T): T {
         val priority = if (askedByPerson) SourcePriority.Foreground else SourcePriority.Background
         val ticket = store { it.remote.beginRefresh(editionId) }
         val fresh = listing(ticket.source.sourceId, load { it.listedTitle(editionId) }, ticket.source, priority = priority, admit = admit, refused = ::ListingRefusedException)
@@ -280,9 +280,11 @@ class SourceGateway(
     }
 
     /** Stores a refresh of the edition [ticket] names, with the downloads its rules ask for, in [writer]'s write. */
-    private fun storeRefresh(writer: LibraryWriter, ticket: EditionRefreshTicket, listing: RemoteEditionListing): RefreshedEdition {
+    private fun storeRefresh(writer: LibraryWriter, ticket: EditionRefreshTicket, listing: RemoteEditionListing): RefreshChanges {
         val at = Clock.System.now()
-        return writer.remote.refreshEdition(ticket, listing, at).also { DownloadRules.queueNewChapters(writer, ticket.editionId, it.newChapterIds, at) }
+        val added = writer.remote.refreshEdition(ticket, listing, at).newChapterIds
+        val queued = DownloadRules.queueNewChapters(writer, ticket.editionId, added, at)
+        return RefreshChanges(added.size, queued.size)
     }
 
     override suspend fun open(chapterId: ChapterId, replacing: ManifestRevisionId?, requires: Set<ChapterRequirement>): ChapterPages =

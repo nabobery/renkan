@@ -150,7 +150,10 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
             release = { sessions.endIdle() },
         )
         val battery = AndroidBattery(this)
-        refresh = LibraryRefresh(library::openDatabase, gateway, network.kind, battery.low, scope)
+        refresh = LibraryRefresh(library::openDatabase, gateway, network.kind, battery.low, scope) { unmeteredOnly ->
+            downloads.queue?.wake()
+            downloadScheduler.backgroundStarted(execution, unmeteredOnly)
+        }
         val job = RefreshJob(library::openDatabase, refresh.asRunner(), AndroidRefreshNotices(this, R.drawable.ic_launcher_monochrome), network.kind, battery.low)
         // A job may have started the source process with no one else using it. Once it stops, nothing keeps that running.
         refreshJobs = RefreshJobs(library::openDatabase, job, RefreshJobScheduler(this), prepare = battery::recheck) { sessions.endIdle() }

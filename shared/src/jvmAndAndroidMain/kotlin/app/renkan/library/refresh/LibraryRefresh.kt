@@ -71,6 +71,7 @@ class LibraryRefresh(
     private val batteryLow: StateFlow<Boolean>,
     private val scope: CoroutineScope,
     private val clock: Clock = Clock.System,
+    private val onDownloadsQueued: (suspend (unmeteredOnly: Boolean) -> Unit)? = null,
 ) {
     private class Running(askedByPerson: Boolean) {
         @Volatile var askedByPerson = askedByPerson
@@ -252,17 +253,17 @@ class LibraryRefresh(
             if (!library.read { it.isRefreshed(edition) }) return Asked.Recorded(record(library, run, edition, RefreshOutcome.Skipped))
             val failure = try {
                 // Again once the source is held and when storing, since the title may have left the run while it waited.
-                return Asked.Recorded(
-                    source.refreshTitle(
-                        edition,
-                        running.askedByPerson,
-                        admit = { if (!library.read { it.isRefreshed(edition) }) throw LeftTheRunException() },
-                    ) { writer, refreshed ->
-                        if (!writer.isRefreshed(edition)) throw LeftTheRunException()
-                        writer.refresh.record(run, RefreshResult(edition, RefreshOutcome.Refreshed, refreshed.newChapterIds.size))
-                        RefreshOutcome.Refreshed
-                    },
-                )
+                val queued = source.refreshTitle(
+                    edition,
+                    running.askedByPerson,
+                    admit = { if (!library.read { it.isRefreshed(edition) }) throw LeftTheRunException() },
+                ) { writer, refreshed ->
+                    if (!writer.isRefreshed(edition)) throw LeftTheRunException()
+                    writer.refresh.record(run, RefreshResult(edition, RefreshOutcome.Refreshed, refreshed.newChapters))
+                    refreshed.downloadsQueued
+                }
+                if (queued > 0) scheduleDownloads(library)
+                return Asked.Recorded(RefreshOutcome.Refreshed)
             } catch (_: LeftTheRunException) {
                 RefreshOutcome.Skipped
             } catch (_: SourcePreemptedException) {
@@ -280,6 +281,16 @@ class LibraryRefresh(
             }
             if (failure != null) return Asked.Recorded(record(library, run, edition, failure), notStarted)
             stopping(library, running)?.let { return Asked.Stopped(it) }
+        }
+    }
+
+    private suspend fun scheduleDownloads(library: LibraryDatabase) {
+        val schedule = onDownloadsQueued ?: return
+        try {
+            schedule(library.read { it.settings[DeviceSetting.UnmeteredOnly] })
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            // A scheduling failure cannot undo the title's committed result or its requests.
         }
     }
 

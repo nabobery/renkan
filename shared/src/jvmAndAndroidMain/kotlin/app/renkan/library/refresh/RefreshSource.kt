@@ -2,7 +2,9 @@ package app.renkan.library.refresh
 
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.LibraryWriter
-import app.renkan.library.storage.RefreshedEdition
+
+/** What the title's listing added and its rule requested in the same write. */
+data class RefreshChanges(val newChapters: Int, val downloadsQueued: Int)
 
 /** Where a run of [LibraryRefresh] gets a title's chapters. The gateway of ADR 0012 implements it. */
 interface RefreshSource {
@@ -19,7 +21,7 @@ interface RefreshSource {
      * @throws app.renkan.source.AccountChangedException in the background, when the source got another account meanwhile.
      * @throws ListingRefusedException when the library refused what the source listed. Nothing was stored.
      */
-    suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshedEdition) -> T): T
+    suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshChanges) -> T): T
 }
 
 /** The library refused a title's listing, such as one that repeats a chapter key. It names nothing of the source. */
