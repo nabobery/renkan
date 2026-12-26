@@ -346,7 +346,7 @@ class LibraryScreenTest {
         val (edition, ids) = edition(source)
         val title = standard.copy(id = edition, sourceId = source, sourceName = "North",
             chapters = listOf(standard.chapters.first().copy(id = ids.first(), listedBySource = true)))
-        val library = libraryOf(title)
+        val library = libraryOf(title, readsSources = true)
         val downloads = DownloadController(db, gateway, queue, scope)
         runComposeUiTest {
             setContent { Box(Modifier.size(400.dp, 800.dp)) { RenkanApp(library = library, downloads = downloads) } }
@@ -366,7 +366,7 @@ class LibraryScreenTest {
         val (edition, ids) = edition(source)
         val title = standard.copy(id = edition, sourceId = source, sourceName = "North",
             chapters = listOf(standard.chapters.first().copy(id = ids.first(), listedBySource = true)))
-        val library = libraryOf(title, collector.copy(categories = emptySet()))
+        val library = libraryOf(title, collector.copy(categories = emptySet()), readsSources = true)
         val downloads = DownloadController(db, gateway, queue, scope)
         runComposeUiTest {
             setContent { RenkanApp(library = library, downloads = downloads) }
@@ -567,8 +567,13 @@ class LibraryScreenTest {
     )
 
     /** The library as [LibraryScreen] shows it when the person can ask a source. */
-    private fun libraryOf(vararg editions: LibraryEdition) =
-        FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true, editions = editions.toList(), categories = listOf(reading), listingVersion = 1))
+    private fun libraryOf(vararg editions: LibraryEdition, readsSources: Boolean = false) =
+        FakeLibrary(
+            LibraryState(
+                loaded = true, categoriesCurrent = true, editions = editions.toList(), categories = listOf(reading),
+                listingVersion = 1, readsSources = readsSources,
+            ),
+        )
 
     @Test
     fun aLinkIsNotOfferedFromATitleWhoseCollectionsSourceCannotBeAsked() {
