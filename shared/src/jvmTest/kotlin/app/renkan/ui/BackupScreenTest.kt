@@ -175,8 +175,9 @@ class BackupScreenTest {
         val backups = FakeBackups(BackupState.Shown(1, shown))
         open(backups)
         reach("Next titles").requestFocus().assertIsFocused()
+        onAllNodesWithText("What the file holds").assertCountEquals(0)
         backups.state.value = BackupState.Shown(2, shown)
-        onNodeWithText("What the file holds").assertIsFocused()
+        onNodeWithText("What the file holds").assertIsFocused().assertIsDisplayed()
     }
 
     @Test
@@ -430,11 +431,17 @@ class BackupScreenTest {
             dark = theme
             backups.state.value = BackupState.Shown(1, searchPreview())
             waitForIdle()
-            onNode(hasText("What the file holds") and isHeading()).assertIsFocused().assertIsDisplayed()
+            val heading = onNode(hasText("What the file holds") and isHeading())
+            heading.assertIsFocused().assertIsDisplayed()
+            backups.state.value = BackupState.Shown(2, searchPreview())
+            heading.assertIsFocused().assertIsDisplayed()
             reach("What to include").performScrollTo().assertIsDisplayed()
             onNode(hasText("What to include") and isHeading()).assertExists()
             reach("Saved searches").performScrollTo().requestFocus().assertIsFocused().assertIsDisplayed()
             reach("Next titles").performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+            onAllNodesWithText("What the file holds").assertCountEquals(0)
+            backups.state.value = BackupState.Shown(3, searchPreview())
+            heading.assertIsFocused().assertIsDisplayed()
             backups.state.value = BackupState.Working(PreviewStep.Reading)
             reach("Cancel").performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
         }
