@@ -100,7 +100,7 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
         val sessions = isolatedSessions(this, scope, allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES)
         val secrets = KeystoreSecrets(File(data, "source-keys"))
         val gateway = SourceGateway(
-            { library.openDatabase() }, sessions, { extensions }, secrets, onDownloadsQueued = ::ruleDownloadsQueued,
+            { library.openDatabase() }, sessions, { extensions }, secrets, onDownloadsQueued = { downloads.ruleDownloadsQueued(it) },
         )
         val reading = PageReading(
             ReaderResources(ReaderLimits.Android, ArchiveStaging(File(data, "pages").toPath(), MAX_STAGED_BYTES)),
@@ -157,7 +157,7 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
             release = { execution.releaseAfterStop(downloads.queue) { sessions.endIdle() } },
         )
         val battery = AndroidBattery(this)
-        refresh = LibraryRefresh(library::openDatabase, gateway, network.kind, battery.low, scope, onDownloadsQueued = ::ruleDownloadsQueued)
+        refresh = LibraryRefresh(library::openDatabase, gateway, network.kind, battery.low, scope, onDownloadsQueued = downloads.ruleDownloadsQueued)
         val job = RefreshJob(library::openDatabase, refresh.asRunner(), AndroidRefreshNotices(this, R.drawable.ic_launcher_monochrome), network.kind, battery.low)
         // A job may have started the source process with no one else using it. Once it stops, nothing keeps that running.
         refreshJobs = RefreshJobs(library::openDatabase, job, RefreshJobScheduler(this), prepare = battery::recheck) { sessions.endIdle() }
@@ -167,11 +167,6 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
             onDownloadSettingsChanged = downloads::settingsChanged,
         )
         scope.launch { refreshJobs.sync() }
-    }
-
-    private fun ruleDownloadsQueued(unmeteredOnly: Boolean) {
-        downloads.queue?.wake()
-        downloadScheduler.backgroundStarted(execution, unmeteredOnly)
     }
 
     private companion object {

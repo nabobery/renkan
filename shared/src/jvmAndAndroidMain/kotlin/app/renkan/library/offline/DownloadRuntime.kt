@@ -31,17 +31,18 @@ class DownloadRuntime(
     scope: CoroutineScope,
     private val canRequest: Boolean = true,
     remote: RemoteChapters? = null,
-    private val onBackgroundRequested: ((unmeteredOnly: Boolean) -> Unit)? = null,
+    private val onBackgroundRequested: (suspend (unmeteredOnly: Boolean) -> Unit)? = null,
     private val onPersonRequested: (suspend (unmeteredOnly: Boolean) -> Unit)? = null,
 ) {
     private val owner = Job(scope.coroutineContext[Job])
     private val work = CoroutineScope(scope.coroutineContext + owner + Dispatchers.IO)
     private val opening = Mutex()
+    private val scheduling = Mutex()
     private val current = MutableStateFlow<DownloadController?>(null)
     val controller = current.asStateFlow()
     val queue get() = current.value?.queue
     val readerRequests = Downloads(database, store, remote, onRequested = {
-        open()?.personRequested() ?: onPersonRequested?.invoke(database().read { it.settings[DeviceSetting.UnmeteredOnly] })
+        open()?.personRequested() ?: schedule(onPersonRequested)
     })
 
     init {
@@ -52,17 +53,29 @@ class DownloadRuntime(
         work.launch { initialize()?.queue?.shown() }
     }
 
+    /** The rule captured by the refresh write may already have changed when its signal arrives. */
+    val ruleDownloadsQueued: suspend (Boolean) -> Unit = {
+        queue?.wake()
+        scheduleBackground()
+    }
+
     /** Recheck a running queue and schedule stored work even if the queue hasn't opened yet. */
     suspend fun settingsChanged() {
         if (!owner.isActive) return
         opening.withLock { queue }?.settingsChanged()
-        val schedule = onBackgroundRequested ?: return
+        scheduleBackground()
+    }
+
+    suspend fun scheduleBackground() = schedule(onBackgroundRequested)
+
+    private suspend fun schedule(request: (suspend (Boolean) -> Unit)?) = scheduling.withLock {
+        if (request == null || !owner.isActive) return@withLock
         val unmeteredOnly = database().read { reader ->
             if (reader.settings[DeviceSetting.DownloadsPaused]) return@read null
             if (reader.downloads.requests().none { it.status is DownloadStatus.Queued }) return@read null
             reader.settings[DeviceSetting.UnmeteredOnly]
         }
-        if (unmeteredOnly != null) schedule(unmeteredOnly)
+        if (unmeteredOnly != null) request(unmeteredOnly)
     }
 
     /** Returns null after shutdown or if the store could not be opened. A later access retries a failed open. */
@@ -82,9 +95,10 @@ class DownloadRuntime(
             val db = database()
             val files = store() ?: return@withLock null
             val queue = DownloadQueue(
-                db, source, ChapterDownloader(source, files, db), files, visible, network, onRunnableAgain = onPersonRequested,
+                db, source, ChapterDownloader(source, files, db), files, visible, network,
+                onRunnableAgain = { schedule(onPersonRequested) },
             )
-            val controls = DownloadController(db, source, queue, work, canRequest, onPersonRequested)
+            val controls = DownloadController(db, source, queue, work, canRequest) { schedule(onPersonRequested) }
             queue.start(work)
             current.value = controls
             controls

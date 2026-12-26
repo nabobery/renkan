@@ -8,7 +8,6 @@ import app.renkan.library.downloads.DownloadSource as ShownSource
 import app.renkan.library.downloads.Downloads
 import app.renkan.library.storage.AccountConfirmation
 import app.renkan.library.storage.AccountToken
-import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.DownloadRequestId
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
@@ -35,7 +34,7 @@ class DownloadController(
     val queue: DownloadQueue,
     private val scope: CoroutineScope,
     override val canRequest: Boolean = true,
-    private val onPersonRequested: (suspend (unmeteredOnly: Boolean) -> Unit)? = null,
+    private val onPersonRequested: (suspend () -> Unit)? = null,
 ) : Downloads {
     private val notice = MutableStateFlow<String?>(null)
     override val message = notice.asStateFlow()
@@ -82,7 +81,7 @@ class DownloadController(
         queue.wake()
         val schedule = onPersonRequested ?: return
         try {
-            schedule(library.read { it.settings[DeviceSetting.UnmeteredOnly] })
+            schedule()
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
             // The request is committed and can still run in the foreground.

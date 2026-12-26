@@ -8,6 +8,7 @@ import app.renkan.library.downloads.CurrentNetwork
 import app.renkan.library.downloads.DesktopNetworkPolicy
 import app.renkan.library.downloads.DownloadHold
 import app.renkan.library.downloads.NetworkKind
+import app.renkan.library.refresh.scheduleDownloads
 import app.renkan.library.storage.AccountConfirmation
 import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.DownloadFailure
@@ -44,6 +45,59 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
 class DownloadRuntimeTest {
+    @Test
+    fun aLateRuleSignalCannotRestoreTheOldNetworkRequirement() = queueTest {
+        enqueue(chapters(source()).first())
+        val submitted = mutableListOf<Boolean>()
+        val runtime = DownloadRuntime(
+            { db }, { store }, gateway, visible, DesktopNetworkPolicy(), scope,
+            onBackgroundRequested = { submitted += it },
+        )
+        try {
+            db.write { it.settings[DeviceSetting.UnmeteredOnly] = false }
+            runtime.settingsChanged()
+            scheduleDownloads(true, runtime.ruleDownloadsQueued)
+            assertEquals(listOf(false, false), submitted)
+            db.write { it.settings[DeviceSetting.DownloadsPaused] = true }
+            scheduleDownloads(true, runtime.ruleDownloadsQueued)
+            assertEquals(listOf(false, false), submitted)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun settingsWaitForAPersonRequestBeforeReadingTheNewRule() = queueTest {
+        visible.value = false
+        enqueue(chapters(source()).first())
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val reads = AtomicInteger()
+        val submitted = Channel<Boolean>(Channel.UNLIMITED)
+        val runtime = DownloadRuntime(
+            { reads.incrementAndGet(); db }, { store }, gateway, visible, DesktopNetworkPolicy(), scope,
+            onPersonRequested = { entered.complete(Unit); release.await(); submitted.send(it) },
+            onBackgroundRequested = { submitted.trySend(it).getOrThrow() },
+        )
+        try {
+            val controls = assertNotNull(runtime.open())
+            val person = scope.launch { controls.personRequested() }
+            entered.await()
+            db.write { it.settings[DeviceSetting.UnmeteredOnly] = false }
+            val before = reads.get()
+            val settings = scope.async(start = CoroutineStart.UNDISPATCHED) { runtime.settingsChanged() }
+            assertEquals(before, reads.get())
+            release.complete(Unit)
+            person.join()
+            settings.await()
+            assertEquals(true, submitted.receive())
+            assertEquals(false, submitted.receive())
+        } finally {
+            release.complete(Unit)
+            runtime.close()
+        }
+    }
+
     @Test
     fun aRejectedJobLeavesTheSettingSavedAndAClosedRuntimeIgnoresChanges() = queueTest {
         enqueue(chapters(source()).first())
