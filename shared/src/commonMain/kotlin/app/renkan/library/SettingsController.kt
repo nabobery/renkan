@@ -27,6 +27,7 @@ internal sealed interface SettingsState {
     data object Loading : SettingsState
     data object Unavailable : SettingsState
     data class Ready(
+        val generation: Long,
         val paused: Boolean,
         val downloadUnmeteredOnly: Boolean,
         val interval: RefreshInterval,
@@ -54,6 +55,7 @@ class SettingsController(
     internal val state = mutableState.asStateFlow()
     private val serial = Mutex()
     private var closed = false
+    private var failureGeneration = 0L
 
     /** Waits for earlier writes and their listeners. Later requests cannot access the library. */
     suspend fun close() {
@@ -104,6 +106,7 @@ class SettingsController(
     }
 
     private fun LibraryReader.snapshot() = SettingsState.Ready(
+        generation = failureGeneration,
         paused = settings[DeviceSetting.DownloadsPaused],
         downloadUnmeteredOnly = settings[DeviceSetting.UnmeteredOnly],
         interval = settings[DeviceSetting.RefreshSchedule],
@@ -123,31 +126,34 @@ class SettingsController(
         mutableState.update { if (it is SettingsState.Ready) it.change() else it }
     }
 
-    private fun begin(edit: SettingsEdit): Boolean {
+    private fun begin(edit: SettingsEdit): Long? {
         while (true) {
-            val current = mutableState.value as? SettingsState.Ready ?: return false
-            if (edit in current.saving) return false
-            if (mutableState.compareAndSet(current, current.copy(saving = current.saving + edit))) return true
+            val current = mutableState.value as? SettingsState.Ready ?: return null
+            if (edit in current.saving) return null
+            if (mutableState.compareAndSet(current, current.copy(saving = current.saving + edit))) return current.generation
         }
     }
 
     private fun submit(edit: SettingsEdit? = null, action: suspend () -> Unit) {
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            if (edit != null && !begin(edit)) return@launch
+            val acceptedGeneration = if (edit == null) null else begin(edit) ?: return@launch
             try {
                 serial.withLock {
                     if (closed) return@withLock
-                    if (edit != null && mutableState.value !is SettingsState.Ready) return@withLock
+                    if (edit != null && (acceptedGeneration != failureGeneration || mutableState.value !is SettingsState.Ready)) return@withLock
                     try {
                         action()
                     } catch (cancelled: CancellationException) {
                         throw cancelled
                     } catch (_: Exception) {
+                        failureGeneration++
                         mutableState.value = SettingsState.Unavailable
                     }
                 }
             } finally {
-                if (edit != null) updateReady { copy(saving = saving - edit) }
+                if (edit != null) updateReady {
+                    if (generation == acceptedGeneration) copy(saving = saving - edit) else this
+                }
             }
         }
     }

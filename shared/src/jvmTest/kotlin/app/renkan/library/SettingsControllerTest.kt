@@ -18,6 +18,52 @@ import kotlin.test.assertIs
 
 class SettingsControllerTest {
     @Test
+    fun aReloadQueuedBeforeAnEditCannotReviveItAfterAWriteFails() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val category = db.write { writer ->
+                writer.createCategory("Private").also { writer.setCategoryHidden(it, true) }
+            }
+            withTimeout(10_000) {
+                val entered = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                var blockWrite = false
+                val controller = SettingsController(
+                    database = {
+                        if (blockWrite) {
+                            blockWrite = false
+                            entered.complete(Unit)
+                            release.await()
+                        }
+                        db
+                    },
+                    scope = this,
+                )
+                controller.load()
+                controller.state.first { it is SettingsState.Ready }
+                db.write { it.deleteCategory(category) }
+                blockWrite = true
+                controller.include(category, true)
+                entered.await()
+                controller.load()
+                controller.set(DeviceSetting.DownloadsPaused, true)
+                assertEquals(2, assertIs<SettingsState.Ready>(controller.state.value).saving.size)
+                val pending = coroutineContext.job.children.toList()
+                release.complete(Unit)
+                pending.joinAll()
+
+                val reloaded = assertIs<SettingsState.Ready>(controller.state.value)
+                assertEquals(emptyList(), reloaded.hidden)
+                assertEquals(emptySet(), reloaded.saving)
+                assertFalse(db.read { it.settings[DeviceSetting.DownloadsPaused] })
+                assertFalse(reloaded.paused)
+                controller.set(DeviceSetting.DownloadsPaused, true)
+                controller.state.first { it is SettingsState.Ready && it.paused && it.saving.isEmpty() }
+                assertEquals(true, db.read { it.settings[DeviceSetting.DownloadsPaused] })
+            }
+        }
+    }
+
+    @Test
     fun aFailedWriteDiscardsQueuedEditsUntilTheSettingsAreReloaded() = libraryTest { path ->
         withLibrary(path) { db ->
             val category = db.write { writer ->
