@@ -159,7 +159,7 @@ class DownloadQueueScreenTest {
     }
 
     @Test
-    fun onlyAFailedRequestOffersRetry() = runComposeUiTest {
+    fun onlyAnExhaustedRequestOffersRetry() = runComposeUiTest {
         var set: (DownloadQueueState) -> Unit = {}
         show(DownloadQueueState()) { set = it }
         val statuses = everyStatus().map { it.first }
@@ -168,9 +168,28 @@ class DownloadQueueScreenTest {
             waitForIdle()
             onNodeWithContentDescription("More actions for Title $n, Chapter $n from North").performClick()
             onNodeWithText("Cancel").assertExists()
-            if (status is DownloadStatus.Failed) onNodeWithText("Retry").assertExists() else onNodeWithText("Retry").assertDoesNotExist()
+            if (status == DownloadStatus.Failed(DownloadFailure.RetriesExhausted)) onNodeWithText("Retry").assertExists() else onNodeWithText("Retry").assertDoesNotExist()
         }
         assertEquals(emptyList(), calls)
+    }
+
+    @Test
+    fun openingTheQueueDoesNotSayItIsEmptyBeforeReadingIt() = queueTest {
+        enqueue(chapters(source()).first())
+        val downloads = DownloadController(db, gateway, queue, scope)
+        runComposeUiTest {
+            show(downloads.state.value)
+            onNodeWithText(NO_DOWNLOADS).assertDoesNotExist()
+            onNodeWithText("Loading downloads…").assertExists()
+        }
+    }
+
+    @Test
+    fun downloadingIsShownBeforePageCountsAreAvailable() = runComposeUiTest {
+        show(DownloadQueueState(listOf(row(1).copy(running = true))))
+        onNodeWithText("0 queued · 1 running · 0 paused · 0 failed").assertExists()
+        onNodeWithText("Downloading").assertExists()
+        assertEquals(0, onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.ProgressBarRangeInfo)).fetchSemanticsNodes().size)
     }
 
     @Test
@@ -246,6 +265,33 @@ class DownloadQueueScreenTest {
         val distance = to.fetchSemanticsNode().boundsInRoot.center.y - from.fetchSemanticsNode().boundsInRoot.center.y
         from.performTouchInput { swipe(center, center + Offset(0f, distance)) }
         assertEquals(listOf("move ${id(1).value} Queued 2"), calls)
+    }
+
+    @Test
+    fun aDragUsesTheCurrentSectionWhenPositionsStayTheSame() = runComposeUiTest {
+        var set: (DownloadQueueState) -> Unit = {}
+        show(DownloadQueueState(listOf(row(1), row(2, south), row(3)))) { set = it }
+        val from = onNodeWithContentDescription("Reorder Title 1, Chapter 1 from North")
+        from.performTouchInput { down(center) }
+        set(DownloadQueueState(listOf(row(1), row(2), row(3))))
+        waitForIdle()
+        val to = onNodeWithContentDescription("Reorder Title 2, Chapter 2 from North")
+        val distance = to.fetchSemanticsNode().boundsInRoot.center.y - from.fetchSemanticsNode().boundsInRoot.center.y
+        from.performTouchInput {
+            moveBy(Offset(0f, distance))
+            up()
+        }
+        assertEquals(listOf("move ${id(1).value} Queued 1"), calls)
+    }
+
+    @Test
+    fun moveOnePlaceSkipsInterveningSources() = runComposeUiTest {
+        show(DownloadQueueState(listOf(row(1), row(2, south), row(3), row(4, south), row(5))))
+        onNodeWithContentDescription("More actions for Title 3, Chapter 3 from North").performClick()
+        onNodeWithText("Move up").performClick()
+        onNodeWithContentDescription("More actions for Title 3, Chapter 3 from North").performClick()
+        onNodeWithText("Move down").performClick()
+        assertEquals(listOf("move ${id(3).value} Queued 0", "move ${id(3).value} Queued 4"), calls)
     }
 
     @Test

@@ -39,7 +39,7 @@ data class DownloadQueueSection(val source: DownloadSource, val rows: List<Downl
  * follow the order in which their sources first appear in the queue. The state keeps its own copy of the rows it is
  * given, so changing the caller's list afterwards changes nothing here.
  */
-class DownloadQueueState(rows: List<DownloadQueueRow> = emptyList(), val paused: Boolean = false) {
+class DownloadQueueState(rows: List<DownloadQueueRow> = emptyList(), val paused: Boolean = false, val loading: Boolean = false) {
     val rows: List<DownloadQueueRow> = rows.toList()
 
     init {
@@ -59,9 +59,9 @@ class DownloadQueueState(rows: List<DownloadQueueRow> = emptyList(), val paused:
 
     val sections: List<DownloadQueueSection> = this.rows.groupBy { it.source.id }.map { (_, rows) -> DownloadQueueSection(rows.first().source, rows) }
 
-    override fun equals(other: Any?) = other is DownloadQueueState && rows == other.rows && paused == other.paused
+    override fun equals(other: Any?) = other is DownloadQueueState && rows == other.rows && paused == other.paused && loading == other.loading
 
-    override fun hashCode() = 31 * rows.hashCode() + paused.hashCode()
+    override fun hashCode() = 31 * (31 * rows.hashCode() + paused.hashCode()) + loading.hashCode()
 
-    override fun toString() = "DownloadQueueState(rows=$rows, paused=$paused)"
+    override fun toString() = "DownloadQueueState(rows=$rows, paused=$paused, loading=$loading)"
 }

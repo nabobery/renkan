@@ -50,7 +50,7 @@ class DownloadController(
             notice.value = "Could not read the download queue."
             QueueRows()
         }
-    }.stateIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), QueueRows())
+    }.stateIn(scope, SharingStarted.WhileSubscribed(replayExpirationMillis = 0), QueueRows(loading = true))
 
     private suspend fun rows(running: DownloadRequestId?) = library.read { reader ->
         val requests = reader.downloads.requests()

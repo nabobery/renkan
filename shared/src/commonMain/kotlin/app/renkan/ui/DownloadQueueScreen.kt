@@ -21,7 +21,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -42,6 +42,7 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -60,6 +61,7 @@ import app.renkan.library.downloads.DownloadQueueSection
 import app.renkan.library.downloads.DownloadQueueState
 import app.renkan.library.downloads.Downloads
 import app.renkan.library.downloads.words
+import app.renkan.library.storage.DownloadFailure
 import app.renkan.library.storage.DownloadRequestId
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
@@ -128,7 +130,7 @@ fun DownloadQueueScreen(
         if (state.rows.isEmpty()) {
             Box(Modifier.fillMaxSize().padding(innerPadding).padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
                 Text(
-                    NO_DOWNLOADS,
+                    if (state.loading) "Loading downloads…" else NO_DOWNLOADS,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodyMedium,
                     textAlign = TextAlign.Center,
@@ -141,8 +143,8 @@ fun DownloadQueueScreen(
         LazyColumn(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding), state = list) {
             state.sections.forEach { section ->
                 item(key = section.key) { SectionHeader(section) }
-                items(section.rows, key = { it.key }) { row ->
-                    QueueItem(row, section, list, positions, onCancel, onRetry, onPause, onMove)
+                itemsIndexed(section.rows, key = { _, row -> row.key }) { index, row ->
+                    QueueItem(row, index, section, list, positions, onCancel, onRetry, onPause, onMove)
                 }
             }
         }
@@ -175,6 +177,7 @@ private fun SectionHeader(section: DownloadQueueSection) {
 @Composable
 private fun QueueItem(
     row: DownloadQueueRow,
+    index: Int,
     section: DownloadQueueSection,
     list: LazyListState,
     positions: Map<String, Int>,
@@ -217,7 +220,12 @@ private fun QueueItem(
                 LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
             }
         }
-        QueueItemMenu(row, position, positions.size, onCancel, onRetry, onPause, ::move)
+        QueueItemMenu(
+            row, position, positions.size,
+            previous = section.rows.getOrNull(index - 1)?.let { positions.getValue(it.key) },
+            next = section.rows.getOrNull(index + 1)?.let { positions.getValue(it.key) },
+            onCancel, onRetry, onPause, ::move,
+        )
     }
 }
 
@@ -230,6 +238,9 @@ private fun DragHandle(
     onDrag: (Float) -> Unit,
     move: (Int) -> Unit,
 ) {
+    val currentSection by rememberUpdatedState(section)
+    val currentDrag by rememberUpdatedState(onDrag)
+    val currentMove by rememberUpdatedState(move)
     Box(
         Modifier.size(48.dp).semantics(mergeDescendants = true) {}.pointerInput(list, positions, row.status.state) {
             var offset = 0f
@@ -239,22 +250,22 @@ private fun DragHandle(
                     onVerticalDrag = { change, amount ->
                         change.consume()
                         offset += amount
-                        onDrag(offset)
+                        currentDrag(offset)
                     },
-                    onDragCancel = { onDrag(0f) },
+                    onDragCancel = { currentDrag(0f) },
                     onDragEnd = {
-                        onDrag(0f)
+                        currentDrag(0f)
                         val visible = list.layoutInfo.visibleItemsInfo
                         val held = visible.firstOrNull { it.key == row.key } ?: return@detectVerticalDragGestures
                         val center = held.offset + held.size / 2 + offset
-                        val sectionKeys = section.rows.mapTo(HashSet<Any>()) { it.key }
+                        val sectionKeys = currentSection.rows.mapTo(HashSet<Any>()) { it.key }
                         val target = visible.filter { item -> item.key in sectionKeys }
                             .minByOrNull { kotlin.math.abs(it.offset + it.size / 2 - center) }
-                        if (target != null && target.key != row.key) move(positions.getValue(target.key as String))
+                        if (target != null && target.key != row.key) currentMove(positions.getValue(target.key as String))
                     },
                 )
             } finally {
-                onDrag(0f)
+                currentDrag(0f)
             }
         },
         contentAlignment = Alignment.Center,
@@ -268,6 +279,8 @@ private fun QueueItemMenu(
     row: DownloadQueueRow,
     position: Int,
     size: Int,
+    previous: Int?,
+    next: Int?,
     onCancel: (DownloadRequestId, DownloadState) -> Unit,
     onRetry: (DownloadRequestId) -> Unit,
     onPause: (DownloadRequestId, DownloadState) -> Unit,
@@ -284,14 +297,14 @@ private fun QueueItemMenu(
             if (row.canPause) {
                 DropdownMenuItem(text = { Text("Pause") }, onClick = { choose { onPause(row.id, row.status.state) } })
             }
-            if (row.status is DownloadStatus.Failed) {
+            if (row.status == DownloadStatus.Failed(DownloadFailure.RetriesExhausted)) {
                 DropdownMenuItem(text = { Text("Retry") }, onClick = { choose { onRetry(row.id) } })
             }
-            if (position > 1) {
-                DropdownMenuItem(text = { Text("Move up") }, onClick = { choose { move(position - 1) } })
+            if (previous != null) {
+                DropdownMenuItem(text = { Text("Move up") }, onClick = { choose { move(previous) } })
             }
-            if (position < size - 2) {
-                DropdownMenuItem(text = { Text("Move down") }, onClick = { choose { move(position + 1) } })
+            if (next != null) {
+                DropdownMenuItem(text = { Text("Move down") }, onClick = { choose { move(next) } })
             }
             if (position > 0) {
                 DropdownMenuItem(text = { Text("Move to top") }, onClick = { choose { move(0) } })
