@@ -5,9 +5,9 @@ import android.app.job.JobInfo
 import android.app.job.JobScheduler
 import android.content.ComponentName
 import android.content.Context
-import android.content.pm.PackageManager
 import android.os.Build
 import android.os.PersistableBundle
+import androidx.annotation.RequiresPermission
 
 internal enum class Transfer { UserInitiated, Expedited, Regular }
 
@@ -24,13 +24,18 @@ internal fun scheduleTransfer(first: Transfer, schedule: (Transfer) -> Boolean):
 }
 
 /** Schedule after the requests commit. A notification action always uses [backgroundStarted]. */
-class DownloadJobScheduler(private val context: Context) {
+class DownloadJobScheduler(context: Context) {
     private val scheduler = context.getSystemService(JobScheduler::class.java)
     private val service = ComponentName(context, DownloadJobService::class.java)
 
+    @RequiresPermission(Manifest.permission.RUN_USER_INITIATED_JOBS)
     fun personStarted(execution: DownloadExecution, unmeteredOnly: Boolean = true): Boolean =
         scheduleTransfer(transfer(Build.VERSION.SDK_INT, person = true, shown = execution.isShown())) {
-            schedule(it, unmeteredOnly, if (it == Transfer.UserInitiated) PERSON_ID else JOB_ID)
+            if (Build.VERSION.SDK_INT >= 34 && it == Transfer.UserInitiated) {
+                submit(builder(PERSON_ID, unmeteredOnly).setUserInitiated(true))
+            } else {
+                schedule(it, unmeteredOnly)
+            }
         }
 
     fun backgroundStarted(unmeteredOnly: Boolean = true): Boolean =
@@ -38,17 +43,17 @@ class DownloadJobScheduler(private val context: Context) {
 
     internal fun regular(unmeteredOnly: Boolean) = schedule(Transfer.Regular, unmeteredOnly, CONTINUATION_ID)
 
+    private fun builder(id: Int, unmeteredOnly: Boolean) = JobInfo.Builder(id, service)
+        .setRequiredNetworkType(if (unmeteredOnly) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY)
+        .setExtras(PersistableBundle().apply { putBoolean(UNMETERED, unmeteredOnly) })
+
     private fun schedule(transfer: Transfer, unmeteredOnly: Boolean, id: Int = JOB_ID): Boolean {
-        val info = JobInfo.Builder(id, service)
-            .setRequiredNetworkType(if (unmeteredOnly) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY)
-            .setExtras(PersistableBundle().apply { putBoolean(UNMETERED, unmeteredOnly) })
-        if (Build.VERSION.SDK_INT >= 34 && transfer == Transfer.UserInitiated) {
-            if (context.checkSelfPermission(Manifest.permission.RUN_USER_INITIATED_JOBS) != PackageManager.PERMISSION_GRANTED) return false
-            info.setUserInitiated(true)
-        }
+        val info = builder(id, unmeteredOnly)
         if (Build.VERSION.SDK_INT >= 31 && transfer == Transfer.Expedited) info.setExpedited(true)
-        return scheduler.schedule(info.build()) == JobScheduler.RESULT_SUCCESS
+        return submit(info)
     }
+
+    private fun submit(info: JobInfo.Builder) = scheduler.schedule(info.build()) == JobScheduler.RESULT_SUCCESS
 
     internal companion object {
         const val JOB_ID = 1034
