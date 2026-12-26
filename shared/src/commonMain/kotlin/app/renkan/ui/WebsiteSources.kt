@@ -1,3 +1,11 @@
+// Based on Mihon (https://github.com/mihonapp/mihon, commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e)
+// app/src/main/java/eu/kanade/presentation/browse/SourcesScreen.kt
+// app/src/main/java/eu/kanade/presentation/browse/components/BaseSourceItem.kt
+// Section headings from Komikku (https://github.com/komikku-app/komikku, commit 1cda457c90aa92fee885c73ecf4037641ca8e107)
+// app/src/main/java/eu/kanade/presentation/browse/SourcesScreen.kt
+// Licensed under the Apache License, Version 2.0.
+// Renkan uses the grouped rows for individual site choices and shows each origin in full.
+
 package app.renkan.ui
 
 import androidx.compose.foundation.layout.Arrangement
@@ -5,6 +13,7 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.verticalScroll
@@ -33,7 +42,10 @@ import app.renkan.source.WebsiteAccess
 
 /** Names [this] with its language, since an extension may offer one website in several. */
 internal val SourceOffer.label: String
-    get() = if (sites == null) name else "${name.ifBlank { sourceId.toString() }} (${language.ifBlank { "no language" }})"
+    get() {
+        val title = name.ifBlank { sourceId.toString() }
+        return if (sites == null) title else "$title (${language.ifBlank { "no language" }})"
+    }
 
 /** Asks which of the [suggested] sites the source may use. Only its own site, which comes first, is chosen beforehand. */
 @Composable
@@ -41,10 +53,16 @@ internal fun WebsiteSetUpDialog(offer: SourceOffer, suggested: List<SiteOrigin>,
     var chosen by remember(offer) { mutableStateOf(suggested.take(1).toSet()) }
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Set up ${offer.label}") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Choose the sites this source may use. The first is its website and any others are copies of it. Renkan lets the extension ask for nothing from other sites until you allow them.")
+                Text(
+                    "Set up ${offer.label}",
+                    Modifier.semantics { heading() },
+                    color = MaterialTheme.colorScheme.onSurface,
+                    style = MaterialTheme.typography.titleLarge,
+                )
+                Text("The first site is selected by default. A site you allow can see what the extension asks it for. Renkan blocks requests to all other sites until you allow them.")
+                SourceHeading("Sites listed by the repository")
                 Column {
                     for (site in suggested) {
                         Row(
@@ -81,21 +99,33 @@ internal fun SitesButton(source: ConfiguredSource, sources: Sources) {
 private fun SitesDialog(source: ConfiguredSource, website: WebsiteAccess, sources: Sources, onDone: () -> Unit) {
     AlertDialog(
         onDismissRequest = onDone,
-        title = { Text("Sites ${source.name} may use") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Text(
+                    "Sites ${source.name} may use",
+                    Modifier.semantics { heading() },
+                    color = MaterialTheme.colorScheme.onSurface,
+                    style = MaterialTheme.typography.titleLarge,
+                )
                 if (website.asked.isNotEmpty()) {
-                    Text("Asked for, not allowed", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+                    SourceHeading("Asked for, not allowed")
                     Text("A site you allow can see what the extension asks it for. Allow only those you expect, such as one that keeps the pages' images.")
-                    for (site in website.asked) TextButton(onClick = { sources.approveSite(source.id, site) }) { Text("Allow ${site.address}") }
+                    for (site in website.asked) SiteAction("Allow ${site.address}") { sources.approveSite(source.id, site) }
                 }
-                Text("Allowed", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
+                SourceHeading("Allowed")
                 if (website.sites.isEmpty()) Text("None, so this source can't show anything.")
-                for (site in website.sites) TextButton(onClick = { sources.removeSite(source.id, site) }) { Text("Remove ${site.address}") }
+                for (site in website.sites) SiteAction("Remove ${site.address}") { sources.removeSite(source.id, site) }
             }
         },
         confirmButton = { TextButton(onClick = onDone) { Text("Done") } },
     )
+}
+
+@Composable
+private fun SiteAction(label: String, onClick: () -> Unit) {
+    TextButton(onClick = onClick, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
+        Text(label, Modifier.fillMaxWidth().padding(horizontal = 4.dp))
+    }
 }
 
 /** Opens the website's own pages to sign in. Without an allowed site there is none to open. */

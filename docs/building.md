@@ -343,6 +343,8 @@ A version of an extension becomes active only if it creates exactly the sources 
 
 On Android, **Sources** in the library's top bar sets up your own Komga server, or a website, read through its extension. Some extensions cannot be set up or fail while reading, as [below](#what-website-sources-cannot-do). Renkan contacts a source when you browse it, check for new chapters, download chapters or read pages you haven't downloaded.
 
+**Sources** groups the list into three parts. **Your sources** lists the sources you set up that are ready to use. Choose **Browse** beside the server address or the sites you allowed. **Unavailable** explains why you can't use a source and what to do next. You may see **Turn on**, **Change key**, **Sign out** or **Use the installed extension…**. **Set up a source** lists what your installed extensions offer. Choose **Set up** on a row marked **Your server** or **Website**.
+
 - For a Komga server, **Set up** takes the server's `https://` address and an API key, which you create in your account settings on the server. Renkan keeps the key on the device, encrypted, and adds it to requests itself, without giving it to the extension. The extension reaches no address but that server. **Change key** replaces it with another key of the same account. If the key can't be saved during setup, the source stays and asks for it again.
 - The extension offers several sources. Use another one for a second account. Each has its own library entries and reading progress, even for the same title.
 - Renkan sets up sources only of the version its repository lists. When the repository lists a newer one, **Sources** asks you to update the extension first. Sources you set up before stay as they are.

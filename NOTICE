@@ -17,6 +17,16 @@ commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e). Apache License 2.0. Renkan cha
 - app/src/main/java/eu/kanade/presentation/reader/ReaderPageIndicator.kt
 - app/src/main/java/eu/kanade/presentation/reader/settings/ReaderSettingsDialog.kt
 
+Renkan adapted SourcesScreen.kt and WebsiteSources.kt from files licensed under the Apache License 2.0.
+
+- Mihon (https://github.com/mihonapp/mihon), commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e
+  app/src/main/java/eu/kanade/presentation/browse/SourcesScreen.kt
+  app/src/main/java/eu/kanade/presentation/browse/components/BaseSourceItem.kt
+- Komikku (https://github.com/komikku-app/komikku), commit 1cda457c90aa92fee885c73ecf4037641ca8e107
+  app/src/main/java/eu/kanade/presentation/browse/SourcesScreen.kt
+
+Renkan changed the headings, source rows and actions to show availability and individual website permissions.
+
 The Apache License 2.0 is at https://www.apache.org/licenses/LICENSE-2.0.
 
 Renkan's Android app includes this library, which extensions share:
