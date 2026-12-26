@@ -49,6 +49,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** Why the whole queue stopped. Kept in memory only. */
 enum class DownloadQueueStop {
@@ -108,13 +109,26 @@ class DownloadQueue(
     private val now: () -> Instant = Clock.System::now,
     private val wait: suspend (Duration) -> Unit = { delay(it) },
 ) {
-    internal data class Idle(val check: Int, val hold: DownloadHold? = null, val retryDue: Boolean = false)
+    internal data class Idle(
+        val check: Int,
+        val hold: DownloadHold? = null,
+        val retryDue: Boolean = false,
+        val stopped: DownloadQueueStop? = null,
+    )
 
     private val checks = AtomicInteger()
     private val idle = MutableStateFlow(Idle(0))
 
     /** Wait for a fresh check that no chapter can run, including after the current one ends. */
     internal suspend fun awaitIdle(): Idle {
+        val first = checkIdle()
+        if (first.hold != DownloadHold.UnknownNetwork) return first
+        // On a cold start the queue can check before Android reports its default network.
+        withTimeoutOrNull(3_000) { network.awaitInitialReport() } ?: return first
+        return checkIdle()
+    }
+
+    private suspend fun checkIdle(): Idle {
         val check = checks.incrementAndGet()
         wake()
         return idle.first { it.check >= check }
@@ -365,7 +379,7 @@ class DownloadQueue(
             val check = checks.get()
             val version = synchronized(lock) { if (holds > 0) null else pickVersion }
             if (version == null || !ready()) {
-                if (version != null) idle.value = Idle(check)
+                if (version != null) idle.value = Idle(check, stopped = state.value.stopped)
                 wakes.receive()
                 continue
             }
@@ -377,7 +391,7 @@ class DownloadQueue(
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 stopUnsaved { library.read { } }
-                idle.value = Idle(check)
+                idle.value = Idle(check, stopped = state.value.stopped)
                 wakes.receive()
                 continue
             }
@@ -388,7 +402,7 @@ class DownloadQueue(
                     download(next.request, next.unmeteredOnly, version)
                     // A stopped queue checks again only once something may have changed.
                     if (state.value.stopped != null) {
-                        idle.value = Idle(check)
+                        idle.value = Idle(check, stopped = state.value.stopped)
                         wakes.receive()
                     }
                 }
