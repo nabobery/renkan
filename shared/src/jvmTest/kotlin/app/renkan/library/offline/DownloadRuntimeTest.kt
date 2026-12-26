@@ -91,6 +91,74 @@ class DownloadRuntimeTest {
     }
 
     @Test
+    fun readerRequestStartsAColdQueueAfterTheStoreWasBusy() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val chapter = queueFixture(db, path) { chapters(source()).first() }
+            val root = Path.of(path).resolveSibling("offline")
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val offlineStore = LazyOfflineStore { OfflineStore.open(root, db) }
+            val runtime = DownloadRuntime(
+                { db }, offlineStore::get, DesktopDownloadSource, MutableStateFlow(true), DesktopNetworkPolicy(), scope, canRequest = false,
+            )
+            try {
+                OfflineStore.open(root, db).use { assertNull(runtime.open()) }
+                assertNull(runtime.controller.value)
+                val request = runtime.readerRequests.downloadAgain(chapter)
+                val controls = assertNotNull(runtime.controller.value)
+                withTimeout(10.seconds) {
+                    controls.state.first {
+                        val row = it.rows.singleOrNull()
+                        row?.id == request.id && row.status == DownloadStatus.Waiting(DownloadWait.SourceUnavailable)
+                    }
+                }
+            } finally {
+                runtime.close()
+                offlineStore.close()
+                scope.cancel()
+            }
+        }
+    }
+
+    @Test
+    fun desktopShutdownKeepsTheReadersLeaseUntilTheChapterCloses() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val chapter = queueFixture(db, path) {
+                val chapter = chapters(source()).first()
+                assertEquals(ChapterDownloadResult.Complete, ChapterDownloader(gateway, store, db).download(chapter))
+                chapter
+            }
+            val revision = db.read { it.manifestRevisions(chapter).single() }
+            val copy = assertNotNull(db.read { it.offline.copyOf(chapter, revision.id) })
+            val root = Path.of(path).resolveSibling("offline")
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val offlineStore = LazyOfflineStore { OfflineStore.open(root, db) }
+            val runtime = DownloadRuntime(
+                { db }, offlineStore::get, DesktopDownloadSource, MutableStateFlow(false), DesktopNetworkPolicy(), scope, canRequest = false,
+            )
+            try {
+                assertNotNull(runtime.open())
+                val reader = OfflineChapters(offlineStore::get)
+                val pages = assertNotNull(reader.open(copy, revision.pages.size, source = null, wholeOnly = true))
+                try {
+                    runtime.close()
+                    assertFailsWith<OfflineStoreBusyException> { OfflineStore.open(root, db).close() }
+                    pages.lookAgain()
+                    assertTrue(pages.complete)
+                } finally {
+                    pages.close()
+                }
+                withTimeout(10.seconds) { assertNotNull(offlineStore.get()).release(copy.id) }
+                assertFailsWith<OfflineStoreBusyException> { OfflineStore.open(root, db).close() }
+            } finally {
+                runtime.close()
+                offlineStore.close()
+                scope.cancel()
+            }
+            OfflineStore.open(root, db).close()
+        }
+    }
+
+    @Test
     fun aHiddenTitleKeepsItsControlsWithoutDisclosingItsNames() = queueTest {
         val (edition, chapters) = edition(source())
         val (request) = enqueue(chapters.first())
