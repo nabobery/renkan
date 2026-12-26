@@ -114,7 +114,8 @@ internal fun SelectableChapter(chapter: LibraryChapter, actions: ChapterDownload
 
 @Composable
 internal fun DownloadConfirmation(actions: ChapterDownloads) {
-    val (edition, choice) = actions.choice ?: return
+    val pending = actions.choice ?: return
+    val (edition, choice) = pending
     val source = edition.sourceId ?: return
     var account by remember(actions, source, choice) { mutableStateOf<AccountToken?>(null) }
     var count by remember(actions, source, choice) { mutableStateOf<Int?>(null) }
@@ -153,9 +154,10 @@ internal fun DownloadConfirmation(actions: ChapterDownloads) {
         },
         confirmButton = {
             if (shown != null && shownCount != null) TextButton(enabled = shownCount > 0, onClick = {
-                actions.downloads.start(AccountConfirmation(source, shown), choice, shownCount)
-                actions.select(null)
+                if (actions.choice !== pending) return@TextButton
                 dismiss()
+                actions.select(null)
+                actions.downloads.start(AccountConfirmation(source, shown), choice, shownCount)
             }) { Text("Download") }
         },
         dismissButton = { TextButton(onClick = dismiss) { Text("Cancel") } },

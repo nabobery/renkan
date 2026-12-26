@@ -59,12 +59,15 @@ import app.renkan.library.OutsideTitleDetails
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.downloads.ChapterChoice
+import app.renkan.library.downloads.Downloads
 import app.renkan.library.offline.ChapterDownloadResult
 import app.renkan.library.offline.ChapterDownloader
 import app.renkan.library.offline.DownloadController
 import app.renkan.library.offline.queueFixture
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.offline.queueTest
+import app.renkan.library.storage.AccountConfirmation
 import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
@@ -397,6 +400,62 @@ class LibraryScreenTest {
             waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("Added 1 chapter.").fetchSemanticsNodes().isNotEmpty() }
         }
         assertEquals(ids.drop(1) + ids.first(), db.read { it.downloads.requests().map { request -> request.chapterId } })
+    }
+
+    @Test
+    fun clickingDownloadTwiceInOneFrameSubmitsOnlyOneBatch() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val title = standard.copy(id = edition, sourceId = source, sourceName = "Komga",
+            chapters = listOf(standard.chapters.first().copy(id = ids.first(), listedBySource = true)))
+        val library = libraryOf(title)
+        val controller = DownloadController(db, gateway, queue, scope)
+        var starts = 0
+        val downloads = object : Downloads by controller {
+            override fun start(confirmed: AccountConfirmation, choice: ChapterChoice, shownCount: Int) {
+                starts++
+                controller.start(confirmed, choice, shownCount)
+            }
+        }
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, downloads = downloads) }
+            onNodeWithContentDescription("Download chapters of Standard").performClick()
+            onNodeWithText("Next 1 unread chapter").performClick()
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("Download").fetchSemanticsNodes().isNotEmpty() }
+            val click = onNodeWithText("Download").fetchSemanticsNode()
+                .config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action!!
+            runOnIdle {
+                click()
+                click()
+                assertEquals(1, starts)
+            }
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("Added 1 chapter.").fetchSemanticsNodes().isNotEmpty() }
+        }
+        assertEquals(ids.first(), db.read { it.downloads.requests().single().chapterId })
+    }
+
+    @Test
+    fun removingTheTitleWhileConfirmingShowsAnErrorAndAllowsCancel() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val title = standard.copy(id = edition, sourceId = source, sourceName = "Komga",
+            chapters = listOf(standard.chapters.first().copy(id = ids.first(), listedBySource = true)))
+        val library = libraryOf(title)
+        val downloads = DownloadController(db, gateway, queue, scope)
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, downloads = downloads) }
+            onNodeWithContentDescription("Download chapters of Standard").performClick()
+            onNodeWithText("Next 1 unread chapter").performClick()
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("Adds 1 chapter").fetchSemanticsNodes().isNotEmpty() }
+            scope.launch { db.write { it.removeEdition(edition, now) } }
+            val error = "Could not check the chapters. Try again."
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText(error).fetchSemanticsNodes().isNotEmpty() }
+            onNodeWithText(error).assertIsDisplayed()
+            onNodeWithText("Download").assertDoesNotExist()
+            onNodeWithText("Cancel").performClick()
+            onNodeWithText("Download chapters?").assertDoesNotExist()
+        }
+        assertTrue(db.read { it.downloads.requests().isEmpty() })
     }
 
     @Test

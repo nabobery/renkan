@@ -31,7 +31,7 @@ internal fun ChapterChoice.pick(reader: LibraryReader, source: SourceInstanceId)
             val byId = candidates.associateBy { it.id }
             chapters.distinct().filter { id ->
                 val chapter = byId[id] ?: throw DownloadRequestStaleException("The chapter is no longer part of this title.")
-                chapter.listed && chapter.needsDownload
+                chapter.listed && (chapter.needsDownload || chapter.awaitingAccount)
             }
         }
     }

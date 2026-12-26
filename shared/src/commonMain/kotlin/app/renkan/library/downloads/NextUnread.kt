@@ -15,6 +15,7 @@ data class NextUnreadChapter(
     val downloaded: Boolean,
     /** A download request for the chapter exists, in any state. */
     val requested: Boolean,
+    val awaitingAccount: Boolean = false,
 ) {
     val needsDownload: Boolean get() = !downloaded && !requested
     val unread: Boolean get() = listed && !completed && !claimed

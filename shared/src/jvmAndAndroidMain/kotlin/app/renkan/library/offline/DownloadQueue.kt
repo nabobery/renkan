@@ -270,10 +270,16 @@ class DownloadQueue(
         enqueue(AccountConfirmation(source, shown), ChapterChoice.Next(edition, count), count)
 
     /** Picks again in the account-checked write, up to the number the person confirmed. */
-    suspend fun enqueue(confirmed: AccountConfirmation, choice: ChapterChoice, shownCount: Int): List<DownloadRequest> =
-        requestAs(confirmed.source, confirmed.token, emptySet()) { reader ->
+    suspend fun enqueue(confirmed: AccountConfirmation, choice: ChapterChoice, shownCount: Int): List<DownloadRequest> {
+        require(shownCount >= 0)
+        val existing = when (choice) {
+            is ChapterChoice.Next -> emptySet()
+            is ChapterChoice.Selected -> choice.chapters.toSet()
+        }
+        return requestAs(confirmed.source, confirmed.token, existing) { reader ->
             choice.pick(reader, confirmed.source).take(shownCount)
         }
+    }
 
     private suspend fun requestAs(
         source: SourceInstanceId,

@@ -200,6 +200,44 @@ class ManualDownloadsTest {
     }
 
     @Test
+    fun selectionSkipsAChapterThatTheSourceStoppedListing() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val choice = ChapterChoice.Selected(edition, ids.take(2))
+        val downloads = DownloadController(db, gateway, queue, scope)
+        assertEquals(ids.take(2), downloads.preview(source, choice).first())
+        server.chapters = { ListedChapters("Seed", listOf(ListedChapter("/b/2", "2", 2f))) }
+        gateway.refresh(edition)
+
+        assertEquals(listOf(ids[1]), downloads.preview(source, choice).first())
+        val added = queue.enqueue(AccountConfirmation(source, gateway.account(source)), choice, 2)
+        assertEquals(listOf(ids[1]), added.map { it.chapterId })
+    }
+
+    @Test
+    fun aNegativeCountIsRejectedBeforeCheckingTheAccount() = queueTest {
+        val source = source()
+        val (edition) = edition(source)
+        val confirmed = AccountConfirmation(source, gateway.account(source))
+        gateway.beforeAccountWrite = { error("A negative count reached the account write") }
+        assertFailsWith<IllegalArgumentException> { queue.enqueue(confirmed, ChapterChoice.Next(edition, 1), -1) }
+    }
+
+    @Test
+    fun oneOfTwoSelectedChaptersIsAlreadyQueuedAtCommit() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val downloads = DownloadController(db, gateway, queue, scope)
+        val choice = ChapterChoice.Selected(edition, ids.take(2))
+        val preview = checkNotNull(downloads.preview(source, choice).first())
+        assertEquals(ids.take(2), preview)
+        gateway.beforeAccountWrite = { enqueue(ids.first()) }
+        downloads.start(AccountConfirmation(source, gateway.account(source)), choice, preview.size)
+        assertEquals("Added 1 chapter instead of 2.", downloads.message.first { it != null })
+        assertEquals(ids.take(2), db.read { it.downloads.requests().map { request -> request.chapterId } })
+    }
+
+    @Test
     fun aChapterFromAnotherSourceRefusesTheWholeSelection() = queueTest {
         val source = source()
         val (edition, ids) = edition(source)
