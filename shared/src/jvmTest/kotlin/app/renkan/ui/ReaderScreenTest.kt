@@ -15,6 +15,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.MouseButton
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
@@ -105,6 +106,35 @@ class ReaderScreenTest {
             assertTrue(reader.scrolls.drop(forward.size).let { back -> back.isNotEmpty() && back.all { it < 0 } }, "Scrolling up moves back: ${reader.scrolls}")
             assertTrue(reader.settles > settledAfterForward)
         }
+    }
+
+    @Test
+    fun aShortNoticeLetsWheelAndDragInputReachTheContinuousChapter() = runComposeUiTest {
+        val reader = FakeReader("Ch. 7", showing)
+        setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+        val notice = onNodeWithText("Your place couldn't be saved.")
+        notice.performMouseInput { moveTo(center); scroll(3f) }
+        waitForIdle()
+        assertTrue(reader.scrolls.any { it > 0f }, "The notice intercepted the wheel.")
+        val beforeDrag = reader.scrolls.size
+        notice.performTouchInput {
+            down(center)
+            repeat(8) { moveBy(Offset(0f, -10f)) }
+            up()
+        }
+        waitForIdle()
+        assertTrue(reader.scrolls.drop(beforeDrag).any { it > 0f }, "The notice intercepted the drag.")
+        reader.view.value = showing.copy(notice = null, offersReadMark = true)
+        val beforeOffer = reader.scrolls.size
+        onNodeWithText("Not every page was read in this visit, so this chapter stays unread.").performMouseInput {
+            moveTo(center)
+            scroll(-3f)
+        }
+        waitForIdle()
+        assertTrue(reader.scrolls.drop(beforeOffer).any { it < 0f })
+        assertEquals(0, reader.readMarks)
+        onNodeWithText("Mark as read").performClick()
+        assertEquals(1, reader.readMarks)
     }
 
     @Test
@@ -520,10 +550,17 @@ class ReaderScreenTest {
                 }
             }
         }
-        onNodeWithContentDescription("Reading mode").performClick()
+        val mode = onNodeWithContentDescription("Reading mode")
+        val next = onNodeWithContentDescription("Next chapter")
+        val bounds = next.getBoundsInRoot()
+        mode.performClick()
         onNodeWithText("Layout").assertIsDisplayed()
         asking = true
+        onNodeWithText("Layout").assertDoesNotExist()
+        mode.assertIsNotEnabled()
+        assertEquals(bounds, next.getBoundsInRoot())
         onNodeWithText("Cancel").performClick()
+        mode.assertIsEnabled()
         onNodeWithText("Layout").assertDoesNotExist()
         onNodeWithContentDescription("Page 4").onParent().assertIsFocused()
         assertEquals(listOf(false), answers)
@@ -576,6 +613,7 @@ class ReaderScreenTest {
                 }
                 waitForIdle()
                 val viewport = reader.viewports.toList()
+                assertTrue(viewport.isNotEmpty())
                 reader.view.value = showing
                 onNodeWithText("Pages 3–4").assertIsDisplayed()
                 reader.view.value = paged(ReadingDirection.LeftToRight)
@@ -600,12 +638,16 @@ class ReaderScreenTest {
         }
         waitForIdle()
         val viewport = reader.viewports.toList()
+        assertTrue(viewport.isNotEmpty())
         reader.view.value = showing.copy(problem = problem, offersReadMark = true, claimedPage = 3)
         onNodeWithText("Pages 3–4").assertIsDisplayed()
         assertEquals(viewport, reader.viewports)
         onNodeWithContentDescription("Reading mode").performClick()
         onNodeWithText("Top to bottom").performScrollTo().assertIsDisplayed().assertIsSelected()
         onNodeWithText("Close").performClick()
+        onNodeWithText(problem.message).performMouseInput { moveTo(center); scroll(3f) }
+        waitForIdle()
+        assertEquals(emptyList(), reader.scrolls)
         for (label in listOf("Retry", "Download again", "Mark as read", "Not now", "Your place couldn't be saved.", "Cancel")) {
             onNodeWithText(label).performScrollTo().assertIsDisplayed()
         }

@@ -162,6 +162,8 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
     val view by reader.view.collectAsState()
     val focus = remember { FocusRequester() }
     val shown = view as? ReaderView.Showing
+    val questionOpen = library?.questionOpen == true
+    var modeOpen by remember(questionOpen, shown != null) { mutableStateOf(false) }
     val turn: (Boolean) -> Unit = { forward ->
         when (reader.turn(forward)) {
             PageTurn.PastEnd -> library?.onNextChapter?.invoke()
@@ -169,6 +171,12 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
             else -> Unit
         }
     }
+    // Reversed, so a positive delta moves towards the end of the chapter, as in a vertical scroll.
+    val scrolling = rememberScrollableState { delta -> reader.scrollBy(delta) }
+    LaunchedEffect(scrolling, reader) {
+        snapshotFlow { scrolling.isScrollInProgress }.collect { inProgress -> if (!inProgress) reader.settle() }
+    }
+    val columnInput = Modifier.scrollable(scrolling, Orientation.Vertical, reverseDirection = true).mouseDrags(reader)
     Scaffold(
         modifier = modifier,
         topBar = {
@@ -199,8 +207,10 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
                             Icon(NextChapter, contentDescription = "Next chapter", modifier = mirrored)
                         }
                     }
-                    if (shown != null && library?.questionOpen != true) {
-                        ReadingModeButton(shown.mode, shown.direction, onChoose = reader::setLayout, onClosed = { focus.requestFocus() })
+                    if (shown != null) {
+                        IconButton(onClick = { modeOpen = true }, enabled = !questionOpen) {
+                            Icon(ReadingModeIcon, contentDescription = "Reading mode")
+                        }
                     }
                 },
             )
@@ -213,16 +223,20 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
                 .padding(innerPadding)
                 .consumeWindowInsets(innerPadding),
         ) {
-            Pages(reader, shown, focus, library?.questionOpen == true, turn, onBack)
+            Pages(reader, shown, focus, questionOpen || modeOpen, columnInput, turn, onBack)
             val retry: () -> Unit = {
                 reader.retry()
                 focus.requestFocus()
             }
             if (view == ReaderView.Opening) CircularProgressIndicator(Modifier.align(Alignment.Center))
             val failed = view as? ReaderView.Failed
+            val overlayScroll = rememberScrollState()
+            val overflows = overlayScroll.canScrollForward || overlayScroll.canScrollBackward
             Column(
                 modifier = Modifier.align(if (failed == null) Alignment.BottomCenter else Alignment.Center)
-                    .padding(16.dp).widthIn(max = 560.dp).verticalScroll(rememberScrollState()),
+                    .padding(16.dp).widthIn(max = 560.dp)
+                    .verticalScroll(overlayScroll, enabled = overflows)
+                    .then(if (!overflows && shown?.mode == ReadingMode.Continuous) columnInput else Modifier),
                 verticalArrangement = Arrangement.spacedBy(8.dp),
                 horizontalAlignment = Alignment.CenterHorizontally,
             ) {
@@ -268,6 +282,9 @@ fun ReaderScreen(reader: ChapterReader, onBack: () -> Unit, modifier: Modifier =
                 }
             }
         }
+    }
+    if (modeOpen && shown != null) {
+        ReadingModeSheet(shown.mode, shown.direction, onChoose = reader::setLayout, close = { modeOpen = false })
     }
 }
 
@@ -372,20 +389,12 @@ private fun PageIndicator(pages: List<VisiblePage>) {
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun ReadingModeButton(
+private fun ReadingModeSheet(
     mode: ReadingMode,
     direction: ReadingDirection,
     onChoose: (ReadingMode, ReadingDirection) -> Unit,
-    onClosed: () -> Unit,
+    close: () -> Unit,
 ) {
-    var open by remember { mutableStateOf(false) }
-    IconButton(onClick = { open = true }) { Icon(ReadingModeIcon, contentDescription = "Reading mode") }
-    if (!open) return
-
-    val close = {
-        open = false
-        onClosed()
-    }
     ModalBottomSheet(
         onDismissRequest = close,
         modifier = Modifier.onPreviewKeyEvent { event ->
@@ -448,23 +457,19 @@ private fun Choice(label: String, selected: Boolean, enabled: Boolean, onClick: 
 /**
  * The area pages are drawn in. It reports its size to [reader], and passes the person's scrolling
  * to it in a column, or their page turns to [turn] a page at a time. It takes the keyboard through
- * [focus] when it appears and whenever a question the library asked closes.
+ * [focus] when it appears and after the reading mode sheet or a library question closes.
  */
 @Composable
 private fun Pages(
     reader: ChapterReader,
     shown: ReaderView.Showing?,
     focus: FocusRequester,
-    questionOpen: Boolean,
+    modalOpen: Boolean,
+    columnInput: Modifier,
     turn: (forward: Boolean) -> Unit,
     onBack: () -> Unit,
 ) {
-    // Reversed, so a positive delta moves towards the end of the chapter, as in a vertical scroll.
-    val scrolling = rememberScrollableState { delta -> reader.scrollBy(delta) }
-    LaunchedEffect(scrolling) {
-        snapshotFlow { scrolling.isScrollInProgress }.collect { inProgress -> if (!inProgress) reader.settle() }
-    }
-    LaunchedEffect(focus, questionOpen) { if (!questionOpen) focus.requestFocus() }
+    LaunchedEffect(focus, modalOpen) { if (!modalOpen) focus.requestFocus() }
     val viewHeight = remember { mutableIntStateOf(0) }
     val paged = shown != null && shown.mode != ReadingMode.Continuous
     val direction = shown?.direction ?: ReadingDirection.TopToBottom
@@ -483,7 +488,7 @@ private fun Pages(
                 if (paged) {
                     Modifier.pageTurns(direction, swipeDistance) { latestTurn(it) }
                 } else {
-                    Modifier.scrollable(scrolling, Orientation.Vertical, reverseDirection = true).mouseDrags(reader)
+                    columnInput
                 },
             )
             .focusRequester(focus)
