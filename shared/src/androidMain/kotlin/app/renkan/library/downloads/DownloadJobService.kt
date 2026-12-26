@@ -11,6 +11,7 @@ import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
 import app.renkan.library.offline.DownloadQueue
+import app.renkan.library.offline.DownloadQueueStop
 import app.renkan.library.storage.LibraryDatabase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -33,8 +34,45 @@ internal val preparingDownloads = DownloadNotice("Downloads", "Preparing downloa
 internal fun jobNotice(counts: DownloadCounts, hold: DownloadHold?, running: Boolean): DownloadNotice? =
     downloadNotice(counts, hold, running && counts.queued > 0)
 
-internal fun retryDownloads(counts: DownloadCounts, hold: DownloadHold?, retryDue: Boolean): Boolean =
-    counts.queued > 0 && hold != DownloadHold.Paused && (hold != null || retryDue)
+internal fun keepNotice(counts: DownloadCounts): Boolean =
+    counts.waiting.values.any { it > 0 } || (counts.queued == 0 && counts.failed > 0)
+
+internal data class JobNotice(val content: DownloadNotice, val keep: Boolean)
+
+/** Jobs share a notification. Android applies the policy of the last job to stop. */
+internal class JobNotices<P : Any> {
+    private val active = mutableMapOf<Int, P>()
+    val jobs: Collection<P> get() = active.values
+    private var latest = JobNotice(preparingDownloads, false)
+
+    fun start(id: Int, params: P): JobNotice {
+        active[id] = params
+        return latest
+    }
+
+    fun update(notice: JobNotice?): JobNotice? {
+        // An empty queue can no longer leave a warning behind.
+        val next = notice ?: latest.copy(keep = false)
+        if (next == latest) return null
+        latest = next
+        return next
+    }
+
+    /** Whether the service should remove the notification on older Android versions. */
+    fun end(id: Int): Boolean {
+        if (active.remove(id) == null || active.isNotEmpty()) return false
+        val remove = !latest.keep
+        latest = JobNotice(preparingDownloads, false)
+        return remove
+    }
+}
+
+internal fun retryDownloads(
+    counts: DownloadCounts,
+    hold: DownloadHold?,
+    retryDue: Boolean,
+    stopped: DownloadQueueStop? = null,
+): Boolean = counts.queued > 0 && hold != DownloadHold.Paused && (hold != null || retryDue || stopped == DownloadQueueStop.StatusNotSaved)
 
 internal fun retryAfterStop(retry: Boolean, expeditedQuotaLost: Boolean, regular: () -> Boolean): Boolean =
     retry && (!expeditedQuotaLost || !regular())
@@ -46,21 +84,24 @@ class DownloadJobs(
     private val database: suspend () -> LibraryDatabase,
     internal val release: suspend () -> Unit,
 ) {
-    internal suspend fun run(show: (DownloadNotice) -> Unit): Boolean {
+    internal suspend fun run(show: (JobNotice?) -> Unit): Boolean {
         val downloads = queue()
         val db = database()
         suspend fun counts() = db.read { reader -> DownloadCounts.of(reader.downloads.requests().map { it.status }) }
+        fun publish(counts: DownloadCounts, hold: DownloadHold?, running: Boolean) {
+            show(jobNotice(counts, hold, running)?.let { JobNotice(it, keepNotice(counts)) })
+        }
         return coroutineScope {
             val notices = launch {
                 downloads.state.collectLatest { state ->
-                    jobNotice(counts(), state.hold, state.running != null)?.let(show)
+                    publish(counts(), state.hold, state.running != null)
                 }
             }
             val idle = downloads.awaitIdle()
             notices.cancelAndJoin()
             val left = counts()
-            jobNotice(left, idle.hold, false)?.let(show)
-            retryDownloads(left, idle.hold, idle.retryDue)
+            publish(left, idle.hold, false)
+            retryDownloads(left, idle.hold, idle.retryDue, idle.stopped)
         }
     }
 }
@@ -69,14 +110,18 @@ class DownloadJobService : JobService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val jobs by lazy { (application as HasDownloadJobs).downloadJobs }
     private val starts by lazy { DownloadJobStarts(scope, jobs.execution) }
+    private val notices = JobNotices<JobParameters>()
     private val manager by lazy { getSystemService(NotificationManager::class.java) }
 
     override fun onStartJob(params: JobParameters): Boolean {
         manager.createNotificationChannel(NotificationChannel(CHANNEL, "Downloads", NotificationManager.IMPORTANCE_LOW))
-        show(params, preparingDownloads)
+        show(params, notices.start(params.jobId, params))
         starts.start(params.jobId, {
             try {
-                jobs.run { show(params, it) }
+                jobs.run { notice ->
+                    val update = notices.update(notice) ?: return@run
+                    if (Build.VERSION.SDK_INT >= 34) notices.jobs.forEach { show(it, update) } else show(params, update)
+                }
             } catch (_: Exception) {
                 currentCoroutineContext().ensureActive()
                 true
@@ -105,11 +150,13 @@ class DownloadJobService : JobService() {
 
     override fun onDestroy() {
         starts.close()
+        notices.jobs.toList().forEach(::clear)
         scope.cancel()
         super.onDestroy()
     }
 
-    private fun show(params: JobParameters, notice: DownloadNotice) {
+    private fun show(params: JobParameters, update: JobNotice) {
+        val notice = update.content
         val open = packageManager.getLaunchIntentForPackage(packageName)?.let {
             PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE)
         }
@@ -119,17 +166,18 @@ class DownloadJobService : JobService() {
             .setContentText(notice.text)
             .setContentIntent(open)
             .setOnlyAlertOnce(true)
-            .setOngoing(notice.ongoing)
+            .setOngoing(notice.ongoing && !update.keep)
             .build()
         if (Build.VERSION.SDK_INT >= 34) {
-            setNotification(params, DownloadJobScheduler.JOB_ID, notification, JOB_END_NOTIFICATION_POLICY_REMOVE)
+            val policy = if (update.keep) JOB_END_NOTIFICATION_POLICY_DETACH else JOB_END_NOTIFICATION_POLICY_REMOVE
+            setNotification(params, DownloadJobScheduler.JOB_ID, notification, policy)
         } else if (Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
-            manager.notify(params.jobId, notification)
+            manager.notify(DownloadJobScheduler.JOB_ID, notification)
         }
     }
 
     private fun clear(params: JobParameters) {
-        if (Build.VERSION.SDK_INT < 34) manager.cancel(params.jobId)
+        if (notices.end(params.jobId) && Build.VERSION.SDK_INT < 34) manager.cancel(DownloadJobScheduler.JOB_ID)
     }
 
     private companion object {

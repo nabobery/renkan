@@ -14,7 +14,7 @@ A chapter can take longer to download than the person keeps Renkan on screen. An
 
 The application owns one queue, one store and the same source sessions that reading uses. An activity on screen or a running download job lets the queue run. A job can start the application without an activity. It opens the same library and the store reconciles its files before the first download.
 
-The job holds the queue until it has checked for work and has nothing it can download now. Between chapters the queue can have no running request for a moment. The job waits for the queue to check again before it decides to finish.
+The job holds the queue until it has checked for work and has nothing it can download now. Between chapters the queue can have no running request for a moment. The job waits for the queue to check again before it decides to finish. On a cold start, it gives Android up to three seconds to report the default network if the first check found it unknown.
 
 The queue follows [the network rule](./0033-downloads-on-metered-networks.md) even when Android reports that the job's network constraint is satisfied. The broker uses the default network, which can differ from the network Android offers a job. Downloads wait for a known network and, by default, for an unmetered one. If the device allows metered data, the queue passes over titles that still require an unmetered network, keeping their places. Pausing downloads on the device stops them on every network.
 
@@ -33,11 +33,13 @@ Only a visible app asks for a [user-initiated transfer](https://developer.androi
 
 Renkan creates a downloads channel. It [gives Android the job notification](https://developer.android.com/reference/android/app/job/JobService) at each user-initiated start, before opening the library, even when notifications are denied. It uses fixed words while preparing, then the queue's counts and reasons. No title, chapter name, source or address appears. A job never asks for permission. Denying notifications can hide the notice and still lets downloads run.
 
+All download jobs share one notification. When the last job ends, the notification stays only if a chapter needs the person's attention or the queue has finished with failures.
+
 ### Stops
 
 When Android stops a job, it gives up its hold immediately. If nothing still lets the queue run, the queue cancels the current download. It keeps committed pages, discards the unfinished page and leaves the request queued without spending an attempt. The next download starts with the first missing page. Losing an allowed network does the same.
 
-An interrupted job asks Android to run it again. The job also yields while requests wait for their retry time or a suitable network. It leaves a pause, a full device or a request waiting for the person to the queue's usual wake-ups. If a stop races the end of a job, it gets the answer the job already gave Android.
+An interrupted job asks Android to run it again. So does a job with queued requests whose status the library could not save. The job also yields while requests wait for their retry time or a suitable network. It leaves a pause, a full device or a request waiting for the person to the queue's usual wake-ups. If a stop races the end of a job, it gets the answer the job already gave Android.
 
 ## Consequences
 

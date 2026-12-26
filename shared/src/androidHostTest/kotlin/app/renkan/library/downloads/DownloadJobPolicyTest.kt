@@ -1,5 +1,6 @@
 package app.renkan.library.downloads
 
+import app.renkan.library.offline.DownloadQueueStop
 import app.renkan.library.storage.DownloadWait
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -7,6 +8,19 @@ import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 class DownloadJobPolicyTest {
+    @Test
+    fun anEmptyQueueWithdrawsAnEarlierWarningFromAllActiveJobs() {
+        val notices = JobNotices<Int>()
+        notices.start(1, 1)
+        val waiting = DownloadCounts(waiting = mapOf(DownloadWait.SignInNeeded to 1))
+        notices.update(JobNotice(checkNotNull(jobNotice(waiting, null, false)), keepNotice(waiting)))
+        assertTrue(notices.start(2, 2).keep)
+        assertFalse(checkNotNull(notices.update(null)).keep)
+        assertEquals(setOf(1, 2), notices.jobs.toSet())
+        assertFalse(notices.end(1))
+        assertTrue(notices.end(2))
+    }
+
     @Test
     fun aFreshTransferReplacesOtherPendingJobsOnlyAfterAcceptance() {
         val cancelled = mutableSetOf<Int>()
@@ -20,6 +34,41 @@ class DownloadJobPolicyTest {
         cancelled.clear()
         assertTrue(scheduleTransfer(Transfer.UserInitiated, { cancelled += it }) { it == Transfer.Expedited })
         assertEquals(setOf(person, continuation), cancelled)
+    }
+
+    @Test
+    fun onlyActionableAndFailureNoticesSurviveTheLastJob() {
+        assertFalse(keepNotice(DownloadCounts()))
+        assertFalse(keepNotice(DownloadCounts(queued = 1)))
+        assertFalse(keepNotice(DownloadCounts(queued = 1, failed = 1)))
+        assertTrue(keepNotice(DownloadCounts(failed = 1)))
+        assertTrue(keepNotice(DownloadCounts(queued = 1, waiting = mapOf(DownloadWait.SignInNeeded to 1))))
+        assertFalse(keepNotice(DownloadCounts(queued = 1, waiting = mapOf(DownloadWait.SignInNeeded to 0))))
+    }
+
+    @Test
+    fun aSecondJobSharesTheLatestNoticeUntilTheLastOneEnds() {
+        val notices = JobNotices<Int>()
+        assertEquals(preparingDownloads, notices.start(1, 1).content)
+        val counts = DownloadCounts(queued = 2)
+        val running = JobNotice(checkNotNull(jobNotice(counts, null, true)), keepNotice(counts))
+        notices.update(running)
+        assertEquals(running, notices.start(2, 2))
+        assertFalse(notices.end(1))
+        assertTrue(notices.end(2))
+        assertEquals(preparingDownloads, notices.start(3, 3).content)
+        val failed = DownloadCounts(failed = 1)
+        notices.update(JobNotice(checkNotNull(jobNotice(failed, null, false)), keepNotice(failed)))
+        assertFalse(notices.end(3))
+    }
+
+    @Test
+    fun unsavedWorkRetriesWhileStorageAndEmptyQueuesWait() {
+        val queued = DownloadCounts(1)
+        assertTrue(retryDownloads(queued, null, false, DownloadQueueStop.StatusNotSaved))
+        assertFalse(retryDownloads(DownloadCounts(), null, false, DownloadQueueStop.StatusNotSaved))
+        assertFalse(retryDownloads(queued, null, false, DownloadQueueStop.StorageFull))
+        assertFalse(retryDownloads(queued, null, false, DownloadQueueStop.StorageUnavailable))
     }
 
     @Test
