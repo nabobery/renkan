@@ -102,7 +102,8 @@ interface RefreshWriter : RefreshReader {
 
     /**
      * Finishes [run] at [at], or at its start when the clock went back, and deletes every other finished run with
-     * its results. Returns false, changing nothing, when the run was already finished.
+     * its results. A run the person started is notified as it finishes, since its results are on screen. Returns
+     * false, changing nothing, when the run was already finished.
      *
      * @throws LibraryStaleStateException when the run is missing.
      */
