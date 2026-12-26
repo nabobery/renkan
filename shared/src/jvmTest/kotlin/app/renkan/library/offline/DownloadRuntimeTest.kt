@@ -216,20 +216,21 @@ class DownloadRuntimeTest {
         )
         try {
             val controls = assertNotNull(runtime.open())
-            controls.start(confirmed, ChapterChoice.Next(edition, 1))
-            assertEquals("Requested a download for 1 chapter.", controls.message.first { it != null })
+            controls.start(confirmed, ChapterChoice.Next(edition, 1), shownCount = 1)
+            assertEquals("Added 1 chapter.", controls.message.first { it != null })
             assertEquals(listOf(true to 1), calls)
             db.write { it.settings[DeviceSetting.UnmeteredOnly] = false }
             val reader = runtime.readerRequests.downloadAgain(chapters[1])
             assertEquals(reader, request(chapters[1]))
             assertEquals(listOf(true to 1, false to 2), calls)
             controls.dismissMessage()
-            controls.start(confirmed, ChapterChoice.Selected(chapters.drop(2)))
-            controls.message.first { it != null }
+            val selection = ChapterChoice.Selected(edition, chapters.drop(2))
+            controls.start(confirmed, selection, shownCount = selection.chapters.size)
+            assertEquals("Added 2 chapters.", controls.message.first { it != null })
             assertEquals(false to chapters.size, calls.last())
             controls.dismissMessage()
-            controls.start(confirmed, ChapterChoice.Next(edition, 1))
-            assertEquals("No unread chapters left to download.", controls.message.first { it != null })
+            controls.start(confirmed, ChapterChoice.Next(edition, 1), shownCount = 1)
+            assertEquals("Added 0 chapters instead of 1.", controls.message.first { it != null })
             assertEquals(3, calls.size)
             db.write {
                 assertTrue(it.downloads.finish(reader.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.PagesChanged)))

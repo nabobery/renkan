@@ -1,5 +1,7 @@
 package app.renkan.library.offline
 
+import app.renkan.library.downloads.ChapterChoice
+import app.renkan.library.storage.AccountConfirmation
 import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DownloadFailure
@@ -554,6 +556,32 @@ class DownloadAccountTest {
         assertTrue(queue.resume(id, held, gateway.account(source)))
         untilDownloaded(chapter)
         assertEquals(listOf(0, 1, 2), kept(chapter))
+    }
+
+    @Test
+    fun selectingAChapterWaitingForTheNewAccountConfirmsItsPartialCopy() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val chapter = ids.first()
+        partial(chapter)
+        val original = checkNotNull(request(chapter))
+        gateway.changeSecret(source, "another")
+        val shown = gateway.account(source)
+        assertEquals(held, status(chapter))
+        assertTrue(tokenOf(chapter) != shown)
+
+        val downloads = DownloadController(db, gateway, queue, scope)
+        val choice = ChapterChoice.Selected(edition, listOf(chapter))
+        assertEquals(ids.drop(1), downloads.preview(source, ChapterChoice.Next(edition, 5)).first())
+        val preview = checkNotNull(downloads.preview(source, choice).first())
+        assertEquals(listOf(chapter), preview)
+        downloads.start(AccountConfirmation(source, shown), choice, preview.size)
+        assertEquals("Added 1 chapter.", downloads.message.first { it != null })
+        assertEquals(original.id, request(chapter)?.id)
+        assertEquals(DownloadStatus.Queued(), status(chapter))
+        assertEquals(shown, tokenOf(chapter))
+        assertEquals(listOf(0), kept(chapter))
+        assertEquals(emptyList(), downloads.preview(source, choice).first())
     }
 
     @Test

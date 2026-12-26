@@ -1,10 +1,11 @@
 package app.renkan.library.offline
 
+import app.renkan.library.downloads.ChapterChoice
 import app.renkan.library.downloads.CurrentNetwork
 import app.renkan.library.downloads.DownloadHold
 import app.renkan.library.downloads.NetworkKind
 import app.renkan.library.downloads.NetworkPolicy
-import app.renkan.library.downloads.NextUnread
+import app.renkan.library.downloads.pick
 import app.renkan.library.storage.AccountConfirmation
 import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.ChapterId
@@ -15,7 +16,6 @@ import app.renkan.library.storage.DownloadOutcome
 import app.renkan.library.storage.DownloadPause
 import app.renkan.library.storage.DownloadRequest
 import app.renkan.library.storage.DownloadRequestId
-import app.renkan.library.storage.DownloadRequestStaleException
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
@@ -293,15 +293,20 @@ class DownloadQueue(
         return requestAs(source, shown, asked) { asked.toList() }
     }
 
-    /** Chooses and queues in the same account-checked write. A candidate never has a running request. */
     suspend fun enqueueNext(source: SourceInstanceId, shown: AccountToken, edition: EditionId, count: Int): List<DownloadRequest> =
-        requestAs(source, shown, emptySet()) { reader ->
-            val title = reader.edition(edition)
-            if (title == null || !title.added || title.removedAt != null || reader.remote.remoteEdition(edition)?.sourceId != source) {
-                throw DownloadRequestStaleException("The title is no longer in the library with this source.")
-            }
-            NextUnread.pick(reader.downloads.candidates(edition), count)
+        enqueue(AccountConfirmation(source, shown), ChapterChoice.Next(edition, count), count)
+
+    /** Picks again in the account-checked write, up to the number the person confirmed. */
+    suspend fun enqueue(confirmed: AccountConfirmation, choice: ChapterChoice, shownCount: Int): List<DownloadRequest> {
+        require(shownCount >= 0)
+        val existing = when (choice) {
+            is ChapterChoice.Next -> emptySet()
+            is ChapterChoice.Selected -> choice.chapters.toSet()
         }
+        return requestAs(confirmed.source, confirmed.token, existing) { reader ->
+            choice.pick(reader, confirmed.source).take(shownCount)
+        }
+    }
 
     private suspend fun requestAs(
         source: SourceInstanceId,
