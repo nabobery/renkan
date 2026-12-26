@@ -12,7 +12,9 @@ import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.downloads.AndroidNetworkPolicy
 import app.renkan.library.offline.DownloadRuntime
+import app.renkan.library.offline.LazyOfflineStore
 import app.renkan.library.offline.OfflineChapters
+import app.renkan.library.offline.OfflineStore
 import app.renkan.reader.AndroidPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
@@ -78,8 +80,10 @@ class RenkanApplication : Application(), HasSignInPages {
             ReaderResources(ReaderLimits.Android, ArchiveStaging(File(data, "pages").toPath(), MAX_STAGED_BYTES)),
             AndroidPageImaging(),
         )
+        val offlineStore = LazyOfflineStore { OfflineStore.open(File(data, "offline").toPath(), library.openDatabase()) }
+        val store = offlineStore::get
         downloads = DownloadRuntime(
-            { library.openDatabase() }, File(data, "offline").toPath(), gateway, downloadsMayRun, AndroidNetworkPolicy(this), scope,
+            { library.openDatabase() }, store, gateway, downloadsMayRun, AndroidNetworkPolicy(this), scope,
             remote = gateway,
         )
         library = LibraryController(
@@ -93,7 +97,7 @@ class RenkanApplication : Application(), HasSignInPages {
             links = gateway,
             onEditionRemoved = { downloads.queue?.editionRemoved(it) },
             beforeReading = { backups.current()::end },
-            offline = OfflineChapters(downloads::openStore),
+            offline = OfflineChapters(store),
             downloads = downloads.readerRequests,
         )
         // Decoded pages don't count, since Android keeps bitmaps outside the heap.

@@ -13,6 +13,7 @@ import java.nio.file.Path
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -42,42 +43,49 @@ class DownloadRuntimeTest {
             val attempts = AtomicInteger()
             val retrying = CompletableDeferred<Unit>()
             val release = CompletableDeferred<Unit>()
-            val runtime = DownloadRuntime({
+            val offlineStore = LazyOfflineStore {
                 if (attempts.incrementAndGet() == 2) {
                     retrying.complete(Unit)
                     release.await()
                 }
-                db
-            }, root, DesktopDownloadSource, MutableStateFlow(true), network, scope, canRequest = false)
+                OfflineStore.open(root, db)
+            }
+            val queueStore = CompletableDeferred<OfflineStore>()
+            val runtime = DownloadRuntime(
+                { db }, { offlineStore.get()?.also { queueStore.complete(it) } },
+                DesktopDownloadSource, MutableStateFlow(true), network, scope, canRequest = false,
+            )
             try {
                 withTimeout(10.seconds) {
                     OfflineStore.open(root, db).use {
                         assertNull(runtime.open())
                         assertNull(runtime.controller.value)
-                        assertNull(runtime.store)
                     }
                     runtime.shown()
                     retrying.await()
-                    val reader = async(start = CoroutineStart.UNDISPATCHED) { runtime.openStore() }
+                    val reader = async(start = CoroutineStart.UNDISPATCHED) { offlineStore.get() }
                     release.complete(Unit)
                     val files = assertNotNull(reader.await())
-                    assertSame(files, runtime.store)
+                    assertSame(files, queueStore.await())
                     val controller = assertNotNull(runtime.open())
                     assertSame(controller, runtime.controller.value)
                     assertSame(controller.queue, runtime.queue)
                     controller.queue.state.first { it.hold == DownloadHold.Metered }
                     network.kind.value = NetworkKind.Unmetered
                     controller.queue.state.first { it.hold == null }
-                    assertSame(files, runtime.openStore())
                     assertSame(controller, runtime.open())
                     assertEquals(2, attempts.get())
+                    runtime.close()
+                    assertSame(files, offlineStore.get())
+                    assertFailsWith<OfflineStoreBusyException> { OfflineStore.open(root, db).close() }
                 }
             } finally {
                 runtime.close()
+                offlineStore.close()
                 scope.cancel()
             }
             assertNull(runtime.controller.value)
-            assertNull(runtime.store)
+            assertNull(offlineStore.get())
             OfflineStore.open(root, db).close()
         }
     }
@@ -107,14 +115,16 @@ class DownloadRuntimeTest {
             val root = Path.of(path).resolveSibling("offline")
             val visible = MutableStateFlow(false)
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-            val runtime = DownloadRuntime({ db }, root, DesktopDownloadSource, visible, DesktopNetworkPolicy(), scope, canRequest = false)
+            val offlineStore = LazyOfflineStore { OfflineStore.open(root, db) }
+            val runtime = DownloadRuntime({ db }, offlineStore::get, DesktopDownloadSource, visible, DesktopNetworkPolicy(), scope, canRequest = false)
             try {
                 withTimeout(10.seconds) {
-                    val files = assertNotNull(runtime.openStore())
+                    val files = assertNotNull(offlineStore.get())
+                    assertNull(runtime.controller.value, "Opening the reader's store must not start the queue")
                     runtime.shown()
                     val controls = runtime.controller.filterNotNull().first()
                     val watching = launch(start = CoroutineStart.UNDISPATCHED) { controls.state.collect {} }
-                    assertSame(files, runtime.store)
+                    assertSame(files, offlineStore.get())
                     assertFalse(controls.canRequest)
                     val queued = controls.state.first { it.rows.isNotEmpty() }.rows.single()
                     assertEquals(DownloadStatus.Queued(), queued.status)
@@ -133,6 +143,7 @@ class DownloadRuntimeTest {
                 }
             } finally {
                 runtime.close()
+                offlineStore.close()
                 scope.cancel()
             }
             assertTrue(db.read { it.downloads.requests().isEmpty() })

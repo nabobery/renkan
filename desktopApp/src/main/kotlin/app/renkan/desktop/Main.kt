@@ -24,6 +24,8 @@ import app.renkan.library.access.PathDocuments
 import app.renkan.library.downloads.DesktopNetworkPolicy
 import app.renkan.library.offline.DesktopDownloadSource
 import app.renkan.library.offline.DownloadRuntime
+import app.renkan.library.offline.LazyOfflineStore
+import app.renkan.library.offline.OfflineStore
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
@@ -49,8 +51,9 @@ fun main() {
     lateinit var backups: DesktopRestores
     lateinit var library: LibraryController
     val shown = MutableStateFlow(false)
+    val offlineStore = LazyOfflineStore { OfflineStore.open(data.resolve("offline"), library.openDatabase()) }
     val downloads = DownloadRuntime(
-        { library.openDatabase() }, data.resolve("offline"), DesktopDownloadSource, shown, DesktopNetworkPolicy(), scope, canRequest = false,
+        { library.openDatabase() }, offlineStore::get, DesktopDownloadSource, shown, DesktopNetworkPolicy(), scope, canRequest = false,
     )
     library = LibraryController(
         databasePath = data.resolve("library.db").toString(),
@@ -84,6 +87,7 @@ fun main() {
                     exports.close()
                     backups.end()
                     library.closeInBackground().join()
+                    offlineStore.close()
                     exitApplication()
                 }
             }

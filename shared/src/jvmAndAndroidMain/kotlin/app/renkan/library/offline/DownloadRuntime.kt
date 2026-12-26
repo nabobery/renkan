@@ -4,7 +4,6 @@ import app.renkan.library.RemoteChapters
 import app.renkan.library.downloads.CurrentNetwork
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.source.DownloadSource
-import java.nio.file.Path
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -18,10 +17,10 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 
-/** One owner of the queue and its files. Close it before closing the library. */
+/** Close the queue before closing the shared store and library. */
 class DownloadRuntime(
     private val database: suspend () -> LibraryDatabase,
-    private val root: Path,
+    private val store: suspend () -> OfflineStore?,
     private val source: DownloadSource,
     private val visible: StateFlow<Boolean>,
     private val network: CurrentNetwork,
@@ -35,19 +34,10 @@ class DownloadRuntime(
     private val current = MutableStateFlow<DownloadController?>(null)
     val controller = current.asStateFlow()
     val queue get() = current.value?.queue
-    val readerRequests = Downloads(database, ::openStore, remote, onRequested = { open()?.personRequested() })
-
-    @Volatile
-    var store: OfflineStore? = null
-        private set
+    val readerRequests = Downloads(database, store, remote, onRequested = { open()?.personRequested() })
 
     init {
-        owner.invokeOnCompletion {
-            current.value = null
-            val files = store
-            store = null
-            files?.close()
-        }
+        owner.invokeOnCompletion { current.value = null }
     }
 
     fun shown() {
@@ -57,25 +47,19 @@ class DownloadRuntime(
     /** Returns null if the store could not be opened. The next access tries again. */
     suspend fun open(): DownloadController? = work.async { initialize() }.await()
 
-    suspend fun openStore(): OfflineStore? = open()?.let { store }
-
     private suspend fun initialize(): DownloadController? = opening.withLock {
         current.value?.let { return@withLock it }
-        var files: OfflineStore? = null
         try {
             val db = database()
-            files = OfflineStore.open(root, db)
+            val files = store() ?: return@withLock null
             val queue = DownloadQueue(db, source, ChapterDownloader(source, files, db), files, visible, network)
             val controls = DownloadController(db, source, queue, work, canRequest)
             queue.start(work)
-            store = files
             current.value = controls
             controls
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
             null
-        } finally {
-            if (current.value == null) files?.close()
         }
     }
 
