@@ -6,6 +6,8 @@ import app.renkan.library.storage.SourceInstanceId
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 
 class RefreshPlanTest {
     private val first = SourceInstanceId("instance-a")
@@ -91,6 +93,23 @@ class RefreshPlanTest {
         assertFailsWith<IllegalArgumentException> {
             planRefresh(listOf(title("e1"), title("e1", instance = second)), includedHidden = emptySet())
         }
+    }
+
+    @Test
+    fun aTitleIsEligibleExactlyWhenThePlanWouldRefreshIt() {
+        val candidates = listOf(
+            title("kept"),
+            title("only-read", added = false),
+            title("removed", removed = true),
+            title("excluded", excluded = true),
+            title("on-shelf", hidden = setOf(shelf)),
+            title("on-both", hidden = setOf(shelf, box)),
+        )
+        val planned = planRefresh(candidates, includedHidden = setOf(shelf)).flatMap { it.editions }.toSet()
+
+        for (candidate in candidates) assertEquals(candidate.editionId in planned, candidate.isEligible(setOf(shelf)), candidate.editionId.value)
+        assertTrue(title("on-both", hidden = setOf(shelf, box)).isEligible(setOf(shelf, box)))
+        assertFalse(title("on-both", hidden = setOf(shelf, box)).isEligible(setOf(box)))
     }
 
     @Test

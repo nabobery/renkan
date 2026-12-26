@@ -2,6 +2,7 @@ package app.renkan.library.storage
 
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteStatement
+import app.renkan.library.refresh.RefreshCandidate
 import kotlin.time.Instant
 
 private const val RUN_COLUMNS = "id, trigger, started_at, finished_at, notified"
@@ -37,6 +38,37 @@ internal open class SqlRefreshReader(
 
     override fun includedHiddenCategories(): Set<CategoryId> =
         list("SELECT category_id FROM refresh_hidden_category ORDER BY category_id") { CategoryId(it.getText(0)) }.toSet()
+
+    override fun candidates(): List<RefreshCandidate> = candidatesWhere("1")
+
+    override fun candidate(editionId: EditionId): RefreshCandidate? = candidatesWhere("e.id = ?", editionId.value).singleOrNull()
+
+    private fun candidatesWhere(condition: String, vararg arguments: Any?): List<RefreshCandidate> {
+        val hidden = list(
+            """
+            SELECT m.edition_id, m.category_id FROM edition_category m JOIN category k ON k.id = m.category_id
+                JOIN edition e ON e.id = m.edition_id
+            WHERE k.hidden = 1 AND $condition
+            """,
+            *arguments,
+        ) { EditionId(it.getText(0)) to CategoryId(it.getText(1)) }
+            .groupBy({ it.first }, { it.second })
+        return list(
+            """
+            SELECT e.id, m.source_instance_id, $EDITION_ADDED, e.removed_at IS NOT NULL,
+                EXISTS (SELECT 1 FROM refresh_exclusion x WHERE x.edition_id = e.id)
+            FROM remote_edition m JOIN edition e ON e.id = m.edition_id
+            WHERE $condition ORDER BY e.id
+            """,
+            *arguments,
+        ) { row ->
+            val id = EditionId(row.getText(0))
+            RefreshCandidate(
+                id, SourceInstanceId(row.getText(1)), added = row.getLong(2) == 1L, removed = row.getLong(3) == 1L,
+                excluded = row.getLong(4) == 1L, hiddenCategories = hidden[id].orEmpty().toSet(),
+            )
+        }
+    }
 
     protected fun storedRun(id: RefreshRunId): RefreshRun? =
         list("SELECT $RUN_COLUMNS FROM refresh_run WHERE id = ?", id.value) { it.toRun() }.singleOrNull()
