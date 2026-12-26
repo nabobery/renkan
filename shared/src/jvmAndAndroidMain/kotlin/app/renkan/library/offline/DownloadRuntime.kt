@@ -29,6 +29,7 @@ class DownloadRuntime(
     scope: CoroutineScope,
     private val canRequest: Boolean = true,
     remote: RemoteChapters? = null,
+    private val onPersonRequested: (suspend (unmeteredOnly: Boolean) -> Unit)? = null,
 ) {
     private val owner = Job(scope.coroutineContext[Job])
     private val work = CoroutineScope(scope.coroutineContext + owner + Dispatchers.IO)
@@ -63,7 +64,7 @@ class DownloadRuntime(
             val db = database()
             val files = store() ?: return@withLock null
             val queue = DownloadQueue(db, source, ChapterDownloader(source, files, db), files, visible, network)
-            val controls = DownloadController(db, source, queue, work, canRequest)
+            val controls = DownloadController(db, source, queue, work, canRequest, onPersonRequested)
             queue.start(work)
             current.value = controls
             controls

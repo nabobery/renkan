@@ -12,6 +12,7 @@ import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.downloads.AndroidNetworkPolicy
 import app.renkan.library.downloads.DownloadExecution
+import app.renkan.library.downloads.DownloadJobScheduler
 import app.renkan.library.downloads.DownloadJobs
 import app.renkan.library.downloads.HasDownloadJobs
 import app.renkan.library.offline.DownloadRuntime
@@ -52,6 +53,7 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs {
     override lateinit var downloadJobs: DownloadJobs
         private set
     private val execution = DownloadExecution()
+    private val downloadScheduler by lazy { DownloadJobScheduler(this) }
     private val visibility = DownloadVisibility(execution)
     val downloadsMayRun: StateFlow<Boolean> = visibility.mayRun
 
@@ -89,6 +91,7 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs {
         downloads = DownloadRuntime(
             { library.openDatabase() }, store, gateway, downloadsMayRun, AndroidNetworkPolicy(this), scope,
             remote = gateway,
+            onPersonRequested = { unmeteredOnly -> downloadScheduler.personStarted(execution, unmeteredOnly) },
         )
         library = LibraryController(
             databasePath = File(data, "library.db").path,
