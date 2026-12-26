@@ -18,7 +18,9 @@ import app.renkan.library.index.RemotePageImage
 import app.renkan.library.index.RemotePageSource
 import app.renkan.library.index.RemotePages
 import app.renkan.library.refresh.ListingRefusedException
+import app.renkan.library.refresh.RefreshChanges
 import app.renkan.library.refresh.RefreshSource
+import app.renkan.library.refresh.scheduleDownloads
 import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
@@ -42,7 +44,6 @@ import app.renkan.library.storage.PageReference
 import app.renkan.library.storage.PageToKeep
 import app.renkan.library.storage.PageSize
 import app.renkan.library.storage.ReconnectionResult
-import app.renkan.library.storage.RefreshedEdition
 import app.renkan.library.storage.RemoteAddOutcome
 import app.renkan.library.storage.RemoteAddResult
 import app.renkan.library.storage.RemoteChapterListing
@@ -110,6 +111,7 @@ class SourceGateway(
     private val packages: () -> ActivePackages,
     private val secrets: SourceSecrets,
     private val limits: ChapterIndexLimits = ChapterIndexLimits(),
+    private val onDownloadsQueued: (suspend (unmeteredOnly: Boolean) -> Unit)? = null,
 ) : RemoteChapters, RemoteLinks, DownloadSource, RefreshSource {
     /**
      * Held while a source gets another account, until the one before can answer nothing more, and while
@@ -240,7 +242,7 @@ class SourceGateway(
         }
         if (opening == null) return load { it.chapter(editionId, chapterKey) } ?: throw SourceFailure(SourceProblem.NotFound)
         val fresh = listing(opening.source.sourceId, ListedTitle(title.listing.seriesKey, title.listing.seriesTitle), opening.source)
-        storeListed(fresh) { storeRefresh(it, opening, fresh.listing) }
+        refreshListed(opening, fresh)
         return load { it.chapter(editionId, chapterKey) } ?: throw SourceFailure(SourceProblem.NotFound)
     }
 
@@ -262,14 +264,23 @@ class SourceGateway(
     suspend fun refresh(editionId: EditionId): Int {
         val ticket = store { it.remote.beginRefresh(editionId) }
         val fresh = listing(ticket.source.sourceId, load { it.listedTitle(editionId) }, ticket.source)
-        return storeListed(fresh) { writer -> storeRefresh(writer, ticket, fresh.listing).newChapterIds.size }
+        return refreshListed(ticket, fresh)
     }
 
-    override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshedEdition) -> T): T {
+    private suspend fun refreshListed(ticket: EditionRefreshTicket, fresh: TitleListing): Int {
+        val (added, unmeteredOnly) = commitRefresh(fresh) { writer ->
+            val changes = storeRefresh(writer, ticket, fresh.listing)
+            changes.newChapters to changes.downloadRule(writer)
+        }
+        scheduleDownloads(unmeteredOnly, onDownloadsQueued)
+        return added
+    }
+
+    override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshChanges) -> T): T {
         val priority = if (askedByPerson) SourcePriority.Foreground else SourcePriority.Background
         val ticket = store { it.remote.beginRefresh(editionId) }
         val fresh = listing(ticket.source.sourceId, load { it.listedTitle(editionId) }, ticket.source, priority = priority, admit = admit, refused = ::ListingRefusedException)
-        return storeListed(fresh) { writer ->
+        return commitRefresh(fresh) { writer ->
             val refreshed = try {
                 storeRefresh(writer, ticket, fresh.listing)
             } catch (contradiction: LinkedChapterKeyException) {
@@ -279,10 +290,24 @@ class SourceGateway(
         }
     }
 
+    private suspend fun <T> commitRefresh(listed: TitleListing, write: (LibraryWriter) -> T): T = accounts.withLock {
+        requireAccount(listed.ticket.sourceId, listed.account)
+        val caller = currentCoroutineContext()
+        // Once the write begins, deliver its result across the database dispatcher even if the caller cancels.
+        withContext(NonCancellable) {
+            store { writer ->
+                caller.ensureActive()
+                write(writer)
+            }
+        }
+    }
+
     /** Stores a refresh of the edition [ticket] names, with the downloads its rules ask for, in [writer]'s write. */
-    private fun storeRefresh(writer: LibraryWriter, ticket: EditionRefreshTicket, listing: RemoteEditionListing): RefreshedEdition {
+    private fun storeRefresh(writer: LibraryWriter, ticket: EditionRefreshTicket, listing: RemoteEditionListing): RefreshChanges {
         val at = Clock.System.now()
-        return writer.remote.refreshEdition(ticket, listing, at).also { DownloadRules.queueNewChapters(writer, ticket.editionId, it.newChapterIds, at) }
+        val added = writer.remote.refreshEdition(ticket, listing, at).newChapterIds
+        val queued = DownloadRules.queueNewChapters(writer, ticket.editionId, added, at)
+        return RefreshChanges(added.size, queued.size)
     }
 
     override suspend fun open(chapterId: ChapterId, replacing: ManifestRevisionId?, requires: Set<ChapterRequirement>): ChapterPages =

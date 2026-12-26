@@ -1,5 +1,6 @@
 package app.renkan.android
 
+import app.renkan.library.downloads.DownloadExecution
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
@@ -7,6 +8,18 @@ import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.MutableStateFlow
 
 class DownloadVisibilityTest {
+    @Test
+    fun overlappingActivitiesReportVisibilityToTheJobScheduler() {
+        val execution = DownloadExecution()
+        val visibility = DownloadVisibility(execution)
+        visibility.shown(true)
+        visibility.shown(true)
+        visibility.shown(false)
+        assertTrue(execution.mayRun.value)
+        visibility.shown(false)
+        assertFalse(execution.mayRun.value)
+    }
+
     @Test
     fun storageIsRecheckedOncePerForegroundEntryAcrossOverlappingActivities() {
         val visibility = DownloadVisibility()

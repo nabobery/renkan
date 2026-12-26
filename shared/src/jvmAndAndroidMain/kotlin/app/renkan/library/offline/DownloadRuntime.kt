@@ -2,6 +2,7 @@ package app.renkan.library.offline
 
 import app.renkan.library.RemoteChapters
 import app.renkan.library.downloads.CurrentNetwork
+import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.source.DownloadSource
 import kotlin.coroutines.cancellation.CancellationException
@@ -29,6 +30,7 @@ class DownloadRuntime(
     scope: CoroutineScope,
     private val canRequest: Boolean = true,
     remote: RemoteChapters? = null,
+    private val onPersonRequested: (suspend (unmeteredOnly: Boolean) -> Unit)? = null,
 ) {
     private val owner = Job(scope.coroutineContext[Job])
     private val work = CoroutineScope(scope.coroutineContext + owner + Dispatchers.IO)
@@ -36,7 +38,9 @@ class DownloadRuntime(
     private val current = MutableStateFlow<DownloadController?>(null)
     val controller = current.asStateFlow()
     val queue get() = current.value?.queue
-    val readerRequests = Downloads(database, store, remote, onRequested = { open()?.personRequested() })
+    val readerRequests = Downloads(database, store, remote, onRequested = {
+        open()?.personRequested() ?: onPersonRequested?.invoke(database().read { it.settings[DeviceSetting.UnmeteredOnly] })
+    })
 
     init {
         owner.invokeOnCompletion { current.value = null }
@@ -62,8 +66,10 @@ class DownloadRuntime(
         try {
             val db = database()
             val files = store() ?: return@withLock null
-            val queue = DownloadQueue(db, source, ChapterDownloader(source, files, db), files, visible, network)
-            val controls = DownloadController(db, source, queue, work, canRequest)
+            val queue = DownloadQueue(
+                db, source, ChapterDownloader(source, files, db), files, visible, network, onRunnableAgain = onPersonRequested,
+            )
+            val controls = DownloadController(db, source, queue, work, canRequest, onPersonRequested)
             queue.start(work)
             current.value = controls
             controls

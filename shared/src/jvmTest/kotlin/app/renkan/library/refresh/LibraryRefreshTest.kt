@@ -7,7 +7,6 @@ import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.LibraryWriter
-import app.renkan.library.storage.RefreshedEdition
 import app.renkan.library.storage.NewChapterRule
 import app.renkan.library.storage.RefreshInterval
 import app.renkan.library.storage.RefreshOutcome
@@ -47,6 +46,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertIs
 import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlin.test.fail
 import kotlin.time.Duration.Companion.milliseconds
 import kotlinx.coroutines.CancellationException
@@ -58,13 +58,18 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -116,11 +121,14 @@ class LibraryRefreshTest {
         /** The code of every source's extension, which counts each time a source is prepared. */
         @Volatile var code: suspend () -> ActiveCode? = { SourceFixture.code() }
         val preparations = AtomicInteger()
-        val gateway = SourceGateway({ db }, sessions, { ActivePackages { _, _ -> preparations.incrementAndGet(); code() } }, secrets)
+        val gateway = SourceGateway({ db }, sessions, { ActivePackages { _, _ -> preparations.incrementAndGet(); code() } }, secrets) {
+            onDownloadsQueued(it)
+        }
         val network = MutableStateFlow(NetworkKind.Unmetered)
         val batteryLow = MutableStateFlow(false)
         val clock = HeldClock()
-        val refresh = LibraryRefresh({ db }, gateway, network, batteryLow, scope, clock)
+        var onDownloadsQueued: suspend (Boolean) -> Unit = {}
+        val refresh = LibraryRefresh({ db }, gateway, network, batteryLow, scope, clock) { onDownloadsQueued(it) }
 
         fun listed(title: ListedTitle, chapters: Int) =
             ListedChapters("Title ${title.key}", List(chapters) { ListedChapter("${title.key}/${it + 1}", "${it + 1}", it + 1f) })
@@ -155,6 +163,110 @@ class LibraryRefreshTest {
                 scope.cancel()
             }
         }
+    }
+
+    private fun Fixture.cancelAtListingCommit() {
+        answering = { title ->
+            // The next write stores the listing. Observe COMMIT inline, before the database dispatcher returns.
+            scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                db.changes.drop(1).first()
+                scope.cancel()
+            }
+            listed(title, chapters = 2)
+        }
+        listen()
+    }
+
+    @Test
+    fun cancellingAtTheSingleTitleCommitStillSchedulesItsRequests() = refreshTest {
+        val edition = title(source(0), "/a")
+        db.write { it.settings.setNewChapters(edition, NewChapterRule.Queue) }
+        val signals = mutableListOf<Boolean>()
+        onDownloadsQueued = { signals += it }
+        cancelAtListingCommit()
+
+        val end = CompletableDeferred<Result<Int>>()
+        scope.launch { end.complete(runCatching { gateway.refresh(edition) }) }
+        assertIs<CancellationException>(end.await().exceptionOrNull())
+        assertEquals(1, db.read { it.downloads.requests().size })
+        assertEquals(listOf(true), signals)
+    }
+
+    @Test
+    fun cancellingAtTheScheduledTitleCommitStillSchedulesItsRequests() = refreshTest {
+        val edition = title(source(0), "/a")
+        db.write { it.settings.setNewChapters(edition, NewChapterRule.Queue) }
+        val signals = mutableListOf<Boolean>()
+        onDownloadsQueued = { signals += it }
+        cancelAtListingCommit()
+
+        val end = runCatching { refresh.refresh(RefreshTrigger.Scheduled) }
+        assertIs<CancellationException>(end.exceptionOrNull())
+        assertEquals(1, db.read { it.downloads.requests().size })
+        val run = checkNotNull(db.read { it.refresh.unfinishedRun() })
+        assertEquals(edition, results(run.id).single().editionId)
+        assertEquals(listOf(true), signals)
+    }
+
+    @Test
+    fun cancellationAfterTheTitleCommitsStillSignalsWithTheCommittedNetworkRule() = refreshTest {
+        val edition = title(source(0), "/a")
+        db.write { it.settings.setNewChapters(edition, NewChapterRule.Queue) }
+        listen()
+        val cancelling = object : RefreshSource {
+            override suspend fun <T> refreshTitle(
+                editionId: EditionId,
+                askedByPerson: Boolean,
+                admit: suspend () -> Unit,
+                alsoStore: (LibraryWriter, RefreshChanges) -> T,
+            ): T {
+                val result = gateway.refreshTitle(editionId, askedByPerson, admit, alsoStore)
+                db.write { it.settings[DeviceSetting.UnmeteredOnly] = false }
+                currentCoroutineContext().cancel()
+                return result
+            }
+        }
+        val signals = mutableListOf<Boolean>()
+        val runner = LibraryRefresh({ db }, cancelling, network, batteryLow, scope) { strict ->
+            currentCoroutineContext().ensureActive()
+            signals += strict
+        }
+        val end = runCatching { runner.refresh(RefreshTrigger.Scheduled) }
+        assertIs<CancellationException>(end.exceptionOrNull())
+        assertEquals(1, db.read { it.downloads.requests().size })
+        assertEquals(listOf(true), signals)
+    }
+
+    @Test
+    fun aRunSignalsOnlyNewRuleRequestsAfterTheirTitleCommits() = refreshTest {
+        val source = source(0)
+        val edition = title(source, "/a")
+        title(source, "/b")
+        db.write {
+            it.settings.setNewChapters(edition, NewChapterRule.Queue)
+            it.settings[DeviceSetting.UnmeteredOnly] = false
+        }
+        val signals = mutableListOf<Pair<Boolean, Int>>()
+        onDownloadsQueued = { strict ->
+            signals += strict to db.read { reader ->
+                val run = checkNotNull(reader.refresh.unfinishedRun())
+                assertTrue(reader.refresh.results(run.id).any { it.editionId == edition })
+                reader.downloads.requests().count { it.origin == DownloadOrigin.Rule }
+            }
+            error("Scheduling refused")
+        }
+        listen()
+        assertIs<RefreshEnd.Finished>(refresh.refresh(RefreshTrigger.Scheduled))
+        assertEquals(listOf(false to 1), signals)
+
+        // An earlier request is still queued, but this run added nothing.
+        assertIs<RefreshEnd.Finished>(refresh.refresh(RefreshTrigger.Manual))
+        assertEquals(listOf(false to 1), signals)
+
+        db.write { it.settings[DeviceSetting.UnmeteredOnly] = true }
+        answering = { listed(it, chapters = 4) }
+        assertIs<RefreshEnd.Finished>(refresh.refresh(RefreshTrigger.Manual))
+        assertEquals(listOf(false to 1, true to 3), signals)
     }
 
     @Test
@@ -465,7 +577,7 @@ class LibraryRefreshTest {
         val later = CompletableDeferred<Unit>()
         val calls = AtomicInteger()
         val cleaning = object : RefreshSource {
-            override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshedEdition) -> T): T {
+            override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshChanges) -> T): T {
                 if (calls.getAndIncrement() == 0) {
                     entered.complete(Unit)
                     try {
@@ -648,6 +760,7 @@ class LibraryRefreshTest {
 
     @Test
     fun aTitleExcludedWhileItsSourceAnswersIsSkippedAndQueuesNothing() = refreshTest {
+        onDownloadsQueued = { throw AssertionError("A rolled-back refresh scheduled downloads") }
         val edition = title(source(0), "/a")
         db.write { it.settings.setNewChapters(edition, NewChapterRule.Queue) }
         val stored = db.read { reader -> reader.remote.remoteChapters(edition).map { it.key } }
@@ -719,7 +832,7 @@ class LibraryRefreshTest {
         val fifth = CompletableDeferred<Unit>()
         val preempted = CompletableDeferred<Unit>()
         val retrying = object : RefreshSource {
-            override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshedEdition) -> T): T {
+            override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshChanges) -> T): T {
                 calls += askedByPerson
                 when (calls.size) {
                     1, 2 -> throw AccountChangedException()

@@ -11,6 +11,10 @@ import app.renkan.catalog.RepositoryController
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.downloads.AndroidNetworkPolicy
+import app.renkan.library.downloads.DownloadExecution
+import app.renkan.library.downloads.DownloadJobScheduler
+import app.renkan.library.downloads.DownloadJobs
+import app.renkan.library.downloads.HasDownloadJobs
 import app.renkan.library.offline.DownloadRuntime
 import app.renkan.library.offline.LazyOfflineStore
 import app.renkan.library.offline.OfflineChapters
@@ -37,9 +41,7 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
-import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
@@ -49,7 +51,7 @@ import kotlinx.coroutines.launch
  *
  * Android also creates this class in the process that runs extension code. Nothing is opened there.
  */
-class RenkanApplication : Application(), HasSignInPages, HasRefreshJobs {
+class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRefreshJobs {
 
     lateinit var picker: AndroidChapterPicker
         private set
@@ -57,7 +59,11 @@ class RenkanApplication : Application(), HasSignInPages, HasRefreshJobs {
         private set
     lateinit var downloads: DownloadRuntime
         private set
-    private val visibility = DownloadVisibility()
+    override lateinit var downloadJobs: DownloadJobs
+        private set
+    private val execution = DownloadExecution()
+    private val downloadScheduler by lazy { DownloadJobScheduler(this) }
+    private val visibility = DownloadVisibility(execution)
     val downloadsMayRun: StateFlow<Boolean> = visibility.mayRun
 
     fun activityShown(shown: Boolean) = visibility.shown(shown)
@@ -89,7 +95,9 @@ class RenkanApplication : Application(), HasSignInPages, HasRefreshJobs {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val sessions = isolatedSessions(this, scope, allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES)
         val secrets = KeystoreSecrets(File(data, "source-keys"))
-        val gateway = SourceGateway({ library.openDatabase() }, sessions, { extensions }, secrets)
+        val gateway = SourceGateway(
+            { library.openDatabase() }, sessions, { extensions }, secrets, onDownloadsQueued = ::ruleDownloadsQueued,
+        )
         val reading = PageReading(
             ReaderResources(ReaderLimits.Android, ArchiveStaging(File(data, "pages").toPath(), MAX_STAGED_BYTES)),
             AndroidPageImaging(),
@@ -100,6 +108,7 @@ class RenkanApplication : Application(), HasSignInPages, HasRefreshJobs {
         downloads = DownloadRuntime(
             { library.openDatabase() }, store, gateway, downloadsMayRun, network, scope,
             remote = gateway,
+            onPersonRequested = { unmeteredOnly -> downloadScheduler.personStarted(execution, unmeteredOnly) },
         )
         library = LibraryController(
             databasePath = File(data, "library.db").path,
@@ -136,12 +145,23 @@ class RenkanApplication : Application(), HasSignInPages, HasRefreshJobs {
         )
         signInPages.clearLeftOver()
         visibility.onShown = downloads::shown
+        downloadJobs = DownloadJobs(
+            execution,
+            queue = { checkNotNull(downloads.open()).queue },
+            database = library::openDatabase,
+            release = { execution.releaseAfterStop(downloads.queue) { sessions.endIdle() } },
+        )
         val battery = AndroidBattery(this)
-        refresh = LibraryRefresh(library::openDatabase, gateway, network.kind, battery.low, scope)
+        refresh = LibraryRefresh(library::openDatabase, gateway, network.kind, battery.low, scope, onDownloadsQueued = ::ruleDownloadsQueued)
         val job = RefreshJob(library::openDatabase, refresh.asRunner(), AndroidRefreshNotices(this, R.drawable.ic_launcher_monochrome), network.kind, battery.low)
         // A job may have started the source process with no one else using it. Once it stops, nothing keeps that running.
         refreshJobs = RefreshJobs(library::openDatabase, job, RefreshJobScheduler(this), prepare = battery::recheck) { sessions.endIdle() }
         scope.launch { refreshJobs.sync() }
+    }
+
+    private fun ruleDownloadsQueued(unmeteredOnly: Boolean) {
+        downloads.queue?.wake()
+        downloadScheduler.backgroundStarted(execution, unmeteredOnly)
     }
 
     private companion object {
@@ -153,15 +173,13 @@ class RenkanApplication : Application(), HasSignInPages, HasRefreshJobs {
     }
 }
 
-internal class DownloadVisibility {
+internal class DownloadVisibility(private val execution: DownloadExecution = DownloadExecution()) {
     private var shownActivities = 0
-    private val mutableMayRun = MutableStateFlow(false)
-    val mayRun = mutableMayRun.asStateFlow()
-    var onShown: () -> Unit = {}
+    val mayRun = execution.mayRun
+    var onShown by execution::onShown
 
     fun shown(shown: Boolean) {
         shownActivities = if (shown) shownActivities + 1 else (shownActivities - 1).coerceAtLeast(0)
-        mutableMayRun.value = shownActivities > 0
-        if (shown && shownActivities == 1) onShown()
+        execution.shown(shownActivities > 0)
     }
 }

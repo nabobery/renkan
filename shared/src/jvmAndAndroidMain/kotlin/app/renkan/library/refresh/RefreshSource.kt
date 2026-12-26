@@ -1,8 +1,32 @@
 package app.renkan.library.refresh
 
+import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.LibraryWriter
-import app.renkan.library.storage.RefreshedEdition
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.withContext
+
+/** What the title's listing added and its rule requested in the same write. */
+data class RefreshChanges(val newChapters: Int, val downloadsQueued: Int) {
+    internal fun downloadRule(writer: LibraryWriter): Boolean? =
+        if (downloadsQueued > 0) writer.settings[DeviceSetting.UnmeteredOnly] else null
+}
+
+/** Called only after the title's write returned. A cancelled refresh will skip its committed titles on resume. */
+internal suspend fun scheduleDownloads(unmeteredOnly: Boolean?, schedule: (suspend (Boolean) -> Unit)?) {
+    if (unmeteredOnly != null && schedule != null) {
+        try {
+            withContext(NonCancellable) { schedule(unmeteredOnly) }
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            // A scheduling failure cannot undo the title's committed result or its requests.
+        }
+    }
+    currentCoroutineContext().ensureActive()
+}
 
 /** Where a run of [LibraryRefresh] gets a title's chapters. The gateway of ADR 0012 implements it. */
 interface RefreshSource {
@@ -19,7 +43,7 @@ interface RefreshSource {
      * @throws app.renkan.source.AccountChangedException in the background, when the source got another account meanwhile.
      * @throws ListingRefusedException when the library refused what the source listed. Nothing was stored.
      */
-    suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshedEdition) -> T): T
+    suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshChanges) -> T): T
 }
 
 /** The library refused a title's listing, such as one that repeats a chapter key. It names nothing of the source. */
