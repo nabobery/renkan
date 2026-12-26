@@ -59,15 +59,21 @@ import app.renkan.library.OutsideTitleDetails
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.downloads.ChapterChoice
 import app.renkan.library.downloads.DownloadStorage
 import app.renkan.library.downloads.DownloadUsage
+import app.renkan.library.downloads.Downloads
 import app.renkan.library.downloads.Retention
 import app.renkan.library.downloads.RetentionPreview
 import app.renkan.library.downloads.StoredDownload
+import app.renkan.library.offline.ChapterDownloadResult
+import app.renkan.library.offline.ChapterDownloader
 import app.renkan.library.offline.DownloadController
 import app.renkan.library.offline.queueFixture
 import app.renkan.library.offline.queueTest
+import app.renkan.library.storage.AccountConfirmation
 import app.renkan.library.storage.DownloadOrigin
+import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.OfflineCopyId
 import app.renkan.library.storage.libraryTest
@@ -96,6 +102,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.Test
@@ -296,6 +303,7 @@ class LibraryScreenTest {
     fun aTitleOffersNextUnreadAndSelectionDownloadsOnlyTheChosenChaptersInListOrder() = queueTest {
         val source = source()
         val (edition, ids) = edition(source)
+        assertEquals(ChapterDownloadResult.Complete, ChapterDownloader(gateway, store, db).download(ids[1]))
         val title = standard.copy(id = edition, sourceId = source, sourceName = "North",
             chapters = ids.mapIndexed { index, id -> standard.chapters.first().copy(id = id, title = "Part $index", listedBySource = index != 3) })
         val library = libraryOf(title)
@@ -315,8 +323,11 @@ class LibraryScreenTest {
             onNodeWithText("Part 0").performClick()
             onNodeWithText("Part 1").performClick()
             onNodeWithText("2 selected").assertExists()
+            onNodeWithText("Part 1").performClick()
+            onNodeWithText("3 selected").assertExists()
             onNodeWithText("Download selected").performClick()
             waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("Download").fetchSemanticsNodes().isNotEmpty() }
+            onNodeWithText("Adds 2 chapters").assertIsDisplayed()
             onNodeWithText("Download").performClick()
             onNodeWithContentDescription("Download queue").performClick()
             onNodeWithText("Download queue").assertExists()
@@ -365,6 +376,92 @@ class LibraryScreenTest {
             library.close()
             owner.cancel()
         }
+    }
+
+    @Test
+    fun nextUnreadCountChangesWhileTheConfirmationIsOpen() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val first = enqueue(ids[0], ids[1]).first()
+        enqueue(ids[2])
+        val title = standard.copy(id = edition, sourceId = source, sourceName = "Komga",
+            chapters = listOf(standard.chapters.first().copy(id = ids.last(), listedBySource = true)))
+        val library = libraryOf(title)
+        val downloads = DownloadController(db, gateway, queue, scope)
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, downloads = downloads) }
+            onNodeWithContentDescription("Download chapters of Standard").performClick()
+            onNodeWithText("Next 5 unread chapters").performClick()
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("Download").fetchSemanticsNodes().isNotEmpty() }
+            onNodeWithText("Adds 1 chapter").assertIsDisplayed()
+            onNodeWithText("Download").assertIsEnabled()
+
+            scope.launch { enqueue(ids.last()) }
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("No chapters to add").fetchSemanticsNodes().isNotEmpty() }
+            onNodeWithText("Download").assertIsNotEnabled()
+
+            downloads.cancel(first.id, DownloadState.Queued)
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("Adds 1 chapter").fetchSemanticsNodes().isNotEmpty() }
+            onNodeWithText("Download").assertIsEnabled().performClick()
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("Added 1 chapter.").fetchSemanticsNodes().isNotEmpty() }
+        }
+        assertEquals(ids.drop(1) + ids.first(), db.read { it.downloads.requests().map { request -> request.chapterId } })
+    }
+
+    @Test
+    fun clickingDownloadTwiceInOneFrameSubmitsOnlyOneBatch() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val title = standard.copy(id = edition, sourceId = source, sourceName = "Komga",
+            chapters = listOf(standard.chapters.first().copy(id = ids.first(), listedBySource = true)))
+        val library = libraryOf(title)
+        val controller = DownloadController(db, gateway, queue, scope)
+        var starts = 0
+        val downloads = object : Downloads by controller {
+            override fun start(confirmed: AccountConfirmation, choice: ChapterChoice, shownCount: Int) {
+                starts++
+                controller.start(confirmed, choice, shownCount)
+            }
+        }
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, downloads = downloads) }
+            onNodeWithContentDescription("Download chapters of Standard").performClick()
+            onNodeWithText("Next 1 unread chapter").performClick()
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("Download").fetchSemanticsNodes().isNotEmpty() }
+            val click = onNodeWithText("Download").fetchSemanticsNode()
+                .config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action!!
+            runOnIdle {
+                click()
+                click()
+                assertEquals(1, starts)
+            }
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("Added 1 chapter.").fetchSemanticsNodes().isNotEmpty() }
+        }
+        assertEquals(ids.first(), db.read { it.downloads.requests().single().chapterId })
+    }
+
+    @Test
+    fun removingTheTitleWhileConfirmingShowsAnErrorAndAllowsCancel() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val title = standard.copy(id = edition, sourceId = source, sourceName = "Komga",
+            chapters = listOf(standard.chapters.first().copy(id = ids.first(), listedBySource = true)))
+        val library = libraryOf(title)
+        val downloads = DownloadController(db, gateway, queue, scope)
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, downloads = downloads) }
+            onNodeWithContentDescription("Download chapters of Standard").performClick()
+            onNodeWithText("Next 1 unread chapter").performClick()
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("Adds 1 chapter").fetchSemanticsNodes().isNotEmpty() }
+            scope.launch { db.write { it.removeEdition(edition, now) } }
+            val error = "Could not check the chapters. Try again."
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText(error).fetchSemanticsNodes().isNotEmpty() }
+            onNodeWithText(error).assertIsDisplayed()
+            onNodeWithText("Download").assertDoesNotExist()
+            onNodeWithText("Cancel").performClick()
+            onNodeWithText("Download chapters?").assertDoesNotExist()
+        }
+        assertTrue(db.read { it.downloads.requests().isEmpty() })
     }
 
     @Test

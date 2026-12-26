@@ -29,7 +29,7 @@ internal open class SqlDownloadsReader(
                 SELECT 1 FROM offline_copy o WHERE o.chapter_id = r.chapter_id AND o.state = 'complete'
                     AND o.manifest_revision_id = (SELECT id FROM manifest_revision WHERE chapter_id = r.chapter_id ORDER BY revision DESC LIMIT 1)
             ),
-            d.id
+            d.id, d.reason
         FROM remote_chapter r
         LEFT JOIN reading_progress p ON p.chapter_id = r.chapter_id
         LEFT JOIN chapter_completion done ON done.chapter_id = r.chapter_id AND done.generation = ifnull(p.generation, 0)
@@ -46,6 +46,7 @@ internal open class SqlDownloadsReader(
             claimed = !it.isNull(3) && it.getLong(3) == 1L,
             downloaded = it.getLong(4) == 1L,
             requested = !it.isNull(5),
+            awaitingAccount = !it.isNull(6) && it.getText(6) == DownloadWait.AccountChanged.code,
         )
     }
 

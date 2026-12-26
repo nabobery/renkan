@@ -5,6 +5,7 @@
 package app.renkan.ui
 
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
@@ -59,7 +60,7 @@ internal class ChapterDownloads(val downloads: Downloads) {
     fun askForSelected() {
         val edition = selecting ?: return
         val chapters = edition.chapters.mapNotNull { it.id.takeIf(selected::contains) }
-        if (chapters.isNotEmpty()) choice = edition to ChapterChoice.Selected(chapters)
+        if (chapters.isNotEmpty()) choice = edition to ChapterChoice.Selected(edition.id, chapters)
     }
 }
 
@@ -113,32 +114,50 @@ internal fun SelectableChapter(chapter: LibraryChapter, actions: ChapterDownload
 
 @Composable
 internal fun DownloadConfirmation(actions: ChapterDownloads) {
-    val (edition, choice) = actions.choice ?: return
+    val pending = actions.choice ?: return
+    val (edition, choice) = pending
     val source = edition.sourceId ?: return
-    var account by remember(actions, source) { mutableStateOf<AccountToken?>(null) }
-    var failed by remember(actions, source) { mutableStateOf(false) }
-    LaunchedEffect(actions, source) {
+    var account by remember(actions, source, choice) { mutableStateOf<AccountToken?>(null) }
+    var count by remember(actions, source, choice) { mutableStateOf<Int?>(null) }
+    var error by remember(actions, source, choice) { mutableStateOf<String?>(null) }
+    LaunchedEffect(actions, source, choice) {
         account = actions.downloads.account(source)
-        failed = account == null
+        if (account == null) {
+            error = "Could not check the source account. Try again."
+            return@LaunchedEffect
+        }
+        actions.downloads.preview(source, choice).collect { chapters ->
+            count = chapters?.size
+            error = if (chapters == null) "Could not check the chapters. Try again." else null
+        }
     }
     val shown = account
+    val shownCount = count
     val dismiss = { actions.choice = null }
     AlertDialog(
         onDismissRequest = dismiss,
         title = { Text("Download chapters?") },
         text = {
-            Text(when {
-                failed -> "Could not check the source account. Try again."
-                shown == null -> "Checking the source account…"
-                shown == AccountToken.None -> "${edition.sourceName} · Signed out"
-                else -> "${edition.sourceName} · Signed in"
-            })
+            Column {
+                Text(when (shown) {
+                    null -> error ?: "Checking the source account…"
+                    AccountToken.None -> "${edition.sourceName} · Signed out"
+                    else -> "${edition.sourceName} · Signed in"
+                })
+                if (shown != null) Text(when (shownCount) {
+                    null -> error ?: "Checking chapters…"
+                    0 -> "No chapters to add"
+                    1 -> "Adds 1 chapter"
+                    else -> "Adds $shownCount chapters"
+                })
+            }
         },
         confirmButton = {
-            if (shown != null) TextButton(onClick = {
-                actions.downloads.start(AccountConfirmation(source, shown), choice)
-                actions.select(null)
+            if (shown != null && shownCount != null) TextButton(enabled = shownCount > 0, onClick = {
+                if (actions.choice !== pending) return@TextButton
                 dismiss()
+                actions.select(null)
+                actions.downloads.start(AccountConfirmation(source, shown), choice, shownCount)
             }) { Text("Download") }
         },
         dismissButton = { TextButton(onClick = dismiss) { Text("Cancel") } },
