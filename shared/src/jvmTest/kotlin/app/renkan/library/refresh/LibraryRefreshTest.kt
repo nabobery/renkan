@@ -63,6 +63,8 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
@@ -156,6 +158,35 @@ class LibraryRefreshTest {
                 scope.cancel()
             }
         }
+    }
+
+    @Test
+    fun cancellationAfterTheTitleCommitsStillSignalsWithTheCommittedNetworkRule() = refreshTest {
+        val edition = title(source(0), "/a")
+        db.write { it.settings.setNewChapters(edition, NewChapterRule.Queue) }
+        listen()
+        val cancelling = object : RefreshSource {
+            override suspend fun <T> refreshTitle(
+                editionId: EditionId,
+                askedByPerson: Boolean,
+                admit: suspend () -> Unit,
+                alsoStore: (LibraryWriter, RefreshChanges) -> T,
+            ): T {
+                val result = gateway.refreshTitle(editionId, askedByPerson, admit, alsoStore)
+                db.write { it.settings[DeviceSetting.UnmeteredOnly] = false }
+                currentCoroutineContext().cancel()
+                return result
+            }
+        }
+        val signals = mutableListOf<Boolean>()
+        val runner = LibraryRefresh({ db }, cancelling, network, batteryLow, scope) { strict ->
+            currentCoroutineContext().ensureActive()
+            signals += strict
+        }
+        val end = runCatching { runner.refresh(RefreshTrigger.Scheduled) }
+        assertIs<CancellationException>(end.exceptionOrNull())
+        assertEquals(1, db.read { it.downloads.requests().size })
+        assertEquals(listOf(true), signals)
     }
 
     @Test

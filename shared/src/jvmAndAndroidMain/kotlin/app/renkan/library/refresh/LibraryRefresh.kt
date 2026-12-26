@@ -253,16 +253,16 @@ class LibraryRefresh(
             if (!library.read { it.isRefreshed(edition) }) return Asked.Recorded(record(library, run, edition, RefreshOutcome.Skipped))
             val failure = try {
                 // Again once the source is held and when storing, since the title may have left the run while it waited.
-                val queued = source.refreshTitle(
+                val unmeteredOnly = source.refreshTitle(
                     edition,
                     running.askedByPerson,
                     admit = { if (!library.read { it.isRefreshed(edition) }) throw LeftTheRunException() },
                 ) { writer, refreshed ->
                     if (!writer.isRefreshed(edition)) throw LeftTheRunException()
                     writer.refresh.record(run, RefreshResult(edition, RefreshOutcome.Refreshed, refreshed.newChapters))
-                    refreshed.downloadsQueued
+                    if (refreshed.downloadsQueued > 0) writer.settings[DeviceSetting.UnmeteredOnly] else null
                 }
-                if (queued > 0) scheduleDownloads(library)
+                if (unmeteredOnly != null) scheduleDownloads(unmeteredOnly)
                 return Asked.Recorded(RefreshOutcome.Refreshed)
             } catch (_: LeftTheRunException) {
                 RefreshOutcome.Skipped
@@ -284,10 +284,10 @@ class LibraryRefresh(
         }
     }
 
-    private suspend fun scheduleDownloads(library: LibraryDatabase) {
+    private suspend fun scheduleDownloads(unmeteredOnly: Boolean) {
         val schedule = onDownloadsQueued ?: return
         try {
-            schedule(library.read { it.settings[DeviceSetting.UnmeteredOnly] })
+            withContext(NonCancellable) { schedule(unmeteredOnly) }
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
             // A scheduling failure cannot undo the title's committed result or its requests.
