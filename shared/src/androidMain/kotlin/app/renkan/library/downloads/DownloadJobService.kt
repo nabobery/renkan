@@ -10,101 +10,19 @@ import android.app.job.JobService
 import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
-import app.renkan.library.offline.DownloadQueue
-import app.renkan.library.offline.DownloadQueueStop
-import app.renkan.library.storage.LibraryDatabase
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
-import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
-import kotlinx.coroutines.flow.collectLatest
-import kotlinx.coroutines.launch
 
 interface HasDownloadJobs {
     val downloadJobs: DownloadJobs
 }
 
-internal val preparingDownloads = DownloadNotice("Downloads", "Preparing downloads", null, true)
-
-/** Counts can already exclude the chapter that the queue still shows as running while it closes its opening. */
-internal fun jobNotice(counts: DownloadCounts, hold: DownloadHold?, running: Boolean): DownloadNotice? =
-    downloadNotice(counts, hold, running && counts.queued > 0)
-
-internal fun keepNotice(counts: DownloadCounts): Boolean =
-    counts.waiting.values.any { it > 0 } || (counts.queued == 0 && counts.failed > 0)
-
-internal data class JobNotice(val content: DownloadNotice, val keep: Boolean)
-
-/** Jobs share a notification. Android applies the policy of the last job to stop. */
-internal class JobNotices<P : Any> {
-    private val active = mutableMapOf<Int, P>()
-    val jobs: Collection<P> get() = active.values
-    private var latest = JobNotice(preparingDownloads, false)
-
-    fun start(id: Int, params: P): JobNotice {
-        active[id] = params
-        return latest
-    }
-
-    fun update(notice: JobNotice?): JobNotice? {
-        // An empty queue can no longer leave a warning behind.
-        val next = notice ?: latest.copy(keep = false)
-        if (next == latest) return null
-        latest = next
-        return next
-    }
-
-    /** Whether the service should remove the notification on older Android versions. */
-    fun end(id: Int): Boolean {
-        if (active.remove(id) == null || active.isNotEmpty()) return false
-        val remove = !latest.keep
-        latest = JobNotice(preparingDownloads, false)
-        return remove
-    }
-}
-
-internal fun retryDownloads(
-    counts: DownloadCounts,
-    hold: DownloadHold?,
-    retryDue: Boolean,
-    stopped: DownloadQueueStop? = null,
-): Boolean = counts.queued > 0 && hold != DownloadHold.Paused && (hold != null || retryDue || stopped == DownloadQueueStop.StatusNotSaved)
-
 internal fun retryAfterStop(retry: Boolean, expeditedQuotaLost: Boolean, regular: () -> Boolean): Boolean =
     retry && (!expeditedQuotaLost || !regular())
-
-/** Attaches a job to the same queue the application runs while shown, including on a start without an activity. */
-class DownloadJobs(
-    internal val execution: DownloadExecution,
-    private val queue: suspend () -> DownloadQueue,
-    private val database: suspend () -> LibraryDatabase,
-    internal val release: suspend () -> Unit,
-) {
-    internal suspend fun run(show: (JobNotice?) -> Unit): Boolean {
-        val downloads = queue()
-        val db = database()
-        suspend fun counts() = db.read { reader -> DownloadCounts.of(reader.downloads.requests().map { it.status }) }
-        fun publish(counts: DownloadCounts, hold: DownloadHold?, running: Boolean) {
-            show(jobNotice(counts, hold, running)?.let { JobNotice(it, keepNotice(counts)) })
-        }
-        return coroutineScope {
-            val notices = launch {
-                downloads.state.collectLatest { state ->
-                    publish(counts(), state.hold, state.running != null)
-                }
-            }
-            val idle = downloads.awaitIdle()
-            notices.cancelAndJoin()
-            val left = counts()
-            publish(left, idle.hold, false)
-            retryDownloads(left, idle.hold, idle.retryDue, idle.stopped)
-        }
-    }
-}
 
 class DownloadJobService : JobService() {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)

@@ -44,6 +44,7 @@ class DownloadRuntimeTest {
     fun personRequestsSignalAfterCommitWithTheCurrentDeviceRule() = queueTest {
         val source = source()
         val (edition, chapters) = edition(source)
+        gateway.open(chapters[1]).close()
         val confirmed = AccountConfirmation(source, gateway.account(source))
         visible.value = false
         val calls = mutableListOf<Pair<Boolean, Int>>()
@@ -71,6 +72,14 @@ class DownloadRuntimeTest {
             controls.start(confirmed, ChapterChoice.Next(edition, 1))
             assertEquals("No unread chapters left to download.", controls.message.first { it != null })
             assertEquals(3, calls.size)
+            db.write {
+                assertTrue(it.downloads.finish(reader.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.PagesChanged)))
+            }
+            gateway.open(chapters[1], replacing = reader.revisionId).close()
+            assertEquals(NewDownloadPages.Queued, runtime.readerRequests.useNewPages(chapters[1]))
+            assertEquals(DownloadStatus.Queued(), status(chapters[1]))
+            assertEquals(4, calls.size)
+            assertEquals(false to chapters.size, calls.last())
             assertSame(controls.queue, runtime.open()?.queue)
         } finally {
             runtime.close()
