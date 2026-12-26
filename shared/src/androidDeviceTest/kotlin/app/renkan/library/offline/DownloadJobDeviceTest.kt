@@ -40,26 +40,25 @@ class DownloadJobDeviceTest : DownloadFixture() {
             }
         }
         try {
-            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-            val db = LibraryDatabase.open(File(root, "library.db").path)
-            val sessions = isolatedSessions(context, scope, allowLoopbackHttp = true)
+            val seedRun = FixtureRun(context)
             val chapter = try {
-                val chapter = seed(db, fixtureGateway(context, db, sessions))
+                val db = seedRun.open(root)
+                val chapter = seed(db, fixtureGateway(context, db, seedRun.sessions))
                 db.write {
                     it.settings[DeviceSetting.UnmeteredOnly] = false
                     it.downloads.enqueue(listOf(chapter), DownloadOrigin.Rule, NOW)
                 }
                 chapter
             } finally {
-                sessions.end { true }
-                scope.cancel()
-                db.close()
+                seedRun.close()
             }
             stage = "scheduling"
             observer.startWatching()
             check(DownloadJobScheduler(context).backgroundStarted(unmeteredOnly = false))
             stage = "waiting for service"
             withTimeout(120.seconds) { completed.await() }
+            stage = "checking service cleanup"
+            check(File(root, "stage").readText() == "empty")
             stage = "checking process"
             check(File(root, "pid").readText().toInt() != Process.myPid())
             stage = "checking request"
@@ -90,45 +89,71 @@ class DownloadJobDeviceTest : DownloadFixture() {
     }
 }
 
+private class FixtureRun(context: Context) {
+    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    val sessions = isolatedSessions(context, scope, allowLoopbackHttp = true)
+    var database: LibraryDatabase? = null
+        private set
+    var store: OfflineStore? = null
+    var running: Job? = null
+
+    suspend fun open(root: File) = LibraryDatabase.open(File(root, "library.db").path).also { database = it }
+
+    suspend fun close() {
+        try {
+            sessions.end { true }
+        } finally {
+            try {
+                scope.cancel()
+            } finally {
+                try {
+                    store?.close()
+                } finally {
+                    database?.close()
+                }
+            }
+        }
+    }
+}
+
 /** Called only in the service process. Signal the test after the queue releases its files. */
 internal fun fixtureJobs(context: Context): DownloadJobs {
     val root = File(context.cacheDir, "download-device")
     val execution = DownloadExecution()
-    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-    val sessions = isolatedSessions(context, scope, allowLoopbackHttp = true)
-    var database: LibraryDatabase? = null
-    var store: OfflineStore? = null
-    var running: Job? = null
+    var current: FixtureRun? = null
     fun report(stage: String) = File(root, "stage").writeText(stage)
     return DownloadJobs(
         execution,
         queue = {
             try {
+                val run = FixtureRun(context).also { current = it }
                 File(root, "pid").writeText(Process.myPid().toString())
                 report("opening database")
-                val db = LibraryDatabase.open(File(root, "library.db").path).also { database = it }
-                val gateway = fixtureGateway(context, db, sessions)
+                val db = run.open(root)
+                val gateway = fixtureGateway(context, db, run.sessions)
                 report("opening store")
-                val files = OfflineStore.open(File(root, "offline").toPath(), db).also { store = it }
+                val files = OfflineStore.open(File(root, "offline").toPath(), db).also { run.store = it }
                 report("starting queue")
                 DownloadQueue(db, gateway, ChapterDownloader(gateway, files, db), files, execution.mayRun, loopback).also {
-                    running = it.start(scope)
+                    run.running = it.start(run.scope)
                 }
             } catch (failure: Throwable) {
                 report(failure.javaClass.simpleName)
                 throw failure
             }
         },
-        database = { checkNotNull(database) },
+        database = { checkNotNull(current?.database) },
         release = {
+            val run = current
+            current = null
             try {
-                running?.cancelAndJoin()
-                val status = database?.read { it.downloads.requests().firstOrNull()?.status?.state }
-                if (running != null) report(status?.name ?: "empty")
-                sessions.end { true }
-                scope.cancel()
-                store?.close()
-                database?.close()
+                try {
+                    run?.running?.cancelAndJoin()
+                    val status = run?.database?.read { it.downloads.requests().firstOrNull()?.status?.state }
+                    if (run?.running != null) report(status?.name ?: "empty")
+                } finally {
+                    run?.close()
+                }
             } catch (failure: Throwable) {
                 report(failure.javaClass.simpleName)
             } finally {
