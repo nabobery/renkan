@@ -257,8 +257,10 @@ class DownloadQueue(
         }
     }
 
-    suspend fun retry(id: DownloadRequestId): Boolean =
-        holding({ false }) { library.write { it.downloads.retry(id, DownloadState.Failed) } }
+    suspend fun retry(id: DownloadRequestId): Boolean = holding({ it.id == id }) {
+        val earlier = synchronized(lock) { unsaved?.takeIf { it.request == id } }
+        library.write { writer -> writer.downloads.retry(id, DownloadState.Failed).also { if (it) earlier?.dropped = true } }
+    }
 
     suspend fun moveTo(id: DownloadRequestId, expected: DownloadState, position: Int): Boolean =
         library.write { it.downloads.moveTo(id, expected, position) }.also { if (it) wake() }

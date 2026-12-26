@@ -16,8 +16,52 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.first
 
 class ManualDownloadsTest {
+    @Test
+    fun retryWaitsForAnEarlierAttemptToFinishRecording() = queueTest {
+        val (chapter) = chapters(source())
+        val (request) = enqueue(chapter)
+        respond = { _, _ -> StreamingFakeSources.short(QueueFixture.IMAGES[0]) }
+        val ending = CompletableDeferred<Unit>()
+        val record = CompletableDeferred<Unit>()
+        queue.beforeRecord = {
+            ending.complete(Unit)
+            record.await()
+        }
+        start()
+        ending.await()
+        visible.value = false
+        db.write { it.downloads.finish(request.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.RetriesExhausted)) }
+        val retry = scope.async(start = CoroutineStart.UNDISPATCHED) { queue.retry(request.id) }
+        record.complete(Unit)
+        assertTrue(retry.await())
+        queue.state.first { it.running == null }
+        assertEquals(DownloadStatus.Queued() to 0, request(chapter)?.let { it.status to it.attempts })
+    }
+
+    @Test
+    fun retryDiscardsAnEarlierOutcomeThatCouldNotBeStored() = queueTest {
+        val (chapter) = chapters(source())
+        val (request) = enqueue(chapter)
+        respond = { _, _ -> StreamingFakeSources.short(QueueFixture.IMAGES[0]) }
+        whenFree("CREATE TRIGGER refuse_retry BEFORE UPDATE OF attempts ON download_request BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        start()
+        queue.state.first { it.stopped == DownloadQueueStop.StatusNotSaved && it.running == null }
+        whenFree("DROP TRIGGER refuse_retry")
+        db.write { it.downloads.finish(request.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.RetriesExhausted)) }
+        val body = stalled(0)
+        respond = { _, _ -> body.image(QueueFixture.IMAGES[0].size.toLong()) }
+        assertTrue(queue.retry(request.id))
+        body.stalled.await()
+        assertEquals(DownloadStatus.Queued() to 0, request(chapter)?.let { it.status to it.attempts })
+        assertTrue(queueWaits.isEmpty())
+    }
+
     @Test
     fun nextUnreadSkipsCompleteCopiesAndExistingRequestsWithoutSpendingTheirPlaces() = queueTest {
         val source = source()
