@@ -746,6 +746,41 @@ class OfflineReadingTest {
     }
 
     @Test
+    fun useNewPagesOfAChapterUnlistedWhileItsSourceListsThePagesStoresNoNewPages() = offlineTest {
+        val (edition, chapters) = chapters()
+        val chapter = chapters.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        val before = db().read { it.manifestRevisions(chapter).last().id }
+        val old = assertNotNull(copy(chapter))
+        val enqueued = db().write { it.downloads.enqueue(listOf(chapter), DownloadOrigin.Person, Instant.fromEpochSeconds(1)).single() }
+        db().write { it.downloads.finish(enqueued.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.PagesChanged)) }
+        colours = colours + ("/1" to listOf(6, 7))
+        val listing = CompletableDeferred<Unit>()
+        val unlisted = CompletableDeferred<Unit>()
+        val listPages = server.pages
+        server.pages = { listed ->
+            listing.complete(Unit)
+            unlisted.await()
+            listPages(listed)
+        }
+
+        val using = scope.async { downloads.useNewPages(chapter) }
+        try {
+            listing.await()
+            unlistFirst(edition)
+        } finally {
+            unlisted.complete(Unit)
+        }
+
+        assertEquals(NewDownloadPages.NotListed, using.await())
+        // Its complete download of the pages it had stays current, so the chapter still opens from it.
+        assertEquals(before, db().read { it.manifestRevisions(chapter).last().id }, "New pages were stored for a chapter its source no longer lists.")
+        assertEquals(old, copy(chapter))
+        assertEquals(before, request(chapter)!!.revisionId)
+        assertEquals(DownloadStatus.Failed(DownloadFailure.PagesChanged), request(chapter)!!.status)
+    }
+
+    @Test
     fun closedPagesHoldTheDownloadUntilAReadOfItsFileStillRunningEnds() = offlineTest {
         val (_, chapters) = chapters()
         val chapter = chapters.first()

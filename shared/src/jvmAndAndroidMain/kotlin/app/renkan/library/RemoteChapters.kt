@@ -12,8 +12,8 @@ interface RemoteChapters {
      * many there are, and records that, only when the library does not know yet or when the person
      * chose to replace revision [replacing], so a chapter that was opened before opens offline.
      *
-     * Each of [requires] is checked when the pages are opened, and again once the source is held, before each request.
-     * [ChapterRequirement.InLibrary] is checked once more in the write that stores the pages the source lists.
+     * Each of [requires] is checked when the pages are opened, again once the source is held, before each request, and
+     * once more in the write that stores the pages the source lists.
      *
      * @throws java.io.IOException when the source does not answer.
      * @throws app.renkan.source.ChapterNotListedException when [ChapterRequirement.Listed] no longer holds.

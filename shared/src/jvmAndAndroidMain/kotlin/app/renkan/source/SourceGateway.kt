@@ -305,8 +305,9 @@ class SourceGateway(
                 val answer = ask(source, priority, isEmpty = { it.isEmpty() }, account = account.takeIf { pinned }, admit = { requireChapter(chapterId, requires) }) { it.pages(chapter) }
                 if (answer.value.isEmpty()) throw SourceFailure(SourceProblem.Failed, "It lists no pages for this chapter.")
                 val revision = storeFrom(source, account) { writer ->
-                    // A title that left the library while the source listed its pages gets none of them.
-                    if (ChapterRequirement.InLibrary in requires && !writer.titleInLibrary(chapterId)) throw TitleNotInLibraryException()
+                    // What the person asked for gets no pages once its requirements stopped holding while the source listed them.
+                    // A download keeps the store's own rules, which its pinned permission and account already guard.
+                    if (!pinned) requireChapter(writer, chapterId, requires)
                     storeListedPages(writer, answer, chapterId, known, replacing)
                 }
                 OpenedChapter(chapterId, revision.id, revision.pages.size, source, account, chapter, priority, pinned, requires, answer)
