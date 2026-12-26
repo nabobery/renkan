@@ -2,7 +2,8 @@ package app.renkan.library
 
 import android.app.NotificationManager
 import android.content.Context
-import app.renkan.library.refresh.AndroidRefreshNotices
+import app.renkan.library.AndroidNotificationChannels.DOWNLOADS
+import app.renkan.library.AndroidNotificationChannels.LIBRARY_REFRESH
 
 fun androidNotificationStatus(context: Context): NotificationStatus {
     val manager = context.getSystemService(NotificationManager::class.java)
@@ -10,8 +11,13 @@ fun androidNotificationStatus(context: Context): NotificationStatus {
 }
 
 internal fun notificationStatus(enabled: Boolean, importance: (String) -> Int?): NotificationStatus {
-    if (!enabled || importance("downloads") == NotificationManager.IMPORTANCE_NONE ||
-        importance(AndroidRefreshNotices.CHANNEL) == NotificationManager.IMPORTANCE_NONE
-    ) return NotificationStatus.Off
-    return NotificationStatus.On
+    if (!enabled) return NotificationStatus.Off
+    val downloadsOff = importance(DOWNLOADS) == NotificationManager.IMPORTANCE_NONE
+    val refreshOff = importance(LIBRARY_REFRESH) == NotificationManager.IMPORTANCE_NONE
+    return when {
+        downloadsOff && refreshOff -> NotificationStatus.Off
+        downloadsOff -> NotificationStatus.DownloadsOff
+        refreshOff -> NotificationStatus.RefreshOff
+        else -> NotificationStatus.On
+    }
 }

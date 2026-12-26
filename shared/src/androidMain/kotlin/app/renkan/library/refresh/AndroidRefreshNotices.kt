@@ -8,6 +8,7 @@ import android.app.PendingIntent
 import android.content.Context
 import android.content.pm.PackageManager
 import android.os.Build
+import app.renkan.library.AndroidNotificationChannels.LIBRARY_REFRESH
 
 /**
  * Posts refresh notices in one channel of their own, under one notification ID, so each replaces the one before. The
@@ -18,7 +19,7 @@ class AndroidRefreshNotices(private val context: Context, private val icon: Int)
     private val manager = context.getSystemService(NotificationManager::class.java)
 
     init {
-        manager.createNotificationChannel(NotificationChannel(CHANNEL, "Library refresh", NotificationManager.IMPORTANCE_LOW).apply {
+        manager.createNotificationChannel(NotificationChannel(LIBRARY_REFRESH, "Library refresh", NotificationManager.IMPORTANCE_LOW).apply {
             description = "New chapters and titles that could not be refreshed"
         })
     }
@@ -28,7 +29,7 @@ class AndroidRefreshNotices(private val context: Context, private val icon: Int)
         val opening = context.packageManager.getLaunchIntentForPackage(context.packageName)?.let { intent ->
             PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         }
-        val notification = Notification.Builder(context, CHANNEL)
+        val notification = Notification.Builder(context, LIBRARY_REFRESH)
             .setSmallIcon(icon)
             .setContentTitle(notice.title)
             .setContentText(notice.text)
@@ -50,11 +51,10 @@ class AndroidRefreshNotices(private val context: Context, private val icon: Int)
         ) {
             return false
         }
-        return manager.areNotificationsEnabled() && manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
+        return manager.areNotificationsEnabled() && manager.getNotificationChannel(LIBRARY_REFRESH)?.importance != NotificationManager.IMPORTANCE_NONE
     }
 
-    internal companion object {
-        const val CHANNEL = "library_refresh"
-        private const val NOTIFICATION_ID = 1_035
+    private companion object {
+        const val NOTIFICATION_ID = 1_035
     }
 }

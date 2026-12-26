@@ -2,6 +2,8 @@ package app.renkan.library
 
 import android.app.NotificationManager.IMPORTANCE_LOW
 import android.app.NotificationManager.IMPORTANCE_NONE
+import app.renkan.library.AndroidNotificationChannels.DOWNLOADS
+import app.renkan.library.AndroidNotificationChannels.LIBRARY_REFRESH
 import kotlin.test.Test
 import kotlin.test.assertEquals
 
@@ -16,16 +18,20 @@ class NotificationStatusTest {
     fun channelsThatDoNotExistYetAreNotBlocked() {
         assertEquals(NotificationStatus.On, notificationStatus(enabled = true) { null })
         assertEquals(NotificationStatus.On, notificationStatus(enabled = true) { IMPORTANCE_LOW })
-        for (channel in listOf("downloads", "library_refresh")) {
+        for (channel in listOf(DOWNLOADS, LIBRARY_REFRESH)) {
             assertEquals(NotificationStatus.On, notificationStatus(enabled = true) { if (it == channel) IMPORTANCE_LOW else null })
         }
     }
 
     @Test
-    fun turningOffEitherChannelHidesNotices() {
-        for (channel in listOf("downloads", "library_refresh")) {
-            val status = notificationStatus(enabled = true) { if (it == channel) IMPORTANCE_NONE else IMPORTANCE_LOW }
-            assertEquals(NotificationStatus.Off, status, channel)
-        }
+    fun eachChannelCanBeMutedIndependently() {
+        assertEquals(NotificationStatus.DownloadsOff, notificationStatus(true) { if (it == DOWNLOADS) IMPORTANCE_NONE else null })
+        assertEquals(NotificationStatus.RefreshOff, notificationStatus(true) { if (it == LIBRARY_REFRESH) IMPORTANCE_NONE else IMPORTANCE_LOW })
+        assertEquals(NotificationStatus.Off, notificationStatus(true) { IMPORTANCE_NONE })
+    }
+
+    @Test
+    fun anUnrelatedBlockedChannelDoesNotAffectEitherNotice() {
+        assertEquals(NotificationStatus.On, notificationStatus(true) { if (it == "other") IMPORTANCE_NONE else IMPORTANCE_LOW })
     }
 }

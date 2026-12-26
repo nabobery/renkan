@@ -11,6 +11,8 @@ import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -108,7 +110,6 @@ fun DownloadQueueScreen(
     notificationStatus: NotificationStatus = NotificationStatus.NotApplicable,
     onOpenNotificationSettings: () -> Unit = {},
 ) {
-    val notificationsOff = notificationStatus == NotificationStatus.Off
     Scaffold(
         modifier = modifier,
         topBar = {
@@ -147,28 +148,32 @@ fun DownloadQueueScreen(
                     )
                 }
                 if (message != null) DownloadMessage(message, dismissMessage)
-                if (notificationsOff && state.rows.isEmpty()) NotificationsOffRow(onOpenNotificationSettings)
             }
         },
         contentWindowInsets = WindowInsets.safeDrawing,
     ) { innerPadding ->
-        if (state.rows.isEmpty()) {
-            Box(Modifier.fillMaxSize().padding(innerPadding).padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
+        val list = rememberLazyListState()
+        val positions = remember(state) { state.rows.mapIndexed { index, row -> row.key to index }.toMap() }
+        LazyColumn(
+            Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding),
+            state = list,
+            verticalArrangement = if (state.rows.isEmpty()) Arrangement.Center else Arrangement.Top,
+        ) {
+            if (state.rows.isEmpty()) item(key = "empty") {
+                if (notificationStatus.downloadsOff) NotificationsOffRow(onOpenNotificationSettings)
                 Text(
                     if (state.loading) "Loading downloads…" else NO_DOWNLOADS,
+                    modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                     style = MaterialTheme.typography.bodyMedium,
                     textAlign = TextAlign.Center,
                 )
             }
-            return@Scaffold
-        }
-        val list = rememberLazyListState()
-        val positions = remember(state) { state.rows.mapIndexed { index, row -> row.key to index }.toMap() }
-        LazyColumn(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding), state = list) {
-            if (notificationsOff) item(key = "notifications") { NotificationsOffRow(onOpenNotificationSettings) }
-            state.sections.forEach { section ->
-                item(key = section.key) { SectionHeader(section) }
+            state.sections.forEachIndexed { sectionIndex, section ->
+                item(key = section.key) {
+                    if (sectionIndex == 0 && notificationStatus.downloadsOff) NotificationsOffRow(onOpenNotificationSettings)
+                    SectionHeader(section)
+                }
                 itemsIndexed(section.rows, key = { _, row -> row.key }) { index, row ->
                     QueueItem(row, index, section, list, positions, onCancel, onRetry, onPause, onMove)
                 }
@@ -177,13 +182,18 @@ fun DownloadQueueScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun NotificationsOffRow(onOpenSettings: () -> Unit) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
-        Column(Modifier.weight(1f)) {
-            Text("Notifications are off", style = MaterialTheme.typography.titleSmall)
+    FlowRow(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}) {
+            Text("Download notifications are off", style = MaterialTheme.typography.titleSmall)
             Text(
-                "You may miss download progress and refresh notices.",
+                "Download progress won't show outside the app.",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )

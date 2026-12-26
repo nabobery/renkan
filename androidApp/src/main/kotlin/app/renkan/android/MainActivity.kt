@@ -2,7 +2,6 @@ package app.renkan.android
 
 import android.content.Intent
 import android.os.Bundle
-import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -40,9 +39,7 @@ class MainActivity : ComponentActivity() {
                 library = application.library,
                 downloads = application.downloads.controller.collectAsState().value,
                 notificationStatus = notificationStatus,
-                onOpenNotificationSettings = {
-                    startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
-                },
+                onOpenNotificationSettings = { openNotificationSettings() },
                 repositories = application.repositories,
                 extensions = application.extensions,
                 sources = application.sources,
@@ -57,10 +54,20 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         (application as RenkanApplication).activityShown(true)
+        refreshNotificationStatus()
     }
 
     override fun onResume() {
         super.onResume()
+        refreshNotificationStatus()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) refreshNotificationStatus()
+    }
+
+    private fun refreshNotificationStatus() {
         notificationStatus.value = androidNotificationStatus(this)
     }
 
