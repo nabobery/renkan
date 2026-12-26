@@ -127,8 +127,14 @@ internal fun BackupScreen(
     var focusedComparison by rememberSaveable { mutableStateOf<Long?>(null) }
     val listState = rememberLazyListState()
     val previewResult = (state as? BackupState.Shown)?.result
+    var readyForFocus by remember(previewResult) { mutableStateOf(false) }
     LaunchedEffect(previewResult, listState) {
-        if (previewResult == null) focusedResult = null else if (focusedResult != previewResult) listState.scrollToItem(0)
+        if (previewResult == null) {
+            focusedResult = null
+        } else if (focusedResult != previewResult) {
+            listState.scrollToItem(0)
+            readyForFocus = true
+        }
     }
     LaunchedEffect(comparison, listState) {
         if (comparison == null) focusedComparison = null
@@ -144,12 +150,9 @@ internal fun BackupScreen(
     ) { innerPadding ->
         BoxWithConstraints(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding)) {
             val statusHeight = maxHeight / 3
-            val checkingLast = result == RestoreStatus.Loading && state == BackupState.Idle()
-            val notice = when {
-                result == RestoreStatus.Finishing -> "Finishing import…"
-                checkingLast -> "Checking the last import…"
-                else -> merge?.status() ?: state.status()
-            }
+            val showOutcome = state == BackupState.Idle() || result == RestoreStatus.Finishing
+            val receiptNotice = if (showOutcome) result?.notice() else null
+            val notice = receiptNotice ?: merge?.status() ?: state.status()
             Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
                 // Outside the list and always there, so each change of it is announced however far the list is scrolled.
                 Row(
@@ -158,11 +161,11 @@ internal fun BackupScreen(
                         .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (state is BackupState.Working || checkingLast || result == RestoreStatus.Finishing || merge?.isBusy == true) {
+                    if (state is BackupState.Working || (showOutcome && result == RestoreStatus.Loading) || result == RestoreStatus.Finishing || merge?.isBusy == true) {
                         CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.size(12.dp))
                     }
-                    NoticeLine(notice, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    NoticeLine(notice, isHeading = showOutcome && result is RestoreStatus.Imported)
                 }
                 LazyColumn(
                     Modifier.weight(1f).fillMaxWidth(),
@@ -179,11 +182,11 @@ internal fun BackupScreen(
                                 ) {
                                     val version = listing.listingVersion
                                     BackupSection {
-                                        NoticeLine("The library display is out of date. Refreshing only reads the library.")
+                                        Line("The library display is out of date. Refreshing only reads the library.")
                                         TextButton(onClick = { visit.refresh(version) }) { Text("Refresh library") }
                                     }
                                 }
-                                if (!checkingLast) Receipt(result, last, visit)
+                                Receipt(result, last, visit, showOutcome)
                                 if (result == RestoreStatus.Finishing || result == RestoreStatus.Unknown) return@Column
                             } else {
                                 Explanation("Renkan reads the file you choose and shows what it holds. It imports nothing, and neither the file nor your library changes.")
@@ -191,7 +194,13 @@ internal fun BackupScreen(
                             key(frame) { Choices(state, actions, choose = { if (!isLeaving()) actions.choose() }) }
                             if (state is BackupState.Shown) {
                                 if (frame != null && actions is RestoreActions) key(frame) { Review(frame, actions, state.preview) }
-                                ResultHeading("What the file holds", needsFocus = { focusedResult != state.result }, onFocused = { focusedResult = state.result })
+                                key(state.result) {
+                                    ResultHeading(
+                                        "What the file holds",
+                                        needsFocus = { readyForFocus && focusedResult != state.result },
+                                        onFocused = { focusedResult = state.result },
+                                    )
+                                }
                             }
                         }
                     }
@@ -223,8 +232,15 @@ internal fun BackupSection(title: String? = null, content: @Composable () -> Uni
 }
 
 @Composable
-internal fun NoticeLine(text: String, modifier: Modifier = Modifier) {
-    Text(text, modifier.repositoryContent(), style = MaterialTheme.typography.bodyMedium)
+private fun NoticeLine(text: String, isHeading: Boolean = false) {
+    Text(
+        text,
+        Modifier.repositoryContent().semantics {
+            liveRegion = LiveRegionMode.Polite
+            if (isHeading) heading()
+        },
+        style = MaterialTheme.typography.bodyMedium,
+    )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -253,7 +269,7 @@ private fun Choices(state: BackupState, backups: BackupPreviews, choose: () -> U
 private fun Review(frame: RestoreFrame, actions: RestoreActions, preview: BackupPreview) {
     when {
         frame.step == RestoreStep.Preparing -> TextButton(onClick = actions::close) { Text("Cancel preparation") }
-        frame.step == RestoreStep.Checking -> NoticeLine("Checking your selection…")
+        frame.step == RestoreStep.Checking -> Line("Checking your selection…")
         frame.step == RestoreStep.Confirm -> BackupSection("First import") {
             Line("Selected groups · ${preview.selection.groups.joinToString { it.label() }}")
             Line("Only the selected records shown below will be kept. Pages are not included. Titles stay disconnected and saved searches stay inactive.")
@@ -261,46 +277,58 @@ private fun Review(frame: RestoreFrame, actions: RestoreActions, preview: Backup
             Button(onClick = actions::confirm, modifier = Modifier.fillMaxWidth()) { Text("Confirm import") }
         }
         !preview.evidence.isSizeKnown && preview.evidence.encoding != BackupEncoding.VerifiedGzip ->
-            NoticeLine("The file may be incomplete. Choose a fresh gzip backup to import.")
+            Line("The file may be incomplete. Choose a fresh gzip backup to import.")
         frame.canReview -> Button(onClick = actions::review, modifier = Modifier.repositoryContent()) { Text("Review import") }
-        frame.step == RestoreStep.Refused -> NoticeLine("Import needs a fresh library. Check the library and try again.")
+        frame.step == RestoreStep.Refused -> Line("Import needs a fresh library. Check the library and try again.")
     }
 }
 
 private fun String.words() = replace(Regex("([a-z])([A-Z])"), "$1 $2").lowercase()
 
+private fun RestoreStatus.notice(): String? = when (this) {
+    RestoreStatus.Empty -> null
+    RestoreStatus.Loading -> "Checking the last import…"
+    RestoreStatus.Finishing -> "Finishing import…"
+    RestoreStatus.NotApplied -> "The import was not applied."
+    is RestoreStatus.NotMerged -> "Nothing was imported."
+    RestoreStatus.Conflict -> "The recorded import does not match."
+    RestoreStatus.Unavailable -> "The library could not be opened."
+    RestoreStatus.Unknown -> "The import result could not be read, so no new import can start."
+    is RestoreStatus.Imported -> "Last import · $at"
+}
+
 /** The [result] of the last import that was started, and apart from it the [last] one that the library has a receipt of. */
 @Composable
-private fun Receipt(result: RestoreStatus, last: RestoreStatus.Imported?, visit: RestoreVisit) {
+private fun Receipt(result: RestoreStatus, last: RestoreStatus.Imported?, visit: RestoreVisit, showOutcome: Boolean) {
     when (result) {
         RestoreStatus.Empty, RestoreStatus.Finishing -> Unit
-        RestoreStatus.Loading -> NoticeLine("Checking the last import…")
-        RestoreStatus.NotApplied -> NoticeLine("The import was not applied. Choose the file again to start over.")
+        RestoreStatus.Loading -> if (!showOutcome) Line("Checking the last import…")
+        RestoreStatus.NotApplied -> Line("The import was not applied. Choose the file again to start over.")
         is RestoreStatus.NotMerged -> {
-            NoticeLine(
+            Line(
                 when (result.reason) {
                     MergeRefusal.Stale -> "Your library changed after the review, so nothing was imported. Compare the file again."
                     MergeRefusal.TooLarge -> "Your library is now too large to compare with the file on this device, so nothing was imported."
                 },
             )
         }
-        RestoreStatus.Conflict -> NoticeLine("The recorded import does not match. No further import will run.")
-        RestoreStatus.Unavailable -> NoticeLine("The library could not be opened. Reopen it to check the last import.")
+        RestoreStatus.Conflict -> Line("The recorded import does not match. No further import will run.")
+        RestoreStatus.Unavailable -> Line("The library could not be opened. Reopen it to check the last import.")
         RestoreStatus.Unknown -> BackupSection {
-            NoticeLine("The import result could not be read. Checking again only reads the result.")
+            Line("The import result could not be read. Checking again only reads the result.")
             Button(onClick = visit::checkAgain, modifier = Modifier.fillMaxWidth()) { Text("Check again") }
             Line("Until it can be read, Renkan can't tell whether the import was applied, and no new import can start. If this keeps failing, close Renkan completely and open it again, then check here.")
         }
-        is RestoreStatus.Imported -> Imported(result, "Last import")
+        is RestoreStatus.Imported -> Imported(result, if (showOutcome) null else result.notice())
     }
     val earlier = last?.takeIf { it !== result && result != RestoreStatus.Finishing && result != RestoreStatus.Loading } ?: return
     if (result == RestoreStatus.Unknown) Line("This doesn't tell whether the import that was just confirmed was applied.")
-    Imported(earlier, "Earlier import")
+    Imported(earlier, "Earlier import · ${earlier.at}")
 }
 
 @Composable
-private fun Imported(result: RestoreStatus.Imported, title: String) {
-    BackupSection("$title · ${result.at}") {
+private fun Imported(result: RestoreStatus.Imported, title: String?) {
+    BackupSection(title) {
         Line("Selected groups · ${result.groups.joinToString { it.name.words() }}")
         if (result.discrepancy) Line("Recorded totals differ from the preview. These are the recorded totals.")
         if (result.isMerge) result.mergeLines().forEach { Line(it) }

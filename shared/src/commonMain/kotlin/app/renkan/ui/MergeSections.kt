@@ -114,10 +114,10 @@ private fun LazyListScope.questions(frame: MergeFrame, actions: MergeActions) {
         BackupSection("Where the file belongs") {
             Explanation("Your library has content already. Renkan compares the file with it and shows what would change. Nothing is imported until you confirm it.")
             if (collections == null) {
-                NoticeLine("Your imported collections can't be listed.")
+                Line("Your imported collections can't be listed.")
                 key(actions) { TextButton(onClick = actions::lookFurther) { Text("Try again") } }
             } else if (collections.isTooMany) {
-                NoticeLine("You have more collections than Renkan can list, so only a new one can be chosen.")
+                Line("You have more collections than Renkan can list, so only a new one can be chosen.")
             }
         }
     }
@@ -238,7 +238,7 @@ private fun LazyListScope.decision(frame: MergeFrame, preview: MergePreview, act
     item(key = "merge decision") {
         key(actions) {
             when {
-                !frame.isComplete -> NoticeLine("The file may be incomplete. Choose a fresh gzip backup to import.")
+                !frame.isComplete -> Line("The file may be incomplete. Choose a fresh gzip backup to import.")
                 frame.step == MergeStep.Checking -> TextButton(onClick = actions::withdraw) { Text("Go back") }
                 frame.step == MergeStep.Confirm -> BackupSection {
                     Line("Only what is chosen above changes, and what is hidden here only as you agreed.")
@@ -260,7 +260,7 @@ private fun LazyListScope.result(preview: MergePreview) {
         BackupSection("What would happen") {
             Line(preview.result.explanation())
             if (preview.overlaps) {
-                NoticeLine("Right now your library shows at least one of these titles already. A new collection makes its own copies, so a title can then be there twice.")
+                Line("Right now your library shows at least one of these titles already. A new collection makes its own copies, so a title can then be there twice.")
             }
             for ((record, outcomes) in preview.counts.entries.sortedBy { it.key }) {
                 Line("${record.label()} · " + outcomes.entries.sortedBy { it.key }.joinToString { (outcome, count) -> "$count ${outcome.explanation()}" })
@@ -367,7 +367,7 @@ private fun CategoryAnswer(
         when {
             !question.isChecked -> {}
             choice is CategoryChoice.Rename && !question.isUnanswered -> Line("It would be called “${choice.name.trim()}”.")
-            choice is CategoryChoice.Rename -> NoticeLine("This name can't be used. Choose another one.")
+            choice is CategoryChoice.Rename -> Line("This name can't be used. Choose another one.")
             question.isUnanswered -> Line("Not settled. Until then the category and its assignments are left out.")
         }
     }
