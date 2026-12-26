@@ -53,6 +53,7 @@ import app.renkan.source.explanation
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.update
 
 @OptIn(ExperimentalTestApi::class)
@@ -246,9 +247,35 @@ class WebsiteSourcesTest {
     }
 
     @Test
+    fun approvingSitesLeavesThePendingCoverWithTheSourceAndTheListingWaitingForRetry() {
+        val cover = CompletableDeferred<Boolean>()
+        val listing = Browsing(source.id, titles = listOf(seed.copy(cover = "/cover")), problem = SourceProblem.OriginNotApproved, connection = source.connection)
+        test(
+            with(WebsiteAccess(listOf(home), asked = listOf(mirror, images)), listing),
+            prepare = { coverAvailable = { _, _ -> cover.await() } },
+        ) { sources ->
+            waitForIdle()
+            assertEquals(listOf("/cover"), sources.covers)
+            button("Sites…").performClick()
+            button("Allow https://mirror.example").performClick()
+            sources.state.value = with(WebsiteAccess(listOf(home, mirror), asked = listOf(images)), listing)
+            button("Allow https://images.example").performClick()
+            button("Done").performClick()
+            sources.state.value = with(WebsiteAccess(listOf(home, mirror, images)), listing)
+            button("Sites…").assertDoesNotExist()
+            cover.complete(true)
+            waitForIdle()
+            assertEquals(listOf("/cover"), sources.covers)
+            assertEquals(listOf("allow s https://mirror.example", "allow s https://images.example"), sources.calls)
+            button("Try again").performClick()
+            assertEquals("retry", sources.calls.last())
+        }
+    }
+
+    @Test
     fun missingCoverIsAskedForOnceHoweverTheSitesChange() = test(
         with(WebsiteAccess(listOf(home), asked = listOf(images)), Browsing(source.id, titles = listOf(seed.copy(cover = "https://images.example/表紙 1.webp")))),
-        prepare = { hasCovers = false },
+        prepare = { coverAvailable = { _, _ -> false } },
     ) { sources ->
         waitForIdle()
         assertEquals(1, sources.covers.size)
