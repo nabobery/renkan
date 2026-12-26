@@ -1,5 +1,6 @@
 package app.renkan.library.offline
 
+import app.renkan.library.ChapterDownload
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
@@ -12,6 +13,11 @@ import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.OfflineCopy
 import app.renkan.library.storage.OfflineCopyState
 import app.renkan.library.storage.OfflineCopyStaleException
+import app.renkan.library.storage.PageAnchor
+import app.renkan.library.storage.ReadingDirection
+import app.renkan.library.storage.ReadingMode
+import app.renkan.library.storage.ReadingPosition
+import app.renkan.library.storage.ReadingPositionUpdate
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
@@ -307,6 +313,48 @@ class RetentionTest {
         }
         withLibrary(path) { reopened ->
             assertEquals(listOf(last.id), reopened.read { it.offline.inventory().map { row -> row.download.id } })
+        }
+    }
+
+    @Test
+    fun automaticReleaseAfterMarkReadUpdatesTheLibraryAndHistory() = queueTest {
+        val (first, next) = chapters(source())
+        download(first)
+        download(next)
+        db.write {
+            val revision = it.manifestRevisions(first).single()
+            val anchor = PageAnchor(revision.pages.last().id, 0.5)
+            val position = ReadingPosition(anchor, ReadingMode.Continuous, ReadingDirection.TopToBottom)
+            it.saveReadingPosition(ReadingPositionUpdate(first, 0, revision.id, position, completed = true, readAt = now))
+            it.settings[DeviceSetting.DownloadRetention] = Retention.LastPerTitle(1)
+        }
+        val startup = CompletableDeferred<Unit>()
+        val proceed = CompletableDeferred<Unit>()
+        val library = controller(offlineStore = {
+            if (!startup.complete(Unit)) proceed.await()
+            store
+        })
+        try {
+            val shown = library.state.first { it.loaded }
+            withTimeout(5.seconds) {
+                while (db.read { it.offline.inventory().first().eligibleSince } == null) yield()
+            }
+            library.markRead(shown.editions.single().chapters.single { it.id == next })
+            val marked = library.state.first { state -> state.editions.single().chapters.single { it.id == next }.read }
+            assertEquals(ChapterDownload.Complete, marked.editions.single().chapters.single { it.id == first }.download)
+            assertTrue(marked.history.single { it.chapterId == first }.downloaded)
+
+            proceed.complete(Unit)
+            withTimeout(5.seconds) { store.changes.first { it > 0 } }
+            val updated = withTimeoutOrNull(5.seconds) {
+                library.state.first { state -> state.editions.single().chapters.single { it.id == first }.download == null }
+            }
+            assertNotNull(updated, "The released chapter is still shown as downloaded.")
+            assertFalse(updated.history.single { it.chapterId == first }.downloaded)
+            assertEquals(ChapterDownload.Complete, updated.editions.single().chapters.single { it.id == next }.download)
+        } finally {
+            proceed.complete(Unit)
+            library.close()
         }
     }
 

@@ -285,7 +285,7 @@ class LibraryController internal constructor(
     private val closingChapters = mutableMapOf<ChapterId, Int>()
 
     private val retention = offlineStore?.let { store ->
-        DownloadStorageController(store, scope, ::openDatabase) {
+        DownloadStorageController(store, scope, ::openDatabase, onReleased = { publishListing() }) {
             synchronized(sessions) {
                 buildSet {
                     addAll(closingChapters.keys)

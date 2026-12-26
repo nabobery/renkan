@@ -21,6 +21,7 @@ internal class DownloadStorageController(
     private val offlineStore: suspend () -> OfflineStore?,
     scope: CoroutineScope,
     private val database: suspend () -> LibraryDatabase,
+    private val onReleased: suspend () -> Unit = {},
     private val open: () -> Set<ChapterId>,
 ) : DownloadStorage {
     private val passes = Channel<Unit>(Channel.CONFLATED).apply { trySend(Unit) }
@@ -30,7 +31,7 @@ internal class DownloadStorageController(
         try {
             for (signal in passes) {
                 try {
-                    use { run() }
+                    use { run(onReleased = onReleased) }
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {

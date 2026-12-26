@@ -56,36 +56,44 @@ internal class RetentionPass(
 
     private class PreviewChanged : Exception()
 
-    suspend fun run(confirmed: RetentionPreview? = null): Boolean = try {
-        store.releaseSelected { leases ->
-            db.write { writer ->
-                val rule = confirmed?.rule ?: writer.settings[DeviceSetting.DownloadRetention]
-                val rows = writer.offline.inventory()
-                val now = clock()
-                val plan = rows.plan(rule, leases, now)
-                if (confirmed != null && confirmed != plan) throw PreviewChanged()
-                if (confirmed != null) writer.settings[DeviceSetting.DownloadRetention] = rule
-                for (row in rows) {
-                    val copy = row.download
-                    if (!copy.removed && copy.current && copy.state == OfflineCopyState.Complete &&
-                        row.read && !row.rereading && row.eligibleSince == null
-                    ) {
-                        writer.offline.observeCompletion(copy.id, now)
-                    }
-                }
-                plan.copies.mapNotNull { copy ->
-                    if (copy.chapter in open()) {
-                        if (confirmed != null) throw PreviewChanged()
-                        return@mapNotNull null
-                    }
-                    check(writer.offline.markReleasing(copy.id))
-                    copy.id
-                }
+    suspend fun run(confirmed: RetentionPreview? = null, onReleased: suspend () -> Unit = {}): Boolean {
+        var marked = false
+        return try {
+            store.releaseSelected { leases ->
+                mark(confirmed, leases).also { marked = it.isNotEmpty() }
+            }
+            true
+        } catch (_: PreviewChanged) {
+            false
+        } finally {
+            // Marked copies are no longer readable even if deleting their files failed.
+            if (marked) onReleased()
+        }
+    }
+
+    private suspend fun mark(confirmed: RetentionPreview?, leases: Set<OfflineCopyId>) = db.write { writer ->
+        val rule = confirmed?.rule ?: writer.settings[DeviceSetting.DownloadRetention]
+        val rows = writer.offline.inventory()
+        val now = clock()
+        val plan = rows.plan(rule, leases, now)
+        if (confirmed != null && confirmed != plan) throw PreviewChanged()
+        if (confirmed != null) writer.settings[DeviceSetting.DownloadRetention] = rule
+        for (row in rows) {
+            val copy = row.download
+            if (!copy.removed && copy.current && copy.state == OfflineCopyState.Complete &&
+                row.read && !row.rereading && row.eligibleSince == null
+            ) {
+                writer.offline.observeCompletion(copy.id, now)
             }
         }
-        true
-    } catch (_: PreviewChanged) {
-        false
+        plan.copies.mapNotNull { copy ->
+            if (copy.chapter in open()) {
+                if (confirmed != null) throw PreviewChanged()
+                return@mapNotNull null
+            }
+            check(writer.offline.markReleasing(copy.id))
+            copy.id
+        }
     }
 
     private fun List<DownloadRecord>.plan(rule: Retention, leases: Set<OfflineCopyId>, now: Instant): RetentionPreview {
