@@ -9,6 +9,19 @@ import kotlin.test.assertEquals
 
 class NotificationStatusTest {
     @Test
+    fun deniedPermissionOverridesAnEnabledManagerFromAndroid13() {
+        val enabled = notificationsEnabled(permissionGranted = false, managerEnabled = { true })
+        assertEquals(NotificationStatus.Off, notificationStatus(enabled) { IMPORTANCE_LOW })
+    }
+
+    @Test
+    fun appSettingsStillApplyWhenPermissionIsGrantedOrNotRequired() {
+        for (enabled in listOf(true, false)) {
+            assertEquals(enabled, notificationsEnabled(permissionGranted = true, managerEnabled = { enabled }))
+        }
+    }
+
+    @Test
     fun turningOffAppNotificationsHidesNoticesEvenBeforeChannelsExist() {
         assertEquals(NotificationStatus.Off, notificationStatus(enabled = false) { null })
         assertEquals(NotificationStatus.Off, notificationStatus(enabled = false) { IMPORTANCE_LOW })

@@ -1,16 +1,15 @@
 package app.renkan.library.downloads
 
-import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.app.job.JobParameters
 import android.app.job.JobService
-import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
 import app.renkan.library.AndroidNotificationChannels.DOWNLOADS
+import app.renkan.library.notificationsEnabled
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -90,7 +89,7 @@ class DownloadJobService : JobService() {
         if (Build.VERSION.SDK_INT >= 34) {
             val policy = if (update.keep) JOB_END_NOTIFICATION_POLICY_DETACH else JOB_END_NOTIFICATION_POLICY_REMOVE
             setNotification(params, DownloadJobScheduler.JOB_ID, notification, policy)
-        } else if (Build.VERSION.SDK_INT < 33 || checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) == PackageManager.PERMISSION_GRANTED) {
+        } else if (notificationsEnabled(manager)) {
             manager.notify(DownloadJobScheduler.JOB_ID, notification)
         }
     }

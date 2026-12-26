@@ -1,14 +1,12 @@
 package app.renkan.library.refresh
 
-import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
-import android.content.pm.PackageManager
-import android.os.Build
 import app.renkan.library.AndroidNotificationChannels.LIBRARY_REFRESH
+import app.renkan.library.notificationsEnabled
 
 /**
  * Posts refresh notices in one channel of their own, under one notification ID, so each replaces the one before. The
@@ -45,14 +43,8 @@ class AndroidRefreshNotices(private val context: Context, private val icon: Int)
         }
     }
 
-    private fun mayPost(): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            return false
-        }
-        return manager.areNotificationsEnabled() && manager.getNotificationChannel(LIBRARY_REFRESH)?.importance != NotificationManager.IMPORTANCE_NONE
-    }
+    private fun mayPost(): Boolean = context.notificationsEnabled(manager) &&
+        manager.getNotificationChannel(LIBRARY_REFRESH)?.importance != NotificationManager.IMPORTANCE_NONE
 
     private companion object {
         const val NOTIFICATION_ID = 1_035
