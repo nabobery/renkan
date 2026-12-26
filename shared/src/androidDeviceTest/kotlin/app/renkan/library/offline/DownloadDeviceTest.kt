@@ -14,6 +14,8 @@ import app.renkan.catalog.CatalogSource
 import app.renkan.catalog.ContentWarning
 import app.renkan.catalog.SourceCatalog
 import app.renkan.catalog.SourceId
+import app.renkan.library.downloads.CurrentNetwork
+import app.renkan.library.downloads.NetworkKind
 import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.OfflineCopyState
@@ -129,7 +131,8 @@ class DownloadDeviceTest {
             val chapter = db.read { reader -> reader.remote.remoteChapters(edition).single { it.key == "/1" }.chapterId }
             val folder = File(root, "offline").toPath()
             OfflineStore.open(folder, db).use { store ->
-                val queue = DownloadQueue(db, gateway, ChapterDownloader(gateway, store, db), store, MutableStateFlow(true))
+                val loopback = object : CurrentNetwork { override val kind = MutableStateFlow(NetworkKind.Unmetered) }
+                val queue = DownloadQueue(db, gateway, ChapterDownloader(gateway, store, db), store, MutableStateFlow(true), loopback)
                 db.write { it.downloads.enqueue(listOf(chapter), DownloadOrigin.Person, NOW) }
                 val running = queue.start(scope)
                 try {
