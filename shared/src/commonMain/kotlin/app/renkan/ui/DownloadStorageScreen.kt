@@ -65,15 +65,19 @@ internal fun DownloadStorageScreen(storage: DownloadStorage, onBack: () -> Unit)
                 val plan = previewRule?.let { storage.preview(it) }
                 try {
                     action()
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
                 } catch (_: OfflineCopyStaleException) {
                     message = "Downloads changed. Check the list and try again."
+                } catch (_: Exception) {
+                    message = UPDATE_FAILED
                 }
                 usage = storage.usage()
                 preview = plan
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                message = "Couldn’t update downloads. Check storage and try again."
+                message = UPDATE_FAILED
             } finally {
                 busy = false
             }
@@ -167,6 +171,8 @@ internal fun DownloadStorageScreen(storage: DownloadStorage, onBack: () -> Unit)
         )
     }
 }
+
+private const val UPDATE_FAILED = "Couldn’t update downloads. Check storage and try again."
 
 private enum class RuleChoice(val label: String) { Off("Off"), After("After a delay"), Last("Keep last per title") }
 

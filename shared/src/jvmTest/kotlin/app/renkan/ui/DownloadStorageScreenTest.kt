@@ -19,6 +19,7 @@ import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.OfflineCopyId
 import app.renkan.library.storage.OfflineCopyStaleException
 import app.renkan.library.storage.OfflineCopyState
+import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
@@ -146,5 +147,22 @@ class DownloadStorageScreenTest {
         onNodeWithText("Deleting").performScrollTo()
         onNodeWithText("Keep").assertDoesNotExist()
         onNodeWithText("Delete").assertDoesNotExist()
+    }
+
+    @Test
+    fun aFileFailureAfterTheDeletionMarkShowsTheCommittedState() = runComposeUiTest {
+        val storage = object : Storage() {
+            override suspend fun delete(download: StoredDownload) {
+                copy = download.copy(state = OfflineCopyState.Releasing)
+                throw IOException("Could not remove the file")
+            }
+        }
+        setContent { RenkanTheme(darkTheme = false) { DownloadStorageScreen(storage) {} } }
+        onNodeWithText("Delete").performScrollTo().performClick()
+        onNodeWithText("Delete download").performClick()
+        onNodeWithText("Couldn’t update downloads. Check storage and try again.").assertExists()
+        onNodeWithText("Deleting").performScrollTo()
+        onNodeWithText("Delete").assertDoesNotExist()
+        onNodeWithText("Keep").assertDoesNotExist()
     }
 }
