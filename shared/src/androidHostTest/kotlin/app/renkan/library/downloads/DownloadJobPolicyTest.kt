@@ -11,6 +11,44 @@ import kotlinx.coroutines.runBlocking
 
 class DownloadJobPolicyTest {
     @Test
+    fun changingTheNetworkRuleReplacesPendingBackgroundWorkInBothDirections() {
+        for (sdk in listOf(26, 31, 34)) {
+            val execution = DownloadExecution()
+            execution.shown(true)
+            val pending = mutableMapOf(DownloadJobScheduler.CONTINUATION_ID to true)
+            val scheduler = DownloadJobScheduler(sdk, { pending.remove(it) }) { kind, id, strict ->
+                assertEquals(if (sdk >= 31) Transfer.Expedited else Transfer.Regular, kind)
+                pending[id] = strict
+                true
+            }
+            for (strict in listOf(false, true)) {
+                assertTrue(scheduler.backgroundStarted(execution, strict))
+                assertEquals(mapOf(DownloadJobScheduler.JOB_ID to strict), pending)
+            }
+        }
+    }
+
+    @Test
+    fun returningToThePersonJobsRuleRemovesTheObsoleteBackgroundJob() {
+        for (running in listOf(false, true)) {
+            val execution = DownloadExecution()
+            execution.shown(true)
+            val person = DownloadJobScheduler.PERSON_ID
+            if (running) execution.acquire(person, unmeteredOnly = true)
+            val pending = mutableMapOf(person to true)
+            val scheduler = DownloadJobScheduler(34, { pending.remove(it) }, pendingPersonRule = { pending[person] }) { _, id, strict ->
+                pending[id] = strict
+                true
+            }
+            assertTrue(scheduler.backgroundStarted(execution, unmeteredOnly = false))
+            assertEquals(mapOf(person to true, DownloadJobScheduler.JOB_ID to false), pending)
+            assertTrue(scheduler.backgroundStarted(execution, unmeteredOnly = true))
+            assertEquals(mapOf(person to true), pending)
+            if (running) assertEquals(1L, execution.requestEpoch(person))
+        }
+    }
+
+    @Test
     fun backgroundWorkKeepsAWaitingUserInitiatedJobEvenWhenTheNetworkRuleDiffers() {
         val execution = DownloadExecution()
         val submitted = mutableListOf<Int>()
