@@ -10,6 +10,8 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
@@ -22,6 +24,7 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.selection.selectable
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.material3.Button
@@ -36,6 +39,8 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -43,6 +48,8 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -61,10 +68,12 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
 import app.renkan.library.storage.SavedSearch
 import app.renkan.source.Browsing
+import app.renkan.source.FilterChoice
 import app.renkan.source.FilterStep
 import app.renkan.source.FilterValue
 import app.renkan.source.IncludeRule
 import app.renkan.source.SourceFilter
+import app.renkan.source.SourceProblem
 import app.renkan.source.SourceQuery
 import app.renkan.source.Sources
 import app.renkan.source.SourcesState
@@ -76,20 +85,20 @@ import app.renkan.source.with
 private val FilterStep.label: String get() = if (among == 1) name else "$name (${earlier + 1} of $among)"
 private val FilterStep.key: String get() = "$earlier/$among/${name.length}:$name"
 
-private class Option(val key: String, val value: FilterValue, val label: String)
+internal class FilterOption(val key: String, val value: FilterValue, val label: String)
 
-private class PlacedFilter(val path: List<FilterStep>, val filter: SourceFilter) {
+internal class PlacedFilter(val path: List<FilterStep>, val filter: SourceFilter) {
     val depth = path.size - 1
     val key: String get() = path.joinToString(separator = "", prefix = "filter:") { it.key }
     val name = path.last().label
     val initial by lazy { filter.value }
     val options by lazy {
         when (filter) {
-            is SourceFilter.Select -> filter.options.named().map { Option(it.key, FilterValue.Option(it), it.label) }
+            is SourceFilter.Select -> filter.options.named().map { FilterOption(it.key, FilterValue.Option(it), it.label) }
             is SourceFilter.Sort -> filter.options.named().flatMap {
                 listOf(
-                    Option("up:${it.key}", FilterValue.Sort(it, true), "${it.label}, ascending"),
-                    Option("down:${it.key}", FilterValue.Sort(it, false), "${it.label}, descending"),
+                    FilterOption("up:${it.key}", FilterValue.Sort(it, true), "${it.label}, ascending"),
+                    FilterOption("down:${it.key}", FilterValue.Sort(it, false), "${it.label}, descending"),
                 )
             }
             is SourceFilter.Include -> Rules
@@ -109,23 +118,35 @@ private fun List<SourceFilter>.placed(above: List<FilterStep> = emptyList()): Li
     listOf(PlacedFilter(path, filter)) + if (filter is SourceFilter.Group) filter.filters.placed(path) else emptyList()
 }
 
-private class FilterLine(val row: PlacedFilter, val option: Option? = null) {
+private class FilterLine(val row: PlacedFilter, val option: FilterOption? = null) {
     val key: String get() = if (option == null) row.key else "option:${row.key}:${option.key}"
 }
 
-internal class SearchSelection(browsing: Browsing, text: String) {
-    val saved: SavedSearch?
-    val canSave: Boolean
+internal class SearchSelection(
+    val saved: SavedSearch?,
+    val canSave: Boolean,
+    val missing: List<FilterChoice>,
+    val placed: Map<List<FilterStep>, PlacedFilter>,
+)
 
-    init {
+@Composable
+internal fun rememberSearchSelection(browsing: Browsing, text: String, filtering: Boolean): SearchSelection {
+    val offered = browsing.offers?.filters?.takeIf { filtering || browsing.filters.isNotEmpty() }
+    val placed = remember(offered) { offered.orEmpty().placed().associateBy { it.path } }
+    val missing = remember(offered, browsing.filters) {
+        if (offered == null) emptyList() else browsing.filters.filter { placed[it.path]?.accepts(it.value) != true }
+    }
+    return remember(placed, missing, browsing.query, browsing.filters, browsing.saved, browsing.problem, text) {
         val query = browsing.query as? SourceQuery.Search
         val filters = query?.filters?.toSet()
         val matches = query?.text == text && filters == browsing.filters.toSet()
-        saved = if (!matches) null else browsing.saved.firstOrNull { it.query.text == text && it.query.filters.toSet() == filters }
-        canSave = matches && saved == null
+        val saved = if (!matches) null else browsing.saved.firstOrNull { it.query.text == text && it.query.filters.toSet() == filters }
+        val canSave = matches && saved == null && browsing.problem != SourceProblem.FiltersChanged && missing.isEmpty()
+        SearchSelection(saved, canSave, missing, placed)
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SourceFiltersScreen(
     browsing: Browsing,
@@ -135,32 +156,46 @@ internal fun SourceFiltersScreen(
     selection: SearchSelection,
     onSave: () -> Unit,
     onSavedSearch: (SourceQuery.Search) -> Unit,
+    backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit,
     onSearch: () -> Unit,
 ) {
-    val offered = browsing.offers?.filters
-    val placed = remember(offered) { offered.orEmpty().placed().associateBy { it.path } }
+    val placed = selection.placed
+    val missing = selection.missing
     val current = remember(browsing.filters) { browsing.filters.associate { it.path to it.value } }
-    val missing = remember(offered, browsing.filters) {
-        if (offered == null) emptyList() else browsing.filters.filter { placed[it.path]?.accepts(it.value) != true }
-    }
+    val listState = rememberLazyListState()
+    var focusTarget by remember(placed) { mutableStateOf<List<FilterStep>?>(null) }
     var collapsed by remember { mutableStateOf(emptySet<List<FilterStep>>()) }
     var choosing by remember { mutableStateOf<List<FilterStep>?>(null) }
-    val visible = remember(placed, collapsed, choosing) {
+    val openChooser = choosing?.takeIf { placed[it]?.options?.isNotEmpty() == true }
+    if (choosing != null && openChooser == null) SideEffect { choosing = null }
+    val visible = remember(placed, collapsed, openChooser) {
         buildList {
             for (row in placed.values) {
                 if (collapsed.isNotEmpty() && (1 until row.path.size).any { row.path.subList(0, it) in collapsed }) continue
                 add(FilterLine(row))
-                if (row.path == choosing) row.options.forEach { add(FilterLine(row, it)) }
+                if (row.path == openChooser) row.options.forEach { add(FilterLine(row, it)) }
             }
         }
     }
+    fun closeChooser() {
+        val path = openChooser ?: return
+        choosing = null
+        focusTarget = path
+        val layout = listState.layoutInfo
+        val key = placed.getValue(path).key
+        val firstFilter = layout.totalItemsCount - visible.size
+        if (firstFilter >= 0 && layout.visibleItemsInfo.none { it.key == key }) {
+            listState.requestScrollToItem(firstFilter + visible.indexOfFirst { it.row.path == path })
+        }
+    }
+    backHandler(openChooser != null) { closeChooser() }
     fun choose(row: PlacedFilter, value: FilterValue) {
         val visit = sources.state.value.browsing ?: return
         if (visit.source == browsing.source) sources.choose(visit.filters.with(row.path, row.filter, value))
     }
     val keyboard = Modifier.onPreviewKeyEvent {
         if (it.key != Key.Escape || it.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-        if (choosing != null) choosing = null else onBack()
+        if (openChooser != null) closeChooser() else onBack()
         true
     }
     Scaffold(
@@ -173,7 +208,12 @@ internal fun SourceFiltersScreen(
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
             Column(Modifier.filterWidth()) {
-                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.SpaceBetween) {
+                FlowRow(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp),
+                    itemVerticalAlignment = Alignment.CenterVertically,
+                ) {
                     TextButton(
                         onClick = {
                             choosing = null
@@ -181,7 +221,7 @@ internal fun SourceFiltersScreen(
                         },
                         enabled = browsing.filters.isNotEmpty(),
                     ) { Text("Reset") }
-                    if (selection.canSave && missing.isEmpty()) {
+                    if (selection.canSave) {
                         IconButton(onClick = onSave) { Icon(SaveSearch, contentDescription = "Save this search…") }
                     }
                     Button(onClick = onSearch, enabled = missing.isEmpty()) { Text("Search with these") }
@@ -189,6 +229,7 @@ internal fun SourceFiltersScreen(
                 HorizontalDivider()
             }
             LazyColumn(
+                state = listState,
                 modifier = Modifier.filterWidth(),
                 contentPadding = PaddingValues(vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -200,7 +241,7 @@ internal fun SourceFiltersScreen(
                         }
                     }
                 }
-                if (offered == null) {
+                if (browsing.offers == null) {
                     item(key = "loading") { Column { browsing.offersProblem?.let { FiltersProblem(it, sources) } ?: Asking() } }
                 }
                 if (missing.isNotEmpty()) {
@@ -220,13 +261,20 @@ internal fun SourceFiltersScreen(
                     val value = current[row.path] ?: row.initial
                     if (line.option != null) {
                         OptionRow(line.option, row.depth + 1, value == line.option.value) {
-                            choosing = null
+                            closeChooser()
                             choose(row, line.option.value)
                         }
                     } else {
                         val group = row.filter is SourceFilter.Group
-                        val expanded = if (group) row.path !in collapsed else row.path == choosing
-                        Filter(row, value, expanded, onToggle = {
+                        val expanded = if (group) row.path !in collapsed else row.path == openChooser
+                        val focus = remember { FocusRequester() }
+                        if (row.path == focusTarget) {
+                            LaunchedEffect(focus) {
+                                focus.requestFocus()
+                                focusTarget = null
+                            }
+                        }
+                        Filter(row, value, expanded, focus, onToggle = {
                             if (group) collapsed = if (expanded) collapsed + setOf(row.path) else collapsed - setOf(row.path)
                             choosing = if (group || expanded) null else row.path
                         }) { choose(row, it) }
@@ -238,7 +286,7 @@ internal fun SourceFiltersScreen(
 }
 
 @Composable
-private fun OptionRow(option: Option, depth: Int, selected: Boolean, onClick: () -> Unit) {
+private fun OptionRow(option: FilterOption, depth: Int, selected: Boolean, onClick: () -> Unit) {
     Row(
         Modifier.filterPlace(depth).selectable(selected, role = Role.RadioButton, onClick = onClick).heightIn(min = 48.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
@@ -253,7 +301,7 @@ private fun Modifier.filterWidth() = widthIn(max = 460.dp).fillMaxWidth()
 private fun Modifier.filterPlace(depth: Int) = fillMaxWidth().padding(start = 16.dp * depth.coerceAtMost(3))
 
 @Composable
-private fun Filter(row: PlacedFilter, value: FilterValue?, expanded: Boolean, onToggle: () -> Unit, onChange: (FilterValue) -> Unit) {
+private fun Filter(row: PlacedFilter, value: FilterValue?, expanded: Boolean, focus: FocusRequester, onToggle: () -> Unit, onChange: (FilterValue) -> Unit) {
     val place = Modifier.filterPlace(row.depth)
     when (val filter = row.filter) {
         is SourceFilter.Heading -> if (filter.name.isBlank()) HorizontalDivider(place) else {
@@ -281,12 +329,12 @@ private fun Filter(row: PlacedFilter, value: FilterValue?, expanded: Boolean, on
             val group = filter is SourceFilter.Group
             val background = if (group) Modifier.background(MaterialTheme.colorScheme.surfaceContainer, MaterialTheme.shapes.small) else Modifier
             Row(
-                place.then(background).clickable(
+                place.then(background).focusRequester(focus).clickable(
                     role = Role.Button,
                     onClickLabel = if (expanded) "Collapse" else "Expand",
                     onClick = onToggle,
                 ).semantics {
-                    if (group || filter is SourceFilter.Sort) heading()
+                    if (group) heading()
                     stateDescription = if (expanded) "Expanded" else "Collapsed"
                 }.heightIn(min = 48.dp).padding(8.dp),
                 verticalAlignment = Alignment.CenterVertically,
@@ -310,9 +358,9 @@ private fun Filter(row: PlacedFilter, value: FilterValue?, expanded: Boolean, on
 }
 
 private val Rules = listOf(
-    Option("ignore", FilterValue.Include(IncludeRule.Ignore), "Doesn't matter"),
-    Option("include", FilterValue.Include(IncludeRule.Include), "Include"),
-    Option("exclude", FilterValue.Include(IncludeRule.Exclude), "Exclude"),
+    FilterOption("ignore", FilterValue.Include(IncludeRule.Ignore), "Doesn't matter"),
+    FilterOption("include", FilterValue.Include(IncludeRule.Include), "Include"),
+    FilterOption("exclude", FilterValue.Include(IncludeRule.Exclude), "Exclude"),
 )
 private val SaveSearch = ImageVector.Builder("Save search", 24.dp, 24.dp, 24f, 24f)
     .addPath(pathData = addPathNodes("M5 3H19V22L12 17L5 22ZM11 6V9H8V11H11V14H13V11H16V9H13V6Z"), fill = SolidColor(Color.Black)).build()

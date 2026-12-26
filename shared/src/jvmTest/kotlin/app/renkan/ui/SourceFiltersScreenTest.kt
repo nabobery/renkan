@@ -1,6 +1,13 @@
 package app.renkan.ui
 
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.runtime.saveable.SaveableStateRegistry
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
@@ -18,6 +25,7 @@ import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
 import androidx.compose.ui.test.hasAnyAncestor
+import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isDialog
@@ -28,12 +36,14 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.v2.runDesktopComposeUiTest
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import app.renkan.library.storage.SavedSearch
 import app.renkan.library.storage.SavedSearchId
 import app.renkan.library.storage.SourceInstanceId
@@ -42,6 +52,7 @@ import app.renkan.source.ConfiguredSource
 import app.renkan.source.FilterChoice
 import app.renkan.source.FilterStep
 import app.renkan.source.FilterValue
+import app.renkan.source.IncludeRule
 import app.renkan.source.ListedTitle
 import app.renkan.source.SourceAbilities
 import app.renkan.source.SourceFilter
@@ -271,6 +282,170 @@ class SourceFiltersScreenTest {
     }
 
     @Test
+    fun keyboardReachesTheLastWrappedSavedSearchAtDoubleType() {
+        val saved = List(9) {
+            val name = if (it % 2 == 0) "Books $it " + "with a long name ".repeat(6) else "Books $it"
+            SavedSearch(SavedSearchId("$it"), name, SourceQuery.Search("books $it", listOf(chosen)))
+        }
+        test(browse(unread).copy(saved = saved), large = true) { sources ->
+            onNodeWithText("Filters").performScrollTo().performClick()
+            val first = onNodeWithText(saved.first().name).getUnclippedBoundsInRoot()
+            val second = onNodeWithText(saved[1].name).getUnclippedBoundsInRoot()
+            assertTrue(second.top >= first.bottom + 8.dp)
+            onNodeWithText("Search with these").requestFocus().performKeyInput { pressKey(Key.Tab) }
+            for (search in saved) {
+                val chip = onNodeWithText(search.name).assertIsFocused().assertIsDisplayed()
+                val bounds = chip.getUnclippedBoundsInRoot()
+                assertTrue(bounds.left >= 0.dp && bounds.right <= 360.dp)
+                chip.performKeyInput { pressKey(if (search == saved.last()) Key.Enter else Key.Tab) }
+            }
+            onNodeWithText("books 8").assertExists()
+            assertEquals(listOf("list ${saved.last().query}"), sources.calls)
+        }
+    }
+
+    @Test
+    fun systemBackClosesChoicesBeforeLeavingFilters() = runDesktopComposeUiTest {
+        val visit = browse(SourceFilter.Select("Type", listOf("Any", "Series"), 0))
+        val sources = FakeSources(SourcesState(loaded = true, sources = listOf(home), browsing = visit))
+        val handlers = mutableListOf<() -> Unit>()
+        setContent {
+            RenkanApp(darkTheme = false, sources = sources, backHandler = { enabled, action ->
+                val current by rememberUpdatedState(action)
+                DisposableEffect(enabled) {
+                    val back = { current() }
+                    if (enabled) handlers.add(back)
+                    onDispose { handlers.remove(back) }
+                }
+            })
+        }
+        onNodeWithText("Sources").performClick()
+        onNodeWithText("Filters").performClick()
+        onNodeWithText("Type").performClick()
+        onNodeWithText("Series").requestFocus()
+        runOnIdle { handlers.last()() }
+        onNodeWithText("Series").assertDoesNotExist()
+        onNodeWithText("Type").assertIsFocused()
+        runOnIdle { handlers.last()() }
+        onNodeWithText("Search with these").assertDoesNotExist()
+        onNodeWithText("Filters").assertIsDisplayed()
+        assertEquals(emptyList(), sources.calls)
+    }
+
+    @Test
+    fun choosingAnOptionRestoresFocusToTheParentEvenAfterScrolling() {
+        val type = SourceFilter.Select("Type", List(40) { "Series $it" }, 0)
+        val old = FilterChoice(listOf(FilterStep("Type")), FilterValue.Option(FilterStep("Old")))
+        val visit = browse(type, *Array(20) { SourceFilter.Toggle("Later $it", false) }).copy(filters = listOf(old))
+        test(visit, large = true) { sources ->
+            onNodeWithText("Filters (1)").performScrollTo().performClick()
+            onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Type"))
+            onNodeWithText("Type").performClick()
+            onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Series 39"))
+            onNodeWithText("Series 39").requestFocus().assertIsDisplayed()
+            onNodeWithText("Type").assertDoesNotExist()
+            onNodeWithText("Series 39").performKeyInput { pressKey(Key.Enter) }
+            onNodeWithText("Type").assertIsDisplayed().assertIsFocused().assert(hasText("Series 39"))
+            val choice = FilterChoice(listOf(FilterStep("Type")), FilterValue.Option(FilterStep("Series 39")))
+            assertEquals(listOf(choice), sources.state.value.browsing!!.filters)
+        }
+    }
+
+    @Test
+    fun removedChooserDoesNotConsumeEscape() = test(browse(SourceFilter.Select("Type", listOf("Any", "Series"), 0), unread)) { sources ->
+        onNodeWithText("Filters").performClick()
+        onNodeWithText("Type").performClick()
+        onNodeWithText("Series").assertIsDisplayed()
+        sources.show(browse(unread))
+        onNodeWithText("Series").assertDoesNotExist()
+        onNodeWithText("Unread").requestFocus().performKeyInput { pressKey(Key.Escape) }
+        onNodeWithText("Search with these").assertDoesNotExist()
+        onNodeWithText("Filters").assertIsDisplayed()
+    }
+
+    @Test
+    fun refusedSearchAndMissingChoicesCannotBeSavedOnEitherScreen() {
+        val query = SourceQuery.Search("seed", listOf(chosen))
+        val visit = browse(unread).copy(query = query, filters = query.filters)
+        test(visit) { sources ->
+            onNodeWithText("Save this search…").assertIsDisplayed()
+            for (invalid in listOf(visit.copy(problem = SourceProblem.FiltersChanged), visit.copy(offers = SourceAbilities(false, emptyList())))) {
+                sources.show(invalid)
+                onNodeWithText("Save this search…").assertDoesNotExist()
+                onNodeWithText("Filters (1)").performClick()
+                onNodeWithContentDescription("Save this search…").assertDoesNotExist()
+                onNodeWithContentDescription("Back to the list").performClick()
+                sources.show(visit)
+                onNodeWithText("Save this search…").assertIsDisplayed()
+            }
+            assertEquals(emptyList(), sources.calls)
+        }
+    }
+
+    @Test
+    fun aSaveDialogClosesWhenTheSearchEndsAndStaysClosed() {
+        val visit = browse(unread).copy(query = SourceQuery.Search("seed"))
+        test(visit) { sources ->
+            onNodeWithText("Save this search…").performClick()
+            onNodeWithText("Save").assertIsDisplayed()
+            sources.show(browse(unread))
+            onNodeWithText("Save").assertDoesNotExist()
+            sources.show(visit)
+            onNodeWithText("Save this search…").assertIsDisplayed()
+            onNodeWithText("Save").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun theTypedSaveNameSurvivesRotation() = runDesktopComposeUiTest {
+        val visit = browse(unread).copy(query = SourceQuery.Search("seed"))
+        val sources = FakeSources(SourcesState(loaded = true, sources = listOf(home), browsing = visit))
+        var kept by mutableStateOf<SaveableStateRegistry?>(SaveableStateRegistry(null) { true })
+        setContent {
+            kept?.let { registry ->
+                CompositionLocalProvider(LocalSaveableStateRegistry provides registry) {
+                    RenkanApp(darkTheme = false, sources = sources)
+                }
+            }
+        }
+        onNodeWithText("Sources").performClick()
+        onNodeWithText("Save this search…").performClick()
+        onNode(hasSetTextAction() and hasAnyAncestor(isDialog())).performTextReplacement("Draft name")
+        val saved = runOnIdle { kept!!.performSave().also { kept = null } }
+        runOnIdle { kept = SaveableStateRegistry(saved) { true } }
+        onNodeWithText("Draft name").assertExists()
+        onNodeWithText("Save").performClick()
+        assertEquals(listOf("save Draft name"), sources.calls)
+    }
+
+    @Test
+    fun actionsWrapWithSpaceAtDoubleType() = test(browse(unread).copy(query = SourceQuery.Search("seed")), large = true) {
+        onNodeWithText("Filters").performScrollTo().performClick()
+        val reset = onNodeWithText("Reset").getUnclippedBoundsInRoot()
+        val save = onNodeWithContentDescription("Save this search…").getUnclippedBoundsInRoot()
+        val apply = onNodeWithText("Search with these").getUnclippedBoundsInRoot()
+        assertTrue(save.left >= reset.right + 8.dp)
+        assertTrue(apply.top >= maxOf(reset.bottom, save.bottom) + 4.dp)
+        assertTrue(apply.right <= 360.dp)
+    }
+
+    @Test
+    fun onlySectionsAreHeadings() = test(
+        browse(
+            SourceFilter.Heading("Options"),
+            SourceFilter.Group("Books", listOf(
+                SourceFilter.Sort("Order", listOf("Name"), null),
+                SourceFilter.Select("Type", listOf("Any"), 0),
+                SourceFilter.Include("Read", IncludeRule.Ignore),
+            )),
+        ),
+    ) {
+        onNodeWithText("Filters").performClick()
+        for (title in listOf("Options", "Books")) onNodeWithText(title).assert(isHeading())
+        for (control in listOf("Order", "Type", "Read")) onNodeWithText(control).assert(!isHeading())
+    }
+
+    @Test
     fun keyboardClosesOptionsAndSaveWithoutLeavingFilters() {
         val visit = browse(SourceFilter.Select("Type", listOf("Any", "Series"), 0)).copy(query = SourceQuery.Search("seed"))
         test(visit, large = true) { sources ->
@@ -285,6 +460,9 @@ class SourceFiltersScreenTest {
             onNodeWithText("Series").assertIsFocused().assertIsDisplayed().performKeyInput { pressKey(Key.Escape) }
             onNodeWithText("Series").assertDoesNotExist()
             onNodeWithText("Search with these").assertIsDisplayed()
+            onNodeWithText("Type").assertIsFocused().performKeyInput { pressKey(Key.Escape) }
+            onNodeWithText("Filters").assertExists()
+            onNodeWithText("Search with these").assertDoesNotExist()
             assertEquals(emptyList(), sources.calls)
         }
     }

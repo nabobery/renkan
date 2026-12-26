@@ -31,7 +31,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -378,13 +377,15 @@ internal fun SourceBrowseScreen(
     val find = { sources.list(SourceQuery.Search(search.trim(), browsing.filters)) }
     val submit = searching(find)
     backHandler(filtering) { filtering = false }
-    val selection = remember(browsing.query, browsing.filters, browsing.saved, search) { SearchSelection(browsing, search.trim()) }
+    val selection = rememberSearchSelection(browsing, search.trim(), filtering)
     val repeatSearch = { query: SourceQuery.Search ->
         filtering = false
         search = query.text
         sources.list(query)
     }
-    if (naming && shown != null) {
+    if (naming && (shown == null || !selection.canSave)) {
+        SideEffect { naming = false }
+    } else if (naming && shown != null) {
         SaveSearchDialog(shown.text, browsing.saved, onDismiss = { naming = false }) {
             naming = false
             sources.saveSearch(it)
@@ -393,7 +394,7 @@ internal fun SourceBrowseScreen(
     if (filtering) {
         SourceFiltersScreen(
             browsing, state, sources, onBack = { filtering = false },
-            selection = selection, onSave = { naming = true }, onSavedSearch = repeatSearch,
+            selection = selection, onSave = { naming = true }, onSavedSearch = repeatSearch, backHandler = backHandler,
         ) {
             filtering = false
             find()
@@ -439,6 +440,7 @@ internal fun SourceBrowseScreen(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SavedSearches(
     savedSearches: List<SavedSearch>,
@@ -450,14 +452,16 @@ internal fun SavedSearches(
     val current = selection.saved
     if (savedSearches.isNotEmpty()) {
         Text("Saved searches", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
-        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            items(savedSearches, key = { it.id.value }) { saved ->
-                FilterChip(
-                    selected = saved == current,
-                    onClick = { onSearch(saved.query) },
-                    modifier = Modifier.widthIn(max = 280.dp).heightIn(min = 48.dp),
-                    label = { Text(saved.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
-                )
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (saved in savedSearches) {
+                key(saved.id.value) {
+                    FilterChip(
+                        selected = saved == current,
+                        onClick = { onSearch(saved.query) },
+                        modifier = Modifier.widthIn(max = 280.dp).heightIn(min = 48.dp),
+                        label = { Text(saved.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                    )
+                }
             }
         }
     }
@@ -469,7 +473,7 @@ internal fun SavedSearches(
 
 @Composable
 private fun SaveSearchDialog(text: String, saved: List<SavedSearch>, onDismiss: () -> Unit, onSave: (String) -> Unit) {
-    var name by remember(text) { mutableStateOf(text.take(MAX_NAME)) }
+    var name by rememberSaveable(text) { mutableStateOf(text.take(MAX_NAME)) }
     val trimmed = name.trim()
     AlertDialog(
         onDismissRequest = onDismiss,
