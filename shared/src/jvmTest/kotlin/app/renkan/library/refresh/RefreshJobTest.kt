@@ -196,7 +196,7 @@ class RefreshJobTest {
         assertFalse(job.run())
 
         assertEquals(emptyList(), runner.calls)
-        assertEquals(listOf(RefreshNotice("Library not fully refreshed", "No new chapters, 1 title needs signing in")), notices.posted)
+        assertEquals(listOf(RefreshNotice("Library not fully refreshed", "1 title requires sign-in")), notices.posted)
         assertTrue(notified())
     }
 
