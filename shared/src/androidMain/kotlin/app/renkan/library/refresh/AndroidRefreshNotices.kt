@@ -53,8 +53,8 @@ class AndroidRefreshNotices(private val context: Context, private val icon: Int)
         return manager.areNotificationsEnabled() && manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
     }
 
-    private companion object {
+    internal companion object {
         const val CHANNEL = "library_refresh"
-        const val NOTIFICATION_ID = 1_035
+        private const val NOTIFICATION_ID = 1_035
     }
 }

@@ -2,6 +2,7 @@ package app.renkan.android
 
 import android.content.Intent
 import android.os.Bundle
+import android.provider.Settings
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
@@ -16,11 +17,15 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.viewModelFactory
 import app.renkan.backup.BackupFiles
+import app.renkan.library.NotificationStatus
+import app.renkan.library.androidNotificationStatus
 import app.renkan.source.MAX_SEARCH_TEXT
 import app.renkan.ui.RenkanApp
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
     private var shared by mutableStateOf<String?>(null)
+    private val notificationStatus = MutableStateFlow(NotificationStatus.NotApplicable)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -34,6 +39,10 @@ class MainActivity : ComponentActivity() {
             RenkanApp(
                 library = application.library,
                 downloads = application.downloads.controller.collectAsState().value,
+                notificationStatus = notificationStatus,
+                onOpenNotificationSettings = {
+                    startActivity(Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS).putExtra(Settings.EXTRA_APP_PACKAGE, packageName))
+                },
                 repositories = application.repositories,
                 extensions = application.extensions,
                 sources = application.sources,
@@ -48,6 +57,11 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         (application as RenkanApplication).activityShown(true)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        notificationStatus.value = androidNotificationStatus(this)
     }
 
     override fun onStop() {

@@ -55,6 +55,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import app.renkan.library.NotificationStatus
 import app.renkan.library.downloads.DOWNLOADING_WORDS
 import app.renkan.library.downloads.DownloadQueueRow
 import app.renkan.library.downloads.DownloadQueueSection
@@ -72,12 +73,19 @@ internal const val DOWNLOAD_ROW_TAG = "download-row"
 internal const val NO_DOWNLOADS = "No downloads"
 
 @Composable
-internal fun DownloadQueueScreen(downloads: Downloads, onBack: () -> Unit) {
+internal fun DownloadQueueScreen(
+    downloads: Downloads,
+    onBack: () -> Unit,
+    notificationStatus: NotificationStatus = NotificationStatus.NotApplicable,
+    onOpenNotificationSettings: () -> Unit = {},
+) {
     val state by downloads.state.collectAsState()
     DownloadQueueScreen(
         state, onBack, downloads::pauseAll, downloads::resumeAll, downloads::cancel, downloads::retry,
         downloads::pause, downloads::moveTo, message = downloads.message.collectAsState().value,
         dismissMessage = downloads::dismissMessage,
+        notificationStatus = notificationStatus,
+        onOpenNotificationSettings = onOpenNotificationSettings,
     )
 }
 
@@ -97,7 +105,10 @@ fun DownloadQueueScreen(
     modifier: Modifier = Modifier,
     message: String? = null,
     dismissMessage: () -> Unit = {},
+    notificationStatus: NotificationStatus = NotificationStatus.NotApplicable,
+    onOpenNotificationSettings: () -> Unit = {},
 ) {
+    val notificationsOff = notificationStatus == NotificationStatus.Off
     Scaffold(
         modifier = modifier,
         topBar = {
@@ -136,6 +147,7 @@ fun DownloadQueueScreen(
                     )
                 }
                 if (message != null) DownloadMessage(message, dismissMessage)
+                if (notificationsOff && state.rows.isEmpty()) NotificationsOffRow(onOpenNotificationSettings)
             }
         },
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -154,6 +166,7 @@ fun DownloadQueueScreen(
         val list = rememberLazyListState()
         val positions = remember(state) { state.rows.mapIndexed { index, row -> row.key to index }.toMap() }
         LazyColumn(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding), state = list) {
+            if (notificationsOff) item(key = "notifications") { NotificationsOffRow(onOpenNotificationSettings) }
             state.sections.forEach { section ->
                 item(key = section.key) { SectionHeader(section) }
                 itemsIndexed(section.rows, key = { _, row -> row.key }) { index, row ->
@@ -161,6 +174,21 @@ fun DownloadQueueScreen(
                 }
             }
         }
+    }
+}
+
+@Composable
+internal fun NotificationsOffRow(onOpenSettings: () -> Unit) {
+    Row(Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Notifications are off", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "You may miss download progress and refresh notices.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        TextButton(onClick = onOpenSettings) { Text("Open settings") }
     }
 }
 
