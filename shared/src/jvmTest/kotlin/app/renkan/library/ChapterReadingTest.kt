@@ -3,6 +3,7 @@ package app.renkan.library
 import java.io.InputStream
 import app.renkan.backup.retainedClick
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.v2.runComposeUiTest
@@ -874,6 +875,45 @@ class ChapterReadingTest {
     }
 
     private fun Fixture.historyRows(): Long = withRawConnection(databasePath) { it.long("SELECT count(*) FROM reading_history") }
+
+    @OptIn(ExperimentalTestApi::class)
+    @Test
+    fun dismissingReadingModeSavesNeitherUnsettledScrollingNorAnUntouchedPagedChapter() = fixture {
+        val (first, middle, last) = addSeries("Ch. 1.cbz", "Ch. 2.cbz", "Ch. 3.cbz", pages = 1).chapters
+        val before = storage { db -> db.read { listOf(it.readingProgress(first.id), it.readingProgress(last.id)) } }
+        val column = open("Ch. 1")
+        column.drawn()
+        runComposeUiTest {
+            setContent { RenkanApp(library = library) }
+            waitForIdle()
+            assertTrue(column.scrollBy(50f) > 0f)
+            repeat(2) {
+                onNodeWithContentDescription("Reading mode").performClick()
+                onNodeWithText("Close").performClick()
+            }
+            assertSame(column, library.reader.value)
+        }
+        close()
+        val pivot = open("Ch. 2")
+        pivot.drawn()
+        pivot.setLayout(ReadingMode.TwoPages, ReadingDirection.RightToLeft)
+        library.openAdjacentChapter(middle.id, forward = true)
+        val paged = assertNotNull(library.reader.value)
+        paged.setViewport(400, 600)
+        assertEquals(ReadingMode.TwoPages, paged.drawn().mode)
+        runComposeUiTest {
+            setContent { RenkanApp(library = library) }
+            repeat(2) {
+                onNodeWithContentDescription("Reading mode").performClick()
+                onNodeWithText("Close").performClick()
+            }
+            assertSame(paged, library.reader.value)
+        }
+        close()
+        library.close()
+        assertEquals(before, storage { db -> db.read { listOf(it.readingProgress(first.id), it.readingProgress(last.id)) } })
+        assertEquals(1, historyRows(), "Only the deliberate layout change in the middle chapter adds history.")
+    }
 
     @Test
     fun openingAndResizingAddNoHistoryAndReadingAddsOneEntryThatOpensTheChapter() = fixture {

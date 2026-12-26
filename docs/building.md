@@ -224,7 +224,7 @@ Choose a chapter in the library to read it. Pages appear in one column, scaled t
 
 #### Layouts and chapters
 
-**Reading mode** in the top bar chooses **Continuous**, **Single page** or **Two pages**. For a page at a time it also chooses **Right to left**, **Left to right** or **Top to bottom**. A continuous column always runs from top to bottom.
+The top bar shows the chapter and the page or range of pages in view. Open **Reading mode** and choose **Continuous**, **Single page** or **Two pages** under **Layout**. For a page at a time, open the sheet again and choose **Right to left**, **Left to right** or **Top to bottom** under **Reading direction**. A continuous column always runs from top to bottom. **Close** or Escape dismisses the sheet without changing your place and returns the keyboard to the pages.
 
 - **Single page** fits one page whole in the window. **Two pages** shows pages in pairs, fitted whole together. The first page, usually the cover, and every page wider than it is tall stay alone. Pairing starts again after a wide page, so the last page can be alone too.
 - **Right to left** puts the earlier page of a pair on the right, **Left to right** puts it on the left, and **Top to bottom** puts it above the later one.
