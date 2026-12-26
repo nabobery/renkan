@@ -1,7 +1,8 @@
-// Based on presentation/browse/SourcesScreen.kt and presentation/browse/components/BaseSourceItem.kt
-// from Mihon (https://github.com/mihonapp/mihon, commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e)
-// and the section headings in presentation/browse/SourcesScreen.kt from Komikku
-// (https://github.com/komikku-app/komikku, commit 1cda457c90aa92fee885c73ecf4037641ca8e107).
+// Based on Mihon (https://github.com/mihonapp/mihon, commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e)
+// app/src/main/java/eu/kanade/presentation/browse/SourcesScreen.kt
+// app/src/main/java/eu/kanade/presentation/browse/components/BaseSourceItem.kt
+// Section headings from Komikku (https://github.com/komikku-app/komikku, commit 1cda457c90aa92fee885c73ecf4037641ca8e107)
+// app/src/main/java/eu/kanade/presentation/browse/SourcesScreen.kt
 // Licensed under the Apache License, Version 2.0.
 // Renkan uses the grouped rows for individual site choices and shows each origin in full.
 
@@ -54,7 +55,12 @@ internal fun WebsiteSetUpDialog(offer: SourceOffer, suggested: List<SiteOrigin>,
         onDismissRequest = onDismiss,
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                Text("Set up ${offer.label}", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "Set up ${offer.label}",
+                    Modifier.semantics { heading() },
+                    color = MaterialTheme.colorScheme.onSurface,
+                    style = MaterialTheme.typography.titleLarge,
+                )
                 Text("The first site is selected by default. A site you allow can see what the extension asks it for. Renkan blocks requests to all other sites until you allow them.")
                 SourceHeading("Sites listed by the repository")
                 Column {
@@ -95,7 +101,12 @@ private fun SitesDialog(source: ConfiguredSource, website: WebsiteAccess, source
         onDismissRequest = onDone,
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Sites ${source.name} may use", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+                Text(
+                    "Sites ${source.name} may use",
+                    Modifier.semantics { heading() },
+                    color = MaterialTheme.colorScheme.onSurface,
+                    style = MaterialTheme.typography.titleLarge,
+                )
                 if (website.asked.isNotEmpty()) {
                     SourceHeading("Asked for, not allowed")
                     Text("A site you allow can see what the extension asks it for. Allow only those you expect, such as one that keeps the pages' images.")

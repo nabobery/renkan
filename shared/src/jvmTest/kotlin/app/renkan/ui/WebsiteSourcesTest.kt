@@ -76,6 +76,7 @@ class WebsiteSourcesTest {
     }
 
     private fun ComposeUiTest.button(text: String) = onNode(hasText(text) and hasClickAction())
+    private fun ComposeUiTest.confirmSetup() = onNode(hasText("Set up") and hasClickAction() and hasAnyAncestor(isDialog()))
 
     @Test
     fun websiteIsSetUpOnlyWithTheSitesChosen() = test(SourcesState(loaded = true, offers = listOf(offer))) { sources ->
@@ -84,9 +85,9 @@ class WebsiteSourcesTest {
         button("https://mirror.example").assertIsOff()
         assertEquals(emptyList(), sources.calls)
         button("https://comics.example").performClick()
-        onNode(hasText("Set up") and hasClickAction() and hasAnyAncestor(isDialog())).assertIsNotEnabled()
+        confirmSetup().assertIsNotEnabled()
         button("https://mirror.example").performClick()
-        onNode(hasText("Set up") and hasClickAction() and hasAnyAncestor(isDialog())).assertIsEnabled().performClick()
+        confirmSetup().assertIsEnabled().performClick()
         assertEquals(listOf("set up Comics [https://mirror.example]"), sources.calls)
     }
 
@@ -180,6 +181,7 @@ class WebsiteSourcesTest {
         button(long.label).assertIsDisplayed().performClick()
         onNodeWithText("A site you allow can see", substring = true).performScrollTo().assertIsDisplayed()
         button(home.address).performScrollTo().assertIsDisplayed().assertIsOn()
+        confirmSetup().assertIsDisplayed().assertIsEnabled()
         button("Cancel").assertIsDisplayed().performClick()
         button("Cancel").assertDoesNotExist()
         assertEquals(emptyList(), sources.calls)

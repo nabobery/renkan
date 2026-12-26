@@ -1,7 +1,8 @@
-// Based on presentation/browse/SourcesScreen.kt and presentation/browse/components/BaseSourceItem.kt
-// from Mihon (https://github.com/mihonapp/mihon, commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e)
-// and the section headings in presentation/browse/SourcesScreen.kt from Komikku
-// (https://github.com/komikku-app/komikku, commit 1cda457c90aa92fee885c73ecf4037641ca8e107).
+// Based on Mihon (https://github.com/mihonapp/mihon, commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e)
+// app/src/main/java/eu/kanade/presentation/browse/SourcesScreen.kt
+// app/src/main/java/eu/kanade/presentation/browse/components/BaseSourceItem.kt
+// Section headings from Komikku (https://github.com/komikku-app/komikku, commit 1cda457c90aa92fee885c73ecf4037641ca8e107)
+// app/src/main/java/eu/kanade/presentation/browse/SourcesScreen.kt
 // Licensed under the Apache License, Version 2.0.
 // Renkan groups the rows by availability and uses its own source, account and setup actions.
 
@@ -224,7 +225,7 @@ private fun SourceRow(name: String, detail: String, action: String, onClick: (()
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {
-            Text(name, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+            Text(name, style = MaterialTheme.typography.titleMedium)
             Text(detail, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
         if (onClick != null) Text(action, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)

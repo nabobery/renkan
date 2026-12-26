@@ -285,8 +285,12 @@ class SourcesScreenTest {
     fun readyAndUnavailableSourcesHaveSeparateHeadingsBeforeSetup() = test(
         SourcesState(loaded = true, sources = listOf(work.copy(standing = SourceStanding.Off), ready), offers = listOf(offer)),
     ) { sources ->
-        val positions = listOf("Your sources", "Home", "Unavailable", "Work", "Set up a source").map { label ->
-            onNode(hasText(label) and isHeading()).assertIsDisplayed().getUnclippedBoundsInRoot().top
+        for (section in listOf("Your sources", "Unavailable", "Set up a source")) {
+            onNode(hasText(section) and isHeading()).assertIsDisplayed()
+        }
+        onAllNodes(isHeading()).assertCountEquals(3)
+        val positions = listOf("Your sources", "Home", "Unavailable", "Work", "Set up a source", "Komga").map { label ->
+            onNodeWithText(label).assertIsDisplayed().getUnclippedBoundsInRoot().top
         }
         assertTrue(positions.zipWithNext().all { (first, second) -> first < second })
         onNode(hasText("Work") and hasClickAction()).assertDoesNotExist()
@@ -306,6 +310,9 @@ class SourcesScreenTest {
         for (text in listOf("Search all sources", "Home", "Set up a source")) onNodeWithText(text).assertDoesNotExist()
         sources.state.update { it.copy(loaded = true) }
         onNode(hasSetTextAction()).assertDoesNotExist()
+        setUpKomga().performClick()
+        val key = onNode(hasSetTextAction() and hasText("API key"))
+        assertEquals("", key.fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
         assertEquals(emptyList(), sources.calls)
     }
 
