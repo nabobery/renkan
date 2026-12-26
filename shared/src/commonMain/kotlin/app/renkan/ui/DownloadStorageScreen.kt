@@ -40,6 +40,7 @@ import app.renkan.library.downloads.DownloadUsage
 import app.renkan.library.downloads.Retention
 import app.renkan.library.downloads.RetentionPreview
 import app.renkan.library.downloads.StoredDownload
+import app.renkan.library.storage.OfflineCopyStaleException
 import app.renkan.library.storage.OfflineCopyState
 import kotlin.time.Duration.Companion.days
 import kotlinx.coroutines.CancellationException
@@ -55,18 +56,23 @@ internal fun DownloadStorageScreen(storage: DownloadStorage, onBack: () -> Unit)
     var message by remember(storage) { mutableStateOf<String?>(null) }
     var busy by remember(storage) { mutableStateOf(false) }
 
-    fun change(action: suspend () -> Unit = {}) {
+    fun change(previewRule: Retention? = null, action: suspend () -> Unit = {}) {
         if (busy) return
         busy = true
         message = null
         scope.launch {
             try {
-                action()
+                val plan = previewRule?.let { storage.preview(it) }
+                try {
+                    action()
+                } catch (_: OfflineCopyStaleException) {
+                    message = "Downloads changed. Check the list and try again."
+                }
                 usage = storage.usage()
+                preview = plan
             } catch (cancelled: CancellationException) {
                 throw cancelled
             } catch (_: Exception) {
-                usage = null
                 message = "Couldn’t update downloads. Check storage and try again."
             } finally {
                 busy = false
@@ -92,14 +98,15 @@ internal fun DownloadStorageScreen(storage: DownloadStorage, onBack: () -> Unit)
             val current = usage ?: return@LazyColumn
             item {
                 Text("Downloads · ${sizeOf(current.bytes)}", style = MaterialTheme.typography.titleLarge)
-                RuleEditor(current.rule, !busy) { rule -> change { preview = storage.preview(rule) } }
+                RuleEditor(current.rule, !busy) { rule -> change(previewRule = rule) }
             }
             if (current.copies.isEmpty()) item { Text(NO_DOWNLOADS) }
             current.byTitle.forEach { (edition, copies) ->
                 item(key = "title-${edition.value}") {
                     HorizontalDivider()
+                    val title = copies.first().let { if (it.removed) "${it.title} · Removed" else it.title }
                     Text(
-                        "${copies.first().title} · ${sizeOf(copies.sumOf { it.bytes })}",
+                        "$title · ${sizeOf(copies.sumOf { it.bytes })}",
                         Modifier.padding(top = 12.dp), style = MaterialTheme.typography.titleMedium,
                     )
                 }
@@ -135,14 +142,14 @@ internal fun DownloadStorageScreen(storage: DownloadStorage, onBack: () -> Unit)
                 }
             },
             confirmButton = {
-                Button(onClick = {
+                Button(enabled = !busy, onClick = {
                     preview = null
                     change {
                         if (!storage.apply(plan)) message = "Downloads changed. Preview the rule again."
                     }
                 }) { Text("Apply rule") }
             },
-            dismissButton = { TextButton(onClick = { preview = null }) { Text("Cancel") } },
+            dismissButton = { TextButton(enabled = !busy, onClick = { preview = null }) { Text("Cancel") } },
         )
     }
     deleting?.let { copy ->
@@ -151,12 +158,12 @@ internal fun DownloadStorageScreen(storage: DownloadStorage, onBack: () -> Unit)
             title = { Text("Delete this download?") },
             text = { Text("${copy.title} · ${copy.label()}\nYour reading progress will stay. If the chapter is queued, it can download again.") },
             confirmButton = {
-                Button(onClick = {
+                Button(enabled = !busy, onClick = {
                     deleting = null
                     change { storage.delete(copy) }
                 }) { Text("Delete download") }
             },
-            dismissButton = { TextButton(onClick = { deleting = null }) { Text("Cancel") } },
+            dismissButton = { TextButton(enabled = !busy, onClick = { deleting = null }) { Text("Cancel") } },
         )
     }
 }

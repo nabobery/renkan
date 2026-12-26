@@ -13,54 +13,131 @@ import app.renkan.library.downloads.StoredDownload
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.OfflineCopyId
+import app.renkan.library.storage.OfflineCopyStaleException
 import app.renkan.library.storage.OfflineCopyState
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.days
+import kotlinx.coroutines.CompletableDeferred
 
 @OptIn(ExperimentalTestApi::class)
 class DownloadStorageScreenTest {
-    @Test
-    fun previewIsCancellableAndKeepAndDeleteActOnTheShownCopy() = runComposeUiTest {
+    private open class Storage : DownloadStorage {
         var copy = StoredDownload(
             OfflineCopyId.random(), EditionId("edition"), ChapterId("chapter"), "A title", "One", 1, true,
             OfflineCopyState.Complete, false, 123L,
         )
         var rule: Retention = Retention.Off
         var deleted = false
-        val storage = object : DownloadStorage {
-            override suspend fun usage() = DownloadUsage(rule, if (deleted) emptyList() else listOf(copy))
-            override suspend fun preview(rule: Retention) = RetentionPreview(rule, listOf(copy))
-            override suspend fun apply(preview: RetentionPreview): Boolean {
-                rule = preview.rule
-                return true
-            }
-            override suspend fun keep(id: OfflineCopyId, kept: Boolean) {
-                assertEquals(copy.id, id)
-                copy = copy.copy(kept = kept)
-            }
-            override suspend fun delete(download: StoredDownload) {
-                assertEquals(copy, download)
-                deleted = true
-            }
+
+        override suspend fun usage() = DownloadUsage(rule, if (deleted) emptyList() else listOf(copy))
+        override suspend fun preview(rule: Retention) = RetentionPreview(rule, listOf(copy))
+        override suspend fun apply(preview: RetentionPreview): Boolean {
+            rule = preview.rule
+            return true
         }
+        override suspend fun keep(id: OfflineCopyId, kept: Boolean) {
+            assertEquals(copy.id, id)
+            copy = copy.copy(kept = kept)
+        }
+        override suspend fun delete(download: StoredDownload) {
+            assertEquals(copy, download)
+            deleted = true
+        }
+    }
+
+    @Test
+    fun previewIsCancellableAndKeepAndDeleteActOnTheShownCopy() = runComposeUiTest {
+        val storage = Storage()
         setContent { RenkanTheme(darkTheme = false) { DownloadStorageScreen(storage) {} } }
         onNodeWithText("Keep").performScrollTo().performClick()
-        onNodeWithText("Stop keeping").performScrollTo().performClick()
+        onNodeWithText("Stop keeping").performScrollTo()
+        onNodeWithText("Delete").assertDoesNotExist()
+        onNodeWithText("Stop keeping").performClick()
         onNodeWithText("After a delay").performScrollTo().performClick()
         onNodeWithText("Preview").performScrollTo().performClick()
         onNodeWithText("Release 1 copy now (123 B)").assertExists()
         onNodeWithText("Cancel").performClick()
-        assertEquals(Retention.Off, rule)
+        assertEquals(Retention.Off, storage.rule)
         onNodeWithText("Preview").performClick()
         onNodeWithText("Apply rule").performClick()
         waitForIdle()
-        assertEquals(Retention.AfterDelay(7.days), rule)
+        assertEquals(Retention.AfterDelay(7.days), storage.rule)
         onNodeWithText("Delete").performScrollTo().performClick()
         onNodeWithText("Delete download").performClick()
         waitForIdle()
-        assertTrue(deleted)
+        assertTrue(storage.deleted)
         onNodeWithText("No downloads").assertExists()
+    }
+
+    @Test
+    fun removedEditionsAreIdentifiedInStorage() = runComposeUiTest {
+        val storage = Storage().apply { copy = copy.copy(removed = true) }
+        setContent { RenkanTheme(darkTheme = false) { DownloadStorageScreen(storage) {} } }
+        onNodeWithText("A title · Removed · 123 B").performScrollTo()
+    }
+
+    @Test
+    fun confirmationWaitsForUsageAndAChangedPlanRequiresAnotherPreview() = runComposeUiTest {
+        val refreshing = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val storage = object : Storage() {
+            var requested: Retention? = null
+            var applied: Retention? = null
+            override suspend fun preview(rule: Retention): RetentionPreview {
+                requested = rule
+                return super.preview(rule)
+            }
+            override suspend fun usage(): DownloadUsage {
+                if (requested != null) {
+                    refreshing.complete(Unit)
+                    finish.await()
+                }
+                return super.usage()
+            }
+            override suspend fun apply(preview: RetentionPreview): Boolean {
+                applied = preview.rule
+                return false
+            }
+        }
+        setContent { RenkanTheme(darkTheme = false) { DownloadStorageScreen(storage) {} } }
+        onNodeWithText("Keep last per title").performScrollTo().performClick()
+        onNodeWithText("Preview").performScrollTo().performClick()
+        try {
+            waitUntil { refreshing.isCompleted }
+            onNodeWithText("Apply rule").assertDoesNotExist()
+        } finally {
+            finish.complete(Unit)
+        }
+        onNodeWithText("Apply rule").performClick()
+        onNodeWithText("Downloads changed. Preview the rule again.").assertExists()
+        assertEquals(Retention.LastPerTitle(3), storage.applied)
+        assertEquals(Retention.Off, storage.rule)
+    }
+
+    @Test
+    fun staleKeepAndDeleteRefreshTheListAndExplainWhatChanged() = runComposeUiTest {
+        val storage = object : Storage() {
+            override suspend fun keep(id: OfflineCopyId, kept: Boolean) {
+                copy = copy.copy(name = "Two")
+                throw OfflineCopyStaleException("Changed")
+            }
+            override suspend fun delete(download: StoredDownload) {
+                copy = copy.copy(state = OfflineCopyState.Releasing)
+                throw OfflineCopyStaleException("Changed")
+            }
+        }
+        val changed = "Downloads changed. Check the list and try again."
+        setContent { RenkanTheme(darkTheme = false) { DownloadStorageScreen(storage) {} } }
+        onNodeWithText("Keep").performScrollTo().performClick()
+        onNodeWithText(changed).assertExists()
+        onNodeWithText("Two · 123 B").performScrollTo()
+        onNodeWithText("Delete").performScrollTo().performClick()
+        onNodeWithText("Delete download").performClick()
+        onNodeWithText(changed).assertExists()
+        onNodeWithText("Deleting").performScrollTo()
+        onNodeWithText("Keep").assertDoesNotExist()
+        onNodeWithText("Delete").assertDoesNotExist()
     }
 }
