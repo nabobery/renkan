@@ -17,12 +17,15 @@ import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ReaderResources
 import app.renkan.reader.ReaderView
+import app.renkan.source.SourcePage
 import app.renkan.source.StreamingFakeSources
 import kotlin.io.path.exists
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.seconds
@@ -34,6 +37,7 @@ import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.withTimeoutOrNull
 import kotlinx.coroutines.yield
 
 class RetentionTest {
@@ -168,6 +172,85 @@ class RetentionTest {
         assertEquals(plan.copies, pass.usage().copies)
         assertTrue(pass.apply(plan))
         assertTrue(pass.usage().copies.isEmpty())
+    }
+
+    @Test
+    fun settlingOnTheFinalPageSchedulesRetentionWhileTheReaderIsOpen() = readerCompletion(mark = false)
+
+    @Test
+    fun markingSkippedPagesReadSchedulesRetentionWhileTheReaderIsOpen() = readerCompletion(mark = true)
+
+    private fun readerCompletion(mark: Boolean) = queueTest {
+        val (chapter, later) = chapters(source())
+        val last = complete(later)
+        if (mark) {
+            server.pages = { book -> List(12) { SourcePage(it, "https://library.example${book.key}/p$it", null) } }
+            respond = { _, _ -> StreamingFakeSources.whole(QueueFixture.IMAGES.first()) }
+        }
+        val copy = download(chapter)
+        db.write { it.settings[DeviceSetting.DownloadRetention] = Retention.LastPerTitle(1) }
+        store.close()
+        val library = controller()
+        try {
+            library.state.first { it.loaded }
+            val database = library.openDatabase()
+            suspend fun record(id: ChapterId) = database.read { it.offline.inventory().single { row -> row.download.chapter == id } }
+
+            // The later chapter's timestamp proves the startup pass ran before this reader completed.
+            withTimeout(5.seconds) { while (record(later).eligibleSince == null) yield() }
+            assertNull(record(chapter).eligibleSince)
+            library.openChapter(chapter)
+            val reader = library.reader.value!!
+            reader.setViewport(400, 600)
+            suspend fun awaitTiles() {
+                reader.view.first { it is ReaderView.Showing && it.pages.all { page -> page.tiles.isNotEmpty() } }
+            }
+            awaitTiles()
+            if (mark) {
+                reader.scrollBy(100_000f)
+                reader.settle()
+                reader.view.first { it is ReaderView.Showing && it.offersReadMark }
+                reader.markRead()
+            } else {
+                while (reader.scrollBy(400f) > 0f) awaitTiles()
+                reader.settle()
+            }
+            withTimeout(10.seconds) {
+                while (!record(chapter).read) {
+                    if (!mark) (reader.view.value as? ReaderView.Showing)?.let { reader.drawn(it.frame) }
+                    yield()
+                }
+            }
+            val observed = withTimeoutOrNull(5.seconds) {
+                while (record(chapter).eligibleSince == null) yield()
+                record(chapter).eligibleSince
+            }
+            assertNotNull(observed, "The reader completed the chapter but retention did not observe it.")
+            assertEquals(chapter, library.reader.value?.chapterId)
+            assertEquals(listOf(copy.id, last.id), library.downloadStorage!!.usage().copies.map { it.id })
+        } finally {
+            library.close()
+        }
+        assertEquals(listOf(last.id), db.read { it.offline.inventory().map { row -> row.download.id } })
+    }
+
+    @Test
+    fun markingUnreadInTheLibraryClearsTheObservedCompletion() = queueTest {
+        val chapter = chapters(source()).first()
+        complete(chapter)
+        retention().run()
+        store.close()
+        val library = controller()
+        try {
+            val shown = library.state.first { it.loaded }.editions.single().chapters.single { it.id == chapter }
+            assertTrue(shown.read)
+            assertNotNull(db.read { it.offline.inventory().single().eligibleSince })
+            library.markUnread(shown)
+            library.state.first { it.editions.single().chapters.any { row -> row.id == chapter && !row.read } }
+            assertNull(db.read { it.offline.inventory().single().eligibleSince })
+        } finally {
+            library.close()
+        }
     }
 
     @Test
