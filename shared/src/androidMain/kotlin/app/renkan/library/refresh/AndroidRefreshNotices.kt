@@ -1,13 +1,12 @@
 package app.renkan.library.refresh
 
-import android.Manifest
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
-import android.content.pm.PackageManager
-import android.os.Build
+import app.renkan.library.AndroidNotificationChannels.LIBRARY_REFRESH
+import app.renkan.library.notificationsEnabled
 
 /**
  * Posts refresh notices in one channel of their own, under one notification ID, so each replaces the one before. The
@@ -18,7 +17,7 @@ class AndroidRefreshNotices(private val context: Context, private val icon: Int)
     private val manager = context.getSystemService(NotificationManager::class.java)
 
     init {
-        manager.createNotificationChannel(NotificationChannel(CHANNEL, "Library refresh", NotificationManager.IMPORTANCE_LOW).apply {
+        manager.createNotificationChannel(NotificationChannel(LIBRARY_REFRESH, "Library refresh", NotificationManager.IMPORTANCE_LOW).apply {
             description = "New chapters and titles that could not be refreshed"
         })
     }
@@ -28,7 +27,7 @@ class AndroidRefreshNotices(private val context: Context, private val icon: Int)
         val opening = context.packageManager.getLaunchIntentForPackage(context.packageName)?.let { intent ->
             PendingIntent.getActivity(context, 0, intent, PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
         }
-        val notification = Notification.Builder(context, CHANNEL)
+        val notification = Notification.Builder(context, LIBRARY_REFRESH)
             .setSmallIcon(icon)
             .setContentTitle(notice.title)
             .setContentText(notice.text)
@@ -44,17 +43,10 @@ class AndroidRefreshNotices(private val context: Context, private val icon: Int)
         }
     }
 
-    private fun mayPost(): Boolean {
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU &&
-            context.checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
-        ) {
-            return false
-        }
-        return manager.areNotificationsEnabled() && manager.getNotificationChannel(CHANNEL)?.importance != NotificationManager.IMPORTANCE_NONE
-    }
+    private fun mayPost(): Boolean = context.notificationsEnabled(manager) &&
+        manager.getNotificationChannel(LIBRARY_REFRESH)?.importance != NotificationManager.IMPORTANCE_NONE
 
     private companion object {
-        const val CHANNEL = "library_refresh"
         const val NOTIFICATION_ID = 1_035
     }
 }
