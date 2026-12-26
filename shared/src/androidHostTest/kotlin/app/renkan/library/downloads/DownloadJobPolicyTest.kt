@@ -37,22 +37,38 @@ class DownloadJobPolicyTest {
     }
 
     @Test
-    fun returningToThePersonJobsRuleRemovesTheObsoleteBackgroundJob() {
-        for (running in listOf(false, true)) {
+    fun aPersonJobStillPendingAfterReleaseKeepsTheBackgroundJob() {
+        val execution = DownloadExecution()
+        val person = DownloadJobScheduler.PERSON_ID
+        execution.acquire(person)
+        assertTrue(execution.finishIfUnchanged(person, execution.requestEpoch(person)))
+        execution.release(person)
+        val pending = mutableMapOf(person to true, DownloadJobScheduler.JOB_ID to false)
+        val scheduler = DownloadJobScheduler(34, { pending.remove(it) }, pendingPersonRule = { pending[person] }) { _, _, _ ->
+            error("A matching person job is still pending")
+        }
+        assertTrue(scheduler.backgroundStarted(execution, unmeteredOnly = true))
+        assertEquals(mapOf(person to true, DownloadJobScheduler.JOB_ID to false), pending)
+    }
+
+    @Test
+    fun aPersonOrContinuationJobAcceptingWorkRemovesTheObsoleteBackgroundJob() {
+        for (held in listOf(DownloadJobScheduler.PERSON_ID, DownloadJobScheduler.CONTINUATION_ID)) {
             val execution = DownloadExecution()
             execution.shown(true)
-            val person = DownloadJobScheduler.PERSON_ID
-            if (running) execution.acquire(person, unmeteredOnly = true)
-            val pending = mutableMapOf(person to true)
-            val scheduler = DownloadJobScheduler(34, { pending.remove(it) }, pendingPersonRule = { pending[person] }) { _, id, strict ->
+            execution.acquire(held, unmeteredOnly = true)
+            val pending = mutableMapOf(held to true)
+            val scheduler = DownloadJobScheduler(
+                34, { pending.remove(it) }, pendingPersonRule = { pending[DownloadJobScheduler.PERSON_ID] },
+            ) { _, id, strict ->
                 pending[id] = strict
                 true
             }
             assertTrue(scheduler.backgroundStarted(execution, unmeteredOnly = false))
-            assertEquals(mapOf(person to true, DownloadJobScheduler.JOB_ID to false), pending)
+            assertEquals(mapOf(held to true, DownloadJobScheduler.JOB_ID to false), pending)
             assertTrue(scheduler.backgroundStarted(execution, unmeteredOnly = true))
-            assertEquals(mapOf(person to true), pending)
-            if (running) assertEquals(1L, execution.requestEpoch(person))
+            assertEquals(mapOf(held to true), pending)
+            assertEquals(1L, execution.requestEpoch(held))
         }
     }
 
