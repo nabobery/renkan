@@ -11,6 +11,9 @@ import app.renkan.catalog.RepositoryController
 import app.renkan.library.LibraryController
 import app.renkan.library.SettingsController
 import app.renkan.library.access.ArchiveStaging
+import app.renkan.library.offline.Downloads
+import app.renkan.library.offline.OfflineChapters
+import app.renkan.library.offline.OfflineStore
 import app.renkan.reader.AndroidPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
@@ -22,14 +25,17 @@ import app.renkan.source.SourceController
 import app.renkan.source.SourceGateway
 import app.renkan.source.isolatedSessions
 import java.io.File
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 
 /**
  * Holds the library for the whole process, so imports and an open chapter continue across activity
- * recreation. The library, staged copies and pages kept for reading live in the app's no-backup
- * directory, because file grants and the keys of sources only work on this device.
+ * recreation. The library, staged copies, pages kept for reading and downloaded chapters live in the
+ * app's no-backup directory, because file grants and the keys of sources only work on this device.
  *
  * Android also creates this class in the process that runs extension code. Nothing is opened there.
  */
@@ -68,6 +74,18 @@ class RenkanApplication : Application(), HasSignInPages {
             ReaderResources(ReaderLimits.Android, ArchiveStaging(File(data, "pages").toPath(), MAX_STAGED_BYTES)),
             AndroidPageImaging(),
         )
+        // Opened once, when a chapter is first read from it, after its files were compared with the library's rows.
+        val offlineStore = scope.async(start = CoroutineStart.LAZY) { OfflineStore.open(File(data, "offline").toPath(), library.openDatabase()) }
+        val store: suspend () -> OfflineStore? = {
+            try {
+                offlineStore.await()
+            } catch (failure: CancellationException) {
+                throw failure
+            } catch (_: Exception) {
+                // Another process owns the downloads, or they can't be read: chapters open from their sources.
+                null
+            }
+        }
         library = LibraryController(
             databasePath = File(data, "library.db").path,
             documents = documents,
@@ -78,6 +96,8 @@ class RenkanApplication : Application(), HasSignInPages {
             remoteChapters = gateway,
             links = gateway,
             beforeReading = { backups.current()::end },
+            offline = OfflineChapters(store),
+            downloads = Downloads({ library.openDatabase() }, store, gateway),
         )
         // Decoded pages don't count, since Android keeps bitmaps outside the heap.
         val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Android.inputBytes - OTHER_HEAP_BYTES
