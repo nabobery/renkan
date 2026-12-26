@@ -44,6 +44,7 @@ fun main() {
     lateinit var backups: DesktopRestores
     val library = LibraryController(
         databasePath = data.resolve("library.db").toString(),
+        offlineRoot = data.resolve("offline"),
         documents = PathDocuments(),
         picker = picker,
         grants = NoGrants,

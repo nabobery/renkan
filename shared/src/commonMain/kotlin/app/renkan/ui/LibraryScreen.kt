@@ -172,6 +172,7 @@ fun LibraryScreen(
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)? = null,
     onScheduledBackups: (() -> Unit)? = null,
     backupNotice: BackupNotice? = null,
+    onDownloadStorage: (() -> Unit)? = null,
 ) {
     val display = LocalRestoreDisplay.current
     val visibility = display?.visibility
@@ -239,7 +240,7 @@ fun LibraryScreen(
                             .padding(horizontal = 16.dp, vertical = 4.dp),
                     )
                     EmptyLibrary(Modifier.weight(1f)) {
-                        AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, rescan = state.hasLocalFiles)
+                        AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, onDownloadStorage, rescan = state.hasLocalFiles)
                         OutsideButton(state, library) { dialog = LibraryDialog.Outside }
                         if (visibility != null && state.categories.any { it.hidden }) {
                             HiddenChip(showHidden) { showHidden = it }
@@ -261,6 +262,7 @@ fun LibraryScreen(
                 onRefresh = onRefresh,
                 sources = sources,
                 onCheckBackup = onCheckBackup,
+                onDownloadStorage = onDownloadStorage,
                 onLinkToSource = onLinkToSource,
                 modifier = contentModifier,
             )
@@ -364,7 +366,7 @@ private fun EmptyLibrary(modifier: Modifier = Modifier, actions: @Composable () 
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AddButtons(library: LocalLibrary, enabled: Boolean, centered: Boolean, onCheckBackup: (() -> Unit)?, rescan: Boolean = false) {
+private fun AddButtons(library: LocalLibrary, enabled: Boolean, centered: Boolean, onCheckBackup: (() -> Unit)?, onDownloadStorage: (() -> Unit)?, rescan: Boolean = false) {
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(12.dp, if (centered) Alignment.CenterHorizontally else Alignment.Start),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -373,6 +375,7 @@ private fun AddButtons(library: LocalLibrary, enabled: Boolean, centered: Boolea
         OutlinedButton(onClick = library::addFolder, enabled = enabled) { Text("Add folder") }
         if (rescan) OutlinedButton(onClick = library::rescan, enabled = enabled) { Text("Rescan") }
         onCheckBackup?.let { CheckBackupButton(it) }
+        if (onDownloadStorage != null) OutlinedButton(onClick = onDownloadStorage) { Text("Download storage") }
     }
 }
 
@@ -458,6 +461,7 @@ private fun LibraryContent(
     onRefresh: ((EditionId) -> Unit)?,
     sources: Map<SourceInstanceId, SourceStanding>,
     onCheckBackup: (() -> Unit)?,
+    onDownloadStorage: (() -> Unit)?,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
     modifier: Modifier = Modifier,
 ) {
@@ -484,7 +488,7 @@ private fun LibraryContent(
                     .padding(horizontal = 16.dp, vertical = 4.dp),
             )
             Panes(
-                state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
+                state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, onDownloadStorage,
                 revealed, agreement, onLinkToSource, Modifier.weight(1f),
             )
         }
@@ -505,6 +509,7 @@ private fun Panes(
     onRefresh: ((EditionId) -> Unit)?,
     sources: Map<SourceInstanceId, SourceStanding>,
     onCheckBackup: (() -> Unit)?,
+    onDownloadStorage: (() -> Unit)?,
     revealed: CategoryId?,
     agreement: Agreement,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
@@ -514,7 +519,7 @@ private fun Panes(
         if (maxWidth >= TwoPaneWidth) {
             Row(Modifier.fillMaxSize()) {
                 Editions(
-                    state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
+                    state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, onDownloadStorage,
                     revealed, agreement, onLinkToSource, Modifier.weight(1f).fillMaxHeight(),
                 )
                 VerticalDivider()
@@ -530,7 +535,7 @@ private fun Panes(
                 }
                 if (tab == 0) {
                     Editions(
-                        state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
+                        state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, onDownloadStorage,
                         revealed, agreement, onLinkToSource, Modifier.weight(1f),
                     )
                 } else {
@@ -553,6 +558,7 @@ private fun Editions(
     onRefresh: ((EditionId) -> Unit)?,
     sources: Map<SourceInstanceId, SourceStanding>,
     onCheckBackup: (() -> Unit)?,
+    onDownloadStorage: (() -> Unit)?,
     revealed: CategoryId?,
     agreement: Agreement,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
@@ -560,7 +566,7 @@ private fun Editions(
 ) {
     if (state.editions.isEmpty()) {
         EmptyLibrary(modifier) {
-            AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, rescan = state.hasLocalFiles)
+            AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, onDownloadStorage, rescan = state.hasLocalFiles)
             OutsideButton(state, library) { onDialog(LibraryDialog.Outside) }
             if (state.categories.any { it.hidden }) HiddenChip(showHidden, onShowHidden)
         }
@@ -575,7 +581,7 @@ private fun Editions(
     ) {
         item {
             Box(Modifier.widthIn(max = ContentWidth).fillMaxWidth()) {
-                AddButtons(library, enabled = state.canStartAction, centered = false, onCheckBackup, rescan = state.hasLocalFiles)
+                AddButtons(library, enabled = state.canStartAction, centered = false, onCheckBackup, onDownloadStorage, rescan = state.hasLocalFiles)
             }
         }
         item { OutsideButton(state, library) { onDialog(LibraryDialog.Outside) } }

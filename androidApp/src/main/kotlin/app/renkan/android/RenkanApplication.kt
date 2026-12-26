@@ -67,6 +67,7 @@ class RenkanApplication : Application(), HasSignInPages {
         )
         library = LibraryController(
             databasePath = File(data, "library.db").path,
+            offlineRoot = File(data, "offline").toPath(),
             documents = documents,
             picker = picker,
             grants = AndroidGrants(contentResolver),

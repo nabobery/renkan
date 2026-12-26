@@ -71,6 +71,8 @@ fun RenkanApp(
         val saved = rememberSaveableStateHolder()
         var showingRepositories by rememberSaveable { mutableStateOf(false) }
         var showingSources by rememberSaveable { mutableStateOf(false) }
+        val storage = library?.downloadStorage
+        var showingDownloads by rememberSaveable { mutableStateOf(false) }
         var showingSchedule by rememberSaveable { mutableStateOf(false) }
         var showingExport by rememberSaveable { mutableStateOf(false) }
         val paired = backups?.takeUnless { it is RestoreWindow && !it.belongsTo(library) }
@@ -139,6 +141,7 @@ fun RenkanApp(
             sources.resumeSearch()
             showingRepositories = false
             showingSchedule = false
+            showingDownloads = false
             showingExport = false
             showingSources = true
             searching = true
@@ -175,6 +178,9 @@ fun RenkanApp(
                 )
             }
             state.question?.let { QuestionDialog(it) }
+        } else if (storage != null && showingDownloads) {
+            backHandler(true) { showingDownloads = false }
+            key(storage) { DownloadStorageScreen(storage) { showingDownloads = false } }
         } else if (paired != null && showingBackup) {
             key(paired, library, visit) {
                 backHandler(true, leaveBackup)
@@ -224,6 +230,7 @@ fun RenkanApp(
                             }),
                             onRefresh = sources?.let { it::refresh },
                             onCheckBackup = if (paired == null) null else ({ if (window == null || !leavingBackup) checkingBackup = true }),
+                            onDownloadStorage = storage?.let { { showingDownloads = true } },
                             onScheduledBackups = if (schedule == null) null else ({ showingSchedule = true }),
                             backupNotice = schedule?.state?.collectAsState()?.value?.notice,
                             sources = sources?.state?.collectAsState()?.value?.sources.orEmpty().associate { it.id to it.standing },

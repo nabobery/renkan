@@ -52,6 +52,12 @@ import app.renkan.library.LibraryQuestion
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.OutsideTitleDetails
+import app.renkan.library.downloads.DownloadStorage
+import app.renkan.library.downloads.DownloadUsage
+import app.renkan.library.downloads.Retention
+import app.renkan.library.downloads.RetentionPreview
+import app.renkan.library.downloads.StoredDownload
+import app.renkan.library.storage.OfflineCopyId
 import app.renkan.library.storage.CategoryImpact
 import app.renkan.library.storage.ImportedOrigin
 import app.renkan.library.storage.ListingPage
@@ -258,6 +264,24 @@ class LibraryScreenTest {
     private fun entry(chapterId: String, edition: LibraryEdition, title: String, minutesAgo: Int) = LibraryHistoryEntry(
         ChapterId(chapterId), edition.id, title, edition.seriesTitle, edition.editionName, Clock.System.now() - minutesAgo.minutes,
     )
+
+    @Test
+    fun downloadStorageOpensFromTheLibraryAndReturnsToIt() = runComposeUiTest {
+        val library = object : LocalLibrary by FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true)) {
+            override val downloadStorage = object : DownloadStorage {
+                override suspend fun usage() = DownloadUsage(Retention.Off, emptyList())
+                override suspend fun preview(rule: Retention) = error("Unexpected preview")
+                override suspend fun apply(preview: RetentionPreview) = error("Unexpected rule")
+                override suspend fun keep(id: OfflineCopyId, kept: Boolean) = error("Unexpected copy")
+                override suspend fun delete(download: StoredDownload) = error("Unexpected deletion")
+            }
+        }
+        setContent { RenkanApp(library = library, darkTheme = false) }
+        onNodeWithText("Download storage").performClick()
+        onNodeWithText("No downloads").assertExists()
+        onNodeWithContentDescription("Back").performClick()
+        onNodeWithText("Add CBZ file").assertExists()
+    }
 
     @Test
     fun staleListingRevokesCategoryFilterAndOpenDialogBeforeRetry() {
