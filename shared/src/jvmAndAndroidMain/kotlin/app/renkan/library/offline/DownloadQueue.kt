@@ -419,13 +419,17 @@ class DownloadQueue(
         }
         launch { source.waitingForTurn.collect { waiting -> mutableState.update { it.copy(waitingForTurn = waiting && it.running != null) } } }
         while (true) {
-            visible.first { it }
             // What a wake asked for until now is what the checks and the pick below read; a later one wakes the next turn.
             while (wakes.tryReceive().isSuccess) continue
             val check = checks.get()
             val version = synchronized(lock) { if (holds > 0) null else pickVersion }
             if (version == null || !ready()) {
                 if (version != null) idle.value = Idle(check, stopped = state.value.stopped)
+                wakes.receive()
+                continue
+            }
+            // Recovery can request a job while hidden. Only a visible app or a running job may pick a chapter.
+            if (!visible.value) {
                 wakes.receive()
                 continue
             }

@@ -5,14 +5,52 @@ import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
+import app.renkan.library.storage.SiteOrigin
 import app.renkan.source.SourceFailure
 import app.renkan.source.SourceProblem
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeout
 
 class DownloadRecoveryTest {
+    @Test
+    fun siteApprovalWhileHiddenSchedulesWorkWithoutStartingTheDownload() = queueTest {
+        val source = website()
+        val (chapter) = chapters(source)
+        listed = { throw SourceFailure(SourceProblem.OriginNotApproved) }
+        enqueue(chapter)
+        val scheduled = CompletableDeferred<Boolean>()
+        val runtime = DownloadRuntime(
+            { db }, { store }, gateway, visible, DesktopNetworkPolicy(), scope,
+            onPersonRequested = { scheduled.complete(it) },
+        )
+        try {
+            val queue = checkNotNull(runtime.open()).queue
+            queue.awaitIdle()
+            assertEquals(DownloadStatus.Waiting(DownloadWait.SiteNotApproved), status(chapter))
+            visible.value = false
+            queue.hides.first { it > 0 }
+            val picks = queue.picks.get()
+            listed = {}
+            gateway.approveSite(source, SiteOrigin.of("https://images.example")!!)
+
+            assertTrue(withTimeout(5_000) { scheduled.await() })
+            assertEquals(DownloadStatus.Queued(), status(chapter))
+            assertEquals(picks, queue.picks.get())
+            assertTrue(requested.isEmpty())
+
+            visible.value = true
+            queue.awaitIdle()
+            assertNull(request(chapter))
+        } finally {
+            runtime.close()
+        }
+    }
+
     @Test
     fun aSourceChangeSchedulesOnlyRequestsThatResume() = queueTest {
         val (chapter) = chapters(source())
