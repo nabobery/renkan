@@ -1,10 +1,28 @@
 package app.renkan.library.refresh
 
+import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.LibraryWriter
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.withContext
 
 /** What the title's listing added and its rule requested in the same write. */
-data class RefreshChanges(val newChapters: Int, val downloadsQueued: Int)
+data class RefreshChanges(val newChapters: Int, val downloadsQueued: Int) {
+    internal fun downloadRule(writer: LibraryWriter): Boolean? =
+        if (downloadsQueued > 0) writer.settings[DeviceSetting.UnmeteredOnly] else null
+}
+
+/** Called only after the title's write returned. A cancelled refresh will skip its committed titles on resume. */
+internal suspend fun scheduleDownloads(unmeteredOnly: Boolean?, schedule: (suspend (Boolean) -> Unit)?) {
+    if (unmeteredOnly == null || schedule == null) return
+    try {
+        withContext(NonCancellable) { schedule(unmeteredOnly) }
+    } catch (failure: Exception) {
+        if (failure is CancellationException) throw failure
+        // A scheduling failure cannot undo the title's committed result or its requests.
+    }
+}
 
 /** Where a run of [LibraryRefresh] gets a title's chapters. The gateway of ADR 0012 implements it. */
 interface RefreshSource {

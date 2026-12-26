@@ -20,6 +20,7 @@ import app.renkan.library.index.RemotePages
 import app.renkan.library.refresh.ListingRefusedException
 import app.renkan.library.refresh.RefreshChanges
 import app.renkan.library.refresh.RefreshSource
+import app.renkan.library.refresh.scheduleDownloads
 import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
@@ -110,6 +111,7 @@ class SourceGateway(
     private val packages: () -> ActivePackages,
     private val secrets: SourceSecrets,
     private val limits: ChapterIndexLimits = ChapterIndexLimits(),
+    private val onDownloadsQueued: (suspend (unmeteredOnly: Boolean) -> Unit)? = null,
 ) : RemoteChapters, RemoteLinks, DownloadSource, RefreshSource {
     /**
      * Held while a source gets another account, until the one before can answer nothing more, and while
@@ -240,7 +242,7 @@ class SourceGateway(
         }
         if (opening == null) return load { it.chapter(editionId, chapterKey) } ?: throw SourceFailure(SourceProblem.NotFound)
         val fresh = listing(opening.source.sourceId, ListedTitle(title.listing.seriesKey, title.listing.seriesTitle), opening.source)
-        storeListed(fresh) { storeRefresh(it, opening, fresh.listing) }
+        refreshListed(opening, fresh)
         return load { it.chapter(editionId, chapterKey) } ?: throw SourceFailure(SourceProblem.NotFound)
     }
 
@@ -262,7 +264,16 @@ class SourceGateway(
     suspend fun refresh(editionId: EditionId): Int {
         val ticket = store { it.remote.beginRefresh(editionId) }
         val fresh = listing(ticket.source.sourceId, load { it.listedTitle(editionId) }, ticket.source)
-        return storeListed(fresh) { writer -> storeRefresh(writer, ticket, fresh.listing).newChapters }
+        return refreshListed(ticket, fresh)
+    }
+
+    private suspend fun refreshListed(ticket: EditionRefreshTicket, fresh: TitleListing): Int {
+        val (added, unmeteredOnly) = storeListed(fresh) { writer ->
+            val changes = storeRefresh(writer, ticket, fresh.listing)
+            changes.newChapters to changes.downloadRule(writer)
+        }
+        scheduleDownloads(unmeteredOnly, onDownloadsQueued)
+        return added
     }
 
     override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshChanges) -> T): T {

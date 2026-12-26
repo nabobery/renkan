@@ -26,7 +26,7 @@ Scheduling the same job again would interrupt the page in progress. If that job 
 
 Background work can join any running transfer with the same network requirement. It can also wait for a user-initiated transfer that Android has yet to start. A background request never cancels a pending user-initiated transfer.
 
-During a library refresh, each title whose rule added requests wakes the queue and asks for background work after that title's write commits. This also applies when a person started the refresh. The download network setting applies independently of the refresh setting.
+When a title's rule adds requests, Renkan reads the download network setting in the same write. After the write commits, it wakes the queue and asks for background work even if the refresh was cancelled. This applies to library runs, refreshing one title and updating the listing to open a missing chapter. The download network setting applies independently of the refresh setting.
 
 | Who starts the download | API 26–30 | API 31–33 | API 34 and later |
 | --- | --- | --- | --- |

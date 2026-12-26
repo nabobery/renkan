@@ -95,7 +95,9 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val sessions = isolatedSessions(this, scope, allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES)
         val secrets = KeystoreSecrets(File(data, "source-keys"))
-        val gateway = SourceGateway({ library.openDatabase() }, sessions, { extensions }, secrets)
+        val gateway = SourceGateway(
+            { library.openDatabase() }, sessions, { extensions }, secrets, onDownloadsQueued = ::ruleDownloadsQueued,
+        )
         val reading = PageReading(
             ReaderResources(ReaderLimits.Android, ArchiveStaging(File(data, "pages").toPath(), MAX_STAGED_BYTES)),
             AndroidPageImaging(),
@@ -150,14 +152,16 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
             release = { execution.releaseAfterStop(downloads.queue) { sessions.endIdle() } },
         )
         val battery = AndroidBattery(this)
-        refresh = LibraryRefresh(library::openDatabase, gateway, network.kind, battery.low, scope) { unmeteredOnly ->
-            downloads.queue?.wake()
-            downloadScheduler.backgroundStarted(execution, unmeteredOnly)
-        }
+        refresh = LibraryRefresh(library::openDatabase, gateway, network.kind, battery.low, scope, onDownloadsQueued = ::ruleDownloadsQueued)
         val job = RefreshJob(library::openDatabase, refresh.asRunner(), AndroidRefreshNotices(this, R.drawable.ic_launcher_monochrome), network.kind, battery.low)
         // A job may have started the source process with no one else using it. Once it stops, nothing keeps that running.
         refreshJobs = RefreshJobs(library::openDatabase, job, RefreshJobScheduler(this), prepare = battery::recheck) { sessions.endIdle() }
         scope.launch { refreshJobs.sync() }
+    }
+
+    private fun ruleDownloadsQueued(unmeteredOnly: Boolean) {
+        downloads.queue?.wake()
+        downloadScheduler.backgroundStarted(execution, unmeteredOnly)
     }
 
     private companion object {
