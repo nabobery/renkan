@@ -87,7 +87,7 @@ class RemoteReadingTest {
             )
             LoadedChapter(
                 ChapterId("c"), 0, ManifestRevision(ManifestRevisionId("r"), ChapterId("c"), 1, pages, null), start, remote,
-                mode = ReadingMode.SinglePage, direction = ReadingDirection.RightToLeft, fromSource = true,
+                mode = ReadingMode.SinglePage, direction = ReadingDirection.RightToLeft, origin = ChapterOrigin.Source,
             )
         },
         save = { saves += it },

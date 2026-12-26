@@ -5,12 +5,17 @@ import app.renkan.library.index.ChapterContainerException
 import app.renkan.library.index.ChapterPages
 import app.renkan.library.index.CheckedImage
 import app.renkan.library.index.PageReadException
+import app.renkan.library.offline.DownloadUnavailableException
+import app.renkan.library.offline.PageNotDownloadedException
+import app.renkan.library.offline.StoredPageException
+import app.renkan.library.offline.StoredPageUnreadableException
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ClaimedPlace
 import app.renkan.library.storage.LibraryStaleStateException
 import app.renkan.library.storage.ManifestRevision
 import app.renkan.library.storage.ManifestRevisionId
 import app.renkan.library.storage.PageAnchor
+import app.renkan.library.storage.PageId
 import app.renkan.library.storage.PageOrientation
 import app.renkan.library.storage.PageReference
 import app.renkan.library.storage.ReadingDirection
@@ -49,9 +54,8 @@ import kotlinx.coroutines.withContext
  * What opening a chapter found: its current [revision], the [start] to restore in it, its [pages],
  * and whether it was [completed] in this [generation]. Saves carry the generation and the revision,
  * so the library refuses them once either is out of date. [mode] and [direction] are the layout to
- * show it in, and [atEnd] opens it at its end instead of at [start]. A chapter [fromSource] has no
- * file, and its pages take the digest of the first image read of them. [claimedPlace] is the page
- * the other app stopped on, which the reader may offer to go to.
+ * show it in, and [atEnd] opens it at its end instead of at [start]. [origin] says where its pages
+ * are read from. [claimedPlace] is the page the other app stopped on, which the reader may offer to go to.
  */
 internal class LoadedChapter(
     val chapterId: ChapterId,
@@ -63,11 +67,43 @@ internal class LoadedChapter(
     val mode: ReadingMode = ReadingMode.Continuous,
     val direction: ReadingDirection = ReadingDirection.TopToBottom,
     val atEnd: Boolean = false,
-    val fromSource: Boolean = false,
+    val origin: ChapterOrigin = ChapterOrigin.Files,
     val claimedPlace: ClaimedPlace? = null,
 ) {
     /** Whether [page] can be read at all. A file's page without a digest has nothing to be checked against. */
-    fun canRead(page: PageReference): Boolean = page.failure == null && (fromSource || page.contentSha256 != null)
+    fun canRead(page: PageReference): Boolean = page.failure == null && (origin.readsSource || page.contentSha256 != null)
+}
+
+/** Where a chapter's pages are read from, which decides what completing it may read. */
+internal sealed interface ChapterOrigin {
+    /** Whether pages may come from a source, which takes the digest of the first image read of them. */
+    val readsSource: Boolean
+
+    /** A file or folder on this device. The checks at the end read every page without evidence. */
+    data object Files : ChapterOrigin {
+        override val readsSource get() = false
+    }
+
+    /** A source, asked for each page as it is read. Nothing is asked of it only to complete the chapter. */
+    data object Source : ChapterOrigin {
+        override val readsSource get() = true
+    }
+
+    /** A downloaded copy of the chapter's revision, whose [kept] pages are read from files and the others from its source. */
+    class Download(val kept: KeptPages) : ChapterOrigin {
+        override val readsSource get() = true
+    }
+}
+
+/** The pages of a downloaded copy that are in its files, as last looked up. */
+internal interface KeptPages {
+    fun isKept(page: PageId): Boolean
+
+    /** Whether every page of the copy's revision is in its files. */
+    val complete: Boolean
+
+    /** Looks the copy up again, so pages kept since it opened are read from their files. */
+    suspend fun lookAgain()
 }
 
 /** The library cannot reach a chapter's file or folder. */
@@ -115,9 +151,11 @@ internal class ChapterUnavailableException(message: String) : IOException(messag
  * the next frame that draws the end checks the pages still without evidence. Checks never overlap,
  * even while a cancelled one finishes a decode.
  * Nothing is asked of a chapter's source only to complete it, so there the checks read just the
- * pages that failed before a [retry]. While the person stays at its end, with every visible page
- * drawn or failed, the view offers to mark the chapter read once a page failed or lacks evidence that
- * no work in progress can bring. [markRead] then records it as the library's own mark does, apart
+ * pages that failed before a [retry]. Of a download they also read the pages in its files, once the
+ * files were looked up again, and a complete download completes as a file does. While the person
+ * stays at the end of a chapter from a source or a partial download, with every visible page drawn or
+ * failed, the view offers to mark the chapter read once a page failed or lacks evidence that no work
+ * in progress or file can bring. [markRead] then records it as the library's own mark does, apart
  * from the place, and closing waits for it.
  * A chapter loaded as completed is not checked again. The completion is saved with the place, and
  * every later save keeps it. A failed page stays failed until [retry], which looks the chapter up
@@ -749,7 +787,7 @@ class ReaderSession internal constructor(
                     loaded.revision.id != chapter.revision.id -> CHANGED.also { lookingUp = false }
                     else -> {
                         replacingPages = true
-                        val kept = if (loaded.fromSource) pages.filterValues { it.read && it.failure == null } else emptyMap()
+                        val kept = if (loaded.origin.readsSource) pages.filterValues { it.read && it.failure == null } else emptyMap()
                         takePagesOffTheView(except = kept.keys)
                         val keptWork = kept.values.mapTo(HashSet()) { it.job }
                         replacedWork = pageJob.children.filter { it !in keptWork }.toList()
@@ -768,7 +806,7 @@ class ReaderSession internal constructor(
                 val replaced = chapter!!.pages
                 chapter = loaded
                 failures.keys.forEach { completion!!.onRetry(it) }
-                if (loaded.fromSource) retried += failures.keys
+                if (loaded.origin.readsSource) retried += failures.keys
                 // A page kept above may have failed since.
                 failures.keys.forEach { pages.remove(it)?.job?.cancel() }
                 failures.clear()
@@ -1024,6 +1062,7 @@ class ReaderSession internal constructor(
             val endSettled = arrangement.atEnd && visible.all { index ->
                 !chapter.canRead(chapter.revision.pages[index]) || index in failures || pages[index]?.showsWhatIsVisible(lastOfChapter = index == last) == true
             }
+            if (endSettled) lookUpBeforeTheReadMark(chapter)
             state.value = ReaderView.Showing(shown, notice, problem(chapter), ++frame, mode, direction, endSettled && offersReadMark(chapter), claimedPageOffered())
         }
     }
@@ -1044,25 +1083,38 @@ class ReaderSession internal constructor(
     }
 
     /**
-     * Whether the person, at the settled end of [chapter], may mark it read there: it has no file,
-     * and a page failed, or lacks evidence that neither its own work nor the checks will bring.
+     * Whether the person, at the settled end of [chapter], may mark it read there: it has no file
+     * and no complete download, and a page failed, or lacks evidence that neither its own work nor
+     * the checks will bring. Of a download, only once the checks of its kept pages are done.
      * Called under lock.
      */
     private fun offersReadMark(chapter: LoadedChapter): Boolean {
         val completion = completion!!
-        if (!chapter.fromSource || !saving || !arrived || declinedReadMark || marking != null || completion.completed) return false
+        val origin = chapter.origin
+        if (!origin.readsSource || !saving || !arrived || declinedReadMark || marking != null || completion.completed) return false
+        // A download's kept pages are checked first, which the first frame that draws the end starts. Once a page failed,
+        // its files are only looked up again, which settling at the end starts.
+        if (origin is ChapterOrigin.Download && (origin.kept.complete || checks != null || !checked)) return false
         return completion.failedPages.isNotEmpty() || completion.unconfirmedPages.any { index ->
-            pages[index]?.settled != false && index !in retried
+            pages[index]?.settled != false && index !in retried &&
+                !(origin is ChapterOrigin.Download && origin.kept.isKept(chapter.revision.pages[index].id))
         }
     }
 
     /**
      * The pages without evidence that the checks at the end of [chapter] read. Of a source, only
-     * those the person asked for again, once their own work no longer reads them. Called under lock.
+     * those the person asked for again, once their own work no longer reads them. Of a download,
+     * those too, and with [withKept] the pages in its files. Called under lock.
      */
-    private fun pagesToCheck(chapter: LoadedChapter, completion: ChapterCompletion): List<Int> = completion.unconfirmedPages.filter { index ->
-        !chapter.fromSource || (index in retried && pages[index]?.settled != false)
-    }
+    private fun pagesToCheck(chapter: LoadedChapter, completion: ChapterCompletion, withKept: Boolean = !checked): List<Int> =
+        completion.unconfirmedPages.filter { index ->
+            val retriedAndSettled = index in retried && pages[index]?.settled != false
+            when (val origin = chapter.origin) {
+                ChapterOrigin.Files -> true
+                ChapterOrigin.Source -> retriedAndSettled
+                is ChapterOrigin.Download -> (withKept && origin.kept.isKept(chapter.revision.pages[index].id)) || retriedAndSettled
+            }
+        }
 
     /** What keeps pages of the chapter from being shown, wherever they are, and what can be done about it. Called under lock. */
     private fun problem(chapter: LoadedChapter): ReaderProblem? {
@@ -1082,13 +1134,19 @@ class ReaderSession internal constructor(
      * at the first page that fails, except one that does not fit beside the view. Called under lock.
      */
     private fun checkPagesWithoutEvidence(chapter: LoadedChapter, completion: ChapterCompletion) {
+        val origin = chapter.origin
+        // A download's kept pages are checked once at each arrival, after its files are looked up again.
+        val withKept = !checked
+        val lookAgain = origin is ChapterOrigin.Download && withKept
         // Of a source, a page is checked once for each retry, also when its own work ends during a check of others.
-        if (checks != null || (checked && !chapter.fromSource) || completion.failedPages.isNotEmpty() || pagesToCheck(chapter, completion).isEmpty()) return
+        if (checks != null || (checked && origin == ChapterOrigin.Files) || completion.failedPages.isNotEmpty()) return
+        if (!lookAgain && pagesToCheck(chapter, completion).isEmpty()) return
         checked = true
         checks = pageWork.launch {
             try {
+                if (lookAgain) lookUpKeptPages(origin as ChapterOrigin.Download)
                 checking.withLock {
-                    for (index in synchronized(lock) { pagesToCheck(chapter, completion) }) {
+                    for (index in synchronized(lock) { pagesToCheck(chapter, completion, withKept) }) {
                         val attempt = synchronized(lock) { completion.attempt(index).takeUnless { completion.isConfirmed(index) } } ?: continue
                         val readable = checkPage(chapter, index, attempt)
                         synchronized(lock) { retried -= index }
@@ -1100,6 +1158,37 @@ class ReaderSession internal constructor(
                 synchronized(lock) { if (checks === self) checks = null }
             }
             refresh()
+        }
+    }
+
+    /**
+     * Looks the files of [chapter]'s download up again once the person settled at its end while a page failed, which
+     * keeps the checks from running, so a copy that completed meanwhile offers no read mark. Called under lock.
+     */
+    private fun lookUpBeforeTheReadMark(chapter: LoadedChapter) {
+        val origin = chapter.origin as? ChapterOrigin.Download ?: return
+        val completion = completion ?: return
+        if (!saving || !arrived || checked || checks != null || completion.completed || completion.failedPages.isEmpty() || origin.kept.complete) return
+        checked = true
+        checks = pageWork.launch {
+            try {
+                lookUpKeptPages(origin)
+            } finally {
+                val self = currentCoroutineContext()[Job]
+                synchronized(lock) { if (checks === self) checks = null }
+            }
+            refresh()
+        }
+    }
+
+    /** Looks the download's files up again. When that fails, the pages kept when it was last looked up are checked. */
+    private suspend fun lookUpKeptPages(origin: ChapterOrigin.Download) {
+        try {
+            origin.kept.lookAgain()
+        } catch (failure: CancellationException) {
+            throw failure
+        } catch (_: Exception) {
+            // The files known before are still checked, and the source is not asked for the others.
         }
     }
 
@@ -1496,7 +1585,7 @@ class ReaderSession internal constructor(
             val undecided = synchronized(lock) {
                 if (decodedOnce) return
                 decodedOnce = true
-                chapter?.fromSource == true && !completion!!.isConfirmed(index)
+                chapter?.origin?.readsSource == true && !completion!!.isConfirmed(index)
             }
             if (undecided) refresh()
         }
@@ -1614,6 +1703,7 @@ class ReaderSession internal constructor(
 
     private fun describeOpening(failure: Exception): PageProblem = when (failure) {
         is SourceFailure -> PageProblem(failure.problem.explanation(), RETRY)
+        is DownloadUnavailableException -> PageProblem("This chapter's source no longer lists it, and its whole download can't be read on this device now.", RETRY)
         is ChapterUnavailableException, is IOException ->
             PageProblem("Renkan can't open this chapter's file. Rescan your library or relink the chapter.", REACH)
         else -> PageProblem("This chapter can't be opened.", RETRY)
@@ -1623,7 +1713,19 @@ class ReaderSession internal constructor(
         is SourceFailure -> PageProblem(failure.problem.explanation(), RETRY)
         is BudgetExceededException -> PageProblem("This page is too large to show on this device.", RETRY)
         is PageStorageException -> PageProblem("There isn't enough storage to show this page.", RETRY)
-        else -> if (chapter?.fromSource == true) describeSourcePage(failure) else describeFilePage(failure)
+        else -> when (chapter?.origin) {
+            is ChapterOrigin.Download -> describeDownloadedPage(failure)
+            ChapterOrigin.Source -> describeSourcePage(failure)
+            else -> describeFilePage(failure)
+        }
+    }
+
+    /** A downloaded page whose file no longer holds what was kept is downloaded again, never asked of the source here. */
+    private fun describeDownloadedPage(failure: Exception): PageProblem = when (failure) {
+        is StoredPageException -> PageProblem("This downloaded page is damaged. Download it again to read it.", DOWNLOAD_AGAIN)
+        is StoredPageUnreadableException -> PageProblem("This device couldn't read the downloaded page. Try again.", RETRY)
+        is PageNotDownloadedException -> PageProblem("This page wasn't downloaded, and its source can't be asked for it now.", RETRY)
+        else -> describeSourcePage(failure)
     }
 
     private fun describeSourcePage(failure: Exception): PageProblem = when (failure) {
@@ -1667,6 +1769,7 @@ class ReaderSession internal constructor(
         const val EDGE = 0.5
 
         val RETRY = setOf(ReaderAction.Retry)
+        val DOWNLOAD_AGAIN = setOf(ReaderAction.DownloadAgain, ReaderAction.Retry)
         val RESCAN = setOf(ReaderAction.Rescan)
         val REACH = setOf(ReaderAction.Retry, ReaderAction.Relink, ReaderAction.Rescan)
     }
