@@ -10,6 +10,7 @@ import android.app.job.JobService
 import android.content.pm.PackageManager
 import android.os.Build
 import android.util.Log
+import app.renkan.library.AndroidNotificationChannels.DOWNLOADS
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -32,7 +33,7 @@ class DownloadJobService : JobService() {
     private val manager by lazy { getSystemService(NotificationManager::class.java) }
 
     override fun onStartJob(params: JobParameters): Boolean {
-        manager.createNotificationChannel(NotificationChannel(CHANNEL, "Downloads", NotificationManager.IMPORTANCE_LOW))
+        manager.createNotificationChannel(NotificationChannel(DOWNLOADS, "Downloads", NotificationManager.IMPORTANCE_LOW))
         show(params, notices.start(params.jobId, params))
         starts.start(params.jobId, {
             try {
@@ -78,7 +79,7 @@ class DownloadJobService : JobService() {
         val open = packageManager.getLaunchIntentForPackage(packageName)?.let {
             PendingIntent.getActivity(this, 0, it, PendingIntent.FLAG_IMMUTABLE)
         }
-        val notification = Notification.Builder(this, CHANNEL)
+        val notification = Notification.Builder(this, DOWNLOADS)
             .setSmallIcon(android.R.drawable.stat_sys_download)
             .setContentTitle(notice.title)
             .setContentText(notice.text)
@@ -96,9 +97,5 @@ class DownloadJobService : JobService() {
 
     private fun clear(params: JobParameters) {
         if (notices.end(params.jobId) && Build.VERSION.SDK_INT < 34) manager.cancel(DownloadJobScheduler.JOB_ID)
-    }
-
-    private companion object {
-        const val CHANNEL = "downloads"
     }
 }
