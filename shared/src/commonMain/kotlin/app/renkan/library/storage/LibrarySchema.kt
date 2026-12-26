@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 22
+    const val VERSION = 23
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -922,6 +922,7 @@ internal object LibrarySchema {
             WHERE state <> 'releasing' AND EXISTS (SELECT 1 FROM offline_page p WHERE p.copy_id = offline_copy.id)
             """,
         ),
+        listOf("ALTER TABLE offline_copy ADD COLUMN eligible_since INTEGER"),
     )
 
     /**
