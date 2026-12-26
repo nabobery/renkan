@@ -1146,6 +1146,9 @@ class DesktopScheduledBackupsTest {
             assertNull(off.problem)
             assertFalse(off.scheduled)
             assertFalse(Files.exists(settings))
+            val checked = Properties().apply { Files.newInputStream(journal).use(::load) }
+            assertNull(checked.getProperty("pruning"))
+            assertEquals(CopyResult.CleanupIncomplete.name, checked.getProperty("result"))
         } finally {
             held.release()
             try {
