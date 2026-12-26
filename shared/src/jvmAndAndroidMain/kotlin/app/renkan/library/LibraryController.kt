@@ -103,6 +103,7 @@ import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -234,6 +235,8 @@ class LibraryController internal constructor(
 
     /** Held while an action starts or a removal or restore is accepted, so neither misses the other. */
     private val admission = Any()
+    private val downloadJobs = SupervisorJob(scope.coroutineContext[Job])
+    private val downloadScope = CoroutineScope(scope.coroutineContext + downloadJobs)
 
     /**
      * Removals and restores accepted and not yet shown, during which no action starts and
@@ -1020,16 +1023,24 @@ class LibraryController internal constructor(
     /** Runs [removal] while no Download again deletes pages of a title it checked is in the library, or asks for it. */
     private suspend fun <T> removingTitles(removal: suspend () -> T): T = downloads.let { if (it != null) it.removingTitles(removal) else removal() }
 
-    override fun downloadAgain(chapterId: ChapterId) {
+    private fun launchDownloadRequest(asking: DownloadAgainState? = null, action: suspend (Downloads) -> Unit) {
         val downloads = downloads ?: return
-        val asking = DownloadAgainState(chapterId, pending = true)
-        // One is asked for at a time in a visit, so a second tap while it runs does nothing.
-        while (true) {
-            val before = mutableState.value
-            if (before.downloadAgain?.pending == true) return
-            if (mutableState.compareAndSet(before, before.copy(downloadAgain = asking))) break
+        synchronized(admission) {
+            if (restoreWritesClosed) return
+            if (asking != null) {
+                while (true) {
+                    val before = mutableState.value
+                    if (before.downloadAgain?.pending == true) return
+                    if (mutableState.compareAndSet(before, before.copy(downloadAgain = asking))) break
+                }
+            }
+            downloadScope.launch { action(downloads) }
         }
-        scope.launch {
+    }
+
+    override fun downloadAgain(chapterId: ChapterId) {
+        val asking = DownloadAgainState(chapterId, pending = true)
+        launchDownloadRequest(asking) { downloads ->
             var outcome = DOWNLOAD_NOT_ASKED
             try {
                 outcome = try {
@@ -1052,8 +1063,7 @@ class LibraryController internal constructor(
     }
 
     override fun useNewDownloadPages(chapterId: ChapterId) {
-        val downloads = downloads ?: return
-        scope.launch {
+        launchDownloadRequest { downloads ->
             val notice = try {
                 when (downloads.useNewPages(chapterId)) {
                     NewDownloadPages.Queued -> DOWNLOADING_NEW_PAGES
@@ -1334,9 +1344,9 @@ class LibraryController internal constructor(
      * accepted. Closing waits for an action admitted before it to end, for every chapter to close,
      * including one whose closing started just before, so its last settled place is saved before the
      * library closes, and for every change to the library's organization asked for before it started.
-     * Before closing the database it waits for any restore write or merge accepted before then to
-     * finish. It cancels a database that is still opening and waits for that open to stop, closing the
-     * file if it opened anyway.
+     * It cancels and joins reader download requests. Before closing the database it waits for any
+     * restore write or merge accepted before then to finish. It cancels a database that is still
+     * opening and waits for that open to stop, closing the file if it opened anyway.
      * Later calls return the same job, so an application can quit once it completes without
      * waiting on its interface thread or closing twice.
      */
@@ -1348,6 +1358,8 @@ class LibraryController internal constructor(
             shutdown ?: scope.launch(start = CoroutineStart.ATOMIC) {
                 withContext(NonCancellable) {
                     closeChapter()
+                    downloadJobs.cancelAndJoin()
+                    forgetDownloadAgain()
                     synchronized(sessions) { closing }?.join()
                     running?.cancelAndJoin()
                     edits.close()
