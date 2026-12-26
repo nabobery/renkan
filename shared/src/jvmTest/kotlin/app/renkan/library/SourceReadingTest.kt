@@ -176,6 +176,20 @@ class SourceReadingTest {
     private suspend fun App.addSource(secrets: FakeSecrets) = library.openDatabase().addSource().also { secrets.kept[it] = "key" }
 
     @Test
+    fun onlyChaptersStillListedCanBeSelectedForDownload() = sourceTest {
+        val app = app()
+        val chapters = app.addedChapters(app.addSource(secrets))
+        val edition = app.library.state.value.editions.single().id
+        server.chapters = { ListedChapters("Seed", listOf(ListedChapter("/2", "Second", 2f, listOf("Group B")))) }
+        app.gateway.refresh(edition)
+        app.library.showStored(null)
+        val current = app.library.state.value.editions.single().chapters
+        val listed = current.filter { it.listedBySource }
+        assertEquals(listOf(chapters[1].id), listed.map { it.id })
+        assertEquals("Group B", listed.single().translation)
+    }
+
+    @Test
     fun chapterIsResolvedWhenItOpensSavesNothingUntilMovedAndResumesAfterARestartWithoutItsSource() = sourceTest {
         val first = app()
         val (one, two) = first.addedChapters(first.addSource(secrets))

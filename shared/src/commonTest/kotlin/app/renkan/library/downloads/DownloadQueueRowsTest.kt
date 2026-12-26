@@ -44,6 +44,15 @@ class DownloadQueueRowsTest {
     }
 
     @Test
+    fun aRunningRequestIsCountedBeforeItsPageCountIsKnown() {
+        val running = row(1, north).copy(running = true)
+        val state = DownloadQueueState(listOf(running, row(2, south)))
+        assertEquals(1, state.running)
+        assertEquals(1, state.queued)
+        assertFailsWith<IllegalArgumentException> { DownloadQueueState(listOf(running, row(2, south).copy(running = true))) }
+    }
+
+    @Test
     fun onlyOneQueuedRequestRuns() {
         val progress = DownloadNotice.Progress(1, 4)
         for (status in listOf(DownloadStatus.Waiting(DownloadWait.SignInNeeded), DownloadStatus.Paused(DownloadPause.ByPerson), DownloadStatus.Failed(DownloadFailure.PagesChanged))) {

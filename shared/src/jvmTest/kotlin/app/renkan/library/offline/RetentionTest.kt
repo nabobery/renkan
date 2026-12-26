@@ -6,17 +6,21 @@ import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
 import app.renkan.library.downloads.Retention
+import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.OfflineCopy
 import app.renkan.library.storage.OfflineCopyState
 import app.renkan.library.storage.OfflineCopyStaleException
+import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.withLibrary
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ReaderResources
 import app.renkan.reader.ReaderView
+import app.renkan.source.FakeSecrets
 import app.renkan.source.SourcePage
 import app.renkan.source.StreamingFakeSources
 import kotlin.io.path.exists
@@ -65,7 +69,7 @@ class RetentionTest {
         }
         val pages = ArchiveStaging(root.resolveSibling("pages"), Long.MAX_VALUE)
         return LibraryController(
-            path, PathDocuments(), picker, NoGrants, scope,
+            path, PathDocuments(), picker, NoGrants, scope, LocalChapterIndexer(), {}, open = { db },
             reading = PageReading(ReaderResources(ReaderLimits.Desktop, pages), DesktopPageImaging()),
             remoteChapters = gateway, offlineStore = offlineStore, offline = offline, beforeReading = beforeReading,
         )
@@ -168,7 +172,7 @@ class RetentionTest {
         } finally {
             library.close()
         }
-        assertTrue(db.read { it.offline.inventory().single().rereading })
+        withLibrary(path) { reopened -> assertTrue(reopened.read { it.offline.inventory().single().rereading }) }
     }
 
     @Test
@@ -301,7 +305,9 @@ class RetentionTest {
         } finally {
             library.close()
         }
-        assertEquals(listOf(last.id), db.read { it.offline.inventory().map { row -> row.download.id } })
+        withLibrary(path) { reopened ->
+            assertEquals(listOf(last.id), reopened.read { it.offline.inventory().map { row -> row.download.id } })
+        }
     }
 
     @Test
@@ -323,30 +329,41 @@ class RetentionTest {
     }
 
     @Test
-    fun libraryMarksAndOpeningAnAlreadyReadChapterReachRetention() = queueTest {
-        val chapter = chapters(source()).first()
-        download(chapter)
-        val library = controller()
-        try {
-            val shown = library.state.first { it.loaded }.editions.single().chapters.single { it.id == chapter }
-            library.markRead(shown)
-            library.state.first { it.editions.single().chapters.any { row -> row.id == chapter && row.read } }
-        } finally {
-            library.close()
+    fun libraryMarksAndOpeningAnAlreadyReadChapterReachRetention() = libraryTest { path ->
+        val secrets = FakeSecrets()
+        suspend fun <T> start(action: suspend QueueFixture.() -> T) =
+            withLibrary(path) { db -> queueFixture(db, path, secrets, action) }
+
+        val chapter = start {
+            val id = chapters(source()).first()
+            download(id)
+            val library = controller()
+            try {
+                val shown = library.state.first { it.loaded }.editions.single().chapters.single { it.id == id }
+                library.markRead(shown)
+                library.state.first { it.editions.single().chapters.any { row -> row.id == id && row.read } }
+            } finally {
+                library.close()
+            }
+            id
         }
-        assertTrue(db.read { it.offline.inventory().single().eligibleSince != null })
-        val reopened = controller()
-        try {
-            reopened.state.first { it.loaded }
-            reopened.openChapter(chapter)
-            val reader = reopened.reader.value!!
-            reader.setViewport(400, 600)
-            reader.view.first { it is ReaderView.Showing }
-        } finally {
-            reopened.close()
+        start {
+            assertTrue(db.read { it.offline.inventory().single().eligibleSince != null })
+            val reopened = controller()
+            try {
+                reopened.state.first { it.loaded }
+                reopened.openChapter(chapter)
+                val reader = reopened.reader.value!!
+                reader.setViewport(400, 600)
+                reader.view.first { it is ReaderView.Showing }
+            } finally {
+                reopened.close()
+            }
         }
-        assertTrue(db.read { it.offline.inventory().single().rereading })
-        assertTrue(db.read { it.readingHistory(10, true) }.isEmpty())
+        withLibrary(path) { db ->
+            assertTrue(db.read { it.offline.inventory().single().rereading })
+            assertTrue(db.read { it.readingHistory(10, true) }.isEmpty())
+        }
     }
 
     @Test

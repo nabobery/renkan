@@ -50,6 +50,7 @@ class OfflineStore private constructor(
     private val files: OfflineFiles,
     private val headroomBytes: Long,
     private val clock: () -> Instant,
+    internal val onCompleted: () -> Unit,
 ) : Closeable {
 
     /** Held while a lease is taken and while a copy is marked for deletion, so the two never overlap. */
@@ -246,9 +247,6 @@ class OfflineStore private constructor(
     }
 
     @Volatile
-    internal var onCompleted: () -> Unit = {}
-
-    @Volatile
     internal var withDownloadStopped: suspend (ChapterId, suspend () -> Unit) -> Unit = { _, block -> block() }
 
     private val freed = MutableStateFlow(0L)
@@ -394,14 +392,19 @@ class OfflineStore private constructor(
          *
          * @throws OfflineStoreBusyException when another process, or another store in this one, owns it. Nothing is changed then.
          */
-        suspend fun open(root: Path, library: LibraryDatabase, headroomBytes: Long = DEFAULT_HEADROOM_BYTES): OfflineStore =
-            open(root, LibraryOfflineRows(library), headroomBytes)
+        suspend fun open(
+            root: Path,
+            library: LibraryDatabase,
+            headroomBytes: Long = DEFAULT_HEADROOM_BYTES,
+            onCompleted: () -> Unit = {},
+        ): OfflineStore = open(root, LibraryOfflineRows(library), headroomBytes, onCompleted = onCompleted)
 
         internal suspend fun open(
             root: Path,
             rows: OfflineRows,
             headroomBytes: Long = DEFAULT_HEADROOM_BYTES,
             files: OfflineFiles = OfflineFiles.System,
+            onCompleted: () -> Unit = {},
             clock: () -> Instant = Clock.System::now,
         ): OfflineStore {
             require(headroomBytes >= 0)
@@ -418,7 +421,7 @@ class OfflineStore private constructor(
                     channel = FileChannel.open(real.resolve(OWNER_LOCK), CREATE, WRITE)
                     lock = channel?.tryLock() ?: throw OfflineStoreBusyException()
                 }
-                store = OfflineStore(reserved!!, rows, channel!!, lock!!, files, headroomBytes, clock)
+                store = OfflineStore(reserved!!, rows, channel!!, lock!!, files, headroomBytes, clock, onCompleted)
                 store.reconcile()
                 return store
             } catch (failure: Throwable) {

@@ -1,5 +1,6 @@
 package app.renkan.library.storage
 
+import app.renkan.library.downloads.NextUnreadChapter
 import kotlin.jvm.JvmInline
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
@@ -123,6 +124,9 @@ interface DownloadRequestsReader {
     fun request(id: DownloadRequestId): DownloadRequest?
 
     fun requestFor(chapterId: ChapterId): DownloadRequest?
+
+    /** The source chapters of one title in listing order, with their current reading and download facts. */
+    fun candidates(editionId: EditionId): List<NextUnreadChapter>
 
     /**
      * The first queued request of an edition in the library, in queue order, that may be tried at [now], of a source

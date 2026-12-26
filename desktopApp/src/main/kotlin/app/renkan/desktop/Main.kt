@@ -2,6 +2,7 @@ package app.renkan.desktop
 
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -20,6 +21,10 @@ import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.downloads.DesktopNetworkPolicy
+import app.renkan.library.offline.DesktopDownloadSource
+import app.renkan.library.offline.DownloadRuntime
+import app.renkan.library.offline.LazyOfflineStore
 import app.renkan.library.offline.OfflineStore
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
@@ -35,10 +40,9 @@ import java.nio.file.Files
 import java.nio.file.Path
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.launch
 
 fun main() {
@@ -46,13 +50,19 @@ fun main() {
     val picker = DesktopChapterPicker()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     lateinit var backups: DesktopRestores
+    lateinit var library: LibraryController
+    val shown = MutableStateFlow(false)
     val libraryReady = CompletableDeferred<LibraryController>()
-    val offlineStore = scope.async(start = CoroutineStart.LAZY) {
-        OfflineStore.open(data.resolve("offline"), libraryReady.await().openDatabase())
+    val offlineStore = LazyOfflineStore {
+        val owner = libraryReady.await()
+        OfflineStore.open(data.resolve("offline"), owner.openDatabase(), onCompleted = owner::downloadCompleted)
     }
-    val library = LibraryController(
+    val store = offlineStore::get
+    val downloads = DownloadRuntime(
+        { library.openDatabase() }, store, DesktopDownloadSource, shown, DesktopNetworkPolicy(), scope, canRequest = false,
+    )
+    library = LibraryController(
         databasePath = data.resolve("library.db").toString(),
-        offlineStore = offlineStore::await,
         documents = PathDocuments(),
         picker = picker,
         grants = NoGrants,
@@ -61,7 +71,10 @@ fun main() {
             ReaderResources(ReaderLimits.Desktop, ArchiveStaging(data.resolve("pages"), MAX_PAGE_COPY_BYTES)),
             DesktopPageImaging(),
         ),
+        onEditionRemoved = { downloads.queue?.editionRemoved(it) },
         beforeReading = { backups.current()::end },
+        downloads = downloads.readerRequests,
+        offlineStore = store,
     )
     libraryReady.complete(library)
     val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Desktop.run { inputBytes + tileBytes } - OTHER_HEAP_BYTES
@@ -77,15 +90,16 @@ fun main() {
             if (!quitting) {
                 quitting = true
                 interfaceScope.launch {
+                    downloads.close()
                     schedule.close()
                     exports.close()
                     backups.end()
                     library.closeInBackground().join()
-                    if (offlineStore.isCompleted && !offlineStore.isCancelled) {
-                        val store = offlineStore.await()
-                        runCatching { store.close() }
+                    try {
+                        offlineStore.close()
+                    } finally {
+                        exitApplication()
                     }
-                    exitApplication()
                 }
             }
         }
@@ -97,12 +111,17 @@ fun main() {
             }
             onDispose { desktop?.setQuitHandler(null) }
         }
+        val windowState = rememberWindowState(size = DpSize(960.dp, 720.dp))
         Window(
             onCloseRequest = quit,
-            state = rememberWindowState(size = DpSize(960.dp, 720.dp)),
+            state = windowState,
             title = "Renkan",
             icon = rememberVectorPainter(RenkanLogo),
         ) {
+            LaunchedEffect(windowState.isMinimized) {
+                shown.value = !windowState.isMinimized
+                if (shown.value) downloads.shown()
+            }
             LaunchedEffect(window) {
                 window.minimumSize = Dimension(360, 480)
                 picker.owner = window
@@ -111,7 +130,7 @@ fun main() {
                     override fun windowGainedFocus(e: WindowEvent) = schedule.foreground()
                 })
             }
-            RenkanApp(library, backups = backupWindow, schedule = schedule, exports = exports)
+            RenkanApp(library, backups = backupWindow, schedule = schedule, exports = exports, downloads = downloads.controller.collectAsState().value)
         }
     }
 }

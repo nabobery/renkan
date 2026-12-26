@@ -8,7 +8,6 @@ import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.OfflineCopyId
 import kotlinx.coroutines.CancellationException
-import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.channels.Channel
@@ -19,56 +18,41 @@ import kotlinx.coroutines.withContext
 
 /** Runs retention against the launcher’s store. A failed cleanup never fails a reader save. */
 internal class DownloadStorageController(
-    offlineStore: suspend () -> OfflineStore?,
+    private val offlineStore: suspend () -> OfflineStore?,
     scope: CoroutineScope,
-    database: suspend () -> LibraryDatabase,
-    open: () -> Set<ChapterId>,
+    private val database: suspend () -> LibraryDatabase,
+    private val open: () -> Set<ChapterId>,
 ) : DownloadStorage {
     private val passes = Channel<Unit>(Channel.CONFLATED).apply { trySend(Unit) }
-    private val ready = CompletableDeferred<RetentionPass>()
     private val access = Mutex()
     private var closed = false
     private val worker = scope.launch {
         try {
-            val db = database()
-            val store = checkNotNull(offlineStore()) { "Downloads are unavailable." }
-            try {
-                store.onCompleted = ::schedule
-                val retention = RetentionPass(db, store, open)
-                ready.complete(retention)
-                for (signal in passes) {
-                    try {
-                        access.withLock { retention.run() }
-                    } catch (cancelled: CancellationException) {
-                        throw cancelled
-                    } catch (_: Exception) {
-                        // The next pass retries unmarked copies. Startup finishes committed deletions.
-                    }
-                }
-            } finally {
-                withContext(NonCancellable) {
-                    access.withLock {
-                        closed = true
-                        store.onCompleted = {}
-                    }
+            for (signal in passes) {
+                try {
+                    use { run() }
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: Exception) {
+                    // The next pass retries the store and any unmarked copies.
                 }
             }
-        } catch (failure: Exception) {
-            ready.completeExceptionally(failure)
-            if (failure is CancellationException) throw failure
+        } finally {
+            withContext(NonCancellable) {
+                access.withLock { closed = true }
+            }
         }
-    }.also { it.invokeOnCompletion { ready.cancel() } }
+    }
 
     fun schedule() {
         passes.trySend(Unit)
     }
 
-    private suspend fun <T> use(block: suspend RetentionPass.() -> T): T {
-        val retention = ready.await()
-        return access.withLock {
-            check(!closed)
-            retention.block()
-        }
+    private suspend fun <T> use(block: suspend RetentionPass.() -> T): T = access.withLock {
+        check(!closed)
+        val db = database()
+        val files = checkNotNull(offlineStore()) { "Downloads are unavailable." }
+        RetentionPass(db, files, open).block()
     }
 
     override suspend fun usage() = use { usage() }
