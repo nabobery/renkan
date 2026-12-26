@@ -15,14 +15,17 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getBoundsInRoot
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollAction
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
@@ -87,12 +90,19 @@ class DownloadQueueScreenTest {
             DownloadPause.entries.map { DownloadStatus.Paused(it) to pauseWords.getValue(it) } +
             DownloadFailure.entries.map { DownloadStatus.Failed(it) to failureWords.getValue(it) }
 
-    private fun androidx.compose.ui.test.ComposeUiTest.show(initial: DownloadQueueState, update: ((DownloadQueueState) -> Unit) -> Unit = {}) {
+    private fun androidx.compose.ui.test.ComposeUiTest.show(
+        initial: DownloadQueueState,
+        notificationStatus: NotificationStatus = NotificationStatus.NotApplicable,
+        modifier: Modifier = Modifier,
+        update: ((DownloadQueueState) -> Unit) -> Unit = {},
+    ) {
         var state by mutableStateOf(initial)
         update { state = it }
         setContent {
             DownloadQueueScreen(
                 state = state,
+                notificationStatus = notificationStatus,
+                modifier = modifier,
                 onBack = { calls += "back" },
                 onPauseAll = { calls += "pauseAll" },
                 onResumeAll = { calls += "resumeAll" },
@@ -154,6 +164,37 @@ class DownloadQueueScreenTest {
     }
 
     @Test
+    fun notificationWarningStaysAtTheTopWhileOnlyTheQueueMessageIsCentred() = runComposeUiTest {
+        var set: (DownloadQueueState) -> Unit = {}
+        show(DownloadQueueState(loading = true), NotificationStatus.Off, Modifier.size(400.dp, 700.dp)) { set = it }
+        fun checkLayout(message: String?) {
+            waitForIdle()
+            val viewport = onNode(hasScrollAction()).getBoundsInRoot()
+            val warning = onNodeWithText("Download notifications are off").assertIsDisplayed().getBoundsInRoot()
+            assertTrue(warning.top - viewport.top in 0.dp..24.dp, "Warning at ${warning.top}, list at ${viewport.top}")
+            if (message != null) {
+                val button = onNodeWithText("Open settings").getBoundsInRoot()
+                val expected = (maxOf(warning.bottom, button.bottom) + viewport.bottom) / 2
+                val text = onNodeWithText(message).getBoundsInRoot()
+                val center = (text.top + text.bottom) / 2
+                assertTrue(center in (expected - 4.dp)..(expected + 4.dp), "Message at $center, expected near $expected")
+            }
+        }
+        checkLayout("Loading downloads…")
+        set(DownloadQueueState())
+        checkLayout(NO_DOWNLOADS)
+        set(DownloadQueueState(listOf(row(1))))
+        checkLayout(null)
+    }
+
+    @Test
+    fun aShortEmptyQueueCanScrollPastTheWarningAndBack() = runComposeUiTest {
+        show(DownloadQueueState(), NotificationStatus.Off, Modifier.size(320.dp, 120.dp))
+        onNodeWithText(NO_DOWNLOADS).performScrollTo().assertIsDisplayed()
+        onNodeWithText("Open settings").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
     fun largeTextKeepsTheExplanationTogetherAboveTheSettingsButton() = runComposeUiTest {
         setContent {
             CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
@@ -161,9 +202,9 @@ class DownloadQueueScreenTest {
             }
         }
         val explanation = onNode(hasText("Download notifications are off") and hasText("Download progress won't show outside the app."))
-            .assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-        val button = onNodeWithText("Open settings").assertIsDisplayed().fetchSemanticsNode().boundsInRoot
-        assertTrue(button.top >= explanation.bottom)
+            .assertIsDisplayed().getBoundsInRoot()
+        val button = onNodeWithText("Open settings").assertIsDisplayed().getBoundsInRoot()
+        assertTrue(button.top >= explanation.bottom + 8.dp)
     }
 
     @Test

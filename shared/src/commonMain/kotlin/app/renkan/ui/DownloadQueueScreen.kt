@@ -10,14 +10,17 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -25,6 +28,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -152,23 +157,27 @@ fun DownloadQueueScreen(
         },
         contentWindowInsets = WindowInsets.safeDrawing,
     ) { innerPadding ->
+        val content = Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding)
+        if (state.rows.isEmpty()) {
+            BoxWithConstraints(content) {
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = maxHeight)) {
+                    if (notificationStatus.downloadsOff) NotificationsOffRow(onOpenNotificationSettings)
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        if (state.loading) "Loading downloads…" else NO_DOWNLOADS,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.weight(1f))
+                }
+            }
+            return@Scaffold
+        }
         val list = rememberLazyListState()
         val positions = remember(state) { state.rows.mapIndexed { index, row -> row.key to index }.toMap() }
-        LazyColumn(
-            Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding),
-            state = list,
-            verticalArrangement = if (state.rows.isEmpty()) Arrangement.Center else Arrangement.Top,
-        ) {
-            if (state.rows.isEmpty()) item(key = "empty") {
-                if (notificationStatus.downloadsOff) NotificationsOffRow(onOpenNotificationSettings)
-                Text(
-                    if (state.loading) "Loading downloads…" else NO_DOWNLOADS,
-                    modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodyMedium,
-                    textAlign = TextAlign.Center,
-                )
-            }
+        LazyColumn(content, state = list) {
             state.sections.forEachIndexed { sectionIndex, section ->
                 item(key = section.key) {
                     if (sectionIndex == 0 && notificationStatus.downloadsOff) NotificationsOffRow(onOpenNotificationSettings)
@@ -188,6 +197,7 @@ internal fun NotificationsOffRow(onOpenSettings: () -> Unit) {
     FlowRow(
         Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
         itemVerticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}) {
