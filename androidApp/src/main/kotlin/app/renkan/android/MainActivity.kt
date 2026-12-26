@@ -6,6 +6,7 @@ import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
@@ -32,6 +33,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             RenkanApp(
                 library = application.library,
+                downloads = application.downloads.controller.collectAsState().value,
                 repositories = application.repositories,
                 extensions = application.extensions,
                 sources = application.sources,
@@ -41,6 +43,16 @@ class MainActivity : ComponentActivity() {
                 backHandler = { enabled, onBack -> BackHandler(enabled, onBack) },
             )
         }
+    }
+
+    override fun onStart() {
+        super.onStart()
+        (application as RenkanApplication).activityShown(true)
+    }
+
+    override fun onStop() {
+        (application as RenkanApplication).activityShown(false)
+        super.onStop()
     }
 
     override fun onNewIntent(intent: Intent) {

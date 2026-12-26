@@ -56,6 +56,16 @@ internal class ListedChapter(
 
 internal class OutsideDetails(val title: OutsideTitle, val chapters: ListingPage<ListedChapter>)
 
+internal class DownloadDetails(
+    val id: DownloadRequestId,
+    val hidden: Boolean,
+    val source: SourceInstanceId?,
+    val title: String,
+    val chapter: String,
+    val pages: Int,
+    val kept: Int,
+)
+
 internal class ListedHistory(
     val chapterId: ChapterId,
     val editionId: EditionId,
@@ -274,6 +284,36 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
             imported = row.getLong(10) == 1L,
         )
     }
+
+    internal fun downloadDetails(running: DownloadRequestId?): Map<DownloadRequestId, DownloadDetails> = list(
+        """
+        SELECT d.id, r.source_instance_id, s.title, CASE WHEN i.chapter_id IS NOT NULL THEN i.name ELSE rc.name END, c.number, c.translation, $HIDDEN,
+            CASE WHEN d.id = ?1 THEN (SELECT count(*) FROM page WHERE manifest_revision_id = d.manifest_revision_id) ELSE 0 END,
+            CASE WHEN d.id = ?1 THEN (
+                SELECT count(*) FROM offline_page WHERE copy_id = (
+                    SELECT id FROM offline_copy WHERE chapter_id = d.chapter_id AND manifest_revision_id = d.manifest_revision_id
+                )
+            ) ELSE 0 END
+        FROM download_request d JOIN chapter c ON c.id = d.chapter_id
+        JOIN edition e ON e.id = c.edition_id JOIN series s ON s.id = e.series_id
+        LEFT JOIN remote_edition r ON r.edition_id = e.id
+        LEFT JOIN remote_chapter rc ON rc.chapter_id = c.id
+        LEFT JOIN imported_chapter i ON i.chapter_id = c.id
+        """,
+        running?.value,
+    ) {
+        val hidden = it.getLong(6) == 1L
+        val name = it.textOrNull(3)?.takeIf(String::isNotBlank)
+            ?: it.textOrNull(4)?.takeIf(String::isNotBlank)?.let { number -> "Chapter $number" }
+            ?: "Chapter"
+        val translation = it.textOrNull(5)?.takeIf(String::isNotBlank)
+        DownloadDetails(
+            DownloadRequestId(it.getText(0)), hidden, if (hidden) null else it.textOrNull(1)?.let(::SourceInstanceId),
+            if (hidden) "Hidden title" else it.getText(2),
+            if (hidden) "Hidden chapter" else listOfNotNull(name, translation).joinToString(" · "),
+            it.getLong(7).toInt(), it.getLong(8).toInt(),
+        )
+    }.associateBy { it.id }
 
     internal fun history(limit: Int, includeHidden: Boolean): List<ListedHistory> {
         val visible = if (includeHidden) "1" else "NOT $HIDDEN"

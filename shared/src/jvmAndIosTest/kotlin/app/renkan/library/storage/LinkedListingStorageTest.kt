@@ -1,5 +1,6 @@
 package app.renkan.library.storage
 
+import app.renkan.library.downloads.NextUnread
 import app.renkan.library.storage.SourceLinkFixture.book
 import app.renkan.library.storage.SourceLinkFixture.linkWrite
 import app.renkan.library.storage.SourceLinkFixture.later
@@ -25,8 +26,8 @@ class LinkedListingStorageTest {
     private fun listing(vararg keys: String) = SourceLinkFixture.listing(keys.toList())
 
     /** A library of one title, linked to a source with [first] listed. Returns the edition. */
-    private suspend fun linked(path: String, vararg first: String): EditionId {
-        val edition = SourceLinkFixture.restore(path, listOf(SourceLinkFixture.title(chapters = chapters()))).getValue(series)
+    private suspend fun linked(path: String, vararg first: String, imported: List<ChapterRestore> = chapters()): EditionId {
+        val edition = SourceLinkFixture.restore(path, listOf(SourceLinkFixture.title(chapters = imported))).getValue(series)
         val source = SourceLinkFixture.addSources(path)[0]
         withLibrary(path) { db ->
             val ticket = db.read { it.remote.sourceTicket(source) }
@@ -80,6 +81,54 @@ class LinkedListingStorageTest {
             }
         }
         return edition
+    }
+
+    @Test
+    fun importedPartialProgressDoesNotMakeAChapterRead() = libraryTest { path ->
+        val partial = SourceLinkFixture.chapter(book("B1"), reading = ImportedReadingFacts(isRead = false, lastPage = 5))
+        val edition = linked(path, book("B1"), imported = listOf(partial))
+        val chapter = keys(path, edition).keys.single()
+        withLibrary(path) { db ->
+            assertEquals(listOf(chapter), db.read { NextUnread.pick(it.downloads.candidates(edition), 1) })
+        }
+    }
+
+    @Test
+    fun queueFallsBackToTheNumberOrChapterWhenImportedLabelsAreBlank() = libraryTest { path ->
+        val numbered = ChapterRestore(ImportedChapterFacts(book("B1"), name = ""), shownNumber = "1", shownTranslation = " ")
+        val unnamed = ChapterRestore(ImportedChapterFacts(book("B2"), name = " "), shownNumber = " ", shownTranslation = "")
+        val edition = linked(path, book("B1"), book("B2"), imported = listOf(numbered, unnamed))
+        val ids = rows(path, edition).map { it.id }
+        withLibrary(path) { db ->
+            val requests = db.write { it.downloads.enqueue(ids, DownloadOrigin.Person, later) }
+            val details = db.read { it.display.downloadDetails(null) }
+            assertEquals(listOf("Chapter 1", "Chapter"), requests.map { details.getValue(it.id).chapter })
+        }
+    }
+
+    @Test
+    fun queueUsesTheSameChapterNameAsTheLinkedListing() = libraryTest { path ->
+        val edition = linked(path, book("B2"))
+        val chapter = rows(path, edition).first()
+        withLibrary(path) { db ->
+            db.write { it.downloads.enqueue(listOf(chapter.id), DownloadOrigin.Person, later) }
+            assertEquals(chapter.name, db.read { it.display.downloadDetails(null).values.single().chapter })
+        }
+    }
+
+    @Test
+    fun onlyListedChaptersWithoutActiveReadingClaimsAreNext() = libraryTest { path ->
+        val edition = linked(path, book("B1"), book("B2"), book("B3"))
+        refresh(path, edition, book("B1"), book("B3"))
+        val byKey = keys(path, edition).entries.associate { it.value to it.key }
+        val first = byKey.getValue(book("B1"))
+        val third = byKey.getValue(book("B3"))
+        withLibrary(path) { db ->
+            suspend fun next() = db.read { NextUnread.pick(it.downloads.candidates(edition), 5) }
+            assertEquals(listOf(third), next())
+            db.write { it.imports.discardReading(first, 0) }
+            assertEquals(listOf(first, third), next())
+        }
     }
 
     @Test

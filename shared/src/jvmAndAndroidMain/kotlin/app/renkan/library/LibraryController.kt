@@ -103,6 +103,7 @@ import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.currentCoroutineContext
@@ -166,6 +167,7 @@ class LibraryController internal constructor(
     private val remoteChapters: RemoteChapters? = null,
     private val links: RemoteLinks? = null,
     private val beforeReading: () -> suspend () -> Unit = { {} },
+    private val onEditionRemoved: suspend (EditionId) -> Unit = {},
     private val offline: OfflineChapters? = null,
     private val downloads: Downloads? = null,
     open: suspend (String) -> LibraryDatabase = { LibraryDatabase.open(it) },
@@ -180,12 +182,13 @@ class LibraryController internal constructor(
         reading: PageReading? = null,
         remoteChapters: RemoteChapters? = null,
         links: RemoteLinks? = null,
+        onEditionRemoved: suspend (EditionId) -> Unit = {},
         beforeReading: () -> suspend () -> Unit = { {} },
         offline: OfflineChapters? = null,
         downloads: Downloads? = null,
     ) : this(
         databasePath, documents, picker, grants, scope, LocalChapterIndexer(), {}, reading, remoteChapters, links, beforeReading,
-        offline = offline, downloads = downloads,
+        onEditionRemoved = onEditionRemoved, offline = offline, downloads = downloads,
     )
 
     private val mutableState = LibraryPublications(LibraryState(readsSources = reading != null && remoteChapters != null))
@@ -232,6 +235,8 @@ class LibraryController internal constructor(
 
     /** Held while an action starts or a removal or restore is accepted, so neither misses the other. */
     private val admission = Any()
+    private val downloadJobs = SupervisorJob(scope.coroutineContext[Job])
+    private val downloadScope = CoroutineScope(scope.coroutineContext + downloadJobs)
 
     /**
      * Removals and restores accepted and not yet shown, during which no action starts and
@@ -673,6 +678,14 @@ class LibraryController internal constructor(
         val title = if (edition.importedFrom == null) edition.label() else "Imported title"
         editAlone(refusal = "“$title” wasn't removed because another action was running. Try again.") { db ->
             removingTitles { db.write { it.removeEdition(editionId, Clock.System.now()) } }
+            if (edition.fromSource) {
+                try {
+                    onEditionRemoved(editionId)
+                } catch (failure: Exception) {
+                    if (failure is CancellationException) throw failure
+                    // The removal and the pause of its requests have already committed.
+                }
+            }
             val kept = if (edition.importedFrom != null) {
                 "Renkan keeps the imported chapters and reading data so you can restore them."
             } else if (edition.fromSource) {
@@ -1010,16 +1023,24 @@ class LibraryController internal constructor(
     /** Runs [removal] while no Download again deletes pages of a title it checked is in the library, or asks for it. */
     private suspend fun <T> removingTitles(removal: suspend () -> T): T = downloads.let { if (it != null) it.removingTitles(removal) else removal() }
 
-    override fun downloadAgain(chapterId: ChapterId) {
+    private fun launchDownloadRequest(asking: DownloadAgainState? = null, action: suspend (Downloads) -> Unit) {
         val downloads = downloads ?: return
-        val asking = DownloadAgainState(chapterId, pending = true)
-        // One is asked for at a time in a visit, so a second tap while it runs does nothing.
-        while (true) {
-            val before = mutableState.value
-            if (before.downloadAgain?.pending == true) return
-            if (mutableState.compareAndSet(before, before.copy(downloadAgain = asking))) break
+        synchronized(admission) {
+            if (restoreWritesClosed) return
+            if (asking != null) {
+                while (true) {
+                    val before = mutableState.value
+                    if (before.downloadAgain?.pending == true) return
+                    if (mutableState.compareAndSet(before, before.copy(downloadAgain = asking))) break
+                }
+            }
+            downloadScope.launch { action(downloads) }
         }
-        scope.launch {
+    }
+
+    override fun downloadAgain(chapterId: ChapterId) {
+        val asking = DownloadAgainState(chapterId, pending = true)
+        launchDownloadRequest(asking) { downloads ->
             var outcome = DOWNLOAD_NOT_ASKED
             try {
                 outcome = try {
@@ -1042,8 +1063,7 @@ class LibraryController internal constructor(
     }
 
     override fun useNewDownloadPages(chapterId: ChapterId) {
-        val downloads = downloads ?: return
-        scope.launch {
+        launchDownloadRequest { downloads ->
             val notice = try {
                 when (downloads.useNewPages(chapterId)) {
                     NewDownloadPages.Queued -> DOWNLOADING_NEW_PAGES
@@ -1324,9 +1344,9 @@ class LibraryController internal constructor(
      * accepted. Closing waits for an action admitted before it to end, for every chapter to close,
      * including one whose closing started just before, so its last settled place is saved before the
      * library closes, and for every change to the library's organization asked for before it started.
-     * Before closing the database it waits for any restore write or merge accepted before then to
-     * finish. It cancels a database that is still opening and waits for that open to stop, closing the
-     * file if it opened anyway.
+     * It cancels and joins reader download requests. Before closing the database it waits for any
+     * restore write or merge accepted before then to finish. It cancels a database that is still
+     * opening and waits for that open to stop, closing the file if it opened anyway.
      * Later calls return the same job, so an application can quit once it completes without
      * waiting on its interface thread or closing twice.
      */
@@ -1338,6 +1358,8 @@ class LibraryController internal constructor(
             shutdown ?: scope.launch(start = CoroutineStart.ATOMIC) {
                 withContext(NonCancellable) {
                     closeChapter()
+                    downloadJobs.cancelAndJoin()
+                    forgetDownloadAgain()
                     synchronized(sessions) { closing }?.join()
                     running?.cancelAndJoin()
                     edits.close()
@@ -1891,9 +1913,11 @@ class LibraryController internal constructor(
                     started = progress.position != null,
                     generation = progress.generation,
                     revision = current?.id,
+                    translation = chapter.translation.takeIf { source != null },
+                    listedBySource = listed == true,
                     download = current?.let { downloadOf(chapter.id, it.id) },
                     downloadPagesChanged = downloadPagesChanged(chapter.id),
-                    unlisted = !listed,
+                    unlisted = listed == false,
                     hasFile = chapterBinding(chapter.id) != null,
                 )
             },
@@ -1907,21 +1931,20 @@ class LibraryController internal constructor(
         )
     }
 
-    /**
-     * The chapters of [editionId] with their titles, in the order the library lists them, and whether their source still
-     * lists them, which a chapter of no source always is.
-     */
-    private fun LibraryReader.titledChapters(editionId: EditionId): List<Triple<ChapterRecord, String, Boolean>> {
+    private data class TitledChapter(val chapter: ChapterRecord, val title: String, val listed: Boolean?)
+
+    /** The chapters of [editionId] with their titles, in the order the library lists them. */
+    private fun LibraryReader.titledChapters(editionId: EditionId): List<TitledChapter> {
         val chapters = chapters(editionId)
         if (remote.remoteEdition(editionId) != null) {
             val records = chapters.associateBy { it.id }
             return remote.remoteChapters(editionId).map { entry ->
                 val record = records.getValue(entry.chapterId)
-                Triple(record, entry.name ?: chapterTitle(binding = null, record.number), entry.listed)
+                TitledChapter(record, entry.name ?: chapterTitle(binding = null, record.number), entry.listed)
             }
         }
-        return chapters.map { Triple(it, chapterTitle(chapterBinding(it.id), it.number), true) }.sortedWith(
-            compareBy<Triple<ChapterRecord, String, Boolean>, String>(NaturalPageOrder) { it.second }.thenBy(nullsFirst(NaturalPageOrder)) { it.first.translation },
+        return chapters.map { TitledChapter(it, chapterTitle(chapterBinding(it.id), it.number), listed = null) }.sortedWith(
+            compareBy<TitledChapter, String>(NaturalPageOrder) { it.title }.thenBy(nullsFirst(NaturalPageOrder)) { it.chapter.translation },
         )
     }
 

@@ -395,12 +395,14 @@ data class LibraryChapter(
     val imported: Boolean = false,
     /** Which group of a linked title's chapters this is, or null for a chapter of an edition that is not linked to a source. */
     val group: ChapterGroup? = null,
+    val listedBySource: Boolean = group == ChapterGroup.Listed,
     /** How much of the chapter's current pages is downloaded on this device, or null when none is. */
     val download: ChapterDownload? = null,
     /** The chapter's download failed because its source lists other pages now, which [LocalLibrary.useNewDownloadPages] takes. */
     val downloadPagesChanged: Boolean = false,
     /** The chapter's source listed it before and no longer does, so it is asked nothing more of it. */
-    val unlisted: Boolean = false,    /** A file on this device is linked to the chapter, so it opens from the file's pages, whatever its edition. */
+    val unlisted: Boolean = false,
+    /** A file on this device is linked to the chapter, so it opens from the file's pages, whatever its edition. */
     val hasFile: Boolean = false,
 )
 
