@@ -8,6 +8,32 @@ import kotlin.test.assertTrue
 
 class DownloadJobPolicyTest {
     @Test
+    fun aFreshTransferReplacesOtherPendingJobsOnlyAfterAcceptance() {
+        val cancelled = mutableSetOf<Int>()
+        val person = DownloadJobScheduler.PERSON_ID
+        val background = DownloadJobScheduler.JOB_ID
+        val continuation = DownloadJobScheduler.CONTINUATION_ID
+        assertFalse(scheduleTransfer(Transfer.UserInitiated, { cancelled += it }) { false })
+        assertTrue(cancelled.isEmpty())
+        assertTrue(scheduleTransfer(Transfer.UserInitiated, { cancelled += it }) { true })
+        assertEquals(setOf(background, continuation), cancelled)
+        cancelled.clear()
+        assertTrue(scheduleTransfer(Transfer.UserInitiated, { cancelled += it }) { it == Transfer.Expedited })
+        assertEquals(setOf(person, continuation), cancelled)
+    }
+
+    @Test
+    fun aSecurityExceptionWhileSchedulingAVisibleTransferUsesTheFallbacks() {
+        val tried = mutableListOf<Transfer>()
+        assertTrue(scheduleTransfer(Transfer.UserInitiated) {
+            tried += it
+            if (it == Transfer.UserInitiated) throw SecurityException()
+            it == Transfer.Regular
+        })
+        assertEquals(listOf(Transfer.UserInitiated, Transfer.Expedited, Transfer.Regular), tried)
+    }
+
+    @Test
     fun onlyAPersonInTheForegroundCanStartAUserInitiatedJob() {
         assertEquals(Transfer.Regular, transfer(26, person = true, shown = true))
         assertEquals(Transfer.Regular, transfer(30, person = false, shown = false))

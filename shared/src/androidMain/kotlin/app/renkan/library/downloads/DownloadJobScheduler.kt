@@ -17,20 +17,34 @@ internal fun transfer(sdk: Int, person: Boolean, shown: Boolean): Transfer = whe
     else -> Transfer.Regular
 }
 
-internal fun scheduleTransfer(first: Transfer, schedule: (Transfer) -> Boolean): Boolean {
-    if (schedule(first)) return true
-    if (first == Transfer.UserInitiated && schedule(Transfer.Expedited)) return true
-    return first != Transfer.Regular && schedule(Transfer.Regular)
+@Synchronized
+internal fun scheduleTransfer(first: Transfer, cancel: (Int) -> Unit = {}, schedule: (Transfer) -> Boolean): Boolean {
+    val initiated = first == Transfer.UserInitiated && try {
+        schedule(Transfer.UserInitiated)
+    } catch (_: SecurityException) {
+        false
+    }
+    if (!initiated) {
+        val expedited = first != Transfer.Regular && schedule(Transfer.Expedited)
+        if (!expedited && !schedule(Transfer.Regular)) return false
+    }
+
+    cancel(if (initiated) DownloadJobScheduler.JOB_ID else DownloadJobScheduler.PERSON_ID)
+    cancel(DownloadJobScheduler.CONTINUATION_ID)
+    return true
 }
 
 /** Schedule after the requests commit. A notification action always uses [backgroundStarted]. */
 class DownloadJobScheduler(context: Context) {
     private val scheduler = context.getSystemService(JobScheduler::class.java)
     private val service = ComponentName(context, DownloadJobService::class.java)
+    private val application = context.applicationContext as HasDownloadJobs
+
+    private fun cancelPending(id: Int) = application.downloadJobs.execution.cancelPending(id, scheduler::cancel)
 
     @RequiresPermission(Manifest.permission.RUN_USER_INITIATED_JOBS)
     fun personStarted(execution: DownloadExecution, unmeteredOnly: Boolean = true): Boolean =
-        scheduleTransfer(transfer(Build.VERSION.SDK_INT, person = true, shown = execution.isShown())) {
+        scheduleTransfer(transfer(Build.VERSION.SDK_INT, person = true, shown = execution.isShown()), ::cancelPending) {
             if (Build.VERSION.SDK_INT >= 34 && it == Transfer.UserInitiated) {
                 submit(builder(PERSON_ID, unmeteredOnly).setUserInitiated(true))
             } else {
@@ -39,7 +53,7 @@ class DownloadJobScheduler(context: Context) {
         }
 
     fun backgroundStarted(unmeteredOnly: Boolean = true): Boolean =
-        scheduleTransfer(transfer(Build.VERSION.SDK_INT, person = false, shown = false)) { schedule(it, unmeteredOnly) }
+        scheduleTransfer(transfer(Build.VERSION.SDK_INT, person = false, shown = false), ::cancelPending) { schedule(it, unmeteredOnly) }
 
     internal fun regular(unmeteredOnly: Boolean) = schedule(Transfer.Regular, unmeteredOnly, CONTINUATION_ID)
 
