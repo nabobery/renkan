@@ -148,7 +148,8 @@ internal fun BackupScreen(
             val statusHeight = maxHeight / 3
             val showOutcome = state == BackupState.Idle() || result == RestoreStatus.Finishing
             val receiptNotice = if (showOutcome) result?.notice() else null
-            val notice = receiptNotice ?: merge?.status() ?: state.status()
+            val reviewNotice = if (state is BackupState.Shown) frame?.step?.notice() else null
+            val notice = receiptNotice ?: merge?.status() ?: reviewNotice ?: state.status()
             Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
                 // Outside the list and always there, so each change of it is announced however far the list is scrolled.
                 Row(
@@ -261,11 +262,21 @@ private fun Choices(state: BackupState, backups: BackupPreviews, choose: () -> U
     }
 }
 
+private const val CHECKING_SELECTION = "Checking your selection…"
+private const val FRESH_LIBRARY_REQUIRED = "Import needs a fresh library. Check the library and try again."
+
+private fun RestoreStep.notice(): String? = when (this) {
+    RestoreStep.Checking -> CHECKING_SELECTION
+    RestoreStep.Preparing -> "Preparing the import…"
+    RestoreStep.Refused -> FRESH_LIBRARY_REQUIRED
+    RestoreStep.Preview, RestoreStep.Confirm -> null
+}
+
 @Composable
 private fun Review(frame: RestoreFrame, actions: RestoreActions, preview: BackupPreview) {
     when {
         frame.step == RestoreStep.Preparing -> TextButton(onClick = actions::close) { Text("Cancel preparation") }
-        frame.step == RestoreStep.Checking -> Line("Checking your selection…")
+        frame.step == RestoreStep.Checking -> Line(CHECKING_SELECTION)
         frame.step == RestoreStep.Confirm -> BackupSection("First import") {
             Line("Selected groups · ${preview.selection.groups.joinToString { it.label() }}")
             Line("Only the selected records shown below will be kept. Pages are not included. Titles stay disconnected and saved searches stay inactive.")
@@ -275,7 +286,7 @@ private fun Review(frame: RestoreFrame, actions: RestoreActions, preview: Backup
         !preview.evidence.isSizeKnown && preview.evidence.encoding != BackupEncoding.VerifiedGzip ->
             Line("The file may be incomplete. Choose a fresh gzip backup to import.")
         frame.canReview -> Button(onClick = actions::review, modifier = Modifier.repositoryContent()) { Text("Review import") }
-        frame.step == RestoreStep.Refused -> Line("Import needs a fresh library. Check the library and try again.")
+        frame.step == RestoreStep.Refused -> Line(FRESH_LIBRARY_REQUIRED)
     }
 }
 

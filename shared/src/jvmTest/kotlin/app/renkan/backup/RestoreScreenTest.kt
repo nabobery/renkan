@@ -232,6 +232,29 @@ class RestoreScreenTest {
     }
 
     @Test
+    fun theOuterNoticeAnnouncesEachFreshImportStep() = withWindow { f ->
+        val w = f.window(proto { category("Only", 1) })
+        w.choose()
+        val shown = withTimeout(10_000) { w.shown() }.state
+        val visit = w.visit()
+        val frames = MutableStateFlow(RestoreFrame(shown, RestoreStep.Checking))
+        val window = object : RestoreWindow by w {
+            override val frame = frames
+        }
+        runComposeUiTest {
+            setContent { BackupScreen(window, onBack = {}, library = f.library, visit = visit) }
+            assertOnlyNotice("Checking your selection…")
+            frames.value = RestoreFrame(shown, RestoreStep.Preparing)
+            assertOnlyNotice("Preparing the import…")
+            onNodeWithText("Cancel preparation").assertExists()
+            frames.value = RestoreFrame(shown, RestoreStep.Refused)
+            assertOnlyNotice("Import needs a fresh library. Check the library and try again.")
+            frames.value = RestoreFrame(BackupState.Idle(PreviewProblem.Unreadable), RestoreStep.Refused)
+            assertOnlyNotice("The file is damaged, incomplete or no backup. Nothing was imported.")
+        }
+    }
+
+    @Test
     fun theOuterNoticeAnnouncesOnlyTheCurrentOutcome() = withWindow { f ->
         val w = f.window(byteArrayOf())
         val visit = w.visit()
