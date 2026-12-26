@@ -41,6 +41,23 @@ class DownloadQueueStorageTest {
     }
 
     @Test
+    fun skippingASourceOnMeteredAllowsAnExplicitlyUnrestrictedTitle() = libraryTest { path ->
+        val skipped = SourceLinkFixture.addSources(path).first()
+        val ticket = SourceLinkFixture.ticket(path, skipped)
+        withLibrary(path) { db ->
+            val remote = db.write { it.remote.addEdition(ticket, SourceLinkFixture.listing(listOf("/one")), ImportFixture.at) }
+            val first = db.read { it.chapters(remote.editionId).single().id }
+            val allowed = db.add("Allowed", 1)
+            val (a, b) = db.write {
+                it.settings.setOnlyUnmetered(allowed.edition, false)
+                it.downloads.enqueue(listOf(first, allowed.chapters.single()), DownloadOrigin.Person, at)
+            }
+            assertEquals(a, db.read { it.downloads.next(at, metered = true) })
+            assertEquals(b, db.read { it.downloads.next(at, skipping = setOf(skipped), metered = true) })
+        }
+    }
+
+    @Test
     fun aMeteredNetworkSkipsOnlyTheTitlesThatRequireUnmetered() = libraryTest { path ->
         withLibrary(path) { db ->
             val strict = db.add("Strict", 1)
