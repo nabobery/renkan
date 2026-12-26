@@ -1335,7 +1335,10 @@ private fun EditionCategoriesDialog(edition: LibraryEdition, categories: List<Li
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 if (categories.isEmpty()) {
-                    Text("No categories yet. Create one with Categories at the top of the library.", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "No categories yet. To create one, open Categories from the Library menu or the top of the library.",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
                 }
                 categories.forEach { category ->
                     val member = category.id in edition.categories

@@ -463,6 +463,20 @@ class LibraryScreenTest {
     }
 
     @Test
+    fun theEmptyCategoryHintExplainsWhereToCreateOneOnNarrowAndWideScreens() = runComposeUiTest {
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard)))
+        setContent {
+            Box(Modifier.size(360.dp, 640.dp)) {
+                LibraryScreen(library, onSettings = {}, onScheduledBackups = {})
+            }
+        }
+        onNodeWithText("Backups").assertIsDisplayed()
+        onNodeWithContentDescription("More actions for Standard").performClick()
+        onNodeWithText("Categories…").performClick()
+        onNodeWithText("No categories yet. To create one, open Categories from the Library menu or the top of the library.").assertIsDisplayed()
+    }
+
+    @Test
     fun atExpandedWidthTheSettingsMenuLeavesLibraryActionsInTheToolbar() = runComposeUiTest {
         val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), removed = listOf(collector)))
         setContent {
