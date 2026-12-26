@@ -2,13 +2,51 @@ package app.renkan.library.storage
 
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteStatement
+import app.renkan.library.downloads.StoredDownload
 import kotlin.time.Instant
+
+private const val REREADING = Long.MAX_VALUE
 
 /** Reads downloaded copies within a transaction. [requireActive] throws once the transaction has ended. */
 internal open class SqlOfflineCopiesReader(
     private val connection: SQLiteConnection,
     private val requireActive: () -> Unit,
 ) : OfflineCopiesReader {
+
+    override fun inventory(): List<DownloadRecord> = list(
+        """
+        SELECT o.id, e.id, c.id, s.title, r.name, c.number, m.revision,
+               m.revision = (SELECT max(revision) FROM manifest_revision WHERE chapter_id = c.id),
+               o.state, o.kept, (SELECT coalesce(sum(byte_count), 0) FROM offline_page WHERE copy_id = o.id),
+               e.removed_at IS NOT NULL, b.chapter_id IS NOT NULL, done.chapter_id IS NOT NULL, o.eligible_since,
+               $HIDDEN, e.name
+        FROM offline_copy o JOIN chapter c ON c.id = o.chapter_id
+        JOIN manifest_revision m ON m.id = o.manifest_revision_id
+        JOIN edition e ON e.id = c.edition_id JOIN series s ON s.id = e.series_id
+        LEFT JOIN remote_chapter r ON r.chapter_id = c.id
+        LEFT JOIN chapter_bookmark b ON b.chapter_id = c.id
+        LEFT JOIN reading_progress p ON p.chapter_id = c.id
+        LEFT JOIN chapter_completion done ON done.chapter_id = c.id AND done.generation = coalesce(p.generation, 0)
+        ORDER BY e.rowid, r.position, r.listed DESC, r.rowid, c.rowid, m.revision
+        """,
+    ) { row ->
+        val hidden = row.getLong(15) == 1L
+        val since = if (row.isNull(14)) null else row.getLong(14)
+        DownloadRecord(
+            StoredDownload(
+                OfflineCopyId(row.getText(0)), EditionId(row.getText(1)), ChapterId(row.getText(2)),
+                if (hidden) "Hidden title" else listOfNotNull(row.getText(3), row.textOrNull(16)).joinToString(" · "),
+                if (hidden) "Hidden chapter" else row.textOrNull(4) ?: row.textOrNull(5)?.let { "Chapter $it" } ?: "Chapter",
+                row.getLong(6).toInt(), row.getLong(7) == 1L,
+                OfflineCopyState.entries.single { it.code == row.getText(8) }, row.getLong(9) == 1L, row.getLong(10),
+            ),
+            removed = row.getLong(11) == 1L,
+            bookmarked = row.getLong(12) == 1L,
+            read = row.getLong(13) == 1L,
+            rereading = since == REREADING,
+            eligibleSince = since?.takeUnless { it == REREADING }?.let(Instant::fromEpochMilliseconds),
+        )
+    }
 
     override fun all(): List<OfflineCopyPages> = copies(where = "", arguments = emptyArray())
 
@@ -101,6 +139,26 @@ internal class SqlOfflineCopiesWriter(
     private val guard: WriteGuard,
 ) : SqlOfflineCopiesReader(connection, requireActive), OfflineCopiesWriter {
 
+    override fun setKept(copy: OfflineCopyId, kept: Boolean) = guard.run {
+        execute("UPDATE offline_copy SET kept = ? WHERE id = ? AND state <> 'releasing'", if (kept) 1 else 0, copy.value)
+        if (changes() != 1L) stale("The download is gone.")
+    }
+
+    override fun rereading(chapter: ChapterId, generation: Long) = guard.run {
+        execute(
+            """
+            UPDATE offline_copy SET eligible_since = ? WHERE chapter_id = ? AND state <> 'releasing'
+            AND EXISTS (SELECT 1 FROM chapter_completion d LEFT JOIN reading_progress p ON p.chapter_id = d.chapter_id
+                        WHERE d.chapter_id = offline_copy.chapter_id AND d.generation = ? AND d.generation = coalesce(p.generation, 0))
+            """,
+            REREADING, chapter.value, generation,
+        )
+    }
+
+    override fun observeCompletion(copy: OfflineCopyId, now: Instant) = guard.run {
+        execute("UPDATE offline_copy SET eligible_since = ? WHERE id = ? AND eligible_since IS NULL", now.toEpochMilliseconds(), copy.value)
+    }
+
     override fun begin(chapterId: ChapterId, revisionId: ManifestRevisionId, at: Instant): OfflineCopy = guard.run {
         if (currentRevision(chapterId) != revisionId) stale("The chapter has other pages now.")
         copyOf(chapterId, revisionId)?.let { existing ->
@@ -109,8 +167,11 @@ internal class SqlOfflineCopiesWriter(
         }
         val copy = OfflineCopy(OfflineCopyId.random(), chapterId, revisionId, OfflineCopyState.Partial, kept = false, createdAt = at)
         execute(
-            "INSERT INTO offline_copy (id, chapter_id, manifest_revision_id, state, kept, created_at) VALUES (?, ?, ?, ?, 0, ?)",
-            copy.id.value, chapterId.value, revisionId.value, copy.state.code, at.toEpochMilliseconds(),
+            """
+            INSERT INTO offline_copy (id, chapter_id, manifest_revision_id, state, kept, created_at, eligible_since)
+            VALUES (?, ?, ?, ?, 0, ?, (SELECT eligible_since FROM offline_copy WHERE chapter_id = ? AND eligible_since = ? LIMIT 1))
+            """,
+            copy.id.value, chapterId.value, revisionId.value, copy.state.code, at.toEpochMilliseconds(), chapterId.value, REREADING,
         )
         copy
     }
@@ -148,7 +209,9 @@ internal class SqlOfflineCopiesWriter(
     override fun dropPages(copyId: OfflineCopyId, pages: Collection<PageId>) = guard.run {
         if (copy(copyId) == null) return@run
         for (page in pages) execute("DELETE FROM offline_page WHERE copy_id = ? AND page_id = ?", copyId.value, page.value)
-        settle(copyId)
+        if (settle(copyId) == OfflineCopyState.Partial) {
+            execute("UPDATE offline_copy SET eligible_since = NULL WHERE id = ? AND eligible_since <> ?", copyId.value, REREADING)
+        }
         Unit
     }
 

@@ -1,5 +1,6 @@
 package app.renkan.library.offline
 
+import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.OfflineCopyId
 import app.renkan.library.storage.OfflineCopyPages
@@ -159,6 +160,29 @@ class OfflineStore private constructor(
             }
             synchronized(state) { if ((leases[copy] ?: 0) > 0) idle.getOrPut(copy, ::CompletableDeferred) else null }
         }
+        finishRelease(copy, leased)
+    }
+
+    internal fun leasedCopies(): Set<OfflineCopyId> = synchronized(state) {
+        requireOpen()
+        leases.keys.toSet()
+    }
+
+    /** [mark] selects and marks copies in a single write, while no new lease can start. */
+    internal suspend fun releaseSelected(mark: suspend (Set<OfflineCopyId>) -> List<OfflineCopyId>) {
+        val marked = selection.withLock {
+            withContext(NonCancellable) {
+                val copies = mark(leasedCopies())
+                synchronized(state) {
+                    releasing.addAll(copies)
+                    copies.map { it to if (it in leases) idle.getOrPut(it, ::CompletableDeferred) else null }
+                }
+            }
+        }
+        for ((copy, leased) in marked) finishRelease(copy, leased)
+    }
+
+    private suspend fun finishRelease(copy: OfflineCopyId, leased: CompletableDeferred<Unit>?) {
         leased?.await()
         withContext(Dispatchers.IO) { deleteTree(root.resolve(copy.value)) }
         // Once the rows are gone, whatever waits for room must hear of it, also when the deletion was cancelled meanwhile.
@@ -168,6 +192,11 @@ class OfflineStore private constructor(
             freed.update { it + 1 }
         }
     }
+
+    internal var onCompleted: () -> Unit = {}
+
+    @Volatile
+    internal var withDownloadStopped: suspend (ChapterId, suspend () -> Unit) -> Unit = { _, block -> block() }
 
     private val freed = MutableStateFlow(0L)
 

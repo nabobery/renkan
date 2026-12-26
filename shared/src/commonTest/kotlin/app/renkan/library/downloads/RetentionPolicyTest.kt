@@ -112,6 +112,7 @@ class RetentionPolicyTest {
 
     @Test
     fun aClockThatWentBackReleasesNothing() {
+        assertEquals(listOf(id(1)), released(delay, since + 1.days, title(chapter(1))))
         assertEquals(emptyList(), released(delay, since - 1.days, title(chapter(1))))
         assertEquals(emptyList(), released(Retention.AfterDelay(1.milliseconds), since - 1.milliseconds, title(chapter(1))))
     }
@@ -200,6 +201,10 @@ class RetentionPolicyTest {
     @Test
     fun aKeptOldRevisionIsNotReleased() {
         val kept = title(chapter(1, read = false, copies = listOf(old(11, kept = true), copy(1))))
+        val unkept = title(chapter(1, read = false, copies = listOf(old(11), copy(1))))
+        assertEquals(listOf(id(11)), released(Retention.Off, later, unkept))
+        assertEquals(listOf(id(11)), released(delay, later, unkept))
+        assertEquals(listOf(id(11)), released(Retention.LastPerTitle(1), later, unkept))
         assertEquals(emptyList(), released(Retention.Off, later, kept))
         assertEquals(emptyList(), released(delay, later, kept))
         assertEquals(emptyList(), released(Retention.LastPerTitle(1), later, kept))
@@ -217,6 +222,7 @@ class RetentionPolicyTest {
     fun anOldRevisionAlreadyBeingReleasedIsNotReturnedAgain() {
         val releasing = title(chapter(1, read = false, copies = listOf(old(11, OfflineCopyState.Releasing), copy(1))))
         assertEquals(emptyList(), released(Retention.Off, later, releasing))
+        assertEquals(listOf(id(11)), released(Retention.Off, later, title(chapter(1, read = false, copies = listOf(old(11), copy(1))))))
     }
 
     @Test

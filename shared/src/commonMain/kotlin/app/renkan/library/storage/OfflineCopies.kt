@@ -1,5 +1,6 @@
 package app.renkan.library.storage
 
+import app.renkan.library.downloads.StoredDownload
 import kotlin.jvm.JvmInline
 import kotlin.time.Instant
 import kotlin.uuid.Uuid
@@ -50,7 +51,19 @@ data class PageToKeep(val pageId: PageId, val ordinal: Int, val sha256: String)
 /** A copy with the pages it has, in page order. */
 data class OfflineCopyPages(val copy: OfflineCopy, val pages: List<OfflinePage>)
 
+data class DownloadRecord(
+    val download: StoredDownload,
+    val removed: Boolean,
+    val bookmarked: Boolean,
+    val read: Boolean,
+    val rereading: Boolean,
+    val eligibleSince: Instant?,
+)
+
 interface OfflineCopiesReader {
+    /** One row per copy in chapter order, without loading page data. */
+    fun inventory(): List<DownloadRecord>
+
     /** Every copy with its pages, by copy ID. */
     fun all(): List<OfflineCopyPages>
 
@@ -71,6 +84,13 @@ interface OfflineCopiesReader {
  * whose file is missing is dropped. See ADR 0029.
  */
 interface OfflineCopiesWriter : OfflineCopiesReader {
+    fun setKept(copy: OfflineCopyId, kept: Boolean)
+
+    /** Protects a completed chapter opened again, until the next unread generation. */
+    fun rereading(chapter: ChapterId, generation: Long)
+
+    fun observeCompletion(copy: OfflineCopyId, now: Instant)
+
     /**
      * Returns the copy of [revisionId], making a partial one when it has none.
      *

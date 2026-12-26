@@ -1,5 +1,6 @@
 package app.renkan.library
 
+import app.renkan.library.downloads.DownloadStorage
 import app.renkan.library.storage.CategoryImpact
 import app.renkan.library.storage.ChapterGroup
 import app.renkan.library.storage.ImportedCollectionFacts
@@ -37,6 +38,7 @@ import kotlin.time.Instant
  */
 interface LocalLibrary {
     val state: StateFlow<LibraryState>
+    val downloadStorage: DownloadStorage? get() = null
 
     /** Asks for a CBZ or ZIP chapter file and adds it. */
     fun addFile()

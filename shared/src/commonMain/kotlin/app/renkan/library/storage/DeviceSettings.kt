@@ -1,5 +1,6 @@
 package app.renkan.library.storage
 
+import app.renkan.library.downloads.Retention
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.hours
@@ -30,6 +31,22 @@ sealed class DeviceSetting<T>(internal val key: String, val default: T) {
     /** No download runs until the person turns this off. Reading is never held. */
     data object DownloadsPaused : Switch("downloads_paused", default = false)
 
+    data object DownloadRetention : DeviceSetting<Retention>("download_retention", Retention.Off) {
+        override fun encode(value: Retention) = when (value) {
+            Retention.Off -> "off"
+            is Retention.AfterDelay -> "after:${value.delay.toIsoString()}"
+            is Retention.LastPerTitle -> "last:${value.count}"
+        }
+
+        override fun decode(stored: String): Retention? = when (stored.substringBefore(':')) {
+            "off" -> Retention.Off
+            "after" -> Duration.parseIsoStringOrNull(stored.substringAfter(':'))
+                ?.takeIf { it.isFinite() && it.isPositive() }?.let(Retention::AfterDelay)
+            "last" -> stored.substringAfter(':').toIntOrNull()?.takeIf { it > 0 }?.let(Retention::LastPerTitle)
+            else -> null
+        }?.takeIf { encode(it) == stored }
+    }
+
     /** How often the library is refreshed on a schedule. Off by default. See ADR 0035. */
     data object RefreshSchedule : DeviceSetting<RefreshInterval>("refresh_interval", default = RefreshInterval.Off) {
         override fun encode(value: RefreshInterval) = value.code
@@ -45,7 +62,7 @@ sealed class DeviceSetting<T>(internal val key: String, val default: T) {
 
     internal companion object {
         val all: List<DeviceSetting<*>>
-            get() = listOf(UnmeteredOnly, DownloadsPaused, RefreshSchedule, RefreshUnmeteredOnly, RefreshBatteryNotLow)
+            get() = listOf(UnmeteredOnly, DownloadsPaused, DownloadRetention, RefreshSchedule, RefreshUnmeteredOnly, RefreshBatteryNotLow)
     }
 }
 
