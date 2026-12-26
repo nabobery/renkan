@@ -35,7 +35,7 @@ internal sealed interface SettingsState {
         val hidden: List<CategoryRecord>,
         val included: Set<CategoryId>,
         val saving: Set<SettingsEdit> = emptySet(),
-        val notice: SettingsNotice? = null,
+        val notices: Set<SettingsNotice> = emptySet(),
     ) : SettingsState
 }
 
@@ -65,7 +65,7 @@ class SettingsController(
         publish(database().read { it.snapshot() })
     }
 
-    internal fun dismissNotice() = updateReady { copy(notice = null) }
+    internal fun dismissNotice(notice: SettingsNotice) = updateReady { copy(notices = notices - notice) }
 
     internal fun <T> set(setting: DeviceSetting<T>, value: T) = submit(SettingsEdit.Device(setting)) {
         val (changed, snapshot) = database().write { writer ->
@@ -87,11 +87,11 @@ class SettingsController(
     private suspend fun notify(failure: SettingsNotice, listener: suspend () -> Unit) {
         try {
             listener()
-            updateReady { if (notice == failure) copy(notice = null) else this }
+            dismissNotice(failure)
         } catch (cancelled: CancellationException) {
             throw cancelled
         } catch (_: Exception) {
-            updateReady { copy(notice = failure) }
+            updateReady { copy(notices = notices + failure) }
         }
     }
 
@@ -115,7 +115,7 @@ class SettingsController(
 
     private fun publish(snapshot: SettingsState.Ready) {
         mutableState.update { current ->
-            if (current is SettingsState.Ready) snapshot.copy(saving = current.saving, notice = current.notice) else snapshot
+            if (current is SettingsState.Ready) snapshot.copy(saving = current.saving, notices = current.notices) else snapshot
         }
     }
 

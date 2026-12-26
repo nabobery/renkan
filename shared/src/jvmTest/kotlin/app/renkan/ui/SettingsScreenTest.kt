@@ -303,6 +303,34 @@ class SettingsScreenTest {
     }
 
     @Test
+    fun aSuccessfulRefreshStillLeavesTheDownloadFailureVisible() = withSettings(
+        onDownload = { error("unavailable") },
+        onRefresh = { if (intervals.size == 1) error("unavailable") },
+    ) {
+        toggle(pause, true)
+        toggle(schedule, true)
+        toggle(schedule, false)
+        assertEquals(listOf("downloads", "refresh", "refresh"), calls)
+        onNodeWithText("Settings saved, but Renkan couldn't update the download queue.").assertExists()
+        onNodeWithText("Dismiss").performClick()
+        onNodeWithText("Dismiss").assertDoesNotExist()
+    }
+
+    @Test
+    fun dismissingTheDownloadWarningRevealsThePendingRefreshWarning() = withSettings(
+        onDownload = { error("unavailable") },
+        onRefresh = { error("unavailable") },
+    ) {
+        toggle(schedule, true)
+        toggle(pause, true)
+        onNodeWithText("Settings saved, but Renkan couldn't update the download queue.").assertExists()
+        onNodeWithText("Dismiss").performClick()
+        onNodeWithText("Settings saved, but Renkan couldn't update the refresh schedule.").assertExists()
+        onNodeWithText("Dismiss").performClick()
+        onNodeWithText("Dismiss").assertDoesNotExist()
+    }
+
+    @Test
     fun onlySuccessFromTheFailedListenerClearsItsNotice() = withSettings(
         onDownload = { if (downloadValues.size == 1) error("unavailable") },
     ) {

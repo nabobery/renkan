@@ -50,13 +50,18 @@ import app.renkan.library.storage.RefreshInterval
 internal fun SettingsScreen(settings: SettingsController, onBack: () -> Unit) {
     LaunchedEffect(settings) { settings.load() }
     val current by settings.state.collectAsState()
-    val notice = when ((current as? SettingsState.Ready)?.notice) {
+    val failure = (current as? SettingsState.Ready)?.notices?.minOrNull()
+    val notice = when (failure) {
         SettingsNotice.Downloads -> "Settings saved, but Renkan couldn't update the download queue."
         SettingsNotice.Refresh -> "Settings saved, but Renkan couldn't update the refresh schedule."
         null -> null
     }
     Scaffold(
-        topBar = { RepositoryTopBar("Settings", "Back", onBack, notice, settings::dismissNotice) },
+        topBar = {
+            RepositoryTopBar("Settings", "Back", onBack, notice) {
+                if (failure != null) settings.dismissNotice(failure)
+            }
+        },
         contentWindowInsets = WindowInsets.safeDrawing,
     ) { padding ->
         Column(
