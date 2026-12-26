@@ -26,6 +26,8 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 
 /**
  * Holds the library for the whole process, so imports and an open chapter continue across activity
@@ -42,12 +44,11 @@ class RenkanApplication : Application(), HasSignInPages {
         private set
     lateinit var downloads: DownloadRuntime
         private set
-    val downloadsMayRun = MutableStateFlow(false)
-    private var shownActivities = 0
+    private val visibility = DownloadVisibility()
+    val downloadsMayRun: StateFlow<Boolean> = visibility.mayRun
 
     fun activityShown(shown: Boolean) {
-        shownActivities += if (shown) 1 else -1
-        downloadsMayRun.value = shownActivities > 0
+        visibility.shown(shown)
         if (shown) downloads.queue?.shown()
     }
 
@@ -119,5 +120,16 @@ class RenkanApplication : Application(), HasSignInPages {
 
         /** What the app takes beside an open chapter and a backup. */
         const val OTHER_HEAP_BYTES = 32L * 1024 * 1024
+    }
+}
+
+internal class DownloadVisibility {
+    private var shownActivities = 0
+    private val mutableMayRun = MutableStateFlow(false)
+    val mayRun = mutableMayRun.asStateFlow()
+
+    fun shown(shown: Boolean) {
+        shownActivities = if (shown) shownActivities + 1 else (shownActivities - 1).coerceAtLeast(0)
+        mutableMayRun.value = shownActivities > 0
     }
 }
