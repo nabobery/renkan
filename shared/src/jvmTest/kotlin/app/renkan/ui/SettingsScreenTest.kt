@@ -1,7 +1,9 @@
 package app.renkan.ui
 
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertHeightIsAtLeast
@@ -18,6 +20,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import app.renkan.library.LibraryController
 import app.renkan.library.SettingsController
@@ -55,6 +58,7 @@ class SettingsScreenTest {
 
     private fun withSettings(
         pauseOnly: Boolean = false,
+        fontScale: Float = 1f,
         beforeAccess: suspend () -> Unit = {},
         onDownload: suspend () -> Unit = {},
         onRefresh: suspend () -> Unit = {},
@@ -88,7 +92,9 @@ class SettingsScreenTest {
                 setContent {
                     val saved = rememberSaveableStateHolder()
                     if (showingApp.value) saved.SaveableStateProvider("app") {
-                        RenkanApp(library = library, settings = settings)
+                        CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, fontScale)) {
+                            RenkanApp(library = library, settings = settings)
+                        }
                     }
                 }
                 waitUntil(timeoutMillis = 10_000) { library.state.value.loaded }
@@ -108,6 +114,15 @@ class SettingsScreenTest {
     }
 
     private fun <T> LibraryDatabase.readSetting(setting: DeviceSetting<T>) = runBlocking { read { it.settings[setting] } }
+
+    @Test
+    fun preferenceRowsKeepTheirTouchTargetWithSmallText() = withSettings(fontScale = 0.5f, prepare = { db ->
+        db.write { it.setCategoryHidden(it.createCategory("Private"), true) }
+    }) {
+        toggle(schedule, true)
+        onNodeWithText("Refresh interval").assertHeightIsAtLeast(48.dp)
+        onNodeWithText("Hidden categories").assertHeightIsAtLeast(48.dp)
+    }
 
     @Test
     fun aFreshLibraryShowsTheDeviceDefaults() = withSettings { db ->

@@ -152,7 +152,11 @@ private fun RefreshSettings(state: SettingsState.Ready, settings: SettingsContro
 
 @Composable
 private fun PreferenceRow(label: String, value: String, enabled: Boolean = true, onClick: () -> Unit) {
-    Column(Modifier.repositoryContent().clickable(enabled = enabled, role = Role.Button, onClick = onClick).padding(vertical = 8.dp)) {
+    Column(
+        Modifier.repositoryContent().clickable(enabled = enabled, role = Role.Button, onClick = onClick)
+            .heightIn(min = 48.dp).padding(vertical = 8.dp),
+        verticalArrangement = Arrangement.Center,
+    ) {
         Text(label)
         Text(value, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
     }
