@@ -7,6 +7,7 @@ import android.os.Process
 import app.renkan.library.downloads.DownloadExecution
 import app.renkan.library.downloads.DownloadJobScheduler
 import app.renkan.library.downloads.DownloadJobs
+import app.renkan.library.downloads.HasDownloadJobs
 import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.LibraryDatabase
@@ -52,6 +53,9 @@ class DownloadJobDeviceTest : DownloadFixture() {
             } finally {
                 seedRun.close()
             }
+            stage = "checking application ownership"
+            val app = context.applicationContext as HasDownloadJobs
+            check(app.downloadJobs === app.downloadJobs)
             stage = "scheduling"
             observer.startWatching()
             check(DownloadJobScheduler(context).backgroundStarted(unmeteredOnly = false))
