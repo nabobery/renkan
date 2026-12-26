@@ -43,6 +43,46 @@ import kotlinx.coroutines.withTimeout
 
 class DownloadRuntimeTest {
     @Test
+    fun settingsRescheduleQueuedWorkWithTheCommittedRuleEvenBeforeTheQueueOpens() = queueTest {
+        val scheduled = mutableListOf<Boolean>()
+        val personRequests = mutableListOf<Boolean>()
+        val runtime = DownloadRuntime(
+            { db }, { store }, gateway, visible, DesktopNetworkPolicy(), scope,
+            onBackgroundRequested = { scheduled += it },
+            onPersonRequested = { personRequests += it },
+        )
+        val settings = SettingsController({ db }, scope, onDownloadSettingsChanged = runtime::settingsChanged)
+        suspend fun change(key: DeviceSetting<Boolean>, value: Boolean) {
+            settings.set(key, value)
+            settings.state.first { it is SettingsState.Ready && it.saving.isEmpty() }
+            assertEquals(value, db.read { it.settings[key] })
+        }
+        try {
+            settings.load()
+            settings.state.first { it is SettingsState.Ready }
+            change(DeviceSetting.UnmeteredOnly, false)
+            assertTrue(scheduled.isEmpty())
+            val request = enqueue(chapters(source()).first()).single()
+            change(DeviceSetting.UnmeteredOnly, true)
+            change(DeviceSetting.UnmeteredOnly, false)
+            assertEquals(listOf(true, false), scheduled)
+            change(DeviceSetting.DownloadsPaused, true)
+            change(DeviceSetting.UnmeteredOnly, true)
+            assertEquals(listOf(true, false), scheduled)
+            change(DeviceSetting.DownloadsPaused, false)
+            assertEquals(listOf(true, false, true), scheduled)
+            db.write { assertTrue(it.downloads.pause(request.id, DownloadState.Queued)) }
+            change(DeviceSetting.UnmeteredOnly, false)
+            assertEquals(listOf(true, false, true), scheduled)
+            assertTrue(personRequests.isEmpty())
+            assertNull(runtime.queue)
+        } finally {
+            settings.close()
+            runtime.close()
+        }
+    }
+
+    @Test
     fun changingDeviceSettingsUpdatesTheRunningQueueWithoutANetworkChange() = libraryTest { path ->
         withLibrary(path) { db ->
             val root = Path.of(path).resolveSibling("offline")

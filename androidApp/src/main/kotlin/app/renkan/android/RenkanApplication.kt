@@ -112,6 +112,7 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
         downloads = DownloadRuntime(
             { library.openDatabase() }, store, gateway, downloadsMayRun, network, scope,
             remote = gateway,
+            onBackgroundRequested = { unmeteredOnly -> check(downloadScheduler.backgroundStarted(execution, unmeteredOnly)) },
             onPersonRequested = { unmeteredOnly -> downloadScheduler.personStarted(execution, unmeteredOnly) },
         )
         library = LibraryController(

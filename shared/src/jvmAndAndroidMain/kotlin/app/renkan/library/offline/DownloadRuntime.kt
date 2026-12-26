@@ -3,6 +3,7 @@ package app.renkan.library.offline
 import app.renkan.library.RemoteChapters
 import app.renkan.library.downloads.CurrentNetwork
 import app.renkan.library.storage.DeviceSetting
+import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.source.DownloadSource
 import kotlin.coroutines.cancellation.CancellationException
@@ -30,6 +31,7 @@ class DownloadRuntime(
     scope: CoroutineScope,
     private val canRequest: Boolean = true,
     remote: RemoteChapters? = null,
+    private val onBackgroundRequested: ((unmeteredOnly: Boolean) -> Unit)? = null,
     private val onPersonRequested: (suspend (unmeteredOnly: Boolean) -> Unit)? = null,
 ) {
     private val owner = Job(scope.coroutineContext[Job])
@@ -50,9 +52,16 @@ class DownloadRuntime(
         work.launch { initialize()?.queue?.shown() }
     }
 
-    /** Wait for a queue already starting. A future queue reads the committed settings on its first pick. */
+    /** Recheck a running queue and schedule stored work even if the queue hasn't opened yet. */
     suspend fun settingsChanged() {
         opening.withLock { queue }?.settingsChanged()
+        val schedule = onBackgroundRequested ?: return
+        val unmeteredOnly = database().read { reader ->
+            if (reader.settings[DeviceSetting.DownloadsPaused]) return@read null
+            if (reader.downloads.requests().none { it.status is DownloadStatus.Queued }) return@read null
+            reader.settings[DeviceSetting.UnmeteredOnly]
+        }
+        if (unmeteredOnly != null) schedule(unmeteredOnly)
     }
 
     /** Returns null after shutdown or if the store could not be opened. A later access retries a failed open. */
