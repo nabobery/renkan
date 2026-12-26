@@ -41,6 +41,23 @@ class DownloadQueueStorageTest {
     }
 
     @Test
+    fun aMeteredNetworkSkipsOnlyTheTitlesThatRequireUnmetered() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val strict = db.add("Strict", 1)
+            val allowed = db.add("Allowed", 1)
+            val (first, second) = db.write {
+                it.settings.setOnlyUnmetered(strict.edition, true)
+                it.downloads.enqueue(strict.chapters + allowed.chapters, DownloadOrigin.Person, at)
+            }
+            assertEquals(second, db.read { it.downloads.next(at, metered = true) })
+            assertEquals(first, db.read { it.downloads.next(at) })
+            db.write { it.settings.setOnlyUnmetered(allowed.edition, true) }
+            assertNull(db.read { it.downloads.next(at, metered = true) })
+            assertEquals(strict.chapters + allowed.chapters, db.queue())
+        }
+    }
+
+    @Test
     fun askingTwiceKeepsOneRequestInItsPlace() = libraryTest { path ->
         withLibrary(path) { db ->
             val (a, b, c) = db.add().chapters
