@@ -19,6 +19,7 @@ import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -27,12 +28,15 @@ import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertTextContains
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isHeading
 import androidx.compose.ui.test.onAllNodesWithContentDescription
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.requestFocus
@@ -62,6 +66,7 @@ import app.renkan.backup.RecordCount
 import app.renkan.backup.TitlePage
 import app.renkan.backup.TitleRow
 import app.renkan.backup.androidContents
+import app.renkan.backup.category
 import app.renkan.backup.chapter
 import app.renkan.backup.decoded
 import app.renkan.backup.previewOf
@@ -126,6 +131,52 @@ class BackupScreenTest {
     fun withoutBackupsThereIsNoEntry() = runComposeUiTest {
         setContent { RenkanApp(library = null, darkTheme = false) }
         onAllNodesWithText("Check a backup").assertCountEquals(0)
+    }
+
+    @Test
+    fun missingGroupsCountAsZeroAndEmptyGroupsKeepTheirSelection() = runComposeUiTest {
+        val preview = shown.copy(groups = listOf(GroupCount(PreviewGroup.Categories, none, isSupported = true)))
+        val backups = FakeBackups(BackupState.Shown(3, preview))
+        open(backups)
+        onNode(polite).assertTextContains("0 titles, reading progress of 0 chapters, 0 last-read times, 0 saved searches.", substring = true)
+            .assertTextContains("A first import needs a title or category.", substring = true)
+        reach("None in the file").assertIsOn().performClick()
+        assertEquals(listOf("select 3 Categories false"), backups.calls)
+    }
+
+    @Test
+    fun onlyCountsReachTheScreenForHiddenTitlesAndTheirSources() = runComposeUiTest {
+        val preview = runBlocking {
+            val contents = androidContents(decoded(AndroidBackupApp.Komikku) {
+                category("private-category", 1) { varint(900, 1) }
+                source(7, "private-source")
+                series(7, "/private-path") { text(3, "private-title"); varint(17, 1) }
+                series(0, "/private-file") { text(3, "Visible"); chapter("one") }
+            })
+            previewOf(contents, PreviewSelection(DefaultGroups), emptyList())
+        }
+        open(FakeBackups(BackupState.Shown(1, preview)))
+        val list = onNode(hasScrollToNodeAction())
+        val rows = list.fetchSemanticsNode().config[SemanticsProperties.CollectionInfo].rowCount
+        for (index in 0 until rows) {
+            list.performScrollToIndex(index)
+            onAllNodesWithText("private-", substring = true, useUnmergedTree = true).assertCountEquals(0)
+            onAllNodesWithContentDescription("private-", substring = true, useUnmergedTree = true).assertCountEquals(0)
+            onAllNodes(SemanticsMatcher("private state description") {
+                it.config.getOrNull(SemanticsProperties.StateDescription)?.contains("private-") == true
+            }, useUnmergedTree = true).assertCountEquals(0)
+        }
+        reach("1 hidden").assertTextContains("1 source that no listed title uses", substring = true)
+        reach("Visible").assertTextContains("1 chapter", substring = true)
+    }
+
+    @Test
+    fun aNewResultOffScreenTakesFocusEvenWhenTheWorkWasTooFastToShow() = runComposeUiTest {
+        val backups = FakeBackups(BackupState.Shown(1, shown))
+        open(backups)
+        reach("Next titles").requestFocus().assertIsFocused()
+        backups.state.value = BackupState.Shown(2, shown)
+        onNodeWithText("What the file holds").assertIsFocused()
     }
 
     @Test
@@ -360,6 +411,34 @@ class BackupScreenTest {
         runOnIdle { back!!() }
         onNodeWithText("Check a backup").assertExists()
         assertEquals(listOf("close"), backups.calls)
+    }
+
+    @Test
+    fun aLongNoticeLeavesRoomForKeyboardAndTouchAtDoubleFontSize() = runComposeUiTest {
+        val backups = FakeBackups()
+        var height by mutableStateOf(640.dp)
+        var dark by mutableStateOf(false)
+        setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                RenkanTheme(darkTheme = dark) {
+                    BackupScreen(backups, onBack = {}, modifier = Modifier.size(360.dp, height))
+                }
+            }
+        }
+        for (size in listOf(640.dp, 360.dp)) for (theme in listOf(false, true)) {
+            height = size
+            dark = theme
+            backups.state.value = BackupState.Shown(1, searchPreview())
+            waitForIdle()
+            onNode(hasText("What the file holds") and isHeading()).assertIsFocused().assertIsDisplayed()
+            reach("What to include").performScrollTo().assertIsDisplayed()
+            onNode(hasText("What to include") and isHeading()).assertExists()
+            reach("Saved searches").performScrollTo().requestFocus().assertIsFocused().assertIsDisplayed()
+            reach("Next titles").performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+            backups.state.value = BackupState.Working(PreviewStep.Reading)
+            reach("Cancel").performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp).performClick()
+        }
+        assertEquals(List(4) { "close" }, backups.calls)
     }
 
     @Test

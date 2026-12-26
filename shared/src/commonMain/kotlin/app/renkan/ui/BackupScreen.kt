@@ -1,5 +1,12 @@
+// Based on Mihon (https://github.com/mihonapp/mihon, commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e)
+// and Komikku (https://github.com/komikku-app/komikku, commit 1cda457c90aa92fee885c73ecf4037641ca8e107)
+// app/src/main/java/eu/kanade/presentation/more/settings/screen/data/RestoreBackupScreen.kt
+// Licensed under the Apache License, Version 2.0.
+// Renkan changed the sections and choices for offline previews and separate import confirmation.
+
 package app.renkan.ui
 
+import androidx.compose.foundation.background
 import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -27,9 +34,11 @@ import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -110,7 +119,6 @@ internal fun BackupScreen(
         else -> shown
     }
     var focusedResult by rememberSaveable { mutableStateOf<Int?>(null) }
-    LaunchedEffect(state is BackupState.Shown) { if (state !is BackupState.Shown) focusedResult = null }
     val merge = frame?.merge?.takeIf { state == BackupState.Merging }
     val comparison = merge?.comparison?.takeIf { merge.stage != MergeStage.Asking }
     // What is typed is private, so it is never saved.
@@ -118,6 +126,10 @@ internal fun BackupScreen(
     // Only the opaque number of the comparison, so that a recreated screen leaves the focus where the person moved it.
     var focusedComparison by rememberSaveable { mutableStateOf<Long?>(null) }
     val listState = rememberLazyListState()
+    val previewResult = (state as? BackupState.Shown)?.result
+    LaunchedEffect(previewResult, listState) {
+        if (previewResult == null) focusedResult = null else if (focusedResult != previewResult) listState.scrollToItem(0)
+    }
     LaunchedEffect(comparison != null) {
         if (comparison == null) focusedComparison = null else if (focusedComparison != comparison) listState.scrollToItem(0)
     }
@@ -128,17 +140,25 @@ internal fun BackupScreen(
     ) { innerPadding ->
         BoxWithConstraints(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding)) {
             val statusHeight = maxHeight / 3
+            val checkingLast = result == RestoreStatus.Loading && state == BackupState.Idle()
+            val notice = when {
+                result == RestoreStatus.Finishing -> "Finishing import…"
+                checkingLast -> "Checking the last import…"
+                else -> merge?.status() ?: state.status()
+            }
             Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
                 // Outside the list and always there, so each change of it is announced however far the list is scrolled.
                 Row(
-                    Modifier.repositoryContent().heightIn(max = statusHeight).verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 8.dp),
+                    Modifier.repositoryContent().heightIn(max = statusHeight)
+                        .background(MaterialTheme.colorScheme.surfaceContainerHigh)
+                        .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (state is BackupState.Working || merge?.isBusy == true) {
+                    if (state is BackupState.Working || checkingLast || result == RestoreStatus.Finishing || merge?.isBusy == true) {
                         CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.size(12.dp))
                     }
-                    Text(if (result == RestoreStatus.Finishing) "Finishing import…" else merge?.status() ?: state.status(), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                    NoticeLine(notice)
                 }
                 LazyColumn(
                     Modifier.weight(1f).fillMaxWidth(),
@@ -147,49 +167,83 @@ internal fun BackupScreen(
                     verticalArrangement = Arrangement.spacedBy(8.dp),
                     horizontalAlignment = Alignment.CenterHorizontally,
                 ) {
-                    if (visit != null && frame != null && result != null) {
-                        if (listing != null && listing.loaded && listing.writable && !listing.categoriesCurrent && !listing.updatingPrivacy &&
-                            !listing.updatingRestore && result != RestoreStatus.Finishing
-                        ) {
-                            val version = listing.listingVersion
-                            item {
-                                Column(Modifier.repositoryContent()) {
-                                    Line("The library display is out of date. Refreshing only reads the library.")
-                                    TextButton(onClick = { visit.refresh(version) }) { Text("Refresh library") }
+                    item(key = "file") {
+                        Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                            if (visit != null && frame != null && result != null) {
+                                if (listing != null && listing.loaded && listing.writable && !listing.categoriesCurrent && !listing.updatingPrivacy &&
+                                    !listing.updatingRestore && result != RestoreStatus.Finishing
+                                ) {
+                                    val version = listing.listingVersion
+                                    BackupSection {
+                                        NoticeLine("The library display is out of date. Refreshing only reads the library.")
+                                        TextButton(onClick = { visit.refresh(version) }) { Text("Refresh library") }
+                                    }
                                 }
+                                if (!checkingLast) Receipt(result, last, visit)
+                                if (result == RestoreStatus.Finishing || result == RestoreStatus.Unknown) return@Column
+                            } else {
+                                Explanation("Renkan reads the file you choose and shows what it holds. It imports nothing, and neither the file nor your library changes.")
+                            }
+                            key(frame) { Choices(state, actions, choose = { if (!isLeaving()) actions.choose() }) }
+                            if (state is BackupState.Shown) {
+                                if (frame != null && actions is RestoreActions) key(frame) { Review(frame, actions, state.preview) }
+                                ResultHeading("What the file holds", needsFocus = { focusedResult != state.result }, onFocused = { focusedResult = state.result })
                             }
                         }
-                        receipt(result, last, visit)
-                        if (result == RestoreStatus.Finishing || result == RestoreStatus.Unknown) return@LazyColumn
-                    } else item {
-                        Explanation("Renkan reads the file you choose and shows what it holds. It imports nothing, and neither the file nor your library changes.")
                     }
-                    item { key(frame) { Choices(state, actions, choose = { if (!isLeaving()) actions.choose() }) } }
+                    if (result == RestoreStatus.Finishing || result == RestoreStatus.Unknown) return@LazyColumn
                     if (merge != null && actions is RestoreActions) {
                         mergeSections(merge, actions.merge, names, needsFocus = { comparison != null && focusedComparison != comparison }, onFocused = { focusedComparison = comparison })
                     }
-                    if (state is BackupState.Shown) {
-                        if (frame != null && actions is RestoreActions) item { key(frame) { Review(frame, actions, state.preview) } }
-                        preview(state, actions, needsFocus = { focusedResult != state.result }, onFocused = { focusedResult = state.result })
-                    }
+                    if (state is BackupState.Shown) preview(state, actions)
                 }
             }
         }
     }
 }
 
+@Composable
+private fun BackupSection(title: String? = null, content: @Composable () -> Unit) {
+    Surface(
+        modifier = Modifier.repositoryContent(),
+        shape = MaterialTheme.shapes.large,
+        color = MaterialTheme.colorScheme.surfaceContainer,
+    ) {
+        Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (title != null) {
+                Text(title, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+            }
+            content()
+        }
+    }
+}
+
+@Composable
+private fun NoticeLine(text: String) {
+    Text(
+        text, Modifier.repositoryContent().semantics { liveRegion = LiveRegionMode.Polite },
+        style = MaterialTheme.typography.bodyMedium,
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Choices(state: BackupState, backups: BackupPreviews, choose: () -> Unit) {
-    FlowRow(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        when (state) {
-            is BackupState.Idle -> Button(onClick = choose) { Text("Choose a file") }
-            is BackupState.Working -> if (state.step != PreviewStep.Closing) TextButton(onClick = backups::close) { Text("Cancel") }
-            is BackupState.AppNeeded -> {
-                state.choices.sorted().forEach { app -> OutlinedButton(onClick = { backups.readAs(app) }) { Text(app.label()) } }
+    when (state) {
+        is BackupState.Idle -> Button(onClick = choose, modifier = Modifier.repositoryContent()) { Text("Choose a file") }
+        is BackupState.Working -> if (state.step != PreviewStep.Closing) {
+            TextButton(onClick = backups::close) { Text("Cancel") }
+        }
+        is BackupState.AppNeeded -> BackupSection("Which app made the backup?") {
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                state.choices.sorted().forEach { app ->
+                    OutlinedButton(onClick = { backups.readAs(app) }) { Text(app.label()) }
+                }
                 TextButton(onClick = backups::close) { Text("Cancel") }
             }
-            is BackupState.Shown, BackupState.Merging -> OutlinedButton(onClick = choose) { Text("Choose another file") }
+        }
+        is BackupState.Shown, BackupState.Merging -> Row(Modifier.repositoryContent()) {
+            OutlinedButton(onClick = choose) { Text("Choose another file") }
         }
     }
 }
@@ -198,30 +252,30 @@ private fun Choices(state: BackupState, backups: BackupPreviews, choose: () -> U
 private fun Review(frame: RestoreFrame, actions: RestoreActions, preview: BackupPreview) {
     when {
         frame.step == RestoreStep.Preparing -> TextButton(onClick = actions::close) { Text("Cancel preparation") }
-        frame.step == RestoreStep.Checking -> Line("Checking your selection…")
-        frame.step == RestoreStep.Confirm -> Column(Modifier.repositoryContent()) {
-            Heading("First import")
-            Line("Selected groups · " + preview.selection.groups.joinToString { it.label() })
+        frame.step == RestoreStep.Checking -> NoticeLine("Checking your selection…")
+        frame.step == RestoreStep.Confirm -> BackupSection("First import") {
+            Line("Selected groups · ${preview.selection.groups.joinToString { it.label() }}")
             Line("Only the selected records shown below will be kept. Pages are not included. Titles stay disconnected and saved searches stay inactive.")
             Line("Keep the original backup. A partial import cannot be completed by merging another file.")
-            Button(onClick = actions::confirm) { Text("Confirm import") }
+            Button(onClick = actions::confirm, modifier = Modifier.fillMaxWidth()) { Text("Confirm import") }
         }
         !preview.evidence.isSizeKnown && preview.evidence.encoding != BackupEncoding.VerifiedGzip ->
-            Line("The file may be incomplete. Choose a fresh gzip backup to import.")
-        frame.canReview -> Button(onClick = actions::review) { Text("Review import") }
-        frame.step == RestoreStep.Refused -> Line("Import needs a fresh library. Check the library and try again.")
+            NoticeLine("The file may be incomplete. Choose a fresh gzip backup to import.")
+        frame.canReview -> Button(onClick = actions::review, modifier = Modifier.repositoryContent()) { Text("Review import") }
+        frame.step == RestoreStep.Refused -> NoticeLine("Import needs a fresh library. Check the library and try again.")
     }
 }
 
 private fun String.words() = replace(Regex("([a-z])([A-Z])"), "$1 $2").lowercase()
 
 /** The [result] of the last import that was started, and apart from it the [last] one that the library has a receipt of. */
-private fun LazyListScope.receipt(result: RestoreStatus, last: RestoreStatus.Imported?, visit: RestoreVisit) {
+@Composable
+private fun Receipt(result: RestoreStatus, last: RestoreStatus.Imported?, visit: RestoreVisit) {
     when (result) {
         RestoreStatus.Empty, RestoreStatus.Finishing -> Unit
-        RestoreStatus.Loading -> item { Line("Checking the last import…") }
-        RestoreStatus.NotApplied -> item { Line("The import was not applied. Choose the file again to start over.") }
-        is RestoreStatus.NotMerged -> item {
+        RestoreStatus.Loading -> NoticeLine("Checking the last import…")
+        RestoreStatus.NotApplied -> NoticeLine("The import was not applied. Choose the file again to start over.")
+        is RestoreStatus.NotMerged -> {
             Line(
                 when (result.reason) {
                     MergeRefusal.Stale -> "Your library changed after the review, so nothing was imported. Compare the file again."
@@ -229,36 +283,38 @@ private fun LazyListScope.receipt(result: RestoreStatus, last: RestoreStatus.Imp
                 },
             )
         }
-        RestoreStatus.Conflict -> item { Line("The recorded import does not match. No further import will run.") }
-        RestoreStatus.Unavailable -> item { Line("The library could not be opened. Reopen it to check the last import.") }
-        RestoreStatus.Unknown -> item {
-            Column {
-                Line("The import result could not be read. Checking again only reads the result.")
-                Button(onClick = visit::checkAgain) { Text("Check again") }
-                Line("Until it can be read, Renkan can't tell whether the import was applied, and no new import can start. If this keeps failing, close Renkan completely and open it again, then check here.")
-            }
+        RestoreStatus.Conflict -> NoticeLine("The recorded import does not match. No further import will run.")
+        RestoreStatus.Unavailable -> NoticeLine("The library could not be opened. Reopen it to check the last import.")
+        RestoreStatus.Unknown -> BackupSection {
+            NoticeLine("The import result could not be read. Checking again only reads the result.")
+            Button(onClick = visit::checkAgain, modifier = Modifier.fillMaxWidth()) { Text("Check again") }
+            Line("Until it can be read, Renkan can't tell whether the import was applied, and no new import can start. If this keeps failing, close Renkan completely and open it again, then check here.")
         }
-        is RestoreStatus.Imported -> item { Imported(result, "Last import") }
+        is RestoreStatus.Imported -> Imported(result, "Last import")
     }
     val earlier = last?.takeIf { it !== result && result != RestoreStatus.Finishing && result != RestoreStatus.Loading } ?: return
-    item {
-        Column(Modifier.repositoryContent()) {
-            if (result == RestoreStatus.Unknown) Line("This doesn't tell whether the import that was just confirmed was applied.")
-            Imported(earlier, "Earlier import")
-        }
-    }
+    if (result == RestoreStatus.Unknown) Line("This doesn't tell whether the import that was just confirmed was applied.")
+    Imported(earlier, "Earlier import")
 }
 
 @Composable
 private fun Imported(result: RestoreStatus.Imported, title: String) {
-    Column(Modifier.repositoryContent()) {
-        Heading("$title · ${result.at}")
-        Line("Selected groups · " + result.groups.joinToString { it.name.words() })
+    BackupSection {
+        Text(
+            "$title · ${result.at}",
+            Modifier.semantics {
+                heading()
+                liveRegion = LiveRegionMode.Polite
+            },
+            style = MaterialTheme.typography.titleMedium,
+        )
+        Line("Selected groups · ${result.groups.joinToString { it.name.words() }}")
         if (result.discrepancy) Line("Recorded totals differ from the preview. These are the recorded totals.")
         if (result.isMerge) result.mergeLines().forEach { Line(it) }
         else result.counts.forEach { (record, counts) ->
-            Line(record.name.words().replaceFirstChar { it.uppercase() } + " · " +
-                counts.entries.joinToString { (reason, count) -> "$count ${reason.name.words()}" })
+            val label = record.name.words().replaceFirstChar { it.uppercase() }
+            val totals = counts.entries.joinToString { (reason, count) -> "$count ${reason.name.words()}" }
+            Line("$label · $totals")
         }
     }
 }
@@ -272,79 +328,91 @@ internal fun RestoreStatus.Imported.mergeLines(): List<String> = buildList {
     }
 }
 
-private fun LazyListScope.preview(shown: BackupState.Shown, backups: BackupPreviews, needsFocus: () -> Boolean, onFocused: () -> Unit) {
+private fun LazyListScope.preview(shown: BackupState.Shown, backups: BackupPreviews) {
     val preview = shown.preview
-    item(key = "file") { ResultHeading("What the file holds", needsFocus, onFocused) }
 
-    item { Heading("What to include") }
-    items(preview.groups, key = { it.group.name }) { row ->
-        key(shown.result, row.group, backups) {
-            GroupRow(row, row.group in preview.selection.groups) { selected -> backups.select(shown.result, row.group, selected) }
+    item(key = "groups") {
+        BackupSection("What to include") {
+            Column {
+                preview.groups.forEachIndexed { index, row ->
+                    key(shown.result, row.group, backups) {
+                        if (index > 0) HorizontalDivider()
+                        GroupRow(row, row.group in preview.selection.groups) { selected ->
+                            backups.select(shown.result, row.group, selected)
+                        }
+                    }
+                }
+            }
         }
     }
-    if (preview.chapters.inFile > 0) item { Line("Chapters · ${preview.chapters.summary()}") }
-    if (preview.assignments.inFile > 0) item { Line("Category assignments · ${preview.assignments.summary()}") }
-    preview.titleFields.forEach { (reason, count) -> item { Line("Title fields left out · $count ${reason.explanation()}") } }
-    preview.chapterFields.forEach { (reason, count) -> item { Line("Chapter fields left out · $count ${reason.explanation()}") } }
+    if (preview.chapters.inFile > 0) item(key = "chapters") { Line("Chapters · ${preview.chapters.summary()}") }
+    if (preview.assignments.inFile > 0) item(key = "assignments") { Line("Category assignments · ${preview.assignments.summary()}") }
+    preview.titleFields.forEach { (reason, count) -> item(key = "title field $reason") { Line("Title fields left out · $count ${reason.explanation()}") } }
+    preview.chapterFields.forEach { (reason, count) -> item(key = "chapter field $reason") { Line("Chapter fields left out · $count ${reason.explanation()}") } }
     if (preview.nonmembers.inFile > 0) {
-        item {
-            Line(
-                "${counted(preview.nonmembers.inFile, "more title")} not in its library, kept only for reading progress: ${preview.nonmembers.summary()}. " +
-                    "They wouldn't join your library.",
-            )
+        item(key = "nonmembers") {
+            val count = counted(preview.nonmembers.inFile, "more title")
+            Line("$count not in its library, kept only for reading progress: ${preview.nonmembers.summary()}. They wouldn't join your library.")
         }
     }
     if (preview.blocked.isNotEmpty()) {
-        item { Heading("Titles that can't be imported") }
-        item { Line("A title can have more than one reason.") }
-        items(preview.blocked.toList()) { (reason, count) -> Line("$count: ${reason.explanation()}") }
+        item(key = "blocked") { Heading("Titles that can't be imported") }
+        item(key = "blocked reasons") { Line("A title can have more than one reason.") }
+        items(preview.blocked.toList(), key = { "blocked ${it.first}" }) { (reason, count) -> Line("$count: ${reason.explanation()}") }
     }
 
     if (PreviewGroup.Categories in preview.selection.groups) {
-        item { Heading("Your library") }
-        item { Line(preview.conflicts.explanation()) }
-        item { Line("Titles aren't compared yet. Renkan can't reliably tell which account or file a title came from.") }
+        item(key = "library") { Heading("Your library") }
+        item(key = "conflicts") { Line(preview.conflicts.explanation()) }
+        item(key = "comparison") { Line("Titles aren't compared yet. Renkan can't reliably tell which account or file a title came from.") }
         if (preview.clashesInFile.visible > 0) {
-            item { Line("${counted(preview.clashesInFile.visible, "name")} in the file can't be told apart by Renkan: ${preview.clashesInFile.listed()}. They would need a choice from you.") }
+            item(key = "clashes") { Line("${counted(preview.clashesInFile.visible, "name")} in the file can't be told apart by Renkan: ${preview.clashesInFile.listed()}. They would need a choice from you.") }
         }
-        preview.assignments.omitted[Omission.Repeated]?.let { count -> item { Line("The file names a title's category again ${counted(count, "time")}. Each title would be filed there once.") } }
-        preview.assignments.omitted[Omission.NeedsChoice]?.let { count -> item { Line("Titles are filed under these names ${if (count == 1) "once" else "$count times"}. That would be left out until you choose.") } }
+        preview.assignments.omitted[Omission.Repeated]?.let { count -> item(key = "repeated assignment") { Line("The file names a title's category again ${counted(count, "time")}. Each title would be filed there once.") } }
+        preview.assignments.omitted[Omission.NeedsChoice]?.let { count -> item(key = "unresolved assignment") { Line("Titles are filed under these names ${if (count == 1) "once" else "$count times"}. That would be left out until you choose.") } }
     }
 
-    item { Heading("In the whole file") }
-    preview.fileLines().forEach { line -> item { Line(line) } }
+    item(key = "evidence") {
+        BackupSection("In the whole file") {
+            preview.fileLines().forEach { Line(it) }
+        }
+    }
     if (preview.unnamedReferences > 0) {
-        item { Line("${counted(preview.unnamedReferences, "source reference")} without a reliable name. Renkan uses the source ID instead.") }
+        item(key = "unnamed references") { Line("${counted(preview.unnamedReferences, "source reference")} without a reliable name. Renkan uses the source ID instead.") }
     }
     if (preview.losses.isNotEmpty() || preview.unusedFields.isNotEmpty()) {
-        item { Line("A warning can describe a value Renkan keeps. These warnings are separate from your selection.") }
-        items(preview.losses) { Line(it.explanation()) }
+        item(key = "warnings") { Line("A warning can describe a value Renkan keeps. These warnings are separate from your selection.") }
+        items(preview.losses, key = { "loss ${it.group} ${it.field} ${it.reason}" }) { Line(it.explanation()) }
         if (preview.unusedFields.isNotEmpty()) {
-            item { Line("Not used by the app the file was read for: " + preview.unusedFields.joinToString { "${it.group.label()} field ${it.field} (${it.count})" } + ".") }
+            item(key = "unused") {
+                val fields = preview.unusedFields.joinToString { "${it.group.label()} field ${it.field} (${it.count})" }
+                Line("Not used by the app the file was read for: $fields.")
+            }
         }
     }
     titles(shown.result, preview, backups)
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 private fun LazyListScope.titles(result: Int, preview: BackupPreview, backups: BackupPreviews) {
     val page = preview.titles
-    item {
+    item(key = "title pages") {
         val first = page.index * TitlePage.ROWS + 1
-        Heading(if (page.rows.isEmpty()) "No titles to list" else "Titles $first–${first + page.rows.size - 1} of ${page.visible}")
-    }
-    val unlisted = listOfNotNull(
-        page.hidden.takeIf { it > 0 }?.let { "$it hidden in the other app, or that may be" },
-        page.blocked.takeIf { it > 0 }?.let { "$it that can't be imported" },
-        preview.unlistedSources.takeIf { it > 0 }?.let { "${counted(it, "source")} that no listed title uses" },
-    )
-    if (unlisted.isNotEmpty()) item { Line("Not listed: ${unlisted.joinToString()}.") }
-    if (page.visible > TitlePage.ROWS) {
-        item(key = "title pages") {
-            // Not by the actions, which each page replaces, so the button pressed keeps the keyboard focus.
-            key(result) {
-                Row(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    TextButton(onClick = { backups.showPage(page.index - 1) }, enabled = page.index > 0) { Text("Previous titles") }
-                    TextButton(onClick = { backups.showPage(page.index + 1) }, enabled = (page.index + 1) * TitlePage.ROWS < page.visible) { Text("Next titles") }
+        val title = if (page.rows.isEmpty()) "No titles to list" else "Titles $first–${first + page.rows.size - 1} of ${page.visible}"
+        BackupSection(title) {
+            val unlisted = listOfNotNull(
+                page.hidden.takeIf { it > 0 }?.let { "$it hidden in the other app, or that may be" },
+                page.blocked.takeIf { it > 0 }?.let { "$it that can't be imported" },
+                preview.unlistedSources.takeIf { it > 0 }?.let { "${counted(it, "source")} that no listed title uses" },
+            )
+            if (unlisted.isNotEmpty()) Line("Not listed: ${unlisted.joinToString()}.")
+            if (page.visible > TitlePage.ROWS) {
+                // Not by the actions, which each page replaces, so the button pressed keeps the keyboard focus.
+                key(result) {
+                    FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        TextButton(onClick = { backups.showPage(page.index - 1) }, enabled = page.index > 0) { Text("Previous titles") }
+                        TextButton(onClick = { backups.showPage(page.index + 1) }, enabled = (page.index + 1) * TitlePage.ROWS < page.visible) { Text("Next titles") }
+                    }
                 }
             }
         }
@@ -399,7 +467,7 @@ private fun GroupRow(row: GroupCount, isSelected: Boolean, onSelect: (Boolean) -
             Checkbox(isSelected, onCheckedChange = null)
             Spacer(Modifier.size(12.dp))
         }
-        Column(Modifier.weight(1f)) {
+        Column(Modifier.weight(1f).padding(vertical = 6.dp)) {
             Text(row.group.label(), style = MaterialTheme.typography.bodyLarge)
             if (row.group == PreviewGroup.SavedSearches && row.isSupported && row.count.inFile > 0) {
                 Text("These searches may contain private text. They stay inactive and cannot yet be viewed or used.", style = MaterialTheme.typography.bodyMedium)
@@ -439,12 +507,15 @@ private fun BackupState.status(): String = when (this) {
     }
     is BackupState.AppNeeded -> "Apps read parts of this file differently. Choose the app that made it."
     BackupState.Merging -> "Nothing was imported."
-    is BackupState.Shown -> "Nothing was imported. Your choice covers " + listOf(
+    is BackupState.Shown -> listOf(
         counted(preview.included(PreviewGroup.Titles) + preview.nonmembers.included, "title"),
         "reading progress of ${counted(preview.included(PreviewGroup.Reading), "chapter")}",
         counted(preview.included(PreviewGroup.History), "last-read time"),
         preview.included(PreviewGroup.SavedSearches).let { if (it == 1) "1 saved search" else "$it saved searches" },
-    ).joinToString() + "." + if (preview.hasFreshContent) "" else " A first import needs a title or category."
+    ).joinToString().let { totals ->
+        val summary = "Nothing was imported. Your choice covers $totals."
+        if (preview.hasFreshContent) summary else "$summary A first import needs a title or category."
+    }
 }
 
 private fun BackupPreview.included(group: PreviewGroup): Int = groups.firstOrNull { it.group == group }?.count?.included ?: 0
