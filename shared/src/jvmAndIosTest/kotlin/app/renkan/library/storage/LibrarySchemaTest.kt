@@ -17,7 +17,7 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(21, connection.long("PRAGMA user_version"))
+            assertEquals(22, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf(
@@ -698,16 +698,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 22")
+        rawExecute(path, "PRAGMA user_version = 23")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 22. This build supports version 21.", failure.message)
+        assertEquals("The library uses schema version 23. This build supports version 22.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(22, connection.long("PRAGMA user_version"))
+            assertEquals(23, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 21")
+        rawExecute(path, "PRAGMA user_version = 22")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 
@@ -1017,8 +1017,10 @@ class LibrarySchemaTest {
         val second = "1f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
         val third = "2f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
         val unused = "3f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0"
-        fun copy(id: String = unused, chapter: String = "d", revision: String = "r4", state: String = "'partial'", kept: Any = 0, at: Any = 4) =
-            "INSERT INTO offline_copy (id, chapter_id, manifest_revision_id, state, kept, created_at) VALUES ('$id', '$chapter', '$revision', $state, $kept, $at)"
+        fun copy(id: String = unused, chapter: String = "d", revision: String = "r4", state: String = "'partial'", kept: Any = 0, at: Any = 4, token: String = "NULL") =
+            "INSERT INTO offline_copy (id, chapter_id, manifest_revision_id, state, kept, created_at, account_token) " +
+                "VALUES ('$id', '$chapter', '$revision', $state, $kept, $at, $token)"
+        val token = "0123456789abcdef".repeat(2)
         fun page(copy: String = first, revision: String = "r1", page: String = "p2", bytes: Any = 5, at: Any = 1) =
             "INSERT INTO offline_page (copy_id, manifest_revision_id, page_id, byte_count, stored_at) VALUES ('$copy', '$revision', '$page', $bytes, $at)"
         val valid = listOf(
@@ -1027,9 +1029,9 @@ class LibrarySchemaTest {
             "INSERT INTO chapter (id, edition_id) VALUES ('c', 'e'), ('d', 'e')",
             "INSERT INTO manifest_revision (id, chapter_id, revision) VALUES ('r1', 'c', 1), ('r2', 'c', 2), ('r3', 'd', 1), ('r4', 'd', 2)",
             "INSERT INTO page (id, manifest_revision_id, ordinal, entry_name) VALUES ('p1', 'r1', 0, '1'), ('p2', 'r1', 1, '2'), ('p3', 'r2', 0, '1'), ('p4', 'r3', 0, '1')",
-            copy(first, "c", "r1", at = 1),
-            copy(second, "c", "r2", state = "'complete'", kept = 1, at = 2),
-            copy(third, "d", "r3", state = "'releasing'", at = 3),
+            copy(first, "c", "r1", at = 1, token = "'$token'"),
+            copy(second, "c", "r2", state = "'complete'", kept = 1, at = 2, token = "'unknown'"),
+            copy(third, "d", "r3", state = "'releasing'", at = 3, token = "'legacy'"),
             page(page = "p1", bytes = 10),
             page(copy = second, revision = "r2", page = "p3", bytes = 1, at = 2),
         )
@@ -1039,7 +1041,7 @@ class LibrarySchemaTest {
             "copy ID with braces" to copy(id = "{${unused.drop(2)}}"),
             "copy ID with a dash out of place" to copy(id = unused.replaceRange(8, 10, "a-")),
             "copy ID with a dash for a digit" to copy(id = unused.replaceRange(0, 1, "-")),
-            "copy ID with a NUL" to "INSERT INTO offline_copy VALUES ('${unused.dropLast(1)}' || char(0), 'd', 'r4', 'partial', 0, 4)",
+            "copy ID with a NUL" to copy(id = "${unused.dropLast(1)}' || char(0) || '"),
             "copy ID taken" to copy(id = first),
             "second copy of one revision" to copy(chapter = "c", revision = "r1"),
             "revision of another chapter" to copy(chapter = "c", revision = "r3"),
@@ -1049,6 +1051,13 @@ class LibrarySchemaTest {
             "missing state" to copy(state = "NULL"),
             "kept that is neither 0 nor 1" to copy(kept = 2),
             "missing creation time" to copy(at = "NULL"),
+            "empty account" to copy(token = "''"),
+            "account of 31 characters" to copy(token = "'${token.drop(1)}'"),
+            "account of 33 characters" to copy(token = "'${token}0'"),
+            "account in upper case" to copy(token = "'${token.uppercase()}'"),
+            "account with a NUL" to copy(token = "'${token.dropLast(1)}' || char(0)"),
+            "account that is another word" to copy(token = "'signed_out'"),
+            "account that is not text" to copy(token = "1"),
             "page kept twice in one copy" to page(page = "p1"),
             "page of another revision" to page(page = "p3"),
             "page under another revision than its copy's" to page(revision = "r2", page = "p3"),
@@ -1075,6 +1084,12 @@ class LibrarySchemaTest {
             connection.execSQL(copy(first, "c", "r1"))
         }
         assertEquals(emptyList(), integrityProblems(path))
+        rawExecute(path, "UPDATE offline_copy SET account_token = 'none' WHERE id = '$first'")
+        assertEquals(listOf("offline_copy $first has an account without pages"), integrityProblems(path))
+        rawExecute(path, "UPDATE offline_copy SET account_token = NULL WHERE id = '$first'", page(page = "p1", bytes = 10))
+        assertEquals(listOf("offline_copy $first has pages without an account"), integrityProblems(path))
+        rawExecute(path, "UPDATE offline_copy SET state = 'releasing' WHERE id = '$first'")
+        assertEquals(emptyList(), integrityProblems(path), "a copy being deleted keeps what it had")
     }
 
     @Test

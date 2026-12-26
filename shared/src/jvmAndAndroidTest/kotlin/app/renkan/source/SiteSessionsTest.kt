@@ -1,5 +1,6 @@
 package app.renkan.source
 
+import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.SiteOrigin
 import app.renkan.library.storage.SourceInstanceId
 import java.io.IOException
@@ -49,6 +50,72 @@ class SiteSessionsTest {
         sessions.signOut(first)
         assertNull(stored(first))
         assertEquals("session=two", stored(second))
+    }
+
+    @Test
+    fun signingInGivesANewAccountThatRenewalsAndRestartsKeep() = runBlocking {
+        sessions.signIn(first, signedIn("one"))
+        val session = sessions.open(first)
+        val token = session.token
+        assertTrue(token != AccountToken.None && token != AccountToken.Legacy && token != AccountToken.Unknown, "$token")
+        assertEquals(SiteCookies.Stored(signedIn("one"), token), SiteCookies.decodeStored(secrets.kept.getValue(first)))
+
+        assertTrue(session.changed(site, "session", "renewed"))
+        assertEquals(token, session.token)
+        sessions.save(session)
+        assertEquals(SiteCookies.Stored(signedIn("renewed"), token), SiteCookies.decodeStored(secrets.kept.getValue(first)))
+        assertEquals(token, SiteSessions(secrets).open(first).token)
+
+        sessions.signIn(first, signedIn("one"))
+        val again = sessions.open(first).token
+        assertTrue(again != token && again != AccountToken.None, "the same cookies signed in again are another sign-in")
+        sessions.signIn(second, signedIn("one"))
+        assertTrue(sessions.open(second).token != again)
+    }
+
+    @Test
+    fun expiringTheLastCookieLeavesNoAccountBeforeItReturns() = runBlocking {
+        sessions.signIn(first, SiteCookies.signedIn(mapOf(site to "session=one; theme=dark")))
+        val session = sessions.open(first)
+        val token = session.token
+
+        assertTrue(session.changed(site, "session", null))
+        assertEquals(token, session.token, "another cookie is left")
+        assertFalse(session.isTokenUnsaved)
+
+        assertTrue(session.changed(site, "theme", null))
+        assertEquals(AccountToken.None, session.token)
+        assertTrue(session.isTokenUnsaved)
+        assertEquals(token, SiteSessions(secrets).open(first).token, "a restart before it is saved goes on as the account before")
+
+        sessions.save(session)
+        assertFalse(session.isTokenUnsaved)
+        assertNull(secrets.kept[first])
+        assertEquals(AccountToken.None, SiteSessions(secrets).open(first).token)
+    }
+
+    @Test
+    fun cookiesThatAreMissingCannotBeReadOrAreEmptyAreNoAccount() = runBlocking {
+        val token = AccountToken.random()
+        assertEquals(AccountToken.None, sessions.open(first).token)
+        for (text in listOf("damaged", SiteCookies.None.encode(token), "site cookies 1\nend")) {
+            secrets.kept[second] = text
+            assertEquals(AccountToken.None, SiteSessions(secrets).open(second).token, text)
+        }
+        secrets.kept[second] = "site cookies 1\n${site.address}\tsession\tone\nend"
+        assertEquals(AccountToken.Legacy, SiteSessions(secrets).open(second).token)
+        secrets.kept[second] = signedIn("one").encode(token)
+        assertEquals(token, SiteSessions(secrets).open(second).token)
+    }
+
+    @Test
+    fun signingOutLeavesNoAccountAndStoresNothing() = runBlocking {
+        sessions.signIn(first, signedIn("one"))
+        sessions.signOut(first)
+
+        assertEquals(AccountToken.None, sessions.open(first).token)
+        assertNull(secrets.kept[first])
+        assertEquals(AccountToken.None, SiteSessions(secrets).open(first).token)
     }
 
     @Test

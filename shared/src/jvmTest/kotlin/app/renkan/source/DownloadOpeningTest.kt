@@ -92,7 +92,7 @@ class DownloadOpeningTest {
         withLibrary(path) { db ->
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
             try {
-                Fixture(db, scope).body()
+                withTimeout(60_000) { Fixture(db, scope).body() }
             } finally {
                 scope.cancel()
             }
@@ -415,10 +415,17 @@ class DownloadOpeningTest {
         val listed = server.pages
         val listedAgain = AtomicBoolean()
         server.pages = { listed(it).also { listedAgain.set(true) } }
+        val changing = AtomicBoolean()
         val changed = CompletableDeferred<Unit>()
-        turning = { if (listedAgain.get() && !changed.isCompleted) gateway.changeSecret(source, "another").also { changed.complete(Unit) } }
+        // The change runs on its own, so its own look at the library is not held here, and a lock it waits for fails the test.
+        turning = {
+            if (listedAgain.get() && changing.compareAndSet(false, true)) {
+                withTimeout(10_000) { scope.launch { gateway.changeSecret(source, "another") }.join() }
+                changed.complete(Unit)
+            }
+        }
 
-        assertFailsWith<AccountChangedException> { opening.bytes(chapter, 0) }
+        assertFailsWith<AccountChangedException> { withTimeout(20_000) { opening.bytes(chapter, 0) } }
         assertTrue(changed.isCompleted)
         assertEquals(2 to 1, listings.get() to requests.get())
         assertNull(digest(chapter, 0))

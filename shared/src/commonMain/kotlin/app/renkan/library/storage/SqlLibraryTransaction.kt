@@ -540,10 +540,11 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
         }
     }
 
-    override fun removeEdition(editionId: EditionId, removedAt: Instant) = poisonOnFailure {
+    override fun removeEdition(editionId: EditionId, removedAt: Instant): Unit = poisonOnFailure {
         if (requireEdition(editionId) != null) stale("The edition was already removed.")
         execute("UPDATE edition SET removed_at = ? WHERE id = ?", removedAt.toEpochMilliseconds(), editionId.value)
         execute("UPDATE remote_edition SET request = request + 1 WHERE edition_id = ?", editionId.value)
+        downloads.pauseFor(editionId)
     }
 
     override fun restoreEdition(editionId: EditionId) = poisonOnFailure {
