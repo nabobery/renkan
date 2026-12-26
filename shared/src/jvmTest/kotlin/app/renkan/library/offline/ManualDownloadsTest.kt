@@ -1,8 +1,10 @@
 package app.renkan.library.offline
 
+import app.renkan.library.downloads.ChapterChoice
 import app.renkan.library.downloads.CurrentNetwork
 import app.renkan.library.downloads.DownloadHold
 import app.renkan.library.downloads.NetworkKind
+import app.renkan.library.storage.AccountConfirmation
 import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.DownloadFailure
 import app.renkan.library.storage.DownloadOrigin
@@ -165,6 +167,83 @@ class ManualDownloadsTest {
     }
 
     @Test
+    fun repeatedNextFivePreviewsExactlyTheChaptersAdded() = queueTest {
+        val source = source()
+        server.chapters = { ListedChapters("Seed", List(6) { ListedChapter("/b/${it + 1}", "${it + 1}", it + 1f) }) }
+        val (edition, ids) = edition(source)
+        val downloads = DownloadController(db, gateway, queue, scope)
+        val choice = ChapterChoice.Next(edition, 5)
+        val account = gateway.account(source)
+        for (expected in listOf(ids.take(5), ids.drop(5), emptyList())) {
+            val preview = downloads.preview(source, choice).first()
+            assertEquals(expected, preview)
+            assertEquals(preview, queue.enqueueNext(source, account, edition, 5).map { it.chapterId })
+        }
+        assertEquals(ids, db.read { it.downloads.requests().map { request -> request.chapterId } })
+    }
+
+    @Test
+    fun selectionSkipsDownloadedAndRequestedChaptersButAllowsReadChapters() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val downloads = DownloadController(db, gateway, queue, scope)
+        assertEquals(ChapterDownloadResult.Complete, ChapterDownloader(gateway, store, db).download(ids[0]))
+        val queued = db.write { it.downloads.enqueue(listOf(ids[1]), DownloadOrigin.Rule, now).single() }
+        gateway.openForDownload(ids[2]).use { opening -> db.write { it.markRead(ids[2], opening.revision, 0) } }
+        val choice = ChapterChoice.Selected(edition, ids.take(3))
+        val preview = checkNotNull(downloads.preview(source, choice).first())
+        assertEquals(listOf(ids[2]), preview)
+        val added = queue.enqueue(AccountConfirmation(source, gateway.account(source)), choice, preview.size)
+        assertEquals(preview, added.map { it.chapterId })
+        assertEquals(listOf(queued) + added, db.read { it.downloads.requests() })
+        assertEquals(emptyList(), downloads.preview(source, choice).first())
+    }
+
+    @Test
+    fun aChapterFromAnotherSourceRefusesTheWholeSelection() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val other = chapters(source(1)).first()
+        val choice = ChapterChoice.Selected(edition, listOf(ids.first(), other))
+        val downloads = DownloadController(db, gateway, queue, scope)
+        assertNull(downloads.preview(source, choice).first())
+        assertFailsWith<DownloadRequestStaleException> {
+            queue.enqueue(AccountConfirmation(source, gateway.account(source)), choice, 2)
+        }
+        assertTrue(db.read { it.downloads.requests().isEmpty() })
+    }
+
+    @Test
+    fun aRequestArrivingAfterConfirmationReportsZeroAdded() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val downloads = DownloadController(db, gateway, queue, scope)
+        val choice = ChapterChoice.Selected(edition, ids.take(1))
+        val preview = checkNotNull(downloads.preview(source, choice).first())
+        assertEquals(1, preview.size)
+        gateway.beforeAccountWrite = { enqueue(ids.first()) }
+        downloads.start(AccountConfirmation(source, gateway.account(source)), choice, preview.size)
+        assertEquals("Added 0 chapters instead of 1.", downloads.message.first { it != null })
+        assertEquals(ids.first(), db.read { it.downloads.requests().single().chapterId })
+    }
+
+    @Test
+    fun cancellationAfterConfirmationCannotIncreaseTheShownCount() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val downloads = DownloadController(db, gateway, queue, scope)
+        val first = enqueue(ids[0], ids[1]).first()
+        enqueue(ids[2])
+        val choice = ChapterChoice.Next(edition, 5)
+        val preview = checkNotNull(downloads.preview(source, choice).first())
+        assertEquals(listOf(ids.last()), preview)
+        gateway.beforeAccountWrite = { queue.cancel(first.id, DownloadState.Queued) }
+        downloads.start(AccountConfirmation(source, gateway.account(source)), choice, preview.size)
+        assertEquals("Added 1 chapter.", downloads.message.first { it != null })
+        assertEquals(listOf(ids[1], ids[2], ids[0]), db.read { it.downloads.requests().map { request -> request.chapterId } })
+    }
+
+    @Test
     fun nextUnreadSkipsCompleteCopiesAndExistingRequestsWithoutSpendingTheirPlaces() = queueTest {
         val source = source()
         server.chapters = { ListedChapters("Seed", List(9) { ListedChapter("/b/${it + 1}", "${it + 1}", it + 1f) }) }
@@ -173,7 +252,10 @@ class ManualDownloadsTest {
         val (existing) = enqueue(ids[1])
         db.write { it.downloads.pause(existing.id, DownloadState.Queued) }
 
+        val downloads = DownloadController(db, gateway, queue, scope)
+        val preview = downloads.preview(source, ChapterChoice.Next(edition, 5)).first()
         val picked = queue.enqueueNext(source, gateway.account(source), edition, 5)
+        assertEquals(preview, picked.map { it.chapterId })
 
         assertEquals(ids.drop(2).take(5), picked.map { it.chapterId })
         assertTrue(picked.all { it.origin == DownloadOrigin.Person })
