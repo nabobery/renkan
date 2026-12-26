@@ -168,11 +168,13 @@ class RefreshJobTest {
     @Test
     fun anUnfinishedRunIsResumedAndAskedForAgainWhileItStaysUnfinished() = jobTest {
         db.write { it.refresh.beginRun(RefreshTrigger.Scheduled, Clock.System.now()) }
-        runner.doing = { RefreshEnd.Held(RefreshHold.Metered) }
 
-        assertTrue(job.run())
+        for (end in listOf(RefreshEnd.Held(RefreshHold.Metered), RefreshEnd.Preempted)) {
+            runner.doing = { end }
+            assertTrue(job.run(), "$end")
+        }
 
-        assertEquals(listOf("resume"), runner.calls)
+        assertEquals(listOf("resume", "resume"), runner.calls)
         assertEquals(emptyList(), notices.posted)
     }
 
