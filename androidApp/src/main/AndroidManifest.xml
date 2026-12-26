@@ -4,9 +4,7 @@
     <!-- Fetches the catalogs and packages of extension repositories the person adds. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- Tells whether the network is metered, so downloads can wait for an unmetered one. -->
-    <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
-
+    <!-- Downloads and scheduled refreshes post notices without asking for permission in the background. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
     <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
 
@@ -54,5 +52,11 @@
             android:exported="false"
             android:isolatedProcess="true"
             android:process=":extensions" />
+
+        <!-- Refreshes the library on the schedule the person set. Only the system may start it. -->
+        <service
+            android:name="app.renkan.library.refresh.RefreshJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 </manifest>

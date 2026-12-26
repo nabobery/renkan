@@ -36,5 +36,9 @@
             android:exported="false"
             android:isolatedProcess="true"
             android:process=":extensions" />
+        <service
+            android:name="app.renkan.library.refresh.RefreshJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
     </application>
 </manifest>
