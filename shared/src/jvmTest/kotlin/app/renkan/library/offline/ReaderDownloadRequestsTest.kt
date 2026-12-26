@@ -4,6 +4,7 @@ import app.renkan.library.downloads.DesktopNetworkPolicy
 import app.renkan.library.downloads.DownloadHold
 import app.renkan.library.downloads.NetworkKind
 import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.DownloadFailure
 import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.DownloadOutcome
@@ -48,6 +49,28 @@ class ReaderDownloadRequestsTest {
 
     private fun QueueFixture.runtime(offlineStore: LazyOfflineStore) =
         DownloadRuntime({ db }, offlineStore::get, gateway, visible, DesktopNetworkPolicy(), scope, remote = gateway)
+
+    @Test
+    fun aCommittedRequestStillSchedulesWhenTheStoreCannotOpen() = queueTest {
+        val chapter = chapters(source()).first()
+        db.write { it.settings[DeviceSetting.UnmeteredOnly] = false }
+        val signals = mutableListOf<Pair<Boolean, DownloadStatus?>>()
+        val runtime = DownloadRuntime(
+            { db }, { null }, gateway, visible, DesktopNetworkPolicy(), scope, remote = gateway,
+            onPersonRequested = { strict ->
+                signals += strict to status(chapter)
+                error("Scheduling refused")
+            },
+        )
+        try {
+            val committed = runtime.readerRequests.downloadAgain(chapter)
+            assertNull(runtime.controller.value)
+            assertEquals(committed, request(chapter))
+            assertEquals(false to DownloadStatus.Queued(), signals.single())
+        } finally {
+            runtime.close()
+        }
+    }
 
     @Test
     fun downloadAgainReturnsTheCommittedRequestAfterTheQueueClosed() = queueTest {

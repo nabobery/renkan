@@ -368,6 +368,10 @@ The same menu offers the next 1, 5 or 10 unread chapters. Renkan starts with the
 
 Open **Download queue** in the library's top bar to see how many chapters are queued, running, paused, waiting or failed. Drag the handle beside a chapter to move it within its source. **More actions** lets you move, pause or cancel a download, or **Retry** after repeated failures. **Pause all** pauses the queue. **Resume all** resumes downloads you paused, including those you paused one at a time. If the whole queue stops, the screen says why.
 
+On Android, downloads keep going when you leave this screen or switch to another app. If Android interrupts a download, Renkan keeps the pages it has saved and resumes at the first missing page.
+
+The download notification shows how many chapters are left and tells you if you need to take action. Android 14 and later show downloads you start in the app as user-initiated transfers. Renkan doesn't ask for notification permission yet. If notifications are denied, the notice stays hidden and downloads still run.
+
 A chapter marked **Downloaded** opens without its source, even if the source no longer lists it. A chapter marked **Partly downloaded** still needs the source for the missing pages.
 
 ### Websites
