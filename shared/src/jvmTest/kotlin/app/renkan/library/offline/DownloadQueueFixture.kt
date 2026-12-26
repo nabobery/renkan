@@ -57,6 +57,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
@@ -105,6 +106,7 @@ internal class QueueFixture(val db: LibraryDatabase, val path: String, val root:
     val files = FaultyFiles()
     val visible = MutableStateFlow(true)
     val network = MutableStateFlow(NetworkKind.Unmetered)
+    var networkForQueue: StateFlow<NetworkKind> = network
 
     @Volatile var now: Instant = Instant.fromEpochSeconds(1_000)
 
@@ -128,7 +130,7 @@ internal class QueueFixture(val db: LibraryDatabase, val path: String, val root:
     /** What the downloader opens chapters through. */
     @Volatile var downloads: DownloadSource = gateway
     lateinit var store: OfflineStore
-    var grouping: suspend (ChapterId) -> Unit = {}
+    @Volatile var grouping: suspend (ChapterId) -> Unit = {}
     val queue by lazy {
         val source = object : DownloadSource by gateway {
             override suspend fun group(chapterId: ChapterId): SourceInstanceId? {
@@ -140,7 +142,7 @@ internal class QueueFixture(val db: LibraryDatabase, val path: String, val root:
         }
         DownloadQueue(
             db, source, ChapterDownloader(source, store, db, wait = { pageWaits += it }, clock = { now }), store, visible,
-            network = object : CurrentNetwork { override val kind = network },
+            network = object : CurrentNetwork { override val kind = networkForQueue },
             now = { clock() },
             wait = { queueWaits += it; queueWait(it) },
         )
