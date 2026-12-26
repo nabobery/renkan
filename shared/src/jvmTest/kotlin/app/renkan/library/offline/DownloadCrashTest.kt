@@ -1,6 +1,7 @@
 package app.renkan.library.offline
 
 import app.renkan.activation.ActivePackages
+import app.renkan.library.downloads.DesktopNetworkPolicy
 import app.renkan.library.index.TestImages
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DownloadOrigin
@@ -164,7 +165,7 @@ class DownloadCrashTest {
                 OfflineStore.open(root(path), db, headroomBytes = 0).use { store ->
                     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
                     try {
-                        DownloadQueue(db, downloads.gateway, ChapterDownloader(downloads.gateway, store, db), store, MutableStateFlow(true)).start(scope)
+                        DownloadQueue(db, downloads.gateway, ChapterDownloader(downloads.gateway, store, db), store, MutableStateFlow(true), DesktopNetworkPolicy()).start(scope)
                         withTimeout(30.seconds) { while (db.read { it.downloads.requestFor(chapter) } != null) delay(5) }
                     } finally {
                         scope.cancel()
@@ -355,7 +356,7 @@ object QueueCrashChild {
                 }
             }
             OfflineStore.open(Path(path).resolveSibling("offline"), db, headroomBytes = 0).use { store ->
-                DownloadQueue(db, downloads.gateway, ChapterDownloader(stopping, store, db), store, MutableStateFlow(true)).start(this).join()
+                DownloadQueue(db, downloads.gateway, ChapterDownloader(stopping, store, db), store, MutableStateFlow(true), DesktopNetworkPolicy()).start(this).join()
             }
         }
         error("The child was not stopped.")

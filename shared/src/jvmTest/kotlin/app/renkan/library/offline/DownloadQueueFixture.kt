@@ -2,6 +2,8 @@ package app.renkan.library.offline
 
 import androidx.sqlite.SQLiteException
 import app.renkan.activation.ActivePackages
+import app.renkan.library.downloads.CurrentNetwork
+import app.renkan.library.downloads.NetworkKind
 import app.renkan.library.index.RemotePageImage
 import app.renkan.library.index.TestImages
 import app.renkan.library.storage.ChapterId
@@ -102,6 +104,7 @@ internal class QueueFixture(val db: LibraryDatabase, val path: String, val root:
     val gateway = SourceGateway({ db }, sessions, { ActivePackages { _, _ -> SourceFixture.code() } }, secrets)
     val files = FaultyFiles()
     val visible = MutableStateFlow(true)
+    val network = MutableStateFlow(NetworkKind.Unmetered)
 
     @Volatile var now: Instant = Instant.fromEpochSeconds(1_000)
 
@@ -125,12 +128,19 @@ internal class QueueFixture(val db: LibraryDatabase, val path: String, val root:
     /** What the downloader opens chapters through. */
     @Volatile var downloads: DownloadSource = gateway
     lateinit var store: OfflineStore
+    var grouping: suspend (ChapterId) -> Unit = {}
     val queue by lazy {
         val source = object : DownloadSource by gateway {
+            override suspend fun group(chapterId: ChapterId): SourceInstanceId? {
+                grouping(chapterId)
+                return gateway.group(chapterId)
+            }
+
             override suspend fun openForDownload(chapterId: ChapterId) = downloads.openForDownload(chapterId)
         }
         DownloadQueue(
-            db, gateway, ChapterDownloader(source, store, db, wait = { pageWaits += it }, clock = { now }), store, visible,
+            db, source, ChapterDownloader(source, store, db, wait = { pageWaits += it }, clock = { now }), store, visible,
+            network = object : CurrentNetwork { override val kind = network },
             now = { clock() },
             wait = { queueWaits += it; queueWait(it) },
         )
