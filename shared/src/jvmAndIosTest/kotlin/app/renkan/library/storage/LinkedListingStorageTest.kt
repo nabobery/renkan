@@ -94,6 +94,16 @@ class LinkedListingStorageTest {
     }
 
     @Test
+    fun queueUsesTheSameChapterNameAsTheLinkedListing() = libraryTest { path ->
+        val edition = linked(path, book("B2"))
+        val chapter = rows(path, edition).first()
+        withLibrary(path) { db ->
+            db.write { it.downloads.enqueue(listOf(chapter.id), DownloadOrigin.Person, later) }
+            assertEquals(chapter.name, db.read { it.display.downloadDetails(null).values.single().chapter })
+        }
+    }
+
+    @Test
     fun onlyListedChaptersWithoutActiveReadingClaimsAreNext() = libraryTest { path ->
         val edition = linked(path, book("B1"), book("B2"), book("B3"))
         refresh(path, edition, book("B1"), book("B3"))

@@ -25,6 +25,9 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
+private val hiddenSource = ShownSource(SourceInstanceId("hidden"), "Hidden source")
+private val unknownSource = ShownSource(SourceInstanceId(""), "No source")
+
 class DownloadController(
     private val library: LibraryDatabase,
     private val source: DownloadSource,
@@ -59,7 +62,7 @@ class DownloadController(
             val active = request.id == running && request.status is DownloadStatus.Queued
             val progress = if (active && item.pages > 0) DownloadNotice.Progress(item.kept, item.pages) else null
             DownloadQueueRow(
-                request.id, item.source?.let(sources::get) ?: ShownSource(SourceInstanceId(""), "No source"),
+                request.id, if (item.hidden) hiddenSource else item.source?.let(sources::get) ?: unknownSource,
                 item.title, item.chapter, request.status, progress, active,
             )
         })

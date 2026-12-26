@@ -35,6 +35,8 @@ class DownloadRuntimeTest {
         val downloads = DownloadController(db, gateway, queue, scope)
         val row = downloads.state.first { it.rows.isNotEmpty() }.rows.single()
         assertEquals(request.id, row.id)
+        assertEquals("Hidden source", row.source.name)
+        assertTrue(row.source.id.value.isNotEmpty())
         assertEquals("Hidden title", row.title)
         assertEquals("Hidden chapter", row.chapter)
     }

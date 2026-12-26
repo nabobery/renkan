@@ -58,6 +58,7 @@ internal class OutsideDetails(val title: OutsideTitle, val chapters: ListingPage
 
 internal class DownloadDetails(
     val id: DownloadRequestId,
+    val hidden: Boolean,
     val source: SourceInstanceId?,
     val title: String,
     val chapter: String,
@@ -282,7 +283,7 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
 
     internal fun downloadDetails(running: DownloadRequestId?): Map<DownloadRequestId, DownloadDetails> = list(
         """
-        SELECT d.id, r.source_instance_id, s.title, coalesce(rc.name, i.name), c.number, c.translation, $HIDDEN,
+        SELECT d.id, r.source_instance_id, s.title, CASE WHEN i.chapter_id IS NOT NULL THEN i.name ELSE rc.name END, c.number, c.translation, $HIDDEN,
             CASE WHEN d.id = ?1 THEN (SELECT count(*) FROM page WHERE manifest_revision_id = d.manifest_revision_id) ELSE 0 END,
             CASE WHEN d.id = ?1 THEN (
                 SELECT count(*) FROM offline_page WHERE copy_id = (
@@ -300,7 +301,7 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
         val hidden = it.getLong(6) == 1L
         val name = it.textOrNull(3) ?: it.textOrNull(4)?.let { number -> "Chapter $number" } ?: "Chapter"
         DownloadDetails(
-            DownloadRequestId(it.getText(0)), it.textOrNull(1)?.let(::SourceInstanceId),
+            DownloadRequestId(it.getText(0)), hidden, if (hidden) null else it.textOrNull(1)?.let(::SourceInstanceId),
             if (hidden) "Hidden title" else it.getText(2),
             if (hidden) "Hidden chapter" else listOfNotNull(name, it.textOrNull(5)).joinToString(" · "),
             it.getLong(7).toInt(), it.getLong(8).toInt(),
