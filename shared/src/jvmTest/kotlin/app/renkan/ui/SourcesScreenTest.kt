@@ -11,6 +11,7 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.toPixelMap
+import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ComposeUiTest
@@ -20,16 +21,22 @@ import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.captureToImage
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.isHeading
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performImeAction
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
@@ -258,19 +265,75 @@ class SourcesScreenTest {
         }
     }
 
+    private fun ComposeUiTest.browseHome() = onNode(hasText("Home") and hasText("Browse") and hasClickAction())
+    private fun ComposeUiTest.setUpKomga() = onNode(hasText("Komga") and hasText("Set up") and hasClickAction())
+    private fun ComposeUiTest.confirmSetup() = onNode(hasText("Set up") and hasClickAction() and hasAnyAncestor(isDialog()))
+
+    @Test
+    fun changingAnotherSourceKeepsTheKeyWithTheChosenAccount() = test(
+        SourcesState(loaded = true, sources = listOf(ready, work.copy(standing = SourceStanding.Off))),
+    ) { sources ->
+        onNodeWithText("Change key").performClick()
+        onNodeWithText("Change the key of Home").assertIsDisplayed()
+        onNode(hasSetTextAction()).performTextInput("new")
+        sources.state.update { it.copy(sources = listOf(work, ready)) }
+        onNode(hasText("Change key") and hasAnyAncestor(isDialog())).performClick()
+        assertEquals(listOf("key s new"), sources.calls)
+    }
+
+    @Test
+    fun readyAndUnavailableSourcesHaveSeparateHeadingsBeforeSetup() = test(
+        SourcesState(loaded = true, sources = listOf(work.copy(standing = SourceStanding.Off), ready), offers = listOf(offer)),
+    ) { sources ->
+        val positions = listOf("Your sources", "Home", "Unavailable", "Work", "Set up a source").map { label ->
+            onNode(hasText(label) and isHeading()).assertIsDisplayed().getUnclippedBoundsInRoot().top
+        }
+        assertTrue(positions.zipWithNext().all { (first, second) -> first < second })
+        onNode(hasText("Work") and hasClickAction()).assertDoesNotExist()
+        onNode(hasText("Home") and hasText(ready.server) and hasClickAction()).requestFocus().performKeyInput { pressKey(Key.Enter) }
+        assertEquals(listOf("browse s"), sources.calls)
+    }
+
+    @Test
+    fun checkingAgainWithdrawsAnOpenSetupAndDoesNotRestoreItsKey() = test(
+        SourcesState(loaded = true, sources = listOf(ready), offers = listOf(offer)),
+    ) { sources ->
+        setUpKomga().performClick()
+        onNode(hasSetTextAction() and hasText("API key")).performTextInput("secret")
+        sources.state.update { it.copy(loaded = false) }
+        onNodeWithText("Checking the extensions on this device…").assertIsDisplayed()
+        onNode(hasSetTextAction()).assertDoesNotExist()
+        for (text in listOf("Search all sources", "Home", "Set up a source")) onNodeWithText(text).assertDoesNotExist()
+        sources.state.update { it.copy(loaded = true) }
+        onNode(hasSetTextAction()).assertDoesNotExist()
+        assertEquals(emptyList(), sources.calls)
+    }
+
+    @Test
+    fun aFailedCheckWithStoredSourcesNeverOffersSearchOrSetup() = test(
+        SourcesState(loaded = true, available = false, sources = listOf(ready), offers = listOf(offer)),
+    ) { sources ->
+        onNodeWithText("Renkan couldn't check its extensions", substring = true).assertIsDisplayed()
+        onNodeWithText("Unavailable").assertIsDisplayed()
+        onNodeWithText("Home").assertIsDisplayed()
+        for (text in listOf("Search all sources", "Set up a source", "Browse", "Change key")) onNodeWithText(text).assertDoesNotExist()
+        onNodeWithText("Install it from", substring = true).assertDoesNotExist()
+        assertEquals(emptyList(), sources.calls)
+    }
+
     @Test
     fun sourceIsSetUpWithAKeyThatIsNotShownAndNotKeptAfterCancelling() = test(SourcesState(loaded = true, offers = listOf(offer))) { sources ->
-        onNodeWithText("Set up Komga").performClick()
-        onNode(hasText("Set up") and hasClickAction()).assertIsNotEnabled()
+        setUpKomga().performClick()
+        confirmSetup().assertIsNotEnabled()
         onNode(hasSetTextAction() and hasText("API key")).performTextInput("secret")
         val shown = onNode(hasSetTextAction() and hasText("API key")).fetchSemanticsNode().config.getOrNull(SemanticsProperties.EditableText)
         assertFalse("secret" in shown.toString())
         onNodeWithText("Cancel").performClick()
-        onNodeWithText("Set up Komga").performClick()
+        setUpKomga().performClick()
         onNode(hasSetTextAction() and hasText("Server address")).performTextInput("https://library.example")
-        onNode(hasText("Set up") and hasClickAction()).assertIsNotEnabled()
+        confirmSetup().assertIsNotEnabled()
         onNode(hasSetTextAction() and hasText("API key")).performTextInput("k")
-        onNode(hasText("Set up") and hasClickAction()).performClick()
+        confirmSetup().performClick()
         assertEquals(listOf("set up Komga https://library.example k"), sources.calls)
     }
 
@@ -382,18 +445,24 @@ class SourcesScreenTest {
     }
 
     @Test
-    fun changingAKeySaysThatAnotherAccountNeedsItsOwnSource() = test(SourcesState(loaded = true, sources = listOf(ready))) {
+    fun changingAKeySaysThatAnotherAccountNeedsItsOwnSource() = test(SourcesState(loaded = true, sources = listOf(ready))) { sources ->
         onNodeWithText("Change key").performClick()
         onNodeWithText("another account", substring = true).assertIsDisplayed()
+        onNode(hasSetTextAction()).performTextInput("secret")
         onNodeWithText("Cancel").performClick()
         onAllNodesWithText("another account", substring = true).assertCountEquals(0)
+        onNodeWithText("Change key").performClick()
+        assertEquals("", onNode(hasSetTextAction()).fetchSemanticsNode().config[SemanticsProperties.EditableText].text)
+        sources.state.update { it.copy(sources = listOf(ready.copy(connection = 4))) }
+        onNode(hasSetTextAction()).assertDoesNotExist()
+        assertEquals(emptyList(), sources.calls)
     }
 
     @Test
     fun sourceThatCannotBeUsedSaysWhyAndAnotherExtensionIsUsedOnlyOnceConfirmed() {
         val other = SourceStanding.OtherExtension(origin, "https://new.example/index.pb", "https://old.example/index.pb")
         test(SourcesState(loaded = true, sources = listOf(ready.copy(standing = other)))) { sources ->
-            onAllNodesWithText("Browse Home").assertCountEquals(0)
+            onNode(hasText("Home") and hasClickAction()).assertDoesNotExist()
             onNodeWithText("Use the installed extension…").performClick()
             onNodeWithText("https://old.example/index.pb", substring = true).assertIsDisplayed()
             assertEquals(emptyList(), sources.calls)
@@ -419,7 +488,7 @@ class SourcesScreenTest {
         for ((standing, texts) in said) {
             test(SourcesState(loaded = true, sources = listOf(ready.copy(standing = standing)))) { sources ->
                 texts.forEach { onNodeWithText(it, substring = true).assertIsDisplayed() }
-                for (absent in listOf("Browse Home", "Search all sources", "Change key")) onAllNodesWithText(absent).assertCountEquals(0)
+                for (absent in listOf("Browse", "Search all sources", "Change key")) onAllNodesWithText(absent).assertCountEquals(0)
                 // Installing anything would not make reading with the Runtime work.
                 if (standing == SourceStanding.RuntimeUnsupported) for (word in listOf("nstall", "pdate", "epair")) onAllNodes(hasText("Runtime", substring = true) and hasText(word, substring = true)).assertCountEquals(0)
                 val off = standing == SourceStanding.OffWithoutExtension
@@ -465,7 +534,7 @@ class SourcesScreenTest {
 
     @Test
     fun sourceIsBrowsedSearchedAndLeftOneStepAtATime() = test(SourcesState(loaded = true, sources = listOf(ready))) { sources ->
-        onNodeWithText("Browse Home").performClick()
+        browseHome().performClick()
         sources.state.update { it.copy(browsing = it.browsing!!.copy(titles = listOf(seed, seed), hasMore = true)) }
         onNodeWithText("Show more").performClick()
         onNode(hasSetTextAction()).performTextInput("se ")
@@ -615,7 +684,7 @@ class SourcesScreenTest {
         onNodeWithText("Nothing found.").assertIsDisplayed()
         onNodeWithText("This source can't be searched.").assertIsDisplayed()
         onNodeWithContentDescription("Back to sources").performClick()
-        onNodeWithText("Browse Home").assertIsDisplayed()
+        browseHome().assertIsDisplayed()
         assertEquals(listOf("resume", "resume", "search seed", "retry w", "more of s", "open /seed of s", "open null", "resume", "pause"), sources.calls)
     }
 
@@ -681,7 +750,7 @@ class SourcesScreenTest {
     @Test
     fun searchTextAndOpenFiltersStayWithATitleAndEndWithTheBrowsingOfTheirSource() = test(SourcesState(loaded = true, sources = listOf(ready))) { sources ->
         fun text() = onNode(hasSetTextAction()).fetchSemanticsNode().config[SemanticsProperties.EditableText].text
-        onNodeWithText("Browse Home").performClick()
+        browseHome().performClick()
         sources.state.update { it.copy(browsing = it.browsing!!.copy(titles = listOf(seed), offers = SourceAbilities(true, listOf(SourceFilter.Toggle("Unread", false))))) }
         onNode(hasSetTextAction()).performTextInput("se")
         onNodeWithText("Seed").performClick()
@@ -692,7 +761,7 @@ class SourcesScreenTest {
 
         // As another app's text or another key for the source does, whatever is on screen.
         sources.browse(null)
-        onNodeWithText("Browse Home").performClick()
+        browseHome().performClick()
         onAllNodesWithText("Search with these").assertCountEquals(0)
         assertEquals("", text())
     }

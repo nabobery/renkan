@@ -9,6 +9,8 @@ import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
@@ -17,12 +19,19 @@ import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
+import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import app.renkan.activation.Sha256
 import app.renkan.catalog.SourceId
@@ -70,14 +79,14 @@ class WebsiteSourcesTest {
 
     @Test
     fun websiteIsSetUpOnlyWithTheSitesChosen() = test(SourcesState(loaded = true, offers = listOf(offer))) { sources ->
-        button("Set up Comics (en)").performClick()
+        button("Comics (en)").performClick()
         button("https://comics.example").assertIsOn()
         button("https://mirror.example").assertIsOff()
         assertEquals(emptyList(), sources.calls)
         button("https://comics.example").performClick()
-        button("Set up").assertIsNotEnabled()
+        onNode(hasText("Set up") and hasClickAction() and hasAnyAncestor(isDialog())).assertIsNotEnabled()
         button("https://mirror.example").performClick()
-        button("Set up").assertIsEnabled().performClick()
+        onNode(hasText("Set up") and hasClickAction() and hasAnyAncestor(isDialog())).assertIsEnabled().performClick()
         assertEquals(listOf("set up Comics [https://mirror.example]"), sources.calls)
     }
 
@@ -85,10 +94,95 @@ class WebsiteSourcesTest {
     fun offersOfOneNameAreToldApartByLanguage() = test(
         SourcesState(loaded = true, offers = listOf(offer, offer.copy(sourceId = SourceId(2), language = "fr", sites = listOf(mirror)))),
     ) {
-        button("Set up Comics (en)").assertIsDisplayed()
-        button("Set up Comics (fr)").performClick()
+        button("Comics (en)").assertIsDisplayed()
+        button("Comics (fr)").performClick()
         button("https://mirror.example").assertIsOn()
         onAllNodesWithText("https://comics.example").assertCountEquals(0)
+        button("Cancel").performClick()
+        button("Comics (en)").performClick()
+        button("https://mirror.example").assertIsOff()
+    }
+
+    @Test
+    fun configuredLanguagesOpenTheirOwnSourceWithoutSigningInOnCompose() = test(
+        SourcesState(
+            loaded = true,
+            sources = listOf(source.copy(name = "Comics (en)"), source.copy(id = SourceInstanceId("fr"), name = "Comics (fr)")),
+        ),
+    ) { sources ->
+        onNodeWithText("Comics (en)").assertIsDisplayed()
+        onNodeWithText("Comics (fr)").assertIsDisplayed()
+        sources.state.update { it.copy(notice = "Check the sites") }
+        onNodeWithText("Check the sites").assertIsDisplayed()
+        assertEquals(emptyList(), sources.calls)
+        button("Comics (fr)").performClick()
+        assertEquals(listOf("browse fr"), sources.calls)
+    }
+
+    @Test
+    fun approvingOnePortLeavesAnotherPortAndSubdomainAlone() {
+        val alternate = SiteOrigin.of("https://comics.example:8443")!!
+        val subdomain = SiteOrigin.of("https://images.comics.example")!!
+        test(with(WebsiteAccess(listOf(home), asked = listOf(alternate, subdomain)))) { sources ->
+            onNodeWithText("It asked for 2 sites you haven't allowed.").assertIsDisplayed()
+            button("Sites…").performClick()
+            onNodeWithText("A site you allow can see", substring = true).assertIsDisplayed()
+            button("Remove https://comics.example").assertIsDisplayed()
+            button("Allow https://images.comics.example").assertIsDisplayed()
+            button("Allow https://comics.example:8443").performClick()
+            assertEquals(listOf("allow s https://comics.example:8443"), sources.calls)
+        }
+    }
+
+    @Test
+    fun removingTheLastSiteStaysInEffectAfterClosingAndReopeningSites() = test(with(WebsiteAccess(listOf(home)))) { sources ->
+        button("Sites…").performClick()
+        button("Remove https://comics.example").performClick()
+        sources.state.value = with(WebsiteAccess(emptyList()))
+        onNodeWithText("None, so this source can't show anything.").assertIsDisplayed()
+        button("Done").performClick()
+        onNodeWithText("Sign in…").assertDoesNotExist()
+        button("Sites…").performClick()
+        onNodeWithText("https://comics.example", substring = true).assertDoesNotExist()
+        onNodeWithText("None, so this source can't show anything.").assertIsDisplayed()
+        assertEquals(listOf("remove s https://comics.example"), sources.calls)
+    }
+
+    @Test
+    fun aChangedOfferWithdrawsThePreviousSiteChoices() = test(SourcesState(loaded = true, offers = listOf(offer))) { sources ->
+        button("Comics (en)").performClick()
+        button(mirror.address).performClick()
+        sources.state.update { it.copy(offers = listOf(offer.copy(sourceId = SourceId(2), language = "fr"), offer)) }
+        button(mirror.address).assertIsOn()
+        sources.state.update { it.copy(offers = listOf(offer.copy(sites = listOf(images)))) }
+        button("Cancel").assertDoesNotExist()
+        button("Comics (en)").performClick()
+        button(home.address).assertDoesNotExist()
+        button(mirror.address).assertDoesNotExist()
+        button(images.address).assertIsOn()
+        button("Cancel").performClick()
+        assertEquals(emptyList(), sources.calls)
+    }
+
+    @Test
+    fun aLongWebsiteNameLeavesSetupAndCancelReachableWithLargeRightToLeftText() = runComposeUiTest {
+        val long = offer.copy(name = "قصص مصورة ".repeat(8).trim())
+        val state = SourcesState(loaded = true, offers = listOf(long))
+        val sources = SourcesScreenTest.FakeSources(state)
+        setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f), LocalLayoutDirection provides LayoutDirection.Rtl) {
+                RenkanTheme(darkTheme = true) {
+                    SourcesScreen(state, sources, onBack = {}, onSearch = {}, modifier = Modifier.size(360.dp))
+                }
+            }
+        }
+        onNode(hasScrollToNodeAction()).performScrollToNode(hasText(long.label))
+        button(long.label).assertIsDisplayed().performClick()
+        onNodeWithText("A site you allow can see", substring = true).performScrollTo().assertIsDisplayed()
+        button(home.address).performScrollTo().assertIsDisplayed().assertIsOn()
+        button("Cancel").assertIsDisplayed().performClick()
+        button("Cancel").assertDoesNotExist()
+        assertEquals(emptyList(), sources.calls)
     }
 
     @Test
