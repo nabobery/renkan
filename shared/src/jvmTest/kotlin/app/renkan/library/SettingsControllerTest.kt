@@ -8,12 +8,58 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.job
+import kotlinx.coroutines.joinAll
 import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertIs
 
 class SettingsControllerTest {
+    @Test
+    fun aFailedWriteDiscardsQueuedEditsUntilTheSettingsAreReloaded() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val category = db.write { writer ->
+                writer.createCategory("Private").also { writer.setCategoryHidden(it, true) }
+            }
+            withTimeout(10_000) {
+                val release = CompletableDeferred<Unit>()
+                var blockWrites = false
+                val controller = SettingsController(
+                    database = {
+                        if (blockWrites) release.await()
+                        db
+                    },
+                    scope = this,
+                )
+                controller.load()
+                controller.state.first { it is SettingsState.Ready }
+                db.write { it.deleteCategory(category) }
+                blockWrites = true
+                controller.include(category, true)
+                controller.set(DeviceSetting.DownloadsPaused, true)
+                controller.set(DeviceSetting.RefreshSchedule, RefreshInterval.Weekly)
+                assertEquals(3, assertIs<SettingsState.Ready>(controller.state.value).saving.size)
+                val edits = coroutineContext.job.children.toList()
+                release.complete(Unit)
+                edits.joinAll()
+
+                assertEquals(SettingsState.Unavailable, controller.state.value)
+                controller.load()
+                val reloaded = assertIs<SettingsState.Ready>(controller.state.first { it is SettingsState.Ready })
+                assertEquals(emptySet(), reloaded.saving)
+                assertEquals(emptyList(), reloaded.hidden)
+                db.read {
+                    assertEquals(false, it.settings[DeviceSetting.DownloadsPaused])
+                    assertEquals(RefreshInterval.Off, it.settings[DeviceSetting.RefreshSchedule])
+                    assertEquals(it.settings[DeviceSetting.DownloadsPaused], reloaded.paused)
+                    assertEquals(it.settings[DeviceSetting.RefreshSchedule], reloaded.interval)
+                }
+            }
+        }
+    }
+
     @Test
     fun closeDrainsAcceptedWritesAndListenersAndRejectsLaterChanges() = libraryTest { path ->
         withLibrary(path) { db ->

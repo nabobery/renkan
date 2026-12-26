@@ -136,6 +136,7 @@ class SettingsController(
             try {
                 serial.withLock {
                     if (closed) return@withLock
+                    if (edit != null && mutableState.value !is SettingsState.Ready) return@withLock
                     try {
                         action()
                     } catch (cancelled: CancellationException) {
