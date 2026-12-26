@@ -161,6 +161,24 @@ class LibrarySchemaTest {
     }
 
     @Test
+    fun completionRequiresABooleanRereadFlag() = libraryTest { path ->
+        withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
+        withRawConnection(path) { connection ->
+            connection.execSQL("PRAGMA foreign_keys = ON")
+            connection.execSQL(
+                "INSERT INTO chapter_completion (chapter_id, generation, manifest_revision_id) SELECT chapter_id, 0, id FROM manifest_revision LIMIT 1",
+            )
+            assertEquals(0, connection.long("SELECT rereading FROM chapter_completion"))
+            connection.execSQL("UPDATE chapter_completion SET rereading = 1")
+            for (value in listOf("-1", "2", "NULL")) {
+                val failure = assertFailsWith<SQLiteException> { connection.execSQL("UPDATE chapter_completion SET rereading = $value") }
+                assertTrue("constraint failed" in failure.message.orEmpty(), failure.message)
+            }
+            assertEquals(1, connection.long("SELECT rereading FROM chapter_completion"))
+        }
+    }
+
+    @Test
     fun schemaRejectsRowsThatBreakIdentityRules() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
         val invalidRows = mapOf(

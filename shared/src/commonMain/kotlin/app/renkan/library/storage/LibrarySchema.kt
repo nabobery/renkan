@@ -922,7 +922,10 @@ internal object LibrarySchema {
             WHERE state <> 'releasing' AND EXISTS (SELECT 1 FROM offline_page p WHERE p.copy_id = offline_copy.id)
             """,
         ),
-        listOf("ALTER TABLE offline_copy ADD COLUMN eligible_since INTEGER"),
+        listOf(
+            "ALTER TABLE offline_copy ADD COLUMN eligible_since INTEGER",
+            "ALTER TABLE chapter_completion ADD COLUMN rereading INTEGER NOT NULL DEFAULT 0 CHECK (rereading IN (0, 1))",
+        ),
     )
 
     /**

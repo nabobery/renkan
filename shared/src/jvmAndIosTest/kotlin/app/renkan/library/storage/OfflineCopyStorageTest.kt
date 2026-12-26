@@ -237,7 +237,7 @@ class OfflineCopyStorageTest {
             }
             val row = db.read { it.offline.inventory().single() }
             assertFalse(row.rereading)
-            assertEquals(Long.MAX_VALUE - 1, row.eligibleSince?.toEpochMilliseconds())
+            assertEquals(Long.MAX_VALUE, row.eligibleSince?.toEpochMilliseconds())
         }
     }
 

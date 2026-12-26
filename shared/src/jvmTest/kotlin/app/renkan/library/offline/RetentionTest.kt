@@ -162,8 +162,8 @@ class RetentionTest {
             rawExecute(
                 path,
                 """
-                CREATE TRIGGER refuse_reread BEFORE UPDATE OF eligible_since ON offline_copy
-                WHEN NEW.eligible_since = ${Long.MAX_VALUE}
+                CREATE TRIGGER refuse_reread BEFORE UPDATE OF rereading ON chapter_completion
+                WHEN NEW.rereading = 1
                 BEGIN SELECT RAISE(ABORT, 'refused'); END
                 """,
             )
@@ -431,6 +431,53 @@ class RetentionTest {
         assertEquals(delay, pass.usage().rule)
         assertFalse(root.resolve(copy.id.value).exists())
         assertEquals(0L, pass.usage().bytes)
+    }
+
+    @Test
+    fun aDownloadBegunDuringARereadSurvivesUntilReset() = downloadDuringOrAfterReread(during = true)
+
+    @Test
+    fun aDownloadBegunAfterARereadSurvivesUntilReset() = downloadDuringOrAfterReread(during = false)
+
+    private fun downloadDuringOrAfterReread(during: Boolean) = queueTest {
+        val (chapter, later) = chapters(source())
+        gateway.open(chapter).close()
+        db.write { it.markRead(chapter, it.manifestRevisions(chapter).single().id, 0) }
+        val library = controller()
+        try {
+            library.state.first { it.loaded }
+            library.openChapter(chapter)
+            val reader = assertNotNull(library.reader.value)
+            reader.setViewport(400, 600)
+            reader.view.first { it is ReaderView.Showing }
+            assertTrue(db.read { it.offline.inventory().isEmpty() })
+            if (during) download(chapter)
+            val version = library.state.value.listingVersion
+            library.closeChapter()
+            library.state.first { it.listingVersion > version }
+            if (!during) download(chapter)
+            val copy = db.read { it.offline.all().single().copy }
+            val last = complete(later)
+            val pass = retention()
+            pass.run()
+            now += 2.days
+            val count = Retention.LastPerTitle(1)
+            assertTrue(pass.apply(pass.preview(count)))
+            assertEquals(listOf(copy.id, last.id), pass.usage().copies.map { it.id })
+            assertEquals(listOf(last.id), pass.preview(delay).copies.map { it.id })
+            db.write {
+                it.resetReading(chapter, 0, copy.revisionId)
+                it.markRead(chapter, copy.revisionId, 1)
+                it.settings[DeviceSetting.DownloadRetention] = Retention.Off
+            }
+            pass.run()
+            assertEquals(listOf(copy.id), pass.preview(count).copies.map { it.id })
+            assertEquals(listOf(last.id), pass.preview(delay).copies.map { it.id })
+            now += 1.days
+            assertEquals(listOf(copy.id, last.id), pass.preview(delay).copies.map { it.id })
+        } finally {
+            library.close()
+        }
     }
 
     @Test

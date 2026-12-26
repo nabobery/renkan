@@ -5,8 +5,6 @@ import androidx.sqlite.SQLiteStatement
 import app.renkan.library.downloads.StoredDownload
 import kotlin.time.Instant
 
-private const val REREADING = Long.MAX_VALUE
-
 /** Reads downloaded copies within a transaction. [requireActive] throws once the transaction has ended. */
 internal open class SqlOfflineCopiesReader(
     private val connection: SQLiteConnection,
@@ -19,7 +17,7 @@ internal open class SqlOfflineCopiesReader(
                m.revision = (SELECT max(revision) FROM manifest_revision WHERE chapter_id = c.id),
                o.state, o.kept, (SELECT coalesce(sum(byte_count), 0) FROM offline_page WHERE copy_id = o.id),
                e.removed_at IS NOT NULL, b.chapter_id IS NOT NULL, done.chapter_id IS NOT NULL, o.eligible_since,
-               $HIDDEN, e.name
+               $HIDDEN, e.name, coalesce(done.rereading, 0)
         FROM offline_copy o JOIN chapter c ON c.id = o.chapter_id
         JOIN manifest_revision m ON m.id = o.manifest_revision_id
         JOIN edition e ON e.id = c.edition_id JOIN series s ON s.id = e.series_id
@@ -43,8 +41,8 @@ internal open class SqlOfflineCopiesReader(
             ),
             bookmarked = row.getLong(12) == 1L,
             read = row.getLong(13) == 1L,
-            rereading = since == REREADING,
-            eligibleSince = since?.takeUnless { it == REREADING }?.let(Instant::fromEpochMilliseconds),
+            rereading = row.getLong(17) == 1L,
+            eligibleSince = since?.let(Instant::fromEpochMilliseconds),
         )
     }
 
@@ -147,17 +145,16 @@ internal class SqlOfflineCopiesWriter(
     override fun rereading(chapter: ChapterId, generation: Long) = guard.run {
         execute(
             """
-            UPDATE offline_copy SET eligible_since = ? WHERE chapter_id = ? AND state <> 'releasing'
-            AND EXISTS (SELECT 1 FROM chapter_completion d LEFT JOIN reading_progress p ON p.chapter_id = d.chapter_id
-                        WHERE d.chapter_id = offline_copy.chapter_id AND d.generation = ? AND d.generation = coalesce(p.generation, 0))
+            UPDATE chapter_completion SET rereading = 1
+            WHERE chapter_id = ? AND generation = ?
+              AND generation = coalesce((SELECT generation FROM reading_progress WHERE chapter_id = chapter_completion.chapter_id), 0)
             """,
-            REREADING, chapter.value, generation,
+            chapter.value, generation,
         )
     }
 
     override fun observeCompletion(copy: OfflineCopyId, now: Instant) = guard.run {
-        val observed = now.toEpochMilliseconds().coerceAtMost(REREADING - 1)
-        execute("UPDATE offline_copy SET eligible_since = ? WHERE id = ? AND eligible_since IS NULL", observed, copy.value)
+        execute("UPDATE offline_copy SET eligible_since = ? WHERE id = ? AND eligible_since IS NULL", now.toEpochMilliseconds(), copy.value)
     }
 
     override fun begin(chapterId: ChapterId, revisionId: ManifestRevisionId, at: Instant): OfflineCopy = guard.run {
@@ -169,10 +166,10 @@ internal class SqlOfflineCopiesWriter(
         val copy = OfflineCopy(OfflineCopyId.random(), chapterId, revisionId, OfflineCopyState.Partial, kept = false, createdAt = at)
         execute(
             """
-            INSERT INTO offline_copy (id, chapter_id, manifest_revision_id, state, kept, created_at, eligible_since)
-            VALUES (?, ?, ?, ?, 0, ?, (SELECT eligible_since FROM offline_copy WHERE chapter_id = ? AND eligible_since = ? LIMIT 1))
+            INSERT INTO offline_copy (id, chapter_id, manifest_revision_id, state, kept, created_at)
+            VALUES (?, ?, ?, ?, 0, ?)
             """,
-            copy.id.value, chapterId.value, revisionId.value, copy.state.code, at.toEpochMilliseconds(), chapterId.value, REREADING,
+            copy.id.value, chapterId.value, revisionId.value, copy.state.code, at.toEpochMilliseconds(),
         )
         copy
     }
@@ -211,7 +208,7 @@ internal class SqlOfflineCopiesWriter(
         if (copy(copyId) == null) return@run
         for (page in pages) execute("DELETE FROM offline_page WHERE copy_id = ? AND page_id = ?", copyId.value, page.value)
         if (settle(copyId) == OfflineCopyState.Partial) {
-            execute("UPDATE offline_copy SET eligible_since = NULL WHERE id = ? AND eligible_since <> ?", copyId.value, REREADING)
+            execute("UPDATE offline_copy SET eligible_since = NULL WHERE id = ?", copyId.value)
         }
         Unit
     }
