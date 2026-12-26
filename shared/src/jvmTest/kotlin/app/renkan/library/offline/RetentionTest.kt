@@ -576,10 +576,12 @@ class RetentionTest {
         val a = complete(chapters[0])
         val b = complete(chapters[1])
         val pass = retention()
-        pass.run()
-        now += 1.days
         rawExecute(path, "INSERT INTO device_setting VALUES ('download_retention', 'last:0')")
         assertEquals(Retention.Off, pass.usage().rule)
+        pass.run()
+        assertEquals(listOf(a.id, b.id), pass.usage().copies.map { it.id })
+        assertEquals(listOf(now, now), db.read { it.offline.inventory().map { row -> row.eligibleSince } })
+        now += 1.days
         assertEquals(listOf(a.id, b.id), pass.preview(delay).copies.map { it.id })
         db.write { it.setBookmark(a.chapterId, true) }
         assertEquals(listOf(b.id), pass.preview(delay).copies.map { it.id })
