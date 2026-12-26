@@ -1,5 +1,6 @@
 package app.renkan.library.downloads
 
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -44,34 +45,38 @@ internal fun networkKind(facts: NetworkFacts?, sdk: Int): NetworkKind = when {
  */
 internal class DefaultNetworkTracker(private val sdk: Int) {
     private var current: Long? = null
-    private var heard = false
+    private val firstReport = CompletableDeferred<Unit>()
     private val state = MutableStateFlow(NetworkKind.Unknown)
 
     val kind: StateFlow<NetworkKind> = state.asStateFlow()
 
+    suspend fun awaitInitialReport() = firstReport.await()
+
     /** Starts from whether the device had a default network when it was read: none without one, else still unknown. */
     @Synchronized
     fun start(hasNetwork: Boolean): NetworkKind {
-        if (!heard && !hasNetwork) state.value = NetworkKind.None
+        if (!firstReport.isCompleted && !hasNetwork) state.value = NetworkKind.None
         return state.value
     }
 
     @Synchronized
     fun changed(handle: Long, facts: NetworkFacts): NetworkKind {
-        heard = true
         current = handle
         state.value = networkKind(facts, sdk)
+        firstReport.complete(Unit)
         return state.value
     }
 
     /** [NetworkKind.None] when [handle] was the default network, or null when it no longer was. */
     @Synchronized
     fun lost(handle: Long): NetworkKind? {
-        heard = true
-        if (current != handle) return null
-        current = null
-        state.value = NetworkKind.None
-        return state.value
+        val lost = current == handle
+        if (lost) {
+            current = null
+            state.value = NetworkKind.None
+        }
+        firstReport.complete(Unit)
+        return if (lost) state.value else null
     }
 }
 

@@ -12,9 +12,12 @@ import app.renkan.library.index.ChapterPages
 import app.renkan.library.index.PageSink
 import app.renkan.library.index.TestImages
 import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.DeviceSetting
+import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.ManifestRevision
+import app.renkan.library.storage.NewChapterRule
 import app.renkan.library.storage.ReconnectionResult
 import app.renkan.library.storage.RecoveryAttempt
 import app.renkan.library.storage.RecoveryResult
@@ -72,7 +75,11 @@ class SourceGatewayTest {
 
         /** Runs each time before the gateway gets the library. */
         @Volatile var turning: suspend () -> Unit = {}
-        val gateway = SourceGateway({ turning(); db }, sessions, { ActivePackages { _, _ -> code } }, secrets)
+        val signals = mutableListOf<Pair<Boolean, Int>>()
+        val gateway = SourceGateway({ turning(); db }, sessions, { ActivePackages { _, _ -> code } }, secrets) { strict ->
+            signals += strict to db.read { reader -> reader.downloads.requests().count { it.origin == DownloadOrigin.Rule } }
+            error("Scheduling refused")
+        }
 
         suspend fun source(id: Int = 0, packageName: String = KOMGA): SourceInstanceId =
             db.addSource(sourceIds[id], packageName).also { secrets.kept[it] = "key-$id" }
@@ -103,6 +110,35 @@ class SourceGatewayTest {
 
     private suspend fun assertProblem(problem: SourceProblem, block: suspend () -> Unit) =
         assertEquals(problem, assertFailsWith<SourceFailure> { block() }.problem)
+
+    @Test
+    fun refreshingOneTitleSignalsOnlyNewRuleRequestsAfterCommit() = gatewayTest {
+        val source = source()
+        val edition = gateway.add(gateway.chapters(source, title), allowSameTitle = false).editionId
+        db.write {
+            it.settings.setNewChapters(edition, NewChapterRule.Queue)
+            it.settings[DeviceSetting.UnmeteredOnly] = false
+        }
+        val listed = server.chapters
+        server.chapters = { listing -> listed(listing).let { it.copy(chapters = it.chapters + ListedChapter("/b/3", "3", 3f)) } }
+        assertEquals(1, gateway.refresh(edition))
+        assertEquals(0, gateway.refresh(edition))
+        assertEquals(listOf(false to 1), signals)
+    }
+
+    @Test
+    fun openingAMissingChapterSignalsTheRuleAfterCommit() = gatewayTest {
+        val source = source()
+        val edition = gateway.add(gateway.chapters(source, title), allowSameTitle = false).editionId
+        db.write { it.settings.setNewChapters(edition, NewChapterRule.Queue) }
+        val listed = server.chapters
+        server.chapters = { listing -> listed(listing).let { it.copy(chapters = it.chapters + ListedChapter("/b/3", "3", 3f)) } }
+        val fresh = gateway.chapters(source, title)
+        val chapter = gateway.keepForReading(fresh, "/b/3")
+        assertEquals(DownloadOrigin.Rule, db.read { it.downloads.requestFor(chapter)?.origin })
+        assertEquals(chapter, gateway.keepForReading(fresh, "/b/3"))
+        assertEquals(listOf(true to 1), signals)
+    }
 
     @Test
     fun aRecoveredChapterUsesOnlyTheConfirmedListingAndAccount() = gatewayTest {

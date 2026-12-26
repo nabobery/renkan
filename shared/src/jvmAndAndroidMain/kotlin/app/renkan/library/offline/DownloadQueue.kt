@@ -52,6 +52,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
 
 /**
  * What the queue does now. [running] is the request being downloaded, [stopped] why nothing runs, if so, and
@@ -76,7 +77,7 @@ data class RequestTries(val attempts: Int = 4, val waits: List<Duration> = listO
 }
 
 /**
- * Runs the stored download requests through [downloader], one chapter at a time, while [visible] says the app is shown.
+ * Runs the stored download requests through [downloader], one chapter at a time, while [visible] lets it run.
  * Make one per process and [start] it once. Every change of a request names its ID and the state it was seen in, so a
  * result that arrives late changes nothing (ADR 0030).
  *
@@ -97,8 +98,34 @@ class DownloadQueue(
     private val network: CurrentNetwork,
     private val tries: RequestTries = RequestTries(),
     private val now: () -> Instant = Clock.System::now,
+    private val onRunnableAgain: (suspend (unmeteredOnly: Boolean) -> Unit)? = null,
     private val wait: suspend (Duration) -> Unit = { delay(it) },
 ) {
+    internal data class Idle(
+        val check: Int,
+        val hold: DownloadHold? = null,
+        val retryDue: Boolean = false,
+        val stopped: DownloadQueueStop? = null,
+    )
+
+    private val checks = AtomicInteger()
+    private val idle = MutableStateFlow(Idle(0))
+
+    /** Wait for a fresh check that no chapter can run, including after the current one ends. */
+    internal suspend fun awaitIdle(): Idle {
+        val first = checkIdle()
+        if (first.hold != DownloadHold.UnknownNetwork) return first
+        // On a cold start the queue can check before Android reports its default network.
+        withTimeoutOrNull(3_000) { network.awaitInitialReport() } ?: return first
+        return checkIdle()
+    }
+
+    private suspend fun checkIdle(): Idle {
+        val check = checks.incrementAndGet()
+        wake()
+        return idle.first { it.check >= check }
+    }
+
     private val mutableState = MutableStateFlow(DownloadQueueState())
     val state: StateFlow<DownloadQueueState> = mutableState.asStateFlow()
 
@@ -392,11 +419,17 @@ class DownloadQueue(
         }
         launch { source.waitingForTurn.collect { waiting -> mutableState.update { it.copy(waitingForTurn = waiting && it.running != null) } } }
         while (true) {
-            visible.first { it }
             // What a wake asked for until now is what the checks and the pick below read; a later one wakes the next turn.
             while (wakes.tryReceive().isSuccess) continue
+            val check = checks.get()
             val version = synchronized(lock) { if (holds > 0) null else pickVersion }
             if (version == null || !ready()) {
+                if (version != null) idle.value = Idle(check, stopped = state.value.stopped)
+                wakes.receive()
+                continue
+            }
+            // Recovery can request a job while hidden. Only a visible app or a running job may pick a chapter.
+            if (!visible.value) {
                 wakes.receive()
                 continue
             }
@@ -408,15 +441,20 @@ class DownloadQueue(
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 stopUnsaved { library.read { } }
+                idle.value = Idle(check, stopped = state.value.stopped)
                 wakes.receive()
                 continue
             }
             mutableState.update { it.copy(hold = next.hold) }
+            if (next.request == null) idle.value = Idle(check, next.hold, next.due != null)
             when {
                 next.request != null -> {
                     download(next.request, next.unmeteredOnly, version)
                     // A stopped queue checks again only once something may have changed.
-                    if (state.value.stopped != null) wakes.receive()
+                    if (state.value.stopped != null) {
+                        idle.value = Idle(check, stopped = state.value.stopped)
+                        wakes.receive()
+                    }
                 }
                 next.due != null -> (next.due - now()).let { if (it.isPositive()) awaitWake(it) }
                 else -> wakes.receive()
@@ -460,10 +498,11 @@ class DownloadQueue(
             if (!saved { pending.write(pending) }) return false
             synchronized(lock) { if (unsaved === pending) unsaved = null }
         }
+        var resumed = false
         if (sourcesChanged) {
             sourcesChanged = false
             blocked.clear()
-            if (!saved { library.write { it.downloads.resumeWaiting() } }) {
+            if (!saved { resumed = library.write { it.downloads.resumeWaiting() } > 0 }) {
                 sourcesChanged = true
                 return false
             }
@@ -475,10 +514,26 @@ class DownloadQueue(
                 if (asked == rechecked) return false
                 rechecked = asked
                 if (!store.hasRoom()) return false
+                resumed = true
             }
         }
         mutableState.update { it.copy(stopped = null) }
+        if (resumed) signalRunnableWork()
         return true
+    }
+
+    private suspend fun signalRunnableWork() {
+        val schedule = onRunnableAgain ?: return
+        try {
+            val unmeteredOnly = library.read { reader ->
+                if (reader.downloads.requests().none { it.status is DownloadStatus.Queued }) return@read null
+                reader.settings[DeviceSetting.UnmeteredOnly]
+            }
+            if (unmeteredOnly != null) schedule(unmeteredOnly)
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            // The foreground queue can continue even if scheduling failed.
+        }
     }
 
     /** Runs [write], and stops the queue when the library refused it. */

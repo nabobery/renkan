@@ -39,6 +39,8 @@ class AndroidNetworkPolicy @RequiresPermission(Manifest.permission.ACCESS_NETWOR
         )
     }
 
+    override suspend fun awaitInitialReport() = tracker.awaitInitialReport()
+
     override fun close() = watch.close()
 
     private fun NetworkCapabilities.facts() = NetworkFacts(

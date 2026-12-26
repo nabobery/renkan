@@ -4,8 +4,9 @@
     <!-- Fetches the catalogs and packages of extension repositories the person adds. -->
     <uses-permission android:name="android.permission.INTERNET" />
 
-    <!-- Tells of new chapters a scheduled refresh found. Renkan never asks for it from the background. -->
+    <!-- Downloads and scheduled refreshes post notices without asking for permission in the background. -->
     <uses-permission android:name="android.permission.POST_NOTIFICATIONS" />
+    <uses-permission android:name="android.permission.RUN_USER_INITIATED_JOBS" />
 
     <application
         android:name=".RenkanApplication"
@@ -39,6 +40,11 @@
             android:configChanges="orientation|screenSize|smallestScreenSize|screenLayout|keyboard|keyboardHidden|navigation|uiMode|density|fontScale|layoutDirection|locale"
             android:exported="false"
             android:windowSoftInputMode="adjustResize" />
+
+        <service
+            android:name="app.renkan.library.downloads.DownloadJobService"
+            android:exported="false"
+            android:permission="android.permission.BIND_JOB_SERVICE" />
 
         <!-- Runs extension code, which must reach nothing of the app's. Renkan refuses to run it in any other process. -->
         <service

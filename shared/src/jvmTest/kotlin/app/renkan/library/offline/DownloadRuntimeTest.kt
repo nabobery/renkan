@@ -1,9 +1,14 @@
 package app.renkan.library.offline
 
+import app.renkan.library.downloads.ChapterChoice
 import app.renkan.library.downloads.CurrentNetwork
 import app.renkan.library.downloads.DesktopNetworkPolicy
 import app.renkan.library.downloads.DownloadHold
 import app.renkan.library.downloads.NetworkKind
+import app.renkan.library.storage.AccountConfirmation
+import app.renkan.library.storage.DeviceSetting
+import app.renkan.library.storage.DownloadFailure
+import app.renkan.library.storage.DownloadOutcome
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
@@ -27,6 +32,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
@@ -34,6 +40,76 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
 class DownloadRuntimeTest {
+    @Test
+    fun personRequestsSignalAfterCommitWithTheCurrentDeviceRule() = queueTest {
+        val source = source()
+        val (edition, chapters) = edition(source)
+        gateway.open(chapters[1]).close()
+        val confirmed = AccountConfirmation(source, gateway.account(source))
+        visible.value = false
+        val calls = mutableListOf<Pair<Boolean, Int>>()
+        val runtime = DownloadRuntime(
+            { db }, { store }, gateway, visible, DesktopNetworkPolicy(), scope, remote = gateway,
+            onPersonRequested = { strict ->
+                calls += strict to db.read { it.downloads.requests().size }
+                error("Scheduling refused")
+            },
+        )
+        try {
+            val controls = assertNotNull(runtime.open())
+            controls.start(confirmed, ChapterChoice.Next(edition, 1))
+            assertEquals("Requested a download for 1 chapter.", controls.message.first { it != null })
+            assertEquals(listOf(true to 1), calls)
+            db.write { it.settings[DeviceSetting.UnmeteredOnly] = false }
+            val reader = runtime.readerRequests.downloadAgain(chapters[1])
+            assertEquals(reader, request(chapters[1]))
+            assertEquals(listOf(true to 1, false to 2), calls)
+            controls.dismissMessage()
+            controls.start(confirmed, ChapterChoice.Selected(chapters.drop(2)))
+            controls.message.first { it != null }
+            assertEquals(false to chapters.size, calls.last())
+            controls.dismissMessage()
+            controls.start(confirmed, ChapterChoice.Next(edition, 1))
+            assertEquals("No unread chapters left to download.", controls.message.first { it != null })
+            assertEquals(3, calls.size)
+            db.write {
+                assertTrue(it.downloads.finish(reader.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.PagesChanged)))
+            }
+            gateway.open(chapters[1], replacing = reader.revisionId).close()
+            assertEquals(NewDownloadPages.Queued, runtime.readerRequests.useNewPages(chapters[1]))
+            assertEquals(DownloadStatus.Queued(), status(chapters[1]))
+            assertEquals(4, calls.size)
+            assertEquals(false to chapters.size, calls.last())
+            assertSame(controls.queue, runtime.open()?.queue)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun onlySuccessfulRetryAndResumeSignalNewWork() = queueTest {
+        val (one, two) = chapters(source())
+        val (failed, paused) = enqueue(one, two)
+        db.write {
+            it.downloads.finish(failed.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.RetriesExhausted))
+            it.downloads.pause(paused.id, DownloadState.Queued)
+        }
+        val signals = Channel<Int>(Channel.UNLIMITED)
+        val controls = DownloadController(db, gateway, queue, scope, onPersonRequested = {
+            signals.send(db.read { reader -> reader.downloads.requests().count { it.status is DownloadStatus.Queued } })
+        })
+        controls.retry(failed.id)
+        assertEquals(1, signals.receive())
+        controls.resumeAll()
+        assertEquals(2, signals.receive())
+        controls.retry(failed.id)
+        controls.message.first { it != null }
+        controls.dismissMessage()
+        controls.resumeAll()
+        controls.message.first { it != null }
+        assertTrue(signals.tryReceive().isFailure)
+    }
+
     @Test
     fun theNextForegroundAccessRetriesABusyStoreAndKeepsOnlyOneQueue() = libraryTest { path ->
         withLibrary(path) { db ->
