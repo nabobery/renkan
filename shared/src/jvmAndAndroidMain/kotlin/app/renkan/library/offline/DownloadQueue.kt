@@ -1,8 +1,13 @@
 package app.renkan.library.offline
 
+import app.renkan.library.downloads.CurrentNetwork
+import app.renkan.library.downloads.DownloadHold
+import app.renkan.library.downloads.NetworkKind
+import app.renkan.library.downloads.NetworkPolicy
 import app.renkan.library.storage.AccountConfirmation
 import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.DownloadFailure
 import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.DownloadOutcome
@@ -27,7 +32,6 @@ import kotlin.time.Instant
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
-import kotlinx.coroutines.Deferred
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
@@ -60,12 +64,14 @@ enum class DownloadQueueStop {
 
 /**
  * What the queue does now. [running] is the request being downloaded, [stopped] why nothing runs, if so, and
- * [waitingForTurn] whether the running download waits for its source's turn.
+ * [waitingForTurn] whether the running download waits for its source's turn. [hold] says which network rule or
+ * device pause prevents a download.
  */
 data class DownloadQueueState(
     val running: DownloadRequestId? = null,
     val stopped: DownloadQueueStop? = null,
     val waitingForTurn: Boolean = false,
+    val hold: DownloadHold? = null,
 )
 
 /**
@@ -97,6 +103,7 @@ class DownloadQueue(
     private val downloader: ChapterDownloader,
     private val store: OfflineStore,
     private val visible: StateFlow<Boolean>,
+    private val network: CurrentNetwork,
     private val tries: RequestTries = RequestTries(),
     private val now: () -> Instant = Clock.System::now,
     private val wait: suspend (Duration) -> Unit = { delay(it) },
@@ -110,15 +117,51 @@ class DownloadQueue(
     /** Runs each time the queue may start a download, before it reads which one, so tests can change something then. */
     internal var beforePick: () -> Unit = {}
 
+    /** Lets tests change a request after selection and before registration. */
+    internal var afterPick: suspend (DownloadRequest) -> Unit = {}
+
+    /** Last network checked by the collector, so tests can wait for an allowed change. */
+    internal val observedNetwork = MutableStateFlow<NetworkKind?>(null)
+
     /** Runs once an attempt ended with an outcome, before the queue stores it, so tests can change something then. */
     internal var beforeRecord: suspend () -> Unit = {}
 
     /** How often the queue saw the app hidden, so tests can show it again only once it did. */
     internal val hides = MutableStateFlow(0)
 
+    /** A pick begun before a hold or settings change must not open its source afterwards. */
+    private var pickVersion = 0
+
+    /** Call after committing a change to the device or title download settings. */
+    suspend fun settingsChanged() {
+        val current = synchronized(lock) {
+            pickVersion++
+            attempt
+        }
+        try {
+            if (current == null) return
+            val stop = library.read { reader ->
+                val paused = reader.settings[DeviceSetting.DownloadsPaused]
+                val strict = reader.requiresUnmetered(current.request)
+                // Publish in the order the library read the settings, even when two changes overlap.
+                synchronized(lock) {
+                    current.unmeteredOnly = strict
+                    current.paused = paused
+                    current.held(network.kind.value)
+                }
+            }
+            if (stop) current.job.cancel()
+        } catch (failure: Exception) {
+            current?.job?.cancel()
+            if (failure is CancellationException) throw failure
+        } finally {
+            wake()
+        }
+    }
+
     private val wakes = Channel<Unit>(Channel.CONFLATED)
 
-    /** Guards [started], [attempt], [holds] and [unsaved]. Never held across a suspension. */
+    /** Guards [started], [attempt], [holds], [pickVersion] and [unsaved]. Never held across a suspension. */
     private val lock = Any()
     private var started = false
     private var attempt: Attempt? = null
@@ -141,7 +184,21 @@ class DownloadQueue(
     private var rechecked = 0
 
     /** [ended] completes once the attempt is over and no longer shown as running. */
-    private class Attempt(val request: DownloadRequest, val job: Deferred<ChapterDownloadResult>, val ended: CompletableDeferred<Unit> = CompletableDeferred())
+    private class Attempt(val request: DownloadRequest, val job: Job, var unmeteredOnly: Boolean) {
+        val ended = CompletableDeferred<Unit>()
+        var paused = false
+
+        fun held(kind: NetworkKind) = NetworkPolicy.hold(kind, unmeteredOnly, titleOnlyUnmetered = false, paused) != null
+    }
+
+    private data class AttemptResult(val group: SourceInstanceId?, val outcome: ChapterDownloadResult)
+
+    private data class Pick(
+        val request: DownloadRequest? = null,
+        val unmeteredOnly: Boolean = true,
+        val hold: DownloadHold? = null,
+        val due: Instant? = null,
+    )
 
     /**
      * A write the library refused. One that stores the outcome of an attempt of [request] stores nothing once [dropped],
@@ -252,6 +309,7 @@ class DownloadQueue(
     private suspend fun <T> holding(ends: (DownloadRequest) -> Boolean, block: suspend () -> T): T {
         val running = synchronized(lock) {
             holds++
+            pickVersion++
             attempt?.takeIf { ends(it.request) }
         }
         try {
@@ -267,6 +325,14 @@ class DownloadQueue(
     }
 
     private suspend fun run() = coroutineScope {
+        launch {
+            network.kind.collect { kind ->
+                val stop = synchronized(lock) { attempt?.takeIf { it.held(kind) } }
+                stop?.job?.cancel()
+                observedNetwork.value = kind
+                wake()
+            }
+        }
         launch { source.sourceChanges.drop(1).collect { sourcesHaveChanged() } }
         launch { store.changes.drop(1).collect { recheckStorage() } }
         launch {
@@ -284,7 +350,8 @@ class DownloadQueue(
             visible.first { it }
             // What a wake asked for until now is what the checks and the pick below read; a later one wakes the next turn.
             while (wakes.tryReceive().isSuccess) continue
-            if (synchronized(lock) { holds > 0 } || !ready()) {
+            val version = synchronized(lock) { if (holds > 0) null else pickVersion }
+            if (version == null || !ready()) {
                 wakes.receive()
                 continue
             }
@@ -292,24 +359,42 @@ class DownloadQueue(
             picks.incrementAndGet()
             val next = try {
                 val at = now()
-                library.read { reader -> reader.downloads.next(at, blocked) ?: reader.nextDue(after = at) }
+                library.read { reader -> reader.pick(at, network.kind.value) }
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 stopUnsaved { library.read { } }
                 wakes.receive()
                 continue
             }
-            when (next) {
-                is DownloadRequest -> {
-                    download(next)
+            mutableState.update { it.copy(hold = next.hold) }
+            when {
+                next.request != null -> {
+                    download(next.request, next.unmeteredOnly, version)
                     // A stopped queue checks again only once something may have changed.
                     if (state.value.stopped != null) wakes.receive()
                 }
-                is Instant -> (next - now()).let { if (it.isPositive()) awaitWake(it) }
+                next.due != null -> (next.due - now()).let { if (it.isPositive()) awaitWake(it) }
                 else -> wakes.receive()
             }
         }
     }
+
+    private fun LibraryReader.pick(at: Instant, kind: NetworkKind): Pick {
+        val unmetered = settings[DeviceSetting.UnmeteredOnly]
+        val paused = settings[DeviceSetting.DownloadsPaused]
+        val hold = NetworkPolicy.hold(kind, unmetered, titleOnlyUnmetered = false, paused)
+        if (hold != null) return Pick(hold = hold)
+        val metered = kind == NetworkKind.Metered
+        val request = downloads.next(at, blocked, metered)
+        if (request == null) {
+            val strict = metered && downloads.next(at, blocked) != null
+            return Pick(hold = if (strict) DownloadHold.MeteredForTitle else null, due = nextDue(at))
+        }
+        return Pick(request, requiresUnmetered(request, unmetered))
+    }
+
+    private fun LibraryReader.requiresUnmetered(request: DownloadRequest, device: Boolean = settings[DeviceSetting.UnmeteredOnly]) =
+        device || settings.onlyUnmetered(checkNotNull(chapterEdition(request.chapterId)))
 
     /** When the first request that waits for its next attempt [after] may be tried, or null when none does. */
     private fun LibraryReader.nextDue(after: Instant): Instant? =
@@ -357,14 +442,14 @@ class DownloadQueue(
         true
     } catch (failure: Exception) {
         if (failure is CancellationException) throw failure
-        mutableState.update { it.copy(stopped = DownloadQueueStop.StatusNotSaved) }
+        mutableState.update { it.copy(stopped = DownloadQueueStop.StatusNotSaved, hold = null) }
         false
     }
 
     /** Stops the queue until [check] succeeds. */
     private fun stopUnsaved(check: suspend () -> Unit) {
         synchronized(lock) { unsaved = Unsaved(null) { check() } }
-        mutableState.update { it.copy(stopped = DownloadQueueStop.StatusNotSaved) }
+        mutableState.update { it.copy(stopped = DownloadQueueStop.StatusNotSaved, hold = null) }
     }
 
     /**
@@ -377,27 +462,36 @@ class DownloadQueue(
     }
 
     /** Downloads [request] and records how that ended. */
-    private suspend fun download(request: DownloadRequest) = supervisorScope {
-        val group = try {
-            source.group(request.chapterId)
-        } catch (failure: Exception) {
-            if (failure is CancellationException) throw failure
-            null
-        }
+    private suspend fun download(request: DownloadRequest, unmeteredOnly: Boolean, version: Int) = supervisorScope {
+        afterPick(request)
         val asked = rechecks.get()
-        val job = async(start = CoroutineStart.LAZY) { downloader.download(request.chapterId) { opening -> admit(request, opening.revision, opening.token) } }
-        val current = Attempt(request, job)
+        val job = async(start = CoroutineStart.LAZY) {
+            val group = try {
+                source.group(request.chapterId)
+            } catch (failure: Exception) {
+                if (failure is CancellationException) throw failure
+                null
+            }
+            ensureActive()
+            // The network may have changed during lookup before the collector got a turn.
+            if (synchronized(lock) { checkNotNull(attempt).held(network.kind.value) }) return@async null
+            val outcome = try {
+                downloader.download(request.chapterId) { opening -> admit(request, opening.revision, opening.token) }
+            } catch (ended: AttemptEnded) {
+                ended.result
+            }
+            outcome?.let { AttemptResult(group, it) }
+        }
+        val current = Attempt(request, job, unmeteredOnly)
         val cancelled = synchronized(lock) {
             attempt = current
-            holds > 0 || !visible.value
+            holds > 0 || !visible.value || version != pickVersion || current.held(network.kind.value)
         }
-        mutableState.update { it.copy(running = request.id, waitingForTurn = source.waitingForTurn.value) }
+        if (!cancelled) mutableState.update { it.copy(running = request.id, waitingForTurn = source.waitingForTurn.value) }
         try {
             val result = try {
                 if (cancelled) job.cancel()
                 job.await()
-            } catch (ended: AttemptEnded) {
-                ended.result
             } catch (failure: Throwable) {
                 currentCoroutineContext().ensureActive()
                 // The download was cancelled; its request stays as it is.
@@ -410,7 +504,7 @@ class DownloadQueue(
             // The attempt is over only once its outcome is stored, so whatever waits for it to end comes after that.
             if (result != null) {
                 beforeRecord()
-                record(request, group, result, asked)
+                record(request, result.group, result.outcome, asked)
             }
         } finally {
             // A cancelled queue stops waiting at once, while the download may still be closing what it holds.
