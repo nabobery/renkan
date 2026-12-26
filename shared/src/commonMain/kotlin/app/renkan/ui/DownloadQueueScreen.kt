@@ -306,10 +306,10 @@ private fun QueueItemMenu(
             if (next != null) {
                 DropdownMenuItem(text = { Text("Move down") }, onClick = { choose { move(next) } })
             }
-            if (position > 0) {
+            if (position > 0 && previous != 0) {
                 DropdownMenuItem(text = { Text("Move to top") }, onClick = { choose { move(0) } })
             }
-            if (position < size - 1) {
+            if (position < size - 1 && next != size - 1) {
                 DropdownMenuItem(text = { Text("Move to bottom") }, onClick = { choose { move(size - 1) } })
             }
             DropdownMenuItem(text = { Text("Cancel") }, onClick = { choose { onCancel(row.id, row.status.state) } })

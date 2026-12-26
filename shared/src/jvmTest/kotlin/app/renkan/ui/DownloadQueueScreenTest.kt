@@ -295,6 +295,16 @@ class DownloadQueueScreenTest {
     }
 
     @Test
+    fun adjacentMovesToTheEndsAreOfferedOnlyOnce() = runComposeUiTest {
+        show(DownloadQueueState(listOf(row(1), row(2), row(3))))
+        onNodeWithContentDescription("More actions for Title 2, Chapter 2 from North").performClick()
+        onNodeWithText("Move up").assertExists()
+        onNodeWithText("Move down").assertExists()
+        onNodeWithText("Move to top").assertDoesNotExist()
+        onNodeWithText("Move to bottom").assertDoesNotExist()
+    }
+
+    @Test
     fun theMenuCanMoveOnePlaceInEitherDirection() = runComposeUiTest {
         show(DownloadQueueState((1..5).map { row(it) }))
         onNodeWithContentDescription("More actions for Title 3, Chapter 3 from North").performClick()
