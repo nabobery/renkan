@@ -5,6 +5,7 @@ import app.renkan.library.index.ChapterContainerException
 import app.renkan.library.index.ContainerProblem
 import app.renkan.library.index.PageReadException
 import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.ManifestRevisionId
 import app.renkan.library.storage.OfflineCopyStaleException
@@ -27,24 +28,6 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlinx.coroutines.delay
 
-/** Why a download waits for its source. Waiting spends no attempt; [DownloadSource.sourceChanges] counts what may end it. */
-enum class ChapterDownloadWait {
-    /** The source needs the person to sign in again or change its key. */
-    SignInNeeded,
-
-    /** The source asked for a site the person has not allowed. */
-    SiteNotApproved,
-
-    /** The source was turned off, connected again or signed out, or its extension changed or cannot be used now. */
-    SourceUnavailable,
-
-    /** The source's extension uses the Keiyoushi Runtime, beside which no source runs yet. */
-    RuntimeUnsupported,
-
-    /** The source got another account after the download began. */
-    AccountChanged,
-}
-
 /** What the last try of a page that failed every try found. */
 sealed interface ChapterDownloadFault {
     /** The source's response was not the page: cut short, damaged, a web page, or not what it said it was. */
@@ -59,8 +42,11 @@ sealed interface ChapterDownloadResult {
     /** Every page of the chapter's revision is kept. */
     data object Complete : ChapterDownloadResult
 
-    /** The source can't be asked until [reason] changes. Spends no attempt. */
-    data class Waiting(val reason: ChapterDownloadWait) : ChapterDownloadResult
+    /**
+     * The source can't be asked until [reason] changes. Spends no attempt. A download never tells
+     * [DownloadWait.SourceTurnedOff] from [DownloadWait.SourceUnavailable], which the source's row does.
+     */
+    data class Waiting(val reason: DownloadWait) : ChapterDownloadResult
 
     /** The person, or a trial, needed the source's process. Spends no attempt. */
     data object Preempted : ChapterDownloadResult
@@ -109,13 +95,15 @@ class ChapterDownloader(
 ) {
     /**
      * Keeps the pages of [chapterId]'s current revision that its copy lacks, in page order, and says how that ended.
-     * Cancelling it keeps the pages kept so far.
+     * [admit] gets the opening once the chapter is open, before anything is kept or read, and what it throws other than
+     * the failures of a download ends the download with that. Cancelling it keeps the pages kept so far.
      */
-    suspend fun download(chapterId: ChapterId): ChapterDownloadResult {
+    suspend fun download(chapterId: ChapterId, admit: suspend (DownloadOpening) -> Unit = {}): ChapterDownloadResult {
         var revision: ManifestRevisionId? = null
         return try {
             trying { source.openForDownload(chapterId) }.use { opening ->
                 revision = opening.revision
+                admit(opening)
                 keepMissing(chapterId, opening)
             }
         } catch (failure: Throwable) {
@@ -165,7 +153,7 @@ class ChapterDownloader(
     private suspend fun outcomeOf(failure: Throwable, chapterId: ChapterId, revision: ManifestRevisionId?): ChapterDownloadResult = when (failure) {
         is CancellationException -> throw failure
         is SourcePreemptedException -> ChapterDownloadResult.Preempted
-        is AccountChangedException -> ChapterDownloadResult.Waiting(ChapterDownloadWait.AccountChanged)
+        is AccountChangedException -> ChapterDownloadResult.Waiting(DownloadWait.AccountChanged)
         is ChapterChangedException -> ChapterDownloadResult.Changed
         is OfflineCopyStaleException -> staleOutcome(failure, chapterId, revision)
         is OfflineStorageException -> when (failure.failure) {
@@ -201,11 +189,11 @@ class ChapterDownloader(
         }
     }
 
-    private fun SourceFailure.waitsFor(): ChapterDownloadWait? = when (problem) {
-        SourceProblem.SignInNeeded -> ChapterDownloadWait.SignInNeeded
-        SourceProblem.OriginNotApproved -> ChapterDownloadWait.SiteNotApproved
-        SourceProblem.Unavailable -> ChapterDownloadWait.SourceUnavailable
-        SourceProblem.RuntimeUnsupported -> ChapterDownloadWait.RuntimeUnsupported
+    private fun SourceFailure.waitsFor(): DownloadWait? = when (problem) {
+        SourceProblem.SignInNeeded -> DownloadWait.SignInNeeded
+        SourceProblem.OriginNotApproved -> DownloadWait.SiteNotApproved
+        SourceProblem.Unavailable -> DownloadWait.SourceUnavailable
+        SourceProblem.RuntimeUnsupported -> DownloadWait.RuntimeUnsupported
         else -> null
     }
 }

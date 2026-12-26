@@ -40,8 +40,9 @@ enum class DownloadWait(internal val code: String) {
     RuntimeUnsupported("runtime_unsupported"),
 
     /**
-     * The source has another account than the one the download began with. Only the person's own [DownloadRequestsWriter.resume]
-     * of the request, or cancelling it, ends this wait: pausing and removing the edition leave it as it is.
+     * The source has another account than the one the chapter's pages were downloaded as. Only the person's own
+     * [DownloadRequestsWriter.confirm], their own [DownloadRequestsWriter.enqueue] of the chapter, or cancelling it ends this
+     * wait: pausing, resuming and removing the edition leave it as it is.
      */
     AccountChanged("account_changed"),
 }
@@ -97,6 +98,9 @@ data class DownloadRequest(
     val requestedAt: Instant,
 )
 
+/** That the person was shown [source] as the account [token], and asked to download as it. */
+data class AccountConfirmation(val source: SourceInstanceId, val token: AccountToken)
+
 /** How one attempt to download a request ended. */
 sealed interface DownloadOutcome {
     /** Every page is kept. The request is done and leaves the queue. */
@@ -120,8 +124,11 @@ interface DownloadRequestsReader {
 
     fun requestFor(chapterId: ChapterId): DownloadRequest?
 
-    /** The first queued request of an edition in the library, in queue order, that may be tried at [now]. */
-    fun next(now: Instant): DownloadRequest?
+    /**
+     * The first queued request of an edition in the library, in queue order, that may be tried at [now], of a source
+     * other than those [skipping] names. A request whose chapter has a copy being deleted waits until it is gone.
+     */
+    fun next(now: Instant, skipping: Set<SourceInstanceId> = emptySet()): DownloadRequest?
 }
 
 /**
@@ -131,11 +138,13 @@ interface DownloadRequestsReader {
 interface DownloadRequestsWriter : DownloadRequestsReader {
     /**
      * Asks for [chapters], in that order, at the end of the queue, and returns their requests. A chapter that has a
-     * request keeps it with its place and state. One asked for by a person becomes the person's.
+     * request keeps it with its place and state. One asked for by a person becomes the person's. With [confirmed], which
+     * only the person gives, each request goes on as that account, as [confirm] does.
      *
-     * @throws DownloadRequestStaleException when a chapter is missing or its edition is not in the library. Nothing is stored then.
+     * @throws DownloadRequestStaleException when a chapter is missing, its edition is not in the library, or it is not of
+     *   the source [confirmed] names. Nothing is stored then.
      */
-    fun enqueue(chapters: List<ChapterId>, origin: DownloadOrigin, at: Instant): List<DownloadRequest>
+    fun enqueue(chapters: List<ChapterId>, origin: DownloadOrigin, at: Instant, confirmed: AccountConfirmation? = null): List<DownloadRequest>
 
     /**
      * Records how an attempt ended. Applies only to a request that is still queued, so [expected] other than
@@ -160,8 +169,19 @@ interface DownloadRequestsWriter : DownloadRequestsReader {
     /** Pauses a queued or waiting request for the person. A request waiting on [DownloadWait.AccountChanged] stays as it is. */
     fun pause(id: DownloadRequestId, expected: DownloadState): Boolean
 
-    /** Queues a paused or waiting request of an edition in the library again. Its attempts still count. */
-    fun resume(id: DownloadRequestId, expected: DownloadState): Boolean
+    /**
+     * Queues a paused or waiting request of an edition in the library again, while it is still [expected], its reason
+     * included. Its attempts still count. A request waiting on [DownloadWait.AccountChanged] stays as it is: [confirm] ends that.
+     */
+    fun resume(id: DownloadRequestId, expected: DownloadStatus): Boolean
+
+    /**
+     * Queues again a request of an edition in the library that waits on [DownloadWait.AccountChanged], and makes what its
+     * copy kept count as [confirmed]'s account, so the download goes on as it. Its attempts still count.
+     *
+     * @throws DownloadRequestStaleException when the request's chapter is not of the source [confirmed] names.
+     */
+    fun confirm(id: DownloadRequestId, confirmed: AccountConfirmation): Boolean
 
     /** Queues a failed request of an edition in the library again with no attempts spent. Does nothing unless [expected] is [DownloadState.Failed]. */
     fun retry(id: DownloadRequestId, expected: DownloadState): Boolean
@@ -183,6 +203,19 @@ interface DownloadRequestsWriter : DownloadRequestsReader {
      * [DownloadWait.AccountChanged] stay as they are.
      */
     fun pauseFor(editionId: EditionId): Int
+
+    /**
+     * Makes every request of [source] that would continue a partial copy kept as another account than [token] wait on
+     * [DownloadWait.AccountChanged], whatever its state, and returns how many. A failed request loses its reason. The
+     * download would wait once it began anyway; this shows it before.
+     */
+    fun awaitAccount(source: SourceInstanceId, token: AccountToken): Int
+
+    /**
+     * Queues again every waiting request of an edition in the library but those waiting on [DownloadWait.AccountChanged],
+     * after something changed that may end their wait, and returns how many.
+     */
+    fun resumeWaiting(): Int
 }
 
 /** The chapter or revision a download names is not in the library as the caller expected. */
