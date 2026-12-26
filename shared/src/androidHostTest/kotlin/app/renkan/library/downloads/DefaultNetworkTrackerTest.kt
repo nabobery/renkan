@@ -3,11 +3,29 @@ package app.renkan.library.downloads
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertNull
+import kotlin.test.assertFalse
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.async
+import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 
 /** How the events of Android's default-network callback become the current [NetworkKind]. */
 class DefaultNetworkTrackerTest {
     private val wifi = NetworkFacts(internet = true, validated = true, captivePortal = false, notMetered = true, vpn = false)
     private val mobile = wifi.copy(notMetered = false)
+
+    @Test
+    fun theFirstCallbackCanStillReportUnknown() = runBlocking {
+        withTimeout(5000) {
+            val tracker = DefaultNetworkTracker(sdk = 29)
+            tracker.start(hasNetwork = true)
+            val heard = async(start = CoroutineStart.UNDISPATCHED) { tracker.awaitInitialReport() }
+            assertFalse(heard.isCompleted)
+            tracker.changed(1, wifi.copy(validated = false, captivePortal = true))
+            heard.await()
+            assertEquals(NetworkKind.Unknown, tracker.kind.value)
+        }
+    }
 
     @Test
     fun withoutAnyEventTheTrackerKnowsNothing() {

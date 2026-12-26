@@ -8,6 +8,7 @@ import app.renkan.library.downloads.DownloadSource as ShownSource
 import app.renkan.library.downloads.Downloads
 import app.renkan.library.storage.AccountConfirmation
 import app.renkan.library.storage.AccountToken
+import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.DownloadRequestId
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
@@ -34,6 +35,7 @@ class DownloadController(
     val queue: DownloadQueue,
     private val scope: CoroutineScope,
     override val canRequest: Boolean = true,
+    private val onPersonRequested: (suspend (unmeteredOnly: Boolean) -> Unit)? = null,
 ) : Downloads {
     private val notice = MutableStateFlow<String?>(null)
     override val message = notice.asStateFlow()
@@ -76,7 +78,16 @@ class DownloadController(
         null
     }
 
-    internal fun personRequested() = queue.wake()
+    internal suspend fun personRequested() {
+        queue.wake()
+        val schedule = onPersonRequested ?: return
+        try {
+            schedule(library.read { it.settings[DeviceSetting.UnmeteredOnly] })
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            // The request is committed and can still run in the foreground.
+        }
+    }
 
     override fun start(confirmed: AccountConfirmation, choice: ChapterChoice) = change {
         val requests = when (choice) {
@@ -94,8 +105,8 @@ class DownloadController(
 
     override fun pause(id: DownloadRequestId, expected: DownloadState) = change { queue.pause(id, expected) }
     override fun pauseAll() = change { queue.pauseAll() > 0 }
-    override fun resumeAll() = change { queue.resumeAll() > 0 }
-    override fun retry(id: DownloadRequestId) = change { queue.retry(id) }
+    override fun resumeAll() = change { (queue.resumeAll() > 0).also { if (it) personRequested() } }
+    override fun retry(id: DownloadRequestId) = change { queue.retry(id).also { if (it) personRequested() } }
     override fun moveTo(id: DownloadRequestId, expected: DownloadState, position: Int) = change { queue.moveTo(id, expected, position) }
     override fun cancel(id: DownloadRequestId, expected: DownloadState) = change { queue.cancel(id, expected) }
 
