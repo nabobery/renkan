@@ -1123,7 +1123,8 @@ class DesktopScheduledBackupsTest {
         val view = Files.getFileAttributeView(folder, PosixFileAttributeView::class.java) ?: return@libraryTest
         val permissions = view.readAttributes().permissions()
         val settings = root.resolve("data/scheduled-backups.properties")
-        val first = Desktop(path, root.resolve("data"), { 0L })
+        val memory = ResourceBudget(testCapacity.heapBytes)
+        val first = Desktop(path, root.resolve("data"), { 0L }, memory)
         try {
             first.scheduleTo(folder)
         } finally {
@@ -1133,16 +1134,23 @@ class DesktopScheduledBackupsTest {
         val records = Properties().apply { Files.newInputStream(journal).use(::load) }
         records.setProperty("pruning", "true")
         Files.newOutputStream(journal).use { records.store(it, null) }
-        val reopened = Desktop(path, root.resolve("data"), { 0L })
+        // Holding the heap a copy needs keeps the open schedule from checking the unfinished copy, so only turning off checks it.
+        val held = checkNotNull(memory.tryReserve(1))
+        val reopened = Desktop(path, root.resolve("data"), { 0L }, memory)
         try {
-            reopened.await { it.loaded && it.schedule?.unfinished == true }
+            reopened.await { it.loaded && it.schedule?.unfinished == true && it.schedule?.latest == CopyOutcome.CapacityUnavailable }
+            held.release()
             view.setPermissions(emptySet())
             reopened.backups.turnOff()
             val off = reopened.await { (it.problem != null || !it.scheduled) && !it.working }
             assertNull(off.problem)
             assertFalse(off.scheduled)
             assertFalse(Files.exists(settings))
+            val checked = Properties().apply { Files.newInputStream(journal).use(::load) }
+            assertNull(checked.getProperty("pruning"))
+            assertEquals(CopyResult.CleanupIncomplete.name, checked.getProperty("result"))
         } finally {
+            held.release()
             try {
                 view.setPermissions(permissions)
             } finally {

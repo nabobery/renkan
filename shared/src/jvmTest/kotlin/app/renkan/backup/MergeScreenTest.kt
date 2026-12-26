@@ -10,6 +10,7 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsNodeInteraction
@@ -90,9 +91,20 @@ class MergeScreenTest {
         }
     }
 
+    /**
+     * Scrolls to [text], trying again until the screen shows it, since a frame the test waited for may not be composed yet.
+     * Reports the last failed scroll once the wait runs out.
+     */
     private fun ComposeUiTest.find(text: String): SemanticsNodeInteraction {
-        waitUntil(timeoutMillis = 10_000) { onAllNodes(hasScrollToNodeAction()).fetchSemanticsNodes().isNotEmpty() }
-        onNode(hasScrollToNodeAction()).performScrollToNode(hasText(text, substring = true))
+        var failure: Throwable? = null
+        try {
+            waitUntil(timeoutMillis = 10_000) {
+                failure = runCatching { onNode(hasScrollToNodeAction()).performScrollToNode(hasText(text, substring = true)) }.exceptionOrNull()
+                failure == null
+            }
+        } catch (timeout: ComposeTimeoutException) {
+            throw failure?.apply { addSuppressed(timeout) } ?: timeout
+        }
         return onNodeWithText(text, substring = true)
     }
 
