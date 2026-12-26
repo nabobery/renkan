@@ -1,9 +1,13 @@
 package app.renkan.ui
 
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.assertTextContains
+import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.v2.runComposeUiTest
 import app.renkan.library.downloads.DownloadStorage
 import app.renkan.library.downloads.DownloadUsage
@@ -103,6 +107,7 @@ class DownloadStorageScreenTest {
         }
         setContent { RenkanTheme(darkTheme = false) { DownloadStorageScreen(storage) {} } }
         onNodeWithText("Keep last per title").performScrollTo().performClick()
+        onNode(hasSetTextAction()).performScrollTo().performTextReplacement("12")
         onNodeWithText("Preview").performScrollTo().performClick()
         try {
             waitUntil { refreshing.isCompleted }
@@ -112,7 +117,9 @@ class DownloadStorageScreenTest {
         }
         onNodeWithText("Apply rule").performClick()
         onNodeWithText("Downloads changed. Preview the rule again.").assertExists()
-        assertEquals(Retention.LastPerTitle(3), storage.applied)
+        onNodeWithText("Keep last per title").assertIsSelected()
+        onNode(hasSetTextAction()).assertTextContains("12")
+        assertEquals(Retention.LastPerTitle(12), storage.applied)
         assertEquals(Retention.Off, storage.rule)
     }
 

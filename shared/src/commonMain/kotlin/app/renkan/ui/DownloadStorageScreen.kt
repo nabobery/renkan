@@ -94,13 +94,13 @@ internal fun DownloadStorageScreen(storage: DownloadStorage, onBack: () -> Unit)
             Modifier.fillMaxSize().padding(padding).padding(horizontal = 16.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp),
         ) {
-            message?.let { item { Text(it, color = MaterialTheme.colorScheme.error) } }
+            message?.let { item(key = "message") { Text(it, color = MaterialTheme.colorScheme.error) } }
             val current = usage ?: return@LazyColumn
-            item {
+            item(key = "header") {
                 Text("Downloads · ${sizeOf(current.bytes)}", style = MaterialTheme.typography.titleLarge)
                 RuleEditor(current.rule, !busy) { rule -> change(previewRule = rule) }
             }
-            if (current.copies.isEmpty()) item { Text(NO_DOWNLOADS) }
+            if (current.copies.isEmpty()) item(key = "empty") { Text(NO_DOWNLOADS) }
             current.byTitle.forEach { (edition, copies) ->
                 item(key = "title-${edition.value}") {
                     HorizontalDivider()
