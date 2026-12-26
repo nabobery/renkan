@@ -48,6 +48,7 @@ import app.renkan.source.SourceGateway
 import app.renkan.source.SourcePage
 import app.renkan.source.SourceProblem
 import app.renkan.source.SourceSessions
+import app.renkan.source.explanation
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.CopyOnWriteArrayList
@@ -776,6 +777,24 @@ class OfflineReadingTest {
         // Its complete download of the pages it had stays current, so the chapter still opens from it.
         assertEquals(before, db().read { it.manifestRevisions(chapter).last().id }, "New pages were stored for a chapter its source no longer lists.")
         assertEquals(old, copy(chapter))
+        assertEquals(before, request(chapter)!!.revisionId)
+        assertEquals(DownloadStatus.Failed(DownloadFailure.PagesChanged), request(chapter)!!.status)
+    }
+
+    @Test
+    fun useNewPagesSaysWhyTheSourceDidNotAnswerAndLeavesTheDownloadAsItWas() = offlineTest {
+        val (_, chapters) = chapters()
+        val chapter = chapters.first()
+        assertEquals(ChapterDownloadResult.Complete, download(chapter))
+        val before = db().read { it.manifestRevisions(chapter).last().id }
+        val enqueued = db().write { it.downloads.enqueue(listOf(chapter), DownloadOrigin.Person, Instant.fromEpochSeconds(1)).single() }
+        db().write { it.downloads.finish(enqueued.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.PagesChanged)) }
+        server.pages = { throw SourceFailure(SourceProblem.SignInNeeded) }
+
+        library.useNewDownloadPages(chapter)
+
+        assertEquals(SourceProblem.SignInNeeded.explanation(), state { it.notice != null }.notice)
+        assertEquals(before, db().read { it.manifestRevisions(chapter).last().id })
         assertEquals(before, request(chapter)!!.revisionId)
         assertEquals(DownloadStatus.Failed(DownloadFailure.PagesChanged), request(chapter)!!.status)
     }
