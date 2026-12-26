@@ -305,7 +305,7 @@ class SourceController(
         val other = source.standing as? SourceStanding.OtherExtension ?: return
         change {
             try {
-                database().write { it.remote.reconnectSource(source.id, source.connection, other.origin) }
+                gateway.reconnect(source.id, source.connection, other.origin)
                 null
             } catch (_: SourceInstanceExistsException) {
                 "This source is already set up with that extension."

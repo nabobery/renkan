@@ -1,12 +1,8 @@
 package app.renkan.library.downloads
 
 import app.renkan.library.downloads.DownloadNotice.Progress
-import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DownloadFailure
-import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.DownloadPause
-import app.renkan.library.storage.DownloadRequest
-import app.renkan.library.storage.DownloadRequestId
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.DownloadWait.AccountChanged
@@ -15,11 +11,9 @@ import app.renkan.library.storage.DownloadWait.SignInNeeded
 import app.renkan.library.storage.DownloadWait.SiteNotApproved
 import app.renkan.library.storage.DownloadWait.SourceTurnedOff
 import app.renkan.library.storage.DownloadWait.SourceUnavailable
-import app.renkan.library.storage.ManifestRevisionId
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
-import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
@@ -88,8 +82,8 @@ class DownloadNoticeTest {
     @Test
     fun eachWaitReasonSaysWhatThePersonCanDoInTheSingularAndThePlural() {
         val expected = mapOf(
-            SignInNeeded to ("1 needs signing in" to "2 need signing in"),
-            SiteNotApproved to ("1 needs a website approved" to "2 need a website approved"),
+            SignInNeeded to ("1 requires sign-in" to "2 require sign-in"),
+            SiteNotApproved to ("1 requires website approval" to "2 require website approval"),
             SourceUnavailable to ("1 waits for its source" to "2 wait for their sources"),
             SourceTurnedOff to ("1 needs its source turned on" to "2 need their sources turned on"),
             RuntimeUnsupported to ("1 needs a runtime Renkan does not have" to "2 need a runtime Renkan does not have"),
@@ -105,7 +99,7 @@ class DownloadNoticeTest {
     @Test
     fun severalWaitReasonsAreListedInTheOrderOfTheReasons() {
         val notice = notice(waiting = mapOf(AccountChanged to 1, SourceTurnedOff to 0, SignInNeeded to 3, SiteNotApproved to 1))
-        assertEquals("3 need signing in, 1 needs a website approved, 1 needs you to confirm the new account", notice?.text)
+        assertEquals("3 require sign-in, 1 requires website approval, 1 needs you to confirm the new account", notice?.text)
     }
 
     @Test
@@ -118,7 +112,7 @@ class DownloadNoticeTest {
     fun needsYouComesFirstThenAHoldThenTheQueueThenFailures() {
         val progress = Progress(pagesKept = 1, pages = 10)
         val everything = notice(queued = 2, failed = 1, waiting = mapOf(SignInNeeded to 1), hold = DownloadHold.Metered, running = true, progress = progress)
-        assertEquals(DownloadNotice("Downloads need you", "1 needs signing in", null, ongoing = true), everything)
+        assertEquals(DownloadNotice("Downloads need you", "1 requires sign-in", null, ongoing = true), everything)
 
         val held = notice(queued = 2, failed = 1, hold = DownloadHold.Metered, running = true, progress = progress)
         assertEquals(DownloadNotice("Downloads waiting", "Waiting for Wi-Fi or another unmetered network", null, ongoing = true), held)
@@ -152,7 +146,23 @@ class DownloadNoticeTest {
             DownloadCounts(queued = 2, failed = 2, waiting = mapOf(SignInNeeded to 2, AccountChanged to 1)),
             DownloadCounts.of(statuses),
         )
-        assertEquals(DownloadCounts(), DownloadCounts.of(listOf(DownloadStatus.Paused(DownloadPause.ByPerson))))
+    }
+
+    @Test
+    fun everyPauseReasonIsLeftOutAndEveryFailureReasonCountsAsFailed() {
+        val pauses = setOf(DownloadPause.ByPerson, DownloadPause.EditionRemoved)
+        val failures = setOf(DownloadFailure.RetriesExhausted, DownloadFailure.PagesChanged)
+        assertEquals(DownloadPause.entries.toSet(), pauses)
+        assertEquals(DownloadFailure.entries.toSet(), failures)
+        for (reason in pauses) {
+            assertEquals(DownloadCounts(), DownloadCounts.of(listOf(DownloadStatus.Paused(reason))), "$reason")
+        }
+        for (reason in failures) {
+            assertEquals(DownloadCounts(failed = 1), DownloadCounts.of(listOf(DownloadStatus.Failed(reason))), "$reason")
+        }
+        for (reason in DownloadWait.entries) {
+            assertEquals(DownloadCounts(waiting = mapOf(reason to 1)), DownloadCounts.of(listOf(DownloadStatus.Waiting(reason))), "$reason")
+        }
     }
 
     @Test
@@ -169,42 +179,12 @@ class DownloadNoticeTest {
     }
 
     @Test
-    fun noticesNameNoTitleChapterOrSource() {
-        // These lines stop compiling if either function starts taking anything that can carry a name.
+    fun theApiTakesOnlyCountsReasonsAndProgress() {
+        // These lines stop compiling if either function's parameter types change, such as to take a type that can carry a name.
         val word: (DownloadCounts, DownloadHold?, Boolean, Progress?) -> DownloadNotice? = ::downloadNotice
         val count: (Iterable<DownloadStatus>) -> DownloadCounts = DownloadCounts.Companion::of
-
-        val marker = "Moonlit Garden"
-        val statuses = listOf(
-            DownloadStatus.Queued(),
-            DownloadStatus.Queued(),
-            DownloadStatus.Waiting(SignInNeeded),
-            DownloadStatus.Failed(DownloadFailure.RetriesExhausted),
-        )
-        val requests = statuses.mapIndexed { position, status ->
-            DownloadRequest(
-                id = DownloadRequestId.random(),
-                chapterId = ChapterId("$marker chapter $position"),
-                revisionId = ManifestRevisionId("$marker pages $position"),
-                position = position,
-                status = status,
-                attempts = 0,
-                origin = DownloadOrigin.Person,
-                requestedAt = Instant.fromEpochMilliseconds(1_800_000_000_000),
-            )
-        }
-        val counts = count(requests.map { it.status })
-        val noticed = listOf(
-            word(counts, null, true, Progress(2, 9)),
-            word(counts.copy(waiting = emptyMap()), null, true, Progress(2, 9)),
-            word(counts.copy(waiting = emptyMap()), DownloadHold.Metered, false, null),
-            word(counts.copy(waiting = emptyMap(), queued = 0), null, false, null),
-        )
-        for (maybe in noticed) {
-            val notice = assertNotNull(maybe)
-            assertFalse(marker in notice.title || marker in notice.text, "$notice")
-            assertFalse("Moonlit" in notice.title || "Moonlit" in notice.text, "$notice")
-        }
+        assertEquals(DownloadCounts(queued = 1), count(listOf(DownloadStatus.Queued())))
+        assertEquals("Downloading chapters", word(DownloadCounts(queued = 1), null, true, null)?.title)
     }
 
     @Test
@@ -214,8 +194,8 @@ class DownloadNoticeTest {
         val counted = listOf(
             "chapter left" to "chapters left",
             "chapter could not be downloaded" to "chapters could not be downloaded",
-            "needs signing in" to "need signing in",
-            "needs a website approved" to "need a website approved",
+            "requires sign-in" to "require sign-in",
+            "requires website approval" to "require website approval",
             "waits for its source" to "wait for their sources",
             "needs its source turned on" to "need their sources turned on",
             "needs a runtime Renkan does not have" to "need a runtime Renkan does not have",

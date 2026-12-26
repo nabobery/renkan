@@ -224,7 +224,8 @@ interface LibraryWriter : LibraryReader {
     /**
      * Takes [editionId] out of the library at [removedAt]. Its chapters, files, bindings, grants,
      * reading state and history stay, so [restoreEdition], importing its files again or adding it
-     * again from its source brings it back with the same identities. A refresh in progress ends.
+     * again from its source brings it back with the same identities. A refresh in progress ends, and
+     * its download requests are paused as [DownloadRequestsWriter.pauseFor] pauses them, in this write.
      *
      * @throws LibraryStaleStateException when the edition does not exist or is already removed.
      */

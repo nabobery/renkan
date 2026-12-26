@@ -27,7 +27,10 @@ enum class OfflineCopyState(internal val code: String) {
     Releasing("releasing"),
 }
 
-/** A downloaded copy. [kept] protects it from being deleted to make room, until the person releases it. */
+/**
+ * A downloaded copy. [kept] protects it from being deleted to make room, until the person releases it. [accountToken] is
+ * the account its pages were downloaded as, and is null exactly while it has none.
+ */
 data class OfflineCopy(
     val id: OfflineCopyId,
     val chapterId: ChapterId,
@@ -35,6 +38,7 @@ data class OfflineCopy(
     val state: OfflineCopyState,
     val kept: Boolean,
     val createdAt: Instant,
+    val accountToken: AccountToken? = null,
 )
 
 /** A page a copy has: the file named by [ordinal] in the copy's folder holds [byteCount] bytes with the digest [sha256]. */
@@ -75,15 +79,27 @@ interface OfflineCopiesWriter : OfflineCopiesReader {
     fun begin(chapterId: ChapterId, revisionId: ManifestRevisionId, at: Instant): OfflineCopy
 
     /**
-     * Records that the copy has [pageId] in a file of [byteCount] bytes with the digest [sha256], and returns the copy's
-     * state then. A copy that has every page of its revision is complete.
+     * Records that the copy has [pageId] in a file of [byteCount] bytes with the digest [sha256], downloaded as the account
+     * [token], and returns the copy's state then. A copy that has every page of its revision is complete. The first page
+     * a copy keeps gives it its account.
      *
      * @throws OfflineCopyStaleException when the copy is missing or being deleted, its revision is no longer current,
-     *   the page is not one of its revision's, or the page has another digest, none, or another size. Nothing is stored then.
+     *   the page is not one of its revision's, the page has another digest, none, or another size, or the copy has
+     *   pages of another account. Nothing is stored then.
      */
-    fun keepPage(copyId: OfflineCopyId, pageId: PageId, sha256: String, byteCount: Long, at: Instant): OfflineCopyState
+    fun keepPage(
+        copyId: OfflineCopyId,
+        pageId: PageId,
+        sha256: String,
+        byteCount: Long,
+        at: Instant,
+        token: AccountToken = AccountToken.None,
+    ): OfflineCopyState
 
-    /** Forgets [pages] of the copy, whose files are missing, so the copy is partial again. Does nothing for a missing copy. */
+    /**
+     * Forgets [pages] of the copy, whose files are missing, so the copy is partial again. A copy left with no page has no
+     * account any more. Does nothing for a missing copy.
+     */
     fun dropPages(copyId: OfflineCopyId, pages: Collection<PageId>)
 
     /** Marks the copy for deletion. Returns false when it is missing. */

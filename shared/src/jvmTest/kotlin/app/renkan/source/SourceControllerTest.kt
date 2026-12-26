@@ -60,6 +60,7 @@ import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.coroutines.CoroutineContext
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -259,7 +260,7 @@ class SourceControllerTest {
         val source = setUp()
         assertEquals("https://library.example", source.server)
         assertEquals(SourceStanding.Ready, source.standing)
-        assertEquals("the-key", secrets.kept[source.id])
+        assertEquals("the-key", secrets.key(source.id))
         assertFalse("the-key" in sources.state.value.toString())
         library.close()
         val stored = Files.list(root).use { files -> files.filter { it.fileName.toString().startsWith("library.db") }.toList() }
@@ -271,7 +272,7 @@ class SourceControllerTest {
         val first = setUp()
         sources.setUp(sources.state.value.offers[0], "https://LIBRARY.example:443", "other")
         assertTrue("already set up" in until { it.notice != null }.notice!!)
-        assertEquals("the-key", secrets.kept[first.id])
+        assertEquals("the-key", secrets.key(first.id))
         val second = setUp(1)
         assertEquals(listOf(first.id, second.id), until { it.sources.size == 2 }.sources.map { it.id })
     }
@@ -708,7 +709,7 @@ class SourceControllerTest {
         sources.open(ListedTitle("/old", "Old"))
         withTimeout(20_000) { heldUp.await() }
         sources.changeKey(source.id, "another-key")
-        withTimeout(20_000) { while (secrets.kept[source.id] != "another-key") kotlinx.coroutines.yield() }
+        withTimeout(20_000) { while (secrets.key(source.id) != "another-key") kotlinx.coroutines.yield() }
         go.complete(Unit)
         withTimeout(20_000) { reached.await() }
         sources.browse(source.id)
@@ -1199,10 +1200,7 @@ class SourceControllerTest {
         val answered = CompletableDeferred<Unit>()
         val released = CompletableDeferred<Unit>()
         server.chapters = { title ->
-            beforeLibrary = {
-                answered.complete(Unit)
-                released.await()
-            }
+            beforeLibrary = { if (answered.complete(Unit)) released.await() }
             before(title).let { it.copy(chapters = it.chapters + ListedChapter("/b/3", "Three", 3f)) }
         }
         sources.refresh(edition)
@@ -1223,7 +1221,7 @@ class SourceControllerTest {
         assertNull(early)
         library { "wasn't checked" in it.notice.orEmpty() }
         assertEquals(2, library.openDatabase().read { it.remote.remoteChapters(edition) }.size)
-        assertEquals("new-key", secrets.kept[source.id])
+        assertEquals("new-key", secrets.key(source.id))
     }
 
     @Test
@@ -2624,7 +2622,15 @@ class SourceControllerTest {
     @Test
     fun anOfferReadBeforeAnAccountChangeCannotReappearAfterIt() {
         val counted = CompletableDeferred<Unit>()
-        val release = CompletableDeferred<Unit>()
+        // The library's thread once the read committed: what it hands back to the controller next waits here.
+        val committedOn = AtomicReference<Thread?>()
+        val heldBack = CompletableDeferred<Pair<CoroutineContext, Runnable>>()
+        val dispatcher = object : CoroutineDispatcher() {
+            override fun dispatch(context: CoroutineContext, block: Runnable) {
+                val holding = committedOn.compareAndSet(Thread.currentThread(), null) && heldBack.complete(context to block)
+                if (!holding) Dispatchers.Default.dispatch(context, block)
+            }
+        }
         val driver = object : SQLiteDriver {
             override fun open(fileName: String): SQLiteConnection {
                 val db = BundledSQLiteDriver().open(fileName)
@@ -2638,15 +2644,15 @@ class SourceControllerTest {
                         readingChapters = false
                         return object : SQLiteStatement by statement {
                             override fun step() = statement.step().also {
+                                committedOn.set(Thread.currentThread())
                                 counted.complete(Unit)
-                                runBlocking { withTimeout(20_000) { release.await() } }
                             }
                         }
                     }
                 }
             }
         }
-        sourcesTest(driver = driver) {
+        sourcesTest(driver = driver, dispatcher = dispatcher) {
             val source = setUp()
             val edition = seedImported()
             val pending = PendingSourceLink(edition, null, library { it.loaded }.listingVersion, Agreement())
@@ -2654,14 +2660,12 @@ class SourceControllerTest {
             until { it.linkSourceSelection == LinkSourceSelection.Choosing }
             sources.chooseLinkSource(source.id)
             browsing { it.titles.isNotEmpty() }
-            try {
-                sources.open(ListedTitle("/s/1", "Title 1"))
-                withTimeout(20_000) { counted.await() }
-                gateway.changeSecret(source.id, "another")
-                pending.agreement.awaitInvalidation()
-            } finally {
-                release.complete(Unit)
-            }
+            sources.open(ListedTitle("/s/1", "Title 1"))
+            withTimeout(20_000) { counted.await() }
+            val (context, continuation) = withTimeout(20_000) { heldBack.await() }
+            withTimeout(20_000) { gateway.changeSecret(source.id, "another") }
+            withTimeout(20_000) { pending.agreement.awaitInvalidation() }
+            Dispatchers.Default.dispatch(context, continuation)
             val shown = browsing { it.opened?.chapters != null }.opened!!
             assertNull(sources.state.value.link)
             assertNull(shown.link)

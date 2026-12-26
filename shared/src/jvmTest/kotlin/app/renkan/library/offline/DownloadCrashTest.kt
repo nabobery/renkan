@@ -1,19 +1,22 @@
 package app.renkan.library.offline
 
 import app.renkan.activation.ActivePackages
+import app.renkan.library.downloads.DesktopNetworkPolicy
 import app.renkan.library.index.TestImages
 import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.DownloadOrigin
+import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.LibraryDatabase
-import app.renkan.library.storage.PageToKeep
-import app.renkan.library.storage.singleChapterEdition
 import app.renkan.library.storage.OfflineCopyId
 import app.renkan.library.storage.OfflineCopyState
+import app.renkan.library.storage.PageToKeep
 import app.renkan.library.storage.READY_TO_BE_KILLED
 import app.renkan.library.storage.awaitKill
 import app.renkan.library.storage.integrityProblems
 import app.renkan.library.storage.killChildWhenReady
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.singleChapterEdition
 import app.renkan.library.storage.withLibrary
 import app.renkan.source.DownloadOpening
 import app.renkan.source.DownloadSource
@@ -32,24 +35,28 @@ import app.renkan.source.SourceSessions
 import app.renkan.source.StreamingFakeSources
 import java.util.concurrent.CopyOnWriteArrayList
 import kotlin.io.path.Path
-import kotlin.io.path.readText
-import kotlin.io.path.writeText
 import kotlin.io.path.exists
 import kotlin.io.path.listDirectoryEntries
 import kotlin.io.path.name
 import kotlin.io.path.readBytes
+import kotlin.io.path.readText
+import kotlin.io.path.writeText
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 
 /** Kills a real child JVM between the steps of keeping and deleting a page, then starts the store again in this JVM and downloads on. */
 class DownloadCrashTest {
@@ -136,6 +143,42 @@ class DownloadCrashTest {
         assertEquals(listOf("0", "1", "2"), folder.listDirectoryEntries().map { it.name }.sorted())
         assertEquals(emptyList(), integrityProblems(path))
     }
+
+    @Test
+    fun aDownloadKilledAfterItsLastPageWasKeptButBeforeItsRequestFinishedIsFinishedAtTheNextStartWithoutAskingAgain() = libraryTest { path ->
+        val chapter = withLibrary(path) { db ->
+            val chapter = ScriptedDownloads(db).use { it.chapterInLibrary() }
+            db.write { it.downloads.enqueue(listOf(chapter), DownloadOrigin.Person, Instant.fromEpochSeconds(1)) }
+            chapter
+        }
+        Path(path).resolveSibling(QueueCrashChild.CHAPTER).writeText(chapter.value)
+
+        val copy = OfflineCopyId(killChildWhenReady(QueueCrashChild::class.java, QueueCrashChild.AFTER_LAST_KEEP, path).single())
+
+        val folder = root(path).resolve(copy.value)
+        withLibrary(path) { db ->
+            assertEquals(OfflineCopyState.Complete, db.read { it.offline.copy(copy) }?.copy?.state)
+            assertEquals(DownloadStatus.Queued(), db.read { it.downloads.requestFor(chapter) }?.status, "the outcome was never stored")
+
+            ScriptedDownloads(db).use { downloads ->
+                downloads.knowKey(chapter)
+                OfflineStore.open(root(path), db, headroomBytes = 0).use { store ->
+                    val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+                    try {
+                        DownloadQueue(db, downloads.gateway, ChapterDownloader(downloads.gateway, store, db), store, MutableStateFlow(true), DesktopNetworkPolicy()).start(scope)
+                        withTimeout(30.seconds) { while (db.read { it.downloads.requestFor(chapter) } != null) delay(5) }
+                    } finally {
+                        scope.cancel()
+                    }
+                }
+                assertEquals(emptyList(), downloads.requested)
+            }
+            assertEquals(listOf(0, 1, 2), db.read { it.offline.copy(copy) }?.pages?.map { it.ordinal })
+            assertEquals(listOf(copy), db.read { it.offline.all() }.map { it.copy.id })
+        }
+        assertEquals(listOf("0", "1", "2"), folder.listDirectoryEntries().map { it.name }.sorted())
+        assertEquals(emptyList(), integrityProblems(path))
+    }
 }
 
 /**
@@ -213,6 +256,14 @@ internal class ScriptedDownloads(private val db: LibraryDatabase) : AutoCloseabl
         return gateway.keepForReading(gateway.chapters(source, TITLE), "/b/1")
     }
 
+    /** Adds the source and its title to the library, and returns the title's one chapter, without its pages. */
+    suspend fun chapterInLibrary(): ChapterId {
+        val source = db.addSource()
+        secrets.kept[source] = KEY
+        val edition = gateway.add(gateway.chapters(source, TITLE), allowSameTitle = false).editionId
+        return db.read { it.remote.remoteChapters(edition) }.single().chapterId
+    }
+
     /** Lets the source added before start in this process. */
     suspend fun knowKey(chapter: ChapterId) {
         secrets.kept[checkNotNull(gateway.group(chapter))] = KEY
@@ -263,6 +314,49 @@ object GuardedKeepCrashChild {
             }
             OfflineStore.open(Path(path).resolveSibling("offline"), db, headroomBytes = 0).use { store ->
                 ChapterDownloader(stopping, store, db).download(chapter)
+            }
+        }
+        error("The child was not stopped.")
+    }
+}
+
+/**
+ * Runs the download queue on the chapter named in the file [CHAPTER] beside the library in a separate JVM for
+ * [DownloadCrashTest]. Once the opening's keep of the last page committed, and before the queue stores how the
+ * attempt ended, the child prints the copy's ID and a marker and waits until the test kills it. Arguments: the
+ * scenario and the library path.
+ */
+object QueueCrashChild {
+    const val AFTER_LAST_KEEP = "after-last-keep"
+    const val CHAPTER = "chapter-to-queue"
+
+    @JvmStatic
+    fun main(args: Array<String>): Unit = runBlocking {
+        val (scenario, path) = args
+        check(scenario == AFTER_LAST_KEEP) { "Unknown scenario $scenario" }
+        val chapter = ChapterId(Path(path).resolveSibling(CHAPTER).readText())
+        val db = LibraryDatabase.open(path)
+        ScriptedDownloads(db).use { downloads ->
+            downloads.knowKey(chapter)
+            val stopping = object : DownloadSource by downloads.gateway {
+                override suspend fun openForDownload(chapterId: ChapterId): DownloadOpening {
+                    val opening = downloads.gateway.openForDownload(chapterId)
+                    return object : DownloadOpening by opening {
+                        override suspend fun keep(copy: OfflineCopyId, page: PageToKeep, byteCount: Long, at: Instant): OfflineCopyState {
+                            val state = opening.keep(copy, page, byteCount, at)
+                            if (state == OfflineCopyState.Complete) {
+                                println(copy.value)
+                                println(READY_TO_BE_KILLED)
+                                System.out.flush()
+                                awaitKill()
+                            }
+                            return state
+                        }
+                    }
+                }
+            }
+            OfflineStore.open(Path(path).resolveSibling("offline"), db, headroomBytes = 0).use { store ->
+                DownloadQueue(db, downloads.gateway, ChapterDownloader(stopping, store, db), store, MutableStateFlow(true), DesktopNetworkPolicy()).start(this).join()
             }
         }
         error("The child was not stopped.")

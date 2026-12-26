@@ -4,6 +4,7 @@ import app.renkan.library.downloads.NetworkKind
 import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.LibraryReader
 import app.renkan.library.storage.LibraryStaleStateException
 import app.renkan.library.storage.RefreshOutcome
 import app.renkan.library.storage.RefreshResult
@@ -20,8 +21,12 @@ import kotlin.time.Instant
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.DelicateCoroutinesApi
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -42,6 +47,9 @@ sealed interface RefreshEnd {
 
     /** The schedule is off. A run that began stays unfinished, and the next refresh goes on with it. */
     data object Off : RefreshEnd
+
+    /** The person needed the source's process each time a scheduled run asked its next title. The run stays unfinished and goes on later. */
+    data object Preempted : RefreshEnd
 }
 
 /** The refresh that runs now. [run] is null until it began or found its run. */
@@ -71,12 +79,12 @@ class LibraryRefresh(
         lateinit var job: Job
     }
 
-    /** Guards [current], [last] and what [active] says. */
+    /** Guards [current] and what [active] says. */
     private val lock = Mutex()
     private var current: Running? = null
 
-    /** The job of the latest refresh, which the next one waits for, so two never overlap while one is stopping. */
-    private var last: Job? = null
+    /** Held while a refresh runs, until it is done stopping, so two never overlap. */
+    private val turn = Mutex()
 
     private val mutableActive = MutableStateFlow<ActiveRefresh?>(null)
     val active: StateFlow<ActiveRefresh?> = mutableActive.asStateFlow()
@@ -90,6 +98,7 @@ class LibraryRefresh(
      */
     suspend fun resume(): RefreshEnd? = join(RefreshTrigger.Scheduled, resumeOnly = true)
 
+    @OptIn(DelicateCoroutinesApi::class)
     private suspend fun join(trigger: RefreshTrigger, resumeOnly: Boolean): RefreshEnd? {
         val askedByPerson = trigger == RefreshTrigger.Manual
         val running = lock.withLock {
@@ -102,14 +111,18 @@ class LibraryRefresh(
                 return@withLock running
             }
             if (resumeOnly && database().read { it.refresh.unfinishedRun() } == null) return null
-            val before = last
             Running(askedByPerson).also { running ->
                 current = running
                 mutableActive.value = ActiveRefresh(run = null, askedByPerson)
-                running.job = scope.launch {
-                    before?.join()
+                // Started atomically, so it ends and settles also when cancelled before it began.
+                running.job = scope.launch(start = CoroutineStart.ATOMIC) {
                     val ended = try {
-                        Result.success(run(running, trigger))
+                        Result.success(
+                            turn.withLock {
+                                currentCoroutineContext().ensureActive()
+                                run(running, trigger)
+                            },
+                        )
                     } catch (failure: Throwable) {
                         Result.failure(failure)
                     }
@@ -118,7 +131,7 @@ class LibraryRefresh(
                     ended.fold({ running.end.complete(it) }, { running.end.completeExceptionally(it) })
                     (ended.exceptionOrNull() as? CancellationException)?.let { throw it }
                 }
-                last = running.job
+                running.job.invokeOnCompletion { cause -> running.end.completeExceptionally(cause ?: CancellationException("The refresh ended unsettled.")) }
             }
         }
         try {
@@ -145,23 +158,33 @@ class LibraryRefresh(
 
     private suspend fun run(running: Running, trigger: RefreshTrigger): RefreshEnd {
         val library = database()
-        if (!running.askedByPerson) stopping(library)?.let { return it }
+        stopping(library, running)?.let { return it }
         val run = library.write { it.refresh.beginRun(trigger, clock.now()) }.id
         lock.withLock { if (current === running) mutableActive.value = ActiveRefresh(run, running.askedByPerson) }
-        val plan = library.read { reader ->
-            planRefresh(reader.refresh.candidates(), reader.refresh.includedHiddenCategories(), reader.refresh.results(run).mapTo(HashSet()) { it.editionId })
+        val (plan, recorded) = library.read { reader ->
+            val candidates = reader.refresh.candidates()
+            val results = reader.refresh.results(run)
+            val instances = candidates.associate { it.editionId to it.sourceInstance }
+            val plan = planRefresh(candidates, reader.refresh.includedHiddenCategories(), results.mapTo(HashSet()) { it.editionId })
+            plan to results.mapNotNull { result -> instances[result.editionId]?.let { it to result.outcome } }
+        }
+        // What the run already learned of a source, also before it stopped.
+        val learned = HashMap<SourceInstanceId, RefreshOutcome>()
+        for ((instance, outcome) in recorded) {
+            if (instance !in learned && library.isOfTheSource(instance, outcome, notStarted = false)) learned[instance] = outcome
         }
         for (group in plan) {
-            // Once the source itself can't be asked, its other titles get the same outcome without asking it again.
-            var sourceOutcome: RefreshOutcome? = null
             for (edition in group.editions) {
-                if (!running.askedByPerson) stopping(library)?.let { return it }
-                val known = sourceOutcome
+                stopping(library, running)?.let { return it }
+                // Once the source itself can't be asked, its other titles get the same outcome without asking it again.
+                val known = learned[group.sourceInstance]
                 if (known != null) {
                     record(library, run, edition, known)
                 } else {
-                    val outcome = refreshTitle(library, running, run, edition)
-                    if (outcome.isOfTheSource() && library.isUnusable(group.sourceInstance, outcome)) sourceOutcome = outcome
+                    when (val asked = refreshTitle(library, running, run, edition)) {
+                        is Asked.Stopped -> return asked.end
+                        is Asked.Recorded -> if (library.isOfTheSource(group.sourceInstance, asked.outcome, asked.notStarted)) learned[group.sourceInstance] = asked.outcome
+                    }
                 }
             }
         }
@@ -169,8 +192,23 @@ class LibraryRefresh(
         return RefreshEnd.Finished(run)
     }
 
-    /** How a scheduled run ends before its next title, or null when it goes on. */
-    private suspend fun stopping(library: LibraryDatabase): RefreshEnd? {
+    /**
+     * How a scheduled run ends before its next title, or null when it goes on. A stop is taken together with
+     * joining, so once a person joined meanwhile the run goes on as theirs, and a person who joins after it gets a
+     * refresh of their own.
+     */
+    private suspend fun stopping(library: LibraryDatabase, running: Running): RefreshEnd? {
+        if (running.askedByPerson) return null
+        return conditions(library)?.let { endUnlessJoined(running, it) }
+    }
+
+    /** Ends [running] with [end], or returns null once a person joined it, so it goes on as theirs. */
+    private suspend fun endUnlessJoined(running: Running, end: RefreshEnd): RefreshEnd? = lock.withLock {
+        if (running.askedByPerson) null else end.also { if (current === running) clear() }
+    }
+
+    /** How the schedule and its conditions end a scheduled run now, or null when it may go on. */
+    private suspend fun conditions(library: LibraryDatabase): RefreshEnd? {
         val due = library.read { reader ->
             refreshDue(
                 interval = reader.settings[DeviceSetting.RefreshSchedule],
@@ -191,30 +229,57 @@ class LibraryRefresh(
         }
     }
 
-    /** Refreshes one title of [run] and returns its outcome, asking again when the source's process was needed meanwhile. */
-    private suspend fun refreshTitle(library: LibraryDatabase, running: Running, run: RefreshRunId, edition: EditionId): RefreshOutcome {
+    /**
+     * What became of asking a title: the outcome it recorded, or how the run ended before the title got one.
+     * [Recorded.notStarted] says the source could not be started.
+     */
+    private sealed interface Asked {
+        data class Recorded(val outcome: RefreshOutcome, val notStarted: Boolean = false) : Asked
+
+        data class Stopped(val end: RefreshEnd) : Asked
+    }
+
+    /**
+     * Refreshes one title of [run]. Asks again when the source's process was needed meanwhile or the source got
+     * another account, a scheduled run only once it may still go on. A title the person's use of the source kept
+     * interrupting gets no result, and the run ends unfinished.
+     */
+    private suspend fun refreshTitle(library: LibraryDatabase, running: Running, run: RefreshRunId, edition: EditionId): Asked {
         var accountChanges = 0
+        var preemptions = 0
         while (true) {
-            val eligible = library.read { it.refresh.candidate(edition)?.isEligible(it.refresh.includedHiddenCategories()) == true }
-            if (!eligible) return record(library, run, edition, RefreshOutcome.Skipped)
+            var notStarted = false
+            if (!library.read { it.isRefreshed(edition) }) return Asked.Recorded(record(library, run, edition, RefreshOutcome.Skipped))
             val failure = try {
-                return source.refreshTitle(edition, running.askedByPerson) { writer, refreshed ->
-                    writer.refresh.record(run, RefreshResult(edition, RefreshOutcome.Refreshed, refreshed.newChapterIds.size))
-                    RefreshOutcome.Refreshed
-                }
+                // Again once the source is held and when storing, since the title may have left the run while it waited.
+                return Asked.Recorded(
+                    source.refreshTitle(
+                        edition,
+                        running.askedByPerson,
+                        admit = { if (!library.read { it.isRefreshed(edition) }) throw LeftTheRunException() },
+                    ) { writer, refreshed ->
+                        if (!writer.isRefreshed(edition)) throw LeftTheRunException()
+                        writer.refresh.record(run, RefreshResult(edition, RefreshOutcome.Refreshed, refreshed.newChapterIds.size))
+                        RefreshOutcome.Refreshed
+                    },
+                )
+            } catch (_: LeftTheRunException) {
+                RefreshOutcome.Skipped
             } catch (_: SourcePreemptedException) {
-                continue
+                if (++preemptions >= MAX_PREEMPTIONS) endUnlessJoined(running, RefreshEnd.Preempted)?.let { return Asked.Stopped(it) }
+                null
             } catch (_: AccountChangedException) {
-                if (++accountChanges < MAX_ACCOUNT_CHANGES) continue
-                RefreshOutcome.SourceFailed
+                if (++accountChanges < MAX_ACCOUNT_CHANGES) null else RefreshOutcome.SourceFailed
             } catch (_: ListingRefusedException) {
                 RefreshOutcome.ListingRefused
             } catch (failure: SourceFailure) {
+                notStarted = failure.notStarted
                 outcomeOf(library, failure.problem, edition)
             } catch (_: IOException) {
                 RefreshOutcome.SourceFailed
             }
-            return record(library, run, edition, failure)
+            if (failure != null) return Asked.Recorded(record(library, run, edition, failure), notStarted)
+            stopping(library, running)?.let { return Asked.Stopped(it) }
         }
     }
 
@@ -229,10 +294,14 @@ class LibraryRefresh(
         else -> RefreshOutcome.SourceFailed
     }
 
-    /** Whether [outcome] says the source itself can't be asked: it can't for any title, or the library can't use it. */
-    private suspend fun LibraryDatabase.isUnusable(instance: SourceInstanceId, outcome: RefreshOutcome): Boolean {
-        if (outcome != RefreshOutcome.SourceUnavailable && outcome != RefreshOutcome.SourceTurnedOff) return true
-        return read { reader ->
+    /**
+     * Whether [outcome] of a title says [instance] itself can't be asked for any title. A source that is unavailable
+     * can't be when it [notStarted] or the library can't use it any more, and one that failed only when it
+     * [notStarted]. Otherwise the outcome is that title's.
+     */
+    private suspend fun LibraryDatabase.isOfTheSource(instance: SourceInstanceId, outcome: RefreshOutcome, notStarted: Boolean): Boolean = when (outcome) {
+        RefreshOutcome.SignInNeeded, RefreshOutcome.SiteNotApproved, RefreshOutcome.RuntimeUnsupported -> true
+        RefreshOutcome.SourceUnavailable, RefreshOutcome.SourceTurnedOff -> notStarted || read { reader ->
             try {
                 reader.remote.sourceTicket(instance)
                 false
@@ -240,25 +309,32 @@ class LibraryRefresh(
                 true
             }
         }
+        RefreshOutcome.SourceFailed -> notStarted
+        RefreshOutcome.Refreshed, RefreshOutcome.ListingRefused, RefreshOutcome.Skipped -> false
     }
 
-    private fun RefreshOutcome.isOfTheSource() = when (this) {
-        RefreshOutcome.SignInNeeded, RefreshOutcome.SiteNotApproved, RefreshOutcome.SourceUnavailable,
-        RefreshOutcome.SourceTurnedOff, RefreshOutcome.RuntimeUnsupported -> true
-        RefreshOutcome.Refreshed, RefreshOutcome.SourceFailed, RefreshOutcome.ListingRefused, RefreshOutcome.Skipped -> false
-    }
+    /** Whether a run refreshes [edition] now. */
+    private fun LibraryReader.isRefreshed(edition: EditionId): Boolean = refresh.candidate(edition)?.isEligible(refresh.includedHiddenCategories()) == true
+
+    /** A title left the run while its source was asked, so nothing of its refresh is stored. */
+    private class LeftTheRunException : Exception("The title is no longer refreshed.")
 
     /** Records [outcome] for [edition], or [RefreshOutcome.Skipped] once a run no longer refreshes it, and returns what it recorded. */
     private suspend fun record(library: LibraryDatabase, run: RefreshRunId, edition: EditionId, outcome: RefreshOutcome): RefreshOutcome =
         library.write { writer ->
-            val eligible = writer.refresh.candidate(edition)?.isEligible(writer.refresh.includedHiddenCategories()) == true
-            val recorded = if (eligible) outcome else RefreshOutcome.Skipped
+            val recorded = if (writer.isRefreshed(edition)) outcome else RefreshOutcome.Skipped
             writer.refresh.record(run, RefreshResult(edition, recorded))
             recorded
         }
 
     private companion object {
-        /** How often a title is asked again after its source got another account, before it counts as failed. */
+        /** How many calls of a title may end with its source getting another account, the last of which makes it count as failed. */
         const val MAX_ACCOUNT_CHANGES = 3
+
+        /**
+         * How many calls of a title the person's use of the source may interrupt, the last of which stops a scheduled run.
+         * Counted apart from [MAX_ACCOUNT_CHANGES]. A run the person joined meanwhile asks the title once more, in the foreground.
+         */
+        const val MAX_PREEMPTIONS = 3
     }
 }

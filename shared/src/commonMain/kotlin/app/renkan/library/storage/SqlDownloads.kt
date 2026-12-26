@@ -21,12 +21,21 @@ internal open class SqlDownloadsReader(
     override fun requestFor(chapterId: ChapterId): DownloadRequest? =
         list("$REQUEST_COLUMNS WHERE chapter_id = ?", chapterId.value) { it.toRequest() }.singleOrNull()
 
-    override fun next(now: Instant): DownloadRequest? = list(
+    override fun next(now: Instant, skipping: Set<SourceInstanceId>, metered: Boolean): DownloadRequest? = list(
         """
         $REQUEST_COLUMNS WHERE state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?) AND $LIVE
+            AND NOT EXISTS (SELECT 1 FROM offline_copy o WHERE o.chapter_id = download_request.chapter_id AND o.state = 'releasing')
+            AND (? = 0 OR NOT EXISTS (
+                SELECT 1 FROM chapter c JOIN download_rule r ON r.edition_id = c.edition_id
+                WHERE c.id = download_request.chapter_id AND r.only_unmetered = 1
+            ))
+            AND chapter_id NOT IN (
+                SELECT c.chapter_id FROM remote_chapter c JOIN remote_edition r ON r.edition_id = c.edition_id
+                WHERE r.source_instance_id IN (${skipping.joinToString { "?" }})
+            )
         ORDER BY position, sequence LIMIT 1
         """,
-        now.toEpochMilliseconds(),
+        now.toEpochMilliseconds(), if (metered) 1 else 0, *skipping.map { it.value }.toTypedArray(),
     ) { it.toRequest() }.singleOrNull()
 
     private fun SQLiteStatement.toRequest(): DownloadRequest {
@@ -81,7 +90,8 @@ internal class SqlDownloadsWriter(
     private val guard: WriteGuard,
 ) : SqlDownloadsReader(connection, requireActive), DownloadRequestsWriter {
 
-    override fun enqueue(chapters: List<ChapterId>, origin: DownloadOrigin, at: Instant): List<DownloadRequest> = guard.run {
+    override fun enqueue(chapters: List<ChapterId>, origin: DownloadOrigin, at: Instant, confirmed: AccountConfirmation?): List<DownloadRequest> = guard.run {
+        require(confirmed == null || origin == DownloadOrigin.Person) { "Only the person confirms an account." }
         val asked = chapters.distinct()
         for (chapter in asked) {
             val live = list(
@@ -102,8 +112,40 @@ internal class SqlDownloadsWriter(
             } else if (origin == DownloadOrigin.Person) {
                 execute("UPDATE download_request SET origin = ? WHERE id = ?", origin.code, existing.id.value)
             }
+            if (confirmed != null) {
+                val request = checkNotNull(requestFor(chapter))
+                goOnAs(request, confirmed)
+                execute(
+                    "UPDATE download_request SET state = 'queued', reason = NULL, next_attempt_at = NULL WHERE id = ? AND $CONFIRMING",
+                    request.id.value,
+                )
+            }
         }
         asked.map { checkNotNull(requestFor(it)) }
+    }
+
+    override fun confirm(id: DownloadRequestId, confirmed: AccountConfirmation): Boolean = guard.run {
+        val request = request(id) ?: return@run false
+        val resumed = execute(
+            "UPDATE download_request SET state = 'queued', reason = NULL, next_attempt_at = NULL WHERE id = ? AND $CONFIRMING AND $LIVE",
+            id.value,
+        ) == 1
+        if (resumed) goOnAs(request, confirmed)
+        resumed
+    }
+
+    /** Makes the pages that [request]'s copy kept count as [confirmed]'s account. */
+    private fun goOnAs(request: DownloadRequest, confirmed: AccountConfirmation) {
+        val source = list(
+            "SELECT r.source_instance_id FROM remote_chapter c JOIN remote_edition r ON r.edition_id = c.edition_id WHERE c.chapter_id = ?",
+            request.chapterId.value,
+        ) { SourceInstanceId(it.getText(0)) }.singleOrNull()
+        if (source != confirmed.source) stale("The chapter is not of the source the person confirmed.")
+        val revision = request.revisionId ?: return
+        execute(
+            "UPDATE offline_copy SET account_token = ? WHERE chapter_id = ? AND manifest_revision_id = ? AND state <> 'releasing' AND account_token IS NOT NULL",
+            confirmed.token.value, request.chapterId.value, revision.value,
+        )
     }
 
     override fun finish(id: DownloadRequestId, expected: DownloadState, outcome: DownloadOutcome): Boolean = guard.run {
@@ -156,10 +198,15 @@ internal class SqlDownloadsWriter(
         ) == 1
     }
 
-    override fun resume(id: DownloadRequestId, expected: DownloadState): Boolean = guard.run {
+    override fun resume(id: DownloadRequestId, expected: DownloadStatus): Boolean = guard.run {
+        val reason = when (expected) {
+            is DownloadStatus.Waiting -> expected.reason.code
+            is DownloadStatus.Paused -> expected.reason.code
+            is DownloadStatus.Queued, is DownloadStatus.Failed -> return@run false
+        }
         execute(
-            "UPDATE download_request SET state = 'queued', reason = NULL, next_attempt_at = NULL WHERE id = ? AND state = ? AND state IN ('paused', 'waiting') AND $LIVE",
-            id.value, expected.code,
+            "UPDATE download_request SET state = 'queued', reason = NULL, next_attempt_at = NULL WHERE id = ? AND state = ? AND reason = ? AND $NOT_CONFIRMING AND $LIVE",
+            id.value, expected.state.code, reason,
         ) == 1
     }
 
@@ -213,6 +260,31 @@ internal class SqlDownloadsWriter(
         )
     }
 
+    override fun awaitAccount(source: SourceInstanceId, token: AccountToken): Int = guard.run {
+        execute(
+            """
+            UPDATE download_request SET state = 'waiting', reason = ?, next_attempt_at = NULL
+            WHERE $NOT_CONFIRMING
+                AND chapter_id IN (
+                    SELECT c.chapter_id FROM remote_chapter c JOIN remote_edition r ON r.edition_id = c.edition_id
+                    WHERE r.source_instance_id = ?
+                )
+                AND EXISTS (
+                    SELECT 1 FROM offline_copy o
+                    WHERE o.chapter_id = download_request.chapter_id AND o.manifest_revision_id = download_request.manifest_revision_id
+                        AND o.state = 'partial' AND o.account_token <> ?
+                )
+            """,
+            DownloadWait.AccountChanged.code, source.value, token.value,
+        )
+    }
+
+    override fun resumeWaiting(): Int = guard.run {
+        execute(
+            "UPDATE download_request SET state = 'queued', reason = NULL, next_attempt_at = NULL WHERE state = 'waiting' AND $NOT_CONFIRMING AND $LIVE",
+        )
+    }
+
     /** Deletes the request and closes the gap it leaves in the queue. */
     private fun delete(request: DownloadRequest) {
         execute("DELETE FROM download_request WHERE id = ?", request.id.value)
@@ -222,7 +294,9 @@ internal class SqlDownloadsWriter(
     private fun stale(message: String): Nothing = throw DownloadRequestStaleException(message)
 
     private companion object {
-        /** The request does not wait for the person to confirm the source's new account, which only its own resume does. */
-        const val NOT_CONFIRMING = "NOT (state = 'waiting' AND reason = 'account_changed')"
+        /** The request waits for the person to confirm the source's new account, which only [confirm] or their own [enqueue] ends. */
+        const val CONFIRMING = "state = 'waiting' AND reason = 'account_changed'"
+
+        const val NOT_CONFIRMING = "NOT ($CONFIRMING)"
     }
 }

@@ -1,5 +1,7 @@
 package app.renkan.library.downloads
 
+import app.renkan.library.storage.DownloadFailure
+import app.renkan.library.storage.DownloadPause
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
 
@@ -61,7 +63,7 @@ fun downloadNotice(counts: DownloadCounts, hold: DownloadHold?, running: Boolean
         counts.queued > 0 && hold != null -> DownloadNotice("Downloads waiting", holdPhrase(hold), null, running)
         running -> DownloadNotice("Downloading chapters", left, progress, ongoing = true)
         counts.queued > 0 -> DownloadNotice("Downloads queued", left, null, ongoing = false)
-        counts.failed > 0 -> DownloadNotice("Downloads finished", counted(counts.failed, "chapter could not be downloaded", "chapters could not be downloaded"), null, ongoing = false)
+        counts.failed > 0 -> DownloadNotice("Downloads finished", counted(counts.failed, "chapter $COULD_NOT_BE_DOWNLOADED", "chapters $COULD_NOT_BE_DOWNLOADED"), null, ongoing = false)
         else -> null
     }
 }
@@ -72,13 +74,40 @@ private fun holdPhrase(hold: DownloadHold): String = when (hold) {
     DownloadHold.Paused -> error("A paused queue is not waiting for a network.")
 }
 
-private fun waitPhrase(reason: DownloadWait, count: Int): String = when (reason) {
-    DownloadWait.SignInNeeded -> counted(count, "needs signing in", "need signing in")
-    DownloadWait.SiteNotApproved -> counted(count, "needs a website approved", "need a website approved")
-    DownloadWait.SourceUnavailable -> counted(count, "waits for its source", "wait for their sources")
-    DownloadWait.SourceTurnedOff -> counted(count, "needs its source turned on", "need their sources turned on")
-    DownloadWait.RuntimeUnsupported -> counted(count, "needs a runtime Renkan does not have", "need a runtime Renkan does not have")
-    DownloadWait.AccountChanged -> counted(count, "needs you to confirm the new account", "need you to confirm the new account")
+private fun waitPhrase(reason: DownloadWait, count: Int): String = waitWords(reason).let { (one, many) -> counted(count, one, many) }
+
+/** What a request waiting for [reason] needs, said of one chapter and of several. */
+private fun waitWords(reason: DownloadWait): Pair<String, String> = when (reason) {
+    DownloadWait.SignInNeeded -> "requires sign-in" to "require sign-in"
+    DownloadWait.SiteNotApproved -> "requires website approval" to "require website approval"
+    DownloadWait.SourceUnavailable -> "waits for its source" to "wait for their sources"
+    DownloadWait.SourceTurnedOff -> "needs its source turned on" to "need their sources turned on"
+    DownloadWait.RuntimeUnsupported -> "needs a runtime Renkan does not have" to "need a runtime Renkan does not have"
+    DownloadWait.AccountChanged -> "needs you to confirm the new account" to "need you to confirm the new account"
 }
+
+private const val COULD_NOT_BE_DOWNLOADED = "could not be downloaded"
+
+/** What a running request says instead of its queued state. */
+const val DOWNLOADING_WORDS = "Downloading"
+
+/**
+ * The fixed words for one request's [DownloadStatus], as the download queue shows them. A waiting or failed request
+ * uses the notification's phrase for one chapter. They never name a title, a chapter or a source.
+ */
+fun DownloadStatus.words(): String = when (this) {
+    is DownloadStatus.Queued -> if (nextAttemptAt == null) "Queued" else "Queued to try again"
+    is DownloadStatus.Waiting -> waitWords(reason).first.capitalized()
+    is DownloadStatus.Paused -> when (reason) {
+        DownloadPause.ByPerson -> "Paused"
+        DownloadPause.EditionRemoved -> "Paused because its title was removed from the library"
+    }
+    is DownloadStatus.Failed -> when (reason) {
+        DownloadFailure.RetriesExhausted -> COULD_NOT_BE_DOWNLOADED.capitalized()
+        DownloadFailure.PagesChanged -> "${COULD_NOT_BE_DOWNLOADED.capitalized()} because the source lists other pages now"
+    }
+}
+
+private fun String.capitalized() = replaceFirstChar { it.uppercaseChar() }
 
 private fun counted(count: Int, one: String, many: String): String = "$count ${if (count == 1) one else many}"

@@ -7,6 +7,7 @@ import kotlin.test.assertEquals
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.milliseconds
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 class RefreshDueTest {
@@ -69,27 +70,43 @@ class RefreshDueTest {
     }
 
     @Test
-    fun aClockThatWentBackWaitsOneIntervalFromNow() {
+    fun aClockSetBackALittleWaitsOneIntervalAfterTheLastFinish() {
         for (interval in scheduled) {
-            for (back in listOf(1.milliseconds, 1.hours, 30.days)) {
-                val now = finished - back
-                assertEquals(RefreshDue.NotYet(now + interval.every!!), due(interval, now = now), "$interval, clock back $back")
+            for (back in listOf(1.milliseconds, 5.seconds, 1.hours)) {
+                assertEquals(
+                    RefreshDue.NotYet(finished + interval.every!!),
+                    due(interval, now = finished - back),
+                    "$interval, clock back $back",
+                )
             }
         }
     }
 
     @Test
-    fun aClockThatWentBackAYearWaitsOnlyOneInterval() {
-        val now = finished - 365.days
-        assertEquals(RefreshDue.NotYet(now + 1.days), due(RefreshInterval.Daily, now = now))
-        assertEquals(RefreshDue.NotYet(now + 7.days), due(RefreshInterval.Weekly, now = now))
+    fun aClockSetBackByMoreThanOneIntervalIsDueNow() {
+        for (interval in scheduled) {
+            val every = interval.every!!
+            assertEquals(RefreshDue.NotYet(finished + every), due(interval, now = finished - every), "$interval, back one interval")
+            assertEquals(RefreshDue.DueNow, due(interval, now = finished - every - 1.milliseconds), "$interval, back one interval and 1 ms")
+        }
     }
 
     @Test
-    fun aFinishAtTheEndOfTimeIsNotYetDueAndDoesNotOverflow() {
+    fun aClockSetBackAYearIsDueNowUnlessAHoldApplies() {
+        val now = finished - 365.days
+        for (interval in scheduled) {
+            assertEquals(RefreshDue.DueNow, due(interval, now = now), "$interval")
+        }
+        assertEquals(RefreshDue.Waiting(RefreshHold.Metered), due(now = now, network = NetworkKind.Metered))
+        assertEquals(RefreshDue.Waiting(RefreshHold.BatteryLow), due(now = now, batteryLow = true))
+    }
+
+    @Test
+    fun aFinishAtTheEndOfTimeDoesNotOverflow() {
         val last = Instant.fromEpochSeconds(Long.MAX_VALUE)
-        val result = due(RefreshInterval.Weekly, lastFinishedAt = last, now = finished)
-        assertEquals(RefreshDue.NotYet(finished + 7.days), result)
+        assertEquals(RefreshDue.DueNow, due(RefreshInterval.Weekly, lastFinishedAt = last, now = finished))
+        assertEquals(RefreshDue.NotYet(last), due(RefreshInterval.Weekly, lastFinishedAt = last, now = last - 1.days))
+        assertEquals(RefreshDue.DueNow, due(RefreshInterval.Weekly, lastFinishedAt = last, now = last))
     }
 
     @Test
@@ -152,7 +169,12 @@ class RefreshDueTest {
     @Test
     fun theNetworkIsReportedBeforeTheBattery() {
         assertEquals(RefreshDue.Waiting(RefreshHold.NoNetwork), due(network = NetworkKind.None, batteryLow = true))
+        assertEquals(RefreshDue.Waiting(RefreshHold.UnknownNetwork), due(network = NetworkKind.Unknown, batteryLow = true))
         assertEquals(RefreshDue.Waiting(RefreshHold.Metered), due(network = NetworkKind.Metered, batteryLow = true))
+        assertEquals(
+            RefreshDue.Waiting(RefreshHold.BatteryLow),
+            due(network = NetworkKind.Metered, unmeteredOnly = false, batteryLow = true),
+        )
     }
 
     @Test

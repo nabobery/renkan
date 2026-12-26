@@ -6,6 +6,7 @@ import app.renkan.library.index.ChapterIndexLimits
 import app.renkan.library.index.RemotePageImage
 import app.renkan.library.index.TestImages
 import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.OfflineCopyStaleException
 import app.renkan.library.storage.PageToKeep
@@ -290,7 +291,7 @@ class ChapterDownloaderTest {
     }
 
     /** Lands [change] once the response of page 1 began, and checks that nothing was kept from then on. */
-    private suspend fun Fixture.changeMidChapter(source: SourceInstanceId, expected: ChapterDownloadWait, change: suspend Fixture.() -> Unit) {
+    private suspend fun Fixture.changeMidChapter(source: SourceInstanceId, expected: DownloadWait, change: suspend Fixture.() -> Unit) {
         val chapter = chapter(source)
         files.creating = { path -> if (path.name.startsWith("1.")) runBlocking { change() } }
 
@@ -306,31 +307,31 @@ class ChapterDownloaderTest {
     @Test
     fun anotherKeyMidChapterKeepsNothingAfterwardsAndWaitsForTheAccount() = downloaderTest {
         val source = source()
-        changeMidChapter(source, ChapterDownloadWait.AccountChanged) { gateway.changeSecret(source, "another") }
+        changeMidChapter(source, DownloadWait.AccountChanged) { gateway.changeSecret(source, "another") }
     }
 
     @Test
     fun signingOutMidChapterKeepsNothingAfterwardsAndWaitsForTheAccount() = downloaderTest {
         val source = source()
-        changeMidChapter(source, ChapterDownloadWait.AccountChanged) { gateway.signOut(source) }
+        changeMidChapter(source, DownloadWait.AccountChanged) { gateway.signOut(source) }
     }
 
     @Test
     fun turningTheSourceOffMidChapterKeepsNothingAfterwardsAndWaitsForIt() = downloaderTest {
         val source = source()
-        changeMidChapter(source, ChapterDownloadWait.SourceUnavailable) { db.write { it.remote.setSourceEnabled(source, false) } }
+        changeMidChapter(source, DownloadWait.SourceUnavailable) { db.write { it.remote.setSourceEnabled(source, false) } }
     }
 
     @Test
     fun anotherExtensionMidChapterKeepsNothingAfterwardsAndWaitsForTheSource() = downloaderTest {
         val source = source()
-        changeMidChapter(source, ChapterDownloadWait.SourceUnavailable) { db.write { it.approveExtension(versionCode = 2) } }
+        changeMidChapter(source, DownloadWait.SourceUnavailable) { db.write { it.approveExtension(versionCode = 2) } }
     }
 
     @Test
     fun removingASiteMidChapterKeepsNothingAfterwardsAndWaitsForTheSource() = downloaderTest {
         val source = website()
-        changeMidChapter(source, ChapterDownloadWait.SourceUnavailable) { gateway.removeSite(source, site) }
+        changeMidChapter(source, DownloadWait.SourceUnavailable) { gateway.removeSite(source, site) }
     }
 
     /**
@@ -351,7 +352,7 @@ class ChapterDownloaderTest {
 
     @Test
     fun aKeepAfterThePermissionEndedIsRefusedAndItsFileDeleted() = downloaderTest {
-        refuseKeep(ChapterDownloadResult.Waiting(ChapterDownloadWait.SourceUnavailable)) { chapter ->
+        refuseKeep(ChapterDownloadResult.Waiting(DownloadWait.SourceUnavailable)) { chapter ->
             val source = assertNotNull(gateway.group(chapter))
             db.write { it.remote.setSourceEnabled(source, false) }
             db.write { it.remote.setSourceEnabled(source, true) }
@@ -360,7 +361,7 @@ class ChapterDownloaderTest {
 
     @Test
     fun aKeepAfterTheAccountChangedIsRefusedAndItsFileDeleted() = downloaderTest {
-        refuseKeep(ChapterDownloadResult.Waiting(ChapterDownloadWait.AccountChanged)) { chapter -> gateway.changeSecret(assertNotNull(gateway.group(chapter)), "another") }
+        refuseKeep(ChapterDownloadResult.Waiting(DownloadWait.AccountChanged)) { chapter -> gateway.changeSecret(assertNotNull(gateway.group(chapter)), "another") }
     }
 
     @Test
@@ -495,7 +496,7 @@ class ChapterDownloaderTest {
         sessions.end { true }
         secrets.kept.remove(source)
 
-        assertEquals(ChapterDownloadResult.Waiting(ChapterDownloadWait.SignInNeeded), downloader.download(chapter))
+        assertEquals(ChapterDownloadResult.Waiting(DownloadWait.SignInNeeded), downloader.download(chapter))
 
         assertEquals(emptyList(), requested)
         assertEquals(emptyList(), waits)
@@ -683,7 +684,7 @@ class ChapterDownloaderTest {
 
     @Test
     fun aSourceThatAsksForASiteNotAllowedOrCannotRunWaitsWithoutSpendingATry() {
-        for ((problem, reason) in listOf(SourceProblem.OriginNotApproved to ChapterDownloadWait.SiteNotApproved, SourceProblem.RuntimeUnsupported to ChapterDownloadWait.RuntimeUnsupported)) {
+        for ((problem, reason) in listOf(SourceProblem.OriginNotApproved to DownloadWait.SiteNotApproved, SourceProblem.RuntimeUnsupported to DownloadWait.RuntimeUnsupported)) {
             downloaderTest {
                 val chapter = chapter(source())
                 respond = { page, _ -> if (page.index == 1) throw SourceFailure(problem) else StreamingFakeSources.whole(images[page.index]) }

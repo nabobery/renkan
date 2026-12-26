@@ -16,6 +16,8 @@ import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -58,6 +60,13 @@ class SourceSessions internal constructor(private val runner: SourceRunner, inte
 
     /** Changes whenever what the background waits for may have changed. */
     private val changes = MutableStateFlow(0L)
+
+    /** Requests in the background that wait for their turn. Guarded by [lock]. */
+    private var waitingInBackground = 0
+    private val backgroundWaits = MutableStateFlow(false)
+
+    /** Whether a request in the background waits for its turn while the foreground or another source has the process. */
+    internal val backgroundWaiting: StateFlow<Boolean> = backgroundWaits.asStateFlow()
 
     /** A source on its way, or one that ran for nobody until it ended. [session] is set once it runs, unless it became [unwanted] before, which cancels [starting]. */
     private class Start(val key: Any, val priority: SourcePriority) {
@@ -262,9 +271,22 @@ class SourceSessions internal constructor(private val runner: SourceRunner, inte
 
     private suspend fun acquireInBackground(key: Any, prepare: suspend () -> SourcePreparation): Lease {
         while (true) {
-            changes.first { synchronized(lock) { admission(key) } != Admission.Wait }
+            awaitAdmission(key)
             val preparation = if (synchronized(lock) { admission(key) } == Admission.Replace) prepare() else null
             gate.withLock { admitInBackground(key, preparation) }?.let { return it }
+        }
+    }
+
+    /** Waits until the background may do something about [key], counted in [backgroundWaiting] meanwhile. */
+    private suspend fun awaitAdmission(key: Any) {
+        val waits = synchronized(lock) {
+            (admission(key) == Admission.Wait).also { if (it) backgroundWaits.value = ++waitingInBackground > 0 }
+        }
+        if (!waits) return
+        try {
+            changes.first { synchronized(lock) { admission(key) } != Admission.Wait }
+        } finally {
+            synchronized(lock) { backgroundWaits.value = --waitingInBackground > 0 }
         }
     }
 

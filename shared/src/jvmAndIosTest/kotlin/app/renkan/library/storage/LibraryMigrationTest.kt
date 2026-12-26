@@ -122,7 +122,7 @@ class LibraryMigrationTest {
             assertEquals(ReadingProgress(ChapterId("c1"), 0, null, null, null), db.read { it.readingProgress(ChapterId("c1")) })
         }
         withRawConnection(path) { connection ->
-            assertEquals(21, connection.long("PRAGMA user_version"))
+            assertEquals(22, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM reading_progress"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -176,7 +176,7 @@ class LibraryMigrationTest {
 
         withLibrary(path) { db -> assertEquals(expected, db.read { it.readingProgress(chapterId) }) }
         withRawConnection(path) { connection ->
-            assertEquals(21, connection.long("PRAGMA user_version"))
+            assertEquals(22, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM chapter_completion"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -262,7 +262,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version5Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(21, connection.long("PRAGMA user_version"))
+            assertEquals(22, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM reading_history"))
             assertEquals(0, connection.long("SELECT count(*) FROM chapter_bookmark"))
             assertEquals(0, connection.long("SELECT count(*) FROM edition_category"))
@@ -343,7 +343,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version6Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(21, connection.long("PRAGMA user_version"))
+            assertEquals(22, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM page WHERE orientation IS NOT NULL"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -377,7 +377,7 @@ class LibraryMigrationTest {
         }
 
         assertEquals(before, version7Columns(path))
-        withRawConnection(path) { connection -> assertEquals(21, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(22, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
     }
 
@@ -518,7 +518,7 @@ class LibraryMigrationTest {
         withLibrary(path) { db -> assertEquals(emptyMap(), db.read { it.activation.records() }) }
 
         assertEquals(before, version8Columns(path))
-        withRawConnection(path) { connection -> assertEquals(21, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(22, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
     }
 
@@ -591,7 +591,7 @@ class LibraryMigrationTest {
         }
 
         assertEquals(before, version9Columns(path))
-        withRawConnection(path) { connection -> assertEquals(21, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(22, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
     }
 
@@ -692,7 +692,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version10Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(21, connection.long("PRAGMA user_version"))
+            assertEquals(22, connection.long("PRAGMA user_version"))
             assertEquals(listOf("m1"), connection.texts("SELECT chapter_id FROM remote_chapter_group"))
         }
         assertEquals(emptyList(), integrityProblems(path))
@@ -788,7 +788,7 @@ class LibraryMigrationTest {
         }
 
         assertEquals(before, version11Columns(path))
-        withRawConnection(path) { connection -> assertEquals(21, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(22, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
     }
 
@@ -984,7 +984,7 @@ class LibraryMigrationTest {
         withLibrary(path) {}
         assertEquals(before, version13Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(21, connection.long("PRAGMA user_version"))
+            assertEquals(22, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM imported_saved_search"))
             assertEquals(1, connection.long("SELECT count(*) FROM saved_search"))
         }
@@ -1306,12 +1306,13 @@ class LibraryMigrationTest {
 
         assertEquals(before, version15Rows(path))
         withRawConnection(path) { db ->
-            assertEquals(21, db.long("PRAGMA user_version"))
+            assertEquals(22, db.long("PRAGMA user_version"))
             assertEquals(0, db.long("SELECT count(*) FROM offline_copy"))
             assertEquals(0, db.long("SELECT count(*) FROM offline_page"))
             db.execSQL("PRAGMA foreign_keys = ON")
             db.execSQL(
-                "INSERT INTO offline_copy VALUES ('0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0', '$chapter', '$revisionId', 'partial', 0, 1)",
+                "INSERT INTO offline_copy (id, chapter_id, manifest_revision_id, state, kept, created_at, account_token) " +
+                    "VALUES ('0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0', '$chapter', '$revisionId', 'partial', 0, 1, 'unknown')",
             )
             db.execSQL(
                 "INSERT INTO offline_page SELECT '0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0', manifest_revision_id, id, 1, 1 FROM page " +
@@ -1387,7 +1388,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version15Rows(path))
         withRawConnection(path) { db ->
-            assertEquals(21, db.long("PRAGMA user_version"))
+            assertEquals(22, db.long("PRAGMA user_version"))
             assertEquals(0, db.long("SELECT count(*) FROM download_request"))
             db.execSQL("PRAGMA foreign_keys = ON")
             db.execSQL(
@@ -1470,7 +1471,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version15Rows(path))
         withRawConnection(path) { db ->
-            assertEquals(21, db.long("PRAGMA user_version"))
+            assertEquals(22, db.long("PRAGMA user_version"))
             assertEquals(0, db.long("SELECT count(*) FROM device_setting"))
             assertEquals(0, db.long("SELECT count(*) FROM download_rule"))
             db.execSQL("PRAGMA foreign_keys = ON")
@@ -1541,7 +1542,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, rowsBesideRules(path))
         withRawConnection(path) { db ->
-            assertEquals(21, db.long("PRAGMA user_version"))
+            assertEquals(22, db.long("PRAGMA user_version"))
             assertEquals(listOf("$edition|1|off"), db.rows("SELECT * FROM download_rule"))
             for (table in listOf("refresh_run", "refresh_result", "refresh_exclusion", "refresh_hidden_category")) {
                 assertEquals(0, db.long("SELECT count(*) FROM $table"), table)
@@ -1576,6 +1577,95 @@ class LibraryMigrationTest {
         assertEquals(emptyList(), integrityProblems(path))
     }
 
+    private val version21 = version20.dropLast(1) + listOf(
+        """
+        CREATE TABLE refresh_run (
+            id INTEGER NOT NULL PRIMARY KEY CHECK (id >= 1),
+            trigger TEXT NOT NULL CHECK (trigger IN ('scheduled', 'manual')),
+            started_at INTEGER NOT NULL,
+            finished_at INTEGER CHECK (finished_at >= started_at),
+            notified INTEGER NOT NULL DEFAULT 0 CHECK (notified IN (0, 1)),
+            CHECK (notified = 0 OR finished_at IS NOT NULL)
+        ) STRICT
+        """,
+        "CREATE UNIQUE INDEX refresh_run_unfinished ON refresh_run (notified) WHERE finished_at IS NULL",
+        """
+        CREATE TABLE refresh_result (
+            run_id INTEGER NOT NULL REFERENCES refresh_run (id),
+            edition_id TEXT NOT NULL REFERENCES edition (id),
+            outcome TEXT NOT NULL CHECK (outcome IN ('refreshed', 'sign_in_needed', 'site_not_approved', 'source_unavailable',
+                'source_turned_off', 'runtime_unsupported', 'source_failed', 'listing_refused', 'skipped')),
+            new_chapters INTEGER NOT NULL CHECK (new_chapters >= 0),
+            CHECK (outcome = 'refreshed' OR new_chapters = 0),
+            PRIMARY KEY (run_id, edition_id)
+        ) STRICT
+        """,
+        "CREATE INDEX refresh_result_edition ON refresh_result (edition_id)",
+        "CREATE TABLE refresh_exclusion (edition_id TEXT NOT NULL PRIMARY KEY REFERENCES edition (id)) STRICT",
+        "CREATE TABLE refresh_hidden_category (category_id TEXT NOT NULL PRIMARY KEY REFERENCES category (id)) STRICT",
+        "ALTER TABLE download_rule ADD COLUMN new_chapters TEXT NOT NULL DEFAULT 'off' CHECK (new_chapters IN ('off', 'queue'))",
+        // Beside the copy with a page from version 18: one with none, and one being deleted that still has a page.
+        """
+        INSERT INTO offline_copy SELECT '2f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0', chapter_id, id, 'partial', 0, 9 FROM manifest_revision
+        WHERE id NOT IN (SELECT manifest_revision_id FROM offline_copy) ORDER BY rowid LIMIT 1
+        """,
+        """
+        INSERT INTO offline_copy SELECT '3f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0', chapter_id, id, 'releasing', 0, 9 FROM manifest_revision
+        WHERE id NOT IN (SELECT manifest_revision_id FROM offline_copy) AND id IN (SELECT manifest_revision_id FROM page) ORDER BY rowid LIMIT 1
+        """,
+        """
+        INSERT INTO offline_page SELECT c.id, c.manifest_revision_id, p.id, 3, 9 FROM offline_copy c
+        JOIN page p ON p.manifest_revision_id = c.manifest_revision_id WHERE c.id = '3f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0' ORDER BY p.ordinal LIMIT 1
+        """,
+        "PRAGMA user_version = 21",
+    )
+
+    @Test
+    fun version21GivesCopiesWithPagesAnUnknownAccount() = libraryTest { path ->
+        rawExecute(path, *version21.toTypedArray())
+        val before = version15Rows(path)
+        withRawConnection(path) { db ->
+            assertEquals(3, db.long("SELECT count(*) FROM offline_copy"))
+            assertEquals(2, db.long("SELECT count(DISTINCT copy_id) FROM offline_page"))
+        }
+
+        withLibrary(path) { db ->
+            val copies = db.read { reader -> reader.offline.all().associate { it.copy.id.value.take(1) to it.copy.accountToken } }
+            assertEquals(mapOf("0" to AccountToken.Unknown, "2" to null, "3" to null), copies)
+        }
+
+        assertEquals(before, version15Rows(path))
+        withRawConnection(path) { db ->
+            assertEquals(22, db.long("PRAGMA user_version"))
+            assertEquals(
+                listOf("0f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0|unknown", "2f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0|NULL", "3f1e2d3c-4b5a-4968-8776-a5b4c3d2e1f0|NULL"),
+                db.rows("SELECT id, account_token FROM offline_copy ORDER BY id"),
+            )
+            db.execSQL("UPDATE offline_copy SET account_token = '${"0a".repeat(16)}' WHERE id LIKE '0%'")
+        }
+        val fresh = "$path-fresh"
+        withLibrary(fresh) {}
+        assertEquals(schemaOf(fresh), schemaOf(path))
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun failedUpgradeFromVersion21LeavesTheFileUntouched() = libraryTest { path ->
+        rawExecute(path, *version21.toTypedArray(), "CREATE TRIGGER refuse_tokens BEFORE UPDATE ON offline_copy BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        val before = version15Rows(path)
+        val schema = schemaOf(path)
+
+        assertFailsWith<SQLiteException> { LibraryDatabase.open(path) }
+
+        withRawConnection(path) { db ->
+            assertEquals(21, db.long("PRAGMA user_version"))
+            assertEquals(0, db.long("SELECT count(*) FROM pragma_table_info('offline_copy') WHERE name = 'account_token'"))
+        }
+        assertEquals(schema, schemaOf(path))
+        assertEquals(before, version15Rows(path))
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
     @Test
     fun version16KeepsRecoveredOriginsDisconnected() = libraryTest { path ->
         rawExecute(path, *version16.toTypedArray())
@@ -1585,7 +1675,7 @@ class LibraryMigrationTest {
         }
         assertEquals(before, version15Rows(path))
         withRawConnection(path) { db ->
-            assertEquals(21, db.long("PRAGMA user_version"))
+            assertEquals(22, db.long("PRAGMA user_version"))
             assertEquals(0, db.long("SELECT count(*) FROM reconnected_edition"))
         }
         val fresh = "$path-fresh"
@@ -1606,9 +1696,11 @@ class LibraryMigrationTest {
         assertEquals(emptyList(), integrityProblems(path))
     }
 
+    /** Every row, by table, without the accounts that version 22 gave downloaded copies. */
     private fun version15Rows(path: String) = withRawConnection(path) { connection ->
         connection.texts("SELECT name FROM sqlite_schema WHERE type = 'table' ORDER BY name").flatMap { table ->
-            connection.rows("SELECT rowid, * FROM $table ORDER BY rowid").map { "$table|$it" }
+            val columns = if (table == "offline_copy") "id, chapter_id, manifest_revision_id, state, kept, created_at" else "*"
+            connection.rows("SELECT rowid, $columns FROM $table ORDER BY rowid").map { "$table|$it" }
         }
     }
 
@@ -1621,7 +1713,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version15Rows(path))
         withRawConnection(path) { connection ->
-            assertEquals(21, connection.long("PRAGMA user_version"))
+            assertEquals(22, connection.long("PRAGMA user_version"))
             assertEquals(0, connection.long("SELECT count(*) FROM recovery_receipt"))
         }
         val fresh = path.removeSuffix("library.db") + "fresh.db"
@@ -1657,7 +1749,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version14Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(21, connection.long("PRAGMA user_version"))
+            assertEquals(22, connection.long("PRAGMA user_version"))
             assertEquals(listOf("1|attempt", "2|c", "3|a", "4|b"), connection.rows("SELECT sequence, attempt_id FROM import_commit ORDER BY sequence"))
             assertEquals(List(4) { "fresh|NULL|NULL" }, connection.rows("SELECT mode, merge_version, decision_sha256 FROM import_receipt"))
         }
@@ -1721,7 +1813,7 @@ class LibraryMigrationTest {
 
         assertEquals(before, version12Columns(path))
         withRawConnection(path) { connection ->
-            assertEquals(21, connection.long("PRAGMA user_version"))
+            assertEquals(22, connection.long("PRAGMA user_version"))
             for (table in listOf("import_collection", "imported_edition", "imported_chapter", "imported_category", "import_receipt")) {
                 assertEquals(0, connection.long("SELECT count(*) FROM $table"), table)
             }
@@ -1804,7 +1896,7 @@ class LibraryMigrationTest {
 
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
 
-        withRawConnection(path) { connection -> assertEquals(21, connection.long("PRAGMA user_version")) }
+        withRawConnection(path) { connection -> assertEquals(22, connection.long("PRAGMA user_version")) }
         assertEquals(emptyList(), integrityProblems(path))
         withLibrary(path) { db -> assertEquals(expectedAfterUpgrade, db.contents()) }
     }
