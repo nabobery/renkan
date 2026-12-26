@@ -87,8 +87,11 @@ fun main() {
                     exports.close()
                     backups.end()
                     library.closeInBackground().join()
-                    offlineStore.close()
-                    exitApplication()
+                    try {
+                        offlineStore.close()
+                    } finally {
+                        exitApplication()
+                    }
                 }
             }
         }
