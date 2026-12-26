@@ -439,23 +439,27 @@ class LibraryScreenTest {
     )
 
     @Test
-    fun aNarrowLibraryKeepsRoomForSettingsAndSourceActions() = runComposeUiTest {
+    fun aNarrowLibraryKeepsRoomForDownloadsSettingsAndSourceActions() = queueTest {
         val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), removed = listOf(collector)))
-        setContent {
-            Box(Modifier.size(360.dp, 640.dp)) {
-                LibraryScreen(library, onSources = {}, onRepositories = {}, onSettings = {})
+        val downloads = DownloadController(db, gateway, queue, scope)
+        runComposeUiTest {
+            setContent {
+                Box(Modifier.size(360.dp, 640.dp)) {
+                    LibraryScreen(library, onSources = {}, onRepositories = {}, onSettings = {}, downloads = downloads)
+                }
             }
+            onNode(hasText("Library") and !hasClickAction()).assertIsDisplayed()
+            onNodeWithContentDescription("Download queue").assertIsDisplayed()
+            onNodeWithText("Sources").assertIsDisplayed()
+            onNodeWithContentDescription("Extension repositories").assertIsDisplayed()
+            onNodeWithText("Categories").assertDoesNotExist()
+            onNodeWithText("Removed (1)").assertDoesNotExist()
+            onNodeWithContentDescription("Library menu").performClick()
+            onNodeWithText("Settings").assertIsDisplayed()
+            onNodeWithText("Categories").assertIsDisplayed()
+            onNodeWithText("Removed (1)").performClick()
+            onNodeWithText("Collector").assertIsDisplayed()
         }
-        onNode(hasText("Library") and !hasClickAction()).assertIsDisplayed()
-        onNodeWithText("Sources").assertIsDisplayed()
-        onNodeWithContentDescription("Extension repositories").assertIsDisplayed()
-        onNodeWithText("Categories").assertDoesNotExist()
-        onNodeWithText("Removed (1)").assertDoesNotExist()
-        onNodeWithContentDescription("Library menu").performClick()
-        onNodeWithText("Settings").assertIsDisplayed()
-        onNodeWithText("Categories").assertIsDisplayed()
-        onNodeWithText("Removed (1)").performClick()
-        onNodeWithText("Collector").assertIsDisplayed()
     }
 
     @Test
