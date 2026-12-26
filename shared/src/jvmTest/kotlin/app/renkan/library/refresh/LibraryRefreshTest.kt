@@ -17,6 +17,7 @@ import app.renkan.library.storage.RefreshTrigger
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.withLibrary
+import app.renkan.source.AccountChangedException
 import app.renkan.source.FakeRunner
 import app.renkan.source.FakeSecrets
 import app.renkan.source.ListedChapter
@@ -29,6 +30,7 @@ import app.renkan.source.SourceFixture
 import app.renkan.source.SourceFixture.addSource
 import app.renkan.source.SourceFixture.sourceIds
 import app.renkan.source.SourceGateway
+import app.renkan.source.SourcePreemptedException
 import app.renkan.source.SourceProblem
 import app.renkan.source.SourceQuery
 import app.renkan.source.SourceSessions
@@ -702,5 +704,41 @@ class LibraryRefreshTest {
         assertEquals(listOf("/a", "/a"), asked)
         assertEquals(listOf(RefreshResult(edition, RefreshOutcome.Refreshed, 1)), results(end.run))
         assertEquals("another", secrets.kept[source])
+    }
+    @Test
+    fun aPersonWhoJoinsAfterEveryRetryOfATitleGetsItAskedOnceMoreInTheForeground() = refreshTest {
+        val edition = title(source(0), "/a")
+        val calls = CopyOnWriteArrayList<Boolean>()
+        val fifth = CompletableDeferred<Unit>()
+        val preempted = CompletableDeferred<Unit>()
+        val retrying = object : RefreshSource {
+            override suspend fun <T> refreshTitle(editionId: EditionId, askedByPerson: Boolean, admit: suspend () -> Unit, alsoStore: (LibraryWriter, RefreshedEdition) -> T): T {
+                calls += askedByPerson
+                when (calls.size) {
+                    1, 2 -> throw AccountChangedException()
+                    3, 4 -> throw SourcePreemptedException()
+                    5 -> {
+                        fifth.complete(Unit)
+                        preempted.await()
+                        throw SourcePreemptedException()
+                    }
+                }
+                return gateway.refreshTitle(editionId, askedByPerson, admit, alsoStore)
+            }
+        }
+        val runner = LibraryRefresh({ db }, retrying, network, batteryLow, scope)
+        listen()
+
+        val scheduled = scope.async { runner.refresh(RefreshTrigger.Scheduled) }
+        fifth.await()
+        val manual = scope.async { runner.refresh(RefreshTrigger.Manual) }
+        runner.active.first { it?.askedByPerson == true }
+        preempted.complete(Unit)
+
+        val end = assertIs<RefreshEnd.Finished>(manual.await())
+        assertEquals(end, scheduled.await())
+        assertEquals(List(5) { false } + true, calls)
+        assertEquals(listOf("/a"), asked)
+        assertEquals(listOf(RefreshResult(edition, RefreshOutcome.Refreshed, 1)), results(end.run))
     }
 }

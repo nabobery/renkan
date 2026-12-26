@@ -266,7 +266,7 @@ class LibraryRefresh(
             } catch (_: LeftTheRunException) {
                 RefreshOutcome.Skipped
             } catch (_: SourcePreemptedException) {
-                if (++preemptions == MAX_PREEMPTIONS) endUnlessJoined(running, RefreshEnd.Preempted)?.let { return Asked.Stopped(it) }
+                if (++preemptions >= MAX_PREEMPTIONS) endUnlessJoined(running, RefreshEnd.Preempted)?.let { return Asked.Stopped(it) }
                 null
             } catch (_: AccountChangedException) {
                 if (++accountChanges < MAX_ACCOUNT_CHANGES) null else RefreshOutcome.SourceFailed
@@ -331,7 +331,10 @@ class LibraryRefresh(
         /** How many calls of a title may end with its source getting another account, the last of which makes it count as failed. */
         const val MAX_ACCOUNT_CHANGES = 3
 
-        /** How many calls of a title the person's use of the source may interrupt, the last of which stops a scheduled run. Counted apart from [MAX_ACCOUNT_CHANGES]. */
+        /**
+         * How many calls of a title the person's use of the source may interrupt, the last of which stops a scheduled run.
+         * Counted apart from [MAX_ACCOUNT_CHANGES]. A run the person joined meanwhile asks the title once more, in the foreground.
+         */
         const val MAX_PREEMPTIONS = 3
     }
 }
