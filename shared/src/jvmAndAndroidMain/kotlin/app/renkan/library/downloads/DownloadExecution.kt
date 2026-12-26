@@ -1,8 +1,12 @@
 package app.renkan.library.downloads
 
+import app.renkan.library.offline.DownloadQueue
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withTimeoutOrNull
 
 /** The application passes [mayRun] to its one queue and reports activity visibility through [shown]. */
 class DownloadExecution {
@@ -54,6 +58,16 @@ class DownloadExecution {
         if (hold.epoch != epoch) return false
         hold.accepting = false
         return true
+    }
+
+    /** The last stop cancels the queue's attempt asynchronously. Give it time to close its source lease. */
+    suspend fun releaseAfterStop(queue: DownloadQueue?, release: suspend () -> Unit) {
+        if (queue != null && !mayRun.value && queue.state.value.running != null) {
+            withTimeoutOrNull(2_000) {
+                queue.state.combine(mayRun) { state, allowed -> state.running == null || allowed }.first { it }
+            }
+        }
+        release()
     }
 
     @Synchronized

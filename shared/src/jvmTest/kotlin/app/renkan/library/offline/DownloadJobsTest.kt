@@ -1,5 +1,6 @@
 package app.renkan.library.offline
 
+import app.renkan.library.downloads.DesktopNetworkPolicy
 import app.renkan.library.downloads.DownloadExecution
 import app.renkan.library.downloads.DownloadJobs
 import app.renkan.library.downloads.JobNotices
@@ -16,9 +17,80 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
 
 class DownloadJobsTest {
+    @Test
+    fun stoppingTheLastJobWaitsForTheActiveDownloadToCloseBeforeReleasingItsSource() = stoppingDownload { execution, active, close ->
+        val released = scope.async(start = CoroutineStart.UNDISPATCHED) {
+            execution.releaseAfterStop(active) { assertNull(active.state.value.running) }
+        }
+        assertFalse(released.isCompleted)
+        close.complete(Unit)
+        released.await()
+    }
+
+    @Test
+    fun returningToTheForegroundEndsTheWaitForACancelledAttempt() = stoppingDownload { execution, active, _ ->
+        val released = scope.async(start = CoroutineStart.UNDISPATCHED) {
+            execution.releaseAfterStop(active) { assertTrue(active.state.value.running != null) }
+        }
+        assertFalse(released.isCompleted)
+        execution.shown(true)
+        withTimeout(1_000) { released.await() }
+    }
+
+    @Test
+    fun aStuckAttemptCannotPreventSourceCleanup() = stoppingDownload { execution, active, _ ->
+        var released = false
+        withTimeout(10_000) {
+            execution.releaseAfterStop(active) { released = true }
+        }
+        assertTrue(released)
+    }
+
+    private fun stoppingDownload(
+        check: suspend QueueFixture.(DownloadExecution, DownloadQueue, CompletableDeferred<Unit>) -> Unit,
+    ) = queueTest {
+        val (chapter) = chapters(source())
+        enqueue(chapter)
+        val execution = DownloadExecution()
+        val runtime = DownloadRuntime({ db }, { store }, gateway, execution.mayRun, DesktopNetworkPolicy(), scope)
+        val reading = CompletableDeferred<Unit>()
+        val closing = CompletableDeferred<Unit>()
+        val close = CompletableDeferred<Unit>()
+        respond = { _, _ ->
+            reading.complete(Unit)
+            try {
+                awaitCancellation()
+            } finally {
+                withContext(NonCancellable) {
+                    closing.complete(Unit)
+                    close.await()
+                }
+            }
+        }
+        try {
+            val active = checkNotNull(runtime.open()).queue
+            execution.acquire(1)
+            reading.await()
+            execution.release(1)
+            closing.await()
+            check(execution, active, close)
+            assertTrue(request(chapter) != null)
+        } finally {
+            close.complete(Unit)
+            runtime.close()
+        }
+    }
+
     @Test
     fun aRequestAtTheFinalNoticeGetsAnotherDrainBeforeTheJobFinishes() = queueTest {
         val (chapter) = chapters(source())
