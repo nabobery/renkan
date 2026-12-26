@@ -73,7 +73,9 @@ fun main() {
     val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Desktop.run { inputBytes + tileBytes } - OTHER_HEAP_BYTES
     backups = DesktopRestores(library, data.resolve("backups"), available, scope)
     val backupWindow = backups.openWindow(picker.backups)
-    val settings = SettingsController(library::openDatabase, scope, pauseOnly = true)
+    val settings = SettingsController(
+        library::openDatabase, scope, pauseOnly = true, onDownloadSettingsChanged = downloads::settingsChanged,
+    )
     val schedule = DesktopScheduledBackups(library, data, backups, scope, picker.backupFolders)
     val exports = DesktopBackupExports(library, backups, scope, picker.exportFiles)
     application {

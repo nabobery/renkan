@@ -1,9 +1,12 @@
 package app.renkan.library.offline
 
+import app.renkan.library.SettingsController
+import app.renkan.library.SettingsState
 import app.renkan.library.downloads.CurrentNetwork
 import app.renkan.library.downloads.DesktopNetworkPolicy
 import app.renkan.library.downloads.DownloadHold
 import app.renkan.library.downloads.NetworkKind
+import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
@@ -34,6 +37,41 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
 class DownloadRuntimeTest {
+    @Test
+    fun changingDeviceSettingsUpdatesTheRunningQueueWithoutANetworkChange() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val root = Path.of(path).resolveSibling("offline")
+            val network = object : CurrentNetwork { override val kind = MutableStateFlow(NetworkKind.Metered) }
+            val offlineStore = LazyOfflineStore { OfflineStore.open(root, db) }
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val runtime = DownloadRuntime(
+                { db }, offlineStore::get, DesktopDownloadSource, MutableStateFlow(true), network, scope, canRequest = false,
+            )
+            val settings = SettingsController({ db }, scope, onDownloadSettingsChanged = runtime::settingsChanged)
+            try {
+                withTimeout(10.seconds) {
+                    settings.load()
+                    settings.state.first { it is SettingsState.Ready }
+                    val queue = assertNotNull(runtime.open()).queue
+                    queue.state.first { it.hold == DownloadHold.Metered }
+                    settings.set(DeviceSetting.DownloadsPaused, true)
+                    settings.state.first { it is SettingsState.Ready && it.paused && it.saving.isEmpty() }
+                    queue.state.first { it.hold == DownloadHold.Paused }
+                    settings.set(DeviceSetting.DownloadsPaused, false)
+                    queue.state.first { it.hold == DownloadHold.Metered }
+                    settings.set(DeviceSetting.UnmeteredOnly, false)
+                    queue.state.first { it.hold == null }
+                    assertSame(queue, runtime.queue)
+                }
+            } finally {
+                settings.close()
+                runtime.close()
+                offlineStore.close()
+                scope.cancel()
+            }
+        }
+    }
+
     @Test
     fun theNextForegroundAccessRetriesABusyStoreAndKeepsOnlyOneQueue() = libraryTest { path ->
         withLibrary(path) { db ->

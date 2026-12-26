@@ -46,6 +46,11 @@ class DownloadRuntime(
         work.launch { initialize()?.queue?.shown() }
     }
 
+    /** Wait for a queue already starting. A future queue reads the committed settings on its first pick. */
+    suspend fun settingsChanged() {
+        opening.withLock { queue }?.settingsChanged()
+    }
+
     /** Returns null after shutdown or if the store could not be opened. A later access retries a failed open. */
     suspend fun open(): DownloadController? {
         if (!owner.isActive) return null

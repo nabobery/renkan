@@ -108,7 +108,7 @@ class RenkanApplication : Application(), HasSignInPages {
         // Each activity chooses with its own picker, so there is none for the whole app.
         backups = BackupController({ null }, File(data, "backups").toPath(), library.state, available, scope)
         backupWindows = BackupWindows(backups)
-        settings = SettingsController(library::openDatabase, scope)
+        settings = SettingsController(library::openDatabase, scope, onDownloadSettingsChanged = downloads::settingsChanged)
         repositories = RepositoryController(library::openDatabase, scope, allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES)
         extensions = ExtensionController(
             database = library::openDatabase,
