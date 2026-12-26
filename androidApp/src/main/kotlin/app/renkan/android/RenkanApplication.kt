@@ -10,6 +10,7 @@ import app.renkan.backup.BackupWindows
 import app.renkan.catalog.RepositoryController
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
+import app.renkan.library.offline.DownloadRuntime
 import app.renkan.reader.AndroidPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
@@ -24,6 +25,7 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
 
 /**
  * Holds the library for the whole process, so imports and an open chapter continue across activity
@@ -38,6 +40,17 @@ class RenkanApplication : Application(), HasSignInPages {
         private set
     lateinit var library: LibraryController
         private set
+    lateinit var downloads: DownloadRuntime
+        private set
+    val downloadsMayRun = MutableStateFlow(false)
+    private var shownActivities = 0
+
+    fun activityShown(shown: Boolean) {
+        shownActivities += if (shown) 1 else -1
+        downloadsMayRun.value = shownActivities > 0
+        if (shown) downloads.queue?.shown()
+    }
+
     lateinit var backups: BackupController
         private set
     lateinit var backupWindows: BackupWindows
@@ -74,6 +87,7 @@ class RenkanApplication : Application(), HasSignInPages {
             reading = reading,
             remoteChapters = gateway,
             links = gateway,
+            onEditionRemoved = { downloads.queue?.editionRemoved(it) },
             beforeReading = { backups.current()::end },
         )
         // Decoded pages don't count, since Android keeps bitmaps outside the heap.
@@ -96,6 +110,7 @@ class RenkanApplication : Application(), HasSignInPages {
             allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES, siteSignIn = signInPages,
         )
         signInPages.clearLeftOver()
+        downloads = DownloadRuntime(library::openDatabase, File(data, "offline").toPath(), gateway, downloadsMayRun, scope)
     }
 
     private companion object {
