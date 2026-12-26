@@ -1,5 +1,9 @@
 package app.renkan.library.offline
 
+import androidx.sqlite.SQLiteConnection
+import androidx.sqlite.SQLiteDriver
+import androidx.sqlite.SQLiteStatement
+import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import app.renkan.library.ChapterDownload
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
@@ -10,6 +14,7 @@ import app.renkan.library.downloads.Retention
 import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DeviceSetting
+import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.OfflineCopy
 import app.renkan.library.storage.OfflineCopyState
 import app.renkan.library.storage.OfflineCopyStaleException
@@ -20,6 +25,7 @@ import app.renkan.library.storage.ReadingPosition
 import app.renkan.library.storage.ReadingPositionUpdate
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.useThenClose
 import app.renkan.library.storage.withLibrary
 import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
@@ -29,6 +35,8 @@ import app.renkan.reader.ReaderView
 import app.renkan.source.FakeSecrets
 import app.renkan.source.SourcePage
 import app.renkan.source.StreamingFakeSources
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.io.path.exists
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -53,7 +61,7 @@ import kotlinx.coroutines.yield
 class RetentionTest {
     private val delay = Retention.AfterDelay(1.days)
 
-    private fun QueueFixture.retention(open: () -> Set<ChapterId> = { emptySet() }) = RetentionPass(db, store, open) { now }
+    private fun QueueFixture.retention(open: () -> Set<ChapterId> = { emptySet() }) = RetentionPass(db, store, ReaderAdmission(open)) { now }
 
     private suspend fun QueueFixture.download(chapter: ChapterId): OfflineCopy {
         assertEquals(ChapterDownloadResult.Complete, ChapterDownloader(gateway, store, db).download(chapter))
@@ -223,6 +231,81 @@ class RetentionTest {
     }
 
     @Test
+    fun attachingAfterPlanningKeepsTheReaderOffline() = attachWhileReleasing(confirm = false)
+
+    @Test
+    fun attachingAfterPlanningInvalidatesConfirmation() = attachWhileReleasing(confirm = true)
+
+    @Test
+    fun aReleaseAlreadyCommittingDefersAttachment() = attachWhileReleasing(confirm = true, atCommit = true)
+
+    private fun attachWhileReleasing(confirm: Boolean, atCommit: Boolean = false) = libraryTest { path ->
+        val reached = CompletableDeferred<Unit>()
+        val resume = CountDownLatch(1)
+        val driver = object : SQLiteDriver {
+            override fun open(fileName: String): SQLiteConnection {
+                val connection = BundledSQLiteDriver().open(fileName)
+                return object : SQLiteConnection by connection {
+                    private var marking = false
+
+                    override fun prepare(sql: String): SQLiteStatement {
+                        if (sql.startsWith("UPDATE offline_copy SET state = ? WHERE id = ?")) marking = true
+                        if (marking && (!atCommit || sql == "COMMIT") && reached.complete(Unit)) {
+                            check(resume.await(10, TimeUnit.SECONDS))
+                        }
+                        return connection.prepare(sql)
+                    }
+                }
+            }
+        }
+        LibraryDatabase.open(path, driver).useThenClose { db ->
+            queueFixture(db, path) {
+                val chapter = chapters(source()).first()
+                val copy = complete(chapter)
+                retention().run()
+                requested.clear()
+                val startup = CompletableDeferred<Unit>()
+                val library = controller(offlineStore = { startup.complete(Unit); store })
+                try {
+                    library.state.first { it.loaded }
+                    startup.await()
+                    val storage = library.downloadStorage!!
+                    val preview = storage.preview(delay)
+                    assertEquals(listOf(copy.id), preview.copies.map { it.id })
+                    val result = if (confirm) {
+                        scope.async { storage.apply(preview) }
+                    } else {
+                        db.write { it.settings[DeviceSetting.DownloadRetention] = delay }
+                        library.downloadCompleted()
+                        null
+                    }
+                    withTimeout(5.seconds) { reached.await() }
+                    library.openChapter(chapter)
+                    if (atCommit) {
+                        assertNull(library.reader.value)
+                        resume.countDown()
+                        assertTrue(result!!.await())
+                        library.reader.first { it != null }
+                    } else {
+                        val reader = assertNotNull(library.reader.value)
+                        reader.setViewport(400, 600)
+                        resume.countDown()
+                        if (confirm) assertFalse(result!!.await())
+                        assertEquals(if (confirm) Retention.Off else delay, storage.usage().rule)
+                        assertEquals(OfflineCopyState.Complete, db.read { it.offline.copy(copy.id)?.copy?.state })
+                        reader.view.first { it is ReaderView.Showing && it.pages.all { page -> page.tiles.isNotEmpty() } }
+                        assertTrue(requested.isEmpty())
+                        assertEquals(setOf(copy.id), store.leasedCopies())
+                    }
+                } finally {
+                    resume.countDown()
+                    library.close()
+                }
+            }
+        }
+    }
+
+    @Test
     fun openingBetweenPlanningAndMarkingProtectsTheCopy() = queueTest {
         val copy = complete(chapters(source()).first())
         val pass = retention()
@@ -246,7 +329,7 @@ class RetentionTest {
         val plan = pass.preview(delay)
         assertEquals(listOf(first.id, second.id), plan.copies.map { it.id })
         var checks = 0
-        val opening = retention { if (++checks < 3) emptySet() else setOf(second.chapterId) }
+        val opening = retention { if (++checks == 1) emptySet() else setOf(second.chapterId) }
         assertFalse(opening.apply(plan))
         assertEquals(Retention.Off, pass.usage().rule)
         assertEquals(plan.copies, pass.usage().copies)

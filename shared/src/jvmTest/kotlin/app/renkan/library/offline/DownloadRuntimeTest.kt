@@ -121,7 +121,7 @@ class DownloadRuntimeTest {
                 DesktopNetworkPolicy(), scope, canRequest = false,
             )
             val busy = OfflineStore.open(root, db)
-            val retention = DownloadStorageController(offlineStore::get, scope, { db }) { emptySet() }
+            val retention = DownloadStorageController(offlineStore::get, scope, { db }, ReaderAdmission())
             try {
                 assertFailsWith<IllegalStateException> { retention.usage() }
                 busy.close()

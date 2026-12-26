@@ -217,6 +217,8 @@ class OfflineStore private constructor(
         finishRelease(copy, leased)
     }
 
+    internal suspend fun awaitSelection() = selection.withLock { }
+
     internal fun leasedCopies(): Set<OfflineCopyId> = synchronized(state) {
         requireOpen()
         leases.keys.toSet()

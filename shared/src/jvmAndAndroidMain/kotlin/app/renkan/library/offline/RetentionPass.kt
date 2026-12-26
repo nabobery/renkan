@@ -9,7 +9,6 @@ import app.renkan.library.downloads.RetentionPolicy
 import app.renkan.library.downloads.RetentionPreview
 import app.renkan.library.downloads.RetentionTitle
 import app.renkan.library.downloads.StoredDownload
-import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.DownloadRecord
 import app.renkan.library.storage.LibraryDatabase
@@ -22,7 +21,7 @@ import kotlin.time.Instant
 internal class RetentionPass(
     private val db: LibraryDatabase,
     private val store: OfflineStore,
-    private val open: () -> Set<ChapterId> = { emptySet() },
+    private val readers: ReaderAdmission = ReaderAdmission(),
     private val clock: () -> Instant = Clock.System::now,
 ) : DownloadStorage {
     override suspend fun usage() = db.read { reader ->
@@ -60,7 +59,11 @@ internal class RetentionPass(
         var marked = false
         return try {
             store.releaseSelected { leases ->
-                mark(confirmed, leases).also { marked = it.isNotEmpty() }
+                try {
+                    mark(confirmed, leases).also { marked = it.isNotEmpty() }
+                } finally {
+                    readers.finishMarking()
+                }
             }
             true
         } catch (_: PreviewChanged) {
@@ -86,18 +89,18 @@ internal class RetentionPass(
                 writer.offline.observeCompletion(copy.id, now)
             }
         }
-        plan.copies.mapNotNull { copy ->
-            if (copy.chapter in open()) {
-                if (confirmed != null) throw PreviewChanged()
-                return@mapNotNull null
-            }
+        val selected = plan.copies.map { copy ->
             check(writer.offline.markReleasing(copy.id))
             copy.id
         }
+        if (selected.isNotEmpty() && !readers.reserve(store, plan.copies.mapTo(mutableSetOf()) { it.chapter })) {
+            throw PreviewChanged()
+        }
+        selected
     }
 
     private fun List<DownloadRecord>.plan(rule: Retention, leases: Set<OfflineCopyId>, now: Instant): RetentionPreview {
-        val opened = open()
+        val opened = readers.open()
         val titles = groupBy { it.download.edition }.map { (edition, rows) ->
             val chapters = rows.groupBy { it.download.chapter }.map { (id, revisions) ->
                 val chapter = revisions.first()

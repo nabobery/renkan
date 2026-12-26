@@ -4,7 +4,6 @@ import app.renkan.library.downloads.DownloadStorage
 import app.renkan.library.downloads.Retention
 import app.renkan.library.downloads.RetentionPreview
 import app.renkan.library.downloads.StoredDownload
-import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.OfflineCopyId
 import kotlinx.coroutines.CancellationException
@@ -21,8 +20,8 @@ internal class DownloadStorageController(
     private val offlineStore: suspend () -> OfflineStore?,
     scope: CoroutineScope,
     private val database: suspend () -> LibraryDatabase,
+    private val readers: ReaderAdmission,
     private val onReleased: suspend () -> Unit = {},
-    private val open: () -> Set<ChapterId>,
 ) : DownloadStorage {
     private val passes = Channel<Unit>(Channel.CONFLATED).apply { trySend(Unit) }
     private val access = Mutex()
@@ -31,7 +30,7 @@ internal class DownloadStorageController(
         try {
             for (signal in passes) {
                 try {
-                    use { run(onReleased = onReleased) }
+                    if (!use { run(onReleased = onReleased) }) schedule()
                 } catch (cancelled: CancellationException) {
                     throw cancelled
                 } catch (_: Exception) {
@@ -53,7 +52,7 @@ internal class DownloadStorageController(
         check(!closed)
         val db = database()
         val files = checkNotNull(offlineStore()) { "Downloads are unavailable." }
-        RetentionPass(db, files, open).block()
+        RetentionPass(db, files, readers).block()
     }
 
     override suspend fun usage() = use { usage() }
