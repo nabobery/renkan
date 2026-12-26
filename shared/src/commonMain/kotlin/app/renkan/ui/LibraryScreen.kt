@@ -548,7 +548,14 @@ private fun Panes(
                 // One line each, so large text leaves the list room in a short window. The full label is still read out.
                 PrimaryTabRow(selectedTabIndex = tab) {
                     Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Library", maxLines = 1, overflow = TextOverflow.Ellipsis) })
-                    Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Recently read", maxLines = 1, overflow = TextOverflow.Ellipsis) })
+                    Tab(
+                        selected = tab == 1,
+                        onClick = {
+                            chapters?.select(null)
+                            tab = 1
+                        },
+                        text = { Text("Recently read", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    )
                 }
                 if (tab == 0) {
                     Editions(

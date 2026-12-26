@@ -316,6 +316,26 @@ class LibraryScreenTest {
     }
 
     @Test
+    fun switchingToRecentlyReadClearsDownloadSelection() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val title = standard.copy(id = edition, sourceId = source, sourceName = "North",
+            chapters = listOf(standard.chapters.first().copy(id = ids.first(), listedBySource = true)))
+        val library = libraryOf(title)
+        val downloads = DownloadController(db, gateway, queue, scope)
+        runComposeUiTest {
+            setContent { Box(Modifier.size(400.dp, 800.dp)) { RenkanApp(library = library, downloads = downloads) } }
+            onNodeWithText("Ch. 41").performTouchInput { longClick() }
+            onNodeWithText("1 selected").assertExists()
+            onNodeWithText("Recently read").performClick()
+            onNodeWithText("Download selected").assertDoesNotExist()
+            onNode(hasText("Library") and hasClickAction()).performClick()
+            onNodeWithText("Ch. 41").performClick()
+            assertEquals(listOf("open ${ids.first().value}"), library.calls)
+        }
+    }
+
+    @Test
     fun longPressSelectsInsteadOfOpeningAndCancelRestoresReading() = queueTest {
         val source = source()
         val (edition, ids) = edition(source)
