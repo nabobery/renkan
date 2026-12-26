@@ -1,6 +1,8 @@
 package app.renkan.android
 
+import android.app.Activity
 import android.app.Application
+import android.os.Bundle
 import app.renkan.activation.AndroidPackageInspector
 import app.renkan.activation.ExtensionController
 import app.renkan.activation.IsolatedTrial
@@ -10,6 +12,14 @@ import app.renkan.backup.BackupWindows
 import app.renkan.catalog.RepositoryController
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
+import app.renkan.library.downloads.AndroidNetworkPolicy
+import app.renkan.library.downloads.DownloadExecution
+import app.renkan.library.downloads.DownloadJobScheduler
+import app.renkan.library.downloads.DownloadJobs
+import app.renkan.library.downloads.HasDownloadJobs
+import app.renkan.library.offline.ChapterDownloader
+import app.renkan.library.offline.DownloadQueue
+import app.renkan.library.offline.OfflineStore
 import app.renkan.reader.AndroidPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
@@ -24,6 +34,7 @@ import java.io.File
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 
 /**
  * Holds the library for the whole process, so imports and an open chapter continue across activity
@@ -32,7 +43,11 @@ import kotlinx.coroutines.SupervisorJob
  *
  * Android also creates this class in the process that runs extension code. Nothing is opened there.
  */
-class RenkanApplication : Application(), HasSignInPages {
+class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs {
+    val downloadExecution = DownloadExecution()
+    val downloadScheduler by lazy { DownloadJobScheduler(this) }
+    override lateinit var downloadJobs: DownloadJobs
+        private set
 
     lateinit var picker: AndroidChapterPicker
         private set
@@ -96,6 +111,31 @@ class RenkanApplication : Application(), HasSignInPages {
             allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES, siteSignIn = signInPages,
         )
         signInPages.clearLeftOver()
+
+        val network = AndroidNetworkPolicy(this)
+        val queue = scope.async {
+            val db = library.openDatabase()
+            val store = OfflineStore.open(File(data, "offline").toPath(), db)
+            DownloadQueue(db, gateway, ChapterDownloader(gateway, store, db), store, downloadExecution.mayRun, network).also { it.start(scope) }
+        }
+        downloadJobs = DownloadJobs(downloadExecution, queue::await, library::openDatabase, release = {})
+        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
+            private var started = 0
+
+            override fun onActivityStarted(activity: Activity) {
+                if (++started == 1) downloadExecution.shown(true)
+            }
+
+            override fun onActivityStopped(activity: Activity) {
+                if (--started == 0) downloadExecution.shown(false)
+            }
+
+            override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
+            override fun onActivityDestroyed(activity: Activity) = Unit
+            override fun onActivityPaused(activity: Activity) = Unit
+            override fun onActivityResumed(activity: Activity) = Unit
+            override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
+        })
     }
 
     private companion object {
