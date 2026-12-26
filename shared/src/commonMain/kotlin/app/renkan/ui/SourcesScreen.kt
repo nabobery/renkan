@@ -5,7 +5,6 @@
 // app/src/main/java/eu/kanade/presentation/browse/components/BaseSourceItem.kt
 // app/src/main/java/eu/kanade/presentation/browse/components/BrowseSourceList.kt
 // app/src/main/java/eu/kanade/presentation/browse/components/GlobalSearchResultItems.kt
-// app/src/main/java/eu/kanade/presentation/browse/components/GlobalSearchCardRow.kt
 // Also based on Komikku (https://github.com/komikku-app/komikku, commit 1cda457c90aa92fee885c73ecf4037641ca8e107)
 // app/src/main/java/eu/kanade/presentation/browse/SourcesScreen.kt
 // app/src/main/java/eu/kanade/presentation/browse/BrowseSourceScreen.kt
@@ -36,10 +35,8 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
-import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -694,12 +691,15 @@ internal fun SourceSearchScreen(
             } ?: continue
             val group = "${source.connection}:${source.id.value}"
             item(key = "source:$group") { SourceHeading(source.name) }
-            if (results.entries.isNotEmpty()) {
-                item(key = "titles:$group") {
-                    key(found.query) {
-                        FoundTitles(results.entries) { sources.openFound(results.source, it) }
-                    }
-                }
+            itemsIndexed(results.entries, key = { index, title -> "title:$group:$index:${title.key}" }) { _, title ->
+                Text(
+                    title.title.ifBlank { title.key },
+                    Modifier.repositoryContent().clip(MaterialTheme.shapes.medium)
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                        .clickable(role = Role.Button, onClickLabel = "Show chapters") { sources.openFound(results.source, title) }
+                        .heightIn(min = 48.dp).padding(12.dp),
+                    style = MaterialTheme.typography.titleMedium,
+                )
             }
             if (results.status != PageStatus.Complete || results.entries.isEmpty()) {
                 item(key = "end:$group") { FoundEnd(results, source.name, sources) }
@@ -715,22 +715,6 @@ private fun searching(search: () -> Unit): () -> Unit {
     return {
         keyboard?.hide()
         search()
-    }
-}
-
-@Composable
-private fun FoundTitles(titles: List<ListedTitle>, onOpen: (ListedTitle) -> Unit) {
-    LazyRow(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-        items(titles, key = { it.key }) { title ->
-            Text(
-                title.title.ifBlank { title.key },
-                Modifier.widthIn(min = 128.dp, max = 256.dp).clip(MaterialTheme.shapes.medium)
-                    .background(MaterialTheme.colorScheme.surfaceContainerLow)
-                    .clickable(role = Role.Button, onClickLabel = "Show chapters") { onOpen(title) }
-                    .heightIn(min = 48.dp).padding(12.dp),
-                style = MaterialTheme.typography.titleMedium,
-            )
-        }
     }
 }
 

@@ -14,10 +14,12 @@ import androidx.compose.ui.graphics.Paint
 import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
@@ -47,6 +49,7 @@ import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.height
+import androidx.compose.ui.unit.width
 import app.renkan.activation.Sha256
 import app.renkan.catalog.SourceId
 import app.renkan.discovery.PageStatus
@@ -99,6 +102,11 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
+
+@OptIn(ExperimentalTestApi::class)
+internal fun ComposeUiTest.showsCover(color: Color) = onRoot().captureToImage().toPixelMap().let { pixels ->
+    (0 until pixels.width).any { x -> (0 until pixels.height).any { y -> pixels[x, y] == color } }
+}
 
 @OptIn(ExperimentalTestApi::class)
 class SourcesScreenTest {
@@ -199,11 +207,11 @@ class SourcesScreenTest {
         }
 
         override fun searchMore(source: SearchedSource) {
-            calls += "more of ${source.id.value}"
+            calls += "more of ${source.id.value} at ${source.connection}"
         }
 
         override fun retrySearch(source: SearchedSource) {
-            calls += "retry ${source.id.value}"
+            calls += "retry ${source.id.value} at ${source.connection}"
         }
 
         override fun pauseSearch() {
@@ -262,6 +270,7 @@ class SourcesScreenTest {
     private val offer = SourceOffer("app.example", origin, SourceId(1), "Komga", "all")
     private val ready = ConfiguredSource(SourceInstanceId("s"), "Home", "https://library.example", SourceStanding.Ready, 3, "app.example")
     private val seed = ListedTitle("/seed", "Seed")
+    private val polite = SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)
 
     private val work = ready.copy(id = SourceInstanceId("w"), name = "Work")
     private fun ConfiguredSource.searched() = SearchedSource(id, connection)
@@ -689,10 +698,10 @@ class SourcesScreenTest {
         }
         sources.state.update { it.copy(browsing = listing) }
         onNodeWithText("Seed").assertIsDisplayed()
-        assertTrue(shows(Color.Magenta))
+        assertTrue(showsCover(Color.Magenta))
         sources.state.update { it.copy(browsing = listing.copy(source = work.id)) }
         onNodeWithText("Seed").assertIsDisplayed()
-        assertFalse(shows(Color.Magenta))
+        assertFalse(showsCover(Color.Magenta))
         assertEquals(listOf(ready.id, work.id), asked)
     }
 
@@ -718,7 +727,7 @@ class SourcesScreenTest {
         assertTrue(cancelled.isCompleted)
         onNodeWithText("Seed").assertDoesNotExist()
         onNodeWithText("Show more").assertDoesNotExist()
-        onNodeWithText(SourceProblem.Unavailable.explanation()).assertIsDisplayed()
+        onNode(polite and hasText(SourceProblem.Unavailable.explanation())).assertIsDisplayed()
         assertEquals(listOf<Long?>(ready.connection), sources.coversFrom)
         assertEquals(emptyList(), sources.calls)
     }
@@ -743,24 +752,20 @@ class SourcesScreenTest {
         assertEquals(listOf("more"), sources.calls)
     }
 
-    private fun ComposeUiTest.shows(color: Color) = onRoot().captureToImage().toPixelMap().let { pixels ->
-        (0 until pixels.width).any { x -> (0 until pixels.height).any { y -> pixels[x, y] == color } }
-    }
-
     @Test
     fun titleShowsItsCoverAndDetails() = test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, titles = listOf(seed.copy(cover = "/cover")), connection = ready.connection))) { sources ->
         sources.coverColors += mapOf("/cover" to Color.Magenta, "/large" to Color.Cyan)
         waitForIdle()
         assertEquals(listOf("/cover"), sources.covers)
-        assertTrue(shows(Color.Magenta))
+        assertTrue(showsCover(Color.Magenta))
         onNodeWithText("Seed").performClick()
         val details = TitleDetails(author = "Ann", artist = "Ben", description = "Long. ".repeat(100), genres = listOf("Drama", "Space"), status = TitleStatus.OnHiatus, cover = "/large")
         sources.state.update { it.copy(browsing = it.browsing!!.copy(opened = OpenedTitle(seed, emptyList(), details))) }
         for (text in listOf("Author: Ann", "Artist: Ben", "On hiatus", "Drama, Space", "Show the whole description")) onNodeWithText(text).assertIsDisplayed()
         onAllNodesWithText("Open its page on your server").assertCountEquals(0)
         assertEquals("/large", sources.covers.last())
-        assertTrue(shows(Color.Cyan))
-        assertFalse(shows(Color.Magenta))
+        assertTrue(showsCover(Color.Cyan))
+        assertFalse(showsCover(Color.Magenta))
         assertEquals(setOf<Long?>(ready.connection), sources.coversFrom.toSet())
     }
 
@@ -808,23 +813,56 @@ class SourcesScreenTest {
     }
 
     @Test
-    fun theKeyboardCanReachAnotherPageInOneRowWithoutMovingTheNextSource() = test(
-        SourcesState(loaded = true, sources = listOf(ready, work)),
+    fun repeatedTitlesHaveSeparateVerticalRowsUnderOneHeading() = test(
+        SourcesState(loaded = true, sources = listOf(ready)),
     ) { sources ->
-        val titles = (1..8).map { ListedTitle("/$it", "Title $it", "/cover/$it") }
-        val first = SourceResults(ready.searched(), PageStatus.More, titles.take(4), pages = 1)
-        val other = SourceResults(work.searched(), PageStatus.Complete, listOf(seed))
-        sources.found.value = SearchState("title", listOf(first, other))
+        val results = SourceResults(ready.searched(), PageStatus.More, listOf(seed, seed))
+        sources.found.value = SearchState("seed", listOf(results))
         onNodeWithText("Search all sources").performClick()
-        onNodeWithText("Show more from Home").performClick()
-        sources.found.value = SearchState("title", listOf(first.copy(status = PageStatus.Complete, entries = titles, pages = 2), other))
-        onNodeWithText("Title 1").requestFocus()
-        for (index in 2..8) {
-            onRoot().performKeyInput { pressKey(Key.Tab) }
-            onNodeWithText("Title $index").assertIsFocused()
+        val heading = onNode(isHeading() and hasText("Home")).getUnclippedBoundsInRoot()
+        val rows = onAllNodes(hasClickAction() and hasText("Seed")).assertCountEquals(2)
+        val first = rows[0].getUnclippedBoundsInRoot()
+        val second = rows[1].getUnclippedBoundsInRoot()
+        assertTrue(first.top >= heading.bottom && second.top >= first.bottom)
+        assertEquals(onNode(hasSetTextAction()).getUnclippedBoundsInRoot().width, first.width)
+        assertTrue(onNodeWithText("Show more from Home").getUnclippedBoundsInRoot().top >= second.bottom)
+    }
+
+    @Test
+    fun theKeyboardReachesMoreRetryAndTheNextPageWithLargeText() = runComposeUiTest {
+        val titles = (1..8).map { ListedTitle("/$it", "The journey across the mountains and the sea, volume $it", "/cover/$it") }
+        val state = SourcesState(loaded = true, sources = listOf(ready, work))
+        val sources = FakeSources(state)
+        val first = SourceResults(ready.searched(), PageStatus.More, titles.take(4), pages = 1)
+        val failed = SourceResults<SearchedSource, ListedTitle>(work.searched(), PageStatus.Failed(SourceFailure(SourceProblem.TimedOut)))
+        var found by mutableStateOf(SearchState("journey", listOf(first, failed)))
+        setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                RenkanTheme(darkTheme = false) {
+                    Box(Modifier.size(360.dp, 640.dp)) {
+                        SourceSearchScreen(found, state, sources, onBack = {}, prefilled = null, onPrefilledTaken = {})
+                    }
+                }
+            }
         }
-        onNodeWithText("Title 8").assertIsDisplayed()
-        onNodeWithText("Seed").assertIsDisplayed()
+        fun tabTo(text: String) {
+            onRoot().performKeyInput { pressKey(Key.Tab) }
+            onNodeWithText(text).assertIsFocused().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        }
+        onNodeWithText("Search").requestFocus()
+        first.entries.forEach { tabTo(it.title) }
+        tabTo("Show more from Home")
+        onRoot().performKeyInput { pressKey(Key.Enter) }
+        assertEquals("more of s at 3", sources.calls.last())
+        tabTo("Ask Work again")
+        onRoot().performKeyInput { pressKey(Key.Enter) }
+        assertEquals("retry w at 3", sources.calls.last())
+
+        val next = first.copy(status = PageStatus.Complete, entries = titles, pages = 2)
+        found = SearchState("journey", listOf(next, failed))
+        onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Search"))
+        onNodeWithText("Search").requestFocus()
+        titles.forEach { tabTo(it.title) }
         assertEquals(emptyList(), sources.covers)
         onRoot().performKeyInput { pressKey(Key.Enter) }
         assertEquals("open /8 of s at 3", sources.calls.last())
@@ -849,11 +887,12 @@ class SourcesScreenTest {
         onNodeWithText("Two").assertIsDisplayed()
         assertEquals(emptyList(), sources.covers)
         sources.state.update { it.copy(sources = listOf(ready.copy(connection = 4), work)) }
+        onNodeWithText("Home").assertDoesNotExist()
         onNodeWithText("Seed").assertDoesNotExist()
         onNodeWithText("Two").assertDoesNotExist()
         onNodeWithText("Show more from Home").assertDoesNotExist()
         onNodeWithText("Work").assertIsDisplayed()
-        assertEquals("more of s", sources.calls.last())
+        assertEquals("more of s at 3", sources.calls.last())
     }
 
     @Test
@@ -879,7 +918,7 @@ class SourcesScreenTest {
             }
         }
         fun reach(text: String) {
-            onAllNodes(hasScrollToNodeAction())[0].performScrollToNode(hasText(text))
+            onNode(hasScrollToNodeAction()).performScrollToNode(hasText(text))
             onNodeWithText(text).assertIsDisplayed().assertHeightIsAtLeast(48.dp)
         }
         reach(title.title)
@@ -891,7 +930,7 @@ class SourcesScreenTest {
         reach(title.title)
         reach("Ask ${long.name} again")
         onNodeWithText("Ask ${long.name} again").performClick()
-        assertEquals("retry s", sources.calls.last())
+        assertEquals("retry s at 3", sources.calls.last())
     }
 
     @Test
@@ -917,10 +956,10 @@ class SourcesScreenTest {
 
         sources.found.value = SearchState("seed", listOf(SourceResults(ready.searched(), PageStatus.Complete), SourceResults(work.searched(), PageStatus.Unsupported)))
         onNodeWithText("Nothing found.").assertIsDisplayed()
-        onNodeWithText("This source can't be searched.").assertIsDisplayed()
+        onNode(polite and hasText("This source can't be searched.")).assertIsDisplayed()
         onNodeWithContentDescription("Back to sources").performClick()
         browseHome().assertIsDisplayed()
-        assertEquals(listOf("resume", "resume", "search seed", "retry w", "more of s", "open /seed of s at 3", "open null", "resume", "pause"), sources.calls)
+        assertEquals(listOf("resume", "resume", "search seed", "retry w at 3", "more of s at 3", "open /seed of s at 3", "open null", "resume", "pause"), sources.calls)
     }
 
     @Test
@@ -935,9 +974,9 @@ class SourcesScreenTest {
     fun linkNoSourceKnowsSaysWhichOnesOpen() = test(SourcesState(loaded = true, sources = listOf(ready))) { sources ->
         onNodeWithText("Search all sources").performClick()
         sources.found.value = SearchState("https://elsewhere.example/series/1")
-        onNodeWithText("to a series on a server you set up", substring = true).assertIsDisplayed()
+        onNode(polite and hasText("to a series on a server you set up", substring = true)).assertIsDisplayed()
         sources.found.value = SearchState("seed")
-        onNodeWithText("No source can be searched now", substring = true).assertIsDisplayed()
+        onNode(polite and hasText("No source can be searched now", substring = true)).assertIsDisplayed()
     }
 
     @Test

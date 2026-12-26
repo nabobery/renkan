@@ -9,10 +9,14 @@ import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
@@ -53,6 +57,7 @@ import app.renkan.source.explanation
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.update
 
@@ -252,9 +257,13 @@ class WebsiteSourcesTest {
         val listing = Browsing(source.id, titles = listOf(seed.copy(cover = "/cover")), problem = SourceProblem.OriginNotApproved, connection = source.connection)
         test(
             with(WebsiteAccess(listOf(home), asked = listOf(mirror, images)), listing),
-            prepare = { coverAvailable = { _, _ -> cover.await() } },
+            prepare = {
+                coverColors["/cover"] = Color.Magenta
+                coverAvailable = { _, _ -> cover.await() }
+            },
         ) { sources ->
-            waitForIdle()
+            val polite = SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)
+            onNode(polite and hasText("It asked for 2 sites you haven't allowed.")).assertIsDisplayed()
             assertEquals(listOf("/cover"), sources.covers)
             button("Sites…").performClick()
             button("Allow https://mirror.example").performClick()
@@ -263,8 +272,10 @@ class WebsiteSourcesTest {
             button("Done").performClick()
             sources.state.value = with(WebsiteAccess(listOf(home, mirror, images)), listing)
             button("Sites…").assertDoesNotExist()
+            assertFalse(showsCover(Color.Magenta))
             cover.complete(true)
             waitForIdle()
+            assertTrue(showsCover(Color.Magenta))
             assertEquals(listOf("/cover"), sources.covers)
             assertEquals(listOf("allow s https://mirror.example", "allow s https://images.example"), sources.calls)
             button("Try again").performClick()

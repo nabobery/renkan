@@ -68,7 +68,6 @@ Renkan adapted the browsing and search results in SourcesScreen.kt from these fi
   app/src/main/java/eu/kanade/presentation/browse/GlobalSearchScreen.kt
   app/src/main/java/eu/kanade/presentation/browse/components/BrowseSourceList.kt
   app/src/main/java/eu/kanade/presentation/browse/components/GlobalSearchResultItems.kt
-  app/src/main/java/eu/kanade/presentation/browse/components/GlobalSearchCardRow.kt
 - Komikku (https://github.com/komikku-app/komikku), commit 1cda457c90aa92fee885c73ecf4037641ca8e107
   app/src/main/java/eu/kanade/presentation/browse/BrowseSourceScreen.kt
   app/src/main/java/eu/kanade/presentation/browse/GlobalSearchScreen.kt
