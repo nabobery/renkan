@@ -34,9 +34,10 @@ class DownloadJobService : JobService() {
     override fun onStartJob(params: JobParameters): Boolean {
         manager.createNotificationChannel(NotificationChannel(CHANNEL, "Downloads", NotificationManager.IMPORTANCE_LOW))
         show(params, notices.start(params.jobId, params))
+        val unmeteredOnly = params.extras.getBoolean(DownloadJobScheduler.UNMETERED, true)
         starts.start(params.jobId, {
             try {
-                jobs.run(params.jobId) { notice ->
+                jobs.run(params.jobId, unmeteredOnly) { notice ->
                     val update = notices.update(notice) ?: return@run
                     if (Build.VERSION.SDK_INT >= 34) notices.jobs.forEach { show(it, update) } else show(params, update)
                 }
@@ -50,7 +51,7 @@ class DownloadJobService : JobService() {
             } catch (_: Exception) {
                 Log.w("RenkanDownloads", "Could not release the download source")
             }
-        }, unmeteredOnly = params.extras.getBoolean(DownloadJobScheduler.UNMETERED, true)) { retry ->
+        }, unmeteredOnly = unmeteredOnly) { retry ->
             clear(params)
             jobFinished(params, retry)
         }

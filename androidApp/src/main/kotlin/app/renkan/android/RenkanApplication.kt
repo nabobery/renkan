@@ -155,6 +155,7 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
             queue = { checkNotNull(downloads.open()).queue },
             database = library::openDatabase,
             release = { execution.releaseAfterStop(downloads.queue) { sessions.endIdle() } },
+            onUnmeteredRequired = downloads::scheduleBackground,
         )
         val battery = AndroidBattery(this)
         refresh = LibraryRefresh(library::openDatabase, gateway, network.kind, battery.low, scope, onDownloadsQueued = downloads.ruleDownloadsQueued)

@@ -11,6 +11,14 @@ import kotlinx.coroutines.runBlocking
 
 class DownloadJobPolicyTest {
     @Test
+    fun onlyTheDeviceMeteredHoldRetiresAJobThatAllowsMobileData() {
+        val queued = DownloadCounts(queued = 1)
+        assertFalse(retryDownloads(queued, DownloadHold.Metered, retryDue = false, unmeteredOnly = false))
+        assertTrue(retryDownloads(queued, DownloadHold.Metered, retryDue = false, unmeteredOnly = true))
+        assertTrue(retryDownloads(queued, DownloadHold.MeteredForTitle, retryDue = false, unmeteredOnly = false))
+    }
+
+    @Test
     fun changingTheNetworkRuleReplacesPendingBackgroundWorkInBothDirections() {
         for (sdk in listOf(26, 31, 34)) {
             val execution = DownloadExecution()
