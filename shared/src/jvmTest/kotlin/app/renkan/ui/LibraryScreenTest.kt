@@ -34,6 +34,8 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isHeading
+import androidx.compose.ui.test.longClick
+import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -46,6 +48,7 @@ import app.renkan.library.ChapterDownload
 import app.renkan.library.LibraryActivity
 import app.renkan.library.LibraryCategory
 import app.renkan.library.LibraryChapter
+import app.renkan.library.LibraryController
 import app.renkan.library.LibraryEdition
 import app.renkan.library.LibraryHistoryEntry
 import app.renkan.library.LibraryPublications
@@ -53,6 +56,15 @@ import app.renkan.library.LibraryQuestion
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.OutsideTitleDetails
+import app.renkan.library.access.ChapterPicker
+import app.renkan.library.access.NoGrants
+import app.renkan.library.access.PathDocuments
+import app.renkan.library.offline.DownloadController
+import app.renkan.library.offline.queueFixture
+import app.renkan.library.storage.libraryTest
+import app.renkan.library.offline.queueTest
+import app.renkan.library.storage.DownloadOrigin
+import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.CategoryImpact
 import app.renkan.library.storage.ImportedOrigin
 import app.renkan.library.storage.ListingPage
@@ -73,7 +85,11 @@ import app.renkan.reader.ReaderAction
 import app.renkan.reader.ReaderProblem
 import app.renkan.reader.ReaderView
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.Test
@@ -249,6 +265,164 @@ class LibraryScreenTest {
             LibraryChapter(ChapterId("c4"), "Ch. 44", pageCount = 1, failedPages = 0, ChapterAvailability.Changed, revision = r1),
         ),
     )
+
+    @Test
+    fun selectionAddsASeparatorOnlyForANamedTranslation() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val chapter = standard.chapters.first().copy(title = "Part 1", listedBySource = true)
+        val title = standard.copy(
+            id = edition, sourceId = source, sourceName = "North",
+            chapters = listOf(chapter.copy(id = ids[0], translation = " "), chapter.copy(id = ids[1], translation = "East")),
+        )
+        val library = libraryOf(title)
+        val downloads = DownloadController(db, gateway, queue, scope)
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, downloads = downloads) }
+            onNodeWithContentDescription("Download chapters of Standard").performClick()
+            onNodeWithText("Select chapters").performClick()
+            onNodeWithText("Part 1").assertExists()
+            onNodeWithText("Part 1 · East").assertExists()
+        }
+    }
+
+    @Test
+    fun aTitleOffersNextUnreadAndSelectionDownloadsOnlyTheChosenChaptersInListOrder() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val title = standard.copy(id = edition, sourceId = source, sourceName = "North",
+            chapters = ids.mapIndexed { index, id -> standard.chapters.first().copy(id = id, title = "Part $index", listedBySource = index != 3) })
+        val library = libraryOf(title)
+        val downloads = DownloadController(db, gateway, queue, scope)
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, downloads = downloads) }
+            onNodeWithContentDescription("Download chapters of Standard").performClick()
+            onNodeWithText("Next 1 unread chapter").assertExists()
+            onNodeWithText("Next 5 unread chapters").assertExists()
+            onNodeWithText("Next 10 unread chapters").assertExists()
+            onNodeWithText("Select chapters").performClick()
+            onNodeWithText("Download selected").assertIsNotEnabled()
+            onNodeWithText("Part 3").assertExists()
+            onNode(hasText("Part 3") and hasClickAction()).assertDoesNotExist()
+            onNodeWithText("Part 2").performClick()
+            onNodeWithText("Part 1").performClick()
+            onNodeWithText("Part 0").performClick()
+            onNodeWithText("Part 1").performClick()
+            onNodeWithText("2 selected").assertExists()
+            onNodeWithText("Download selected").performClick()
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("Download").fetchSemanticsNodes().isNotEmpty() }
+            onNodeWithText("Download").performClick()
+            onNodeWithContentDescription("Download queue").performClick()
+            onNodeWithText("Download queue").assertExists()
+            waitUntil(timeoutMillis = 5_000) { downloads.state.value.rows.size == 2 }
+            onAllNodesWithTag(DOWNLOAD_ROW_TAG).assertCountEquals(2)
+            onNodeWithText("Pause all").performClick()
+            waitUntil(timeoutMillis = 5_000) { downloads.state.value.rows.all { it.status is DownloadStatus.Paused } }
+            onNodeWithContentDescription("Back").performClick()
+            onNodeWithText("Standard").assertExists()
+            onNodeWithText("Download selected").assertDoesNotExist()
+        }
+        assertEquals(emptyList(), library.calls)
+        val requests = db.read { it.downloads.requests() }
+        assertEquals(listOf(ids[0], ids[2]), requests.map { it.chapterId })
+        assertTrue(requests.all { it.origin == DownloadOrigin.Person && it.status is DownloadStatus.Paused })
+    }
+
+    @Test
+    fun returningFromTheQueueShowsTheChapterThatFinishedDownloading() = libraryTest { path ->
+        val owner = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val picker = object : ChapterPicker {
+            override suspend fun pickArchive() = null
+            override suspend fun pickFolder() = null
+        }
+        val library = LibraryController(path, PathDocuments(), picker, NoGrants, owner)
+        try {
+            queueFixture(library.openDatabase(), path) {
+                val chapter = chapters(source()).first()
+                enqueue(chapter)
+                library.showStored(null)
+                val downloads = DownloadController(db, gateway, queue, scope)
+                runComposeUiTest {
+                    setContent { RenkanApp(library = library, downloads = downloads) }
+                    onNodeWithText("3 pages · Downloaded").assertDoesNotExist()
+                    onNodeWithContentDescription("Download queue").performClick()
+                    waitUntil(timeoutMillis = 5_000) { downloads.state.value.rows.size == 1 }
+                    start()
+                    waitUntil(timeoutMillis = 5_000) { downloads.state.value.rows.isEmpty() }
+                    onNodeWithContentDescription("Back").performClick()
+                    waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("3 pages · Downloaded").fetchSemanticsNodes().isNotEmpty() }
+                    onNodeWithText("3 pages · Downloaded").assertIsDisplayed()
+                }
+                assertEquals(listOf(0, 1, 2), kept(chapter))
+            }
+        } finally {
+            library.close()
+            owner.cancel()
+        }
+    }
+
+    @Test
+    fun nextUnreadConfirmsTheSourceAndUsesTheCurrentListing() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val title = standard.copy(id = edition, sourceId = source, sourceName = "Komga",
+            chapters = listOf(standard.chapters.first().copy(id = ids.last(), listedBySource = true)))
+        val library = libraryOf(title)
+        val downloads = DownloadController(db, gateway, queue, scope)
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, downloads = downloads) }
+            onNodeWithContentDescription("Download chapters of Standard").performClick()
+            onNodeWithText("Next 1 unread chapter").performClick()
+            waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("Download").fetchSemanticsNodes().isNotEmpty() }
+            onNodeWithText("Komga · Signed in").assertExists()
+            onNodeWithText("Download").performClick()
+            onNodeWithContentDescription("Download queue").performClick()
+            waitUntil(timeoutMillis = 5_000) { downloads.state.value.rows.size == 1 }
+            onNodeWithContentDescription("More actions for Seed, 1 from Komga").assertExists()
+        }
+        assertEquals(ids.first(), db.read { it.downloads.requests().single().chapterId })
+    }
+
+    @Test
+    fun switchingToRecentlyReadClearsDownloadSelection() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val title = standard.copy(id = edition, sourceId = source, sourceName = "North",
+            chapters = listOf(standard.chapters.first().copy(id = ids.first(), listedBySource = true)))
+        val library = libraryOf(title, readsSources = true)
+        val downloads = DownloadController(db, gateway, queue, scope)
+        runComposeUiTest {
+            setContent { Box(Modifier.size(400.dp, 800.dp)) { RenkanApp(library = library, downloads = downloads) } }
+            onNodeWithText("Ch. 41").performTouchInput { longClick() }
+            onNodeWithText("1 selected").assertExists()
+            onNodeWithText("Recently read").performClick()
+            onNodeWithText("Download selected").assertDoesNotExist()
+            onNode(hasText("Library") and hasClickAction()).performClick()
+            onNodeWithText("Ch. 41").performClick()
+            assertEquals(listOf("open ${ids.first().value}"), library.calls)
+        }
+    }
+
+    @Test
+    fun longPressSelectsInsteadOfOpeningAndCancelRestoresReading() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val title = standard.copy(id = edition, sourceId = source, sourceName = "North",
+            chapters = listOf(standard.chapters.first().copy(id = ids.first(), listedBySource = true)))
+        val library = libraryOf(title, collector.copy(categories = emptySet()), readsSources = true)
+        val downloads = DownloadController(db, gateway, queue, scope)
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, downloads = downloads) }
+            onNodeWithContentDescription("Download chapters of Collector").assertDoesNotExist()
+            onNodeWithText("Ch. 41").performTouchInput { longClick() }
+            onNodeWithText("1 selected").assertExists()
+            onNodeWithText("Cancel").performClick()
+            assertTrue(library.calls.isEmpty())
+            onNodeWithText("Ch. 41").performClick()
+            assertEquals(listOf("open ${ids.first().value}"), library.calls)
+        }
+        assertTrue(db.read { it.downloads.requests().isEmpty() })
+    }
 
     private val reading = LibraryCategory(CategoryId("reading"), "Fixture Reading", hidden = false)
     private val hiddenCategory = LibraryCategory(CategoryId("hidden"), "Fixture Hidden", hidden = true)
@@ -436,8 +610,13 @@ class LibraryScreenTest {
     )
 
     /** The library as [LibraryScreen] shows it when the person can ask a source. */
-    private fun libraryOf(vararg editions: LibraryEdition) =
-        FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true, editions = editions.toList(), categories = listOf(reading), listingVersion = 1))
+    private fun libraryOf(vararg editions: LibraryEdition, readsSources: Boolean = false) =
+        FakeLibrary(
+            LibraryState(
+                loaded = true, categoriesCurrent = true, editions = editions.toList(), categories = listOf(reading),
+                listingVersion = 1, readsSources = readsSources,
+            ),
+        )
 
     @Test
     fun aLinkIsNotOfferedFromATitleWhoseCollectionsSourceCannotBeAsked() {

@@ -28,6 +28,7 @@ import app.renkan.library.LibraryPublications
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
+import app.renkan.library.downloads.Downloads
 import app.renkan.library.storage.RepositoryId
 import app.renkan.source.LinkSourceSelection
 import app.renkan.source.PendingSourceLink
@@ -64,11 +65,13 @@ fun RenkanApp(
     backups: BackupPreviews? = null,
     schedule: ScheduledBackups? = null,
     exports: BackupExports? = null,
+    downloads: Downloads? = null,
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
 ) {
     RenkanTheme(darkTheme = darkTheme) {
         val reader = key(library) { library?.reader?.collectAsState()?.value }
         val saved = rememberSaveableStateHolder()
+        var showingDownloads by rememberSaveable { mutableStateOf(false) }
         var showingRepositories by rememberSaveable { mutableStateOf(false) }
         var showingSources by rememberSaveable { mutableStateOf(false) }
         var showingSchedule by rememberSaveable { mutableStateOf(false) }
@@ -137,6 +140,7 @@ fun RenkanApp(
             sources.browse(null)
             sources.search("")
             sources.resumeSearch()
+            showingDownloads = false
             showingRepositories = false
             showingSchedule = false
             showingExport = false
@@ -194,6 +198,13 @@ fun RenkanApp(
         } else if (schedule != null && showingSchedule) {
             backHandler(true) { showingSchedule = false }
             ScheduledBackupsScreen(schedule, onBack = { showingSchedule = false }, onExport = exports?.let { { showingExport = true } })
+        } else if (downloads != null && showingDownloads) {
+            val leaveDownloads: () -> Unit = {
+                showingDownloads = false
+                library?.retryListing()
+            }
+            backHandler(true, leaveDownloads)
+            key(downloads) { DownloadQueueScreen(downloads, onBack = leaveDownloads) }
         } else if (repositories != null && showingRepositories) {
             saved.SaveableStateProvider("repositories") { Repositories(repositories, extensions, onBack = { showingRepositories = false }, backHandler) }
         } else if (sources != null && showingSources) {
@@ -214,6 +225,9 @@ fun RenkanApp(
                     key(library, display?.visibility) {
                         LibraryScreen(
                             library,
+                            downloads = downloads,
+                            onDownloads = { showingDownloads = true },
+                            backHandler = backHandler,
                             onRepositories = if (repositories == null) null else ({ showingRepositories = true }),
                             onSources = if (sources == null) null else ({ showingSources = true }),
                             onLinkToSource = if (sources == null) null else ({ editionId, hiddenCategory ->

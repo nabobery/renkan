@@ -11,7 +11,8 @@ import app.renkan.catalog.RepositoryController
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.downloads.AndroidNetworkPolicy
-import app.renkan.library.offline.Downloads
+import app.renkan.library.offline.DownloadRuntime
+import app.renkan.library.offline.LazyOfflineStore
 import app.renkan.library.offline.OfflineChapters
 import app.renkan.library.offline.OfflineStore
 import app.renkan.library.refresh.AndroidBattery
@@ -33,12 +34,12 @@ import app.renkan.source.SourceController
 import app.renkan.source.SourceGateway
 import app.renkan.source.isolatedSessions
 import java.io.File
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
 
 /**
@@ -54,6 +55,13 @@ class RenkanApplication : Application(), HasSignInPages, HasRefreshJobs {
         private set
     lateinit var library: LibraryController
         private set
+    lateinit var downloads: DownloadRuntime
+        private set
+    private val visibility = DownloadVisibility()
+    val downloadsMayRun: StateFlow<Boolean> = visibility.mayRun
+
+    fun activityShown(shown: Boolean) = visibility.shown(shown)
+
     lateinit var backups: BackupController
         private set
     lateinit var backupWindows: BackupWindows
@@ -86,18 +94,13 @@ class RenkanApplication : Application(), HasSignInPages, HasRefreshJobs {
             ReaderResources(ReaderLimits.Android, ArchiveStaging(File(data, "pages").toPath(), MAX_STAGED_BYTES)),
             AndroidPageImaging(),
         )
-        // Opened once, when a chapter is first read from it, after its files were compared with the library's rows.
-        val offlineStore = scope.async(start = CoroutineStart.LAZY) { OfflineStore.open(File(data, "offline").toPath(), library.openDatabase()) }
-        val store: suspend () -> OfflineStore? = {
-            try {
-                offlineStore.await()
-            } catch (failure: CancellationException) {
-                throw failure
-            } catch (_: Exception) {
-                // Another process owns the downloads, or they can't be read: chapters open from their sources.
-                null
-            }
-        }
+        val offlineStore = LazyOfflineStore { OfflineStore.open(File(data, "offline").toPath(), library.openDatabase()) }
+        val store = offlineStore::get
+        val network = AndroidNetworkPolicy(this)
+        downloads = DownloadRuntime(
+            { library.openDatabase() }, store, gateway, downloadsMayRun, network, scope,
+            remote = gateway,
+        )
         library = LibraryController(
             databasePath = File(data, "library.db").path,
             documents = documents,
@@ -107,9 +110,10 @@ class RenkanApplication : Application(), HasSignInPages, HasRefreshJobs {
             reading = reading,
             remoteChapters = gateway,
             links = gateway,
+            onEditionRemoved = { downloads.queue?.editionRemoved(it) },
             beforeReading = { backups.current()::end },
             offline = OfflineChapters(store),
-            downloads = Downloads({ library.openDatabase() }, store, gateway),
+            downloads = downloads.readerRequests,
         )
         // Decoded pages don't count, since Android keeps bitmaps outside the heap.
         val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Android.inputBytes - OTHER_HEAP_BYTES
@@ -131,7 +135,7 @@ class RenkanApplication : Application(), HasSignInPages, HasRefreshJobs {
             allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES, siteSignIn = signInPages,
         )
         signInPages.clearLeftOver()
-        val network = AndroidNetworkPolicy(this)
+        visibility.onShown = downloads::shown
         val battery = AndroidBattery(this)
         refresh = LibraryRefresh(library::openDatabase, gateway, network.kind, battery.low, scope)
         val job = RefreshJob(library::openDatabase, refresh.asRunner(), AndroidRefreshNotices(this, R.drawable.ic_launcher_monochrome), network.kind, battery.low)
@@ -146,5 +150,18 @@ class RenkanApplication : Application(), HasSignInPages, HasRefreshJobs {
 
         /** What the app takes beside an open chapter and a backup. */
         const val OTHER_HEAP_BYTES = 32L * 1024 * 1024
+    }
+}
+
+internal class DownloadVisibility {
+    private var shownActivities = 0
+    private val mutableMayRun = MutableStateFlow(false)
+    val mayRun = mutableMayRun.asStateFlow()
+    var onShown: () -> Unit = {}
+
+    fun shown(shown: Boolean) {
+        shownActivities = if (shown) shownActivities + 1 else (shownActivities - 1).coerceAtLeast(0)
+        mutableMayRun.value = shownActivities > 0
+        if (shown && shownActivities == 1) onShown()
     }
 }

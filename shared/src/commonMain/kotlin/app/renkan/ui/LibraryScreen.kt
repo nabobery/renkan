@@ -2,6 +2,7 @@ package app.renkan.ui
 
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -104,6 +105,7 @@ import app.renkan.library.LibraryQuestion
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.editionsFor
+import app.renkan.library.downloads.Downloads
 import app.renkan.library.historyFor
 import app.renkan.library.isHidden
 import app.renkan.library.storage.CategoryId
@@ -174,6 +176,9 @@ fun LibraryScreen(
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)? = null,
     onScheduledBackups: (() -> Unit)? = null,
     backupNotice: BackupNotice? = null,
+    downloads: Downloads? = null,
+    onDownloads: () -> Unit = {},
+    backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
 ) {
     val display = LocalRestoreDisplay.current
     val visibility = display?.visibility
@@ -192,12 +197,24 @@ fun LibraryScreen(
     var showHidden by reveal
     val shownFilter = state.shownFilter(filter, showHidden)
     if (state.categoriesCurrent && shownFilter != filter) SideEffect { filter = shownFilter }
+    val chapters = remember(downloads, state.listingVersion, shownFilter, showHidden, state.writable, stale) {
+        downloads?.takeIf { it.canRequest && state.writable && !stale }?.let(::ChapterDownloads)
+    }
+    if (chapters != null) {
+        backHandler(chapters.selecting != null) { chapters.select(null) }
+        DownloadConfirmation(chapters)
+    }
     Scaffold(
         modifier = modifier,
         topBar = {
             Column {
                 TopAppBar(
                     title = { Text("Library") },
+                    navigationIcon = {
+                        if (downloads != null) IconButton(onClick = onDownloads) {
+                            Icon(DownloadArrow, contentDescription = "Download queue")
+                        }
+                    },
                     actions = {
                         if (library != null && state.loaded && state.writable && !failedListing) {
                             if (state.editions.isNotEmpty() || state.categories.isNotEmpty()) {
@@ -212,6 +229,8 @@ fun LibraryScreen(
                         if (onRepositories != null) IconButton(onClick = onRepositories) { Icon(RepositoriesIcon, contentDescription = "Extension repositories") }
                     },
                 )
+                if (chapters?.selecting != null) SelectionBar(chapters)
+                downloads?.message?.collectAsState()?.value?.let { DownloadMessage(it, downloads::dismissMessage) }
                 if (backupNotice != null && onScheduledBackups != null) BackupNoticeBar(backupNotice, onScheduledBackups)
             }
         },
@@ -264,6 +283,7 @@ fun LibraryScreen(
                 sources = sources,
                 onCheckBackup = onCheckBackup,
                 onLinkToSource = onLinkToSource,
+                chapters = chapters,
                 modifier = contentModifier,
             )
         }
@@ -461,6 +481,7 @@ private fun LibraryContent(
     sources: Map<SourceInstanceId, SourceStanding>,
     onCheckBackup: (() -> Unit)?,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
+    chapters: ChapterDownloads?,
     modifier: Modifier = Modifier,
 ) {
     val history = state.historyFor(includeHidden = showHidden)
@@ -487,7 +508,7 @@ private fun LibraryContent(
             )
             Panes(
                 state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
-                revealed, agreement, onLinkToSource, Modifier.weight(1f),
+                revealed, agreement, onLinkToSource, chapters, Modifier.weight(1f),
             )
         }
     }
@@ -510,6 +531,7 @@ private fun Panes(
     revealed: CategoryId?,
     agreement: Agreement,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
+    chapters: ChapterDownloads?,
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(modifier.fillMaxWidth()) {
@@ -517,7 +539,7 @@ private fun Panes(
             Row(Modifier.fillMaxSize()) {
                 Editions(
                     state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
-                    revealed, agreement, onLinkToSource, Modifier.weight(1f).fillMaxHeight(),
+                    revealed, agreement, onLinkToSource, chapters, Modifier.weight(1f).fillMaxHeight(),
                 )
                 VerticalDivider()
                 History(history, heading = true, onOpen = library::openChapter, modifier = Modifier.width(HistoryWidth).fillMaxHeight())
@@ -528,12 +550,19 @@ private fun Panes(
                 // One line each, so large text leaves the list room in a short window. The full label is still read out.
                 PrimaryTabRow(selectedTabIndex = tab) {
                     Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Library", maxLines = 1, overflow = TextOverflow.Ellipsis) })
-                    Tab(selected = tab == 1, onClick = { tab = 1 }, text = { Text("Recently read", maxLines = 1, overflow = TextOverflow.Ellipsis) })
+                    Tab(
+                        selected = tab == 1,
+                        onClick = {
+                            chapters?.select(null)
+                            tab = 1
+                        },
+                        text = { Text("Recently read", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+                    )
                 }
                 if (tab == 0) {
                     Editions(
                         state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
-                        revealed, agreement, onLinkToSource, Modifier.weight(1f),
+                        revealed, agreement, onLinkToSource, chapters, Modifier.weight(1f),
                     )
                 } else {
                     History(history, heading = false, onOpen = library::openChapter, modifier = Modifier.weight(1f))
@@ -558,6 +587,7 @@ private fun Editions(
     revealed: CategoryId?,
     agreement: Agreement,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
+    chapters: ChapterDownloads?,
     modifier: Modifier = Modifier,
 ) {
     if (state.editions.isEmpty()) {
@@ -595,26 +625,30 @@ private fun Editions(
             }
         }
         for (edition in shown) {
+            val actions = chapters?.takeIf { edition.sourceId != null && edition.fromSource && (it.selecting == null || it.selecting?.id == edition.id) }
             // A source can list thousands of chapters, so each is an item of its own in the edition's card.
             item(key = "edition:${edition.id.value}", contentType = "edition") {
                 CardPart(first = true, last = edition.chapters.isEmpty(), Modifier.padding(top = 16.dp)) {
                     EditionHeader(
                         edition, state.categories, state.writable, idle, library, onDialog, onRefresh,
-                        edition.sourceId?.let(sources::get), onLinkToSource, revealed, sources,
+                        edition.sourceId?.let(sources::get), onLinkToSource, revealed, sources, actions,
                     )
                 }
             }
             itemsIndexed(edition.chapters, key = { _, chapter -> "chapter:${chapter.id.value}" }, contentType = { _, _ -> "chapter" }) { index, chapter ->
                 CardPart(first = false, last = index == edition.chapters.lastIndex) {
                     if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                    Chapter(
+                    val selectable = actions?.takeIf { chapter.listedBySource }
+                    if (selectable?.selecting != null) SelectableChapter(chapter, selectable)
+                    else Chapter(
                         chapter,
                         edition.label(),
-                        state.canOpen(edition, chapter),
+                        chapters?.selecting == null && state.canOpen(edition, chapter),
                         state.writable,
                         state.canStartAction,
                         library,
                         edition.linkFor(state.listingVersion, revealed, agreement),
+                        onSelect = selectable?.let { { it.select(edition, chapter.id) } },
                     )
                 }
             }
@@ -693,6 +727,7 @@ private fun EditionHeader(
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
     revealed: CategoryId?,
     sources: Map<SourceInstanceId, SourceStanding>,
+    downloads: ChapterDownloads?,
 ) {
     Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)) {
         Column(Modifier.weight(1f)) {
@@ -713,6 +748,7 @@ private fun EditionHeader(
                 Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
+        if (downloads != null && downloads.selecting == null && edition.chapters.any { it.listedBySource }) ChapterDownloadMenu(edition, edition.label(), downloads)
         val canLink = !edition.fromSource && edition.removedAt == null && !edition.hasFile &&
             edition.importedFrom?.canLinkToSource(edition.importedSource, sources) == true
         Menu("More actions for ${edition.label()}", edition) { edition, close ->
@@ -784,6 +820,7 @@ internal fun Chapter(
     canRelink: Boolean,
     library: LocalLibrary,
     link: ChapterLink? = null,
+    onSelect: (() -> Unit)? = null,
 ) {
     Row(
         modifier = Modifier
@@ -797,7 +834,12 @@ internal fun Chapter(
                 .weight(1f)
                 .clip(MaterialTheme.shapes.small)
                 .then(
-                    if (canOpen) {
+                    if (canOpen && onSelect != null) {
+                        Modifier.combinedClickable(
+                            onClickLabel = "Read", onClick = { library.openChapter(chapter.id) },
+                            onLongClickLabel = "Select chapter", onLongClick = onSelect,
+                        )
+                    } else if (canOpen) {
                         Modifier.clickable(onClickLabel = "Read") { library.openChapter(chapter.id) }
                     } else {
                         Modifier.semantics(mergeDescendants = true) {}

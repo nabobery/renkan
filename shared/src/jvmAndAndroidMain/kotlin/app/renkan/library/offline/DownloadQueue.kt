@@ -4,6 +4,7 @@ import app.renkan.library.downloads.CurrentNetwork
 import app.renkan.library.downloads.DownloadHold
 import app.renkan.library.downloads.NetworkKind
 import app.renkan.library.downloads.NetworkPolicy
+import app.renkan.library.downloads.NextUnread
 import app.renkan.library.storage.AccountConfirmation
 import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.ChapterId
@@ -11,8 +12,10 @@ import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.DownloadFailure
 import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.DownloadOutcome
+import app.renkan.library.storage.DownloadPause
 import app.renkan.library.storage.DownloadRequest
 import app.renkan.library.storage.DownloadRequestId
+import app.renkan.library.storage.DownloadRequestStaleException
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
@@ -49,18 +52,6 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.withContext
-
-/** Why the whole queue stopped. Kept in memory only. */
-enum class DownloadQueueStop {
-    /** The device has no room for the next page and the margin. */
-    StorageFull,
-
-    /** The device refused a page's file or gave back other bytes. */
-    StorageUnavailable,
-
-    /** The library could not store how an attempt ended, or anything else the queue had to write. */
-    StatusNotSaved,
-}
 
 /**
  * What the queue does now. [running] is the request being downloaded, [stopped] why nothing runs, if so, and
@@ -272,19 +263,73 @@ class DownloadQueue(
      */
     suspend fun enqueue(source: SourceInstanceId, shown: AccountToken, chapters: List<ChapterId>): List<DownloadRequest> {
         val asked = chapters.toSet()
-        return holding({ it.chapterId in asked }) {
-            val earlier = synchronized(lock) { unsaved }
-            this.source.asAccount(source, shown) { writer ->
-                val waiting = asked.mapNotNullTo(HashSet()) { chapter ->
-                    writer.downloads.requestFor(chapter)?.takeIf { it.status == DownloadStatus.Waiting(DownloadWait.AccountChanged) }?.id
-                }
-                writer.downloads.enqueue(chapters, DownloadOrigin.Person, now(), AccountConfirmation(source, shown)).also { requests ->
-                    // A request this confirmed takes no outcome of an attempt before.
-                    if (requests.any { it.id == earlier?.request && it.id in waiting && it.status is DownloadStatus.Queued }) earlier?.dropped = true
+        return requestAs(source, shown, asked) { asked.toList() }
+    }
+
+    /** Chooses and queues in the same account-checked write. A candidate never has a running request. */
+    suspend fun enqueueNext(source: SourceInstanceId, shown: AccountToken, edition: EditionId, count: Int): List<DownloadRequest> =
+        requestAs(source, shown, emptySet()) { reader ->
+            val title = reader.edition(edition)
+            if (title == null || !title.added || title.removedAt != null || reader.remote.remoteEdition(edition)?.sourceId != source) {
+                throw DownloadRequestStaleException("The title is no longer in the library with this source.")
+            }
+            NextUnread.pick(reader.downloads.candidates(edition), count)
+        }
+
+    private suspend fun requestAs(
+        source: SourceInstanceId,
+        shown: AccountToken,
+        existing: Set<ChapterId>,
+        choose: (LibraryReader) -> List<ChapterId>,
+    ): List<DownloadRequest> = holding({ it.chapterId in existing }) {
+        val earlier = synchronized(lock) { unsaved }
+        this.source.asAccount(source, shown) { writer ->
+            val chapters = choose(writer)
+            val waiting = earlier?.request?.let(writer.downloads::request)
+                ?.takeIf { it.status == DownloadStatus.Waiting(DownloadWait.AccountChanged) }
+            writer.downloads.enqueue(chapters, DownloadOrigin.Person, now(), AccountConfirmation(source, shown)).also { requests ->
+                if (earlier != null && waiting != null && requests.any { it.id == waiting.id && it.status is DownloadStatus.Queued }) earlier.dropped = true
+            }
+        }
+    }
+
+    suspend fun pause(id: DownloadRequestId, expected: DownloadState): Boolean = holding({ it.id == id && it.status.state == expected }) {
+        val earlier = synchronized(lock) { unsaved?.takeIf { it.request == id } }
+        library.write { writer -> writer.downloads.pause(id, expected).also { if (it) earlier?.dropped = true } }
+    }
+
+    suspend fun pauseAll(): Int = holding({ true }) {
+        val earlier = synchronized(lock) { unsaved }
+        library.write { writer ->
+            val pausable = earlier?.request?.let(writer.downloads::request)?.takeIf {
+                it.status is DownloadStatus.Queued || it.status is DownloadStatus.Waiting
+            }
+            writer.downloads.pauseAll().also {
+                if (earlier != null && pausable != null && writer.downloads.request(pausable.id)?.status == DownloadStatus.Paused(DownloadPause.ByPerson)) {
+                    earlier.dropped = true
                 }
             }
         }
     }
+
+    suspend fun resumeAll(): Int = holding({ false }) {
+        val earlier = synchronized(lock) { unsaved }
+        library.write { writer ->
+            val paused = earlier?.request?.let(writer.downloads::request)
+                ?.takeIf { it.status == DownloadStatus.Paused(DownloadPause.ByPerson) }
+            writer.downloads.resumeAll().also {
+                if (earlier != null && paused != null && writer.downloads.request(paused.id)?.status is DownloadStatus.Queued) earlier.dropped = true
+            }
+        }
+    }
+
+    suspend fun retry(id: DownloadRequestId): Boolean = holding({ it.id == id }) {
+        val earlier = synchronized(lock) { unsaved?.takeIf { it.request == id } }
+        library.write { writer -> writer.downloads.retry(id, DownloadState.Failed).also { if (it) earlier?.dropped = true } }
+    }
+
+    suspend fun moveTo(id: DownloadRequestId, expected: DownloadState, position: Int): Boolean =
+        library.write { it.downloads.moveTo(id, expected, position) }.also { if (it) wake() }
 
     /** Ends the request's download if it runs, then deletes the request. Its kept pages stay. */
     suspend fun cancel(id: DownloadRequestId, expected: DownloadState): Boolean =
