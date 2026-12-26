@@ -199,8 +199,12 @@ fun RenkanApp(
             backHandler(true) { showingSchedule = false }
             ScheduledBackupsScreen(schedule, onBack = { showingSchedule = false }, onExport = exports?.let { { showingExport = true } })
         } else if (downloads != null && showingDownloads) {
-            backHandler(true) { showingDownloads = false }
-            key(downloads) { DownloadQueueScreen(downloads, onBack = { showingDownloads = false }) }
+            val leaveDownloads: () -> Unit = {
+                showingDownloads = false
+                library?.retryListing()
+            }
+            backHandler(true, leaveDownloads)
+            key(downloads) { DownloadQueueScreen(downloads, onBack = leaveDownloads) }
         } else if (repositories != null && showingRepositories) {
             saved.SaveableStateProvider("repositories") { Repositories(repositories, extensions, onBack = { showingRepositories = false }, backHandler) }
         } else if (sources != null && showingSources) {

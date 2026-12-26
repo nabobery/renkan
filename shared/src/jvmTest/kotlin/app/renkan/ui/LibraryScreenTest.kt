@@ -48,6 +48,7 @@ import app.renkan.library.ChapterDownload
 import app.renkan.library.LibraryActivity
 import app.renkan.library.LibraryCategory
 import app.renkan.library.LibraryChapter
+import app.renkan.library.LibraryController
 import app.renkan.library.LibraryEdition
 import app.renkan.library.LibraryHistoryEntry
 import app.renkan.library.LibraryPublications
@@ -55,7 +56,12 @@ import app.renkan.library.LibraryQuestion
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.OutsideTitleDetails
+import app.renkan.library.access.ChapterPicker
+import app.renkan.library.access.NoGrants
+import app.renkan.library.access.PathDocuments
 import app.renkan.library.offline.DownloadController
+import app.renkan.library.offline.queueFixture
+import app.renkan.library.storage.libraryTest
 import app.renkan.library.offline.queueTest
 import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.DownloadStatus
@@ -79,7 +85,11 @@ import app.renkan.reader.ReaderAction
 import app.renkan.reader.ReaderProblem
 import app.renkan.reader.ReaderView
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.Test
@@ -316,6 +326,39 @@ class LibraryScreenTest {
         val requests = db.read { it.downloads.requests() }
         assertEquals(listOf(ids[0], ids[2]), requests.map { it.chapterId })
         assertTrue(requests.all { it.origin == DownloadOrigin.Person && it.status is DownloadStatus.Paused })
+    }
+
+    @Test
+    fun returningFromTheQueueShowsTheChapterThatFinishedDownloading() = libraryTest { path ->
+        val owner = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val picker = object : ChapterPicker {
+            override suspend fun pickArchive() = null
+            override suspend fun pickFolder() = null
+        }
+        val library = LibraryController(path, PathDocuments(), picker, NoGrants, owner)
+        try {
+            queueFixture(library.openDatabase(), path) {
+                val chapter = chapters(source()).first()
+                enqueue(chapter)
+                library.showStored(null)
+                val downloads = DownloadController(db, gateway, queue, scope)
+                runComposeUiTest {
+                    setContent { RenkanApp(library = library, downloads = downloads) }
+                    onNodeWithText("3 pages · Downloaded").assertDoesNotExist()
+                    onNodeWithContentDescription("Download queue").performClick()
+                    waitUntil(timeoutMillis = 5_000) { downloads.state.value.rows.size == 1 }
+                    start()
+                    waitUntil(timeoutMillis = 5_000) { downloads.state.value.rows.isEmpty() }
+                    onNodeWithContentDescription("Back").performClick()
+                    waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("3 pages · Downloaded").fetchSemanticsNodes().isNotEmpty() }
+                    onNodeWithText("3 pages · Downloaded").assertIsDisplayed()
+                }
+                assertEquals(listOf(0, 1, 2), kept(chapter))
+            }
+        } finally {
+            library.close()
+            owner.cancel()
+        }
     }
 
     @Test
