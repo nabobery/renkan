@@ -4,6 +4,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
@@ -17,6 +18,7 @@ import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.unit.dp
 import app.renkan.library.LibraryController
 import app.renkan.library.SettingsController
 import app.renkan.library.access.ChapterPicker
@@ -217,7 +219,7 @@ class SettingsScreenTest {
             onNodeWithText("First").assertDoesNotExist()
             onNodeWithText("Hidden categories").performClick()
             onNodeWithText("Visible").assertDoesNotExist()
-            onNodeWithText("First").assertIsOff()
+            onNodeWithText("First").assertIsOff().assertHeightIsAtLeast(48.dp)
             onNodeWithText("Second").assertIsOn()
             toggle("First", true)
             assertEquals(categories.toSet(), included())
