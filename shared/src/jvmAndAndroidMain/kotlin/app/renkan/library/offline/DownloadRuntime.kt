@@ -66,7 +66,9 @@ class DownloadRuntime(
         try {
             val db = database()
             val files = store() ?: return@withLock null
-            val queue = DownloadQueue(db, source, ChapterDownloader(source, files, db), files, visible, network)
+            val queue = DownloadQueue(
+                db, source, ChapterDownloader(source, files, db), files, visible, network, onRunnableAgain = onPersonRequested,
+            )
             val controls = DownloadController(db, source, queue, work, canRequest, onPersonRequested)
             queue.start(work)
             current.value = controls

@@ -98,6 +98,7 @@ class DownloadQueue(
     private val network: CurrentNetwork,
     private val tries: RequestTries = RequestTries(),
     private val now: () -> Instant = Clock.System::now,
+    private val onRunnableAgain: (suspend (unmeteredOnly: Boolean) -> Unit)? = null,
     private val wait: suspend (Duration) -> Unit = { delay(it) },
 ) {
     internal data class Idle(
@@ -493,10 +494,11 @@ class DownloadQueue(
             if (!saved { pending.write(pending) }) return false
             synchronized(lock) { if (unsaved === pending) unsaved = null }
         }
+        var resumed = false
         if (sourcesChanged) {
             sourcesChanged = false
             blocked.clear()
-            if (!saved { library.write { it.downloads.resumeWaiting() } }) {
+            if (!saved { resumed = library.write { it.downloads.resumeWaiting() } > 0 }) {
                 sourcesChanged = true
                 return false
             }
@@ -508,10 +510,26 @@ class DownloadQueue(
                 if (asked == rechecked) return false
                 rechecked = asked
                 if (!store.hasRoom()) return false
+                resumed = true
             }
         }
         mutableState.update { it.copy(stopped = null) }
+        if (resumed) signalRunnableWork()
         return true
+    }
+
+    private suspend fun signalRunnableWork() {
+        val schedule = onRunnableAgain ?: return
+        try {
+            val unmeteredOnly = library.read { reader ->
+                if (reader.downloads.requests().none { it.status is DownloadStatus.Queued }) return@read null
+                reader.settings[DeviceSetting.UnmeteredOnly]
+            }
+            if (unmeteredOnly != null) schedule(unmeteredOnly)
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            // The foreground queue can continue even if scheduling failed.
+        }
     }
 
     /** Runs [write], and stops the queue when the library refused it. */
