@@ -6,22 +6,28 @@ import java.nio.file.Path
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
-import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 
 /** One owner of the queue and its files. Close it before closing the library. */
 class DownloadRuntime(
-    database: suspend () -> LibraryDatabase,
-    root: Path,
-    source: DownloadSource,
-    visible: StateFlow<Boolean>,
+    private val database: suspend () -> LibraryDatabase,
+    private val root: Path,
+    private val source: DownloadSource,
+    private val visible: StateFlow<Boolean>,
     scope: CoroutineScope,
-    canRequest: Boolean = true,
+    private val canRequest: Boolean = true,
 ) {
+    private val owner = Job(scope.coroutineContext[Job])
+    private val work = CoroutineScope(scope.coroutineContext + owner + Dispatchers.IO)
+    private val opening = Mutex()
     private val current = MutableStateFlow<DownloadController?>(null)
     val controller = current.asStateFlow()
     val queue get() = current.value?.queue
@@ -30,27 +36,39 @@ class DownloadRuntime(
     var store: OfflineStore? = null
         private set
 
-    private val owner = scope.launch(Dispatchers.IO) {
-        val db: LibraryDatabase
-        val files = try {
-            db = database()
-            OfflineStore.open(root, db)
+    init {
+        owner.invokeOnCompletion {
+            current.value = null
+            val files = store
+            store = null
+            files?.close()
+        }
+    }
+
+    fun shown() {
+        work.launch { initialize()?.queue?.shown() }
+    }
+
+    /** Returns null if the store could not be opened. The next access tries again. */
+    suspend fun open(): DownloadController? = work.async { initialize() }.await()
+
+    private suspend fun initialize(): DownloadController? = opening.withLock {
+        current.value?.let { return@withLock it }
+        var files: OfflineStore? = null
+        try {
+            val db = database()
+            files = OfflineStore.open(root, db)
+            val queue = DownloadQueue(db, source, ChapterDownloader(source, files, db), files, visible)
+            val controls = DownloadController(db, source, queue, work, canRequest)
+            queue.start(work)
+            store = files
+            current.value = controls
+            controls
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
-            return@launch
-        }
-        files.use {
-            store = files
-            try {
-                coroutineScope {
-                    val queue = DownloadQueue(db, source, ChapterDownloader(source, files, db), files, visible)
-                    queue.start(this)
-                    current.value = DownloadController(db, source, queue, this, canRequest)
-                }
-            } finally {
-                current.value = null
-                store = null
-            }
+            null
+        } finally {
+            if (current.value == null) files?.close()
         }
     }
 

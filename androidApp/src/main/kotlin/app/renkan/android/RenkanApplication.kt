@@ -49,7 +49,7 @@ class RenkanApplication : Application(), HasSignInPages {
 
     fun activityShown(shown: Boolean) {
         visibility.shown(shown)
-        if (shown) downloads.queue?.shown()
+        if (shown) downloads.shown()
     }
 
     lateinit var backups: BackupController

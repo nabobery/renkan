@@ -6,15 +6,21 @@ import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.withLibrary
 import java.nio.file.Path
+import java.util.concurrent.atomic.AtomicInteger
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertSame
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.filterNotNull
@@ -23,6 +29,49 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
 class DownloadRuntimeTest {
+    @Test
+    fun theNextForegroundAccessRetriesABusyStoreAndKeepsOnlyOneQueue() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val root = Path.of(path).resolveSibling("offline")
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val attempts = AtomicInteger()
+            val retrying = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val runtime = DownloadRuntime({
+                if (attempts.incrementAndGet() == 2) {
+                    retrying.complete(Unit)
+                    release.await()
+                }
+                db
+            }, root, DesktopDownloadSource, MutableStateFlow(true), scope, canRequest = false)
+            try {
+                withTimeout(10.seconds) {
+                    OfflineStore.open(root, db).use {
+                        assertNull(runtime.open())
+                        assertNull(runtime.controller.value)
+                        assertNull(runtime.store)
+                    }
+                    runtime.shown()
+                    retrying.await()
+                    val other = async(start = CoroutineStart.UNDISPATCHED) { runtime.open() }
+                    release.complete(Unit)
+                    val controller = assertNotNull(other.await())
+                    assertSame(controller, runtime.controller.value)
+                    assertSame(controller.queue, runtime.queue)
+                    assertNotNull(runtime.store)
+                    assertSame(controller, runtime.open())
+                    assertEquals(2, attempts.get())
+                }
+            } finally {
+                runtime.close()
+                scope.cancel()
+            }
+            assertNull(runtime.controller.value)
+            assertNull(runtime.store)
+            OfflineStore.open(root, db).close()
+        }
+    }
+
     @Test
     fun aHiddenTitleKeepsItsControlsWithoutDisclosingItsNames() = queueTest {
         val (edition, chapters) = edition(source())
@@ -51,6 +100,7 @@ class DownloadRuntimeTest {
             val runtime = DownloadRuntime({ db }, root, DesktopDownloadSource, visible, scope, canRequest = false)
             try {
                 withTimeout(10.seconds) {
+                    runtime.shown()
                     val controls = runtime.controller.filterNotNull().first()
                     val watching = launch(start = CoroutineStart.UNDISPATCHED) { controls.state.collect {} }
                     assertFalse(controls.canRequest)

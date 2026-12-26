@@ -101,7 +101,7 @@ fun main() {
         ) {
             LaunchedEffect(windowState.isMinimized) {
                 shown.value = !windowState.isMinimized
-                if (shown.value) downloads.queue?.shown()
+                if (shown.value) downloads.shown()
             }
             LaunchedEffect(window) {
                 window.minimumSize = Dimension(360, 480)
