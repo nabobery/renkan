@@ -26,8 +26,8 @@ class LinkedListingStorageTest {
     private fun listing(vararg keys: String) = SourceLinkFixture.listing(keys.toList())
 
     /** A library of one title, linked to a source with [first] listed. Returns the edition. */
-    private suspend fun linked(path: String, vararg first: String): EditionId {
-        val edition = SourceLinkFixture.restore(path, listOf(SourceLinkFixture.title(chapters = chapters()))).getValue(series)
+    private suspend fun linked(path: String, vararg first: String, imported: List<ChapterRestore> = chapters()): EditionId {
+        val edition = SourceLinkFixture.restore(path, listOf(SourceLinkFixture.title(chapters = imported))).getValue(series)
         val source = SourceLinkFixture.addSources(path)[0]
         withLibrary(path) { db ->
             val ticket = db.read { it.remote.sourceTicket(source) }
@@ -81,6 +81,16 @@ class LinkedListingStorageTest {
             }
         }
         return edition
+    }
+
+    @Test
+    fun importedPartialProgressDoesNotMakeAChapterRead() = libraryTest { path ->
+        val partial = SourceLinkFixture.chapter(book("B1"), reading = ImportedReadingFacts(isRead = false, lastPage = 5))
+        val edition = linked(path, book("B1"), imported = listOf(partial))
+        val chapter = keys(path, edition).keys.single()
+        withLibrary(path) { db ->
+            assertEquals(listOf(chapter), db.read { NextUnread.pick(it.downloads.candidates(edition), 1) })
+        }
     }
 
     @Test

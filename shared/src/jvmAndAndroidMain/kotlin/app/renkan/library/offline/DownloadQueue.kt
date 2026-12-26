@@ -10,6 +10,7 @@ import app.renkan.library.storage.DownloadOutcome
 import app.renkan.library.storage.DownloadPause
 import app.renkan.library.storage.DownloadRequest
 import app.renkan.library.storage.DownloadRequestId
+import app.renkan.library.storage.DownloadRequestStaleException
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
@@ -222,7 +223,13 @@ class DownloadQueue(
 
     /** Chooses and queues in the same account-checked write. A candidate never has a running request. */
     suspend fun enqueueNext(source: SourceInstanceId, shown: AccountToken, edition: EditionId, count: Int): List<DownloadRequest> =
-        requestAs(source, shown, emptySet()) { NextUnread.pick(it.downloads.candidates(edition), count) }
+        requestAs(source, shown, emptySet()) { reader ->
+            val title = reader.edition(edition)
+            if (title == null || !title.added || title.removedAt != null || reader.remote.remoteEdition(edition)?.sourceId != source) {
+                throw DownloadRequestStaleException("The title is no longer in the library with this source.")
+            }
+            NextUnread.pick(reader.downloads.candidates(edition), count)
+        }
 
     private suspend fun requestAs(
         source: SourceInstanceId,

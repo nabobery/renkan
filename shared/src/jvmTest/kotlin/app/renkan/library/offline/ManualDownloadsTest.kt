@@ -4,6 +4,7 @@ import app.renkan.library.storage.DownloadFailure
 import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.DownloadOutcome
 import app.renkan.library.storage.DownloadPause
+import app.renkan.library.storage.DownloadRequestStaleException
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.source.AccountChangedException
@@ -60,6 +61,33 @@ class ManualDownloadsTest {
         body.stalled.await()
         assertEquals(DownloadStatus.Queued() to 0, request(chapter)?.let { it.status to it.attempts })
         assertTrue(queueWaits.isEmpty())
+    }
+
+    @Test
+    fun aCompleteCopyOfEarlierPagesDoesNotSkipTheNewRevision() = queueTest {
+        val source = source()
+        val (edition, chapters) = edition(source)
+        val first = chapters.first()
+        assertEquals(ChapterDownloadResult.Complete, ChapterDownloader(gateway, store, db).download(first))
+        val old = db.read { it.manifestRevisions(first).single().id }
+        gateway.open(first, replacing = old).close()
+        val latest = db.read { it.manifestRevisions(first).last().id }
+        assertTrue(latest != old)
+        val request = queue.enqueueNext(source, gateway.account(source), edition, 1).single()
+        assertEquals(first, request.chapterId)
+        assertEquals(latest, request.revisionId)
+    }
+
+    @Test
+    fun noPicksStillRequiresTheSameSourceAndALiveEdition() = queueTest {
+        val source = source()
+        val other = source(1)
+        val (edition, chapters) = edition(source)
+        val account = gateway.account(source)
+        queue.enqueue(source, account, chapters)
+        assertFailsWith<DownloadRequestStaleException> { queue.enqueueNext(other, gateway.account(other), edition, 1) }
+        db.write { it.removeEdition(edition, now) }
+        assertFailsWith<DownloadRequestStaleException> { queue.enqueueNext(source, account, edition, 1) }
     }
 
     @Test

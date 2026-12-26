@@ -24,8 +24,11 @@ internal open class SqlDownloadsReader(
 
     override fun candidates(editionId: EditionId): List<NextUnreadChapter> = list(
         """
-        SELECT r.chapter_id, r.listed, done.chapter_id, i.read, i.last_page,
-            EXISTS (SELECT 1 FROM offline_copy o WHERE o.chapter_id = r.chapter_id AND o.state = 'complete'),
+        SELECT r.chapter_id, r.listed, done.chapter_id, i.read,
+            EXISTS (
+                SELECT 1 FROM offline_copy o WHERE o.chapter_id = r.chapter_id AND o.state = 'complete'
+                    AND o.manifest_revision_id = (SELECT id FROM manifest_revision WHERE chapter_id = r.chapter_id ORDER BY revision DESC LIMIT 1)
+            ),
             d.id
         FROM remote_chapter r
         LEFT JOIN reading_progress p ON p.chapter_id = r.chapter_id
@@ -40,9 +43,9 @@ internal open class SqlDownloadsReader(
             id = ChapterId(it.getText(0)),
             listed = it.getLong(1) == 1L,
             completed = !it.isNull(2),
-            claimed = ImportedReadingFacts(isRead = !it.isNull(3) && it.getLong(3) == 1L, lastPage = if (it.isNull(4)) null else it.getLong(4)).isClaim,
-            downloaded = it.getLong(5) == 1L,
-            requested = !it.isNull(6),
+            claimed = !it.isNull(3) && it.getLong(3) == 1L,
+            downloaded = it.getLong(4) == 1L,
+            requested = !it.isNull(5),
         )
     }
 
