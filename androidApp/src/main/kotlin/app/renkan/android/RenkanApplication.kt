@@ -10,6 +10,7 @@ import app.renkan.backup.BackupWindows
 import app.renkan.catalog.RepositoryController
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
+import app.renkan.library.downloads.AndroidNetworkPolicy
 import app.renkan.library.offline.DownloadRuntime
 import app.renkan.reader.AndroidPageImaging
 import app.renkan.reader.PageReading
@@ -108,7 +109,9 @@ class RenkanApplication : Application(), HasSignInPages {
             allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES, siteSignIn = signInPages,
         )
         signInPages.clearLeftOver()
-        downloads = DownloadRuntime(library::openDatabase, File(data, "offline").toPath(), gateway, downloadsMayRun, scope)
+        downloads = DownloadRuntime(
+            library::openDatabase, File(data, "offline").toPath(), gateway, downloadsMayRun, AndroidNetworkPolicy(this), scope,
+        )
         visibility.onShown = downloads::shown
     }
 

@@ -49,17 +49,21 @@ internal open class SqlDownloadsReader(
         )
     }
 
-    override fun next(now: Instant, skipping: Set<SourceInstanceId>): DownloadRequest? = list(
+    override fun next(now: Instant, skipping: Set<SourceInstanceId>, metered: Boolean): DownloadRequest? = list(
         """
         $REQUEST_COLUMNS WHERE state = 'queued' AND (next_attempt_at IS NULL OR next_attempt_at <= ?) AND $LIVE
             AND NOT EXISTS (SELECT 1 FROM offline_copy o WHERE o.chapter_id = download_request.chapter_id AND o.state = 'releasing')
+            AND (? = 0 OR NOT EXISTS (
+                SELECT 1 FROM chapter c JOIN download_rule r ON r.edition_id = c.edition_id
+                WHERE c.id = download_request.chapter_id AND r.only_unmetered = 1
+            ))
             AND chapter_id NOT IN (
                 SELECT c.chapter_id FROM remote_chapter c JOIN remote_edition r ON r.edition_id = c.edition_id
                 WHERE r.source_instance_id IN (${skipping.joinToString { "?" }})
             )
         ORDER BY position, sequence LIMIT 1
         """,
-        now.toEpochMilliseconds(), *skipping.map { it.value }.toTypedArray(),
+        now.toEpochMilliseconds(), if (metered) 1 else 0, *skipping.map { it.value }.toTypedArray(),
     ) { it.toRequest() }.singleOrNull()
 
     private fun SQLiteStatement.toRequest(): DownloadRequest {

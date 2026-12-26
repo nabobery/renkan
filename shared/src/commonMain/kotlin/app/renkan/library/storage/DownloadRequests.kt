@@ -130,9 +130,10 @@ interface DownloadRequestsReader {
 
     /**
      * The first queued request of an edition in the library, in queue order, that may be tried at [now], of a source
-     * other than those [skipping] names. A request whose chapter has a copy being deleted waits until it is gone.
+     * other than those [skipping] names. On a [metered] network, skip titles that require unmetered access.
+     * A request whose chapter has a copy being deleted waits until it is gone.
      */
-    fun next(now: Instant, skipping: Set<SourceInstanceId> = emptySet()): DownloadRequest?
+    fun next(now: Instant, skipping: Set<SourceInstanceId> = emptySet(), metered: Boolean = false): DownloadRequest?
 }
 
 /**

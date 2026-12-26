@@ -1,5 +1,9 @@
 package app.renkan.library.offline
 
+import app.renkan.library.downloads.CurrentNetwork
+import app.renkan.library.downloads.DesktopNetworkPolicy
+import app.renkan.library.downloads.DownloadHold
+import app.renkan.library.downloads.NetworkKind
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
@@ -34,6 +38,7 @@ class DownloadRuntimeTest {
         withLibrary(path) { db ->
             val root = Path.of(path).resolveSibling("offline")
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val network = object : CurrentNetwork { override val kind = MutableStateFlow(NetworkKind.Metered) }
             val attempts = AtomicInteger()
             val retrying = CompletableDeferred<Unit>()
             val release = CompletableDeferred<Unit>()
@@ -43,7 +48,7 @@ class DownloadRuntimeTest {
                     release.await()
                 }
                 db
-            }, root, DesktopDownloadSource, MutableStateFlow(true), scope, canRequest = false)
+            }, root, DesktopDownloadSource, MutableStateFlow(true), network, scope, canRequest = false)
             try {
                 withTimeout(10.seconds) {
                     OfflineStore.open(root, db).use {
@@ -58,6 +63,9 @@ class DownloadRuntimeTest {
                     val controller = assertNotNull(other.await())
                     assertSame(controller, runtime.controller.value)
                     assertSame(controller.queue, runtime.queue)
+                    controller.queue.state.first { it.hold == DownloadHold.Metered }
+                    network.kind.value = NetworkKind.Unmetered
+                    controller.queue.state.first { it.hold == null }
                     assertNotNull(runtime.store)
                     assertSame(controller, runtime.open())
                     assertEquals(2, attempts.get())
@@ -97,7 +105,7 @@ class DownloadRuntimeTest {
             val root = Path.of(path).resolveSibling("offline")
             val visible = MutableStateFlow(false)
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-            val runtime = DownloadRuntime({ db }, root, DesktopDownloadSource, visible, scope, canRequest = false)
+            val runtime = DownloadRuntime({ db }, root, DesktopDownloadSource, visible, DesktopNetworkPolicy(), scope, canRequest = false)
             try {
                 withTimeout(10.seconds) {
                     runtime.shown()

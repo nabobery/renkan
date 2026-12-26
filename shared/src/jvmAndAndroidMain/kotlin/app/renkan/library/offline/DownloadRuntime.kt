@@ -1,5 +1,6 @@
 package app.renkan.library.offline
 
+import app.renkan.library.downloads.CurrentNetwork
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.source.DownloadSource
 import java.nio.file.Path
@@ -22,6 +23,7 @@ class DownloadRuntime(
     private val root: Path,
     private val source: DownloadSource,
     private val visible: StateFlow<Boolean>,
+    private val network: CurrentNetwork,
     scope: CoroutineScope,
     private val canRequest: Boolean = true,
 ) {
@@ -58,7 +60,7 @@ class DownloadRuntime(
         try {
             val db = database()
             files = OfflineStore.open(root, db)
-            val queue = DownloadQueue(db, source, ChapterDownloader(source, files, db), files, visible)
+            val queue = DownloadQueue(db, source, ChapterDownloader(source, files, db), files, visible, network)
             val controls = DownloadController(db, source, queue, work, canRequest)
             queue.start(work)
             store = files

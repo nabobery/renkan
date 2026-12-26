@@ -1,5 +1,8 @@
 package app.renkan.library.offline
 
+import app.renkan.library.downloads.DownloadHold
+import app.renkan.library.downloads.NetworkKind
+import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.DownloadFailure
 import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.DownloadOutcome
@@ -23,6 +26,41 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.flow.first
 
 class ManualDownloadsTest {
+    @Test
+    fun aMeteredNetworkHoldsNewResumedAndRetriedChaptersUntilAllowed() = queueTest {
+        val source = source()
+        val (edition, chapters) = edition(source)
+        network.value = NetworkKind.Metered
+        db.write {
+            it.settings[DeviceSetting.UnmeteredOnly] = false
+            it.settings.setOnlyUnmetered(edition, true)
+        }
+        start()
+        val account = gateway.account(source)
+        val first = queue.enqueueNext(source, account, edition, 1).single()
+        val second = queue.enqueueNext(source, account, edition, 1).single()
+        queue.state.first { it.hold == DownloadHold.MeteredForTitle }
+        assertTrue(db.write { it.downloads.finish(second.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.RetriesExhausted)) })
+        assertTrue(queue.pause(first.id, DownloadState.Queued))
+        queue.state.first { it.hold == null }
+        assertTrue(queue.retry(second.id))
+        queue.state.first { it.hold == DownloadHold.MeteredForTitle }
+        assertEquals(1, queue.pauseAll())
+        queue.state.first { it.hold == null }
+        assertTrue(queue.moveTo(second.id, DownloadState.Paused, 0))
+        assertEquals(2, queue.resumeAll())
+        queue.state.first { it.hold == DownloadHold.MeteredForTitle }
+        assertNull(queue.state.value.running)
+        assertEquals(0, listings.get())
+        for (chapter in chapters.take(2)) {
+            assertEquals(DownloadStatus.Queued() to 0, request(chapter)?.let { it.status to it.attempts })
+        }
+        network.value = NetworkKind.Unmetered
+        untilDownloaded(chapters.first())
+        assertNull(request(chapters[1]))
+        assertEquals("/b/2" to 0, requested.first())
+    }
+
     @Test
     fun retryWaitsForAnEarlierAttemptToFinishRecording() = queueTest {
         val (chapter) = chapters(source())

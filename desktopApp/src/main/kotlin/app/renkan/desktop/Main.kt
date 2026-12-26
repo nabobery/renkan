@@ -21,6 +21,7 @@ import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
+import app.renkan.library.downloads.DesktopNetworkPolicy
 import app.renkan.library.offline.DesktopDownloadSource
 import app.renkan.library.offline.DownloadRuntime
 import app.renkan.reader.DesktopPageImaging
@@ -66,7 +67,9 @@ fun main() {
     val schedule = DesktopScheduledBackups(library, data, backups, scope, picker.backupFolders)
     val exports = DesktopBackupExports(library, backups, scope, picker.exportFiles)
     val shown = MutableStateFlow(false)
-    downloads = DownloadRuntime(library::openDatabase, data.resolve("offline"), DesktopDownloadSource, shown, scope, canRequest = false)
+    downloads = DownloadRuntime(
+        library::openDatabase, data.resolve("offline"), DesktopDownloadSource, shown, DesktopNetworkPolicy(), scope, canRequest = false,
+    )
     application {
         val interfaceScope = rememberCoroutineScope()
         var quitting by remember { mutableStateOf(false) }
