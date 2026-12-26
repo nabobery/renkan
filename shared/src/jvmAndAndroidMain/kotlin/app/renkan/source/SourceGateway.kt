@@ -268,7 +268,7 @@ class SourceGateway(
     }
 
     private suspend fun refreshListed(ticket: EditionRefreshTicket, fresh: TitleListing): Int {
-        val (added, unmeteredOnly) = storeListed(fresh) { writer ->
+        val (added, unmeteredOnly) = commitRefresh(fresh) { writer ->
             val changes = storeRefresh(writer, ticket, fresh.listing)
             changes.newChapters to changes.downloadRule(writer)
         }
@@ -280,13 +280,25 @@ class SourceGateway(
         val priority = if (askedByPerson) SourcePriority.Foreground else SourcePriority.Background
         val ticket = store { it.remote.beginRefresh(editionId) }
         val fresh = listing(ticket.source.sourceId, load { it.listedTitle(editionId) }, ticket.source, priority = priority, admit = admit, refused = ::ListingRefusedException)
-        return storeListed(fresh) { writer ->
+        return commitRefresh(fresh) { writer ->
             val refreshed = try {
                 storeRefresh(writer, ticket, fresh.listing)
             } catch (contradiction: LinkedChapterKeyException) {
                 throw ListingRefusedException(contradiction)
             }
             alsoStore(writer, refreshed)
+        }
+    }
+
+    private suspend fun <T> commitRefresh(listed: TitleListing, write: (LibraryWriter) -> T): T = accounts.withLock {
+        requireAccount(listed.ticket.sourceId, listed.account)
+        val caller = currentCoroutineContext()
+        // Once the write begins, deliver its result across the database dispatcher even if the caller cancels.
+        withContext(NonCancellable) {
+            store { writer ->
+                caller.ensureActive()
+                write(writer)
+            }
         }
     }
 

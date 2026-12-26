@@ -58,6 +58,7 @@ import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.selects.select
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.async
@@ -66,7 +67,9 @@ import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.drop
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
@@ -118,7 +121,9 @@ class LibraryRefreshTest {
         /** The code of every source's extension, which counts each time a source is prepared. */
         @Volatile var code: suspend () -> ActiveCode? = { SourceFixture.code() }
         val preparations = AtomicInteger()
-        val gateway = SourceGateway({ db }, sessions, { ActivePackages { _, _ -> preparations.incrementAndGet(); code() } }, secrets)
+        val gateway = SourceGateway({ db }, sessions, { ActivePackages { _, _ -> preparations.incrementAndGet(); code() } }, secrets) {
+            onDownloadsQueued(it)
+        }
         val network = MutableStateFlow(NetworkKind.Unmetered)
         val batteryLow = MutableStateFlow(false)
         val clock = HeldClock()
@@ -158,6 +163,49 @@ class LibraryRefreshTest {
                 scope.cancel()
             }
         }
+    }
+
+    private fun Fixture.cancelAtListingCommit() {
+        answering = { title ->
+            // The next write stores the listing. Observe COMMIT inline, before the database dispatcher returns.
+            scope.launch(Dispatchers.Unconfined, start = CoroutineStart.UNDISPATCHED) {
+                db.changes.drop(1).first()
+                scope.cancel()
+            }
+            listed(title, chapters = 2)
+        }
+        listen()
+    }
+
+    @Test
+    fun cancellingAtTheSingleTitleCommitStillSchedulesItsRequests() = refreshTest {
+        val edition = title(source(0), "/a")
+        db.write { it.settings.setNewChapters(edition, NewChapterRule.Queue) }
+        val signals = mutableListOf<Boolean>()
+        onDownloadsQueued = { signals += it }
+        cancelAtListingCommit()
+
+        val end = CompletableDeferred<Result<Int>>()
+        scope.launch { end.complete(runCatching { gateway.refresh(edition) }) }
+        assertIs<CancellationException>(end.await().exceptionOrNull())
+        assertEquals(1, db.read { it.downloads.requests().size })
+        assertEquals(listOf(true), signals)
+    }
+
+    @Test
+    fun cancellingAtTheScheduledTitleCommitStillSchedulesItsRequests() = refreshTest {
+        val edition = title(source(0), "/a")
+        db.write { it.settings.setNewChapters(edition, NewChapterRule.Queue) }
+        val signals = mutableListOf<Boolean>()
+        onDownloadsQueued = { signals += it }
+        cancelAtListingCommit()
+
+        val end = runCatching { refresh.refresh(RefreshTrigger.Scheduled) }
+        assertIs<CancellationException>(end.exceptionOrNull())
+        assertEquals(1, db.read { it.downloads.requests().size })
+        val run = checkNotNull(db.read { it.refresh.unfinishedRun() })
+        assertEquals(edition, results(run.id).single().editionId)
+        assertEquals(listOf(true), signals)
     }
 
     @Test
