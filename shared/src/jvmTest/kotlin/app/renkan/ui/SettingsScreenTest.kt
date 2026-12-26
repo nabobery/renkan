@@ -57,6 +57,7 @@ class SettingsScreenTest {
         pauseOnly: Boolean = false,
         beforeAccess: suspend () -> Unit = {},
         onDownload: suspend () -> Unit = {},
+        onRefresh: suspend () -> Unit = {},
         prepare: suspend (LibraryDatabase) -> Unit = {},
         check: ComposeUiTest.(LibraryDatabase) -> Unit,
     ) = libraryTest { path ->
@@ -80,6 +81,7 @@ class SettingsScreenTest {
                 onRefreshScheduleChanged = {
                     intervals += db.read { it.settings[DeviceSetting.RefreshSchedule] }
                     calls += "refresh"
+                    onRefresh()
                 },
             )
             runComposeUiTest {
@@ -271,16 +273,33 @@ class SettingsScreenTest {
         assertEquals(listOf("downloads"), calls)
     }
 
+    private fun ComposeUiTest.awaitListenerNotice(label: String, message: String) {
+        waitUntil(timeoutMillis = 10_000) {
+            onAllNodesWithText("Dismiss").fetchSemanticsNodes().size == 1 &&
+                onAllNodes(hasText(label) and isEnabled()).fetchSemanticsNodes().size == 1
+        }
+        onNodeWithText(message).assertExists()
+        onNodeWithText("Retry").assertDoesNotExist()
+    }
+
     @Test
     fun aListenerFailureKeepsTheCommittedValueAndShowsANotice() = withSettings(onDownload = { error("unavailable") }) { db ->
         onNodeWithText(pause).performClick()
-        waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Dismiss").fetchSemanticsNodes().isNotEmpty() || onAllNodesWithText("Retry").fetchSemanticsNodes().isNotEmpty() }
+        awaitListenerNotice(pause, "Settings saved, but Renkan couldn't update the download queue.")
         onNodeWithText(pause).assertIsOn().assertIsEnabled()
         assertEquals(true, db.readSetting(DeviceSetting.DownloadsPaused))
-        onNodeWithText("Retry").assertDoesNotExist()
         onNodeWithText("Dismiss").performClick()
         onNodeWithText("Dismiss").assertDoesNotExist()
         assertEquals(listOf("downloads"), calls)
+    }
+
+    @Test
+    fun aRefreshListenerFailureKeepsTheScheduleAndShowsItsOwnNotice() = withSettings(onRefresh = { error("unavailable") }) { db ->
+        onNodeWithText(schedule).performClick()
+        awaitListenerNotice(schedule, "Settings saved, but Renkan couldn't update the refresh schedule.")
+        onNodeWithText(schedule).assertIsOn().assertIsEnabled()
+        assertEquals(RefreshInterval.Daily, db.readSetting(DeviceSetting.RefreshSchedule))
+        assertEquals(listOf("refresh"), calls)
     }
 
     @Test
