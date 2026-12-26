@@ -19,6 +19,8 @@ import kotlinx.coroutines.IO
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
 import kotlin.time.Instant
 
@@ -265,6 +267,8 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
 
     private val confinement = Dispatchers.IO.limitedParallelism(1)
     private var closed = false
+    private val commits = MutableStateFlow(0L)
+    internal val changes = commits.asStateFlow()
 
     suspend fun <T> read(block: (LibraryReader) -> T): T =
         transaction("BEGIN DEFERRED", ::SqlLibraryReader, block)
@@ -466,13 +470,17 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
         block: (V) -> T,
     ): T = withContext(confinement) {
         check(!closed) { "The library database is closed." }
+        var writing = false
         connection.inTransaction(begin) {
             val transactionView = view(connection)
+            writing = transactionView is SqlLibraryWriter
             try {
                 block(transactionView).also { transactionView.prepareCommit() }
             } finally {
                 transactionView.end()
             }
+        }.also {
+            if (writing) commits.value++
         }
     }
 

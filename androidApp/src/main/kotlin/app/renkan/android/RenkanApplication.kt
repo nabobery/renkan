@@ -1,8 +1,6 @@
 package app.renkan.android
 
-import android.app.Activity
 import android.app.Application
-import android.os.Bundle
 import app.renkan.activation.AndroidPackageInspector
 import app.renkan.activation.ExtensionController
 import app.renkan.activation.IsolatedTrial
@@ -14,12 +12,10 @@ import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.downloads.AndroidNetworkPolicy
 import app.renkan.library.downloads.DownloadExecution
-import app.renkan.library.downloads.DownloadJobScheduler
 import app.renkan.library.downloads.DownloadJobs
 import app.renkan.library.downloads.HasDownloadJobs
-import app.renkan.library.offline.ChapterDownloader
-import app.renkan.library.offline.DownloadQueue
-import app.renkan.library.offline.Downloads
+import app.renkan.library.offline.DownloadRuntime
+import app.renkan.library.offline.LazyOfflineStore
 import app.renkan.library.offline.OfflineChapters
 import app.renkan.library.offline.OfflineStore
 import app.renkan.reader.AndroidPageImaging
@@ -33,12 +29,10 @@ import app.renkan.source.SourceController
 import app.renkan.source.SourceGateway
 import app.renkan.source.isolatedSessions
 import java.io.File
-import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
-import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
-import kotlinx.coroutines.async
+import kotlinx.coroutines.flow.StateFlow
 
 /**
  * Holds the library for the whole process, so imports and an open chapter continue across activity
@@ -48,15 +42,21 @@ import kotlinx.coroutines.async
  * Android also creates this class in the process that runs extension code. Nothing is opened there.
  */
 class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs {
-    val downloadExecution = DownloadExecution()
-    val downloadScheduler by lazy { DownloadJobScheduler(this) }
-    override lateinit var downloadJobs: DownloadJobs
-        private set
 
     lateinit var picker: AndroidChapterPicker
         private set
     lateinit var library: LibraryController
         private set
+    lateinit var downloads: DownloadRuntime
+        private set
+    override lateinit var downloadJobs: DownloadJobs
+        private set
+    private val execution = DownloadExecution()
+    private val visibility = DownloadVisibility(execution)
+    val downloadsMayRun: StateFlow<Boolean> = visibility.mayRun
+
+    fun activityShown(shown: Boolean) = visibility.shown(shown)
+
     lateinit var backups: BackupController
         private set
     lateinit var backupWindows: BackupWindows
@@ -84,18 +84,12 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs {
             ReaderResources(ReaderLimits.Android, ArchiveStaging(File(data, "pages").toPath(), MAX_STAGED_BYTES)),
             AndroidPageImaging(),
         )
-        // The reader and queue share one store, opened when either first needs it.
-        val offlineStore = scope.async(start = CoroutineStart.LAZY) { OfflineStore.open(File(data, "offline").toPath(), library.openDatabase()) }
-        val store: suspend () -> OfflineStore? = {
-            try {
-                offlineStore.await()
-            } catch (failure: CancellationException) {
-                throw failure
-            } catch (_: Exception) {
-                // Another process owns the downloads, or they can't be read: chapters open from their sources.
-                null
-            }
-        }
+        val offlineStore = LazyOfflineStore { OfflineStore.open(File(data, "offline").toPath(), library.openDatabase()) }
+        val store = offlineStore::get
+        downloads = DownloadRuntime(
+            { library.openDatabase() }, store, gateway, downloadsMayRun, AndroidNetworkPolicy(this), scope,
+            remote = gateway,
+        )
         library = LibraryController(
             databasePath = File(data, "library.db").path,
             documents = documents,
@@ -105,9 +99,10 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs {
             reading = reading,
             remoteChapters = gateway,
             links = gateway,
+            onEditionRemoved = { downloads.queue?.editionRemoved(it) },
             beforeReading = { backups.current()::end },
             offline = OfflineChapters(store),
-            downloads = Downloads({ library.openDatabase() }, store, gateway),
+            downloads = downloads.readerRequests,
         )
         // Decoded pages don't count, since Android keeps bitmaps outside the heap.
         val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Android.inputBytes - OTHER_HEAP_BYTES
@@ -129,37 +124,13 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs {
             allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES, siteSignIn = signInPages,
         )
         signInPages.clearLeftOver()
-
-        val network = AndroidNetworkPolicy(this)
-        val queue = scope.async(start = CoroutineStart.LAZY) {
-            val db = library.openDatabase()
-            val files = offlineStore.await()
-            DownloadQueue(db, gateway, ChapterDownloader(gateway, files, db), files, downloadExecution.mayRun, network).also {
-                downloadExecution.onShown = it::shown
-                it.start(scope)
-            }
-        }
-        downloadJobs = DownloadJobs(downloadExecution, queue::await, library::openDatabase, release = {})
-        registerActivityLifecycleCallbacks(object : ActivityLifecycleCallbacks {
-            private var started = 0
-
-            override fun onActivityStarted(activity: Activity) {
-                if (++started == 1) {
-                    downloadExecution.shown(true)
-                    queue.start()
-                }
-            }
-
-            override fun onActivityStopped(activity: Activity) {
-                if (--started == 0) downloadExecution.shown(false)
-            }
-
-            override fun onActivityCreated(activity: Activity, state: Bundle?) = Unit
-            override fun onActivityDestroyed(activity: Activity) = Unit
-            override fun onActivityPaused(activity: Activity) = Unit
-            override fun onActivityResumed(activity: Activity) = Unit
-            override fun onActivitySaveInstanceState(activity: Activity, state: Bundle) = Unit
-        })
+        visibility.onShown = downloads::shown
+        downloadJobs = DownloadJobs(
+            execution,
+            queue = { checkNotNull(downloads.open()).queue },
+            database = library::openDatabase,
+            release = {},
+        )
     }
 
     private companion object {
@@ -168,5 +139,16 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs {
 
         /** What the app takes beside an open chapter and a backup. */
         const val OTHER_HEAP_BYTES = 32L * 1024 * 1024
+    }
+}
+
+internal class DownloadVisibility(private val execution: DownloadExecution = DownloadExecution()) {
+    private var shownActivities = 0
+    val mayRun = execution.mayRun
+    var onShown by execution::onShown
+
+    fun shown(shown: Boolean) {
+        shownActivities = if (shown) shownActivities + 1 else (shownActivities - 1).coerceAtLeast(0)
+        execution.shown(shownActivities > 0)
     }
 }
