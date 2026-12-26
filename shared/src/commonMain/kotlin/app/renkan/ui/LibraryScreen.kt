@@ -151,6 +151,9 @@ private sealed interface LibraryDialog {
  * Imported titles require choosing a hidden category to see them there. Show hidden categories adds the chips of hidden
  * categories and includes their editions among the chapters read most recently.
  *
+ * Supplying [onSettings] adds Settings to the library's overflow menu. Below the expanded width
+ * of 600 dp, it also moves Categories and Removed into that menu when those actions are available.
+ *
  * [onRepositories] shows the extension repositories and [onSources] the sources set up with their
  * extensions, on a platform that has them. [onCheckBackup] looks into a backup file, and [onScheduledBackups] shows the
  * daily backup and recovery from one. [backupNotice] says under the top bar when the last backup is getting old or

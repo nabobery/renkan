@@ -51,6 +51,7 @@ internal val LocalRestoreDisplay = compositionLocalOf<RestoreDisplay?> { null }
  * there, until [onSharedTaken]. With [backups] a backup file can be looked into, and with [schedule] the library is
  * copied to a folder daily and recovered from one. With [exports] as well, a file for another app can be exported.
  *
+ * Supplying [settings] adds Settings to the library menu for this device's download and refresh preferences.
  * [backHandler] lets a platform with a system Back action run the given action while it is enabled.
  */
 @Composable
