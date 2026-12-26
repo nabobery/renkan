@@ -1,5 +1,6 @@
 package app.renkan.library.offline
 
+import android.content.Context
 import android.graphics.Bitmap
 import android.graphics.Color
 import androidx.test.platform.app.InstrumentationRegistry
@@ -29,6 +30,7 @@ import app.renkan.source.ListedTitle
 import app.renkan.source.ServerSignIn
 import app.renkan.source.SourceGateway
 import app.renkan.source.SourceSecrets
+import app.renkan.source.SourceSessions
 import app.renkan.source.isolatedSessions
 import java.io.ByteArrayOutputStream
 import java.io.File
@@ -57,21 +59,17 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
 import kotlinx.coroutines.withTimeout
 
-/**
- * Downloads one chapter through the real isolated process and request broker, from a server in this test's process,
- * with the device's own database and files, and checks what was kept.
- */
-class DownloadDeviceTest {
-    private val context = InstrumentationRegistry.getInstrumentation().targetContext
-    private val root = File(context.cacheDir, "download-device").apply {
+abstract class DownloadFixture {
+    protected val context = InstrumentationRegistry.getInstrumentation().targetContext
+    protected val root = File(context.cacheDir, "download-device").apply {
         deleteRecursively()
         check(mkdirs())
     }
     private val key = Sha256("ab".repeat(32))
-    private val image: ByteArray = ByteArrayOutputStream().also { bytes ->
+    protected val image: ByteArray = ByteArrayOutputStream().also { bytes ->
         Bitmap.createBitmap(40, 30, Bitmap.Config.ARGB_8888).apply { eraseColor(Color.rgb(20, 120, 220)) }.compress(Bitmap.CompressFormat.PNG, 100, bytes)
     }.toByteArray()
-    private val served = AtomicInteger()
+    protected val served = AtomicInteger()
     private val server = ServerSocket(0, 50, InetAddress.getByName("127.0.0.1"))
 
     init {
@@ -90,12 +88,6 @@ class DownloadDeviceTest {
     fun stop() {
         server.close()
         root.deleteRecursively()
-    }
-
-    private val secrets = object : SourceSecrets {
-        override suspend fun read(id: SourceInstanceId): String = "device-test"
-        override suspend fun write(id: SourceInstanceId, secret: String) = Unit
-        override suspend fun delete(id: SourceInstanceId) = Unit
     }
 
     /** The fixture source as a server source, approved from a repository that lists it. */
@@ -118,20 +110,42 @@ class DownloadDeviceTest {
         )
     }
 
+    protected suspend fun seed(db: LibraryDatabase, gateway: SourceGateway): app.renkan.library.storage.ChapterId {
+        val source = db.addSource()
+        val edition = gateway.add(gateway.chapters(source, ListedTitle("/said", "Fixture title")), allowSameTitle = false).editionId
+        return db.read { reader -> reader.remote.remoteChapters(edition).single { it.key == "/1" }.chapterId }
+    }
+}
+
+internal val NOW = Instant.fromEpochSeconds(1)
+internal val loopback = object : CurrentNetwork { override val kind = MutableStateFlow(NetworkKind.Unmetered) }
+
+internal fun fixtureGateway(context: Context, db: LibraryDatabase, sessions: SourceSessions): SourceGateway {
+    val secrets = object : SourceSecrets {
+        override suspend fun read(id: SourceInstanceId): String = "device-test"
+        override suspend fun write(id: SourceInstanceId, secret: String) = Unit
+        override suspend fun delete(id: SourceInstanceId) = Unit
+    }
+
+    val code = ActiveCode(PackageCode(File(context.packageCodePath).toPath(), listOf(FixtureSource::class.java.name)), usesRuntime = false)
+    return SourceGateway({ db }, sessions, { ActivePackages { _, _ -> code } }, secrets)
+}
+
+/**
+ * Downloads one chapter through the real isolated process and request broker, from a server in this test's process,
+ * with the device's own database and files, and checks what was kept.
+ */
+class DownloadDeviceTest : DownloadFixture() {
     @Test
     fun aChapterDownloadsThroughTheBrokerIntoFilesAndRows() = runBlocking {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val db = LibraryDatabase.open(File(root, "library.db").path)
         val sessions = isolatedSessions(context, scope, allowLoopbackHttp = true)
         try {
-            val code = ActiveCode(PackageCode(File(context.packageCodePath).toPath(), listOf(FixtureSource::class.java.name)), usesRuntime = false)
-            val gateway = SourceGateway({ db }, sessions, { ActivePackages { _, _ -> code } }, secrets)
-            val source = db.addSource()
-            val edition = gateway.add(gateway.chapters(source, ListedTitle("/said", "Fixture title")), allowSameTitle = false).editionId
-            val chapter = db.read { reader -> reader.remote.remoteChapters(edition).single { it.key == "/1" }.chapterId }
+            val gateway = fixtureGateway(context, db, sessions)
+            val chapter = seed(db, gateway)
             val folder = File(root, "offline").toPath()
             OfflineStore.open(folder, db).use { store ->
-                val loopback = object : CurrentNetwork { override val kind = MutableStateFlow(NetworkKind.Unmetered) }
                 val queue = DownloadQueue(db, gateway, ChapterDownloader(gateway, store, db), store, MutableStateFlow(true), loopback)
                 db.write { it.downloads.enqueue(listOf(chapter), DownloadOrigin.Person, NOW) }
                 val running = queue.start(scope)
@@ -164,9 +178,5 @@ class DownloadDeviceTest {
                 db.close()
             }
         }
-    }
-
-    private companion object {
-        val NOW = Instant.fromEpochSeconds(1)
     }
 }
