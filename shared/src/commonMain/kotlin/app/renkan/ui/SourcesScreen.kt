@@ -1,10 +1,11 @@
 // Based on Mihon (https://github.com/mihonapp/mihon, commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e)
 // app/src/main/java/eu/kanade/presentation/browse/SourcesScreen.kt
 // app/src/main/java/eu/kanade/presentation/browse/components/BaseSourceItem.kt
-// Section headings from Komikku (https://github.com/komikku-app/komikku, commit 1cda457c90aa92fee885c73ecf4037641ca8e107)
+// Section headings and saved searches from Komikku (https://github.com/komikku-app/komikku, commit 1cda457c90aa92fee885c73ecf4037641ca8e107)
 // app/src/main/java/eu/kanade/presentation/browse/SourcesScreen.kt
+// app/src/main/java/eu/kanade/tachiyomi/ui/browse/source/browse/SourceFilterDialog.kt
 // Licensed under the Apache License, Version 2.0.
-// Renkan groups the rows by availability and uses its own source, account and setup actions.
+// Renkan groups the rows by availability and uses its own source, account, setup and saved search actions.
 
 package app.renkan.ui
 
@@ -27,8 +28,10 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
+import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
@@ -57,6 +60,11 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
@@ -370,8 +378,23 @@ internal fun SourceBrowseScreen(
     val find = { sources.list(SourceQuery.Search(search.trim(), browsing.filters)) }
     val submit = searching(find)
     backHandler(filtering) { filtering = false }
+    val selection = remember(browsing.query, browsing.filters, browsing.saved, search) { SearchSelection(browsing, search.trim()) }
+    val repeatSearch = { query: SourceQuery.Search ->
+        filtering = false
+        search = query.text
+        sources.list(query)
+    }
+    if (naming && shown != null) {
+        SaveSearchDialog(shown.text, browsing.saved, onDismiss = { naming = false }) {
+            naming = false
+            sources.saveSearch(it)
+        }
+    }
     if (filtering) {
-        SourceFiltersScreen(browsing, state, sources, onBack = { filtering = false }) {
+        SourceFiltersScreen(
+            browsing, state, sources, onBack = { filtering = false },
+            selection = selection, onSave = { naming = true }, onSavedSearch = repeatSearch,
+        ) {
             filtering = false
             find()
         }
@@ -399,10 +422,7 @@ internal fun SourceBrowseScreen(
                     }
                 }
                 browsing.offersProblem?.let { FiltersProblem(it, sources) }
-                SavedSearches(browsing, shown, sources, onSave = { naming = true }) {
-                    search = it.text
-                    sources.list(it)
-                }
+                SavedSearches(browsing.saved, selection, sources, onSave = { naming = true }, onSearch = repeatSearch)
             }
         }
         // A source may list a title more than once, so its key cannot name the row.
@@ -417,44 +437,61 @@ internal fun SourceBrowseScreen(
             }
         }
     }
-    if (naming && shown != null) {
-        SaveSearchDialog(shown.text, browsing.saved, onDismiss = { naming = false }) {
-            naming = false
-            sources.saveSearch(it)
-        }
-    }
 }
 
-/** The searches kept for the source, and a way to keep or delete the one [shown]. */
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SavedSearches(browsing: Browsing, shown: SourceQuery.Search?, sources: Sources, onSave: () -> Unit, onSearch: (SourceQuery.Search) -> Unit) {
-    val current = browsing.saved.firstOrNull { it.query.text == shown?.text && it.query.filters.toSet() == shown.filters.toSet() }
-    if (browsing.saved.isNotEmpty()) {
+internal fun SavedSearches(
+    savedSearches: List<SavedSearch>,
+    selection: SearchSelection,
+    sources: Sources,
+    onSave: (() -> Unit)? = null,
+    onSearch: (SourceQuery.Search) -> Unit,
+) {
+    val current = selection.saved
+    if (savedSearches.isNotEmpty()) {
         Text("Saved searches", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (saved in browsing.saved) FilterChip(saved == current, onClick = { onSearch(saved.query) }, label = { Text(saved.name) })
+        LazyRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            items(savedSearches, key = { it.id.value }) { saved ->
+                FilterChip(
+                    selected = saved == current,
+                    onClick = { onSearch(saved.query) },
+                    modifier = Modifier.widthIn(max = 280.dp).heightIn(min = 48.dp),
+                    label = { Text(saved.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                )
+            }
         }
     }
     when {
         current != null -> TextButton(onClick = { sources.deleteSearch(current) }) { Text("Delete the saved search “${current.name}”") }
-        shown != null -> TextButton(onClick = onSave) { Text("Save this search…") }
+        selection.canSave && onSave != null -> TextButton(onClick = onSave) { Text("Save this search…") }
     }
 }
 
 @Composable
 private fun SaveSearchDialog(text: String, saved: List<SavedSearch>, onDismiss: () -> Unit, onSave: (String) -> Unit) {
-    var name by rememberSaveable { mutableStateOf(text) }
+    var name by remember(text) { mutableStateOf(text.take(MAX_NAME)) }
+    val trimmed = name.trim()
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Save this search") },
+        modifier = Modifier.onPreviewKeyEvent {
+            if (it.key != Key.Escape || it.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+            onDismiss()
+            true
+        },
+        title = { Text("Save this search", Modifier.semantics { heading() }) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedTextField(name, onValueChange = { name = it.take(MAX_NAME) }, label = { Text("Name") }, singleLine = true)
-                if (saved.any { it.name == name.trim() }) Text("This replaces the saved search with that name.")
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    name, onValueChange = { name = it.take(MAX_NAME) }, label = { Text("Name") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { if (trimmed.isNotEmpty()) onSave(trimmed) }),
+                )
+                if (saved.any { it.name == trimmed }) {
+                    Text("This replaces the saved search with that name.", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                }
             }
         },
-        confirmButton = { TextButton(onClick = { onSave(name) }, enabled = name.isNotBlank()) { Text("Save") } },
+        confirmButton = { TextButton(onClick = { onSave(trimmed) }, enabled = trimmed.isNotEmpty()) { Text("Save") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }
