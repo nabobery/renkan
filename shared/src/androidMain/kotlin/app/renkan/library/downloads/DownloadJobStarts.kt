@@ -14,26 +14,37 @@ import kotlinx.coroutines.withContext
 class DownloadExecution {
     private val permitted = MutableStateFlow(false)
     val mayRun: StateFlow<Boolean> = permitted.asStateFlow()
-    private var holds = 0
+    private val holds = mutableSetOf<Int>()
     private var visible = false
 
-    @Synchronized
+    /** Set to the queue's storage recheck once it has been built. */
+    @Volatile var onShown: () -> Unit = {}
+
     fun shown(value: Boolean) {
-        visible = value
-        permitted.value = visible || holds > 0
+        val entered = synchronized(this) {
+            val entered = value && !visible
+            visible = value
+            permitted.value = visible || holds.isNotEmpty()
+            entered
+        }
+        if (entered) onShown()
     }
 
     @Synchronized
-    internal fun acquire() {
-        holds++
+    internal fun acquire(id: Int) {
+        check(holds.add(id))
         permitted.value = true
     }
 
     @Synchronized
-    internal fun release() {
-        check(holds > 0)
-        holds--
-        permitted.value = visible || holds > 0
+    internal fun release(id: Int) {
+        check(holds.remove(id))
+        permitted.value = visible || holds.isNotEmpty()
+    }
+
+    @Synchronized
+    internal fun cancelPending(id: Int, cancel: (Int) -> Unit) {
+        if (id !in holds) cancel(id)
     }
 
     @Synchronized
@@ -47,27 +58,31 @@ internal class DownloadJobStarts(private val scope: CoroutineScope, private val 
 
     fun start(id: Int, run: suspend () -> Boolean, release: suspend () -> Unit = {}, finished: (Boolean) -> Unit): Job {
         val job = scope.launch(start = CoroutineStart.LAZY) {
-            val retry = try {
-                run().also { answer ->
-                    synchronized(this@DownloadJobStarts) {
-                        if (running[id] === coroutineContext[Job]) answers[id] = answer
-                    }
+            val owner = coroutineContext[Job]
+            try {
+                val retry = run()
+                synchronized(this@DownloadJobStarts) {
+                    if (running[id] === owner) answers[id] = retry
                 }
             } finally {
-                withContext(NonCancellable) { release() }
-            }
-            synchronized(this@DownloadJobStarts) {
-                if (running[id] !== coroutineContext[Job]) return@launch
-                running.remove(id)
-                execution.release()
-                finished(retry)
+                try {
+                    withContext(NonCancellable) { release() }
+                } finally {
+                    synchronized(this@DownloadJobStarts) {
+                        if (running[id] === owner) {
+                            running.remove(id)
+                            execution.release(id)
+                            finished(answers.getOrPut(id) { true })
+                        }
+                    }
+                }
             }
         }
         synchronized(this) {
             check(id !in running)
             answers.remove(id)
             running[id] = job
-            execution.acquire()
+            execution.acquire(id)
         }
         job.start()
         return job
@@ -77,7 +92,7 @@ internal class DownloadJobStarts(private val scope: CoroutineScope, private val 
         val (job, retry) = synchronized(this) {
             val answer = answers.remove(id)
             val active = running.remove(id) ?: return answer ?: false
-            execution.release()
+            execution.release(id)
             active to (answer ?: true)
         }
         job.cancel()

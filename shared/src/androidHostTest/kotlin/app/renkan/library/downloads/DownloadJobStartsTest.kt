@@ -5,7 +5,10 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.supervisorScope
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
@@ -13,6 +16,52 @@ import kotlinx.coroutines.withTimeout
 
 class DownloadJobStartsTest {
     private val execution = DownloadExecution()
+
+    @Test
+    fun supersedingPendingJobsLeavesAnActiveTransferAlone() = runBlocking {
+        val starts = DownloadJobStarts(this, execution)
+        val cancelled = mutableListOf<Int>()
+        val person = DownloadJobScheduler.PERSON_ID
+        starts.start(person, { awaitCancellation() }) { error("Stopped") }
+        execution.cancelPending(person) { cancelled += it }
+        assertTrue(cancelled.isEmpty())
+        starts.stop(person)
+        execution.cancelPending(person) { cancelled += it }
+        assertEquals(listOf(person), cancelled)
+    }
+
+    @Test
+    fun returningToTheForegroundRechecksStorageWhileAJobKeepsTheQueueRunning() = runBlocking {
+        var checks = 0
+        execution.onShown = { checks++ }
+        val starts = DownloadJobStarts(this, execution)
+        starts.start(1, { awaitCancellation() }) { error("Stopped") }
+        execution.shown(true)
+        execution.shown(true)
+        execution.shown(false)
+        assertTrue(execution.mayRun.value)
+        execution.shown(true)
+        starts.stop(1)
+        assertEquals(2, checks)
+    }
+
+    @Test
+    fun throwingFromWorkOrCleanupGivesUpTheHoldAndAllowsAnotherStart() = runBlocking {
+        supervisorScope {
+            val failures = mutableListOf<Throwable>()
+            val handler = CoroutineExceptionHandler { _, failure -> failures += failure }
+            val starts = DownloadJobStarts(CoroutineScope(coroutineContext + handler), execution)
+            val answers = mutableListOf<Boolean>()
+            starts.start(1, { error("Work failed") }) { answers += it }.join()
+            assertFalse(execution.mayRun.value)
+            assertTrue(starts.stop(1))
+            starts.start(1, { false }, release = { error("Cleanup failed") }) { answers += it }.join()
+            assertFalse(execution.mayRun.value)
+            starts.start(1, { false }) { answers += it }.join()
+            assertEquals(listOf(true, false, false), answers)
+            assertEquals(2, failures.size)
+        }
+    }
 
     @Test
     fun hidingDoesNotStopAJobAndItsStopGivesUpTheQueueImmediately() = runBlocking {
