@@ -309,13 +309,15 @@ class LibraryRefreshTest {
     @Test
     fun eachTitleGetsWhatItsRefreshCameTo() = refreshTest {
         val source = source(0)
-        val (fine, refused, failing, gone) = order(listOf(title(source, "/a"), title(source, "/b"), title(source, "/c"), title(source, "/d")))
-        val keys = mapOf(key(fine) to fine, key(refused) to refused, key(failing) to failing)
+        // A title after the failing one shows that its failure is not the source's.
+        val (fine, refused, failing, after, gone) = order(listOf(title(source, "/a"), title(source, "/b"), title(source, "/c"), title(source, "/d"), title(source, "/e")))
+        val keys = mapOf(key(fine) to fine, key(refused) to refused, key(failing) to failing, key(after) to after)
         answering = { title ->
             when (keys[title.key]) {
                 fine -> listed(title, chapters = 3).also { db.write { it.removeEdition(gone, Clock.System.now()) } }
                 refused -> listed(title, chapters = 2).let { it.copy(chapters = it.chapters + it.chapters.first()) }
                 failing -> throw SourceFailure(SourceProblem.ServerFailed)
+                after -> listed(title, chapters = 2)
                 else -> error("${title.key} was asked")
             }
         }
@@ -328,11 +330,12 @@ class LibraryRefreshTest {
                 RefreshResult(fine, RefreshOutcome.Refreshed, 2),
                 RefreshResult(refused, RefreshOutcome.ListingRefused),
                 RefreshResult(failing, RefreshOutcome.SourceFailed),
+                RefreshResult(after, RefreshOutcome.Refreshed, 1),
                 RefreshResult(gone, RefreshOutcome.Skipped),
             ),
             results(end.run),
         )
-        assertEquals(listOf(fine, refused, failing).map { key(it) }, asked)
+        assertEquals(listOf(fine, refused, failing, after).map { key(it) }, asked)
         assertEquals(1, db.read { it.remote.remoteChapters(refused).size })
     }
 
