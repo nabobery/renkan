@@ -9,6 +9,41 @@ import kotlin.test.assertTrue
 
 class DownloadJobPolicyTest {
     @Test
+    fun backgroundStartsUseExpeditedWorkWhenAvailableAndKeepTheNetworkOnFallback() {
+        for (sdk in listOf(26, 30, 31, 33, 34, 37)) {
+            val tries = mutableListOf<Transfer>()
+            val scheduler = DownloadJobScheduler(sdk, {}) { kind, id, strict ->
+                assertEquals(DownloadJobScheduler.JOB_ID, id)
+                assertFalse(strict)
+                tries += kind
+                kind == Transfer.Regular
+            }
+            assertTrue(scheduler.backgroundStarted(unmeteredOnly = false))
+            val expected = if (sdk >= 31) listOf(Transfer.Expedited, Transfer.Regular) else listOf(Transfer.Regular)
+            assertEquals(expected, tries)
+        }
+    }
+
+    @Test
+    fun aJobHoldAloneDoesNotPermitAUserInitiatedTransfer() {
+        val execution = DownloadExecution()
+        val tries = mutableListOf<Transfer>()
+        val scheduler = DownloadJobScheduler(34, {}) { kind, id, strict ->
+            assertTrue(strict)
+            assertEquals(if (kind == Transfer.UserInitiated) DownloadJobScheduler.PERSON_ID else DownloadJobScheduler.JOB_ID, id)
+            tries += kind
+            true
+        }
+        execution.acquire(1)
+        assertTrue(scheduler.personStarted(execution))
+        execution.shown(true)
+        assertTrue(scheduler.personStarted(execution))
+        assertTrue(scheduler.backgroundStarted())
+        execution.release(1)
+        assertEquals(listOf(Transfer.Expedited, Transfer.UserInitiated, Transfer.Expedited), tries)
+    }
+
+    @Test
     fun anEmptyQueueWithdrawsAnEarlierWarningFromAllActiveJobs() {
         val notices = JobNotices<Int>()
         notices.start(1, 1)

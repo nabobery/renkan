@@ -35,39 +35,44 @@ internal fun scheduleTransfer(first: Transfer, cancel: (Int) -> Unit = {}, sched
 }
 
 /** Schedule after the requests commit. A notification action always uses [backgroundStarted]. */
-class DownloadJobScheduler(context: Context) {
-    private val scheduler = context.getSystemService(JobScheduler::class.java)
-    private val service = ComponentName(context, DownloadJobService::class.java)
-    private val application = context.applicationContext as HasDownloadJobs
-
-    private fun cancelPending(id: Int) = application.downloadJobs.execution.cancelPending(id, scheduler::cancel)
+class DownloadJobScheduler internal constructor(
+    private val sdk: Int,
+    private val cancelPending: (Int) -> Unit,
+    private val submit: (Transfer, id: Int, unmeteredOnly: Boolean) -> Boolean,
+) {
+    private constructor(jobs: AndroidTransfers) : this(Build.VERSION.SDK_INT, jobs::cancelPending, jobs::submit)
+    constructor(context: Context) : this(AndroidTransfers(context))
 
     @RequiresPermission(Manifest.permission.RUN_USER_INITIATED_JOBS)
     fun personStarted(execution: DownloadExecution, unmeteredOnly: Boolean = true): Boolean =
-        scheduleTransfer(transfer(Build.VERSION.SDK_INT, person = true, shown = execution.isShown()), ::cancelPending) {
-            if (Build.VERSION.SDK_INT >= 34 && it == Transfer.UserInitiated) {
-                submit(builder(PERSON_ID, unmeteredOnly).setUserInitiated(true))
-            } else {
-                schedule(it, unmeteredOnly)
-            }
-        }
+        start(transfer(sdk, person = true, shown = execution.isShown()), unmeteredOnly)
 
     fun backgroundStarted(unmeteredOnly: Boolean = true): Boolean =
-        scheduleTransfer(transfer(Build.VERSION.SDK_INT, person = false, shown = false), ::cancelPending) { schedule(it, unmeteredOnly) }
+        start(transfer(sdk, person = false, shown = false), unmeteredOnly)
 
-    internal fun regular(unmeteredOnly: Boolean) = schedule(Transfer.Regular, unmeteredOnly, CONTINUATION_ID)
-
-    private fun builder(id: Int, unmeteredOnly: Boolean) = JobInfo.Builder(id, service)
-        .setRequiredNetworkType(if (unmeteredOnly) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY)
-        .setExtras(PersistableBundle().apply { putBoolean(UNMETERED, unmeteredOnly) })
-
-    private fun schedule(transfer: Transfer, unmeteredOnly: Boolean, id: Int = JOB_ID): Boolean {
-        val info = builder(id, unmeteredOnly)
-        if (Build.VERSION.SDK_INT >= 31 && transfer == Transfer.Expedited) info.setExpedited(true)
-        return submit(info)
+    private fun start(first: Transfer, unmeteredOnly: Boolean) = scheduleTransfer(first, cancelPending) {
+        submit(it, if (it == Transfer.UserInitiated) PERSON_ID else JOB_ID, unmeteredOnly)
     }
 
-    private fun submit(info: JobInfo.Builder) = scheduler.schedule(info.build()) == JobScheduler.RESULT_SUCCESS
+    internal fun regular(unmeteredOnly: Boolean) = submit(Transfer.Regular, CONTINUATION_ID, unmeteredOnly)
+
+    private class AndroidTransfers(context: Context) {
+        private val scheduler = context.getSystemService(JobScheduler::class.java)
+        private val service = ComponentName(context, DownloadJobService::class.java)
+        private val application = context.applicationContext as HasDownloadJobs
+
+        fun cancelPending(id: Int) = application.downloadJobs.execution.cancelPending(id, scheduler::cancel)
+
+        @RequiresPermission(Manifest.permission.RUN_USER_INITIATED_JOBS, conditional = true)
+        fun submit(transfer: Transfer, id: Int, unmeteredOnly: Boolean): Boolean {
+            val info = JobInfo.Builder(id, service)
+                .setRequiredNetworkType(if (unmeteredOnly) JobInfo.NETWORK_TYPE_UNMETERED else JobInfo.NETWORK_TYPE_ANY)
+                .setExtras(PersistableBundle().apply { putBoolean(UNMETERED, unmeteredOnly) })
+            if (Build.VERSION.SDK_INT >= 34 && transfer == Transfer.UserInitiated) info.setUserInitiated(true)
+            if (Build.VERSION.SDK_INT >= 31 && transfer == Transfer.Expedited) info.setExpedited(true)
+            return scheduler.schedule(info.build()) == JobScheduler.RESULT_SUCCESS
+        }
+    }
 
     internal companion object {
         const val JOB_ID = 1034
