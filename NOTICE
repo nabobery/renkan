@@ -12,6 +12,14 @@ at the same commit. Renkan changed these files.
 Renkan's settings screen adapts SettingsDownloadScreen.kt and SettingsLibraryScreen.kt from Mihon
 (https://github.com/mihonapp/mihon) at commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e. Apache License 2.0.
 
+Renkan's reader controls in ReaderScreen.kt are based on these files from Mihon (https://github.com/mihonapp/mihon,
+commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e). Apache License 2.0. Renkan changed these files.
+- app/src/main/java/eu/kanade/presentation/reader/appbars/ReaderAppBars.kt
+- app/src/main/java/eu/kanade/presentation/reader/appbars/ReaderTopBar.kt
+- app/src/main/java/eu/kanade/presentation/reader/appbars/ReaderBottomBar.kt
+- app/src/main/java/eu/kanade/presentation/reader/ReaderPageIndicator.kt
+- app/src/main/java/eu/kanade/presentation/reader/settings/ReaderSettingsDialog.kt
+
 Renkan adapted SourcesScreen.kt and WebsiteSources.kt from files licensed under the Apache License 2.0.
 
 - Mihon (https://github.com/mihonapp/mihon), commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e
