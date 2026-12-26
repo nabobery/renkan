@@ -69,6 +69,7 @@ fun main() {
             if (!quitting) {
                 quitting = true
                 interfaceScope.launch {
+                    settings.close()
                     schedule.close()
                     exports.close()
                     backups.end()

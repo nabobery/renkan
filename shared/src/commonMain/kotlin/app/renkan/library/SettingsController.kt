@@ -53,6 +53,12 @@ class SettingsController(
     private val mutableState = MutableStateFlow<SettingsState>(SettingsState.Loading)
     internal val state = mutableState.asStateFlow()
     private val serial = Mutex()
+    private var closed = false
+
+    /** Waits for earlier writes and their listeners. Later requests cannot access the library. */
+    suspend fun close() {
+        serial.withLock { closed = true }
+    }
 
     internal fun load() = submit {
         mutableState.compareAndSet(SettingsState.Unavailable, SettingsState.Loading)
@@ -129,6 +135,7 @@ class SettingsController(
             if (edit != null && !begin(edit)) return@launch
             try {
                 serial.withLock {
+                    if (closed) return@withLock
                     try {
                         action()
                     } catch (cancelled: CancellationException) {
