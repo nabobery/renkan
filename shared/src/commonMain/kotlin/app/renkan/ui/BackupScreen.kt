@@ -120,9 +120,9 @@ internal fun BackupScreen(
     }
     var focusedResult by rememberSaveable { mutableStateOf<Int?>(null) }
     val merge = frame?.merge?.takeIf { state == BackupState.Merging }
-    val comparison = merge?.comparison?.takeIf { merge.stage != MergeStage.Asking }
+    val comparison = merge?.comparison?.takeIf { merge.stage == MergeStage.Compared }
     // What is typed is private, so it is never saved.
-    val names = remember(comparison, frame?.listingVersion) { mutableStateMapOf<Int, String>() }
+    val names = remember(window, comparison, frame?.listingVersion) { mutableStateMapOf<Int, String>() }
     // Only the opaque number of the comparison, so that a recreated screen leaves the focus where the person moved it.
     var focusedComparison by rememberSaveable { mutableStateOf<Long?>(null) }
     val listState = rememberLazyListState()
@@ -130,8 +130,12 @@ internal fun BackupScreen(
     LaunchedEffect(previewResult, listState) {
         if (previewResult == null) focusedResult = null else if (focusedResult != previewResult) listState.scrollToItem(0)
     }
-    LaunchedEffect(comparison != null) {
-        if (comparison == null) focusedComparison = null else if (focusedComparison != comparison) listState.scrollToItem(0)
+    LaunchedEffect(comparison, listState) {
+        if (comparison == null) focusedComparison = null
+        else if (focusedComparison != comparison) {
+            // The file and destination can each fill the viewport before the result heading is composed.
+            listState.scrollToItem(2)
+        }
     }
     Scaffold(
         modifier = modifier,
@@ -158,7 +162,7 @@ internal fun BackupScreen(
                         CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.size(12.dp))
                     }
-                    NoticeLine(notice)
+                    NoticeLine(notice, Modifier.semantics { liveRegion = LiveRegionMode.Polite })
                 }
                 LazyColumn(
                     Modifier.weight(1f).fillMaxWidth(),
@@ -203,7 +207,7 @@ internal fun BackupScreen(
 }
 
 @Composable
-private fun BackupSection(title: String? = null, content: @Composable () -> Unit) {
+internal fun BackupSection(title: String? = null, content: @Composable () -> Unit) {
     Surface(
         modifier = Modifier.repositoryContent(),
         shape = MaterialTheme.shapes.large,
@@ -219,11 +223,8 @@ private fun BackupSection(title: String? = null, content: @Composable () -> Unit
 }
 
 @Composable
-private fun NoticeLine(text: String) {
-    Text(
-        text, Modifier.repositoryContent().semantics { liveRegion = LiveRegionMode.Polite },
-        style = MaterialTheme.typography.bodyMedium,
-    )
+internal fun NoticeLine(text: String, modifier: Modifier = Modifier) {
+    Text(text, modifier.repositoryContent(), style = MaterialTheme.typography.bodyMedium)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -276,7 +277,7 @@ private fun Receipt(result: RestoreStatus, last: RestoreStatus.Imported?, visit:
         RestoreStatus.Loading -> NoticeLine("Checking the last import…")
         RestoreStatus.NotApplied -> NoticeLine("The import was not applied. Choose the file again to start over.")
         is RestoreStatus.NotMerged -> {
-            Line(
+            NoticeLine(
                 when (result.reason) {
                     MergeRefusal.Stale -> "Your library changed after the review, so nothing was imported. Compare the file again."
                     MergeRefusal.TooLarge -> "Your library is now too large to compare with the file on this device, so nothing was imported."
@@ -299,15 +300,7 @@ private fun Receipt(result: RestoreStatus, last: RestoreStatus.Imported?, visit:
 
 @Composable
 private fun Imported(result: RestoreStatus.Imported, title: String) {
-    BackupSection {
-        Text(
-            "$title · ${result.at}",
-            Modifier.semantics {
-                heading()
-                liveRegion = LiveRegionMode.Polite
-            },
-            style = MaterialTheme.typography.titleMedium,
-        )
+    BackupSection("$title · ${result.at}") {
         Line("Selected groups · ${result.groups.joinToString { it.name.words() }}")
         if (result.discrepancy) Line("Recorded totals differ from the preview. These are the recorded totals.")
         if (result.isMerge) result.mergeLines().forEach { Line(it) }

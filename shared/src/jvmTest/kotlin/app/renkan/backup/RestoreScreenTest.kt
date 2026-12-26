@@ -13,6 +13,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.SemanticsNodeInteraction
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
@@ -39,6 +40,8 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import app.renkan.catalog.proto
 import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.rawExecute
+import app.renkan.library.storage.seed
 import app.renkan.source.SourcesState
 import app.renkan.ui.BackupScreen
 import app.renkan.ui.RenkanApp
@@ -247,8 +250,52 @@ class RestoreScreenTest {
             assertTrue(reads.get() > 0)
             assertEquals(1, f.maps)
             val receipt = onNodeWithText("Last import", substring = true).fetchSemanticsNode()
-            assertEquals(LiveRegionMode.Polite, receipt.config.getOrNull(SemanticsProperties.LiveRegion))
+            assertEquals(null, receipt.config.getOrNull(SemanticsProperties.LiveRegion))
+            onNode(SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)).assertExists()
             assertEquals(1, f.driver.writes)
+        }
+    }
+
+    @Test
+    fun recoveringAMergeReportsTheRecordedTotalsWhenTheyDiffer() = libraryTest { path ->
+        seed(path) { series(7, "first") }
+        val f = RestoreFixture(path, available = 1L shl 30, merge = MergeProbe().policy)
+        try {
+            f.ready()
+            f.driver.seesMerges = true
+            f.driver.afterCommit = {
+                f.driver.refuseReceipt = true
+                throw java.io.IOException()
+            }
+            val w = withTimeout(10_000) { f.opened { series(7, "new") { text(3, "Added") } } }
+            withTimeout(10_000) {
+                w.comparedWith()
+                w.reviewedMerge().confirm()
+                w.status.first { it == RestoreStatus.Unknown }
+            }
+            rawExecute(path, """
+                UPDATE import_receipt_count SET count = 7
+                WHERE attempt_id = (SELECT attempt_id FROM import_commit ORDER BY sequence DESC LIMIT 1)
+                AND record = 'title' AND outcome = 'stored'
+            """.trimIndent())
+            f.driver.refuseReceipt = false
+            runComposeUiTest {
+                setContent { RenkanApp(library = f.library, backups = w) }
+                onNodeWithText("Check a backup").performClick()
+                onNodeWithText("Check again").performScrollTo().performClick()
+                waitUntil(timeoutMillis = 10_000) { w.status.value is RestoreStatus.Imported }
+                val recorded = w.status.value as RestoreStatus.Imported
+                assertTrue(recorded.discrepancy && recorded.isMerge)
+                val warning = onNodeWithText("Recorded totals differ from the preview. These are the recorded totals.")
+                assertEquals(null, warning.fetchSemanticsNode().config.getOrNull(SemanticsProperties.LiveRegion))
+                val heading = onNodeWithText("Last import · ${recorded.at}").fetchSemanticsNode()
+                assertEquals(null, heading.config.getOrNull(SemanticsProperties.LiveRegion))
+                onNodeWithText("Titles · 7 stored").performScrollTo().assertIsDisplayed()
+                onAllNodesWithText("Earlier import", substring = true).assertCountEquals(0)
+            }
+            assertEquals(1, f.driver.writes)
+        } finally {
+            f.end()
         }
     }
 
