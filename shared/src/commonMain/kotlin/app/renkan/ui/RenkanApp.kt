@@ -28,6 +28,7 @@ import app.renkan.library.LibraryPublications
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
+import app.renkan.library.NotificationStatus
 import app.renkan.library.SettingsController
 import app.renkan.library.downloads.Downloads
 import app.renkan.library.storage.RepositoryId
@@ -35,6 +36,7 @@ import app.renkan.source.LinkSourceSelection
 import app.renkan.source.PendingSourceLink
 import app.renkan.source.Sources
 import kotlinx.coroutines.CoroutineStart
+import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.launch
 
 internal class RestoreVisibility {
@@ -69,6 +71,8 @@ fun RenkanApp(
     exports: BackupExports? = null,
     settings: SettingsController? = null,
     downloads: Downloads? = null,
+    notificationStatus: StateFlow<NotificationStatus>? = null,
+    onOpenNotificationSettings: () -> Unit = {},
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
 ) {
     RenkanTheme(darkTheme = darkTheme) {
@@ -212,7 +216,13 @@ fun RenkanApp(
                 library?.retryListing()
             }
             backHandler(true, leaveDownloads)
-            key(downloads) { DownloadQueueScreen(downloads, onBack = leaveDownloads) }
+            key(downloads) {
+                DownloadQueueScreen(
+                    downloads, onBack = leaveDownloads,
+                    notificationStatus = notificationStatus?.collectAsState()?.value ?: NotificationStatus.NotApplicable,
+                    onOpenNotificationSettings = onOpenNotificationSettings,
+                )
+            }
         } else if (repositories != null && showingRepositories) {
             saved.SaveableStateProvider("repositories") { Repositories(repositories, extensions, onBack = { showingRepositories = false }, backHandler) }
         } else if (sources != null && showingSources) {

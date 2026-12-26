@@ -16,11 +16,15 @@ import androidx.lifecycle.viewmodel.initializer
 import androidx.lifecycle.viewModelScope
 import androidx.lifecycle.viewmodel.viewModelFactory
 import app.renkan.backup.BackupFiles
+import app.renkan.library.NotificationStatus
+import app.renkan.library.androidNotificationStatus
 import app.renkan.source.MAX_SEARCH_TEXT
 import app.renkan.ui.RenkanApp
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
     private var shared by mutableStateOf<String?>(null)
+    private val notificationStatus = MutableStateFlow(NotificationStatus.NotApplicable)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         enableEdgeToEdge()
@@ -35,6 +39,8 @@ class MainActivity : ComponentActivity() {
                 library = application.library,
                 settings = application.settings,
                 downloads = application.downloads.controller.collectAsState().value,
+                notificationStatus = notificationStatus,
+                onOpenNotificationSettings = { openNotificationSettings() },
                 repositories = application.repositories,
                 extensions = application.extensions,
                 sources = application.sources,
@@ -49,6 +55,21 @@ class MainActivity : ComponentActivity() {
     override fun onStart() {
         super.onStart()
         (application as RenkanApplication).activityShown(true)
+        refreshNotificationStatus()
+    }
+
+    override fun onResume() {
+        super.onResume()
+        refreshNotificationStatus()
+    }
+
+    override fun onWindowFocusChanged(hasFocus: Boolean) {
+        super.onWindowFocusChanged(hasFocus)
+        if (hasFocus) refreshNotificationStatus()
+    }
+
+    private fun refreshNotificationStatus() {
+        notificationStatus.value = androidNotificationStatus(this)
     }
 
     override fun onStop() {

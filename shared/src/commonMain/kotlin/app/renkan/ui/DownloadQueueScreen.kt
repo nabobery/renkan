@@ -10,12 +10,17 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
@@ -23,6 +28,8 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -55,6 +62,7 @@ import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.zIndex
+import app.renkan.library.NotificationStatus
 import app.renkan.library.downloads.DOWNLOADING_WORDS
 import app.renkan.library.downloads.DownloadQueueRow
 import app.renkan.library.downloads.DownloadQueueSection
@@ -72,12 +80,19 @@ internal const val DOWNLOAD_ROW_TAG = "download-row"
 internal const val NO_DOWNLOADS = "No downloads"
 
 @Composable
-internal fun DownloadQueueScreen(downloads: Downloads, onBack: () -> Unit) {
+internal fun DownloadQueueScreen(
+    downloads: Downloads,
+    onBack: () -> Unit,
+    notificationStatus: NotificationStatus = NotificationStatus.NotApplicable,
+    onOpenNotificationSettings: () -> Unit = {},
+) {
     val state by downloads.state.collectAsState()
     DownloadQueueScreen(
         state, onBack, downloads::pauseAll, downloads::resumeAll, downloads::cancel, downloads::retry,
         downloads::pause, downloads::moveTo, message = downloads.message.collectAsState().value,
         dismissMessage = downloads::dismissMessage,
+        notificationStatus = notificationStatus,
+        onOpenNotificationSettings = onOpenNotificationSettings,
     )
 }
 
@@ -97,6 +112,8 @@ fun DownloadQueueScreen(
     modifier: Modifier = Modifier,
     message: String? = null,
     dismissMessage: () -> Unit = {},
+    notificationStatus: NotificationStatus = NotificationStatus.NotApplicable,
+    onOpenNotificationSettings: () -> Unit = {},
 ) {
     Scaffold(
         modifier = modifier,
@@ -140,27 +157,58 @@ fun DownloadQueueScreen(
         },
         contentWindowInsets = WindowInsets.safeDrawing,
     ) { innerPadding ->
+        val content = Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding)
         if (state.rows.isEmpty()) {
-            Box(Modifier.fillMaxSize().padding(innerPadding).padding(horizontal = 24.dp), contentAlignment = Alignment.Center) {
-                Text(
-                    if (state.loading) "Loading downloads…" else NO_DOWNLOADS,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    style = MaterialTheme.typography.bodyMedium,
-                    textAlign = TextAlign.Center,
-                )
+            BoxWithConstraints(content) {
+                Column(Modifier.fillMaxWidth().verticalScroll(rememberScrollState()).heightIn(min = maxHeight)) {
+                    if (notificationStatus.downloadsOff) NotificationsOffRow(onOpenNotificationSettings)
+                    Spacer(Modifier.weight(1f))
+                    Text(
+                        if (state.loading) "Loading downloads…" else NO_DOWNLOADS,
+                        modifier = Modifier.fillMaxWidth().padding(horizontal = 24.dp),
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        style = MaterialTheme.typography.bodyMedium,
+                        textAlign = TextAlign.Center,
+                    )
+                    Spacer(Modifier.weight(1f))
+                }
             }
             return@Scaffold
         }
         val list = rememberLazyListState()
         val positions = remember(state) { state.rows.mapIndexed { index, row -> row.key to index }.toMap() }
-        LazyColumn(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding), state = list) {
-            state.sections.forEach { section ->
-                item(key = section.key) { SectionHeader(section) }
+        LazyColumn(content, state = list) {
+            state.sections.forEachIndexed { sectionIndex, section ->
+                item(key = section.key) {
+                    if (sectionIndex == 0 && notificationStatus.downloadsOff) NotificationsOffRow(onOpenNotificationSettings)
+                    SectionHeader(section)
+                }
                 itemsIndexed(section.rows, key = { _, row -> row.key }) { index, row ->
                     QueueItem(row, index, section, list, positions, onCancel, onRetry, onPause, onMove)
                 }
             }
         }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+internal fun NotificationsOffRow(onOpenSettings: () -> Unit) {
+    FlowRow(
+        Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f).semantics(mergeDescendants = true) {}) {
+            Text("Download notifications are off", style = MaterialTheme.typography.titleSmall)
+            Text(
+                "Download progress won't show outside the app.",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        TextButton(onClick = onOpenSettings) { Text("Open settings") }
     }
 }
 
