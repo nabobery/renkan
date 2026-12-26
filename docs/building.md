@@ -139,6 +139,23 @@ When `agent-heavy` is on `PATH`, the scripts run Gradle, emulator boots and devi
 
 The scripts' own tests use fake tools and need no device: `python3 -B -m unittest tools/device/test_device_tools.py`.
 
+### Serving chapters for an offline reading demo
+
+Use a fresh, disposable **Renkan fixture** install with the download and retention controls. Keep a network allowed by the download settings active until the chapters finish. USB forwarding alone does not satisfy that check. All fixture traffic stays on loopback.
+
+Build the extension offline, then start the server with `ANDROID_SERIAL` set or pass `--serial` with the device you chose. Only the build below includes the demo module. It generates a signing key under the module's `build/` and reuses it until cleaned.
+
+```sh
+tools/gradle.sh --offline -Pkotlin.incremental=false -Pkotlin.compiler.execution.strategy=in-process -Prenkan.demoSource=true :demoSource:assembleRelease
+tools/device/demo-source.py start
+```
+
+1. In **Extension repositories**, add `http://127.0.0.1:8080/index.pb`. Install **Renkan offline fixture** inside Renkan and approve its signer. Under **Sources**, set it up, approve just that loopback site, browse to **Renkan Offline Demo** and add it to the library.
+2. Queue all six chapters. Each has 24 numbered pages, delayed by 0.75 seconds each (adjust with `--delay` in seconds). Pause partway through a chapter and resume. Compare the page requests in `build/demo-source/pages.log` with the queue's progress. A pending request can appear again.
+3. Once all chapters finish, turn the source off. Press Ctrl-C in the terminal before disconnecting USB. This closes the server and removes its own reverse mapping. Enable airplane mode, restart Renkan and read the downloads.
+4. Complete chapters 1–3 and bookmark chapter 2. Leave progress in chapter 4 and keep chapter 5 open. Set retention to keep the last eligible chapter per title. Check that chapter 1 loses its copy, chapter 3 keeps its copy, and the bookmark, saved position and open chapter stay intact.
+5. Restore the previous network settings and remove only the disposable fixture install. The helper never installs or removes an app.
+
 ## Local files
 
 Android and desktop support **Add CBZ file** and **Add folder**. The iPhone and iPad app still shows an empty library.

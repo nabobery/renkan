@@ -22,6 +22,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -51,6 +53,9 @@ class OfflineStore private constructor(
 
     /** Held while a lease is taken and while a copy is marked for deletion, so the two never overlap. */
     private val selection = Mutex()
+
+    /** Held while [dropDamaged] compares a copy's files, so a repair never judges pages another one changed meanwhile. */
+    private val repairs = Mutex()
 
     /** Guards the fields below. Never held across a suspension. */
     private val state = Any()
@@ -137,7 +142,54 @@ class OfflineStore private constructor(
     suspend fun pages(lease: OfflineLease): StoredPages? {
         requireOwn(lease)
         val stored = rows.copy(lease.copy)?.takeIf { it.copy.state != OfflineCopyState.Releasing } ?: return null
-        return StoredPages(root.resolve(lease.copy.value), stored.copy, stored.pages)
+        return StoredPages(root.resolve(lease.copy.value), stored.copy, stored.pages, files)
+    }
+
+    /**
+     * Forgets the kept pages of [copy] whose files no longer hold what was kept, so that a download keeps them again, and
+     * returns them. Each file is read whole against its size and digest, and pages that read back intact stay. A damaged
+     * page's file is deleted before its row: while the row is there nothing downloads the page, and a crash between the
+     * two loses only the row at the next start. A repair cancelled before it deletes anything changes nothing, and one
+     * that began deleting finishes.
+     * One repair runs at a time, and a download that kept a page before it was forgotten keeps it again. [beforeDeleting]
+     * runs once damaged pages were found and before anything is deleted, and when it throws, nothing is deleted or forgotten.
+     *
+     * @throws OfflineCopyStaleException when the copy is being deleted.
+     * @throws OfflineStorageException when the copy's folder became a link. Nothing is deleted or forgotten then.
+     * @throws StoredPageUnreadableException when the device failed to read a page, so what is damaged can't be told.
+     *   Nothing is deleted or forgotten then.
+     */
+    suspend fun dropDamaged(copy: OfflineCopyId, beforeDeleting: suspend () -> Unit = {}): List<PageId> =
+        repairs.withLock { lease(copy).use { lease -> repair(lease, beforeDeleting) } }
+
+    private suspend fun repair(lease: OfflineLease, beforeDeleting: suspend () -> Unit): List<PageId> {
+        val copy = lease.copy
+        val stored = pages(lease) ?: return emptyList()
+        val folder = root.resolve(copy.value)
+        val damaged = withContext(Dispatchers.IO) {
+            stored.pages.filterNot { page -> readsBack(stored, page.pageId) }
+        }
+        if (damaged.isEmpty()) return emptyList()
+        beforeDeleting()
+        currentCoroutineContext().ensureActive()
+        // Once a file is deleted, its row is forgotten too, so a download keeps the page again.
+        return withContext(NonCancellable + Dispatchers.IO) {
+            if (files.attributes(folder)?.isSymbolicLink == true) {
+                throw OfflineStorageException(OfflineStorageFailure.Unavailable, "The download's folder is a link.")
+            }
+            damaged.forEach { Files.deleteIfExists(folder.resolve(it.ordinal.toString())) }
+            damaged.map { it.pageId }.also { rows.dropPages(mapOf(copy to it)) }
+        }
+    }
+
+    private fun readsBack(stored: StoredPages, page: PageId): Boolean = try {
+        stored.open(page).use { stream ->
+            val buffer = ByteArray(DEFAULT_BUFFER_SIZE)
+            while (stream.read(buffer) >= 0) Unit
+        }
+        true
+    } catch (_: StoredPageException) {
+        false
     }
 
     /**

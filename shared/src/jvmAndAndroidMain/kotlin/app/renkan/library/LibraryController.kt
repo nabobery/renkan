@@ -26,9 +26,20 @@ import app.renkan.library.index.ChapterPages
 import app.renkan.library.index.EntryNames
 import app.renkan.library.index.EntryRole
 import app.renkan.library.index.LocalChapterIndexer
+import app.renkan.library.offline.DownloadUnavailableException
+import app.renkan.library.offline.Downloads
+import app.renkan.library.offline.NewDownloadPages
+import app.renkan.library.offline.OfflineChapters
+import app.renkan.library.offline.StoredPageUnreadableException
 import app.renkan.library.storage.CategoryImpact
+import app.renkan.library.storage.DownloadFailure
+import app.renkan.library.storage.DownloadRequestStaleException
+import app.renkan.library.storage.DownloadStatus
+import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.ImportedCollectionFacts
 import app.renkan.library.storage.ImportedSeriesMatch
+import app.renkan.library.storage.OfflineCopy
+import app.renkan.library.storage.OfflineCopyState
 import app.renkan.library.storage.RemoteEditionListing
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceLinkNoOverlapException
@@ -74,10 +85,13 @@ import app.renkan.library.storage.carry
 import app.renkan.library.storage.hasContentOf
 import app.renkan.library.storage.lacksDetailsOf
 import app.renkan.reader.ChapterReader
+import app.renkan.reader.ChapterOrigin
 import app.renkan.reader.ChapterUnavailableException
 import app.renkan.reader.LoadedChapter
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderSession
+import app.renkan.source.SourceFailure
+import app.renkan.source.explanation
 import java.io.File
 import java.io.IOException
 import java.util.concurrent.ConcurrentHashMap
@@ -152,6 +166,8 @@ class LibraryController internal constructor(
     private val remoteChapters: RemoteChapters? = null,
     private val links: RemoteLinks? = null,
     private val beforeReading: () -> suspend () -> Unit = { {} },
+    private val offline: OfflineChapters? = null,
+    private val downloads: Downloads? = null,
     open: suspend (String) -> LibraryDatabase = { LibraryDatabase.open(it) },
 ) : LocalLibrary {
 
@@ -165,7 +181,12 @@ class LibraryController internal constructor(
         remoteChapters: RemoteChapters? = null,
         links: RemoteLinks? = null,
         beforeReading: () -> suspend () -> Unit = { {} },
-    ) : this(databasePath, documents, picker, grants, scope, LocalChapterIndexer(), {}, reading, remoteChapters, links, beforeReading)
+        offline: OfflineChapters? = null,
+        downloads: Downloads? = null,
+    ) : this(
+        databasePath, documents, picker, grants, scope, LocalChapterIndexer(), {}, reading, remoteChapters, links, beforeReading,
+        offline = offline, downloads = downloads,
+    )
 
     private val mutableState = LibraryPublications(LibraryState(readsSources = reading != null && remoteChapters != null))
     override val state: StateFlow<LibraryState> = mutableState
@@ -651,7 +672,7 @@ class LibraryController internal constructor(
         val edition = state.value.editions.firstOrNull { it.id == editionId } ?: return
         val title = if (edition.importedFrom == null) edition.label() else "Imported title"
         editAlone(refusal = "“$title” wasn't removed because another action was running. Try again.") { db ->
-            db.write { it.removeEdition(editionId, Clock.System.now()) }
+            removingTitles { db.write { it.removeEdition(editionId, Clock.System.now()) } }
             val kept = if (edition.importedFrom != null) {
                 "Renkan keeps the imported chapters and reading data so you can restore them."
             } else if (edition.fromSource) {
@@ -967,6 +988,7 @@ class LibraryController internal constructor(
             startClosing(leaving)
             attach(chapter, reading, carried)
         }
+        forgetDownloadAgain()
         publishSession()
     }
 
@@ -981,7 +1003,61 @@ class LibraryController internal constructor(
             startClosing(leaving)
             attach(chapter, reading, CarriedLayout(leaving.readingLayout, atEnd = false), replacing = revision)
         }
+        forgetDownloadAgain()
         publishSession()
+    }
+
+    /** Runs [removal] while no Download again deletes pages of a title it checked is in the library, or asks for it. */
+    private suspend fun <T> removingTitles(removal: suspend () -> T): T = downloads.let { if (it != null) it.removingTitles(removal) else removal() }
+
+    override fun downloadAgain(chapterId: ChapterId) {
+        val downloads = downloads ?: return
+        val asking = DownloadAgainState(chapterId, pending = true)
+        // One is asked for at a time in a visit, so a second tap while it runs does nothing.
+        while (true) {
+            val before = mutableState.value
+            if (before.downloadAgain?.pending == true) return
+            if (mutableState.compareAndSet(before, before.copy(downloadAgain = asking))) break
+        }
+        scope.launch {
+            var outcome = DOWNLOAD_NOT_ASKED
+            try {
+                outcome = try {
+                    val request = downloads.downloadAgain(chapterId)
+                    if (request.status == DownloadStatus.Waiting(DownloadWait.AccountChanged)) DOWNLOAD_AWAITS_ACCOUNT else DOWNLOADING_AGAIN
+                } catch (cancelled: CancellationException) {
+                    throw cancelled
+                } catch (_: DownloadRequestStaleException) {
+                    DOWNLOAD_NOT_IN_LIBRARY
+                } catch (_: StoredPageUnreadableException) {
+                    DOWNLOAD_NOT_CHECKED
+                } catch (_: Exception) {
+                    DOWNLOAD_NOT_ASKED
+                }
+            } finally {
+                mutableState.update { if (it.downloadAgain === asking) it.copy(downloadAgain = DownloadAgainState(chapterId, pending = false, outcome)) else it }
+            }
+            publishListing()
+        }
+    }
+
+    override fun useNewDownloadPages(chapterId: ChapterId) {
+        val downloads = downloads ?: return
+        scope.launch {
+            val notice = try {
+                when (downloads.useNewPages(chapterId)) {
+                    NewDownloadPages.Queued -> DOWNLOADING_NEW_PAGES
+                    NewDownloadPages.SamePages -> DOWNLOAD_PAGES_SAME
+                    NewDownloadPages.NotListed -> DOWNLOAD_NOT_LISTED
+                    NewDownloadPages.Stale -> DOWNLOAD_CHANGED
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                describe(failure)
+            }
+            publishListing(Outcome(notice))
+        }
     }
 
     /**
@@ -1017,7 +1093,16 @@ class LibraryController internal constructor(
             attached = null
             startClosing(session)
         }
+        forgetDownloadAgain()
         publishSession()
+    }
+
+    /**
+     * Forgets Download again once the reader that asked for it is left, however it is left. One still being asked for
+     * goes on, and says nothing more, so the next visit shows nothing of it and can ask for its own.
+     */
+    private fun forgetDownloadAgain() {
+        mutableState.update { if (it.downloadAgain != null) it.copy(downloadAgain = null) else it }
     }
 
     /** Closes [session] after the chapter closing before it, as the latest [closing]. Called under [sessions]. */
@@ -1052,6 +1137,9 @@ class LibraryController internal constructor(
         val progress: ReadingProgress,
         val revisions: List<ManifestRevision>,
         val claimedPlace: ClaimedPlace?,
+        /** The download of the current revision, and whether the chapter's source still lists it, or null for no source's. */
+        val copy: OfflineCopy? = null,
+        val listed: Boolean? = null,
     )
 
     /**
@@ -1070,13 +1158,22 @@ class LibraryController internal constructor(
     private suspend fun loadChapter(chapterId: ChapterId, carried: CarriedLayout?, replacing: ManifestRevisionId?): LoadedChapter {
         val db = database.await()
         val (binding, stored) = db.read { reader ->
-            reader.chapterBinding(chapterId) to StoredChapter(reader.readingProgress(chapterId), reader.manifestRevisions(chapterId), reader.claimedPlace(chapterId))
+            val revisions = reader.manifestRevisions(chapterId)
+            reader.chapterBinding(chapterId) to StoredChapter(
+                reader.readingProgress(chapterId), revisions, reader.claimedPlace(chapterId),
+                copy = revisions.lastOrNull()?.let { reader.offline.copyOf(chapterId, it.id) },
+                listed = reader.remote.isListed(chapterId),
+            )
         }
         if (binding != null) {
-            return loadChapter(chapterId, carried, stored, fromSource = false) {
+            return loadChapter(chapterId, carried, stored, ChapterOrigin.Files) {
                 documents.openPages(binding.accessReference, binding.grantReference, binding.kind == ChapterKind.Folder, indexer)
             }
         }
+        // New pages come from the source, and the download of the earlier ones stays as it is.
+        if (replacing == null) loadDownloaded(chapterId, carried, stored)?.let { return it }
+        // A source that no longer lists the chapter is asked nothing of it, so only a complete download opens it.
+        if (stored.listed == false) throw DownloadUnavailableException()
         val remote = remoteChapters ?: throw ChapterUnavailableException("The chapter has no file.")
         val pages = remote.open(chapterId, replacing)
         val loaded = try {
@@ -1084,7 +1181,7 @@ class LibraryController internal constructor(
             val reopened = db.read { reader ->
                 StoredChapter(reader.readingProgress(chapterId), reader.manifestRevisions(chapterId), reader.claimedPlace(chapterId))
             }
-            loadChapter(chapterId, carried, reopened, fromSource = true) { pages }
+            loadChapter(chapterId, carried, reopened, ChapterOrigin.Source) { pages }
         } catch (failure: Throwable) {
             pages.close()
             throw failure
@@ -1093,11 +1190,31 @@ class LibraryController internal constructor(
         return loaded
     }
 
+    /**
+     * [chapterId] read from its download of the current revision, or null when it has none that can be read now. The
+     * pages it lacks come from its source while the source lists the chapter, which is checked again before each request.
+     * One the source no longer lists asks it nothing, so it opens only when every page is in the download as the store
+     * leased it.
+     */
+    private suspend fun loadDownloaded(chapterId: ChapterId, carried: CarriedLayout?, stored: StoredChapter): LoadedChapter? {
+        val copy = stored.copy ?: return null
+        val current = stored.revisions.last()
+        val listed = stored.listed != false
+        val remote = remoteChapters?.takeIf { listed }
+        val pages = offline?.open(copy, current.pages.size, remote?.let { { it.open(chapterId, requires = setOf(ChapterRequirement.Listed)) } }, wholeOnly = !listed) ?: return null
+        try {
+            return loadChapter(chapterId, carried, stored, ChapterOrigin.Download(pages)) { pages }
+        } catch (failure: Throwable) {
+            pages.close()
+            throw failure
+        }
+    }
+
     private suspend fun loadChapter(
         chapterId: ChapterId,
         carried: CarriedLayout?,
         stored: StoredChapter,
-        fromSource: Boolean,
+        origin: ChapterOrigin,
         open: suspend () -> ChapterPages,
     ): LoadedChapter {
         val progress = stored.progress
@@ -1111,7 +1228,7 @@ class LibraryController internal constructor(
             mode = carried?.layout?.first ?: saved?.mode ?: ReadingMode.Continuous,
             direction = carried?.layout?.second ?: saved?.direction ?: ReadingDirection.TopToBottom,
             atEnd = carried?.atEnd == true,
-            fromSource = fromSource,
+            origin = origin,
             claimedPlace = claimedPlace,
         )
     }
@@ -1519,6 +1636,8 @@ class LibraryController internal constructor(
         is LibraryStaleStateException -> "The library changed while this was running. Try again."
         is CategoryNameTakenException -> "A category named “${failure.name}” already exists."
         is UnsupportedLibraryDatabaseException -> "Renkan can't open the library on this device."
+        // Before files, since a source that did not answer fails as an IOException too.
+        is SourceFailure -> failure.problem.explanation()
         is IOException -> "Renkan couldn't read the files."
         else -> "Something went wrong. Try again."
     }
@@ -1662,7 +1781,7 @@ class LibraryController internal constructor(
                     entry.chapterId, entry.editionId,
                     if (entry.disconnected && !entry.translation.isNullOrBlank()) "$title · ${entry.translation}" else title,
                     entry.title, entry.editionName, entry.readAt, entry.hidden, entry.fromBackup, entry.disconnected,
-                    entry.imported,
+                    entry.imported, entry.downloaded, entry.unlisted,
                 )
             },
         )
@@ -1672,6 +1791,7 @@ class LibraryController internal constructor(
         id, name?.takeIf { it.isNotBlank() } ?: chapterTitle(null, number), pageCount = 0, failedPages = 0,
         availability = ChapterAvailability.Disconnected, bookmarked = bookmark, generation = generation, revision = null,
         translation = translation, number = number, claim = claim, importedDate = readAt, imported = imported, group = group,
+        unlisted = group == ChapterGroup.NoLongerListed,
     )
 
     /**
@@ -1690,8 +1810,21 @@ class LibraryController internal constructor(
             read = progress.completed,
             started = progress.position != null,
             revision = current.id,
+            download = reader.downloadOf(id, current.id),
+            downloadPagesChanged = reader.downloadPagesChanged(id),
         )
     }
+
+    /** How much of [revision] of [chapterId] a download on this device has, or null when none does. */
+    private fun LibraryReader.downloadOf(chapterId: ChapterId, revision: ManifestRevisionId): ChapterDownload? =
+        when (offline.copyOf(chapterId, revision)?.state) {
+            OfflineCopyState.Complete -> ChapterDownload.Complete
+            OfflineCopyState.Partial -> ChapterDownload.Partial
+            OfflineCopyState.Releasing, null -> null
+        }
+
+    private fun LibraryReader.downloadPagesChanged(chapterId: ChapterId): Boolean =
+        downloads.requestFor(chapterId)?.status == DownloadStatus.Failed(DownloadFailure.PagesChanged)
 
     /**
      * The edition [editionId] as the library shows it while it is not listed there: one from a source
@@ -1743,7 +1876,7 @@ class LibraryController internal constructor(
                 // A title linked to a source lists its chapters in three groups; one that is not keeps the backup's order.
                 val listed = if (source == null) display.chapters(edition.id) else display.linkedChapters(edition.id)
                 listed.map { it.listed(this) }
-            } else titledChapters(edition.id).map { (chapter, title) ->
+            } else titledChapters(edition.id).map { (chapter, title, listed) ->
                 val current = manifestRevisions(chapter.id).lastOrNull()
                 val pages = current?.pages.orEmpty()
                 val progress = readingProgress(chapter.id)
@@ -1758,6 +1891,10 @@ class LibraryController internal constructor(
                     started = progress.position != null,
                     generation = progress.generation,
                     revision = current?.id,
+                    download = current?.let { downloadOf(chapter.id, it.id) },
+                    downloadPagesChanged = downloadPagesChanged(chapter.id),
+                    unlisted = !listed,
+                    hasFile = chapterBinding(chapter.id) != null,
                 )
             },
             favorite = edition.favorite,
@@ -1770,22 +1907,34 @@ class LibraryController internal constructor(
         )
     }
 
-    /** The chapters of [editionId] with their titles, in the order the library lists them. */
-    private fun LibraryReader.titledChapters(editionId: EditionId): List<Pair<ChapterRecord, String>> {
+    /**
+     * The chapters of [editionId] with their titles, in the order the library lists them, and whether their source still
+     * lists them, which a chapter of no source always is.
+     */
+    private fun LibraryReader.titledChapters(editionId: EditionId): List<Triple<ChapterRecord, String, Boolean>> {
         val chapters = chapters(editionId)
         if (remote.remoteEdition(editionId) != null) {
             val records = chapters.associateBy { it.id }
             return remote.remoteChapters(editionId).map { entry ->
                 val record = records.getValue(entry.chapterId)
-                record to (entry.name ?: chapterTitle(binding = null, record.number))
+                Triple(record, entry.name ?: chapterTitle(binding = null, record.number), entry.listed)
             }
         }
-        return chapters.map { it to chapterTitle(chapterBinding(it.id), it.number) }.sortedWith(
-            compareBy<Pair<ChapterRecord, String>, String>(NaturalPageOrder) { it.second }.thenBy(nullsFirst(NaturalPageOrder)) { it.first.translation },
+        return chapters.map { Triple(it, chapterTitle(chapterBinding(it.id), it.number), true) }.sortedWith(
+            compareBy<Triple<ChapterRecord, String, Boolean>, String>(NaturalPageOrder) { it.second }.thenBy(nullsFirst(NaturalPageOrder)) { it.first.translation },
         )
     }
 
     private companion object {
+        const val DOWNLOADING_AGAIN = "The damaged pages are queued to download again."
+        const val DOWNLOAD_AWAITS_ACCOUNT = "The source now uses a different account. This download waits for you to confirm it, which Renkan can't do yet."
+        const val DOWNLOAD_NOT_IN_LIBRARY = "Add the title to your library to download it again."
+        const val DOWNLOAD_NOT_CHECKED = "This device couldn't read the download to find its damaged pages. Nothing was deleted. Try again."
+        const val DOWNLOAD_NOT_ASKED = "The download couldn't be asked for. Try again."
+        const val DOWNLOADING_NEW_PAGES = "The chapter's new pages will be downloaded."
+        const val DOWNLOAD_NOT_LISTED = "Its source no longer lists the chapter, so its new pages can't be downloaded."
+        const val DOWNLOAD_CHANGED = "The download changed meanwhile, so nothing was changed. Try again from the chapter."
+        const val DOWNLOAD_PAGES_SAME = "The source lists the same pages, so nothing changed."
         const val NAME_NEEDED = "Enter a name for the category."
 
         /** Shown when files of a title from a backup would be bound or changed, naming nothing of it. */

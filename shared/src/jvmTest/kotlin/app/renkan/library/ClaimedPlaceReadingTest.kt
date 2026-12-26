@@ -95,7 +95,7 @@ class ClaimedPlaceReadingTest {
          * it opens the chapter, and sends one image per page as it is read.
          */
         private val source = object : RemoteChapters {
-            override suspend fun open(chapterId: ChapterId, replacing: ManifestRevisionId?): ChapterPages {
+            override suspend fun open(chapterId: ChapterId, replacing: ManifestRevisionId?, requires: Set<ChapterRequirement>): ChapterPages {
                 val database = library.openDatabase()
                 val ticket = database.read { it.remote.sourceTicket(requireNotNull(sourceInstance)) }
                 database.write { it.remote.storePages(ticket, chapterId, replacing, SOURCE_PAGES) }
