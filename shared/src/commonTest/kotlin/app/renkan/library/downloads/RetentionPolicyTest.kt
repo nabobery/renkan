@@ -114,7 +114,9 @@ class RetentionPolicyTest {
     fun aClockThatWentBackReleasesNothing() {
         assertEquals(listOf(id(1)), released(delay, since + 1.days, title(chapter(1))))
         assertEquals(emptyList(), released(delay, since - 1.days, title(chapter(1))))
-        assertEquals(emptyList(), released(Retention.AfterDelay(1.milliseconds), since - 1.milliseconds, title(chapter(1))))
+        val short = Retention.AfterDelay(1.milliseconds)
+        assertEquals(emptyList(), released(short, since - 1.milliseconds, title(chapter(1))))
+        assertEquals(listOf(id(1)), released(short, since + 1.milliseconds, title(chapter(1))))
     }
 
     @Test
@@ -240,6 +242,7 @@ class RetentionPolicyTest {
             chapter(3, copies = listOf(old(13))),
         )
         assertEquals(emptyList(), released(Retention.Off, later + 365.days, copies))
+        assertEquals(listOf(id(1), id(2)), released(delay, later + 365.days, copies))
     }
 
     @Test

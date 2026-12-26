@@ -257,8 +257,17 @@ class LibraryController internal constructor(
     /** The chapter open for reading, which [reader] shows once [publishSession] runs. Guarded by [sessions]. */
     private var attached: ReaderSession? = null
 
+    private val closingChapters = mutableMapOf<ChapterId, Int>()
+
     private val retention = offlineRoot?.let { root ->
-        DownloadStorageController(root, scope, ::openDatabase) { synchronized(sessions) { attached?.chapterId } }
+        DownloadStorageController(root, scope, ::openDatabase) {
+            synchronized(sessions) {
+                buildSet {
+                    addAll(closingChapters.keys)
+                    attached?.let { add(it.chapterId) }
+                }
+            }
+        }
     }
     override val downloadStorage: DownloadStorage? get() = retention
 
@@ -1019,9 +1028,10 @@ class LibraryController internal constructor(
                 previous?.join()
                 endEarlierWork()
                 val loaded = loadChapter(chapter.id, carried, replacing)
-                if (retention != null && loaded.completed && completed.compareAndSet(false, true)) {
+                if (retention != null && loaded.completed && !completed.get()) {
                     try {
                         database.await().write { it.offline.rereading(chapter.id, loaded.generation) }
+                        completed.set(true)
                     } catch (failure: Throwable) {
                         loaded.pages.close()
                         throw failure
@@ -1056,10 +1066,19 @@ class LibraryController internal constructor(
     @OptIn(DelicateCoroutinesApi::class)
     private fun startClosing(session: ReaderSession) {
         val previous = closing
+        val chapter = session.chapterId
+        closingChapters[chapter] = closingChapters.getOrElse(chapter) { 0 } + 1
         closing = scope.launch(start = CoroutineStart.ATOMIC) {
             withContext(NonCancellable) {
                 previous?.join()
-                session.close()
+                try {
+                    session.close()
+                } finally {
+                    synchronized(sessions) {
+                        val remaining = closingChapters.getValue(chapter) - 1
+                        if (remaining == 0) closingChapters.remove(chapter) else closingChapters[chapter] = remaining
+                    }
+                }
                 retention?.schedule()
                 // Whether it is read and when it was last read, as the reading that just closed left them.
                 publishListing()

@@ -23,7 +23,7 @@ internal class DownloadStorageController(
     root: Path,
     scope: CoroutineScope,
     database: suspend () -> LibraryDatabase,
-    open: () -> ChapterId?,
+    open: () -> Set<ChapterId>,
 ) : DownloadStorage {
     private val passes = Channel<Unit>(Channel.CONFLATED).apply { trySend(Unit) }
     private val ready = CompletableDeferred<RetentionPass>()

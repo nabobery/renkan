@@ -26,16 +26,20 @@ import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.seconds
-import kotlinx.coroutines.withTimeout
-import kotlinx.coroutines.yield
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 
 class RetentionTest {
     private val delay = Retention.AfterDelay(1.days)
 
-    private fun QueueFixture.retention(open: () -> ChapterId? = { null }) = RetentionPass(db, store, open) { now }
+    private fun QueueFixture.retention(open: () -> Set<ChapterId> = { emptySet() }) = RetentionPass(db, store, open) { now }
 
     private suspend fun QueueFixture.download(chapter: ChapterId): OfflineCopy {
         assertEquals(ChapterDownloadResult.Complete, ChapterDownloader(gateway, store, db).download(chapter))
@@ -46,21 +50,131 @@ class RetentionTest {
         db.write { it.markRead(chapter, copy.revisionId, 0) }
     }
 
-    @Test
-    fun libraryMarksAndOpeningAnAlreadyReadChapterReachRetention() = queueTest {
-        val chapter = chapters(source()).first()
-        download(chapter)
-        store.close()
+    private fun QueueFixture.controller(beforeReading: () -> suspend () -> Unit = { {} }): LibraryController {
         val picker = object : ChapterPicker {
             override suspend fun pickArchive() = null
             override suspend fun pickFolder() = null
         }
         val pages = ArchiveStaging(root.resolveSibling("pages"), Long.MAX_VALUE)
-        fun controller() = LibraryController(
+        return LibraryController(
             path, PathDocuments(), picker, NoGrants, scope,
             reading = PageReading(ReaderResources(ReaderLimits.Desktop, pages), DesktopPageImaging()),
-            remoteChapters = gateway, offlineRoot = root,
+            remoteChapters = gateway, offlineRoot = root, beforeReading = beforeReading,
         )
+    }
+
+    @Test
+    fun retryRecordsARereadWhenItsFirstWriteFailed() = queueTest {
+        val chapter = chapters(source()).first()
+        val copy = complete(chapter)
+        retention().run()
+        store.close()
+        val library = controller()
+        try {
+            library.state.first { it.loaded }
+            val storage = library.downloadStorage!!
+            assertEquals(listOf(copy.id), storage.preview(delay).copies.map { it.id })
+            rawExecute(
+                path,
+                """
+                CREATE TRIGGER refuse_reread BEFORE UPDATE OF eligible_since ON offline_copy
+                WHEN NEW.eligible_since = ${Long.MAX_VALUE}
+                BEGIN SELECT RAISE(ABORT, 'refused'); END
+                """,
+            )
+            library.openChapter(chapter)
+            val reader = library.reader.value!!
+            reader.setViewport(400, 600)
+            reader.view.first { it is ReaderView.Failed }
+            assertFalse(db.read { it.offline.inventory().single().rereading })
+            rawExecute(path, "DROP TRIGGER refuse_reread")
+            reader.retry()
+            reader.view.first { it is ReaderView.Showing }
+        } finally {
+            library.close()
+        }
+        assertTrue(db.read { it.offline.inventory().single().rereading })
+    }
+
+    @Test
+    fun attachedAndClosingChaptersStayProtectedUntilTheirSessionsFinishClosing() = queueTest {
+        val (chapter, next) = chapters(source())
+        val copies = listOf(complete(chapter).id, complete(next).id)
+        retention().run()
+        store.close()
+        val entered = CompletableDeferred<Unit>()
+        val closing = CompletableDeferred<Unit>()
+        val finish = CompletableDeferred<Unit>()
+        val library = controller {
+            {
+                entered.complete(Unit)
+                try {
+                    awaitCancellation()
+                } finally {
+                    withContext(NonCancellable) {
+                        closing.complete(Unit)
+                        finish.await()
+                    }
+                }
+            }
+        }
+        try {
+            library.state.first { it.loaded }
+            val storage = library.downloadStorage!!
+            assertEquals(copies, storage.preview(delay).copies.map { it.id })
+            library.openChapter(chapter)
+            entered.await()
+            library.openAdjacentChapter(chapter, forward = true)
+            assertEquals(next, library.reader.value?.chapterId)
+            closing.await()
+            assertTrue(storage.apply(storage.preview(delay)))
+            assertEquals(copies, storage.usage().copies.map { it.id })
+            library.closeChapter()
+            assertTrue(storage.preview(delay).copies.isEmpty())
+        } finally {
+            finish.complete(Unit)
+            library.close()
+        }
+        for (id in copies) assertFalse(root.resolve(id.value).exists())
+    }
+
+    @Test
+    fun openingBetweenPlanningAndMarkingProtectsTheCopy() = queueTest {
+        val copy = complete(chapters(source()).first())
+        val pass = retention()
+        assertTrue(pass.apply(pass.preview(delay)))
+        now += 1.days
+        var checks = 0
+        retention { if (++checks == 1) emptySet() else setOf(copy.chapterId) }.run()
+        assertEquals(listOf(copy.id), pass.usage().copies.map { it.id })
+        pass.run()
+        assertTrue(pass.usage().copies.isEmpty())
+    }
+
+    @Test
+    fun openingDuringConfirmationRollsBackTheRuleAndEarlierMarks() = queueTest {
+        val chapters = chapters(source())
+        val first = complete(chapters[0])
+        val second = complete(chapters[1])
+        val pass = retention()
+        pass.run()
+        now += 1.days
+        val plan = pass.preview(delay)
+        assertEquals(listOf(first.id, second.id), plan.copies.map { it.id })
+        var checks = 0
+        val opening = retention { if (++checks < 3) emptySet() else setOf(second.chapterId) }
+        assertFalse(opening.apply(plan))
+        assertEquals(Retention.Off, pass.usage().rule)
+        assertEquals(plan.copies, pass.usage().copies)
+        assertTrue(pass.apply(plan))
+        assertTrue(pass.usage().copies.isEmpty())
+    }
+
+    @Test
+    fun libraryMarksAndOpeningAnAlreadyReadChapterReachRetention() = queueTest {
+        val chapter = chapters(source()).first()
+        download(chapter)
+        store.close()
         val library = controller()
         try {
             val shown = library.state.first { it.loaded }.editions.single().chapters.single { it.id == chapter }
@@ -109,8 +223,9 @@ class RetentionTest {
         val copy = complete(chapter)
         val pass = retention()
         pass.run()
-        db.write { it.offline.rereading(chapter, 0) }
         now += 3.days
+        assertEquals(listOf(copy.id), pass.preview(delay).copies.map { it.id })
+        db.write { it.offline.rereading(chapter, 0) }
         assertTrue(retention().preview(delay).copies.isEmpty())
         db.write {
             it.resetReading(chapter, 0, copy.revisionId)
@@ -175,7 +290,6 @@ class RetentionTest {
         pass.run()
         assertEquals(2, pass.usage().copies.size)
         pass.keep(old.id, false)
-        pass.run()
         assertEquals(listOf(replacement.id), pass.usage().copies.map { it.id })
         assertFalse(root.resolve(old.id.value).exists())
     }
@@ -187,7 +301,8 @@ class RetentionTest {
         val pass = retention()
         pass.run()
         now += 1.days
-        assertTrue(retention { chapter }.preview(delay).copies.isEmpty())
+        assertEquals(listOf(copy.id), pass.preview(delay).copies.map { it.id })
+        assertTrue(retention { setOf(chapter) }.preview(delay).copies.isEmpty())
         coroutineScope {
             val lease = store.lease(copy.id)
             try {
@@ -249,10 +364,69 @@ class RetentionTest {
         now += 1.days
         rawExecute(path, "INSERT INTO device_setting VALUES ('download_retention', 'last:0')")
         assertEquals(Retention.Off, pass.usage().rule)
+        assertEquals(listOf(a.id, b.id), pass.preview(delay).copies.map { it.id })
         db.write { it.setBookmark(a.chapterId, true) }
         assertEquals(listOf(b.id), pass.preview(delay).copies.map { it.id })
         db.write { it.removeEdition(edition, now) }
         assertTrue(pass.apply(pass.preview(delay)))
         assertEquals(2, pass.usage().copies.size)
+    }
+
+    @Test
+    fun resetWithoutRecompletionClearsTheTimerAndProtectsTheCopy() = queueTest {
+        val copy = complete(chapters(source()).first())
+        val pass = retention()
+        pass.run()
+        now += 1.days
+        assertEquals(listOf(copy.id), pass.preview(delay).copies.map { it.id })
+        db.write { it.resetReading(copy.chapterId, 0, copy.revisionId) }
+        now += 2.days
+        assertTrue(pass.apply(pass.preview(delay)))
+        val record = db.read { it.offline.inventory().single() }
+        assertEquals(copy.id, record.download.id)
+        assertFalse(record.read)
+        assertEquals(null, record.eligibleSince)
+    }
+
+    @Test
+    fun aCompletionFirstSeenWhileRemovedStartsItsDelayOnRestore() = queueTest {
+        val (edition, chapters) = edition(source())
+        val copy = complete(chapters.first())
+        db.write { it.removeEdition(edition, now) }
+        val pass = retention()
+        assertTrue(pass.apply(pass.preview(delay)))
+        now += 2.days
+        assertTrue(pass.usage().copies.single().removed)
+        assertEquals(null, db.read { it.offline.inventory().single().eligibleSince })
+        db.write { it.restoreEdition(edition) }
+        pass.run()
+        assertFalse(pass.usage().copies.single().removed)
+        assertEquals(now, db.read { it.offline.inventory().single().eligibleSince })
+        assertEquals(listOf(copy.id), pass.usage().copies.map { it.id })
+        now += 1.days
+        pass.run()
+        assertTrue(pass.usage().copies.isEmpty())
+    }
+
+    @Test
+    fun hiddenNamesStayPrivateInInventoryUsageAndConfirmation() = queueTest {
+        val (edition, chapters) = edition(source())
+        val copy = complete(chapters.first())
+        val pass = retention()
+        pass.run()
+        now += 1.days
+        val visible = pass.preview(delay).copies.single()
+        assertEquals(copy.id, visible.id)
+        assertTrue(visible.title.contains("Seed"))
+        assertEquals("1", visible.name)
+        db.write {
+            val category = it.createCategory("Private")
+            it.setCategoryMembership(edition, category, true)
+            it.setCategoryHidden(category, true)
+        }
+        val hidden = visible.copy(title = "Hidden title", name = "Hidden chapter")
+        assertEquals(hidden, db.read { it.offline.inventory().single().download })
+        assertEquals(hidden, pass.usage().copies.single())
+        assertEquals(hidden, pass.preview(delay).copies.single())
     }
 }

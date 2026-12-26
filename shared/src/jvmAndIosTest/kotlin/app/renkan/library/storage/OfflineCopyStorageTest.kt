@@ -227,6 +227,69 @@ class OfflineCopyStorageTest {
         }
     }
 
+    @Test
+    fun anExtremeObservationCannotBeMistakenForAReread() = libraryTest { path ->
+        val chapter = chapter(path)
+        withLibrary(path) { db ->
+            db.write {
+                val copy = it.offline.begin(chapter.id, chapter.revision, at)
+                it.offline.observeCompletion(copy.id, Instant.fromEpochMilliseconds(Long.MAX_VALUE))
+            }
+            val row = db.read { it.offline.inventory().single() }
+            assertFalse(row.rereading)
+            assertEquals(Long.MAX_VALUE - 1, row.eligibleSince?.toEpochMilliseconds())
+        }
+    }
+
+    @Test
+    fun missingPagesAndNewCopiesCarryOnlyRereadingProtection() = libraryTest { path ->
+        val chapter = chapter(path)
+        withLibrary(path) { db ->
+            val copy = db.write {
+                val copy = it.offline.begin(chapter.id, chapter.revision, at)
+                it.offline.keepPage(copy.id, chapter.pages[0], first, 10, at)
+                it.offline.keepPage(copy.id, chapter.pages[1], second, 7, at)
+                it.markRead(chapter.id, chapter.revision, 0)
+                it.offline.observeCompletion(copy.id, at)
+                it.offline.begin(chapter.id, chapter.revision, at)
+            }
+            assertEquals(at, db.read { it.offline.inventory().single().eligibleSince })
+            db.write { it.offline.dropPages(copy.id, listOf(chapter.pages[0])) }
+            assertNull(db.read { it.offline.inventory().single().eligibleSince })
+            db.write {
+                it.offline.keepPage(copy.id, chapter.pages[0], first, 10, at)
+                it.offline.rereading(chapter.id, 0)
+                it.offline.dropPages(copy.id, listOf(chapter.pages[0]))
+            }
+            assertTrue(db.read { it.offline.inventory().single().rereading })
+            db.write { it.importEdition(book.copy(chapters = listOf(book.chapters.single().copy(pages = pagesNamed("next.png"))))) }
+            val next = db.read { it.manifestRevisions(chapter.id).last() }
+            db.write { it.offline.begin(chapter.id, next.id, at) }
+            assertTrue(db.read { it.offline.inventory().single { row -> row.download.current }.rereading })
+        }
+    }
+
+    @Test
+    fun aNewRevisionDoesNotInheritThePreviousDelay() = libraryTest { path ->
+        val chapter = chapter(path)
+        withLibrary(path) { db ->
+            db.write {
+                val copy = it.offline.begin(chapter.id, chapter.revision, at)
+                it.offline.keepPage(copy.id, chapter.pages[0], first, 10, at)
+                it.offline.keepPage(copy.id, chapter.pages[1], second, 7, at)
+                it.markRead(chapter.id, chapter.revision, 0)
+                it.offline.observeCompletion(copy.id, at)
+                it.importEdition(book.copy(chapters = listOf(book.chapters.single().copy(pages = pagesNamed("next.png")))))
+            }
+            val next = db.read { it.manifestRevisions(chapter.id).last() }
+            db.write { it.offline.begin(chapter.id, next.id, at) }
+            val rows = db.read { it.offline.inventory() }
+            assertEquals(at, rows.single { !it.download.current }.eligibleSince)
+            assertNull(rows.single { it.download.current }.eligibleSince)
+            assertFalse(rows.single { it.download.current }.rereading)
+        }
+    }
+
     private fun ByteArray.matchesAt(start: Int, other: ByteArray): Boolean =
         start + other.size <= size && other.indices.all { this[start + it] == other[it] }
 }

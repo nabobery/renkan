@@ -22,7 +22,7 @@ import kotlin.time.Instant
 internal class RetentionPass(
     private val db: LibraryDatabase,
     val store: OfflineStore,
-    private val open: () -> ChapterId? = { null },
+    private val open: () -> Set<ChapterId> = { emptySet() },
     private val clock: () -> Instant = Clock.System::now,
 ) : DownloadStorage {
     override suspend fun usage() = db.read { reader ->
@@ -54,30 +54,38 @@ internal class RetentionPass(
 
     override suspend fun apply(preview: RetentionPreview) = run(preview)
 
-    suspend fun run(confirmed: RetentionPreview? = null): Boolean {
-        var applied = false
+    private class PreviewChanged : Exception()
+
+    suspend fun run(confirmed: RetentionPreview? = null): Boolean = try {
         store.releaseSelected { leases ->
             db.write { writer ->
                 val rule = confirmed?.rule ?: writer.settings[DeviceSetting.DownloadRetention]
                 val rows = writer.offline.inventory()
                 val now = clock()
                 val plan = rows.plan(rule, leases, now)
-                if (confirmed != null && confirmed != plan) return@write emptyList()
+                if (confirmed != null && confirmed != plan) throw PreviewChanged()
                 if (confirmed != null) writer.settings[DeviceSetting.DownloadRetention] = rule
                 for (row in rows) {
                     val copy = row.download
-                    if (copy.current && copy.state == OfflineCopyState.Complete && row.read && !row.rereading && row.eligibleSince == null) {
+                    if (!copy.removed && copy.current && copy.state == OfflineCopyState.Complete &&
+                        row.read && !row.rereading && row.eligibleSince == null
+                    ) {
                         writer.offline.observeCompletion(copy.id, now)
                     }
                 }
-                applied = true
-                plan.copies.map { copy ->
+                plan.copies.mapNotNull { copy ->
+                    if (copy.chapter in open()) {
+                        if (confirmed != null) throw PreviewChanged()
+                        return@mapNotNull null
+                    }
                     check(writer.offline.markReleasing(copy.id))
                     copy.id
                 }
             }
         }
-        return applied
+        true
+    } catch (_: PreviewChanged) {
+        false
     }
 
     private fun List<DownloadRecord>.plan(rule: Retention, leases: Set<OfflineCopyId>, now: Instant): RetentionPreview {
@@ -87,14 +95,14 @@ internal class RetentionPass(
                 val chapter = revisions.first()
                 RetentionChapter(
                     id, chapter.bookmarked, chapter.read, revisions.any { it.rereading },
-                    id == opened || revisions.any { it.download.id in leases },
+                    id in opened || revisions.any { it.download.id in leases },
                     revisions.map { row ->
                         val copy = row.download
                         RetentionCopy(copy.id, copy.state, copy.current, copy.kept, row.eligibleSince)
                     },
                 )
             }
-            RetentionTitle(edition, rows.first().removed, chapters)
+            RetentionTitle(edition, rows.first().download.removed, chapters)
         }
         val release = RetentionPolicy.release(titles, rule, now).toSet()
         return RetentionPreview(rule, mapNotNull { it.download.takeIf { copy -> copy.id in release } })

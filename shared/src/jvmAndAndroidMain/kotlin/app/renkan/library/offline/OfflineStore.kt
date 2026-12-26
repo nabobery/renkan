@@ -193,6 +193,7 @@ class OfflineStore private constructor(
         }
     }
 
+    @Volatile
     internal var onCompleted: () -> Unit = {}
 
     @Volatile

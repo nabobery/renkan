@@ -53,7 +53,6 @@ data class OfflineCopyPages(val copy: OfflineCopy, val pages: List<OfflinePage>)
 
 data class DownloadRecord(
     val download: StoredDownload,
-    val removed: Boolean,
     val bookmarked: Boolean,
     val read: Boolean,
     val rereading: Boolean,

@@ -39,8 +39,8 @@ internal open class SqlOfflineCopiesReader(
                 if (hidden) "Hidden chapter" else row.textOrNull(4) ?: row.textOrNull(5)?.let { "Chapter $it" } ?: "Chapter",
                 row.getLong(6).toInt(), row.getLong(7) == 1L,
                 OfflineCopyState.entries.single { it.code == row.getText(8) }, row.getLong(9) == 1L, row.getLong(10),
+                removed = row.getLong(11) == 1L,
             ),
-            removed = row.getLong(11) == 1L,
             bookmarked = row.getLong(12) == 1L,
             read = row.getLong(13) == 1L,
             rereading = since == REREADING,
@@ -156,7 +156,8 @@ internal class SqlOfflineCopiesWriter(
     }
 
     override fun observeCompletion(copy: OfflineCopyId, now: Instant) = guard.run {
-        execute("UPDATE offline_copy SET eligible_since = ? WHERE id = ? AND eligible_since IS NULL", now.toEpochMilliseconds(), copy.value)
+        val observed = now.toEpochMilliseconds().coerceAtMost(REREADING - 1)
+        execute("UPDATE offline_copy SET eligible_since = ? WHERE id = ? AND eligible_since IS NULL", observed, copy.value)
     }
 
     override fun begin(chapterId: ChapterId, revisionId: ManifestRevisionId, at: Instant): OfflineCopy = guard.run {

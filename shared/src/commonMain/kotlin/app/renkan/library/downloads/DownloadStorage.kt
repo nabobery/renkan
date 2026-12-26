@@ -16,6 +16,7 @@ data class StoredDownload(
     val state: OfflineCopyState,
     val kept: Boolean,
     val bytes: Long,
+    val removed: Boolean = false,
 )
 
 class DownloadUsage(val rule: Retention, val copies: List<StoredDownload>) {
