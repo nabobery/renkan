@@ -47,10 +47,7 @@ class RenkanApplication : Application(), HasSignInPages {
     private val visibility = DownloadVisibility()
     val downloadsMayRun: StateFlow<Boolean> = visibility.mayRun
 
-    fun activityShown(shown: Boolean) {
-        visibility.shown(shown)
-        if (shown) downloads.shown()
-    }
+    fun activityShown(shown: Boolean) = visibility.shown(shown)
 
     lateinit var backups: BackupController
         private set
@@ -112,6 +109,7 @@ class RenkanApplication : Application(), HasSignInPages {
         )
         signInPages.clearLeftOver()
         downloads = DownloadRuntime(library::openDatabase, File(data, "offline").toPath(), gateway, downloadsMayRun, scope)
+        visibility.onShown = downloads::shown
     }
 
     private companion object {
@@ -127,9 +125,11 @@ internal class DownloadVisibility {
     private var shownActivities = 0
     private val mutableMayRun = MutableStateFlow(false)
     val mayRun = mutableMayRun.asStateFlow()
+    var onShown: () -> Unit = {}
 
     fun shown(shown: Boolean) {
         shownActivities = if (shown) shownActivities + 1 else (shownActivities - 1).coerceAtLeast(0)
         mutableMayRun.value = shownActivities > 0
+        if (shown && shownActivities == 1) onShown()
     }
 }
