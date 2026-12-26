@@ -16,6 +16,8 @@ import app.renkan.catalog.CatalogSource
 import app.renkan.catalog.ContentWarning
 import app.renkan.catalog.SourceCatalog
 import app.renkan.catalog.SourceId
+import app.renkan.library.SettingsController
+import app.renkan.library.SettingsState
 import app.renkan.library.downloads.NetworkKind
 import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.LibraryDatabase
@@ -39,6 +41,8 @@ import kotlin.test.AfterTest
 import kotlin.test.BeforeTest
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.test.fail
 import kotlin.time.Duration.Companion.seconds
@@ -49,7 +53,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.withTimeoutOrNull
 
 /**
@@ -139,6 +145,37 @@ class RefreshJobDeviceTest {
             writer.activation.startProbe(version, checkNotNull(writer.catalog.repository(repository)).snapshot)
             writer.activation.activate(version)
             writer.remote.addSource(SourceConfiguration(extension, SourceId(FixtureSource.ID)), SourceOrigin(repository, key), SourceLabels("Fixture", "en"))
+        }
+    }
+
+    @Test
+    fun changingTheScheduleInSettingsSchedulesAndCancelsThePeriodicJob() = runBlocking {
+        val db = LibraryDatabase.open(File(root, "library.db").path)
+        val runner = object : RefreshRunner {
+            override suspend fun refresh(trigger: RefreshTrigger) = error("Unexpected refresh")
+            override suspend fun resume() = error("Unexpected resume")
+        }
+        val job = RefreshJob({ db }, runner, Notices(), MutableStateFlow(NetworkKind.Unmetered), MutableStateFlow(false))
+        val jobs = RefreshJobs({ db }, job, RefreshJobScheduler(context)) {}
+        val settings = SettingsController({ db }, scope, onRefreshScheduleChanged = refreshScheduleListener(jobs::sync))
+        try {
+            withTimeout(10.seconds) {
+                settings.load()
+                settings.state.first { it is SettingsState.Ready }
+                settings.set(DeviceSetting.RefreshSchedule, RefreshInterval.Daily)
+                settings.state.first { it is SettingsState.Ready && it.interval == RefreshInterval.Daily && it.saving.isEmpty() }
+                assertEquals(RefreshJobSync.Scheduled, jobs.lastSync.value)
+                val periodic = assertNotNull(scheduler.getPendingJob(RefreshJobScheduler.JOB_ID))
+                assertEquals(RefreshInterval.Daily.every!!.inWholeMilliseconds, periodic.intervalMillis)
+
+                settings.set(DeviceSetting.RefreshSchedule, RefreshInterval.Off)
+                settings.state.first { it is SettingsState.Ready && it.interval == RefreshInterval.Off && it.saving.isEmpty() }
+                assertEquals(RefreshJobSync.Cancelled, jobs.lastSync.value)
+                assertNull(scheduler.getPendingJob(RefreshJobScheduler.JOB_ID))
+            }
+        } finally {
+            settings.close()
+            db.close()
         }
     }
 

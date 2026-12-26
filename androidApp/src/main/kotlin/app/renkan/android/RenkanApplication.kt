@@ -24,6 +24,7 @@ import app.renkan.library.refresh.RefreshJob
 import app.renkan.library.refresh.RefreshJobScheduler
 import app.renkan.library.refresh.RefreshJobs
 import app.renkan.library.refresh.asRunner
+import app.renkan.library.refresh.refreshScheduleListener
 import app.renkan.reader.AndroidPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
@@ -123,7 +124,6 @@ class RenkanApplication : Application(), HasSignInPages, HasRefreshJobs {
         // Each activity chooses with its own picker, so there is none for the whole app.
         backups = BackupController({ null }, File(data, "backups").toPath(), library.state, available, scope)
         backupWindows = BackupWindows(backups)
-        settings = SettingsController(library::openDatabase, scope, onDownloadSettingsChanged = downloads::settingsChanged)
         repositories = RepositoryController(library::openDatabase, scope, allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES)
         extensions = ExtensionController(
             database = library::openDatabase,
@@ -145,6 +145,11 @@ class RenkanApplication : Application(), HasSignInPages, HasRefreshJobs {
         val job = RefreshJob(library::openDatabase, refresh.asRunner(), AndroidRefreshNotices(this, R.drawable.ic_launcher_monochrome), network.kind, battery.low)
         // A job may have started the source process with no one else using it. Once it stops, nothing keeps that running.
         refreshJobs = RefreshJobs(library::openDatabase, job, RefreshJobScheduler(this), prepare = battery::recheck) { sessions.endIdle() }
+        settings = SettingsController(
+            library::openDatabase, scope,
+            onRefreshScheduleChanged = refreshScheduleListener(refreshJobs::sync),
+            onDownloadSettingsChanged = downloads::settingsChanged,
+        )
         scope.launch { refreshJobs.sync() }
     }
 
