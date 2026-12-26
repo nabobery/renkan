@@ -32,6 +32,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             RenkanApp(
                 library = application.library,
+                settings = application.settings,
                 repositories = application.repositories,
                 extensions = application.extensions,
                 sources = application.sources,

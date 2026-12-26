@@ -28,6 +28,7 @@ import app.renkan.library.LibraryPublications
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
+import app.renkan.library.SettingsController
 import app.renkan.library.storage.RepositoryId
 import app.renkan.source.LinkSourceSelection
 import app.renkan.source.PendingSourceLink
@@ -64,6 +65,7 @@ fun RenkanApp(
     backups: BackupPreviews? = null,
     schedule: ScheduledBackups? = null,
     exports: BackupExports? = null,
+    settings: SettingsController? = null,
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
 ) {
     RenkanTheme(darkTheme = darkTheme) {
@@ -71,6 +73,7 @@ fun RenkanApp(
         val saved = rememberSaveableStateHolder()
         var showingRepositories by rememberSaveable { mutableStateOf(false) }
         var showingSources by rememberSaveable { mutableStateOf(false) }
+        var showingSettings by rememberSaveable(settings) { mutableStateOf(false) }
         var showingSchedule by rememberSaveable { mutableStateOf(false) }
         var showingExport by rememberSaveable { mutableStateOf(false) }
         val paired = backups?.takeUnless { it is RestoreWindow && !it.belongsTo(library) }
@@ -138,6 +141,7 @@ fun RenkanApp(
             sources.search("")
             sources.resumeSearch()
             showingRepositories = false
+            showingSettings = false
             showingSchedule = false
             showingExport = false
             showingSources = true
@@ -185,6 +189,9 @@ fun RenkanApp(
                     visit = visit,
                 )
             }
+        } else if (settings != null && showingSettings) {
+            backHandler(true) { showingSettings = false }
+            key(settings) { SettingsScreen(settings, onBack = { showingSettings = false }) }
         } else if (schedule != null && showingSchedule && exports != null && showingExport) {
             backHandler(true) { showingExport = false }
             BackupExportScreen(exports, onBack = { showingExport = false })
@@ -224,6 +231,7 @@ fun RenkanApp(
                             }),
                             onRefresh = sources?.let { it::refresh },
                             onCheckBackup = if (paired == null) null else ({ if (window == null || !leavingBackup) checkingBackup = true }),
+                            onSettings = if (settings == null) null else ({ showingSettings = true }),
                             onScheduledBackups = if (schedule == null) null else ({ showingSchedule = true }),
                             backupNotice = schedule?.state?.collectAsState()?.value?.notice,
                             sources = sources?.state?.collectAsState()?.value?.sources.orEmpty().associate { it.id to it.standing },

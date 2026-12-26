@@ -1,0 +1,227 @@
+package app.renkan.ui
+
+import androidx.compose.ui.test.ComposeUiTest
+import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.assertIsOn
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isOff
+import androidx.compose.ui.test.isOn
+import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
+import androidx.compose.ui.test.onNodeWithText
+import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.v2.runComposeUiTest
+import app.renkan.library.LibraryController
+import app.renkan.library.SettingsController
+import app.renkan.library.access.ChapterPicker
+import app.renkan.library.access.NoGrants
+import app.renkan.library.access.PathDocuments
+import app.renkan.library.storage.CategoryId
+import app.renkan.library.storage.DeviceSetting
+import app.renkan.library.storage.LibraryDatabase
+import app.renkan.library.storage.RefreshInterval
+import app.renkan.library.storage.libraryTest
+import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.runBlocking
+import kotlin.test.Test
+import kotlin.test.assertEquals
+
+@OptIn(ExperimentalTestApi::class)
+class SettingsScreenTest {
+    private val calls = CopyOnWriteArrayList<String>()
+    private val downloadValues = CopyOnWriteArrayList<Pair<Boolean, Boolean>>()
+    private val downloadNetwork = "Download on unmetered networks only"
+    private val pause = "Pause downloads"
+    private val schedule = "Scheduled refresh"
+    private val refreshNetwork = "Only on unmetered networks"
+    private val battery = "Only when the battery isn't low"
+
+    private fun withSettings(
+        pauseOnly: Boolean = false,
+        prepare: suspend (LibraryDatabase) -> Unit = {},
+        check: ComposeUiTest.(LibraryDatabase) -> Unit,
+    ) = libraryTest { path ->
+        val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+        val picker = object : ChapterPicker {
+            override suspend fun pickArchive() = null
+            override suspend fun pickFolder() = null
+        }
+        val library = LibraryController(path, PathDocuments(), picker, NoGrants, scope)
+        try {
+            val db = library.openDatabase()
+            prepare(db)
+            val settings = SettingsController(
+                library::openDatabase, scope, pauseOnly,
+                onDownloadSettingsChanged = {
+                    downloadValues += db.read { it.settings[DeviceSetting.UnmeteredOnly] to it.settings[DeviceSetting.DownloadsPaused] }
+                    calls += "downloads"
+                },
+                onRefreshScheduleChanged = { calls += "refresh" },
+            )
+            runComposeUiTest {
+                setContent { RenkanApp(library = library, settings = settings) }
+                waitUntil(timeoutMillis = 10_000) { library.state.value.loaded }
+                openSettings()
+                check(db)
+            }
+        } finally {
+            library.close()
+            scope.cancel()
+        }
+    }
+
+    private fun ComposeUiTest.openSettings() {
+        onNodeWithContentDescription("Library menu").performClick()
+        onNodeWithText("Settings").performClick()
+        waitUntil(timeoutMillis = 10_000) { onAllNodesWithText(pause).fetchSemanticsNodes().isNotEmpty() }
+    }
+
+    private fun <T> LibraryDatabase.readSetting(setting: DeviceSetting<T>) = runBlocking { read { it.settings[setting] } }
+
+    @Test
+    fun aFreshLibraryShowsTheDeviceDefaults() = withSettings { db ->
+        onNodeWithText(downloadNetwork).assertIsOn()
+        onNodeWithText(pause).assertIsOff()
+        onNodeWithText(schedule).assertIsOff()
+        onNodeWithText(refreshNetwork).assertIsOn()
+        onNodeWithText(battery).assertIsOn()
+        onNodeWithText("Hidden categories").assertDoesNotExist()
+        assertEquals(true, db.readSetting(DeviceSetting.UnmeteredOnly))
+        assertEquals(false, db.readSetting(DeviceSetting.DownloadsPaused))
+        assertEquals(RefreshInterval.Off, db.readSetting(DeviceSetting.RefreshSchedule))
+        assertEquals(true, db.readSetting(DeviceSetting.RefreshUnmeteredOnly))
+        assertEquals(true, db.readSetting(DeviceSetting.RefreshBatteryNotLow))
+        assertEquals(emptyList(), calls)
+        onNodeWithContentDescription("Back").performClick()
+        onNodeWithText("Library").assertExists()
+    }
+
+    private fun ComposeUiTest.toggle(label: String, enabled: Boolean) {
+        onNodeWithText(label).performClick()
+        val changed = hasText(label) and if (enabled) isOn() else isOff()
+        waitUntil(timeoutMillis = 10_000) { onAllNodes(changed).fetchSemanticsNodes().size == 1 }
+    }
+
+    @Test
+    fun eachSwitchCommitsItsOwnSettingAndCallsOnlyItsListener() = withSettings { db ->
+        toggle(downloadNetwork, false)
+        assertEquals(false, db.readSetting(DeviceSetting.UnmeteredOnly))
+        assertEquals(true, db.readSetting(DeviceSetting.RefreshUnmeteredOnly))
+        assertEquals(listOf("downloads"), calls)
+
+        toggle(pause, true)
+        assertEquals(true, db.readSetting(DeviceSetting.DownloadsPaused))
+        assertEquals(listOf("downloads", "downloads"), calls)
+        assertEquals(listOf(false to false, false to true), downloadValues)
+
+        toggle(refreshNetwork, false)
+        assertEquals(false, db.readSetting(DeviceSetting.RefreshUnmeteredOnly))
+        assertEquals(true, db.readSetting(DeviceSetting.RefreshBatteryNotLow))
+        assertEquals(listOf("downloads", "downloads", "refresh"), calls)
+
+        toggle(battery, false)
+        assertEquals(false, db.readSetting(DeviceSetting.RefreshBatteryNotLow))
+        assertEquals(listOf("downloads", "downloads", "refresh", "refresh"), calls)
+        onNodeWithContentDescription("Back").performClick()
+        openSettings()
+        onNodeWithText(downloadNetwork).assertIsOff()
+        onNodeWithText(pause).assertIsOn()
+        onNodeWithText(refreshNetwork).assertIsOff()
+        onNodeWithText(battery).assertIsOff()
+        assertEquals(4, calls.size)
+    }
+
+    @Test
+    fun aSwitchAlreadyChangedByAnotherWriterDoesNotNotifyTwice() = withSettings { db ->
+        onNodeWithText(pause).assertIsOff()
+        runBlocking { db.write { it.settings[DeviceSetting.DownloadsPaused] = true } }
+        toggle(pause, true)
+        assertEquals(emptyList(), calls)
+    }
+
+    @Test
+    fun enablingStartsDailyAndEveryIntervalPersists() = withSettings { db ->
+        var changes = 0
+        fun stored(interval: RefreshInterval) {
+            assertEquals(interval, db.readSetting(DeviceSetting.RefreshSchedule))
+            changes++
+            assertEquals(List(changes) { "refresh" }, calls)
+        }
+        toggle(schedule, true)
+        onNodeWithText("Daily").assertExists()
+        stored(RefreshInterval.Daily)
+        for ((label, interval) in listOf(
+            "Every 12 hours" to RefreshInterval.TwelveHours,
+            "Daily" to RefreshInterval.Daily,
+            "Every 2 days" to RefreshInterval.TwoDays,
+            "Every 3 days" to RefreshInterval.ThreeDays,
+            "Weekly" to RefreshInterval.Weekly,
+        )) {
+            onNodeWithText("Refresh interval").performClick()
+            onNodeWithText(label).performClick()
+            waitUntil(timeoutMillis = 10_000) { calls.size >= changes + 1 }
+            onNodeWithText(label).assertExists()
+            stored(interval)
+        }
+        toggle(schedule, false)
+        stored(RefreshInterval.Off)
+        toggle(schedule, true)
+        stored(RefreshInterval.Daily)
+    }
+
+    @Test
+    fun onlyHiddenCategoriesAppearAndOptingInOrOutLeavesOtherChoicesAlone() {
+        lateinit var categories: List<CategoryId>
+        withSettings(prepare = { db ->
+            categories = db.write { writer ->
+                val ids = listOf("First", "Second", "Visible").map { writer.createCategory(it) }
+                ids.forEach { writer.setCategoryHidden(it, true) }
+                writer.refresh.setHiddenCategoryIncluded(ids[1], true)
+                writer.refresh.setHiddenCategoryIncluded(ids[2], true)
+                writer.setCategoryHidden(ids[2], false)
+                ids
+            }
+        }) { db ->
+            fun included() = runBlocking { db.read { it.refresh.includedHiddenCategories() } }
+            onNodeWithText("First").assertDoesNotExist()
+            onNodeWithText("Hidden categories").performClick()
+            onNodeWithText("Visible").assertDoesNotExist()
+            onNodeWithText("First").assertIsOff()
+            onNodeWithText("Second").assertIsOn()
+            toggle("First", true)
+            assertEquals(categories.toSet(), included())
+            toggle("Second", false)
+            assertEquals(setOf(categories[0], categories[2]), included())
+            assertEquals(emptyList(), calls)
+        }
+    }
+
+    @Test
+    fun aCategoryThatBecameVisibleCannotBeIncludedFromAnOldList() = withSettings(prepare = { db ->
+        db.write { it.setCategoryHidden(it.createCategory("Old choice"), true) }
+    }) { db ->
+        onNodeWithText("Hidden categories").performClick()
+        runBlocking { db.write { it.setCategoryHidden(it.categories().single().id, false) } }
+        onNodeWithText("Old choice").performClick()
+        waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Retry").fetchSemanticsNodes().size == 1 }
+        onNodeWithText("Retry").performClick()
+        waitUntil(timeoutMillis = 10_000) { onAllNodesWithText(pause).fetchSemanticsNodes().size == 1 }
+        onNodeWithText("Hidden categories").assertDoesNotExist()
+        assertEquals(emptySet(), runBlocking { db.read { it.refresh.includedHiddenCategories() } })
+        assertEquals(emptyList(), calls)
+    }
+
+    @Test
+    fun desktopOffersPauseAlone() = withSettings(pauseOnly = true) { db ->
+        onNodeWithText(downloadNetwork).assertDoesNotExist()
+        onNodeWithText("Library refresh").assertDoesNotExist()
+        toggle(pause, true)
+        assertEquals(true, db.readSetting(DeviceSetting.DownloadsPaused))
+        assertEquals(listOf("downloads"), calls)
+    }
+}
