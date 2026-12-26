@@ -4,6 +4,10 @@ Renkan's Android app declares types that extensions were compiled against. Their
 - Injekt (https://github.com/kohesive/injekt): uy.kohesive.injekt. MIT License.
 - AndroidX Preference (https://developer.android.com/jetpack/androidx/releases/preference): androidx.preference. Apache License 2.0.
 
+Renkan's download queue screen is based on Mihon's (https://github.com/mihonapp/mihon), from DownloadQueueScreen.kt,
+DownloadQueueViewModel.kt and DownloadQueueList.kt at commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e. Apache License 2.0.
+Renkan changed them.
+
 The Apache License 2.0 is at https://www.apache.org/licenses/LICENSE-2.0.
 
 Renkan's Android app includes this library, which extensions share:
