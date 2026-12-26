@@ -110,6 +110,35 @@ It allows each further site the source asks for, and logs every step it reached 
 
 Run each task once with network access to cache its dependencies. Then repeat the same tasks with `--offline`.
 
+## Helper scripts
+
+`tools/gradle.sh` runs the Gradle wrapper with a JDK 21, offline unless you pass `--online`, with two workers and a plain console. It writes the whole output to a log in `build/gradle-logs/`, prints the failing tasks, compiler errors, test counts and the result, and returns Gradle's own exit status. Arguments reach Gradle unchanged.
+
+```sh
+tools/gradle.sh :shared:jvmTest --tests 'app.renkan.reader.ReaderSessionTest'
+tools/gradle.sh --online -- :androidApp:assembleDebug
+```
+
+To set up your own shell the same way, source `tools/device/env.sh`. It sets `JAVA_HOME` to a JDK 21 that is not from Homebrew, keeping the one you have if it already is, and sets `ANDROID_HOME` with `platform-tools` and `emulator` first on `PATH` when it finds the SDK.
+
+### Driving an emulator
+
+```sh
+tools/device/emu.sh up                     # boot the first AVD headless, or reuse an attached emulator
+tools/device/emu.sh test --class app.renkan.reader.AndroidWebpTest
+tools/device/ui.py labels                  # visible text and descriptions, with their centres
+tools/device/ui.py tap 'Library'
+tools/device/ui.py wait-for 'Downloads' --fail-on 'error' --timeout 60
+tools/device/ui.py shot build/device/screen.png
+tools/device/emu.sh down                   # stop the emulator emu.sh started, and nothing else
+```
+
+The device helpers' waits end; Gradle runs, and the emulator's own `-list-avds`, have no time limit. Booting stops as soon as the emulator process exits, and stops polling for a finished boot after ten minutes. Each adb call in `emu.sh` ends after `RENKAN_ADB_TIMEOUT` seconds, 30 by default, and each one in `ui.py` after 30 seconds, or sooner at `wait-for`'s deadline. `emu.sh test` fails when Gradle or a test fails and when no test ran; skipped tests do not count. `emu.sh down` fails, and keeps its record, when the emulator is still running afterwards. `ui.py wait-for` exits 1 when a `--fail-on` label appears, 2 on timeout, 3 when the process given by `--watch-pid` has exited and 4 when no device is attached or it goes away. Every `ui.py` command exits 5 on an invalid argument, including a regular expression that does not compile, a missing adb, or more than one device and none chosen; `labels`, `tap` and `has` also exit 5 when the screen could not be read. `ui.py` uses `--serial`, then `ANDROID_SERIAL`, then the only attached device.
+
+When `agent-heavy` is on `PATH`, the scripts run Gradle, emulator boots and device test runs under it, so parallel sessions on one machine share a bounded number of heavy jobs. Emulator boots and device tests also hold its `android-device` resource, so only one of them runs at a time; inside another `agent-heavy run` that lacks it, they refuse to start. Exit status 75 then means it stayed busy and nothing started. Without it, they run directly, and two `emu.sh test` runs at once in one checkout can count each other's results.
+
+The scripts' own tests use fake tools and need no device: `python3 -B -m unittest tools/device/test_device_tools.py`.
+
 ## Local files
 
 Android and desktop support **Add CBZ file** and **Add folder**. The iPhone and iPad app still shows an empty library.
