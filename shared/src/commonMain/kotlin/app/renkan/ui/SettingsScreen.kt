@@ -33,13 +33,15 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.unit.dp
 import app.renkan.library.SettingsController
+import app.renkan.library.SettingsEdit
+import app.renkan.library.SettingsNotice
 import app.renkan.library.SettingsState
 import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.RefreshInterval
@@ -48,8 +50,13 @@ import app.renkan.library.storage.RefreshInterval
 internal fun SettingsScreen(settings: SettingsController, onBack: () -> Unit) {
     LaunchedEffect(settings) { settings.load() }
     val current by settings.state.collectAsState()
+    val notice = when ((current as? SettingsState.Ready)?.notice) {
+        SettingsNotice.Downloads -> "Settings saved, but Renkan couldn't update the download queue."
+        SettingsNotice.Refresh -> "Settings saved, but Renkan couldn't update the refresh schedule."
+        null -> null
+    }
     Scaffold(
-        topBar = { RepositoryTopBar("Settings", "Back", onBack, notice = null, onDismissNotice = {}) },
+        topBar = { RepositoryTopBar("Settings", "Back", onBack, notice, settings::dismissNotice) },
         contentWindowInsets = WindowInsets.safeDrawing,
     ) { padding ->
         Column(
@@ -66,11 +73,13 @@ internal fun SettingsScreen(settings: SettingsController, onBack: () -> Unit) {
                 is SettingsState.Ready -> {
                     Heading("Downloads")
                     if (!settings.pauseOnly) {
-                        SettingSwitch("Download on unmetered networks only", state.downloadUnmeteredOnly) {
+                        SettingSwitch("Download on unmetered networks only", state.downloadUnmeteredOnly, state.enabled(DeviceSetting.UnmeteredOnly)) {
                             settings.set(DeviceSetting.UnmeteredOnly, it)
                         }
                     }
-                    SettingSwitch("Pause downloads", state.paused) { settings.set(DeviceSetting.DownloadsPaused, it) }
+                    SettingSwitch("Pause downloads", state.paused, state.enabled(DeviceSetting.DownloadsPaused)) {
+                        settings.set(DeviceSetting.DownloadsPaused, it)
+                    }
                     if (!settings.pauseOnly) RefreshSettings(state, settings)
                 }
             }
@@ -78,15 +87,17 @@ internal fun SettingsScreen(settings: SettingsController, onBack: () -> Unit) {
     }
 }
 
+private fun SettingsState.Ready.enabled(setting: DeviceSetting<*>) = SettingsEdit.Device(setting) !in saving
+
 @Composable
-private fun SettingSwitch(label: String, checked: Boolean, onChange: (Boolean) -> Unit) {
+private fun SettingSwitch(label: String, checked: Boolean, enabled: Boolean, onChange: (Boolean) -> Unit) {
     Row(
-        Modifier.repositoryContent().toggleable(checked, role = Role.Switch, onValueChange = onChange).heightIn(min = 48.dp),
+        Modifier.repositoryContent().toggleable(checked, enabled = enabled, role = Role.Switch, onValueChange = onChange).heightIn(min = 48.dp),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(16.dp),
     ) {
         Text(label, Modifier.weight(1f))
-        Switch(checked = checked, onCheckedChange = null)
+        Switch(checked = checked, onCheckedChange = null, enabled = enabled)
     }
 }
 
@@ -94,20 +105,21 @@ private fun SettingSwitch(label: String, checked: Boolean, onChange: (Boolean) -
 private fun RefreshSettings(state: SettingsState.Ready, settings: SettingsController) {
     Heading("Library refresh")
     val scheduled = state.interval != RefreshInterval.Off
-    SettingSwitch("Scheduled refresh", scheduled) { enabled ->
+    val scheduleEnabled = state.enabled(DeviceSetting.RefreshSchedule)
+    SettingSwitch("Scheduled refresh", scheduled, scheduleEnabled) { enabled ->
         settings.set(DeviceSetting.RefreshSchedule, if (enabled) RefreshInterval.whenTurnedOn else RefreshInterval.Off)
     }
     if (scheduled) {
-        IntervalChoice(state.interval) { settings.set(DeviceSetting.RefreshSchedule, it) }
+        IntervalChoice(state.interval, scheduleEnabled) { settings.set(DeviceSetting.RefreshSchedule, it) }
     }
-    SettingSwitch("Only on unmetered networks", state.refreshUnmeteredOnly) {
+    SettingSwitch("Only on unmetered networks", state.refreshUnmeteredOnly, state.enabled(DeviceSetting.RefreshUnmeteredOnly)) {
         settings.set(DeviceSetting.RefreshUnmeteredOnly, it)
     }
-    SettingSwitch("Only when the battery isn't low", state.batteryNotLow) {
+    SettingSwitch("Only when the battery isn't low", state.batteryNotLow, state.enabled(DeviceSetting.RefreshBatteryNotLow)) {
         settings.set(DeviceSetting.RefreshBatteryNotLow, it)
     }
     if (state.hidden.isNotEmpty()) {
-        var choosing by remember { mutableStateOf(false) }
+        var choosing by rememberSaveable { mutableStateOf(false) }
         PreferenceRow("Hidden categories", "${state.hidden.count { it.id in state.included }} included") { choosing = true }
         if (choosing) {
             AlertDialog(
@@ -119,7 +131,11 @@ private fun RefreshSettings(state: SettingsState.Ready, settings: SettingsContro
                             Explanation("To refresh a title in several hidden categories, include all of them.")
                         }
                         items(state.hidden, key = { it.id.value }) { category ->
-                            Choice(category.name, category.id in state.included) { settings.include(category.id, it) }
+                            Choice(
+                                category.name,
+                                category.id in state.included,
+                                enabled = SettingsEdit.Category(category.id) !in state.saving,
+                            ) { settings.include(category.id, it) }
                         }
                     }
                 },
@@ -130,20 +146,21 @@ private fun RefreshSettings(state: SettingsState.Ready, settings: SettingsContro
 }
 
 @Composable
-private fun PreferenceRow(label: String, value: String, onClick: () -> Unit) {
-    Column(Modifier.repositoryContent().clickable(role = Role.Button, onClick = onClick).padding(vertical = 8.dp)) {
+private fun PreferenceRow(label: String, value: String, enabled: Boolean = true, onClick: () -> Unit) {
+    Column(Modifier.repositoryContent().clickable(enabled = enabled, role = Role.Button, onClick = onClick).padding(vertical = 8.dp)) {
         Text(label)
         Text(value, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.primary)
     }
 }
 
 @Composable
-private fun IntervalChoice(interval: RefreshInterval, onChange: (RefreshInterval) -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
+private fun IntervalChoice(interval: RefreshInterval, enabled: Boolean, onChange: (RefreshInterval) -> Unit) {
+    var expanded by rememberSaveable { mutableStateOf(false) }
     Box(Modifier.repositoryContent()) {
-        PreferenceRow("Refresh interval", interval.label()) { expanded = true }
-        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+        PreferenceRow("Refresh interval", interval.label(), enabled) { expanded = true }
+        DropdownMenu(expanded = expanded && enabled, onDismissRequest = { expanded = false }) {
             for (choice in RefreshInterval.entries) {
+                if (choice == RefreshInterval.Off) continue
                 DropdownMenuItem(
                     text = { Text(choice.label()) },
                     onClick = {

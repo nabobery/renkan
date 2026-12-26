@@ -11,9 +11,17 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+
+internal sealed interface SettingsEdit {
+    data class Device(val setting: DeviceSetting<*>) : SettingsEdit
+    data class Category(val id: CategoryId) : SettingsEdit
+}
+
+internal enum class SettingsNotice { Downloads, Refresh }
 
 internal sealed interface SettingsState {
     data object Loading : SettingsState
@@ -26,6 +34,8 @@ internal sealed interface SettingsState {
         val batteryNotLow: Boolean,
         val hidden: List<CategoryRecord>,
         val included: Set<CategoryId>,
+        val saving: Set<SettingsEdit> = emptySet(),
+        val notice: SettingsNotice? = null,
     ) : SettingsState
 }
 
@@ -44,31 +54,46 @@ class SettingsController(
     internal val state = mutableState.asStateFlow()
     private val serial = Mutex()
 
-    internal fun load() = update {
-        mutableState.value = SettingsState.Loading
-        database().read { it.snapshot() }
+    internal fun load() = submit {
+        mutableState.compareAndSet(SettingsState.Unavailable, SettingsState.Loading)
+        publish(database().read { it.snapshot() })
     }
 
-    internal fun <T> set(setting: DeviceSetting<T>, value: T) = update {
+    internal fun dismissNotice() = updateReady { copy(notice = null) }
+
+    internal fun <T> set(setting: DeviceSetting<T>, value: T) = submit(SettingsEdit.Device(setting)) {
         val (changed, snapshot) = database().write { writer ->
             val changed = writer.settings[setting] != value
             if (changed) writer.settings[setting] = value
             changed to writer.snapshot()
         }
+        publish(snapshot)
         if (changed) {
             when (setting) {
-                DeviceSetting.UnmeteredOnly, DeviceSetting.DownloadsPaused -> onDownloadSettingsChanged()
-                DeviceSetting.RefreshSchedule, DeviceSetting.RefreshUnmeteredOnly, DeviceSetting.RefreshBatteryNotLow -> onRefreshScheduleChanged()
+                DeviceSetting.UnmeteredOnly, DeviceSetting.DownloadsPaused ->
+                    notify(SettingsNotice.Downloads, onDownloadSettingsChanged)
+                DeviceSetting.RefreshSchedule, DeviceSetting.RefreshUnmeteredOnly, DeviceSetting.RefreshBatteryNotLow ->
+                    notify(SettingsNotice.Refresh, onRefreshScheduleChanged)
             }
         }
-        snapshot
     }
 
-    internal fun include(id: CategoryId, included: Boolean) = update {
-        database().write { writer ->
+    private suspend fun notify(failure: SettingsNotice, listener: suspend () -> Unit) {
+        try {
+            listener()
+        } catch (cancelled: CancellationException) {
+            throw cancelled
+        } catch (_: Exception) {
+            updateReady { copy(notice = failure) }
+        }
+    }
+
+    internal fun include(id: CategoryId, included: Boolean) = submit(SettingsEdit.Category(id)) {
+        val snapshot = database().write { writer ->
             writer.refresh.setHiddenCategoryIncluded(id, included)
             writer.snapshot()
         }
+        publish(snapshot)
     }
 
     private fun LibraryReader.snapshot() = SettingsState.Ready(
@@ -81,16 +106,39 @@ class SettingsController(
         included = if (pauseOnly) emptySet() else refresh.includedHiddenCategories(),
     )
 
-    private fun update(change: suspend () -> SettingsState.Ready) {
+    private fun publish(snapshot: SettingsState.Ready) {
+        mutableState.update { current ->
+            if (current is SettingsState.Ready) snapshot.copy(saving = current.saving, notice = current.notice) else snapshot
+        }
+    }
+
+    private fun updateReady(change: SettingsState.Ready.() -> SettingsState.Ready) {
+        mutableState.update { if (it is SettingsState.Ready) it.change() else it }
+    }
+
+    private fun begin(edit: SettingsEdit): Boolean {
+        while (true) {
+            val current = mutableState.value as? SettingsState.Ready ?: return false
+            if (edit in current.saving) return false
+            if (mutableState.compareAndSet(current, current.copy(saving = current.saving + edit))) return true
+        }
+    }
+
+    private fun submit(edit: SettingsEdit? = null, action: suspend () -> Unit) {
         scope.launch(start = CoroutineStart.UNDISPATCHED) {
-            serial.withLock {
-                mutableState.value = try {
-                    change()
-                } catch (cancelled: CancellationException) {
-                    throw cancelled
-                } catch (_: Exception) {
-                    SettingsState.Unavailable
+            if (edit != null && !begin(edit)) return@launch
+            try {
+                serial.withLock {
+                    try {
+                        action()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        mutableState.value = SettingsState.Unavailable
+                    }
                 }
+            } finally {
+                if (edit != null) updateReady { copy(saving = saving - edit) }
             }
         }
     }

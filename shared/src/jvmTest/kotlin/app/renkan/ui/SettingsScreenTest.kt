@@ -1,10 +1,15 @@
 package app.renkan.ui
 
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isEnabled
 import androidx.compose.ui.test.isOff
 import androidx.compose.ui.test.isOn
 import androidx.compose.ui.test.onAllNodesWithText
@@ -22,7 +27,9 @@ import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.RefreshInterval
 import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.rawExecute
 import java.util.concurrent.CopyOnWriteArrayList
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -35,6 +42,9 @@ import kotlin.test.assertEquals
 class SettingsScreenTest {
     private val calls = CopyOnWriteArrayList<String>()
     private val downloadValues = CopyOnWriteArrayList<Pair<Boolean, Boolean>>()
+    private val intervals = CopyOnWriteArrayList<RefreshInterval>()
+    private val showingApp = mutableStateOf(true)
+    private lateinit var databasePath: String
     private val downloadNetwork = "Download on unmetered networks only"
     private val pause = "Pause downloads"
     private val schedule = "Scheduled refresh"
@@ -43,6 +53,8 @@ class SettingsScreenTest {
 
     private fun withSettings(
         pauseOnly: Boolean = false,
+        beforeAccess: suspend () -> Unit = {},
+        onDownload: suspend () -> Unit = {},
         prepare: suspend (LibraryDatabase) -> Unit = {},
         check: ComposeUiTest.(LibraryDatabase) -> Unit,
     ) = libraryTest { path ->
@@ -55,16 +67,26 @@ class SettingsScreenTest {
         try {
             val db = library.openDatabase()
             prepare(db)
+            databasePath = path
             val settings = SettingsController(
-                library::openDatabase, scope, pauseOnly,
+                { beforeAccess(); library.openDatabase() }, scope, pauseOnly,
                 onDownloadSettingsChanged = {
                     downloadValues += db.read { it.settings[DeviceSetting.UnmeteredOnly] to it.settings[DeviceSetting.DownloadsPaused] }
                     calls += "downloads"
+                    onDownload()
                 },
-                onRefreshScheduleChanged = { calls += "refresh" },
+                onRefreshScheduleChanged = {
+                    intervals += db.read { it.settings[DeviceSetting.RefreshSchedule] }
+                    calls += "refresh"
+                },
             )
             runComposeUiTest {
-                setContent { RenkanApp(library = library, settings = settings) }
+                setContent {
+                    val saved = rememberSaveableStateHolder()
+                    if (showingApp.value) saved.SaveableStateProvider("app") {
+                        RenkanApp(library = library, settings = settings)
+                    }
+                }
                 waitUntil(timeoutMillis = 10_000) { library.state.value.loaded }
                 openSettings()
                 check(db)
@@ -104,7 +126,7 @@ class SettingsScreenTest {
     private fun ComposeUiTest.toggle(label: String, enabled: Boolean) {
         onNodeWithText(label).performClick()
         val changed = hasText(label) and if (enabled) isOn() else isOff()
-        waitUntil(timeoutMillis = 10_000) { onAllNodes(changed).fetchSemanticsNodes().size == 1 }
+        waitUntil(timeoutMillis = 10_000) { onAllNodes(changed and isEnabled()).fetchSemanticsNodes().size == 1 }
     }
 
     @Test
@@ -128,7 +150,9 @@ class SettingsScreenTest {
         assertEquals(false, db.readSetting(DeviceSetting.RefreshBatteryNotLow))
         assertEquals(listOf("downloads", "downloads", "refresh", "refresh"), calls)
         onNodeWithContentDescription("Back").performClick()
+        runBlocking { db.write { it.settings[DeviceSetting.RefreshSchedule] = RefreshInterval.Weekly } }
         openSettings()
+        waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Weekly").fetchSemanticsNodes().size == 1 }
         onNodeWithText(downloadNetwork).assertIsOff()
         onNodeWithText(pause).assertIsOn()
         onNodeWithText(refreshNetwork).assertIsOff()
@@ -150,6 +174,7 @@ class SettingsScreenTest {
         fun stored(interval: RefreshInterval) {
             assertEquals(interval, db.readSetting(DeviceSetting.RefreshSchedule))
             changes++
+            assertEquals(interval, intervals.last())
             assertEquals(List(changes) { "refresh" }, calls)
         }
         toggle(schedule, true)
@@ -164,8 +189,8 @@ class SettingsScreenTest {
         )) {
             onNodeWithText("Refresh interval").performClick()
             onNodeWithText(label).performClick()
-            waitUntil(timeoutMillis = 10_000) { calls.size >= changes + 1 }
-            onNodeWithText(label).assertExists()
+            val selected = hasText("Refresh interval") and hasText(label) and isEnabled()
+            waitUntil(timeoutMillis = 10_000) { onAllNodes(selected).fetchSemanticsNodes().size == 1 }
             stored(interval)
         }
         toggle(schedule, false)
@@ -188,6 +213,7 @@ class SettingsScreenTest {
             }
         }) { db ->
             fun included() = runBlocking { db.read { it.refresh.includedHiddenCategories() } }
+            onNodeWithText("1 included").assertExists()
             onNodeWithText("First").assertDoesNotExist()
             onNodeWithText("Hidden categories").performClick()
             onNodeWithText("Visible").assertDoesNotExist()
@@ -214,6 +240,137 @@ class SettingsScreenTest {
         onNodeWithText("Hidden categories").assertDoesNotExist()
         assertEquals(emptySet(), runBlocking { db.read { it.refresh.includedHiddenCategories() } })
         assertEquals(emptyList(), calls)
+    }
+
+    @Test
+    fun pickingTheCurrentIntervalLeavesTheScheduleAlone() = withSettings { db ->
+        toggle(schedule, true)
+        onNodeWithText("Refresh interval").performClick()
+        onNodeWithText("Off").assertDoesNotExist()
+        onNode(hasText("Daily") and !hasText("Refresh interval")).performClick()
+        toggle(pause, true)
+        assertEquals(RefreshInterval.Daily, db.readSetting(DeviceSetting.RefreshSchedule))
+        assertEquals(listOf("refresh", "downloads"), calls)
+    }
+
+    @Test
+    fun aFailedWriteDoesNotPublishOrNotifyAndCanBeRetried() = withSettings { db ->
+        rawExecute(databasePath, "CREATE TRIGGER refuse_setting BEFORE INSERT ON device_setting BEGIN SELECT RAISE(ABORT, 'refused'); END")
+        onNodeWithText(pause).performClick()
+        waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Retry").fetchSemanticsNodes().size == 1 }
+        onNodeWithText(pause).assertDoesNotExist()
+        assertEquals(false, db.readSetting(DeviceSetting.DownloadsPaused))
+        assertEquals(emptyList(), calls)
+        rawExecute(databasePath, "DROP TRIGGER refuse_setting")
+        onNodeWithText("Retry").performClick()
+        waitUntil(timeoutMillis = 10_000) { onAllNodes(hasText(pause) and isOff()).fetchSemanticsNodes().size == 1 }
+        toggle(pause, true)
+        assertEquals(true, db.readSetting(DeviceSetting.DownloadsPaused))
+        assertEquals(listOf("downloads"), calls)
+    }
+
+    @Test
+    fun aListenerFailureKeepsTheCommittedValueAndShowsANotice() = withSettings(onDownload = { error("unavailable") }) { db ->
+        onNodeWithText(pause).performClick()
+        waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Dismiss").fetchSemanticsNodes().isNotEmpty() || onAllNodesWithText("Retry").fetchSemanticsNodes().isNotEmpty() }
+        onNodeWithText(pause).assertIsOn().assertIsEnabled()
+        assertEquals(true, db.readSetting(DeviceSetting.DownloadsPaused))
+        onNodeWithText("Retry").assertDoesNotExist()
+        onNodeWithText("Dismiss").performClick()
+        onNodeWithText("Dismiss").assertDoesNotExist()
+        assertEquals(listOf("downloads"), calls)
+    }
+
+    @Test
+    fun aSlowListenerSeesTheCommitAndHoldsLaterWritesInOrder() {
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        withSettings(onDownload = { entered.complete(Unit); release.await() }) { db ->
+            onNodeWithText(pause).performClick()
+            waitUntil(timeoutMillis = 10_000) { entered.isCompleted }
+            onNodeWithText(pause).assertIsOn()
+            onNodeWithText(schedule).performClick()
+            onNodeWithText(schedule).assertIsOff().assertIsNotEnabled()
+            assertEquals(RefreshInterval.Off, db.readSetting(DeviceSetting.RefreshSchedule))
+            release.complete(Unit)
+            waitUntil(timeoutMillis = 10_000) { onAllNodes(hasText(schedule) and isOn() and isEnabled()).fetchSemanticsNodes().size == 1 }
+            assertEquals(listOf("downloads", "refresh"), calls)
+        }
+    }
+
+    private class AccessGate {
+        var blocked = false
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+
+        suspend fun await() {
+            if (blocked) {
+                entered.complete(Unit)
+                release.await()
+            }
+        }
+    }
+
+    @Test
+    fun aPendingIntervalDisablesBothControlsWithoutChangingTheSelection() {
+        val gate = AccessGate()
+        withSettings(beforeAccess = gate::await) { db ->
+            toggle(schedule, true)
+            gate.blocked = true
+            onNodeWithText("Refresh interval").performClick()
+            onNodeWithText("Weekly").performClick()
+            waitUntil(timeoutMillis = 10_000) { gate.entered.isCompleted }
+            onNodeWithText("Daily").assertIsNotEnabled()
+            onNodeWithText(schedule).assertIsOn().assertIsNotEnabled()
+            onNodeWithText(pause).assertIsEnabled()
+            assertEquals(RefreshInterval.Daily, db.readSetting(DeviceSetting.RefreshSchedule))
+            gate.release.complete(Unit)
+            waitUntil(timeoutMillis = 10_000) { onAllNodes(hasText("Weekly") and isEnabled()).fetchSemanticsNodes().size == 1 }
+            assertEquals(listOf(RefreshInterval.Daily, RefreshInterval.Weekly), intervals)
+        }
+    }
+
+    @Test
+    fun aPendingCategoryKeepsItsOldValueAndLeavesOtherChoicesEnabled() {
+        val gate = AccessGate()
+        withSettings(beforeAccess = gate::await, prepare = { db ->
+            db.write { writer ->
+                for (name in listOf("One", "Two")) writer.setCategoryHidden(writer.createCategory(name), true)
+            }
+        }) {
+            gate.blocked = true
+            onNodeWithText("Hidden categories").performClick()
+            onNodeWithText("One").performClick()
+            waitUntil(timeoutMillis = 10_000) { gate.entered.isCompleted }
+            onNodeWithText("One").assertIsOff().assertIsNotEnabled()
+            onNodeWithText("Two").assertIsOff().assertIsEnabled()
+            gate.release.complete(Unit)
+            waitUntil(timeoutMillis = 10_000) { onAllNodes(hasText("One") and isOn() and isEnabled()).fetchSemanticsNodes().size == 1 }
+        }
+    }
+
+    @Test
+    fun restoringKeepsTheDialogOpenAndDropsADeletedCategory() {
+        val gate = AccessGate()
+        withSettings(beforeAccess = gate::await, prepare = { db ->
+            db.write { writer ->
+                for (name in listOf("Kept", "Deleted")) writer.setCategoryHidden(writer.createCategory(name), true)
+            }
+        }) { db ->
+            onNodeWithText("Hidden categories").performClick()
+            onNodeWithText("Deleted").assertIsOff()
+            runBlocking { db.write { it.deleteCategory(it.categories().last().id) } }
+            gate.blocked = true
+            runOnIdle { showingApp.value = false }
+            waitForIdle()
+            runOnIdle { showingApp.value = true }
+            waitUntil(timeoutMillis = 10_000) { gate.entered.isCompleted }
+            onNodeWithText("Kept").assertIsOff()
+            gate.release.complete(Unit)
+            waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Deleted").fetchSemanticsNodes().isEmpty() }
+            toggle("Kept", true)
+            assertEquals(1, runBlocking { db.read { it.refresh.includedHiddenCategories().size } })
+        }
     }
 
     @Test
