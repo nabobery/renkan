@@ -50,6 +50,8 @@ class RefreshJobStartsTest {
         settled()
 
         assertTrue(starts.stop(1))
+        // The answer goes to one stop only.
+        assertFalse(starts.stop(1))
         assertEquals(listOf(1 to true), finished)
     }
 
@@ -83,7 +85,11 @@ class RefreshJobStartsTest {
         starts.start(1) { finished += 1 to it }
         withTimeout(10_000) { again.await() }
 
+        // The replacement answers, and nothing of the start before it is left for a later stop.
         assertFalse(starts.stop(1))
+        settled()
+        assertFalse(starts.stop(1))
+        assertEquals(listOf(1 to true), finished)
     }
 
     @Test
