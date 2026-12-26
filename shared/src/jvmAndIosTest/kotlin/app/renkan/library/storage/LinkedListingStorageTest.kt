@@ -1,5 +1,6 @@
 package app.renkan.library.storage
 
+import app.renkan.library.downloads.NextUnread
 import app.renkan.library.storage.SourceLinkFixture.book
 import app.renkan.library.storage.SourceLinkFixture.linkWrite
 import app.renkan.library.storage.SourceLinkFixture.later
@@ -80,6 +81,21 @@ class LinkedListingStorageTest {
             }
         }
         return edition
+    }
+
+    @Test
+    fun onlyListedChaptersWithoutActiveReadingClaimsAreNext() = libraryTest { path ->
+        val edition = linked(path, book("B1"), book("B2"), book("B3"))
+        refresh(path, edition, book("B1"), book("B3"))
+        val byKey = keys(path, edition).entries.associate { it.value to it.key }
+        val first = byKey.getValue(book("B1"))
+        val third = byKey.getValue(book("B3"))
+        withLibrary(path) { db ->
+            suspend fun next() = db.read { NextUnread.pick(it.downloads.candidates(edition), 5) }
+            assertEquals(listOf(third), next())
+            db.write { it.imports.discardReading(first, 0) }
+            assertEquals(listOf(first, third), next())
+        }
     }
 
     @Test

@@ -1,0 +1,142 @@
+package app.renkan.library.offline
+
+import app.renkan.library.storage.DownloadFailure
+import app.renkan.library.storage.DownloadOrigin
+import app.renkan.library.storage.DownloadOutcome
+import app.renkan.library.storage.DownloadPause
+import app.renkan.library.storage.DownloadState
+import app.renkan.library.storage.DownloadStatus
+import app.renkan.source.AccountChangedException
+import app.renkan.source.ListedChapter
+import app.renkan.source.ListedChapters
+import app.renkan.source.StreamingFakeSources
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertFalse
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
+
+class ManualDownloadsTest {
+    @Test
+    fun nextUnreadSkipsCompleteCopiesAndExistingRequestsWithoutSpendingTheirPlaces() = queueTest {
+        val source = source()
+        server.chapters = { ListedChapters("Seed", List(9) { ListedChapter("/b/${it + 1}", "${it + 1}", it + 1f) }) }
+        val (edition, ids) = edition(source)
+        assertEquals(ChapterDownloadResult.Complete, ChapterDownloader(gateway, store, db).download(ids[0]))
+        val (existing) = enqueue(ids[1])
+        db.write { it.downloads.pause(existing.id, DownloadState.Queued) }
+
+        val picked = queue.enqueueNext(source, gateway.account(source), edition, 5)
+
+        assertEquals(ids.drop(2).take(5), picked.map { it.chapterId })
+        assertTrue(picked.all { it.origin == DownloadOrigin.Person })
+        assertEquals(ids.drop(1).take(6), db.read { it.downloads.requests().map { request -> request.chapterId } })
+        assertEquals(DownloadStatus.Paused(DownloadPause.ByPerson), status(ids[1]))
+    }
+
+    @Test
+    fun aGapBeforeACompletionIsPickedAndLaterReorderingDoesNotChangeTheRequest() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        for (chapter in listOf(ids[0], ids[2])) {
+            gateway.openForDownload(chapter).use { opening -> db.write { it.markRead(chapter, opening.revision, 0) } }
+        }
+        val account = gateway.account(source)
+        assertEquals(ids[1], queue.enqueueNext(source, account, edition, 1).single().chapterId)
+        server.chapters = { ListedChapters("Seed", listOf(4, 2, 1).map { ListedChapter("/b/$it", "$it", it.toFloat()) }) }
+        gateway.refresh(edition)
+        db.write { it.resetReading(ids[0], 0) }
+        assertEquals(listOf(ids[3], ids[0]), queue.enqueueNext(source, account, edition, 10).map { it.chapterId })
+        assertEquals(listOf(ids[1], ids[3], ids[0]), db.read { it.downloads.requests().map { request -> request.chapterId } })
+    }
+
+    @Test
+    fun bothTranslationsCountAndOnlyTheFirstTenAreStored() = queueTest {
+        val source = source()
+        server.chapters = {
+            ListedChapters("Seed", List(12) {
+                ListedChapter("/b/$it", "Part", (it / 2).toFloat(), listOf(if (it % 2 == 0) "A" else "B"))
+            })
+        }
+        val (edition) = edition(source)
+        val order = db.read { it.remote.remoteChapters(edition).map { chapter -> chapter.chapterId } }
+        assertEquals(order.take(10), queue.enqueueNext(source, gateway.account(source), edition, 10).map { it.chapterId })
+    }
+
+    @Test
+    fun nothingUnreadAddsNothing() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        for (chapter in ids) {
+            gateway.openForDownload(chapter).use { opening -> db.write { it.markRead(chapter, opening.revision, 0) } }
+        }
+        assertTrue(queue.enqueueNext(source, gateway.account(source), edition, 10).isEmpty())
+        assertTrue(db.read { it.downloads.requests().isEmpty() })
+    }
+
+    @Test
+    fun nextUnreadChecksTheAccountShownToThePerson() = queueTest {
+        val source = source()
+        val (edition) = edition(source)
+        val account = gateway.account(source)
+        gateway.changeSecret(source, "different")
+        assertFailsWith<AccountChangedException> { queue.enqueueNext(source, account, edition, 1) }
+        assertTrue(db.read { it.downloads.requests().isEmpty() })
+    }
+
+    @Test
+    fun pauseEndsTheRunningPageAndSpendsNoAttempt() = queueTest {
+        val (chapter) = chapters(source())
+        val body = stalled(1)
+        respond = { _, index -> if (index == 1) body.image(QueueFixture.IMAGES[1].size.toLong()) else StreamingFakeSources.whole(QueueFixture.IMAGES[index]) }
+        val (request) = enqueue(chapter)
+        start()
+        body.stalled.await()
+        assertTrue(queue.pause(request.id, DownloadState.Queued))
+        assertTrue(body.closed.isCompleted)
+        assertNull(queue.state.value.running)
+        assertEquals(DownloadStatus.Paused(DownloadPause.ByPerson), status(chapter))
+        assertEquals(0, request(chapter)?.attempts)
+        assertEquals(listOf(0), kept(chapter))
+        assertEquals(listOf("0"), names())
+    }
+
+    @Test
+    fun pauseAllEndsTheAttemptAndResumeAllWakesTheQueueInTheNewOrder() = queueTest {
+        val (one, two) = chapters(source())
+        val body = stalled(0)
+        respond = { _, _ -> body.image(QueueFixture.IMAGES[0].size.toLong()) }
+        val (first, second) = enqueue(one, two)
+        start()
+        body.stalled.await()
+        assertEquals(2, queue.pauseAll())
+        assertTrue(body.closed.isCompleted)
+        assertNull(queue.state.value.running)
+        assertFalse(queue.moveTo(second.id, DownloadState.Queued, 0))
+        assertTrue(queue.moveTo(second.id, DownloadState.Paused, 0))
+        assertEquals(listOf(second.id, first.id), db.read { it.downloads.requests().map { request -> request.id } })
+        respond = { _, index -> StreamingFakeSources.whole(QueueFixture.IMAGES[index]) }
+        assertEquals(2, queue.resumeAll())
+        untilDownloaded(one)
+        assertNull(request(two))
+        assertEquals("/b/2" to 0, requested[1])
+    }
+
+    @Test
+    fun retryClearsSpentAttemptsAndWakesTheQueue() = queueTest {
+        val (one) = chapters(source())
+        val (request) = enqueue(one)
+        db.write { it.downloads.finish(request.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.RetriesExhausted)) }
+        val body = stalled(0)
+        respond = { _, _ -> body.image(QueueFixture.IMAGES[0].size.toLong()) }
+        start()
+        assertTrue(queue.retry(request.id))
+        body.stalled.await()
+        assertEquals(0, request(one)?.attempts)
+        assertFalse(queue.retry(request.id))
+        assertTrue(queue.cancel(request.id, DownloadState.Queued))
+        assertTrue(body.closed.isCompleted)
+        assertNull(request(one))
+    }
+}

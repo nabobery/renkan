@@ -2,6 +2,7 @@ package app.renkan.library.storage
 
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteStatement
+import app.renkan.library.downloads.NextUnreadChapter
 import kotlin.time.Instant
 
 /** The request's chapter belongs to an edition in the library. */
@@ -20,6 +21,30 @@ internal open class SqlDownloadsReader(
 
     override fun requestFor(chapterId: ChapterId): DownloadRequest? =
         list("$REQUEST_COLUMNS WHERE chapter_id = ?", chapterId.value) { it.toRequest() }.singleOrNull()
+
+    override fun candidates(editionId: EditionId): List<NextUnreadChapter> = list(
+        """
+        SELECT r.chapter_id, r.listed, done.chapter_id, i.read, i.last_page,
+            EXISTS (SELECT 1 FROM offline_copy o WHERE o.chapter_id = r.chapter_id AND o.state = 'complete'),
+            d.id
+        FROM remote_chapter r
+        LEFT JOIN reading_progress p ON p.chapter_id = r.chapter_id
+        LEFT JOIN chapter_completion done ON done.chapter_id = r.chapter_id AND done.generation = ifnull(p.generation, 0)
+        LEFT JOIN imported_chapter i ON i.chapter_id = r.chapter_id AND i.generation = ifnull(p.generation, 0)
+        LEFT JOIN download_request d ON d.chapter_id = r.chapter_id
+        WHERE r.edition_id = ? ORDER BY r.position, r.listed DESC, r.rowid
+        """,
+        editionId.value,
+    ) {
+        NextUnreadChapter(
+            id = ChapterId(it.getText(0)),
+            listed = it.getLong(1) == 1L,
+            completed = !it.isNull(2),
+            claimed = ImportedReadingFacts(isRead = !it.isNull(3) && it.getLong(3) == 1L, lastPage = if (it.isNull(4)) null else it.getLong(4)).isClaim,
+            downloaded = it.getLong(5) == 1L,
+            requested = !it.isNull(6),
+        )
+    }
 
     override fun next(now: Instant, skipping: Set<SourceInstanceId>): DownloadRequest? = list(
         """
