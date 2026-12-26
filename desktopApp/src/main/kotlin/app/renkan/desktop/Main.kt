@@ -47,8 +47,12 @@ fun main() {
     val picker = DesktopChapterPicker()
     val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     lateinit var backups: DesktopRestores
-    lateinit var downloads: DownloadRuntime
-    val library = LibraryController(
+    lateinit var library: LibraryController
+    val shown = MutableStateFlow(false)
+    val downloads = DownloadRuntime(
+        { library.openDatabase() }, data.resolve("offline"), DesktopDownloadSource, shown, DesktopNetworkPolicy(), scope, canRequest = false,
+    )
+    library = LibraryController(
         databasePath = data.resolve("library.db").toString(),
         documents = PathDocuments(),
         picker = picker,
@@ -60,16 +64,13 @@ fun main() {
         ),
         onEditionRemoved = { downloads.queue?.editionRemoved(it) },
         beforeReading = { backups.current()::end },
+        downloads = downloads.readerRequests,
     )
     val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Desktop.run { inputBytes + tileBytes } - OTHER_HEAP_BYTES
     backups = DesktopRestores(library, data.resolve("backups"), available, scope)
     val backupWindow = backups.openWindow(picker.backups)
     val schedule = DesktopScheduledBackups(library, data, backups, scope, picker.backupFolders)
     val exports = DesktopBackupExports(library, backups, scope, picker.exportFiles)
-    val shown = MutableStateFlow(false)
-    downloads = DownloadRuntime(
-        library::openDatabase, data.resolve("offline"), DesktopDownloadSource, shown, DesktopNetworkPolicy(), scope, canRequest = false,
-    )
     application {
         val interfaceScope = rememberCoroutineScope()
         var quitting by remember { mutableStateOf(false) }

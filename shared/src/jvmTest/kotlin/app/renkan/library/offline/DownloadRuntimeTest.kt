@@ -103,7 +103,7 @@ class DownloadRuntimeTest {
     @Test
     fun theDesktopWaitsForAnUnavailableSourceAndReleasesOwnershipOnClose() = libraryTest { path ->
         withLibrary(path) { db ->
-            queueFixture(db, path) { enqueue(chapters(source()).first()) }
+            val chapter = queueFixture(db, path) { enqueue(chapters(source()).first()).single().chapterId }
             val root = Path.of(path).resolveSibling("offline")
             val visible = MutableStateFlow(false)
             val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
@@ -121,6 +121,13 @@ class DownloadRuntimeTest {
                     visible.value = true
                     controls.state.first { it.rows.singleOrNull()?.status == DownloadStatus.Waiting(DownloadWait.SourceUnavailable) }
                     controls.cancel(queued.id, DownloadState.Waiting)
+                    controls.state.first { it.rows.isEmpty() }
+                    val again = runtime.readerRequests.downloadAgain(chapter)
+                    controls.state.first {
+                        val row = it.rows.singleOrNull()
+                        row?.id == again.id && row.status == DownloadStatus.Waiting(DownloadWait.SourceUnavailable)
+                    }
+                    controls.cancel(again.id, DownloadState.Waiting)
                     controls.state.first { it.rows.isEmpty() }
                     watching.cancel()
                 }

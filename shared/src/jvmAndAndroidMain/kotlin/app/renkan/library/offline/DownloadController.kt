@@ -75,11 +75,14 @@ class DownloadController(
         null
     }
 
+    internal fun personRequested() = queue.wake()
+
     override fun start(confirmed: AccountConfirmation, choice: ChapterChoice) = change {
         val requests = when (choice) {
             is ChapterChoice.Next -> queue.enqueueNext(confirmed.source, confirmed.token, choice.edition, choice.count)
             is ChapterChoice.Selected -> queue.enqueue(confirmed.source, confirmed.token, choice.chapters)
         }
+        if (requests.isNotEmpty()) personRequested()
         notice.value = when (requests.size) {
             0 -> "No unread chapters left to download."
             1 -> "Requested a download for 1 chapter."

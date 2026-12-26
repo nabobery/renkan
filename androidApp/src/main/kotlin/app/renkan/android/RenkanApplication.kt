@@ -12,9 +12,7 @@ import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.downloads.AndroidNetworkPolicy
 import app.renkan.library.offline.DownloadRuntime
-import app.renkan.library.offline.Downloads
 import app.renkan.library.offline.OfflineChapters
-import app.renkan.library.offline.OfflineStore
 import app.renkan.reader.AndroidPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
@@ -80,7 +78,10 @@ class RenkanApplication : Application(), HasSignInPages {
             ReaderResources(ReaderLimits.Android, ArchiveStaging(File(data, "pages").toPath(), MAX_STAGED_BYTES)),
             AndroidPageImaging(),
         )
-        val store: suspend () -> OfflineStore? = { downloads.openStore() }
+        downloads = DownloadRuntime(
+            { library.openDatabase() }, File(data, "offline").toPath(), gateway, downloadsMayRun, AndroidNetworkPolicy(this), scope,
+            remote = gateway,
+        )
         library = LibraryController(
             databasePath = File(data, "library.db").path,
             documents = documents,
@@ -92,8 +93,8 @@ class RenkanApplication : Application(), HasSignInPages {
             links = gateway,
             onEditionRemoved = { downloads.queue?.editionRemoved(it) },
             beforeReading = { backups.current()::end },
-            offline = OfflineChapters(store),
-            downloads = Downloads({ library.openDatabase() }, store, gateway),
+            offline = OfflineChapters(downloads::openStore),
+            downloads = downloads.readerRequests,
         )
         // Decoded pages don't count, since Android keeps bitmaps outside the heap.
         val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Android.inputBytes - OTHER_HEAP_BYTES
@@ -115,9 +116,6 @@ class RenkanApplication : Application(), HasSignInPages {
             allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES, siteSignIn = signInPages,
         )
         signInPages.clearLeftOver()
-        downloads = DownloadRuntime(
-            library::openDatabase, File(data, "offline").toPath(), gateway, downloadsMayRun, AndroidNetworkPolicy(this), scope,
-        )
         visibility.onShown = downloads::shown
     }
 

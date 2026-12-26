@@ -17,9 +17,10 @@ import app.renkan.library.storage.OfflineCopyState
 import app.renkan.source.ChapterNotListedException
 import app.renkan.source.TitleNotInLibraryException
 import kotlin.time.Clock
+import kotlin.time.Instant
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
-import kotlin.time.Instant
 
 /**
  * What the person asks of a chapter's download from the library or the reader. Each only asks the queue for a download,
@@ -29,6 +30,7 @@ class Downloads(
     private val database: suspend () -> LibraryDatabase,
     private val store: suspend () -> OfflineStore?,
     private val remote: RemoteChapters?,
+    private val onRequested: suspend () -> Unit = {},
     private val clock: () -> Instant = Clock.System::now,
 ) {
     /** Held while a title leaves the library, and by [downloadAgain] from its last check of the title until it asked for it. */
@@ -63,7 +65,7 @@ class Downloads(
                 requireInLibrary()
             }
         }
-        try {
+        val (request, changed) = try {
             if (copy != null && copy.state != OfflineCopyState.Releasing) {
                 try {
                     store()?.dropDamaged(copy.id, beforeDeleting = { holdTitle() })
@@ -72,21 +74,25 @@ class Downloads(
                 }
             }
             holdTitle()
-            return enqueueAgain(db, chapterId)
+            enqueueAgain(db, chapterId)
         } finally {
             if (held) membership.unlock()
         }
+        if (changed) notifyQueue()
+        return request
     }
 
-    private suspend fun enqueueAgain(db: LibraryDatabase, chapterId: ChapterId): DownloadRequest =
+    private suspend fun enqueueAgain(db: LibraryDatabase, chapterId: ChapterId): Pair<DownloadRequest, Boolean> =
         db.write { writer ->
+            val previous = writer.downloads.requestFor(chapterId)
             val request = writer.downloads.enqueue(listOf(chapterId), DownloadOrigin.Person, clock()).single()
             when (request.status) {
                 is DownloadStatus.Failed -> writer.downloads.retry(request.id, DownloadState.Failed)
                 DownloadStatus.Paused(DownloadPause.ByPerson) -> writer.downloads.resume(request.id, request.status)
                 else -> Unit
             }
-            writer.downloads.request(request.id)!!
+            val current = checkNotNull(writer.downloads.request(request.id))
+            current to (current != previous)
         }
 
     /**
@@ -120,7 +126,7 @@ class Downloads(
             if (pages == current.id) return NewDownloadPages.SamePages
         }
         // Pointed at the new pages, the request is retried in the same write, so it never waits on pages it won't download.
-        return try {
+        try {
             db.write { writer ->
                 val now = writer.downloads.request(request.id)
                 val stillFailed = now != null && now.status == request.status && now.revisionId == request.revisionId
@@ -129,9 +135,19 @@ class Downloads(
                 // Throwing rolls back the new pages too, so the request stays as the person saw it.
                 if (!writer.downloads.retry(request.id, DownloadState.Failed)) throw DownloadRequestStaleException("The download can't be retried.")
             }
-            NewDownloadPages.Queued
         } catch (_: DownloadRequestStaleException) {
-            NewDownloadPages.Stale
+            return NewDownloadPages.Stale
+        }
+        notifyQueue()
+        return NewDownloadPages.Queued
+    }
+
+    private suspend fun notifyQueue() {
+        try {
+            onRequested()
+        } catch (failure: Exception) {
+            if (failure is CancellationException) throw failure
+            // The request is committed and the queue can pick it up on its next wake.
         }
     }
 }

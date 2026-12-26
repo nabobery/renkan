@@ -1,5 +1,6 @@
 package app.renkan.library.offline
 
+import app.renkan.library.RemoteChapters
 import app.renkan.library.downloads.CurrentNetwork
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.source.DownloadSource
@@ -26,6 +27,7 @@ class DownloadRuntime(
     private val network: CurrentNetwork,
     scope: CoroutineScope,
     private val canRequest: Boolean = true,
+    remote: RemoteChapters? = null,
 ) {
     private val owner = Job(scope.coroutineContext[Job])
     private val work = CoroutineScope(scope.coroutineContext + owner + Dispatchers.IO)
@@ -33,6 +35,7 @@ class DownloadRuntime(
     private val current = MutableStateFlow<DownloadController?>(null)
     val controller = current.asStateFlow()
     val queue get() = current.value?.queue
+    val readerRequests = Downloads(database, ::openStore, remote, onRequested = { open()?.personRequested() })
 
     @Volatile
     var store: OfflineStore? = null
