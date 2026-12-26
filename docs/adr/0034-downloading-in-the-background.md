@@ -20,7 +20,9 @@ The queue follows [the network rule](./0033-downloads-on-metered-networks.md) ev
 
 ### Asking Android to run
 
-After the requests are stored, Renkan asks JobScheduler for a job with a required network. The device setting decides whether Android must wait for an unmetered one.
+After the requests are stored, Renkan asks JobScheduler for a job with a required network. It asks again when a source change or a storage check lets queued work resume. The device setting decides whether Android must wait for an unmetered network.
+
+Scheduling the same job again would interrupt the page in progress. If that job is already running with the same network requirement, it takes the new requests and checks the queue again before finishing. Once it has finished checking and begun cleanup, a new request schedules another job.
 
 | Who starts the download | API 26–30 | API 31–33 | API 34 and later |
 | --- | --- | --- | --- |

@@ -37,31 +37,32 @@ internal fun scheduleTransfer(first: Transfer, cancel: (Int) -> Unit = {}, sched
 /** Schedule after the requests commit. A notification action always uses [backgroundStarted]. */
 class DownloadJobScheduler internal constructor(
     private val sdk: Int,
-    private val cancelPending: (Int) -> Unit,
+    private val cancel: (Int) -> Unit,
     private val submit: (Transfer, id: Int, unmeteredOnly: Boolean) -> Boolean,
 ) {
-    private constructor(jobs: AndroidTransfers) : this(Build.VERSION.SDK_INT, jobs::cancelPending, jobs::submit)
+    private constructor(jobs: AndroidTransfers) : this(Build.VERSION.SDK_INT, jobs::cancel, jobs::submit)
     constructor(context: Context) : this(AndroidTransfers(context))
 
     @RequiresPermission(Manifest.permission.RUN_USER_INITIATED_JOBS)
     fun personStarted(execution: DownloadExecution, unmeteredOnly: Boolean = true): Boolean =
-        start(transfer(sdk, person = true, shown = execution.isShown()), unmeteredOnly)
+        start(execution, transfer(sdk, person = true, shown = execution.isShown()), unmeteredOnly)
 
-    fun backgroundStarted(unmeteredOnly: Boolean = true): Boolean =
-        start(transfer(sdk, person = false, shown = false), unmeteredOnly)
+    fun backgroundStarted(execution: DownloadExecution, unmeteredOnly: Boolean = true): Boolean =
+        start(execution, transfer(sdk, person = false, shown = false), unmeteredOnly)
 
-    private fun start(first: Transfer, unmeteredOnly: Boolean) = scheduleTransfer(first, cancelPending) {
-        submit(it, if (it == Transfer.UserInitiated) PERSON_ID else JOB_ID, unmeteredOnly)
-    }
+    private fun start(execution: DownloadExecution, first: Transfer, unmeteredOnly: Boolean) =
+        scheduleTransfer(first, { execution.cancelPending(it, cancel) }) { kind ->
+            val id = if (kind == Transfer.UserInitiated) PERSON_ID else JOB_ID
+            execution.requestIfHeld(id, unmeteredOnly) || submit(kind, id, unmeteredOnly)
+        }
 
     internal fun regular(unmeteredOnly: Boolean) = submit(Transfer.Regular, CONTINUATION_ID, unmeteredOnly)
 
     private class AndroidTransfers(context: Context) {
         private val scheduler = context.getSystemService(JobScheduler::class.java)
         private val service = ComponentName(context, DownloadJobService::class.java)
-        private val application = context.applicationContext as HasDownloadJobs
 
-        fun cancelPending(id: Int) = application.downloadJobs.execution.cancelPending(id, scheduler::cancel)
+        fun cancel(id: Int) = scheduler.cancel(id)
 
         @RequiresPermission(Manifest.permission.RUN_USER_INITIATED_JOBS, conditional = true)
         fun submit(transfer: Transfer, id: Int, unmeteredOnly: Boolean): Boolean {

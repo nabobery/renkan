@@ -58,7 +58,7 @@ class DownloadJobDeviceTest : DownloadFixture() {
             check(app.downloadJobs === app.downloadJobs)
             stage = "scheduling"
             observer.startWatching()
-            check(DownloadJobScheduler(context).backgroundStarted(unmeteredOnly = false))
+            check(DownloadJobScheduler(context).backgroundStarted(app.downloadJobs.execution, unmeteredOnly = false))
             stage = "waiting for service"
             withTimeout(120.seconds) { completed.await() }
             stage = "checking service cleanup"

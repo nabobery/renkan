@@ -12,7 +12,13 @@ internal class DownloadJobStarts(private val scope: CoroutineScope, private val 
     private val running = mutableMapOf<Int, Job>()
     private val answers = mutableMapOf<Int, Boolean>()
 
-    fun start(id: Int, run: suspend () -> Boolean, release: suspend () -> Unit = {}, finished: (Boolean) -> Unit): Job {
+    fun start(
+        id: Int,
+        run: suspend () -> Boolean,
+        release: suspend () -> Unit = {},
+        unmeteredOnly: Boolean = true,
+        finished: (Boolean) -> Unit,
+    ): Job {
         val job = scope.launch(start = CoroutineStart.LAZY) {
             val owner = coroutineContext[Job]
             try {
@@ -38,7 +44,7 @@ internal class DownloadJobStarts(private val scope: CoroutineScope, private val 
             check(id !in running)
             answers.remove(id)
             running[id] = job
-            execution.acquire(id)
+            execution.acquire(id, unmeteredOnly)
         }
         job.start()
         return job

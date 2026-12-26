@@ -6,8 +6,53 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.runBlocking
 
 class DownloadJobPolicyTest {
+    @Test
+    fun backgroundStartsReuseTheJobWithItsActualNetworkRule() = runBlocking {
+        val execution = DownloadExecution()
+        val starts = DownloadJobStarts(this, execution)
+        val id = DownloadJobScheduler.JOB_ID
+        starts.start(id, { awaitCancellation() }, unmeteredOnly = false) { error("Stopped") }
+        val submitted = mutableListOf<Boolean>()
+        val scheduler = DownloadJobScheduler(34, {}) { _, _, strict ->
+            submitted += strict
+            true
+        }
+        try {
+            assertTrue(scheduler.backgroundStarted(execution, unmeteredOnly = false))
+            assertTrue(submitted.isEmpty())
+            assertTrue(scheduler.backgroundStarted(execution, unmeteredOnly = true))
+            assertEquals(listOf(true), submitted)
+        } finally {
+            starts.stop(id)
+        }
+    }
+
+    @Test
+    fun anotherRequestReusesTheRunningJobAndStillCancelsOtherPendingJobs() {
+        for (shown in listOf(false, true)) {
+            val execution = DownloadExecution()
+            execution.shown(shown)
+            val held = if (shown) DownloadJobScheduler.PERSON_ID else DownloadJobScheduler.JOB_ID
+            val other = if (shown) DownloadJobScheduler.JOB_ID else DownloadJobScheduler.PERSON_ID
+            execution.acquire(held)
+            val cancelled = mutableListOf<Int>()
+            val submitted = mutableListOf<Int>()
+            val scheduler = DownloadJobScheduler(34, { cancelled += it }) { _, id, _ ->
+                submitted += id
+                true
+            }
+            assertTrue(scheduler.personStarted(execution))
+            assertEquals(listOf(other, DownloadJobScheduler.CONTINUATION_ID), cancelled)
+            assertTrue(submitted.isEmpty())
+            assertTrue(scheduler.personStarted(execution, unmeteredOnly = false))
+            assertEquals(listOf(held), submitted)
+        }
+    }
+
     @Test
     fun backgroundStartsUseExpeditedWorkWhenAvailableAndKeepTheNetworkOnFallback() {
         for (sdk in listOf(26, 30, 31, 33, 34, 37)) {
@@ -18,7 +63,7 @@ class DownloadJobPolicyTest {
                 tries += kind
                 kind == Transfer.Regular
             }
-            assertTrue(scheduler.backgroundStarted(unmeteredOnly = false))
+            assertTrue(scheduler.backgroundStarted(DownloadExecution(), unmeteredOnly = false))
             val expected = if (sdk >= 31) listOf(Transfer.Expedited, Transfer.Regular) else listOf(Transfer.Regular)
             assertEquals(expected, tries)
         }
@@ -38,7 +83,7 @@ class DownloadJobPolicyTest {
         assertTrue(scheduler.personStarted(execution))
         execution.shown(true)
         assertTrue(scheduler.personStarted(execution))
-        assertTrue(scheduler.backgroundStarted())
+        assertTrue(scheduler.backgroundStarted(execution))
         execution.release(1)
         assertEquals(listOf(Transfer.Expedited, Transfer.UserInitiated, Transfer.Expedited), tries)
     }

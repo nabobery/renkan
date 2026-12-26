@@ -61,24 +61,30 @@ class DownloadJobs(
     private val database: suspend () -> LibraryDatabase,
     internal val release: suspend () -> Unit,
 ) {
-    internal suspend fun run(show: (JobNotice?) -> Unit): Boolean {
+    internal suspend fun run(id: Int, show: (JobNotice?) -> Unit): Boolean {
         val downloads = queue()
         val db = database()
         suspend fun counts() = db.read { reader -> DownloadCounts.of(reader.downloads.requests().map { it.status }) }
         fun publish(counts: DownloadCounts, hold: DownloadHold?, running: Boolean) {
             show(jobNotice(counts, hold, running)?.let { JobNotice(it, keepNotice(counts)) })
         }
-        return coroutineScope {
-            val notices = launch {
-                downloads.state.collectLatest { state ->
-                    publish(counts(), state.hold, state.running != null)
+        while (true) {
+            val epoch = execution.requestEpoch(id)
+            val idle = coroutineScope {
+                val notices = launch {
+                    downloads.state.collectLatest { state ->
+                        publish(counts(), state.hold, state.running != null)
+                    }
                 }
+                val result = downloads.awaitIdle()
+                notices.cancelAndJoin()
+                result
             }
-            val idle = downloads.awaitIdle()
-            notices.cancelAndJoin()
             val left = counts()
             publish(left, idle.hold, false)
-            retryDownloads(left, idle.hold, idle.retryDue, idle.stopped)
+            if (execution.finishIfUnchanged(id, epoch)) {
+                return retryDownloads(left, idle.hold, idle.retryDue, idle.stopped)
+            }
         }
     }
 }

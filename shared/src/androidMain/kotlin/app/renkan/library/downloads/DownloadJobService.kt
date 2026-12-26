@@ -36,7 +36,7 @@ class DownloadJobService : JobService() {
         show(params, notices.start(params.jobId, params))
         starts.start(params.jobId, {
             try {
-                jobs.run { notice ->
+                jobs.run(params.jobId) { notice ->
                     val update = notices.update(notice) ?: return@run
                     if (Build.VERSION.SDK_INT >= 34) notices.jobs.forEach { show(it, update) } else show(params, update)
                 }
@@ -50,7 +50,7 @@ class DownloadJobService : JobService() {
             } catch (_: Exception) {
                 Log.w("RenkanDownloads", "Could not release the download source")
             }
-        }) { retry ->
+        }, unmeteredOnly = params.extras.getBoolean(DownloadJobScheduler.UNMETERED, true)) { retry ->
             clear(params)
             jobFinished(params, retry)
         }
