@@ -106,7 +106,8 @@ internal fun SelectableChapter(chapter: LibraryChapter, actions: ChapterDownload
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Checkbox(checked, onCheckedChange = null)
-        Text(listOfNotNull(chapter.title, chapter.translation).joinToString(" · "), Modifier.padding(start = 12.dp))
+        val translation = chapter.translation?.takeIf(String::isNotBlank)
+        Text(listOfNotNull(chapter.title, translation).joinToString(" · "), Modifier.padding(start = 12.dp))
     }
 }
 

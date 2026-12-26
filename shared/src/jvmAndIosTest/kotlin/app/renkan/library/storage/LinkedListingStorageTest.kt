@@ -94,6 +94,19 @@ class LinkedListingStorageTest {
     }
 
     @Test
+    fun queueFallsBackToTheNumberOrChapterWhenImportedLabelsAreBlank() = libraryTest { path ->
+        val numbered = ChapterRestore(ImportedChapterFacts(book("B1"), name = ""), shownNumber = "1", shownTranslation = " ")
+        val unnamed = ChapterRestore(ImportedChapterFacts(book("B2"), name = " "), shownNumber = " ", shownTranslation = "")
+        val edition = linked(path, book("B1"), book("B2"), imported = listOf(numbered, unnamed))
+        val ids = rows(path, edition).map { it.id }
+        withLibrary(path) { db ->
+            val requests = db.write { it.downloads.enqueue(ids, DownloadOrigin.Person, later) }
+            val details = db.read { it.display.downloadDetails(null) }
+            assertEquals(listOf("Chapter 1", "Chapter"), requests.map { details.getValue(it.id).chapter })
+        }
+    }
+
+    @Test
     fun queueUsesTheSameChapterNameAsTheLinkedListing() = libraryTest { path ->
         val edition = linked(path, book("B2"))
         val chapter = rows(path, edition).first()

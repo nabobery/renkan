@@ -299,11 +299,14 @@ class LibraryDisplay internal constructor(private val connection: SQLiteConnecti
         running?.value,
     ) {
         val hidden = it.getLong(6) == 1L
-        val name = it.textOrNull(3) ?: it.textOrNull(4)?.let { number -> "Chapter $number" } ?: "Chapter"
+        val name = it.textOrNull(3)?.takeIf(String::isNotBlank)
+            ?: it.textOrNull(4)?.takeIf(String::isNotBlank)?.let { number -> "Chapter $number" }
+            ?: "Chapter"
+        val translation = it.textOrNull(5)?.takeIf(String::isNotBlank)
         DownloadDetails(
             DownloadRequestId(it.getText(0)), hidden, if (hidden) null else it.textOrNull(1)?.let(::SourceInstanceId),
             if (hidden) "Hidden title" else it.getText(2),
-            if (hidden) "Hidden chapter" else listOfNotNull(name, it.textOrNull(5)).joinToString(" · "),
+            if (hidden) "Hidden chapter" else listOfNotNull(name, translation).joinToString(" · "),
             it.getLong(7).toInt(), it.getLong(8).toInt(),
         )
     }.associateBy { it.id }

@@ -252,6 +252,26 @@ class LibraryScreenTest {
     )
 
     @Test
+    fun selectionAddsASeparatorOnlyForANamedTranslation() = queueTest {
+        val source = source()
+        val (edition, ids) = edition(source)
+        val chapter = standard.chapters.first().copy(title = "Part 1", listedBySource = true)
+        val title = standard.copy(
+            id = edition, sourceId = source, sourceName = "North",
+            chapters = listOf(chapter.copy(id = ids[0], translation = " "), chapter.copy(id = ids[1], translation = "East")),
+        )
+        val library = libraryOf(title)
+        val downloads = DownloadController(db, gateway, queue, scope)
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, downloads = downloads) }
+            onNodeWithContentDescription("Download chapters of Standard").performClick()
+            onNodeWithText("Select chapters").performClick()
+            onNodeWithText("Part 1").assertExists()
+            onNodeWithText("Part 1 · East").assertExists()
+        }
+    }
+
+    @Test
     fun aTitleOffersNextUnreadAndSelectionDownloadsOnlyTheChosenChaptersInListOrder() = queueTest {
         val source = source()
         val (edition, ids) = edition(source)
