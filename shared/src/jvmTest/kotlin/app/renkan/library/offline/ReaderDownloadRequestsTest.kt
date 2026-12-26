@@ -1,5 +1,6 @@
 package app.renkan.library.offline
 
+import app.renkan.library.downloads.DesktopNetworkPolicy
 import app.renkan.library.downloads.DownloadHold
 import app.renkan.library.downloads.NetworkKind
 import app.renkan.library.storage.ChapterId
@@ -12,11 +13,16 @@ import app.renkan.library.storage.DownloadStatus
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Duration.Companion.seconds
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
 class ReaderDownloadRequestsTest {
@@ -37,6 +43,63 @@ class ReaderDownloadRequestsTest {
         assertTrue(db.write { it.downloads.finish(request.id, DownloadState.Queued, DownloadOutcome.Fail(DownloadFailure.PagesChanged)) })
         gateway.open(chapter, replacing = request.revisionId).close()
         return request
+    }
+
+    private fun QueueFixture.runtime(offlineStore: LazyOfflineStore) =
+        DownloadRuntime({ db }, offlineStore::get, gateway, visible, DesktopNetworkPolicy(), scope, remote = gateway)
+
+    @Test
+    fun downloadAgainReturnsTheCommittedRequestAfterTheQueueClosed() = queueTest {
+        val chapter = chapters(source()).first()
+        val runtime = runtime(LazyOfflineStore { store })
+        runtime.close()
+        val committed = runtime.readerRequests.downloadAgain(chapter)
+        assertEquals(committed, request(chapter))
+        assertNull(runtime.controller.value)
+    }
+
+    @Test
+    fun useNewPagesReturnsQueuedAfterTheQueueClosed() = queueTest {
+        val chapter = chapters(source()).first()
+        val failed = changedPages(chapter)
+        val runtime = runtime(LazyOfflineStore { store })
+        runtime.close()
+        assertEquals(NewDownloadPages.Queued, runtime.readerRequests.useNewPages(chapter))
+        assertEquals(failed.id, request(chapter)?.id)
+        assertEquals(DownloadStatus.Queued(), status(chapter))
+    }
+
+    @Test
+    fun closingDuringAnOpenDoesNotCancelTheCaller() = queueTest {
+        val opening = CompletableDeferred<Unit>()
+        val runtime = runtime(LazyOfflineStore {
+            opening.complete(Unit)
+            awaitCancellation()
+        })
+        val caller = scope.async { runtime.open() }
+        opening.await()
+        runtime.close()
+        assertNull(caller.await())
+    }
+
+    @Test
+    fun cancellingTheCallerStillCancelsItsWaitForTheRuntime() = queueTest {
+        val opening = CompletableDeferred<Unit>()
+        val runtime = runtime(LazyOfflineStore {
+            opening.complete(Unit)
+            awaitCancellation()
+        })
+        try {
+            val cancelled = CompletableDeferred<Boolean>()
+            val caller = scope.launch {
+                cancelled.complete(runCatching { runtime.open() }.exceptionOrNull() is CancellationException)
+            }
+            opening.await()
+            caller.cancelAndJoin()
+            assertTrue(cancelled.await())
+        } finally {
+            runtime.close()
+        }
     }
 
     @Test

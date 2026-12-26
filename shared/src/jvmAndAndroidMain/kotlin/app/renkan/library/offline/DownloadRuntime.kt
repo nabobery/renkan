@@ -10,6 +10,8 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.async
 import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -44,8 +46,16 @@ class DownloadRuntime(
         work.launch { initialize()?.queue?.shown() }
     }
 
-    /** Returns null if the store could not be opened. The next access tries again. */
-    suspend fun open(): DownloadController? = work.async { initialize() }.await()
+    /** Returns null after shutdown or if the store could not be opened. A later access retries a failed open. */
+    suspend fun open(): DownloadController? {
+        if (!owner.isActive) return null
+        return try {
+            work.async { initialize() }.await()
+        } catch (_: CancellationException) {
+            currentCoroutineContext().ensureActive()
+            null
+        }
+    }
 
     private suspend fun initialize(): DownloadController? = opening.withLock {
         current.value?.let { return@withLock it }
