@@ -1353,7 +1353,7 @@ internal fun LibraryActivity.label(): String = when (this) {
 }
 
 /** Three dots, for a button that opens more actions. */
-private val MoreActions: ImageVector by lazy {
+internal val MoreActions: ImageVector by lazy {
     ImageVector.Builder(name = "MoreActions", defaultWidth = 24.dp, defaultHeight = 24.dp, viewportWidth = 24f, viewportHeight = 24f)
         .addPath(
             pathData = addPathNodes(
