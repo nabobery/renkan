@@ -224,7 +224,9 @@ Choose a chapter in the library to read it. Pages appear in one column, scaled t
 
 #### Layouts and chapters
 
-**Reading mode** in the top bar chooses **Continuous**, **Single page** or **Two pages**. For a page at a time it also chooses **Right to left**, **Left to right** or **Top to bottom**. A continuous column always runs from top to bottom.
+The top bar shows the chapter and the page or range of pages in view. When large text leaves room for only one line, the bar shows the page numbers and screen readers can still announce the chapter title.
+
+Open **Reading mode** and choose **Continuous**, **Single page** or **Two pages** under **Layout**. For a page at a time, open the sheet again and choose **Right to left**, **Left to right** or **Top to bottom** under **Reading direction**. A continuous column always runs from top to bottom. **Close** or Escape dismisses the sheet without changing your place and returns the keyboard to the pages.
 
 - **Single page** fits one page whole in the window. **Two pages** shows pages in pairs, fitted whole together. The first page, usually the cover, and every page wider than it is tall stay alone. Pairing starts again after a wide page, so the last page can be alone too.
 - **Right to left** puts the earlier page of a pair on the right, **Left to right** puts it on the left, and **Top to bottom** puts it above the later one.
@@ -342,6 +344,8 @@ A version of an extension becomes active only if it creates exactly the sources 
 ## Sources
 
 On Android, **Sources** in the library's top bar sets up your own Komga server, or a website, read through its extension. Some extensions cannot be set up or fail while reading, as [below](#what-website-sources-cannot-do). Renkan contacts a source when you browse it, check for new chapters, download chapters or read pages you haven't downloaded.
+
+**Sources** groups the list into three parts. **Your sources** lists the sources you set up that are ready to use. Choose **Browse** beside the server address or the sites you allowed. **Unavailable** explains why you can't use a source and what to do next. You may see **Turn on**, **Change key**, **Sign out** or **Use the installed extension…**. **Set up a source** lists what your installed extensions offer. Choose **Set up** on a row marked **Your server** or **Website**.
 
 - For a Komga server, **Set up** takes the server's `https://` address and an API key, which you create in your account settings on the server. Renkan keeps the key on the device, encrypted, and adds it to requests itself, without giving it to the extension. The extension reaches no address but that server. **Change key** replaces it with another key of the same account. If the key can't be saved during setup, the source stays and asks for it again.
 - The extension offers several sources. Use another one for a second account. Each has its own library entries and reading progress, even for the same title.

@@ -4,20 +4,31 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalLayoutDirection
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
+import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.MouseButton
+import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.click
 import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasProgressBarRangeInfo
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isDialog
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
@@ -26,6 +37,7 @@ import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performMouseInput
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
@@ -34,8 +46,13 @@ import androidx.compose.ui.test.swipeLeft
 import androidx.compose.ui.test.swipeRight
 import androidx.compose.ui.test.swipeUp
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.test.v2.runDesktopComposeUiTest
+import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.LayoutDirection
+import androidx.compose.ui.unit.dp
 import app.renkan.library.LibraryActivity
+import app.renkan.library.LibraryQuestion
 import app.renkan.library.storage.ReadingDirection
 import app.renkan.library.storage.ReadingMode
 import app.renkan.reader.PageTurn
@@ -45,6 +62,7 @@ import app.renkan.reader.ReaderView
 import app.renkan.reader.VisiblePage
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 
 @OptIn(ExperimentalTestApi::class)
@@ -97,6 +115,35 @@ class ReaderScreenTest {
             assertTrue(reader.scrolls.drop(forward.size).let { back -> back.isNotEmpty() && back.all { it < 0 } }, "Scrolling up moves back: ${reader.scrolls}")
             assertTrue(reader.settles > settledAfterForward)
         }
+    }
+
+    @Test
+    fun aShortNoticeLetsWheelAndDragInputReachTheContinuousChapter() = runComposeUiTest {
+        val reader = FakeReader("Ch. 7", showing)
+        setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+        val notice = onNodeWithText("Your place couldn't be saved.")
+        notice.performMouseInput { moveTo(center); scroll(3f) }
+        waitForIdle()
+        assertTrue(reader.scrolls.any { it > 0f }, "The notice intercepted the wheel.")
+        val beforeDrag = reader.scrolls.size
+        notice.performTouchInput {
+            down(center)
+            repeat(8) { moveBy(Offset(0f, -10f)) }
+            up()
+        }
+        waitForIdle()
+        assertTrue(reader.scrolls.drop(beforeDrag).any { it > 0f }, "The notice intercepted the drag.")
+        reader.view.value = showing.copy(notice = null, offersReadMark = true)
+        val beforeOffer = reader.scrolls.size
+        onNodeWithText("Not every page was read in this visit, so this chapter stays unread.").performMouseInput {
+            moveTo(center)
+            scroll(-3f)
+        }
+        waitForIdle()
+        assertTrue(reader.scrolls.drop(beforeOffer).any { it < 0f })
+        assertEquals(0, reader.readMarks)
+        onNodeWithText("Mark as read").performClick()
+        assertEquals(1, reader.readMarks)
     }
 
     @Test
@@ -450,7 +497,207 @@ class ReaderScreenTest {
     }
 
     @Test
-    fun readingModeMenuChoosesTheLayoutAndDirectionAndGivesTheKeyboardBackToThePages() {
+    fun dismissingReadingModeKeepsTheViewportAndReturnsInputWithoutMovingOrSettling() {
+        for (view in listOf(showing, paged(ReadingDirection.RightToLeft))) {
+            val reader = FakeReader("Ch. 7", view.copy(frame = 37))
+            val calls = mutableListOf<String>()
+            runComposeUiTest {
+                setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, { calls += "back" }, library = chapterActions(calls)) } }
+                waitForIdle()
+                val viewports = reader.viewports.toList()
+                val settles = reader.settles
+                assertTrue(viewports.isNotEmpty())
+                val pages = onNodeWithContentDescription("Page ${view.pages.first().number}").onParent()
+                repeat(3) { attempt ->
+                    onNodeWithContentDescription("Reading mode").requestFocus().performKeyInput { pressKey(Key.Enter) }
+                    onNodeWithText("Layout").assertIsDisplayed()
+                    onNodeWithText("Reading direction").assertIsDisplayed()
+                    val close = onNodeWithText("Close")
+                    when (attempt) {
+                        0 -> close.performClick()
+                        1 -> onNode(isDialog()).performTouchInput { click(Offset(width * 0.1f, height * 0.25f)) }
+                        else -> close.assertIsFocused().performKeyInput {
+                            pressKey(Key.PageDown)
+                            pressKey(Key.PageUp)
+                            pressKey(Key.Escape)
+                        }
+                    }
+                    onNodeWithText("Layout").assertDoesNotExist()
+                    pages.assertIsFocused()
+                    assertEquals(viewports, reader.viewports)
+                    assertEquals(settles, reader.settles)
+                    assertEquals(emptyList(), reader.scrolls)
+                    assertEquals(emptyList(), reader.turns)
+                    assertEquals(emptyList(), reader.layouts)
+                    assertEquals(emptyList(), calls)
+                    assertEquals(setOf(37L), reader.frames.toSet())
+                }
+                onRoot().performKeyInput { pressKey(Key.PageDown) }
+                waitForIdle()
+                if (view.mode == ReadingMode.Continuous) {
+                    assertEquals(listOf(viewports.last().second * 0.9f), reader.scrolls)
+                } else {
+                    assertEquals(listOf(true), reader.turns)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun aLibraryQuestionReplacesTheSheetAndReturnsFocusWhenCancelled() = runComposeUiTest {
+        val reader = FakeReader("Ch. 7", paged(ReadingDirection.RightToLeft))
+        val answers = mutableListOf<Boolean>()
+        var asking by mutableStateOf(false)
+        setContent {
+            RenkanTheme(darkTheme = false) {
+                ReaderScreen(reader, {}, library = ReaderLibraryActions(null, true, {}, {}, {}, questionOpen = asking))
+                if (asking) {
+                    QuestionDialog(LibraryQuestion("Update chapters?", "The files changed.", "Update", "Cancel") {
+                        answers += it
+                        asking = false
+                    })
+                }
+            }
+        }
+        val mode = onNodeWithContentDescription("Reading mode")
+        val next = onNodeWithContentDescription("Next chapter")
+        val bounds = next.getBoundsInRoot()
+        mode.performClick()
+        onNodeWithText("Layout").assertIsDisplayed()
+        asking = true
+        onNodeWithText("Layout").assertDoesNotExist()
+        mode.assertIsNotEnabled()
+        assertEquals(bounds, next.getBoundsInRoot())
+        onNodeWithText("Cancel").performClick()
+        mode.assertIsEnabled()
+        onNodeWithText("Layout").assertDoesNotExist()
+        onNodeWithContentDescription("Page 4").onParent().assertIsFocused()
+        assertEquals(listOf(false), answers)
+        assertEquals(emptyList(), reader.layouts)
+        assertEquals(emptyList(), reader.turns)
+    }
+
+    @Test
+    fun controlsCannotReportAFrameWhenTheReaderHasNotBeenDrawn() = runComposeUiTest {
+        val reader = FakeReader("Ch. 7", paged(ReadingDirection.LeftToRight).copy(frame = 42))
+        var draw by mutableStateOf(false)
+        setContent {
+            RenkanTheme(darkTheme = true) {
+                ReaderScreen(reader, {}, Modifier.drawWithContent { if (draw) drawContent() })
+            }
+        }
+        onNodeWithContentDescription("Reading mode").performClick()
+        onNodeWithText("Close").performClick()
+        waitForIdle()
+        assertEquals(emptyList(), reader.frames)
+        draw = true
+        waitForIdle()
+        assertEquals(setOf(42L), reader.frames.toSet())
+    }
+
+    @Test
+    fun continuousKeysKeepTheirStepsAndSettleEachMove() = runComposeUiTest {
+        val reader = FakeReader("Ch. 7", showing)
+        setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
+        waitForIdle()
+        val settles = reader.settles
+        val height = reader.viewports.last().second
+        for (key in listOf(Key.DirectionDown, Key.DirectionUp, Key.PageDown, Key.PageUp, Key.Spacebar)) {
+            onRoot().performKeyInput { pressKey(key) }
+        }
+        waitForIdle()
+        assertEquals(listOf(0.1f, -0.1f, 0.9f, -0.9f, 0.9f).map { it * height }, reader.scrolls)
+        assertEquals(settles + 5, reader.settles)
+    }
+
+    @Test
+    fun theTopBarShowsOnlyTheVisiblePagesWithoutResizingTheReader() {
+        for (screen in listOf(Density(1f), Density(2.625f, 2f))) {
+            val reader = FakeReader("Ch. 7")
+            runComposeUiTest {
+                setContent {
+                    CompositionLocalProvider(LocalDensity provides screen) {
+                        RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) }
+                    }
+                }
+                waitForIdle()
+                val viewport = reader.viewports.toList()
+                assertTrue(viewport.isNotEmpty())
+                reader.view.value = showing
+                onNodeWithText("Pages 3–4").assertIsDisplayed()
+                reader.view.value = paged(ReadingDirection.LeftToRight)
+                onNodeWithText("Page 4").assertIsDisplayed()
+                onNodeWithText("Pages 3–4").assertDoesNotExist()
+                assertEquals(viewport, reader.viewports, "Page numbers changed the viewport at $screen")
+            }
+        }
+    }
+
+    @Test
+    fun pageNumbersFitAtTripleTextSizeAndTheChapterTitleRemainsAccessible() = runDesktopComposeUiTest(width = 360, height = 664) {
+        val reader = FakeReader("Ch. 7", showing)
+        setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 3f)) {
+                RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}, library = chapterActions(mutableListOf())) }
+            }
+        }
+        val indicator = onNodeWithText("Pages 3–4").assertIsDisplayed()
+        val layouts = mutableListOf<TextLayoutResult>()
+        indicator.fetchSemanticsNode().config[SemanticsActions.GetTextLayoutResult].action!!(layouts)
+        val layout = layouts.single()
+        assertFalse(layout.hasVisualOverflow, "Page numbers overflowed ${layout.size} at ${layout.layoutInput.style.fontSize}")
+        assertFalse(layout.isLineEllipsized(0))
+        indicator.assertHeightIsAtLeast(42.dp)
+        onNodeWithContentDescription(reader.title).assertIsDisplayed()
+        onNodeWithText(reader.title).assertDoesNotExist()
+        assertEquals(listOf(360 to 600), reader.viewports)
+    }
+
+    @Test
+    fun largeTypeKeepsTheSheetAndStackedRecoveryActionsReachable() = runDesktopComposeUiTest(width = 360, height = 360) {
+        val problem = ReaderProblem("The downloaded page is damaged.", setOf(ReaderAction.Retry, ReaderAction.DownloadAgain))
+        val reader = FakeReader("A long chapter title ".repeat(8))
+        val calls = mutableListOf<String>()
+        setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 2f), LocalLayoutDirection provides LayoutDirection.Rtl) {
+                RenkanTheme(darkTheme = true) {
+                    ReaderScreen(reader, {}, library = libraryActions(calls, LibraryActivity.Checking))
+                }
+            }
+        }
+        waitForIdle()
+        val viewport = reader.viewports.toList()
+        assertTrue(viewport.isNotEmpty())
+        reader.view.value = showing.copy(
+            pages = showing.pages.map { it.copy(top = it.top - 200f, bottom = it.bottom - 200f) },
+            problem = problem,
+            offersReadMark = true,
+            claimedPage = 3,
+        )
+        onNodeWithText("Pages 3–4").assertIsDisplayed()
+        assertEquals(viewport, reader.viewports)
+        onNodeWithContentDescription("Reading mode").performClick()
+        onNodeWithText("Top to bottom").performScrollTo().assertIsDisplayed().assertIsSelected()
+        onNodeWithText("Close").performClick()
+        val overlay = onNode(
+            SemanticsMatcher.keyIsDefined(SemanticsProperties.VerticalScrollAxisRange) and hasAnyDescendant(hasText(problem.message)),
+        )
+        fun scrollOffset() = overlay.fetchSemanticsNode().config[SemanticsProperties.VerticalScrollAxisRange].value()
+        val before = scrollOffset()
+        onNodeWithText(problem.message).performMouseInput { moveTo(center); scroll(3f) }
+        waitForIdle()
+        assertTrue(scrollOffset() > before)
+        assertEquals(emptyList(), reader.scrolls)
+        for (label in listOf("Retry", "Download again", "Mark as read", "Not now", "Your place couldn't be saved.", "Cancel")) {
+            onNodeWithText(label).performScrollTo().assertIsDisplayed()
+        }
+        onNodeWithText("Go to page 3").assertDoesNotExist()
+        onNodeWithText("Cancel").performClick()
+        assertEquals(listOf("cancel"), calls)
+    }
+
+    @Test
+    fun readingModeSheetChoosesTheLayoutAndDirectionAndGivesTheKeyboardBackToThePages() {
         val reader = FakeReader("Ch. 7", showing)
         runComposeUiTest {
             setContent { RenkanTheme(darkTheme = false) { ReaderScreen(reader, onBack = {}) } }
@@ -484,7 +731,7 @@ class ReaderScreenTest {
             ),
             reader.layouts,
         )
-        assertEquals(listOf(true), reader.turns, "The pages lost the keyboard after the menu.")
+        assertEquals(listOf(true), reader.turns, "The pages lost the keyboard after the sheet.")
     }
 
     @Test
@@ -643,6 +890,7 @@ class ReaderScreenTest {
                 fun leftAndRight(node: androidx.compose.ui.test.SemanticsNodeInteraction) = node.getBoundsInRoot().let { bounds ->
                     with(density) { bounds.left.toPx() to bounds.right.toPx() }
                 }
+                onNodeWithText("Pages 5–6").assertIsDisplayed()
                 val (fiveLeft, fiveRight) = leftAndRight(onNodeWithContentDescription("Page 5"))
                 val (sixLeft, sixRight) = leftAndRight(onNodeWithContentDescription("Page 6"))
                 val (textLeft, textRight) = leftAndRight(onNodeWithText("Page five can't be read."))
