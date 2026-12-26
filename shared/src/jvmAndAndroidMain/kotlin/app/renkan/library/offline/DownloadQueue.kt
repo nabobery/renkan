@@ -85,7 +85,7 @@ data class RequestTries(val attempts: Int = 4, val waits: List<Duration> = listO
 }
 
 /**
- * Runs the stored download requests through [downloader], one chapter at a time, while [visible] says the app is shown.
+ * Runs the stored download requests through [downloader], one chapter at a time, while [visible] lets it run.
  * Make one per process and [start] it once. Every change of a request names its ID and the state it was seen in, so a
  * result that arrives late changes nothing (ADR 0030).
  *
@@ -108,6 +108,18 @@ class DownloadQueue(
     private val now: () -> Instant = Clock.System::now,
     private val wait: suspend (Duration) -> Unit = { delay(it) },
 ) {
+    internal data class Idle(val check: Int, val hold: DownloadHold? = null, val retryDue: Boolean = false)
+
+    private val checks = AtomicInteger()
+    private val idle = MutableStateFlow(Idle(0))
+
+    /** Wait for a fresh check that no chapter can run, including after the current one ends. */
+    internal suspend fun awaitIdle(): Idle {
+        val check = checks.incrementAndGet()
+        wake()
+        return idle.first { it.check >= check }
+    }
+
     private val mutableState = MutableStateFlow(DownloadQueueState())
     val state: StateFlow<DownloadQueueState> = mutableState.asStateFlow()
 
@@ -323,8 +335,10 @@ class DownloadQueue(
             visible.first { it }
             // What a wake asked for until now is what the checks and the pick below read; a later one wakes the next turn.
             while (wakes.tryReceive().isSuccess) continue
+            val check = checks.get()
             val version = synchronized(lock) { if (holds > 0) null else pickVersion }
             if (version == null || !ready()) {
+                if (version != null) idle.value = Idle(check)
                 wakes.receive()
                 continue
             }
@@ -336,15 +350,20 @@ class DownloadQueue(
             } catch (failure: Exception) {
                 if (failure is CancellationException) throw failure
                 stopUnsaved { library.read { } }
+                idle.value = Idle(check)
                 wakes.receive()
                 continue
             }
             mutableState.update { it.copy(hold = next.hold) }
+            if (next.request == null) idle.value = Idle(check, next.hold, next.due != null)
             when {
                 next.request != null -> {
                     download(next.request, next.unmeteredOnly, version)
                     // A stopped queue checks again only once something may have changed.
-                    if (state.value.stopped != null) wakes.receive()
+                    if (state.value.stopped != null) {
+                        idle.value = Idle(check)
+                        wakes.receive()
+                    }
                 }
                 next.due != null -> (next.due - now()).let { if (it.isPositive()) awaitWake(it) }
                 else -> wakes.receive()
