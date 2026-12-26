@@ -379,6 +379,7 @@ data class LibraryChapter(
     val imported: Boolean = false,
     /** Which group of a linked title's chapters this is, or null for a chapter of an edition that is not linked to a source. */
     val group: ChapterGroup? = null,
+    val listedBySource: Boolean = group == ChapterGroup.Listed,
 )
 
 

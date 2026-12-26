@@ -1,12 +1,13 @@
 // Based on DownloadQueueScreen.kt and DownloadQueueList.kt of Mihon (https://github.com/mihonapp/mihon, commit
 // f0c8ccac1594433af68add8fd8ee0d02d2b1291e), licensed under the Apache License, Version 2.0.
 // Renkan changed them: the screen takes Renkan's queue state and callbacks instead of a ViewModel, shows each
-// request's status and offers retry for a failed one, moves pause and resume to the top bar, and leaves out
-// reordering, sorting and cancelling a whole series.
+// request's status and counts, and maps moves within a source to positions in the stored queue.
 
 package app.renkan.ui
 
 import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -17,8 +18,11 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
@@ -32,34 +36,50 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import androidx.compose.ui.zIndex
 import app.renkan.library.downloads.DOWNLOADING_WORDS
 import app.renkan.library.downloads.DownloadQueueRow
 import app.renkan.library.downloads.DownloadQueueSection
 import app.renkan.library.downloads.DownloadQueueState
+import app.renkan.library.downloads.Downloads
 import app.renkan.library.downloads.words
 import app.renkan.library.storage.DownloadRequestId
+import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
 
 internal const val DOWNLOAD_SECTION_TAG = "download-section"
 internal const val DOWNLOAD_ROW_TAG = "download-row"
 internal const val NO_DOWNLOADS = "No downloads"
 
-/**
- * The chapters queued to download, grouped by source in queue order. Pausing and resuming act on the whole queue;
- * cancelling and retrying act on one request, and only a failed request can be retried.
- */
+@Composable
+internal fun DownloadQueueScreen(downloads: Downloads, onBack: () -> Unit) {
+    val state by downloads.state.collectAsState()
+    DownloadQueueScreen(
+        state, onBack, downloads::pauseAll, downloads::resumeAll, downloads::cancel, downloads::retry,
+        downloads::pause, downloads::moveTo, message = downloads.message.collectAsState().value,
+        dismissMessage = downloads::dismissMessage,
+    )
+}
+
+private typealias MoveDownload = (DownloadRequestId, DownloadState, Int) -> Unit
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DownloadQueueScreen(
@@ -67,31 +87,41 @@ fun DownloadQueueScreen(
     onBack: () -> Unit,
     onPauseAll: () -> Unit,
     onResumeAll: () -> Unit,
-    onCancel: (DownloadRequestId) -> Unit,
+    onCancel: (DownloadRequestId, DownloadState) -> Unit,
     onRetry: (DownloadRequestId) -> Unit,
+    onPause: (DownloadRequestId, DownloadState) -> Unit,
+    onMove: MoveDownload,
     modifier: Modifier = Modifier,
+    message: String? = null,
+    dismissMessage: () -> Unit = {},
 ) {
     Scaffold(
         modifier = modifier,
         topBar = {
-            TopAppBar(
-                title = {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Text("Download queue", Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
-                        if (state.rows.isNotEmpty()) CountPill(state.rows.size)
-                    }
-                },
-                navigationIcon = { IconButton(onClick = onBack) { Icon(BackArrow, contentDescription = "Back") } },
-                actions = {
-                    if (state.rows.isNotEmpty()) {
-                        if (state.paused) {
-                            TextButton(onClick = onResumeAll) { Text("Resume all") }
-                        } else {
-                            TextButton(onClick = onPauseAll) { Text("Pause all") }
+            Column {
+                TopAppBar(
+                    title = {
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Text("Download queue", Modifier.weight(1f, fill = false), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                            if (state.rows.isNotEmpty()) CountPill(state.rows.size)
                         }
+                    },
+                    navigationIcon = { IconButton(onClick = onBack) { Icon(BackArrow, contentDescription = "Back") } },
+                )
+                if (state.rows.isNotEmpty()) {
+                    Text(
+                        "${state.queued} queued · ${state.running} running · ${state.pausedCount} paused · ${state.failed} failed" +
+                            if (state.waiting > 0) " · ${state.waiting} waiting" else "",
+                        Modifier.padding(horizontal = 16.dp),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), horizontalArrangement = Arrangement.End) {
+                        if (state.canPauseAll) TextButton(onClick = onPauseAll) { Text("Pause all") }
+                        if (state.canResumeAll) TextButton(onClick = onResumeAll) { Text("Resume all") }
                     }
-                },
-            )
+                }
+                if (message != null) DownloadMessage(message, dismissMessage)
+            }
         },
         contentWindowInsets = WindowInsets.safeDrawing,
     ) { innerPadding ->
@@ -106,10 +136,14 @@ fun DownloadQueueScreen(
             }
             return@Scaffold
         }
-        LazyColumn(Modifier.fillMaxSize().consumeWindowInsets(innerPadding), contentPadding = innerPadding) {
+        val list = rememberLazyListState()
+        val positions = remember(state) { state.rows.mapIndexed { index, row -> row.key to index }.toMap() }
+        LazyColumn(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding), state = list) {
             state.sections.forEach { section ->
                 item(key = section.key) { SectionHeader(section) }
-                items(section.rows, key = { it.key }) { row -> QueueItem(row, onCancel, onRetry) }
+                items(section.rows, key = { it.key }) { row ->
+                    QueueItem(row, section, list, positions, onCancel, onRetry, onPause, onMove)
+                }
             }
         }
     }
@@ -139,11 +173,32 @@ private fun SectionHeader(section: DownloadQueueSection) {
 }
 
 @Composable
-private fun QueueItem(row: DownloadQueueRow, onCancel: (DownloadRequestId) -> Unit, onRetry: (DownloadRequestId) -> Unit) {
+private fun QueueItem(
+    row: DownloadQueueRow,
+    section: DownloadQueueSection,
+    list: LazyListState,
+    positions: Map<String, Int>,
+    onCancel: (DownloadRequestId, DownloadState) -> Unit,
+    onRetry: (DownloadRequestId) -> Unit,
+    onPause: (DownloadRequestId, DownloadState) -> Unit,
+    onMove: MoveDownload,
+) {
+    var drag by remember { mutableFloatStateOf(0f) }
+    val dragging by remember { derivedStateOf { drag != 0f } }
+    val position = positions.getValue(row.key)
+    fun move(target: Int) = onMove(row.id, row.status.state, target)
     Row(
-        Modifier.fillMaxWidth().testTag(DOWNLOAD_ROW_TAG).semantics(mergeDescendants = true) {}.padding(start = 16.dp, end = 4.dp),
+        Modifier.fillMaxWidth().testTag(DOWNLOAD_ROW_TAG).semantics(mergeDescendants = true) {}
+            .zIndex(if (dragging) 1f else 0f).graphicsLayer { translationY = drag }
+            .background(if (dragging) MaterialTheme.colorScheme.surfaceContainerHigh else MaterialTheme.colorScheme.surface)
+            .padding(end = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
+        if (section.rows.size > 1) {
+            DragHandle(row, list, section, positions, { drag = it }, ::move)
+        } else {
+            Box(Modifier.size(16.dp))
+        }
         Column(Modifier.weight(1f).padding(vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(row.title, Modifier.weight(1f), maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodyMedium)
@@ -153,7 +208,7 @@ private fun QueueItem(row: DownloadQueueRow, onCancel: (DownloadRequestId) -> Un
             }
             Text(row.chapter, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall)
             Text(
-                if (row.progress != null) DOWNLOADING_WORDS else row.status.words(),
+                if (row.running) DOWNLOADING_WORDS else row.status.words(),
                 color = if (row.status is DownloadStatus.Failed) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
                 style = MaterialTheme.typography.bodySmall,
             )
@@ -162,36 +217,93 @@ private fun QueueItem(row: DownloadQueueRow, onCancel: (DownloadRequestId) -> Un
                 LinearProgressIndicator(progress = { fraction }, modifier = Modifier.fillMaxWidth().padding(top = 4.dp))
             }
         }
-        QueueItemMenu(row, onCancel, onRetry)
+        QueueItemMenu(row, position, positions.size, onCancel, onRetry, onPause, ::move)
     }
 }
 
 @Composable
-private fun QueueItemMenu(row: DownloadQueueRow, onCancel: (DownloadRequestId) -> Unit, onRetry: (DownloadRequestId) -> Unit) {
-    var expanded by remember { mutableStateOf(false) }
-    val close = { expanded = false }
-    Box {
-        IconButton(onClick = { expanded = true }) { Icon(MoreActions, contentDescription = "More actions for ${row.title}, ${row.chapter} from ${row.source.name}") }
-        DropdownMenu(expanded = expanded, onDismissRequest = close) {
-            if (row.status is DownloadStatus.Failed) {
-                DropdownMenuItem(
-                    text = { Text("Retry") },
-                    onClick = {
-                        close()
-                        onRetry(row.id)
+private fun DragHandle(
+    row: DownloadQueueRow,
+    list: LazyListState,
+    section: DownloadQueueSection,
+    positions: Map<String, Int>,
+    onDrag: (Float) -> Unit,
+    move: (Int) -> Unit,
+) {
+    Box(
+        Modifier.size(48.dp).semantics(mergeDescendants = true) {}.pointerInput(list, positions, row.status.state) {
+            var offset = 0f
+            try {
+                detectVerticalDragGestures(
+                    onDragStart = { offset = 0f },
+                    onVerticalDrag = { change, amount ->
+                        change.consume()
+                        offset += amount
+                        onDrag(offset)
+                    },
+                    onDragCancel = { onDrag(0f) },
+                    onDragEnd = {
+                        onDrag(0f)
+                        val visible = list.layoutInfo.visibleItemsInfo
+                        val held = visible.firstOrNull { it.key == row.key } ?: return@detectVerticalDragGestures
+                        val center = held.offset + held.size / 2 + offset
+                        val sectionKeys = section.rows.mapTo(HashSet<Any>()) { it.key }
+                        val target = visible.filter { item -> item.key in sectionKeys }
+                            .minByOrNull { kotlin.math.abs(it.offset + it.size / 2 - center) }
+                        if (target != null && target.key != row.key) move(positions.getValue(target.key as String))
                     },
                 )
+            } finally {
+                onDrag(0f)
             }
-            DropdownMenuItem(
-                text = { Text("Cancel") },
-                onClick = {
-                    close()
-                    onCancel(row.id)
-                },
-            )
+        },
+        contentAlignment = Alignment.Center,
+    ) {
+        Icon(DragLines, contentDescription = "Reorder ${row.label}")
+    }
+}
+
+@Composable
+private fun QueueItemMenu(
+    row: DownloadQueueRow,
+    position: Int,
+    size: Int,
+    onCancel: (DownloadRequestId, DownloadState) -> Unit,
+    onRetry: (DownloadRequestId) -> Unit,
+    onPause: (DownloadRequestId, DownloadState) -> Unit,
+    move: (Int) -> Unit,
+) {
+    var expanded by remember(row.status.state) { mutableStateOf(false) }
+    fun choose(action: () -> Unit) {
+        expanded = false
+        action()
+    }
+    Box {
+        IconButton(onClick = { expanded = true }) { Icon(MoreActions, contentDescription = "More actions for ${row.label}") }
+        DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
+            if (row.canPause) {
+                DropdownMenuItem(text = { Text("Pause") }, onClick = { choose { onPause(row.id, row.status.state) } })
+            }
+            if (row.status is DownloadStatus.Failed) {
+                DropdownMenuItem(text = { Text("Retry") }, onClick = { choose { onRetry(row.id) } })
+            }
+            if (position > 1) {
+                DropdownMenuItem(text = { Text("Move up") }, onClick = { choose { move(position - 1) } })
+            }
+            if (position < size - 2) {
+                DropdownMenuItem(text = { Text("Move down") }, onClick = { choose { move(position + 1) } })
+            }
+            if (position > 0) {
+                DropdownMenuItem(text = { Text("Move to top") }, onClick = { choose { move(0) } })
+            }
+            if (position < size - 1) {
+                DropdownMenuItem(text = { Text("Move to bottom") }, onClick = { choose { move(size - 1) } })
+            }
+            DropdownMenuItem(text = { Text("Cancel") }, onClick = { choose { onCancel(row.id, row.status.state) } })
         }
     }
 }
 
+private val DownloadQueueRow.label get() = "$title, $chapter from ${source.name}"
 private val DownloadQueueSection.key get() = "section-${source.id.value}"
 private val DownloadQueueRow.key get() = "download-${id.value}"

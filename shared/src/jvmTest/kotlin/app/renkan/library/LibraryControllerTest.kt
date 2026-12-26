@@ -28,6 +28,7 @@ import app.renkan.library.index.TestImages.png
 import app.renkan.library.index.TestZip
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ChapterKind
+import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportOutcome
 import app.renkan.library.storage.ImportRecord
@@ -1547,6 +1548,22 @@ class LibraryControllerTest {
         val marked = controller.state.first { it.edition("Remote").chapters[0].bookmarked }
         assertEquals(unresolved[0].copy(bookmarked = true), marked.edition("Remote").chapters[0])
         assertEquals(notice, marked.notice)
+        controller.close()
+    }
+
+    @Test
+    fun removingASourceTitleEndsItsDownloadAfterTheRemovalCommits() = library {
+        remoteEdition("Remote")
+        val stopped = CompletableDeferred<EditionId>()
+        lateinit var controller: LibraryController
+        controller = LibraryController(databasePath, PathDocuments(), picker, grants, scope, onEditionRemoved = { id ->
+            if (controller.openDatabase().read { it.edition(id)?.removedAt != null }) stopped.complete(id)
+        })
+        val remote = controller.idle().edition("Remote")
+        controller.removeEdition(remote.id)
+        controller.state.first { it.undoableRemoval != null && !it.savingEditionChange }
+        assertTrue(stopped.isCompleted)
+        assertEquals(remote.id, stopped.await())
         controller.close()
     }
 

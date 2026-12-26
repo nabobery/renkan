@@ -152,6 +152,7 @@ class LibraryController internal constructor(
     private val remoteChapters: RemoteChapters? = null,
     private val links: RemoteLinks? = null,
     private val beforeReading: () -> suspend () -> Unit = { {} },
+    private val onEditionRemoved: suspend (EditionId) -> Unit = {},
     open: suspend (String) -> LibraryDatabase = { LibraryDatabase.open(it) },
 ) : LocalLibrary {
 
@@ -164,8 +165,9 @@ class LibraryController internal constructor(
         reading: PageReading? = null,
         remoteChapters: RemoteChapters? = null,
         links: RemoteLinks? = null,
+        onEditionRemoved: suspend (EditionId) -> Unit = {},
         beforeReading: () -> suspend () -> Unit = { {} },
-    ) : this(databasePath, documents, picker, grants, scope, LocalChapterIndexer(), {}, reading, remoteChapters, links, beforeReading)
+    ) : this(databasePath, documents, picker, grants, scope, LocalChapterIndexer(), {}, reading, remoteChapters, links, beforeReading, onEditionRemoved)
 
     private val mutableState = LibraryPublications(LibraryState(readsSources = reading != null && remoteChapters != null))
     override val state: StateFlow<LibraryState> = mutableState
@@ -652,6 +654,7 @@ class LibraryController internal constructor(
         val title = if (edition.importedFrom == null) edition.label() else "Imported title"
         editAlone(refusal = "“$title” wasn't removed because another action was running. Try again.") { db ->
             db.write { it.removeEdition(editionId, Clock.System.now()) }
+            if (edition.fromSource) onEditionRemoved(editionId)
             val kept = if (edition.importedFrom != null) {
                 "Renkan keeps the imported chapters and reading data so you can restore them."
             } else if (edition.fromSource) {
@@ -1743,7 +1746,7 @@ class LibraryController internal constructor(
                 // A title linked to a source lists its chapters in three groups; one that is not keeps the backup's order.
                 val listed = if (source == null) display.chapters(edition.id) else display.linkedChapters(edition.id)
                 listed.map { it.listed(this) }
-            } else titledChapters(edition.id).map { (chapter, title) ->
+            } else titledChapters(edition.id).map { (chapter, title, listed) ->
                 val current = manifestRevisions(chapter.id).lastOrNull()
                 val pages = current?.pages.orEmpty()
                 val progress = readingProgress(chapter.id)
@@ -1758,6 +1761,8 @@ class LibraryController internal constructor(
                     started = progress.position != null,
                     generation = progress.generation,
                     revision = current?.id,
+                    translation = chapter.translation.takeIf { source != null },
+                    listedBySource = listed,
                 )
             },
             favorite = edition.favorite,
@@ -1770,18 +1775,20 @@ class LibraryController internal constructor(
         )
     }
 
+    private data class TitledChapter(val chapter: ChapterRecord, val title: String, val listed: Boolean)
+
     /** The chapters of [editionId] with their titles, in the order the library lists them. */
-    private fun LibraryReader.titledChapters(editionId: EditionId): List<Pair<ChapterRecord, String>> {
+    private fun LibraryReader.titledChapters(editionId: EditionId): List<TitledChapter> {
         val chapters = chapters(editionId)
         if (remote.remoteEdition(editionId) != null) {
             val records = chapters.associateBy { it.id }
             return remote.remoteChapters(editionId).map { entry ->
                 val record = records.getValue(entry.chapterId)
-                record to (entry.name ?: chapterTitle(binding = null, record.number))
+                TitledChapter(record, entry.name ?: chapterTitle(binding = null, record.number), entry.listed)
             }
         }
-        return chapters.map { it to chapterTitle(chapterBinding(it.id), it.number) }.sortedWith(
-            compareBy<Pair<ChapterRecord, String>, String>(NaturalPageOrder) { it.second }.thenBy(nullsFirst(NaturalPageOrder)) { it.first.translation },
+        return chapters.map { TitledChapter(it, chapterTitle(chapterBinding(it.id), it.number), listed = false) }.sortedWith(
+            compareBy<TitledChapter, String>(NaturalPageOrder) { it.title }.thenBy(nullsFirst(NaturalPageOrder)) { it.chapter.translation },
         )
     }
 

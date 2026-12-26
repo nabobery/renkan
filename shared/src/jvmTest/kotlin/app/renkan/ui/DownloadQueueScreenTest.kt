@@ -6,13 +6,19 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
+import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.v2.runComposeUiTest
+import app.renkan.library.offline.DownloadController
+import app.renkan.library.offline.QueueFixture
+import app.renkan.library.offline.queueTest
 import app.renkan.library.downloads.DownloadNotice
 import app.renkan.library.downloads.DownloadQueueRow
 import app.renkan.library.downloads.DownloadQueueState
@@ -25,6 +31,7 @@ import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.SourceInstanceId
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlin.time.Instant
 
@@ -71,7 +78,9 @@ class DownloadQueueScreenTest {
                 onBack = { calls += "back" },
                 onPauseAll = { calls += "pauseAll" },
                 onResumeAll = { calls += "resumeAll" },
-                onCancel = { calls += "cancel ${it.value}" },
+                onCancel = { id, expected -> calls += "cancel ${id.value} $expected" },
+                onPause = { id, expected -> calls += "pause ${id.value} $expected" },
+                onMove = { id, expected, position -> calls += "move ${id.value} $expected $position" },
                 onRetry = { calls += "retry ${it.value}" },
             )
         }
@@ -135,7 +144,7 @@ class DownloadQueueScreenTest {
         onNodeWithText("Retry").performClick()
         onNodeWithContentDescription("More actions for Title 2, Chapter 2 from North").performClick()
         onNodeWithText("Cancel").performClick()
-        assertEquals(listOf("cancel ${id(3).value}", "retry ${id(2).value}", "cancel ${id(2).value}"), calls)
+        assertEquals(listOf("cancel ${id(3).value} Queued", "retry ${id(2).value}", "cancel ${id(2).value} Failed"), calls)
     }
 
     @Test
@@ -146,7 +155,7 @@ class DownloadQueueScreenTest {
         onNodeWithText("Retry").performClick()
         onNodeWithContentDescription("More actions for Same title, Chapter 1 from North").performClick()
         onNodeWithText("Cancel").performClick()
-        assertEquals(listOf("retry ${id(2).value}", "cancel ${id(1).value}"), calls)
+        assertEquals(listOf("retry ${id(2).value}", "cancel ${id(1).value} Failed"), calls)
     }
 
     @Test
@@ -198,5 +207,89 @@ class DownloadQueueScreenTest {
             waitForIdle()
             assertShows(kept.toFloat() / pages, kept, pages)
         }
+    }
+
+    @Test
+    fun countsSeparateTheRunningRequestAndBothBulkActionsWorkInAMixedQueue() = runComposeUiTest {
+        show(DownloadQueueState(listOf(
+            row(1), row(2, progress = DownloadNotice.Progress(1, 2)),
+            row(3, status = DownloadStatus.Paused(DownloadPause.ByPerson)),
+            row(4, status = DownloadStatus.Failed(DownloadFailure.RetriesExhausted)),
+            row(5, status = DownloadStatus.Waiting(DownloadWait.AccountChanged)),
+        )))
+        onNodeWithText("1 queued · 1 running · 1 paused · 1 failed · 1 waiting").assertExists()
+        onNodeWithText("Pause all").performClick()
+        onNodeWithText("Resume all").performClick()
+        onNodeWithContentDescription("More actions for Title 2, Chapter 2 from North").performClick()
+        onNodeWithText("Pause").performClick()
+        onNodeWithContentDescription("More actions for Title 5, Chapter 5 from North").performClick()
+        onNodeWithText("Pause").assertDoesNotExist()
+        assertEquals(listOf("pauseAll", "resumeAll", "pause ${id(2).value} Queued"), calls)
+    }
+
+    @Test
+    fun cancellingFromAnOpenMenuStillNamesTheRequestAsItStartsRunning() = runComposeUiTest {
+        var set: (DownloadQueueState) -> Unit = {}
+        show(DownloadQueueState(listOf(row(1), row(2)))) { set = it }
+        onNodeWithContentDescription("More actions for Title 2, Chapter 2 from North").performClick()
+        set(DownloadQueueState(listOf(row(2, progress = DownloadNotice.Progress(0, 3)))))
+        waitForIdle()
+        onNodeWithText("Cancel").performClick()
+        assertEquals(listOf("cancel ${id(2).value} Queued"), calls)
+    }
+
+    @Test
+    fun dragTargetsAQueuePositionEvenWithAnInterveningSource() = runComposeUiTest {
+        show(DownloadQueueState(listOf(row(1), row(2, south), row(3))))
+        val from = onNodeWithContentDescription("Reorder Title 1, Chapter 1 from North")
+        val to = onNodeWithContentDescription("Reorder Title 3, Chapter 3 from North")
+        val distance = to.fetchSemanticsNode().boundsInRoot.center.y - from.fetchSemanticsNode().boundsInRoot.center.y
+        from.performTouchInput { swipe(center, center + Offset(0f, distance)) }
+        assertEquals(listOf("move ${id(1).value} Queued 2"), calls)
+    }
+
+    @Test
+    fun theMenuCanMoveOnePlaceInEitherDirection() = runComposeUiTest {
+        show(DownloadQueueState((1..5).map { row(it) }))
+        onNodeWithContentDescription("More actions for Title 3, Chapter 3 from North").performClick()
+        onNodeWithText("Move up").performClick()
+        onNodeWithContentDescription("More actions for Title 3, Chapter 3 from North").performClick()
+        onNodeWithText("Move down").performClick()
+        assertEquals(listOf("move ${id(3).value} Queued 1", "move ${id(3).value} Queued 3"), calls)
+    }
+
+    @Test
+    fun theMenuMovesBetweenSourcesAndDoesNotOfferToMovePastTheEnds() = runComposeUiTest {
+        show(DownloadQueueState(listOf(row(1), row(2, south))))
+        onNodeWithContentDescription("More actions for Title 2, Chapter 2 from South").performClick()
+        onNodeWithText("Move to bottom").assertDoesNotExist()
+        onNodeWithText("Move to top").performClick()
+        onNodeWithContentDescription("More actions for Title 1, Chapter 1 from North").performClick()
+        onNodeWithText("Move to top").assertDoesNotExist()
+        onNodeWithText("Move to bottom").performClick()
+        assertEquals(listOf("move ${id(2).value} Queued 0", "move ${id(1).value} Queued 1"), calls)
+    }
+
+    @Test
+    fun cancelFromTheMenuEndsARunningPageAndRemovesTheRequest() = queueTest {
+        val (chapter) = chapters(source())
+        val body = stalled(0)
+        respond = { _, _ -> body.image(QueueFixture.IMAGES[0].size.toLong()) }
+        enqueue(chapter)
+        val downloads = DownloadController(db, gateway, queue, scope)
+        runComposeUiTest {
+            setContent { DownloadQueueScreen(downloads, onBack = {}) }
+            waitUntil(timeoutMillis = 5_000) { downloads.state.value.rows.size == 1 }
+            onNodeWithContentDescription("More actions for Seed, 1 from Komga").performClick()
+            start()
+            waitUntil(timeoutMillis = 5_000) { body.stalled.isCompleted && downloads.state.value.rows.singleOrNull()?.progress != null }
+            onNodeWithText("Cancel").performClick()
+            waitUntil(timeoutMillis = 5_000) { downloads.state.value.rows.isEmpty() }
+            onNodeWithText(NO_DOWNLOADS).assertExists()
+        }
+        assertTrue(body.closed.isCompleted)
+        assertNull(request(chapter))
+        assertNull(queue.state.value.running)
+        assertTrue(kept(chapter).isEmpty())
     }
 }
