@@ -181,6 +181,36 @@ class OfflineCopyStorageTest {
     }
 
     @Test
+    fun theFirstKeptPageGivesACopyItsAccountWhichItKeepsWhileItHasAPage() = libraryTest { path ->
+        val chapter = chapter(path)
+        val one = AccountToken.random()
+        val other = AccountToken.random()
+        withLibrary(path) { db ->
+            val copy = db.write { it.offline.begin(chapter.id, chapter.revision, at) }
+            assertNull(copy.accountToken)
+
+            db.write { it.offline.keepPage(copy.id, chapter.pages[0], first, 10, at, one) }
+            assertEquals(one, db.read { it.offline.copy(copy.id) }?.copy?.accountToken)
+            assertEquals(one, db.read { it.offline.copyOf(chapter.id, chapter.revision) }?.accountToken)
+            assertEquals(one, db.read { it.offline.all() }.single().copy.accountToken)
+
+            assertFailsWith<OfflineCopyStaleException> { db.write { it.offline.keepPage(copy.id, chapter.pages[1], second, 10, at, other) } }
+            assertEquals(listOf(chapter.pages[0]), db.read { it.offline.copy(copy.id) }?.pages?.map { it.pageId })
+
+            db.write { it.offline.keepPage(copy.id, chapter.pages[1], second, 10, at, one) }
+            db.write { it.offline.dropPages(copy.id, listOf(chapter.pages[1])) }
+            assertEquals(one, db.read { it.offline.copy(copy.id) }?.copy?.accountToken, "a copy that lost some pages keeps its account")
+
+            db.write { it.offline.dropPages(copy.id, listOf(chapter.pages[0])) }
+            assertNull(db.read { it.offline.copy(copy.id) }?.copy?.accountToken, "a copy that lost every page has none")
+
+            db.write { it.offline.keepPage(copy.id, chapter.pages[0], first, 10, at, other) }
+            assertEquals(other, db.read { it.offline.copy(copy.id) }?.copy?.accountToken)
+        }
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
     fun backupsAndCopiesLeaveDownloadsOut() = libraryTest { path ->
         val chapter = chapter(path)
         val limits = SnapshotLimits(rows = 500, textBytes = 50_000)

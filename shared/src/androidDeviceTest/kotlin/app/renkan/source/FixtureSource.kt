@@ -20,7 +20,8 @@ class FixtureSource : HttpSource() {
     override val lang = "en"
     override val supportsLatest = false
     private val settings = Injekt.getInstance<Application>(Application::class.java).getSharedPreferences("source_$ID", 0)
-    override val baseUrl: String get() = settings.getString("server", "")!!
+    /** The server a test gives it, or the one Renkan sets for a source signed in to a server. */
+    override val baseUrl: String get() = settings.getString("server", null) ?: settings.getString("Address", "")!!
 
     override suspend fun getPopularManga(page: Int) = said("popular $page")
     override suspend fun getLatestUpdates(page: Int) = said("latest")

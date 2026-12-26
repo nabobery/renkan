@@ -495,7 +495,7 @@ class LinkSourceTest {
             val stored = assertNotNull(writer.remote.source(first.source))
             writer.remote.addSource(stored.configuration.copy(profile = SourceProfileId("second")), writer.approveExtension(), stored.labels)
         }
-        secrets.kept[another] = "other key"
+        secrets.kept[another] = "other-key"
         server.chapters = { ListedChapters("Second", listOf(ListedChapter("/b/2", "Two", 2f))) }
         val second = found(other, another, "${SourceLinkFixture.series}/second")
         for (request in listOf(first, second)) {

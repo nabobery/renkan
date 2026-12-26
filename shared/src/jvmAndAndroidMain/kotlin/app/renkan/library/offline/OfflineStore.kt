@@ -24,6 +24,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -209,9 +213,21 @@ class OfflineStore private constructor(
         }
         leased?.await()
         withContext(Dispatchers.IO) { deleteTree(root.resolve(copy.value)) }
-        rows.forget(listOf(copy))
-        synchronized(state) { releasing -= copy }
+        // Once the rows are gone, whatever waits for room must hear of it, also when the deletion was cancelled meanwhile.
+        withContext(NonCancellable) {
+            rows.forget(listOf(copy))
+            synchronized(state) { releasing -= copy }
+            freed.update { it + 1 }
+        }
     }
+
+    private val freed = MutableStateFlow(0L)
+
+    /** Counts the copies deleted, after which there may be room again. */
+    val changes: StateFlow<Long> = freed.asStateFlow()
+
+    /** Whether the device has room for a page beside the margin the library keeps free, now. */
+    suspend fun hasRoom(): Boolean = withContext(Dispatchers.IO) { files.usableSpace(root) > headroomBytes }
 
     /** Gives up ownership. Later calls fail, also with leases taken before. */
     override fun close() {

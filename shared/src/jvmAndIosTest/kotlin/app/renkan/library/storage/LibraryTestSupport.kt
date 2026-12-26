@@ -116,8 +116,19 @@ fun rawExecute(path: String, vararg statements: String) = withRawConnection(path
     statements.forEach(connection::execSQL)
 }
 
-/** Problems reported by SQLite's integrity and foreign key checks. Empty when the file is sound. */
+/**
+ * Problems reported by SQLite's integrity and foreign key checks, and copies that are not being deleted whose account
+ * does not match whether they kept pages, on a schema that records it. Empty when the file is sound.
+ */
 fun integrityProblems(path: String): List<String> = withRawConnection(path) { connection ->
     connection.texts("PRAGMA integrity_check").filter { it != "ok" } +
-        connection.texts("SELECT \"table\" || ' row ' || rowid || ' -> ' || parent FROM pragma_foreign_key_check")
+        connection.texts("SELECT \"table\" || ' row ' || rowid || ' -> ' || parent FROM pragma_foreign_key_check") +
+        if ("account_token" !in connection.texts("SELECT name FROM pragma_table_info('offline_copy')")) emptyList() else connection.texts(
+            """
+            SELECT 'offline_copy ' || id || CASE WHEN account_token IS NULL THEN ' has pages without an account' ELSE ' has an account without pages' END
+            FROM offline_copy
+            WHERE state <> 'releasing' AND (account_token IS NULL) = EXISTS (SELECT 1 FROM offline_page p WHERE p.copy_id = offline_copy.id)
+            ORDER BY id
+            """,
+        )
 }

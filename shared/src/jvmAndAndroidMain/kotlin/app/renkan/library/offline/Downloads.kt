@@ -83,7 +83,7 @@ class Downloads(
             val request = writer.downloads.enqueue(listOf(chapterId), DownloadOrigin.Person, clock()).single()
             when (request.status) {
                 is DownloadStatus.Failed -> writer.downloads.retry(request.id, DownloadState.Failed)
-                DownloadStatus.Paused(DownloadPause.ByPerson) -> writer.downloads.resume(request.id, DownloadState.Paused)
+                DownloadStatus.Paused(DownloadPause.ByPerson) -> writer.downloads.resume(request.id, request.status)
                 else -> Unit
             }
             writer.downloads.request(request.id)!!

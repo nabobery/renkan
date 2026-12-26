@@ -5,7 +5,7 @@ import androidx.sqlite.execSQL
 
 internal object LibrarySchema {
 
-    const val VERSION = 21
+    const val VERSION = 22
 
     /** Marks the file as a Renkan library: "RNKN" in ASCII. */
     private const val APPLICATION_ID = 0x524E4B4E
@@ -909,6 +909,18 @@ internal object LibrarySchema {
             "CREATE TABLE refresh_exclusion (edition_id TEXT NOT NULL PRIMARY KEY REFERENCES edition (id)) STRICT",
             "CREATE TABLE refresh_hidden_category (category_id TEXT NOT NULL PRIMARY KEY REFERENCES category (id)) STRICT",
             "ALTER TABLE download_rule ADD COLUMN new_chapters TEXT NOT NULL DEFAULT 'off' CHECK (new_chapters IN ('off', 'queue'))",
+        ),
+        // The account a copy's pages were downloaded as, which the copy gets with its first page and loses with its last.
+        // Copies that have pages now were downloaded as an account nobody knows, and copies being deleted have none.
+        listOf(
+            """
+            ALTER TABLE offline_copy ADD COLUMN account_token TEXT CHECK (account_token IN ('legacy', 'unknown', 'none')
+                OR (length(CAST(account_token AS BLOB)) = 32 AND instr(account_token, char(0)) = 0 AND account_token NOT GLOB '*[^0-9a-f]*'))
+            """,
+            """
+            UPDATE offline_copy SET account_token = 'unknown'
+            WHERE state <> 'releasing' AND EXISTS (SELECT 1 FROM offline_page p WHERE p.copy_id = offline_copy.id)
+            """,
         ),
     )
 
