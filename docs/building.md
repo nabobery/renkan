@@ -370,7 +370,11 @@ In the library, choose the download arrow beside an edition from a source. Choos
 
 The same menu offers the next 1, 5 or 10 unread chapters. Renkan starts with the earliest unread chapter the source still lists, even if you've read later ones. It skips chapters already downloaded or in the queue. Each translation counts separately.
 
-Open **Download queue** in the library's top bar to see how many chapters are queued, running, paused, waiting or failed. Drag the handle beside a chapter to move it within its source. **More actions** lets you move, pause or cancel a download, or **Retry** after repeated failures. **Pause all** pauses the queue. **Resume all** resumes downloads you paused, including those you paused one at a time. If the whole queue stops, the screen says why.
+Open **Library menu**, choose **Settings** and look under **Downloads**. On Android, **Download on unmetered networks only** is on by default. **Pause downloads** holds every queued download on this device, including any you add later, until you turn it off.
+
+Open **Download queue** in the library's top bar to see how many chapters are queued, running, paused, waiting or failed. Drag the handle beside a chapter to move it within its source. **More actions** lets you move, pause or cancel a download, or **Retry** after repeated failures. If the whole queue stops, the screen says why.
+
+**Pause all** pauses individual requests already in the queue. **Resume all** puts those requests back in the queue, along with any you paused one at a time. It doesn't turn off **Pause downloads**.
 
 On Android, downloads keep going when you leave this screen or switch to another app. If Android interrupts a download, Renkan keeps the pages it has saved and resumes at the first missing page.
 
