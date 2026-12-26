@@ -37,9 +37,10 @@ class DownloadStorageScreenTest {
         var deleted = false
 
         override suspend fun usage() = DownloadUsage(rule, if (deleted) emptyList() else listOf(copy))
-        override suspend fun preview(rule: Retention) = RetentionPreview(rule, listOf(copy))
+        override suspend fun preview(rule: Retention) = RetentionPreview(rule, if (deleted) emptyList() else listOf(copy))
         override suspend fun apply(preview: RetentionPreview): Boolean {
             rule = preview.rule
+            if (copy in preview.copies) deleted = true
             return true
         }
         override suspend fun keep(id: OfflineCopyId, kept: Boolean) {
@@ -53,7 +54,7 @@ class DownloadStorageScreenTest {
     }
 
     @Test
-    fun previewIsCancellableAndKeepAndDeleteActOnTheShownCopy() = runComposeUiTest {
+    fun keepAndCancelPreserveTheCopyUntilTheRuleIsApplied() = runComposeUiTest {
         val storage = Storage()
         setContent { RenkanTheme(darkTheme = false) { DownloadStorageScreen(storage) {} } }
         onNodeWithText("Keep").performScrollTo().performClick()
@@ -69,6 +70,13 @@ class DownloadStorageScreenTest {
         onNodeWithText("Apply rule").performClick()
         waitForIdle()
         assertEquals(Retention.AfterDelay(7.days), storage.rule)
+        onNodeWithText("No downloads").assertExists()
+    }
+
+    @Test
+    fun manualDeletionRemovesTheShownCopy() = runComposeUiTest {
+        val storage = Storage()
+        setContent { RenkanTheme(darkTheme = false) { DownloadStorageScreen(storage) {} } }
         onNodeWithText("Delete").performScrollTo().performClick()
         onNodeWithText("Delete download").performClick()
         waitForIdle()
