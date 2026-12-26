@@ -2,7 +2,7 @@
 
 ## Status
 
-Proposed. [ADR 0011](./0011-source-instances-and-remote-editions.md) already lets titles in the library be refreshed without the person asking. This decision adds, within that rule, the schedule, the choice of titles a run refreshes and the results it keeps. The storage, the choice of titles a run refreshes, when a scheduled run is due, and the runner that refreshes the titles of a run are built, with the refresh that stores a listing, its result and the requests a rule asks for in one transaction. The platform jobs that start scheduled runs, the notices and the settings screens are not built yet.
+Proposed. [ADR 0011](./0011-source-instances-and-remote-editions.md) already lets titles in the library be refreshed without the person asking. This decision adds, within that rule, the schedule, the choice of titles a run refreshes and the results it keeps. The storage, the choice of titles a run refreshes, when a scheduled run is due, and the runner that refreshes the titles of a run are built, with the refresh that stores a listing, its result and the requests a rule asks for in one transaction. So are the notices and the Android job that starts scheduled runs and posts them. Jobs on the other platforms and the settings screens are not built yet.
 
 ## Context
 
@@ -71,9 +71,18 @@ Removing a title keeps its exclusion, its `new_chapters` choice and its results,
 
 ### Notices
 
-A run is marked notified only after it finished. Whoever posts the notice posts it under one notification ID that does not change, then marks the run notified. A run that stops between the two posts again under the same ID, which replaces the notice rather than adding a second. A finished run deleted before its notice was posted has been replaced by a newer run, whose notice covers it.
+A run is marked notified only after it finished. A run the person started posts no notice, since its results are on screen: finishing it marks it notified in the same write. A scheduled run the person joined keeps its notice. For a scheduled run, whoever posts the notice posts it under one notification ID that does not change, then marks the run notified. A run that stops between the two posts again under the same ID, which replaces the notice rather than adding a second. A finished run deleted before its notice was posted has been replaced by a newer run, whose notice covers it.
 
-A notice uses fixed words and counts of titles that are not hidden, and never names or counts a hidden title. Notices are to be built with the scheduler.
+A notice uses fixed words and counts of titles that are not hidden, and never names or counts a hidden title.
+
+### On Android
+
+A periodic JobScheduler job starts scheduled runs. It needs no library beyond the platform, and WorkManager would add one without doing more here.
+
+- **The job.** It has one ID that does not change. Its period is the schedule's interval. It needs an unmetered network when `refresh_unmetered_only` is on and any network otherwise, and a battery that is not low when `refresh_battery_not_low` is on. It persists across restarts, which needs `RECEIVE_BOOT_COMPLETED`, and asking for a network needs `ACCESS_NETWORK_STATE`. The shared library's manifest declares both, since its code needs them. With the schedule off the job is cancelled. The app sets the job again when it starts and after each run of the job, and a screen that changes the settings is to do the same. The job is replaced only when it differs from the pending one, so that setting it again does not start its period again. When the system refuses the job, the app logs a fixed line that names nothing of the library.
+- **Conditions.** The system treats the job's conditions as hints. It may start the job without them, batch it by up to about half an hour when the app is used rarely, and stop it in Doze or after about ten minutes. So each start asks whether a run is due, and the runner asks again before each title, as above. Where Android does not say whether the battery is low, before Android 9, the app reads its level, and reads it again at each start, since the broadcasts alone may never say that a low battery recovered.
+- **A start.** The start first posts the notice of a finished run that has none, then begins a due run or resumes the unfinished one. A start may be the one that creates the app's process. A stop cancels the run, which stays unfinished, and the job asks to run again only then. A run that waits for its conditions with titles left also asks to run again, also when it waits before resuming. The system chooses when. A stop gets the answer the start would give at that moment, also while the start posts its notice or cleans up, and a start that was stopped does not also report that it finished. A stop before the start read whether a run is unfinished asks to run again: a start that finds nothing to do costs little, and a lost retry costs a whole period. When a start ends or is stopped, the process that runs extensions is ended only if just the background used it and nothing uses or starts it. A source the person used stays until it was idle for its time.
+- **The notice.** Notices go to one channel, "Library refresh", at low importance, under one notification ID, and a locked screen shows only that the app posted one. The job never asks for the permission to post. When the person has not given it, or has turned off the app's notices or the channel, nothing is posted and the run is still marked notified. A notice posted later, once the permission is given, would tell of a run that newer ones have replaced, and the latest results stay in the app.
 
 ### Privacy
 

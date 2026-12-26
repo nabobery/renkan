@@ -15,6 +15,14 @@ import app.renkan.library.offline.DownloadRuntime
 import app.renkan.library.offline.LazyOfflineStore
 import app.renkan.library.offline.OfflineChapters
 import app.renkan.library.offline.OfflineStore
+import app.renkan.library.refresh.AndroidBattery
+import app.renkan.library.refresh.AndroidRefreshNotices
+import app.renkan.library.refresh.HasRefreshJobs
+import app.renkan.library.refresh.LibraryRefresh
+import app.renkan.library.refresh.RefreshJob
+import app.renkan.library.refresh.RefreshJobScheduler
+import app.renkan.library.refresh.RefreshJobs
+import app.renkan.library.refresh.asRunner
 import app.renkan.reader.AndroidPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
@@ -32,6 +40,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.launch
 
 /**
  * Holds the library for the whole process, so imports and an open chapter continue across activity
@@ -40,7 +49,7 @@ import kotlinx.coroutines.flow.asStateFlow
  *
  * Android also creates this class in the process that runs extension code. Nothing is opened there.
  */
-class RenkanApplication : Application(), HasSignInPages {
+class RenkanApplication : Application(), HasSignInPages, HasRefreshJobs {
 
     lateinit var picker: AndroidChapterPicker
         private set
@@ -66,6 +75,11 @@ class RenkanApplication : Application(), HasSignInPages {
         private set
     override val signInPages = SignInPages(this)
 
+    lateinit var refresh: LibraryRefresh
+        private set
+    override lateinit var refreshJobs: RefreshJobs
+        private set
+
     override fun onCreate() {
         super.onCreate()
         if (isIsolatedProcess()) return
@@ -82,8 +96,9 @@ class RenkanApplication : Application(), HasSignInPages {
         )
         val offlineStore = LazyOfflineStore { OfflineStore.open(File(data, "offline").toPath(), library.openDatabase()) }
         val store = offlineStore::get
+        val network = AndroidNetworkPolicy(this)
         downloads = DownloadRuntime(
-            { library.openDatabase() }, store, gateway, downloadsMayRun, AndroidNetworkPolicy(this), scope,
+            { library.openDatabase() }, store, gateway, downloadsMayRun, network, scope,
             remote = gateway,
         )
         library = LibraryController(
@@ -121,6 +136,12 @@ class RenkanApplication : Application(), HasSignInPages {
         )
         signInPages.clearLeftOver()
         visibility.onShown = downloads::shown
+        val battery = AndroidBattery(this)
+        refresh = LibraryRefresh(library::openDatabase, gateway, network.kind, battery.low, scope)
+        val job = RefreshJob(library::openDatabase, refresh.asRunner(), AndroidRefreshNotices(this, R.drawable.ic_launcher_monochrome), network.kind, battery.low)
+        // A job may have started the source process with no one else using it. Once it stops, nothing keeps that running.
+        refreshJobs = RefreshJobs(library::openDatabase, job, RefreshJobScheduler(this), prepare = battery::recheck) { sessions.endIdle() }
+        scope.launch { refreshJobs.sync() }
     }
 
     private companion object {
