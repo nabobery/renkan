@@ -9,11 +9,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.SideEffect
-import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.heading
@@ -39,25 +35,14 @@ class EditionSelection internal constructor(
     private val revealed: Boolean,
     private val hidden: Boolean,
 ) {
-    private var awaitingPrivacy by mutableStateOf(false)
-
-    @Composable
     internal fun resolve(
         rows: LibraryState,
         visibility: RestoreVisibility?,
         current: LibraryFilter = visibility?.filter?.value ?: filter,
         showHidden: Boolean = visibility?.reveal?.value ?: revealed,
     ): LibraryEdition? {
-        if (rows.updatingPrivacy) {
-            SideEffect { awaitingPrivacy = true }
-            return null
-        }
         if (rows.staleListing) return null
         val edition = rows.editions.firstOrNull { it.id == id && it.removedAt == null } ?: return null
-        if (awaitingPrivacy) {
-            if (current != filter || showHidden != revealed || edition !in rows.editionsFor(current)) return null
-            SideEffect { awaitingPrivacy = false }
-        }
         if (!hidden) return edition.takeUnless { rows.isHidden(it) }
         if (filter !is LibraryFilter.Category || current != filter || revealed != showHidden) return null
         val category = rows.categories.firstOrNull { it.id == filter.id } ?: return null

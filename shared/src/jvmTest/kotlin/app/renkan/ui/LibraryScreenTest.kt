@@ -547,7 +547,13 @@ class LibraryScreenTest {
         runComposeUiTest {
             setContent { RenkanApp(library = library, downloads = downloads) }
             onNodeWithText("Standard").performClick()
+            onNodeWithContentDescription("Download chapters of Standard").assertIsDisplayed()
+            onNodeWithText("Back to editions").performClick()
+            onNodeWithText("Collector").performClick()
+            onNodeWithContentDescription("More actions for Collector").assertIsDisplayed()
             onNodeWithContentDescription("Download chapters of Collector").assertDoesNotExist()
+            onNodeWithText("Back to editions").performClick()
+            onNodeWithText("Standard").performClick()
             onNodeWithText("Ch. 41").performTouchInput { longClick() }
             onNodeWithText("1 selected").assertExists()
             onNodeWithText("Cancel").performClick()

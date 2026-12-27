@@ -72,6 +72,66 @@ class EditionScreenTest {
     }
 
     @Test
+    fun leavingOpenCategoryKeepsPublicDetailAfterPrivacyUpdate() =
+        leaveCategory(hidden = false, publishUpdating = true)
+
+    @Test
+    fun leavingOpenCategoryKeepsPublicDetailWhenPrivacyUpdateIsConflated() =
+        leaveCategory(hidden = false, publishUpdating = false)
+
+    @Test
+    fun leavingChosenHiddenCategoryRevokesDetailAfterPrivacyUpdate() =
+        leaveCategory(hidden = true, publishUpdating = true)
+
+    @Test
+    fun leavingChosenHiddenCategoryRevokesDetailWhenPrivacyUpdateIsConflated() =
+        leaveCategory(hidden = true, publishUpdating = false)
+
+    private fun leaveCategory(hidden: Boolean, publishUpdating: Boolean) {
+        val chosen = LibraryCategory(CategoryId("chosen"), "Chosen", hidden)
+        val remaining = if (hidden) setOf(category.id) else emptySet()
+        val before = rows.copy(
+            categories = if (hidden) listOf(chosen, category) else listOf(chosen),
+            editions = listOf(first.copy(categories = remaining + chosen.id)),
+        )
+        val after = before.copy(listingVersion = 3, editions = listOf(first.copy(categories = remaining)))
+        for (reading in listOf(true, false)) runComposeUiTest {
+            val library = fixtures.FakeLibrary(before)
+            setContent { Box(Modifier.size(400.dp, 700.dp)) { RenkanApp(library = library) } }
+            if (hidden) onNodeWithText("Show hidden categories").performClick()
+            onNodeWithText("Chosen").performClick()
+            onNodeWithText("Standard").performClick()
+            onNodeWithText("Back to editions").assertIsDisplayed()
+            if (reading) {
+                onNodeWithText("Ch. 41").performClick()
+                onNodeWithContentDescription("Back to library").assertIsDisplayed()
+            }
+            if (publishUpdating) {
+                library.state.value = before.copy(listingVersion = 2, categoriesCurrent = false, updatingPrivacy = true)
+                waitForIdle()
+                onNodeWithText("Back to editions").assertDoesNotExist()
+            }
+            library.state.value = after
+            waitForIdle()
+            if (hidden) {
+                if (!reading) onNodeWithText("Back to editions").assertDoesNotExist()
+                library.state.value = before.copy(listingVersion = 4)
+                waitForIdle()
+            }
+            if (reading) onNodeWithContentDescription("Back to library").performClick()
+            if (hidden) {
+                onNodeWithText("Back to editions").assertDoesNotExist()
+                onNodeWithText("Standard").assertIsDisplayed()
+            } else {
+                onNodeWithText("Ch. 41").assertIsDisplayed()
+                onNodeWithText("Back to editions").performClick()
+                onNodeWithText("Standard").assertDoesNotExist()
+            }
+            onNodeWithText("Chosen").assertIsSelected()
+        }
+    }
+
+    @Test
     fun losingHiddenMembershipInReaderPermanentlyRevokesDetail() = runComposeUiTest {
         val hidden = rows.copy(categories = listOf(category), editions = listOf(first.copy(categories = setOf(category.id))))
         val library = fixtures.FakeLibrary(hidden)
