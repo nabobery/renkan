@@ -30,14 +30,11 @@ import app.renkan.source.SourceStanding
 internal val LibraryState.staleListing get() = !loaded || updatingPrivacy || (!categoriesCurrent && listingVersion > 0)
 
 class EditionSelection internal constructor(
-    private val id: EditionId,
+    internal val id: EditionId,
     private val filter: LibraryFilter,
     private val revealed: Boolean,
-    private val hidden: Boolean,
+    internal val hidden: Boolean,
 ) {
-    internal fun publicId(rows: LibraryState, visibility: RestoreVisibility): EditionId? =
-        if (hidden) null else resolve(rows, visibility)?.id
-
     internal fun resolve(
         rows: LibraryState,
         visibility: RestoreVisibility,

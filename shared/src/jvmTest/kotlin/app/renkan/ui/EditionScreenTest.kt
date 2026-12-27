@@ -16,6 +16,7 @@ import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotSelected
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
@@ -39,7 +40,6 @@ import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.EditionId
 import kotlin.test.Test
 import kotlin.test.assertEquals
-import kotlin.test.assertFalse
 import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -72,7 +72,23 @@ class EditionScreenTest {
     fun recreationWhileReadingReturnsToTheSamePublicEditionAndFilter() = recreate(Recreation.Same)
 
     @Test
-    fun recreationSavesNeitherHiddenSelectionNorReveal() = recreate(Recreation.Private)
+    fun recreationInTheSameWindowKeepsHiddenDetailFilterAndReveal() =
+        recreate(Recreation.Same, category)
+
+    @Test
+    fun recreationChecksHiddenMembershipEvenWhenOpenedThroughAnOpenCategory() {
+        val open = LibraryCategory(CategoryId("open"), "Open", hidden = false)
+        recreate(Recreation.Same, open)
+        recreate(Recreation.MadeHidden, open)
+        recreate(Recreation.LostMembership, open)
+    }
+
+    @Test
+    fun recreationDropsHiddenDetailAndRevealAfterCategoryChanges() {
+        recreate(Recreation.MadePublic, category)
+        recreate(Recreation.Deleted, category)
+        recreate(Recreation.Stale, category)
+    }
 
     @Test
     fun recreationRejectsNewlyHiddenRemovedMissingAndStaleEditions() {
@@ -81,19 +97,26 @@ class EditionScreenTest {
 
     @Test
     fun recreationRequiresTheSameLibraryWindowAndLifetime() {
-        for (change in listOf(Recreation.Library, Recreation.Window, Recreation.Lifetime)) recreate(change)
+        for (change in listOf(Recreation.Library, Recreation.Window, Recreation.Lifetime)) {
+            recreate(change)
+            recreate(change, category)
+        }
     }
 
-    private enum class Recreation { Same, Private, Hidden, Removed, Missing, Stale, Library, Window, Lifetime }
+    private enum class Recreation {
+        Same, Hidden, Removed, Missing, Stale, Library, Window, Lifetime, MadePublic, Deleted, MadeHidden, LostMembership,
+    }
 
-    private fun recreate(change: Recreation) {
-        val hidden = change == Recreation.Private
+    private fun recreate(change: Recreation, filter: LibraryCategory? = null) {
+        val other = LibraryCategory(CategoryId("other"), "Other hidden", hidden = true)
+        val categories = listOfNotNull(category, other, filter?.takeUnless { it == category })
         val chosen = second.copy(
             id = EditionId("selected-edition"),
             favorite = true,
-            categories = if (hidden) setOf(category.id) else emptySet(),
+            editionName = if (filter != null) "Private edition" else null,
+            categories = if (filter != null) setOf(category.id, other.id, filter.id) else emptySet(),
         )
-        val before = rows.copy(categories = listOf(category), editions = listOf(first.copy(favorite = true), chosen))
+        val before = rows.copy(categories = categories, editions = listOf(first.copy(favorite = true), chosen))
         val actions = fixtures.FakeLibrary(before)
         fun library() = object : LocalLibrary by actions {
             override val state = LibraryPublications(before)
@@ -113,15 +136,11 @@ class EditionScreenTest {
                     }
                 }
                 onNodeWithText("Show hidden categories").performClick()
-                onNodeWithText(if (hidden) "Private" else "Favorites").performClick()
-                onAllNodesWithText("Standard")[if (hidden) 0 else 1].performClick()
+                onNodeWithText(filter?.name ?: "Favorites").performClick()
+                onAllNodesWithText("Standard")[if (filter == null) 1 else 0].performClick()
                 onNodeWithText("Ch. 42").performClick()
                 onNodeWithContentDescription("Back to library").assertExists()
                 val saved = runOnIdle { kept!!.performSave() }
-                if (hidden) {
-                    assertFalse(chosen.id.value in saved.toString())
-                    assertFalse(category.id.value in saved.toString())
-                }
                 runOnIdle { kept = null }
                 waitForIdle()
                 when (change) {
@@ -132,7 +151,13 @@ class EditionScreenTest {
                     Recreation.Removed -> owner.state.update { it.copy(editions = listOf(first, chosen.copy(removedAt = Instant.fromEpochMilliseconds(1)))) }
                     Recreation.Missing -> owner.state.update { it.copy(editions = listOf(first)) }
                     Recreation.Stale -> owner.state.update { it.copy(categoriesCurrent = false, updatingPrivacy = true) }
-                    Recreation.Same, Recreation.Private -> Unit
+                    Recreation.MadePublic -> owner.state.update { it.copy(categories = listOf(category.copy(hidden = false), other)) }
+                    Recreation.Deleted -> owner.state.update {
+                        it.copy(categories = listOf(other), editions = listOf(first, chosen.copy(categories = setOf(other.id))))
+                    }
+                    Recreation.MadeHidden -> owner.state.update { it.copy(categories = categories.map { c -> c.copy(hidden = true) }) }
+                    Recreation.LostMembership -> owner.state.update { it.copy(editions = listOf(first, chosen.copy(categories = setOf(category.id)))) }
+                    Recreation.Same -> Unit
                 }
                 runOnIdle { kept = SaveableStateRegistry(saved) { true } }
                 onNodeWithContentDescription("Back to library").assertExists()
@@ -142,13 +167,18 @@ class EditionScreenTest {
                 if (change == Recreation.Same) {
                     onNodeWithText("Ch. 42").assertIsDisplayed()
                     onNodeWithText("Back to editions").performClick()
-                    onNodeWithText("Favorites").assertIsSelected()
+                    onNodeWithText(filter?.name ?: "Favorites").assertIsSelected()
+                    onNodeWithText("Show hidden categories").assertIsSelected()
+                    onNodeWithText(other.name).assertExists()
                 } else {
                     onNodeWithText("Back to editions").assertDoesNotExist()
                     onNodeWithText("Ch. 42").assertDoesNotExist()
+                    onNodeWithText("All").assertIsSelected()
+                    onNodeWithText("Show hidden categories").assertIsNotSelected()
+                    onNodeWithText(other.name).assertDoesNotExist()
+                    if (filter != null) onNodeWithText("Private edition").assertDoesNotExist()
+                    if (change != Recreation.MadePublic) onNodeWithText(category.name).assertDoesNotExist()
                 }
-                onNodeWithText("All").assertExists()
-                onNodeWithText("Private").assertDoesNotExist()
             }
         } finally {
             scope.cancel()

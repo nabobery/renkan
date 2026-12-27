@@ -332,7 +332,7 @@ fun LibraryScreen(
 }
 
 /** An open category becoming hidden needs a new choice, even when hidden chips are already shown. */
-private fun LibraryState.shownFilter(filter: LibraryFilter, showHidden: Boolean): LibraryFilter {
+internal fun LibraryState.shownFilter(filter: LibraryFilter, showHidden: Boolean): LibraryFilter {
     if (filter !is LibraryFilter.Category) return filter
     val category = categories.firstOrNull { it.id == filter.id } ?: return LibraryFilter.All
     return when {

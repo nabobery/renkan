@@ -14,7 +14,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
-import androidx.compose.runtime.saveable.listSaver
+import androidx.compose.runtime.saveable.mapSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
@@ -29,6 +29,7 @@ import app.renkan.catalog.SourceRepositories
 import app.renkan.library.LibraryFilter
 import app.renkan.library.LibraryPublication
 import app.renkan.library.LibraryPublications
+import app.renkan.library.LibraryState
 import app.renkan.library.Agreement
 import app.renkan.library.LocalLibrary
 import app.renkan.library.NotificationStatus
@@ -50,35 +51,52 @@ internal class RestoreVisibility {
     val filter = mutableStateOf<LibraryFilter>(LibraryFilter.All)
     val reveal = mutableStateOf(false)
     val selection = mutableStateOf<EditionSelection?>(null)
+
+    fun validFor(rows: LibraryState): Boolean {
+        if (rows.staleListing || rows.shownFilter(filter.value, reveal.value) != filter.value) return false
+        val selected = selection.value ?: return true
+        return selected.resolve(rows, this) != null
+    }
 }
 
-private fun visibilitySaver(library: LibraryPublications, window: BackupWindows.Window) = listSaver<RestoreVisibility, String>(
-    save = { visibility ->
+private fun visibilitySaver(library: LibraryPublications, window: BackupWindows.Window) = mapSaver(
+    save = { visibility: RestoreVisibility ->
+        if (!visibility.validFor(library.value)) return@mapSaver emptyMap()
         val filter = when (val chosen = visibility.filter.value) {
             LibraryFilter.All -> "all"
             LibraryFilter.Favorites -> "favorites"
-            is LibraryFilter.Category -> {
-                if (chosen.chosenHidden) return@listSaver emptyList()
-                "category:${chosen.id.value}"
+            is LibraryFilter.Category -> if (chosen.chosenHidden) "hidden:${chosen.id.value}" else "category:${chosen.id.value}"
+        }
+        buildMap {
+            put("library", library.instanceId)
+            put("window", window.instanceId)
+            put("filter", filter)
+            put("reveal", visibility.reveal.value)
+            visibility.selection.value?.let {
+                put("edition", it.id.value)
+                put("hidden", it.hidden)
             }
         }
-        val id = visibility.selection.value?.publicId(library.value, visibility)
-        listOfNotNull(library.instanceId, window.instanceId, filter, id?.value)
     },
     restore = { saved ->
-        if (saved.size !in 3..4 || saved[0] != library.instanceId || saved[1] != window.instanceId) return@listSaver null
-        val filter = when (val name = saved[2]) {
-            "all" -> LibraryFilter.All
-            "favorites" -> LibraryFilter.Favorites
-            else -> LibraryFilter.Category(CategoryId(name.removePrefix("category:")))
+        if (saved["library"] != library.instanceId || saved["window"] != window.instanceId) return@mapSaver null
+        val name = saved["filter"] as? String ?: return@mapSaver null
+        val filter = when {
+            name == "all" -> LibraryFilter.All
+            name == "favorites" -> LibraryFilter.Favorites
+            name.startsWith("hidden:") -> LibraryFilter.Category(CategoryId(name.removePrefix("hidden:")), chosenHidden = true)
+            name.startsWith("category:") -> LibraryFilter.Category(CategoryId(name.removePrefix("category:")))
+            else -> return@mapSaver null
         }
-        RestoreVisibility().apply {
-            this.filter.value = filter
-            saved.getOrNull(3)?.let { id ->
-                val selected = EditionSelection(EditionId(id), filter, revealed = false, hidden = false)
-                if (selected.resolve(library.value, this) != null) selection.value = selected
-            }
+        val reveal = saved["reveal"] as? Boolean ?: return@mapSaver null
+        val visibility = RestoreVisibility()
+        visibility.filter.value = filter
+        visibility.reveal.value = reveal
+        (saved["edition"] as? String)?.let { id ->
+            val hidden = saved["hidden"] as? Boolean ?: return@mapSaver null
+            visibility.selection.value = EditionSelection(EditionId(id), filter, reveal, hidden)
         }
+        visibility.takeIf { it.validFor(library.value) }
     },
 )
 
