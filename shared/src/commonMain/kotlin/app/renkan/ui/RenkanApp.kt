@@ -223,7 +223,7 @@ fun RenkanApp(
         if (library != null && reader != null) {
             val state = library.state.collectAsState().value
             selection?.let { selected ->
-                if (selected.resolve(state, display?.visibility) == null) SideEffect { selection = null }
+                if (selected.resolve(state, display?.visibility) == null && !state.updatingPrivacy) SideEffect { selection = null }
             }
             // A chapter opened in place of another starts afresh: its view size, input and keyboard focus belong to it.
             key(reader) {

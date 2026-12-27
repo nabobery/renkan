@@ -944,7 +944,7 @@ class LibraryScreenTest {
     }
 
     @Test
-    fun aStaleListingDismissesTheEditionCategoryDialog() {
+    fun aTransientPrivacyEditHidesAndRestoresAnEligibleCategoryDialog() {
         val edition = collector.copy(categories = emptySet(), importedFrom = ImportedOrigin("9", "Site"))
         val current = LibraryState(loaded = true, categoriesCurrent = true, editions = listOf(edition), categories = listOf(reading))
         val library = FakeLibrary(current)
@@ -954,10 +954,11 @@ class LibraryScreenTest {
             onNodeWithContentDescription("More actions for Collector").performClick()
             onNodeWithText("Categories…").performClick()
             onNodeWithText("Categories for Collector").assertIsDisplayed()
-            library.state.value = current.copy(categoriesCurrent = false, editions = emptyList(), listingVersion = 1)
+            library.state.value = current.copy(categoriesCurrent = false, updatingPrivacy = true, editions = emptyList(), listingVersion = 1)
             onAllNodesWithText("Categories for Collector").assertCountEquals(0)
+            onNodeWithText("Your library is empty").assertDoesNotExist()
             library.state.value = current.copy(editions = listOf(edition.copy(categories = setOf(reading.id))), listingVersion = 2)
-            onNodeWithText("Categories for Collector").assertDoesNotExist()
+            onNodeWithText("Categories for Collector").assertIsDisplayed()
         }
     }
 

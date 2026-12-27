@@ -192,7 +192,8 @@ fun LibraryScreen(
     val select = onSelection ?: { next: EditionSelection? -> local = next }
     val selected = if (onSelection == null) local else selection
     val detail = selected?.takeUnless { historyOnly }?.resolve(state, visibility, shownFilter, showHidden)
-    if (selected != null && detail == null) SideEffect { select(null) }
+    val suspended = selected != null && state.updatingPrivacy && !historyOnly
+    if (selected != null && detail == null && !suspended) SideEffect { select(null) }
     val chapters = remember(detail != null, selected, downloads, state.listingVersion, shownFilter, showHidden, state.writable, stale) {
         downloads?.takeIf { detail != null && it.canRequest && state.writable && !stale }?.let(::ChapterDownloads)
     }
@@ -284,7 +285,7 @@ fun LibraryScreen(
         when {
             !state.loaded -> Box(contentModifier)
             library == null -> EmptyLibrary(contentModifier) { onCheckBackup?.let { CheckBackupButton(it) } }
-            !historyOnly && state.editions.isEmpty() && state.history.isEmpty() -> EmptyLibrary(contentModifier) {
+            !historyOnly && !suspended && state.editions.isEmpty() && state.history.isEmpty() -> EmptyLibrary(contentModifier) {
                 AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, rescan = state.hasLocalFiles)
                 OutsideButton(state, library) { dialog = LibraryDialog.Outside }
                 if (visibility != null && state.categories.any { it.hidden }) {
@@ -320,6 +321,7 @@ fun LibraryScreen(
         }
     }
     if (library != null) dialog?.let { open ->
+        if (open is LibraryDialog.EditionCategories && suspended) return@let
         val withdrawn = open is LibraryDialog.EditionCategories && open.editionId != detail?.id
         if (withdrawn || failedListing && open != LibraryDialog.Outside) {
             SideEffect { dialog = null }
@@ -548,7 +550,10 @@ private fun Panes(
     modifier: Modifier = Modifier,
 ) {
     val list = rememberLazyListState()
-    val agreement = if (detail != null) remember(library, selection, state.listingVersion, filter, showHidden) { Agreement() } else null
+    if (state.updatingPrivacy && selection != null) return
+    val visit = remember(library, selection, state.listingVersion, filter, showHidden) { Agreement() }
+    DisposableEffect(visit) { onDispose { visit.end() } }
+    val agreement = if (detail != null) remember(library, selection, state.listingVersion, filter, showHidden, visit) { Agreement() } else null
     if (agreement != null) DisposableEffect(agreement) { onDispose { agreement.end() } }
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val wide = maxWidth >= TwoPaneWidth
@@ -556,7 +561,7 @@ private fun Panes(
             if (wide || detail == null) {
                 Editions(
                     state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onCheckBackup,
-                    list, select, Modifier.weight(1f).fillMaxHeight(),
+                    list, visit, select, Modifier.weight(1f).fillMaxHeight(),
                 )
             }
             if (wide) VerticalDivider()
@@ -585,6 +590,7 @@ private fun Editions(
     onDialog: (LibraryDialog) -> Unit,
     onCheckBackup: (() -> Unit)?,
     list: LazyListState,
+    visit: Agreement,
     select: (EditionSelection?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
@@ -597,8 +603,6 @@ private fun Editions(
         return
     }
     val shown = state.editionsFor(filter).filter { it.removedAt == null }
-    val visit = remember(library, state.listingVersion, filter, showHidden) { Agreement() }
-    DisposableEffect(visit) { onDispose { visit.end() } }
     LazyColumn(
         state = list,
         modifier = modifier,

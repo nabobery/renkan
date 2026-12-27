@@ -600,4 +600,28 @@ class LinkedFilesScreenTest {
             assertEquals(1, withLibrary(path) { db -> db.read { it.manifestRevisions(chapter.id) } }.size)
         }
     }
+
+    @Test
+    fun replacingRestoreLifetimeInReaderWithdrawsTheEditionOnReturn() = libraryTest { path ->
+        seed(path)
+        withController(path, archive(path, "Linked")) { library ->
+            val listed = library.listed()
+            library.linkFile(listed.editions.single().chapters.first(), null, listed.listingVersion, Agreement())
+            withTimeout(10_000) { library.state.first { it.notice == "Linked 1 chapter." } }
+            library.bindRestores()
+            runComposeUiTest {
+                setContent { RenkanApp(library = library) }
+                onNodeWithText("Member title").performClick()
+                onNodeWithText("Name of /m1").performClick()
+                waitUntil(timeoutMillis = 10_000) { library.reader.value != null }
+                onNodeWithContentDescription("Back to library").assertIsDisplayed()
+                library.bindRestores()
+                waitForIdle()
+                onNodeWithContentDescription("Back to library").performClick()
+                waitUntil(timeoutMillis = 10_000) { library.reader.value == null }
+                onNodeWithText("Member title").assertIsDisplayed()
+                onNodeWithText("Back to editions").assertDoesNotExist()
+            }
+        }
+    }
 }
