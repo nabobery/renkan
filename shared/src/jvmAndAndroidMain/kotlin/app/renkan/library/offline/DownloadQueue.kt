@@ -98,7 +98,7 @@ class DownloadQueue(
     private val network: CurrentNetwork,
     private val tries: RequestTries = RequestTries(),
     private val now: () -> Instant = Clock.System::now,
-    private val onRunnableAgain: (suspend (unmeteredOnly: Boolean) -> Unit)? = null,
+    private val onRunnableAgain: (suspend () -> Unit)? = null,
     private val wait: suspend (Duration) -> Unit = { delay(it) },
 ) {
     internal data class Idle(
@@ -530,11 +530,7 @@ class DownloadQueue(
     private suspend fun signalRunnableWork() {
         val schedule = onRunnableAgain ?: return
         try {
-            val unmeteredOnly = library.read { reader ->
-                if (reader.downloads.requests().none { it.status is DownloadStatus.Queued }) return@read null
-                reader.settings[DeviceSetting.UnmeteredOnly]
-            }
-            if (unmeteredOnly != null) schedule(unmeteredOnly)
+            schedule()
         } catch (failure: Exception) {
             if (failure is CancellationException) throw failure
             // The foreground queue can continue even if scheduling failed.

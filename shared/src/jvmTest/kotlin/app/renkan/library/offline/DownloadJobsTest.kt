@@ -28,6 +28,25 @@ import kotlinx.coroutines.withTimeout
 
 class DownloadJobsTest {
     @Test
+    fun aJobThatAllowsMobileDataHandsOffToUnmeteredWorkInsteadOfRetrying() = queueTest {
+        network.value = NetworkKind.Metered
+        enqueue(chapters(source()).first())
+        val execution = DownloadExecution()
+        var replacements = 0
+        val jobs = DownloadJobs(execution, { queue }, { db }, {}, onUnmeteredRequired = { replacements++ })
+        start()
+        execution.acquire(1, unmeteredOnly = false)
+        assertFalse(jobs.run(1, unmeteredOnly = false) {})
+        execution.release(1)
+        assertEquals(1, replacements)
+        execution.acquire(2, unmeteredOnly = true)
+        assertTrue(jobs.run(2, unmeteredOnly = true) {})
+        execution.release(2)
+        assertEquals(1, replacements)
+        assertTrue(requested.isEmpty())
+    }
+
+    @Test
     fun stoppingTheLastJobWaitsForTheActiveDownloadToCloseBeforeReleasingItsSource() = stoppingDownload { execution, active, close ->
         val released = scope.async(start = CoroutineStart.UNDISPATCHED) {
             execution.releaseAfterStop(active) { assertNull(active.state.value.running) }
@@ -102,7 +121,7 @@ class DownloadJobsTest {
         queue.beforePick = { check(observing.await(5, TimeUnit.SECONDS)) }
         start()
         var empty = 0
-        val retry = jobs.run(1) { notice ->
+        val retry = jobs.run(1, unmeteredOnly = true) { notice ->
             if (notice == null) {
                 when (++empty) {
                     1 -> observing.countDown()
@@ -176,7 +195,7 @@ class DownloadJobsTest {
         val notices = JobNotices<Int>()
         var shown = notices.start(1, 1)
         start()
-        val answer = jobs.run(1) { notice -> notices.update(notice)?.let { shown = it } }
+        val answer = jobs.run(1, unmeteredOnly = true) { notice -> notices.update(notice)?.let { shown = it } }
         execution.release(1)
         assertEquals(retry, answer)
         assertEquals(kept, if (notices.end(1)) null else shown.content.text)

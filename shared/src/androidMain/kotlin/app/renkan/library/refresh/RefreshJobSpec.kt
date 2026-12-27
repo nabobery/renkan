@@ -49,6 +49,14 @@ enum class RefreshJobSync {
     Failed,
 }
 
+/** Settings keeps the saved choice and shows a warning if its listener throws. */
+fun refreshScheduleListener(sync: suspend () -> RefreshJobSync): suspend () -> Unit = {
+    when (sync()) {
+        RefreshJobSync.Scheduled, RefreshJobSync.Unchanged, RefreshJobSync.Cancelled -> Unit
+        RefreshJobSync.Rejected, RefreshJobSync.Failed -> error("Could not update the refresh schedule")
+    }
+}
+
 /**
  * Keeps the job as [wanted] says, given the [pending] one: cancels it when [wanted] is null, leaves it when it
  * matches, and otherwise schedules [wanted], which [schedule] says the system accepted.
