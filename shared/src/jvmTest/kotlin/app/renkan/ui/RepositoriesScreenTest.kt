@@ -645,63 +645,88 @@ class RepositoriesScreenTest {
         }
     }
 
+    private val active = PackageApproval(one.id, "app.Nihongo", Sha256("ab".repeat(32)), 1, Sha256("cd".repeat(32)))
+    private val installed = ExtensionStatus(active.packageName, active = active)
+
     @Test
-    fun disablingTheOpenRepositoryHidesInstallAndCheckImmediately() = withCatalogActions { repositories, extensions ->
+    fun turningOffARepositoryKeepsTheInstalledCardBeforeExtensionStatusUpdates() {
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)
+        val extensions = FakeExtensions(ExtensionsState(loaded = true, extensions = listOf(installed)))
+        ui(repositories, extensions) {
+            openRepositories()
+            assertShown("Installed: version code 1")
+            assertShown("Remove extension")
+            click("Turn off")
+            assertEquals(listOf("enable r1 false"), repositories.calls)
+            repositories.state.update { it.copy(repositories = listOf(one.copy(enabled = false))) }
+            assertShown("Turn on")
+            assertShown("Installed: version code 1")
+            assertShown("Remove extension")
+
+            val off = installed.copy(standing = Standing.TurnedOff)
+            extensions.state.value = ExtensionsState(loaded = true, extensions = listOf(off))
+            assertShown("Its repository is turned off")
+            assertShown("Remove extension")
+            assertAbsent("Check now")
+        }
+    }
+
+    @Test
+    fun removingARepositoryKeepsTheExtensionRemovalDialogOpen() {
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)
+        val extensions = FakeExtensions(ExtensionsState(loaded = true, extensions = listOf(installed)))
+        ui(repositories, extensions) {
+            openRepositories()
+            click("Remove extension")
+            onNodeWithText("Remove this extension?").assertIsDisplayed()
+            repositories.remove(one.id)
+            onNodeWithText("Remove this extension?").assertIsDisplayed()
+            onNodeWithText("Cancel").performClick()
+            val revoked = installed.copy(active = active.copy(repositoryId = null), standing = Standing.Revoked)
+            extensions.state.value = ExtensionsState(loaded = true, extensions = listOf(revoked))
+            assertShown("Its repository was removed")
+            assertShown("Remove extension")
+            assertAbsent("Check now")
+        }
+    }
+
+    @Test
+    fun disablingTheOpenRepositoryHidesInstallAndCheckImmediately() = withCatalogActions { repositories ->
         repositories.state.update { it.copy(repositories = listOf(one.copy(enabled = false))) }
         assertShown("Turn on")
         assertAbsent("Install")
         assertAbsent("Check now")
         assertAbsent("Approve and try")
-        onNodeWithContentDescription("Back to repositories").performClick()
-        assertShown("app.Nihongo")
-        assertAbsent("Check now")
-        assertShown("app.Pending")
-        assertAbsent("Approve and try")
-        val off = extensions.state.value.extensions.first().copy(standing = Standing.TurnedOff)
-        extensions.state.value = ExtensionsState(loaded = true, extensions = listOf(off))
-        assertShown("Its repository is turned off")
-        assertShown("Remove extension")
-        assertAbsent("Check now")
     }
 
     @Test
-    fun removingTheOpenRepositoryHidesInstallAndCheckImmediately() = withCatalogActions { repositories, extensions ->
+    fun removingTheOpenRepositoryHidesInstallAndCheckImmediately() = withCatalogActions { repositories ->
         repositories.remove(one.id)
-        onNodeWithContentDescription("Back to library").assertIsDisplayed()
-        assertShown("You haven't added a repository.")
-        assertShown("app.Nihongo")
-        onNodeWithText("Install").assertDoesNotExist()
+        assertAbsent("Install")
         assertAbsent("Check now")
-        assertShown("app.Pending")
         assertAbsent("Approve and try")
-        val installed = extensions.state.value.extensions.first()
-        val revoked = installed.copy(active = installed.active!!.copy(repositoryId = null), standing = Standing.Revoked)
-        extensions.state.value = ExtensionsState(loaded = true, extensions = listOf(revoked))
-        assertShown("Its repository was removed")
-        assertShown("Remove extension")
-        assertAbsent("Check now")
     }
 
-    private fun withCatalogActions(body: ComposeUiTest.(FakeRepositories, FakeExtensions) -> Unit) {
+    private fun withCatalogActions(body: ComposeUiTest.(FakeRepositories) -> Unit) = runComposeUiTest {
         val pending = extension("Pending", source(6, "pending", "ja"))
         val list = catalog.copy(packages = catalog.packages + pending)
         val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), list)
-        val active = PackageApproval(one.id, "app.Nihongo", Sha256("ab".repeat(32)), 1, Sha256("cd".repeat(32)))
-        val status = ExtensionStatus(active.packageName, active = active)
         val question = ExtensionQuestion.Approve(
             one.id, published.name, pending, active.copy(packageName = pending.packageName), listOf(ApprovalReason.NotYetApproved),
         )
         val asked = ExtensionStatus(pending.packageName, question = question)
-        val extensions = FakeExtensions(ExtensionsState(loaded = true, extensions = listOf(status, asked)))
-        ui(repositories, extensions) {
-            openRepositories()
-            click("Show extensions")
-            scrollTo("Install")
-            onNodeWithText("Install").performScrollTo().assertIsDisplayed()
-            assertShown("Check now")
-            assertShown("Approve and try")
-            body(repositories, extensions)
+        val extensions = FakeExtensions(ExtensionsState(loaded = true, extensions = listOf(installed, asked)))
+        repositories.open(one.id)
+        setContent {
+            RenkanTheme(darkTheme = false) {
+                RepositoryCatalogScreen(one.id, repositories, onBack = {}, extensions = extensions)
+            }
         }
+        scrollTo("Install")
+        onNodeWithText("Install").performScrollTo().assertIsDisplayed()
+        assertShown("Check now")
+        assertShown("Approve and try")
+        body(repositories)
     }
 
     @Test

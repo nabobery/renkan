@@ -64,7 +64,6 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.renkan.activation.Extensions
 import app.renkan.activation.ExtensionsState
-import app.renkan.activation.Standing
 import app.renkan.catalog.ContentChoices
 import app.renkan.catalog.OriginUse
 import app.renkan.catalog.RepositoryQuestion
@@ -130,9 +129,7 @@ internal fun RepositoriesScreen(
             val (enabled, disabled) = state.repositories.partition { it.enabled }
             repositorySection("Enabled repositories", enabled, repositories, onOpen)
             repositorySection("Disabled repositories", disabled, repositories, onOpen)
-            if (extensions != null && installed != null) {
-                yourExtensions(installed, extensions, state.choices, enabled.mapTo(mutableSetOf()) { it.id })
-            }
+            if (extensions != null && installed != null) yourExtensions(installed, extensions, state.choices)
         }
     }
     if (adding && state.loaded && state.available) {
@@ -160,18 +157,12 @@ private fun LazyListScope.repositorySection(
 }
 
 /** Every extension the person installed or is installing, also those no repository lists any more. */
-private fun LazyListScope.yourExtensions(state: ExtensionsState, extensions: Extensions, choices: ContentChoices, enabled: Set<RepositoryId>) {
+private fun LazyListScope.yourExtensions(state: ExtensionsState, extensions: Extensions, choices: ContentChoices) {
     state.unreadyExplanation()?.let { item(key = "extension-status") { Explanation(it) } }
     if (state.extensions.isEmpty()) return
     item(key = "installed") { SourceHeading("Your extensions") }
     items(state.extensions, key = { "extension:${it.packageName}" }) { status ->
-        val staleCheck = status.active != null && status.standing == Standing.Usable && status.active.repositoryId !in enabled
-        val staleQuestion = status.question != null && status.question.repositoryId !in enabled
-        if (staleCheck || staleQuestion) {
-            Text(status.packageName, Modifier.repositoryContent().semantics { heading() }, style = MaterialTheme.typography.titleMedium)
-        } else {
-            ExtensionCard(status, extensions, choices, Modifier.repositoryContent())
-        }
+        ExtensionCard(status, extensions, choices, Modifier.repositoryContent())
     }
 }
 
