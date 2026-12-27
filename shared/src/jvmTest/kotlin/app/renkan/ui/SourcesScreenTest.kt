@@ -94,6 +94,7 @@ import app.renkan.source.Sources
 import app.renkan.source.SourcesState
 import app.renkan.source.TitleDetails
 import app.renkan.source.TitleStatus
+import app.renkan.source.WebsiteAccess
 import app.renkan.source.explanation
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -540,20 +541,57 @@ class SourcesScreenTest {
         }
     }
 
-    @Test
-    fun aTitleNoticeAndAListingFailureShareOneLiveRegion() = test(
-        SourcesState(
-            loaded = true, sources = listOf(ready), notice = "The library changed.",
-            browsing = Browsing(ready.id, opened = OpenedTitle(seed, problem = SourceProblem.TimedOut)),
-        ),
-    ) { sources ->
-        onNodeWithText("The library changed.").assertIsDisplayed()
-        onNodeWithText(SourceProblem.TimedOut.explanation()).assertIsDisplayed()
+    private val readFailure = SourceProblem.NotFound.explanation()
+
+    private fun afterFailedRead(source: ConfiguredSource = ready, check: ComposeUiTest.(FakeSources) -> Unit) {
+        val first = OpenedTitle(ListedTitle("/first", "First"), listOf(RemoteChapterListing("/one", "One")))
+        val browsing = Browsing(source.id, titles = listOf(seed), opened = first, connection = source.connection)
+        test(SourcesState(loaded = true, sources = listOf(source), browsing = browsing)) { sources ->
+            onNodeWithText("One").performClick()
+            sources.state.update { it.copy(notice = readFailure) }
+            onNodeWithContentDescription("Back to the list").performClick()
+            onNodeWithText("Seed").performClick()
+            onNode(polite and hasText(readFailure)).assertIsDisplayed()
+            check(sources)
+        }
+    }
+
+    private fun ComposeUiTest.assertAnnouncedWithReadFailure(message: String) {
         onAllNodes(polite).assertCountEquals(1)
+        onNode(polite and hasText(readFailure) and hasText(message)).assertIsDisplayed()
         onNodeWithText("Dismiss").performClick()
-        onNode(polite and hasText(SourceProblem.TimedOut.explanation())).assertIsDisplayed()
+        onAllNodes(polite).assertCountEquals(1)
+        onNode(polite and hasText(message)).assertIsDisplayed()
+        onNodeWithText(readFailure).assertDoesNotExist()
+    }
+
+    @Test
+    fun aTitleNoticeAndAListingFailureShareOneLiveRegion() = afterFailedRead { sources ->
+        sources.state.update { it.copy(browsing = it.browsing!!.copy(opened = OpenedTitle(seed, problem = SourceProblem.TimedOut))) }
+        assertAnnouncedWithReadFailure(SourceProblem.TimedOut.explanation())
         onNodeWithText("Try again").performClick()
-        assertEquals(listOf("retry"), sources.calls)
+        assertEquals(listOf("read /one", "open null", "open /seed", "retry"), sources.calls)
+    }
+
+    @Test
+    fun aTitleNoticeAndAnUnavailableSourceShareOneLiveRegion() = afterFailedRead { sources ->
+        sources.state.update { it.copy(sources = listOf(ready.copy(connection = ready.connection + 1))) }
+        assertAnnouncedWithReadFailure(SourceProblem.Unavailable.explanation())
+    }
+
+    @Test
+    fun aTitleNoticeAndRefusedSitesShareOneLiveRegion() {
+        val website = WebsiteAccess(listOf(SiteOrigin.of("https://comics.example")!!))
+        val source = ready.copy(server = "", website = website)
+        afterFailedRead(source) { sources ->
+            val chapters = (1..50).map { RemoteChapterListing("/$it", "Chapter $it") }
+            sources.state.update { it.copy(browsing = it.browsing!!.copy(opened = OpenedTitle(seed, chapters))) }
+            onNode(hasScrollToNodeAction()).performScrollToNode(hasText("Chapter 50"))
+            val refused = website.copy(asked = listOf(SiteOrigin.of("https://images.example")!!))
+            sources.state.update { it.copy(sources = listOf(source.copy(website = refused))) }
+            assertAnnouncedWithReadFailure("It asked for 1 site you haven't allowed.")
+            onNodeWithText("Sites…").assertIsDisplayed()
+        }
     }
 
     @Test

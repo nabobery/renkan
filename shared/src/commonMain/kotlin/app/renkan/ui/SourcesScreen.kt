@@ -629,6 +629,35 @@ private val TitleStatus.label: String
         TitleStatus.OnHiatus -> "On hiatus"
     }
 
+@Composable
+private fun TitleMessages(notice: String?, problem: SourceProblem?, refused: String?, source: ConfiguredSource?, sources: Sources) {
+    Column(
+        Modifier.repositoryContent().background(MaterialTheme.colorScheme.surface)
+            .heightIn(max = 192.dp).verticalScroll(rememberScrollState())
+            .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+    ) {
+        if (notice != null) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(notice, Modifier.weight(1f))
+                TextButton(onClick = sources::dismissNotice, modifier = Modifier.heightIn(min = 48.dp)) { Text("Dismiss") }
+            }
+        }
+        if (source == null) {
+            Explanation(SourceProblem.Unavailable.explanation())
+            return@Column
+        }
+        if (problem != null) {
+            Text(problem.explanation(), color = MaterialTheme.colorScheme.error)
+            if (problem == SourceProblem.SignInNeeded) WebsiteSignInButton(source, sources)
+            TextButton(onClick = sources::retry, modifier = Modifier.heightIn(min = 48.dp)) { Text("Try again") }
+        }
+        if (refused != null) {
+            Text(refused, style = MaterialTheme.typography.bodyMedium)
+            SitesButton(source, sources)
+        }
+    }
+}
+
 /** The chapters of [opened], which can be read at once or added to the library. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -648,15 +677,17 @@ internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources
         asking = true
         linking = choice != null
     }
-    SourceList(name, if (state.browsing?.titleOnly == true) "Back to the search" else "Back to the list", onBack, state, sources, modifier) {
-        if (source == null) {
-            item(key = "unavailable") {
-                Explanation(SourceProblem.Unavailable.explanation(), Modifier.semantics {
-                    if (state.notice == null) liveRegion = LiveRegionMode.Polite
-                })
+    val problem = opened.problem.takeUnless { opened.loading }
+    val refused = source?.website?.let(::refusedSites)
+    // The pinned title messages announce the notice together with any current failure.
+    val listState = state.copy(notice = null)
+    SourceList(name, if (browsing?.titleOnly == true) "Back to the search" else "Back to the list", onBack, listState, sources, modifier) {
+        if (state.notice != null || source == null || problem != null || refused != null) {
+            stickyHeader(key = "messages") {
+                TitleMessages(state.notice, problem, refused, source, sources)
             }
-            return@SourceList
         }
+        if (source == null) return@SourceList
         val chapters = opened.chapters
         val details = opened.details
         item(key = "details") { Details(name, opened, source, browsing?.connection, sources) }
@@ -701,22 +732,7 @@ internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources
                 }
             }
         }
-        item(key = "end") {
-            Column(Modifier.repositoryContent()) {
-                val announcement = Modifier.semantics { if (state.notice == null) liveRegion = LiveRegionMode.Polite }
-                if (opened.loading) {
-                    Asking()
-                } else if (opened.problem != null) {
-                    Text(opened.problem.explanation(), announcement, color = MaterialTheme.colorScheme.error)
-                    if (opened.problem == SourceProblem.SignInNeeded) WebsiteSignInButton(source, sources)
-                    TextButton(onClick = sources::retry, modifier = Modifier.heightIn(min = 48.dp)) { Text("Try again") }
-                }
-                source.website?.let(::refusedSites)?.let {
-                    Text(it, if (opened.problem == null) announcement else Modifier, style = MaterialTheme.typography.bodyMedium)
-                    SitesButton(source, sources)
-                }
-            }
-        }
+        if (opened.loading) item(key = "loading") { Column(Modifier.repositoryContent()) { Asking() } }
     }
     if (source == null || !ready) return
     if (selectedMatch != null && (choice != null || opened.linkRefusal != null || state.link == null && opened.matches.isEmpty())) {
