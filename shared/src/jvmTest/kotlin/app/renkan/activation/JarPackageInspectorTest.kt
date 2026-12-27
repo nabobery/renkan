@@ -19,10 +19,12 @@ import java.nio.file.Path
 import java.security.KeyStore.PrivateKeyEntry
 import java.util.jar.JarFile
 import java.util.jar.JarInputStream
+import java.util.zip.ZipException
 import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
@@ -136,6 +138,17 @@ class JarPackageInspectorTest {
     }
 
     @Test
+    fun secondSignaturePairIsRefusedEvenWithCompleteSections() = runBlocking {
+        val other = signed(SignedJarFixtures.key(directory))
+        val pair = mapOf(
+            "META-INF/OTHER.SF" to other.getValue(SF),
+            "META-INF/OTHER.RSA" to other.getValue("META-INF/CERT.RSA"),
+        )
+        assertRefused(JarRefusal.MultipleSigners, zip(signed(key, payload() + pair)))
+        assertRefused(JarRefusal.MultipleSigners, zip(signed(key, pair + payload())))
+    }
+
+    @Test
     fun secondXmlResourceRequiresItsOwnSignatureSection() = runBlocking {
         val name = "res/xml/settings.xml"
         val entries = payload() + (name to "<settings/>".encodeToByteArray())
@@ -149,6 +162,23 @@ class JarPackageInspectorTest {
             }
         }
         assertRefused(JarRefusal.MissingSignatureSection, unsigned)
+    }
+
+    @Test
+    fun signedEntryNamesMustBeInNfc() = runBlocking {
+        val name = "assets/cafe\u0301.txt"
+        assertRefused(JarRefusal.InvalidName, zip(signed(key, payload() + (name to byteArrayOf(0)))))
+    }
+
+    @Test
+    fun signedNamesCannotContainControlCharacters() = runBlocking {
+        val name = "assets/a\u0001b.txt"
+        assertRefused(JarRefusal.InvalidName, zip(signed(key, payload() + (name to byteArrayOf(0)))))
+    }
+
+    @Test
+    fun classSuffixIsCaseSensitive() = runBlocking {
+        assertRefused(JarRefusal.ForbiddenType, zip(signed(key, payload() + ("Extra.CLASS" to byteArrayOf(0)))))
     }
 
     @Test
@@ -226,6 +256,31 @@ class JarPackageInspectorTest {
     private fun ByteArray.buffer() = ByteBuffer.wrap(this).order(ByteOrder.LITTLE_ENDIAN)
 
     @Test
+    fun entryShorterThanItsZipDescriptorIsRefused() = runBlocking {
+        val bytes = zip(signed(key))
+        val buffer = bytes.buffer()
+        val central = buffer.getInt(bytes.size - 6)
+        val descriptor = 30 + XML.length + buffer.getInt(central + 20)
+        assertEquals(0x08074b50, buffer.getInt(descriptor))
+        val declared = buffer.getInt(central + 24) + 1
+        buffer.putInt(central + 24, declared)
+        buffer.putInt(descriptor + 12, declared)
+        val entries = JarPreflight.directory(bytes)
+        assertFailsWith<ZipException> { JarPreflight.checkExpansion(bytes, entries) }
+        assertRefused(JarRefusal.Malformed, bytes)
+    }
+
+    @Test
+    fun expandedEntryCannotEndBeforeItsDeclaredSize() = runBlocking {
+        val bytes = zip(signed(key))
+        val entries = JarPreflight.directory(bytes)
+        JarPreflight.checkExpansion(bytes, entries)
+        val overstated = entries + (ENTRY to (entries.getValue(ENTRY) + 1))
+        assertFailsWith<RuntimeException> { JarPreflight.checkExpansion(bytes, overstated) }
+        Unit
+    }
+
+    @Test
     fun inputDeclaredAndActualExpansionAreBoundedAcrossAllEntries() = runBlocking {
         val limit = 32 * 1024 * 1024
         val large = ByteArray(limit + 1)
@@ -251,6 +306,17 @@ class JarPackageInspectorTest {
     }
 
     @Test
+    fun signedPackageRequiresAndroidManifest() = runBlocking {
+        assertRefused(JarRefusal.MissingEntry, zip(signed(key, payload() - XML)))
+    }
+
+    @Test
+    fun manifestRejectsNamespacedElementsEvenWhenAllAttributesArePresent() = runBlocking {
+        val document = xml.replace("<application>", """<application><o:extra xmlns:o="urn:other"/>""")
+        assertRefused(JarRefusal.Metadata, zip(signed(key, payload(document))))
+    }
+
+    @Test
     fun metadataMustBeExplicitUnambiguousAndPointToSignedClasses() = runBlocking {
         for (attribute in listOf("package=\"app.example.one\"", "android:versionCode=\"20\"", "android:versionName=\"1.6.1\"")) {
             assertRefused(JarRefusal.Metadata, zip(signed(key, payload(xml.replace(attribute, "")))), attribute)
@@ -267,7 +333,6 @@ class JarPackageInspectorTest {
             xml.replace("android:versionCode=\"20\"", "android:versionCode=\"-1\""),
             xml.replace("contentWarning\" android:value=\"0", "contentWarning\" android:value=\"1"),
             xml.lines().filterNot { "extension.nsfw" in it }.joinToString("\n").replace("android:value=\"0", "android:value=\"3"),
-            xml.replace("android:versionCode", "xmlns:other=\"urn:other\" other:versionCode"),
             "<!DOCTYPE manifest>" + xml,
         )) assertRefused(JarRefusal.Metadata, zip(signed(key, payload(bad))), bad)
         assertRefused(JarRefusal.EntryClass, zip(signed(key, payload(xml.replace("Generated", "Missing")))))
