@@ -109,21 +109,34 @@ internal fun ExtensionControls(
         }
     }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+        val actionSize = Modifier.heightIn(min = 48.dp)
         if (step != null) {
-            if (step != ExtensionStep.Removing) TextButton(onClick = { extensions.cancel(packageName) }) { Text(if (step == ExtensionStep.Checking) "Stop checking" else "Cancel installation") }
+            if (step != ExtensionStep.Removing) {
+                TextButton(onClick = { extensions.cancel(packageName) }, modifier = actionSize) {
+                    Text(if (step == ExtensionStep.Checking) "Stop checking" else "Cancel installation")
+                }
+            }
             return@FlowRow
         }
         if (offer != null && status?.question == null) {
-            status.installLabel(offer.second)?.let { TextButton(onClick = { extensions.install(offer.first, packageName) }) { Text(it) } }
+            status.installLabel(offer.second)?.let { label ->
+                TextButton(onClick = { extensions.install(offer.first, packageName) }, modifier = actionSize) { Text(label) }
+            }
         }
         (status?.runtime as? RuntimeStatus.Missing)?.offers?.forEach { runtime ->
-            TextButton(onClick = { extensions.install(runtime.repositoryId, RuntimePackage.NAME) }) { Text("Install Runtime from ${runtime.repositoryName.ifBlank { "its repository" }}") }
+            TextButton(onClick = { extensions.install(runtime.repositoryId, RuntimePackage.NAME) }, modifier = actionSize) {
+                Text("Install Runtime from ${runtime.repositoryName.ifBlank { "its repository" }}")
+            }
         }
         if (status?.active != null && status.standing == Standing.Usable && status.question == null) {
-            TextButton(onClick = { extensions.check(packageName) }) { Text("Check now") }
+            TextButton(onClick = { extensions.check(packageName) }, modifier = actionSize) { Text("Check now") }
         }
-        if (status?.problem != null) TextButton(onClick = { extensions.cancel(packageName) }) { Text("Dismiss") }
-        if (status?.active != null) TextButton(onClick = { removing = true }) { Text("Remove extension") }
+        if (status?.problem != null) {
+            TextButton(onClick = { extensions.cancel(packageName) }, modifier = actionSize) { Text("Dismiss") }
+        }
+        if (status?.active != null) {
+            TextButton(onClick = { removing = true }, modifier = actionSize) { Text("Remove extension") }
+        }
     }
     if (removing) {
         AlertDialog(
@@ -240,7 +253,11 @@ private fun ApprovalDetails(question: ExtensionQuestion.Approve, status: Extensi
     }
     Text("Package content: ${question.contentWarning.description()}")
     if (question.contentWarning != listed.contentWarning) Text("Listed content: ${listed.contentWarning.description()}")
-    question.previousWarning?.let { Text("Previous content: ${it.description()}") }
+    if (question.previousWarning != null) {
+        Text("Previous content: ${question.previousWarning.description()}")
+    } else if (status.active != null) {
+        Text("The previous version's content warning is unknown.")
+    }
     val runtime = request.packageName == RuntimePackage.NAME
     if (!runtime) SourceChanges(listed, status)
     HorizontalDivider()
@@ -267,8 +284,16 @@ private fun SourceChanges(listed: CatalogPackage, status: ExtensionStatus) {
     if (rows.size > MAX_NAMED) {
         Text("Showing ${first + 1}–$end of ${rows.size}", style = MaterialTheme.typography.labelMedium)
         FlowRow {
-            TextButton(onClick = { first = maxOf(0, first - MAX_NAMED) }, enabled = first > 0) { Text("Previous sources") }
-            TextButton(onClick = { first = end }, enabled = end < rows.size) { Text("Next sources") }
+            TextButton(
+                onClick = { first = maxOf(0, first - MAX_NAMED) },
+                modifier = Modifier.heightIn(min = 48.dp),
+                enabled = first > 0,
+            ) { Text("Previous sources") }
+            TextButton(
+                onClick = { first = end },
+                modifier = Modifier.heightIn(min = 48.dp),
+                enabled = end < rows.size,
+            ) { Text("Next sources") }
         }
     }
 }

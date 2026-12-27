@@ -2,9 +2,13 @@ package app.renkan.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.material3.LocalMinimumInteractiveComponentSize
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.hasAnyDescendant
 import androidx.compose.ui.test.hasClickAction
@@ -17,6 +21,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import app.renkan.activation.ApprovalReason
 import app.renkan.activation.CandidateProblem
@@ -302,6 +307,50 @@ class ExtensionControlsTest {
         assertShown("older than the installed version code 22")
         assertAbsent("Approve and try")
         assertAbsent("Update")
+    }
+
+    @Test
+    fun anUnreadableVersionHasAnUnknownContentWarningDuringUpdateReview() = catalogOf(listed("Alpha")) {
+        val installed = ExtensionStatus("app.Alpha", active = version(20), standing = Standing.Unreadable)
+        extensions.show(installed)
+        assertShown("couldn't read its file when it started")
+        click("Install again")
+        val question = ExtensionQuestion.Approve(
+            id, "One", listed("Alpha"), version(21), listOf(ApprovalReason.NotYetApproved), 1, ContentWarning.Safe, null,
+        )
+        extensions.show(installed.copy(question = question))
+        assertShown("Package content: Declared safe")
+        val unknown = "The previous version's content warning is unknown."
+        assertShown(unknown)
+        extensions.show(ExtensionStatus("app.Alpha", question = question))
+        assertShown("Review Alpha")
+        assertAbsent(unknown)
+    }
+
+    @Test
+    fun reviewPagingAndRemovalKeepTheirMinimumHeightAtNormalAndLargeTextSizes() {
+        val next = listed("Alpha").copy(sources = (1L..6).map { CatalogSource(SourceId(it), "Name $it", "en", "", emptyList(), null) })
+        val question = ExtensionQuestion.Approve(id, "One", next, version(21), listOf(ApprovalReason.NotYetApproved), 1, ContentWarning.Safe, null)
+        val status = ExtensionStatus(next.packageName, active = version(20), question = question)
+        for (scale in listOf(1f, 2f)) runComposeUiTest {
+            val repositories = Repositories(next)
+            repositories.open(id)
+            extensions.show(status)
+            setContent {
+                CompositionLocalProvider(
+                    LocalDensity provides Density(LocalDensity.current.density, scale),
+                    LocalMinimumInteractiveComponentSize provides 0.dp,
+                ) {
+                    RenkanTheme(darkTheme = false) {
+                        RepositoryCatalogScreen(id, repositories, onBack = {}, modifier = Modifier.size(360.dp, 640.dp), extensions = extensions)
+                    }
+                }
+            }
+            for (label in listOf("Next sources", "Previous sources", "Remove extension")) {
+                onNode(hasScrollToNodeAction()).performScrollToNode(hasText(label))
+                onNodeWithText(label).performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+            }
+        }
     }
 
     @Test
