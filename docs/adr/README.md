@@ -40,5 +40,6 @@ Architecture decision records capture durable technical choices and their conseq
 | [0034](./0034-downloading-in-the-background.md) | Downloading in the background on Android, with jobs holding the application queue and notifications that name no title |
 | [0035](./0035-refreshing-the-library-on-a-schedule.md) | Refreshing the library on a schedule, one resumable run at a time with a result per title, the latest finished run kept, and titles and hidden categories chosen on the device |
 | [0036](./0036-keeping-and-releasing-downloads.md) | Keeping and releasing downloads, previewing a retention rule and counting stored page bytes |
+| [0039](./0039-signed-desktop-extension-packages.md) | Signed desktop extension packages, verified XML metadata and immutable class and resource bytes |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.

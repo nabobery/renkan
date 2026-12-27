@@ -5,6 +5,7 @@ import app.renkan.catalog.CatalogPackage
 import app.renkan.catalog.CatalogRepository
 import app.renkan.catalog.OriginUse
 import app.renkan.catalog.PackageFetch
+import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.PackageSupport
 import app.renkan.catalog.RepositoryFetcher
 import app.renkan.catalog.UnsupportedReason
@@ -22,11 +23,13 @@ import kotlinx.coroutines.withTimeoutOrNull
 /** Reads a package file without running any of its code. */
 fun interface PackageInspector {
     /**
-     * Describes [file], or returns null when it is damaged, has no valid signature over the whole file or it is not an extension.
+     * Describes [file], or returns null unless its extension payload passes the format's signature checks.
      *
      * @throws IOException when [file] cannot be read now.
      */
     suspend fun inspect(file: Path): InspectedPackage?
+
+    suspend fun inspect(file: Path, signingKey: String): InspectedPackage? = inspect(file)
 }
 
 /**
@@ -44,12 +47,13 @@ internal class CandidateLoader(
     /** Loads what [repositoryId] lists as [packageName]. Cancelling stops the download. */
     suspend fun load(repositoryId: RepositoryId, packageName: String): CandidateLoad {
         val offer = database().read { it.offer(repositoryId, packageName) } ?: return CandidateLoad.NotOffered
-        when (val support = offer.listed.support) {
+        when (val support = offer.listed.support(files.format.host)) {
             PackageSupport.Supported -> Unit
-            is PackageSupport.Unsupported -> return CandidateLoad.Unsupported(support.reasons)
+            is PackageSupport.Unsupported -> return if (support.missingFor != null) CandidateLoad.NotOffered else CandidateLoad.Unsupported(support.reasons)
         }
+        val artifact = offer.listed.offer(files.format.host) ?: return CandidateLoad.NotOffered
         val fetched = try {
-            withTimeoutOrNull(deadline) { fetch(offer) } ?: return CandidateLoad.NotDownloaded(RefreshProblem.TimedOut)
+            withTimeoutOrNull(deadline) { fetch(offer, artifact.url) } ?: return CandidateLoad.NotDownloaded(RefreshProblem.TimedOut)
         } catch (failure: CatalogFetchException) {
             return CandidateLoad.NotDownloaded(failure.problem)
         }
@@ -64,17 +68,31 @@ internal class CandidateLoader(
         }
         val inspected = try {
             val file = files.find(digest) ?: return CandidateLoad.NotDownloaded(RefreshProblem.NotStored)
-            inspector.inspect(file) ?: return CandidateLoad.NotAnExtension
+            inspector.inspect(file, offer.repository.signingKey)?.takeIf { it.format == artifact.format } ?: return CandidateLoad.NotAnExtension
         } catch (_: IOException) {
             return CandidateLoad.NotRead
         }
         val candidate = PackageCandidate(repositoryId, offer.repository, offer.listed, digest, inspected)
+        val previousJar = offer.active?.takeIf { verifiedJar(it, inspected) }
         val record = database().read { reader ->
             if (reader.catalog.repository(repositoryId)?.takeIf { it.enabled }?.snapshot != offer.snapshot) return@read null
             reader.activation.record(packageName)
         } ?: return CandidateLoad.NotOffered
-        val held = HeldVersions(active = record.active?.let { HeldPackage(it.versionCode, it.digest) })
-        return CandidateLoad.Checked(candidate, offer.snapshot, candidate.evaluate(record.active, held))
+        val active = record.active?.takeIf { it.format == artifact.format }
+        val held = HeldVersions(active = active?.let { HeldPackage(it.versionCode, it.digest) })
+        val approval = active?.takeIf { it.format == PackageFormat.Apk || it == previousJar }
+        return CandidateLoad.Checked(candidate, offer.snapshot, candidate.evaluate(approval, held))
+    }
+
+    private suspend fun verifiedJar(previous: PackageApproval, inspected: InspectedPackage): Boolean {
+        if (previous.format != PackageFormat.Jar) return false
+        if (previous.digest == inspected.digest) return inspected.matches(previous)
+        return try {
+            val file = files.find(previous.digest) ?: return false
+            inspector.inspect(file, previous.signer.hex)?.matches(previous) == true
+        } catch (_: IOException) {
+            false
+        }
     }
 
     private class Offer(
@@ -83,20 +101,26 @@ internal class CandidateLoader(
         val snapshot: Long,
         val repository: CatalogRepository,
         val listed: CatalogPackage,
+        val active: PackageApproval?,
     )
 
     private fun LibraryReader.offer(repositoryId: RepositoryId, packageName: String): Offer? {
         val record = catalog.repository(repositoryId)?.takeIf { it.enabled } ?: return null
         val published = catalog.catalog(repositoryId) ?: return null
         val listed = published.packages.firstOrNull { it.packageName == packageName } ?: return null
-        return Offer(record.address, catalog.approvedOrigins(repositoryId), record.snapshot, published.repository, listed)
+        val active = if (files.format == PackageFormat.Jar) activation.record(packageName).active else null
+        return Offer(record.address, catalog.approvedOrigins(repositoryId), record.snapshot, published.repository, listed, active)
     }
 
-    private suspend fun fetch(offer: Offer): PackageFetch {
+    private suspend fun fetch(offer: Offer, url: String): PackageFetch {
         val address = fetcher.address(offer.address) ?: throw CatalogFetchException(RefreshProblem.UnusableAddress)
-        return fetcher.fetchPackage(address, offer.approvedOrigins, offer.listed.apkUrl, files.maxBytes)
+        return fetcher.fetchPackage(address, offer.approvedOrigins, url, files.maxBytes)
     }
 }
+
+internal fun InspectedPackage.matches(approval: PackageApproval): Boolean =
+    format == approval.format && digest == approval.digest && signers.singleOrNull() == approval.signer &&
+        packageName == approval.packageName && versionCode == approval.versionCode
 
 internal sealed interface CandidateLoad {
     /** The package is stored and [verdict] says whether it may be probed. Nothing of it ran. */

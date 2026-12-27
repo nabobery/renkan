@@ -13,6 +13,7 @@ import app.renkan.backup.ReviewedMerge
 import app.renkan.backup.RowDigest
 import app.renkan.backup.copyTextBytes
 import app.renkan.backup.validateRows
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.Agreement
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.IO
@@ -263,7 +264,7 @@ interface LibraryWriter : LibraryReader {
  * reader or writer stops working when the block returns. Cancelling a caller before its transaction
  * begins skips it. A transaction that has begun runs to commit or rollback.
  */
-class LibraryDatabase private constructor(private val connection: SQLiteConnection) {
+class LibraryDatabase private constructor(private val connection: SQLiteConnection, private val packageFormat: PackageFormat) {
 
     private val confinement = Dispatchers.IO.limitedParallelism(1)
     private var closed = false
@@ -466,13 +467,13 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
 
     private suspend fun <V : SqlLibraryReader, T> transaction(
         begin: String,
-        view: (SQLiteConnection) -> V,
+        view: (SQLiteConnection, PackageFormat) -> V,
         block: (V) -> T,
     ): T = withContext(confinement) {
         check(!closed) { "The library database is closed." }
         var writing = false
         connection.inTransaction(begin) {
-            val transactionView = view(connection)
+            val transactionView = view(connection, packageFormat)
             writing = transactionView is SqlLibraryWriter
             try {
                 block(transactionView).also { transactionView.prepareCommit() }
@@ -494,7 +495,10 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
          */
         suspend fun open(path: String): LibraryDatabase = open(path, BundledSQLiteDriver())
 
-        internal suspend fun open(path: String, driver: SQLiteDriver): LibraryDatabase {
+        /** Activation records are device-local. Use the same package format every time this library opens. */
+        suspend fun open(path: String, packageFormat: PackageFormat): LibraryDatabase = open(path, BundledSQLiteDriver(), packageFormat)
+
+        internal suspend fun open(path: String, driver: SQLiteDriver, packageFormat: PackageFormat = PackageFormat.Apk): LibraryDatabase {
             var opened: LibraryDatabase? = null
             try {
                 return withContext(Dispatchers.IO) {
@@ -505,7 +509,7 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
                         connection.close()
                         throw failure
                     }
-                    LibraryDatabase(connection).also { opened = it }
+                    LibraryDatabase(connection, packageFormat).also { opened = it }
                 }
             } catch (failure: Throwable) {
                 // The caller was cancelled after the file opened, so nobody else can close it.

@@ -2,6 +2,7 @@ package app.renkan.activation
 
 import app.renkan.catalog.CatalogPackage
 import app.renkan.catalog.HttpCatalogTransport
+import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.RepositoriesState
 import app.renkan.catalog.RepositoryFetcher
 import app.renkan.library.storage.LibraryDatabase
@@ -100,7 +101,7 @@ class ExtensionController internal constructor(
         database,
         repositories,
         scope,
-        PackageFiles(directory, MAX_PACKAGE_BYTES),
+        PackageFiles(directory, PackageFiles.MAX_PACKAGE_BYTES),
         RepositoryFetcher(HttpCatalogTransport(), allowLoopbackHttp = allowLoopbackHttp),
         inspector,
         trial,
@@ -165,6 +166,7 @@ class ExtensionController internal constructor(
     private class Before(val tasks: List<Task>, val trials: List<Task>, val asked: Set<Asked>)
 
     init {
+        require(files.format == PackageFormat.Apk)
         scope.launch(work) {
             if (!recover()) return@launch
             repositories.map { state -> state.repositories.map { Triple(it.id, it.enabled, it.snapshot) } }.distinctUntilChanged().collect { publish() }
@@ -233,7 +235,7 @@ class ExtensionController internal constructor(
         val repairsBefore = synchronized(lock) { repairs[digest] }
         if (!isUsable()) return null
         val file = files.find(digest)
-        val inspected = file?.let { inspector.inspect(it) }
+        val inspected = file?.let { inspectApk(it) }
         if (file == null || inspected == null) {
             synchronized(lock) {
                 if (repairs[digest] == repairsBefore) {
@@ -472,7 +474,7 @@ class ExtensionController internal constructor(
     private suspend fun usableRuntime(): UsableRuntime? {
         val (active, repositories) = database().read { it.activation.record(RuntimePackage.NAME).active to it.catalog.repositories() }
         val enabled = repositories.filter { it.enabled }.associateBy { it.id }
-        if (active == null || synchronized(lock) { active.standing(enabled.keys, damaged, unreadable) } != Standing.Usable) return null
+        if (active?.format != PackageFormat.Apk || synchronized(lock) { active.standing(enabled.keys, damaged, unreadable) } != Standing.Usable) return null
         val file = reading(active) { files.find(it) }
         val inspected = reading(active, ::inspect)
         if (file == null || inspected == null) {
@@ -491,7 +493,9 @@ class ExtensionController internal constructor(
         null
     }
 
-    private suspend fun inspect(digest: Sha256): InspectedPackage? = files.find(digest)?.let { inspector.inspect(it) }
+    private suspend fun inspect(digest: Sha256): InspectedPackage? = files.find(digest)?.let { inspectApk(it) }
+
+    private suspend fun inspectApk(file: Path): InspectedPackage? = inspector.inspect(file)?.takeIf { it.format == PackageFormat.Apk }
 
     /** Runs [read] on the file of [version], so a failure is not taken for one of the library. */
     private suspend fun <T> reading(version: PackageApproval, read: suspend (Sha256) -> T): T = try {
@@ -588,7 +592,8 @@ class ExtensionController internal constructor(
     }
 
     /** Called under [lock]. */
-    private fun PackageApproval.standing(): Standing = standing(enabled, damaged, unreadable)
+    private fun PackageApproval.standing(): Standing =
+        if (format == PackageFormat.Apk) standing(enabled, damaged, unreadable) else Standing.Damaged
 
     /** Called under [lock]. */
     private fun runtimeFor(digest: Sha256): RuntimeStatus {
@@ -599,8 +604,6 @@ class ExtensionController internal constructor(
     }
 
     private companion object {
-        /** Far above the size of published extensions, and small enough to hold in memory. */
-        const val MAX_PACKAGE_BYTES = 4 * 1024 * 1024
         const val MAX_DOWNLOADS = 3
     }
 }

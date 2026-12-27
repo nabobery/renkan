@@ -8,9 +8,14 @@ import app.renkan.activation.Recovery
 import app.renkan.activation.Sha256
 import app.renkan.activation.recover
 import app.renkan.activation.standing
+import app.renkan.catalog.PackageFormat
 
 /** Reads extension versions within a transaction. [requireActive] throws once the transaction has ended. */
-internal open class SqlActivationReader(private val connection: SQLiteConnection, private val requireActive: () -> Unit) : ActivationReader {
+internal open class SqlActivationReader(
+    private val connection: SQLiteConnection,
+    protected val format: PackageFormat = PackageFormat.Apk,
+    private val requireActive: () -> Unit,
+) : ActivationReader {
 
     override fun record(packageName: String): ActivationRecord = records(packageName)[packageName] ?: ActivationRecord()
 
@@ -40,7 +45,7 @@ internal open class SqlActivationReader(private val connection: SQLiteConnection
     }
 
     private fun SQLiteStatement.toApproval() =
-        PackageApproval(textOrNull(1)?.let(::RepositoryId), getText(0), Sha256(getText(2)), getLong(3), Sha256(getText(4)))
+        PackageApproval(textOrNull(1)?.let(::RepositoryId), getText(0), Sha256(getText(2)), getLong(3), Sha256(getText(4)), format)
 
     protected fun <T> list(sql: String, vararg arguments: Any?, row: (SQLiteStatement) -> T): List<T> {
         requireActive()
@@ -60,10 +65,11 @@ internal open class SqlActivationReader(private val connection: SQLiteConnection
  * [settling] runs a change, ends the requests of sources that can no longer use what they did, and
  * keeps the transaction from committing when either fails.
  */
-internal class SqlActivationWriter(connection: SQLiteConnection, requireActive: () -> Unit, private val settling: (() -> Unit) -> Unit) :
-    SqlActivationReader(connection, requireActive), ActivationWriter {
+internal class SqlActivationWriter(connection: SQLiteConnection, format: PackageFormat, requireActive: () -> Unit, private val settling: (() -> Unit) -> Unit) :
+    SqlActivationReader(connection, format, requireActive), ActivationWriter {
 
     override fun startProbe(candidate: PackageApproval, snapshot: Long) {
+        require(candidate.format == format)
         val current = list(
             "SELECT 1 FROM source_repository WHERE id = ? AND enabled = 1 AND snapshot = ?",
             candidate.repositoryId?.value, snapshot,

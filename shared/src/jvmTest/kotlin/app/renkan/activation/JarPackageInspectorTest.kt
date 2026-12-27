@@ -91,6 +91,8 @@ class JarPackageInspectorTest {
     fun everyPayloadIncludingMetadataMustHaveTheSameSingleApprovedSigner() = runBlocking {
         val control = signed(key)
         assertNotNull(inspect(zip(control)))
+        assertNull(inspect(zip(control + ("META-INF/CERT.RSA" to byteArrayOf(0)))))
+        assertNull(inspect(zip(control - SF)))
         for (name in listOf("more.class", "assets/text", "META-INF/NOTICE", "androidmanifest.xml", "META-INF/SIG-EXTRA")) {
             assertNull(inspect(zip(control + (name to byteArrayOf(4)))), name)
         }
@@ -101,6 +103,7 @@ class JarPackageInspectorTest {
         val second = SignedJarFixtures.key(directory)
         assertNull(inspect(zip(signed(key, second = second))))
         val other = zip(signed(second))
+        assertNull(JarPackageInspector.inspect(Files.write(directory.resolve("other.jar"), other), signer.hex))
         files.add { other.inputStream() }
         assertNull(JarPackageInspector.snapshot(files, approval(other)))
         assertNotNull(JarPackageInspector.snapshot(files, approval(other).copy(signer = digest(second.certificate.encoded))))
@@ -213,13 +216,14 @@ class JarPackageInspectorTest {
         val digest = files.add { original.inputStream() }
         val file = assertNotNull(files.find(digest))
         val request = approval(original)
+        val snapshot = assertNotNull(JarPackageInspector.snapshot(files, request))
         val ready = CompletableDeferred<Unit>()
         val replaced = CompletableDeferred<Unit>()
         val starting = async {
-            val snapshot = JarPackageInspector.snapshot(files, request)
+            assertEquals(digest, JarPackageInspector.inspect(file)?.digest)
             ready.complete(Unit)
             replaced.await()
-            snapshot
+            JarPackageInspector.snapshot(files, request)
         }
         ready.await()
         try {
@@ -228,7 +232,7 @@ class JarPackageInspectorTest {
         } finally {
             replaced.complete(Unit)
         }
-        val snapshot = assertNotNull(starting.await())
+        assertNull(starting.await())
         assertEquals(digest, snapshot.digest)
         snapshot.entries.forEach { assertContentEquals(payload().getValue(it.name), it.bytes()) }
         assertNull(JarPackageInspector.snapshot(files, request))

@@ -26,6 +26,7 @@ import kotlin.test.AfterTest
 import kotlin.test.Test
 import kotlin.test.assertContentEquals
 import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
 import kotlin.test.assertNotNull
 import kotlin.time.Duration
@@ -74,8 +75,9 @@ class CandidateLoaderTest {
         library: String = "1.6",
         jarUrl: String? = null,
         signer: Sha256 = key,
+        version: Long = 20,
     ) {
-        val listing = extension(name, listOf(source(11)), library = library, apkUrl = apkUrl, jarUrl = jarUrl, versionCode = 20)
+        val listing = extension(name, listOf(source(11)), library = library, apkUrl = apkUrl, jarUrl = jarUrl, versionCode = version)
         val store = CatalogFixtures.store(listOf(listing), signingKey = signer.hex)
         catalog.activateCatalog(catalog.beginRefresh(id), assertIs<CatalogDecoding.Decoded>(CatalogDecoder.decode(store)).catalog, Instant.fromEpochSeconds(1))
     }
@@ -146,6 +148,9 @@ class CandidateLoaderTest {
             val checked = check(xml)
             val approval = assertIs<CandidateVerdict.NeedsApproval>(checked.verdict).request
             assertEquals(PackageFormat.Jar, approval.format)
+            assertFailsWith<IllegalArgumentException> {
+                db.write { it.activation.startProbe(approval.copy(format = PackageFormat.Apk), checked.snapshot) }
+            }
             db.write { it.activation.startProbe(approval, checked.snapshot) }
             db.write { it.activation.activate(approval) }
             approval
@@ -156,10 +161,43 @@ class CandidateLoaderTest {
         try {
             assertEquals(request, reopened.read { it.activation.record(name).active })
             assertNotNull(JarPackageInspector.snapshot(desktop, request))
+            val updated = SignedJarFixtures.xml.replace("20", "21")
+            val next = SignedJarFixtures.zip(SignedJarFixtures.signed(signing, SignedJarFixtures.payload(updated)))
+            val transport = Transport { CatalogResponse.Body(next) }
+            val loader = CandidateLoader({ reopened }, RepositoryFetcher(transport), desktop, JarPackageInspector)
+            val id = assertNotNull(request.repositoryId)
+            reopened.write { it.publish(id, jarUrl = jar, signer = signer, version = 21) }
+            assertIs<CandidateVerdict.Eligible>(assertIs<CandidateLoad.Checked>(loader.load(id, name)).verdict)
         } finally {
             reopened.close()
         }
         Unit
+    }
+
+    @Test
+    fun openingAnAndroidRecordOnDesktopCannotExtendItsApprovalToAJar() = libraryTest { path ->
+        val signing = SignedJarFixtures.key(directory)
+        val signer = SignedJarFixtures.digest(signing.certificate.encoded)
+        val id = withLibrary(path) { db ->
+            val id = db.repository()
+            val android = PackageApproval(id, name, signer, 19, digest)
+            db.write { it.publish(id, jarUrl = "https://one.example/one.jar", signer = signer) }
+            db.write { it.activation.startProbe(android, 2) }
+            db.write { it.activation.activate(android) }
+            id
+        }
+        val db = LibraryDatabase.open(path, PackageFormat.Jar)
+        try {
+            val jar = SignedJarFixtures.zip(SignedJarFixtures.signed(signing))
+            val transport = Transport { CatalogResponse.Body(jar) }
+            val desktop = PackageFiles.desktop(directory)
+            desktop.add { bytes.inputStream() }
+            val loader = CandidateLoader({ db }, RepositoryFetcher(transport), desktop, JarPackageInspector)
+            val checked = assertIs<CandidateLoad.Checked>(loader.load(id, name))
+            assertIs<CandidateVerdict.NeedsApproval>(checked.verdict)
+        } finally {
+            db.close()
+        }
     }
 
     @Test
