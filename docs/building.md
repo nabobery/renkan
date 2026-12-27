@@ -156,6 +156,12 @@ tools/device/demo-source.py start
 4. Complete chapters 1–3 and bookmark chapter 2. Leave progress in chapter 4 and keep chapter 5 open. Set retention to keep the last eligible chapter per title. Check that chapter 1 loses its copy, chapter 3 keeps its copy, and the bookmark, saved position and open chapter stay intact.
 5. Restore the previous network settings and remove only the disposable fixture install. The helper never installs or removes an app.
 
+## Navigation
+
+**Library** opens your titles. **History** lists recently read chapters. **Browse** opens **Sources** and **Extension repositories**. **More** holds device settings, downloads and backups. Each platform shows only the destinations it supports. If only Library is available, the navigation bar stays hidden.
+
+Navigation sits at the bottom in windows narrower than 600 dp and along the side in wider windows. Back returns to the screen you came from. From History, Browse or More, Back returns to Library.
+
 ## Local files
 
 Android and desktop support **Add CBZ file** and **Add folder**. The iPhone and iPad app still shows an empty library.
@@ -171,7 +177,7 @@ Renkan asks before updating changed pages. Choosing **Keep current** cancels the
 
 ### Checking a backup
 
-On Android and desktop, **Check a backup** shows what a backup from Mihon, Komikku or an early Tachiyomi-style app holds. It imports nothing.
+On Android and desktop, open **Check a backup** under **More** or from an empty library. It shows what a backup from Mihon, Komikku or an early Tachiyomi-style app holds. It imports nothing.
 
 - If the file doesn't prove which app made it, Renkan asks, because the apps read some fields differently.
 - Under **What to include**, choose groups to see what an import would keep, what it would leave out and why. Groups without a checkbox can't be imported yet.
@@ -192,7 +198,7 @@ Backups contain no pages. If your test library already has an imported title wit
 
 ### Scheduled backups
 
-On the desktop, **Backups** at the top of the library sets up a daily copy of your library to a folder you choose. Android and iOS don't offer it yet.
+On the desktop, **Backups** under **More** sets up a daily copy of your library to a folder you choose. Android and iOS don't offer it yet.
 
 - Choose a folder, how many copies to keep, from 2 to 30, and whether to include notes and saved searches. Both start unchecked. **Encrypt copies** also starts unchecked. Unencrypted copies need you to confirm a warning that anyone with a copy can read your library.
 - When you choose encryption, Renkan makes a recovery secret, keeps it in the system's secret store and shows it once. Save it somewhere safe: you need it to recover on another device or after reinstalling, and Renkan can't show it again. Windows keeps it with DPAPI for your user account, macOS in the login keychain and Linux in the Secret Service through `secret-tool`. Without a store, the screen says so and offers only unencrypted copies. If the secret can't be read when a copy is due, the copy fails and no unencrypted copy is written. Turning the schedule off removes the secret from the store. [ADR 0028](adr/0028-desktop-recovery-secrets.md) has the details.
@@ -276,16 +282,16 @@ Renkan shows JPEG and WebP pages the way their EXIF orientation says, including 
 Each edition and each chapter in the library has a **More actions** menu. Favorites, categories and removal apply to a whole edition, so two translations of a series stay separate. Bookmarks and read marks apply to one chapter.
 
 - **Add to favorites** marks an edition as a favorite. The **Favorites** chip lists only favorites.
-- **Categories…** chooses which categories hold an edition. Choose **Categories** to create, rename, hide or delete them. In windows narrower than 600 dp, find **Categories** in **Library menu**. At 600 dp or more, **Categories** appears at the top of the library. Names ignore the case of the letters A to Z, so two categories cannot differ only by those. Other letters, such as É and é, count as different. Deleting a category keeps its editions.
+- **Categories…** chooses which categories hold an edition. Choose **Categories** to create, rename, hide or delete them. When the library has less than 600 dp of width, find **Categories** in **Library menu**. At 600 dp or more, **Categories** appears at the top of the library. Names ignore the case of the letters A to Z, so two categories cannot differ only by those. Other letters, such as É and é, count as different. Deleting a category keeps its editions.
 - An edition in a hidden category is left out of **All**, **Favorites** and recent reading, even if it also belongs to an open category. Choosing that open category lists local and source editions without an imported origin. For an imported edition, choose a hidden category it belongs to. **Show hidden categories** adds the hidden categories' chips and includes their editions in recent reading.
 - **Bookmark** marks a chapter. **Remove bookmark** clears the mark.
 - **Mark as read** records the chapter as read and keeps its saved place. **Mark as unread** starts its progress over, as described in [Finishing a chapter](#finishing-a-chapter). The chapter's bookmark, its recent reading entry and the other editions' chapters stay as they were. If the chapter changed after the library last showed it, Renkan marks nothing and asks you to try again.
 
-**Recently read** lists up to 50 chapters outside hidden categories, most recent first, each with how long ago you last read it. With **Show hidden categories**, it lists up to 50 chapters from all categories. Choose a connected chapter to open it. Dates ahead of the device clock say **Future date**. A window at least 840 dp wide shows it beside the editions; a narrower one shows it on its own tab.
+**History** lists up to 50 chapters outside hidden categories, most recent first, each with how long ago you last read it. With **Show hidden categories**, it lists up to 50 chapters from all categories. Choose a connected chapter to open it. Dates ahead of the device clock say **Future date**. When at least 840 dp remains beside the navigation rail, **Library** also shows this list beside the editions under **Recently read**.
 
 Renkan records a reading date when it saves your place, including when you choose a layout, or when you finish a chapter. Opening, resizing, restoring or marking a chapter leaves its reading date unchanged. This also applies when you open it with **Previous chapter** or **Next chapter**.
 
-After an upgrade, a chapter can appear in **Recently read** without you reading it again. If Renkan has no reading date of its own for that chapter, it uses the date already stored from a backup.
+After an upgrade, a chapter can appear in **History** without you reading it again. If Renkan has no reading date of its own for that chapter, it uses the date already stored from a backup.
 
 For titles already stored from a backup, **Not connected** means the backup supplied no pages. **Clear imported reading** dismisses the other app’s read flag and page hint together. The bookmark and reading date stay. **Outside the library** lists imported titles that were never added, including those with no history. Choose **Show hidden categories** and a hidden category to see its titles there. **Removed** has a separate **Show hidden titles** control. Check the counts before unhiding or deleting a category. A title stays hidden while any other hidden category holds it.
 
@@ -293,7 +299,7 @@ On Android, choose **Link to its source** in the title’s **More actions** menu
 
 Find the title yourself by browsing or searching. Check how many chapters match, how many are new and how many the source doesn’t list, then choose **Link it**. A link can’t be undone. Later imports leave the title alone. The **Linked** header shows that the other app’s reading claims stay on the same chapters.
 
-**Remove from library** takes an edition out of the editions, recent reading and **Rescan**. It never deletes files: Renkan keeps access to them, along with the edition's progress, bookmarks, categories and favorite mark. The message that confirms the removal offers **Undo**. To restore an edition later, even after a restart, open **Removed** and choose **Restore**. In windows narrower than 600 dp, find **Removed** in **Library menu**. At 600 dp or more, **Removed** appears at the top of the library. Adding the same file or folder again also restores the edition, with its chapter IDs and reading data. A folder whose files belong partly to a removed edition and partly to another edition is refused, as for any two series. While an add, **Rescan** or **Relink** runs, removing, **Undo** and **Restore** are unavailable, and Renkan says so if one is asked for anyway. Adding, **Rescan** and **Relink**, in the library and in an open chapter, are unavailable from the moment you remove or restore an edition until every removal and restore you asked for has finished. Other changes in this section apply while an add, **Rescan** or **Relink** runs. Their messages appear under the running action and stay, after the action's own message, once it ends. A long message shows its first lines with **Show all**, which opens the full text.
+**Remove from library** takes an edition out of the editions, recent reading and **Rescan**. It never deletes files: Renkan keeps access to them, along with the edition's progress, bookmarks, categories and favorite mark. The message that confirms the removal offers **Undo**. To restore an edition later, even after a restart, open **Removed** and choose **Restore**. When the library has less than 600 dp of width, find **Removed** in **Library menu**. At 600 dp or more, **Removed** appears at the top of the library. Adding the same file or folder again also restores the edition, with its chapter IDs and reading data. A folder whose files belong partly to a removed edition and partly to another edition is refused, as for any two series. While an add, **Rescan** or **Relink** runs, removing, **Undo** and **Restore** are unavailable, and Renkan says so if one is asked for anyway. Adding, **Rescan** and **Relink**, in the library and in an open chapter, are unavailable from the moment you remove or restore an edition until every removal and restore you asked for has finished. Other changes in this section apply while an add, **Rescan** or **Relink** runs. Their messages appear under the running action and stay, after the action's own message, once it ends. A long message shows its first lines with **Show all**, which opens the full text.
 
 ### Recovering access
 
@@ -307,7 +313,7 @@ If the library database cannot be opened, the add buttons stay disabled. This ca
 
 ## Extension repositories
 
-On Android, **Extension repositories** in the library's top bar lists the repositories you added. A repository publishes a list of extensions for reading from online sources. Renkan can show these lists and install extensions from them. [Sources](#sources) describes which of them it can read from.
+On Android, **Extension repositories** under **Browse** lists the repositories you added. A repository publishes a list of extensions for reading from online sources. Renkan can show these lists and install extensions from them. [Sources](#sources) describes which of them it can read from.
 
 - **Add repository** takes the `https://` address of a repository's index file. Renkan contacts a repository only when you add it, choose **Refresh**, **Install** or **Update**, or allow something it asked. Renkan keeps up to 100 repositories.
 - Each repository shows where it comes from, when it was last refreshed and how many extensions and sources it lists. If a refresh fails, the repository says why and keeps its last list, which stays available offline and after a restart. **Cancel refresh** stops a refresh.
@@ -343,7 +349,7 @@ A version of an extension becomes active only if it creates exactly the sources 
 
 ## Sources
 
-On Android, **Sources** in the library's top bar sets up your own Komga server, or a website, read through its extension. Some extensions cannot be set up or fail while reading, as [below](#what-website-sources-cannot-do). Renkan contacts a source when you browse it, check for new chapters, download chapters or read pages you haven't downloaded.
+On Android, **Sources** under **Browse** sets up your own Komga server, or a website, read through its extension. Some extensions cannot be set up or fail while reading, as [below](#what-website-sources-cannot-do). Renkan contacts a source when you browse it, check for new chapters, download chapters or read pages you haven't downloaded.
 
 **Sources** groups the list into three parts. **Your sources** lists the sources you set up that are ready to use. Choose **Browse** beside the server address or the sites you allowed. **Unavailable** explains why you can't use a source and what to do next. You may see **Turn on**, **Change key**, **Sign out** or **Use the installed extension…**. **Set up a source** lists what your installed extensions offer. Choose **Set up** on a row marked **Your server** or **Website**.
 
@@ -351,10 +357,10 @@ On Android, **Sources** in the library's top bar sets up your own Komga server, 
 - The extension offers several sources. Use another one for a second account. Each has its own library entries and reading progress, even for the same title.
 - Renkan sets up sources only of the version its repository lists. When the repository lists a newer one, **Sources** asks you to update the extension first. Sources you set up before stay as they are.
 - **Search all sources** asks each source in turn when you choose **Search**, and lists what it found in one list, under each source's name. **Show more from** a source asks it for its next page. One that fails says why and can be asked again. Enter or share a link to a series on a Komga server you set up to open that title. Renkan asks no source about other links.
-- **Browse** lists titles by popularity or date, or those your search finds. A title without a cover keeps the cover's space, so the list stays aligned. In **Filters**, collapse or expand groups and open a filter to pick from its choices. Repeated names are numbered. Choose **Search with these** to run the search, then **Save this search…** to keep its text and filters for that source. Pick a name under **Saved searches** to run it again. If a choice is no longer offered, choose a replacement or use **Reset** to clear the filters. Choosing a title lists its chapters, and choosing a chapter opens it. Reading a title does not add it to the library, but its chapters appear under **Recently read**. **Add to library** keeps the progress you already have. If the library has an edition with that title, Renkan asks before adding another.
+- **Browse** lists titles by popularity or date, or those your search finds. A title without a cover keeps the cover's space, so the list stays aligned. In **Filters**, collapse or expand groups and open a filter to pick from its choices. Repeated names are numbered. Choose **Search with these** to run the search, then **Save this search…** to keep its text and filters for that source. Pick a name under **Saved searches** to run it again. If a choice is no longer offered, choose a replacement or use **Reset** to clear the filters. Choosing a title lists its chapters, and choosing a chapter opens it. Reading a title does not add it to the library, but its chapters appear under **History**. **Add to library** keeps the progress you already have. If the library has an edition with that title, Renkan asks before adding another.
 - When a source title matches an imported title, choose the title to link or **Keep them apart** to store a separate edition. **Close** leaves the choice open. **Read** and **Add to library** ask again before storing anything. If the source stops being ready before anything is stored, the choice is dropped and asked again once it is ready. If you link through **Read**, the selected chapter opens after confirmation. Linking through **Add to library** keeps the imported title’s membership unchanged. If it isn’t in your library yet, choose **Add to library** in **Outside the library**.
 - A title shows its cover and the details its source gives. Renkan stores neither.
-- **Check for new chapters** in an edition's **More actions** menu asks its source right away. On Android, background checks are off by default. To turn them on, open **Library menu**, choose **Settings** and turn on **Scheduled refresh**. It starts with a daily check. Choose **Refresh interval** to change how often it runs.
+- **Check for new chapters** in an edition's **More actions** menu asks its source right away. On Android, background checks are off by default. To turn them on, open **More**, choose **Settings** and turn on **Scheduled refresh**. It starts with a daily check. Choose **Refresh interval** to change how often it runs.
 - Renkan keeps each chapter's page count and your place. It reads downloaded pages from the device and asks the source for the rest. If the server or website is unavailable, the reader says why it cannot show a page and offers **Retry**. After a page fails to arrive or arrives damaged, Renkan asks the source for the chapter's pages again, so the next try uses fresh addresses.
 - If a chapter's images differ from those you read before, Renkan does not show them until you choose **Use new pages**. The chapter then starts again from its first page.
 - **Turn off** stops Renkan asking a source. What you added from it stays. A source cannot be deleted yet.
@@ -370,9 +376,9 @@ In the library, choose the download arrow beside an edition from a source. Choos
 
 The same menu offers the next 1, 5 or 10 unread chapters. Renkan starts with the earliest unread chapter the source still lists, even if you've read later ones. It skips chapters already downloaded or in the queue. Each translation counts separately.
 
-Open **Library menu**, choose **Settings** and look under **Downloads**. On Android, **Download on unmetered networks only** is on by default. **Pause downloads** holds every queued download on this device, including any you add later, until you turn it off.
+Open **More**, choose **Settings** and look under **Downloads**. On Android, **Download on unmetered networks only** is on by default. **Pause downloads** holds every queued download on this device, including any you add later, until you turn it off.
 
-Open **Download queue** in the library's top bar to see how many chapters are queued, running, paused, waiting or failed. Drag the handle beside a chapter to move it within its source. **More actions** lets you move, pause or cancel a download, or **Retry** after repeated failures. If the whole queue stops, the screen says why.
+Open **Download queue** under **More** or use the arrow in the library's top bar to see how many chapters are queued, running, paused, waiting or failed. Drag the handle beside a chapter to move it within its source. **More actions** lets you move, pause or cancel a download, or **Retry** after repeated failures. If the whole queue stops, the screen says why.
 
 **Pause all** pauses individual requests already in the queue. **Resume all** puts those requests back in the queue, along with any you paused one at a time. It doesn't turn off **Pause downloads**.
 
@@ -384,7 +390,7 @@ If notifications are off for Renkan or its Downloads channel, downloads still ru
 
 A chapter marked **Downloaded** opens without its source, even if the source no longer lists it. A chapter marked **Partly downloaded** still needs the source for the missing pages.
 
-In the library, open **Download storage** near **Add folder** to see how much space downloads use in total and per title, and which rule is active.
+Under **More**, open **Download storage** to see how much space downloads use in total and per title, and which rule is active.
 
 Choose **Keep** to protect a copy. **Stop keeping** can release it immediately. To remove an unprotected copy yourself, choose **Delete**, then **Delete download**. Your reading progress stays.
 

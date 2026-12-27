@@ -57,7 +57,7 @@ internal val LocalRestoreDisplay = compositionLocalOf<RestoreDisplay?> { null }
  * there, until [onSharedTaken]. With [backups] a backup file can be looked into, and with [schedule] the library is
  * copied to a folder daily and recovered from one. With [exports] as well, a file for another app can be exported.
  *
- * Supplying [settings] adds Settings to the library menu for this device's download and refresh preferences.
+ * Supplying [settings] adds Settings under More for this device's download and refresh preferences.
  * [backHandler] lets a platform with a system Back action run the given action while it is enabled.
  */
 @Composable
@@ -83,20 +83,34 @@ fun RenkanApp(
         val saved = rememberSaveableStateHolder()
         val storage = library?.downloadStorage
         val paired = backups?.takeUnless { it is RestoreWindow && !it.belongsTo(library) }
+        val browse = buildList {
+            if (sources != null) add("Sources" to HomeRoute.Sources)
+            if (repositories != null) add("Extension repositories" to HomeRoute.Repositories)
+        }
+        val more = buildList {
+            if (settings != null) add("Settings" to HomeRoute.Settings)
+            if (downloads != null) add("Download queue" to HomeRoute.Downloads)
+            if (storage != null) add("Download storage" to HomeRoute.Storage)
+            if (paired != null) add("Check a backup" to HomeRoute.Backup)
+            if (schedule != null) add("Backups" to HomeRoute.Backups)
+        }
         var route by rememberSaveable(stateSaver = HomeRoute.Saver) { mutableStateOf(HomeRoute.Library) }
         val settingsOwner = remember(route) { settings.takeIf { route == HomeRoute.Settings } }
-        val backupOwner = remember(route) { paired.takeIf { route == HomeRoute.Backup } }
-        val backupLibrary = remember(route) { library.takeIf { route == HomeRoute.Backup } }
+        val backupOwner = remember(route) { paired.takeIf { route.isBackup } }
+        val backupLibrary = remember(route) { library.takeIf { route.isBackup } }
         val available = when (route) {
             HomeRoute.Library -> true
-            HomeRoute.Downloads -> downloads != null
+            HomeRoute.History -> library != null
+            HomeRoute.Browse -> browse.isNotEmpty()
+            HomeRoute.More -> more.isNotEmpty()
+            HomeRoute.Downloads, HomeRoute.LibraryDownloads -> downloads != null
             HomeRoute.Storage -> storage != null
             HomeRoute.Settings -> settings != null && settings === settingsOwner
-            HomeRoute.Sources, HomeRoute.Search -> sources != null
+            HomeRoute.Sources, HomeRoute.Search, HomeRoute.LibrarySources, HomeRoute.LibrarySearch -> sources != null
             HomeRoute.Repositories -> repositories != null
-            HomeRoute.Backup -> paired != null && paired === backupOwner && library === backupLibrary
-            HomeRoute.Backups -> schedule != null
-            HomeRoute.Export -> schedule != null && exports != null
+            HomeRoute.Backup, HomeRoute.LibraryBackup -> paired != null && paired === backupOwner && library === backupLibrary
+            HomeRoute.Backups, HomeRoute.LibraryBackups -> schedule != null
+            HomeRoute.Export, HomeRoute.LibraryExport -> schedule != null && exports != null
         }
         val shown = if (available) route else HomeRoute.Library
 
@@ -125,12 +139,12 @@ fun RenkanApp(
             val previous = route
             if (previous.inSources && !next.inSources && sources != null) leaveSources(sources)
             route = next
-            if (previous == HomeRoute.Downloads || previous == HomeRoute.Storage) library?.retryListing()
+            if (previous.isQueue || previous == HomeRoute.Storage) library?.retryListing()
         }
         if (!available) SideEffect { switchTo(HomeRoute.Library) }
 
         var endingBackup by remember(library, paired) { mutableStateOf<Job?>(null) }
-        val showingBackup = shown == HomeRoute.Backup || endingBackup != null
+        val showingBackup = shown.isBackup || endingBackup != null
         val active = remember(
             shown, showingBackup, library, reader, sources, repositories, settings, storage, downloads, paired, schedule, exports,
         ) {
@@ -138,14 +152,16 @@ fun RenkanApp(
         }
         DisposableEffect(active) { onDispose { active.value = false } }
         val current = { active.value && route == shown }
-        val navigate: (HomeRoute) -> Unit = { next -> if (current()) switchTo(next) }
-        val back: () -> Unit = { shown.origin?.let(navigate) }
         val window = paired as? RestoreWindow
+        var leavingBackup by remember(library, paired) { mutableStateOf(false) }
+        val navigate: (HomeRoute) -> Unit = { next ->
+            if (current() && !(next.isBackup && window != null && leavingBackup)) switchTo(next)
+        }
+        val back: () -> Unit = { shown.origin?.let(navigate) }
         val currentWindow by rememberUpdatedState(window)
         if (window != null) DisposableEffect(window) {
             onDispose { window.detachView(replaced = currentWindow !== window) }
         }
-        var leavingBackup by remember(library, paired) { mutableStateOf(false) }
         val endings = rememberCoroutineScope()
         val published = key(library) { (library?.state as? LibraryPublications)?.publications?.collectAsState()?.value }
         val display = published?.restoreLifetime?.let { lifetime ->
@@ -195,8 +211,8 @@ fun RenkanApp(
             takeShared()
         }
         // A chapter asked for earlier can open now. It reads nothing until the backup chosen before it is gone.
-        LaunchedEffect(library, paired, reader, shown) {
-            if (reader != null && shown == HomeRoute.Backup) {
+        LaunchedEffect(active) {
+            if (reader != null && shown.isBackup) {
                 if (window == null) paired?.close()
                 back()
             }
@@ -238,20 +254,26 @@ fun RenkanApp(
                     isLeaving = { leavingBackup || endingBackup != null },
                     library = if (window == null) null else library,
                     visit = visit,
+                    backLabel = if (shown == HomeRoute.Backup || shown == HomeRoute.More) "Back to More" else "Back to library",
                 )
             }
         } else if (settings != null && shown == HomeRoute.Settings) {
             backHandler(true, back)
             key(settings) { SettingsScreen(settings, onBack = back) }
-        } else if (exports != null && shown == HomeRoute.Export) {
+        } else if (exports != null && (shown == HomeRoute.Export || shown == HomeRoute.LibraryExport)) {
             backHandler(true, back)
             key(exports) { BackupExportScreen(exports, onBack = back) }
-        } else if (schedule != null && shown == HomeRoute.Backups) {
+        } else if (schedule != null && (shown == HomeRoute.Backups || shown == HomeRoute.LibraryBackups)) {
             backHandler(true, back)
             key(schedule) {
-                ScheduledBackupsScreen(schedule, onBack = back, onExport = exports?.let { { navigate(HomeRoute.Export) } })
+                val fromLibrary = shown == HomeRoute.LibraryBackups
+                ScheduledBackupsScreen(
+                    schedule, onBack = back,
+                    backLabel = if (fromLibrary) "Back to library" else "Back to More",
+                    onExport = exports?.let { { navigate(if (fromLibrary) HomeRoute.LibraryExport else HomeRoute.Export) } },
+                )
             }
-        } else if (downloads != null && shown == HomeRoute.Downloads) {
+        } else if (downloads != null && shown.isQueue) {
             backHandler(true, back)
             key(downloads) {
                 DownloadQueueScreen(
@@ -265,38 +287,38 @@ fun RenkanApp(
         } else if (sources != null && shown.inSources) {
             saved.SaveableStateProvider("sources") {
                 Sources(
-                    sources, shown == HomeRoute.Search, prefilled, { prefilled = null },
+                    sources, shown, prefilled, { prefilled = null },
                     isCurrent = current, navigate = navigate, onBack = back, backHandler = backHandler,
                 )
             }
         } else {
-            saved.SaveableStateProvider("library") {
-                CompositionLocalProvider(LocalRestoreDisplay provides display) {
-                    key(library, display?.visibility) {
-                        LibraryScreen(
-                            library,
-                            downloads = downloads,
-                            onDownloads = { navigate(HomeRoute.Downloads) },
-                            backHandler = backHandler,
-                            onRepositories = if (repositories == null) null else ({ navigate(HomeRoute.Repositories) }),
-                            onSources = if (sources == null) null else ({ navigate(HomeRoute.Sources) }),
-                            onLinkToSource = if (sources == null) null else ({ editionId, hiddenCategory ->
-                                val listingVersion = published?.rows?.listingVersion ?: 0L
-                                if (current() && listingVersion > 0) {
-                                    val started = PendingSourceLink(editionId, hiddenCategory, listingVersion, Agreement())
-                                    linkStarted = started
-                                    navigate(HomeRoute.Sources)
-                                    sources.linkToSource(started)
-                                }
-                            }),
-                            onRefresh = sources?.let { it::refresh },
-                            onCheckBackup = if (paired == null) null else ({ if (window == null || !leavingBackup) navigate(HomeRoute.Backup) }),
-                            onDownloadStorage = storage?.let { { navigate(HomeRoute.Storage) } },
-                            onSettings = if (settings == null) null else ({ navigate(HomeRoute.Settings) }),
-                            onScheduledBackups = if (schedule == null) null else ({ navigate(HomeRoute.Backups) }),
-                            backupNotice = schedule?.state?.collectAsState()?.value?.notice,
-                            sources = sources?.state?.collectAsState()?.value?.sources.orEmpty().associate { it.id to it.standing },
-                        )
+            backHandler(shown != HomeRoute.Library, back)
+            HomeScreen(shown, history = library != null, browse, more, navigate) {
+                saved.SaveableStateProvider("library") {
+                    CompositionLocalProvider(LocalRestoreDisplay provides display) {
+                        key(library, display?.visibility) {
+                            LibraryScreen(
+                                library,
+                                downloads = downloads,
+                                onDownloads = { navigate(HomeRoute.LibraryDownloads) },
+                                historyOnly = shown == HomeRoute.History,
+                                backHandler = backHandler,
+                                onLinkToSource = if (sources == null) null else ({ editionId, hiddenCategory ->
+                                    val listingVersion = published?.rows?.listingVersion ?: 0L
+                                    if (current() && listingVersion > 0) {
+                                        val started = PendingSourceLink(editionId, hiddenCategory, listingVersion, Agreement())
+                                        linkStarted = started
+                                        navigate(HomeRoute.LibrarySources)
+                                        sources.linkToSource(started)
+                                    }
+                                }),
+                                onRefresh = sources?.let { it::refresh },
+                                onCheckBackup = paired?.let { { navigate(HomeRoute.LibraryBackup) } },
+                                onScheduledBackups = schedule?.let { { navigate(HomeRoute.LibraryBackups) } },
+                                backupNotice = schedule?.state?.collectAsState()?.value?.notice,
+                                sources = sources?.state?.collectAsState()?.value?.sources.orEmpty().associate { it.id to it.standing },
+                            )
+                        }
                     }
                 }
             }
@@ -308,7 +330,7 @@ fun RenkanApp(
 @Composable
 private fun Sources(
     sources: Sources,
-    searching: Boolean,
+    route: HomeRoute,
     prefilled: String?,
     onPrefilledTaken: () -> Unit,
     isCurrent: () -> Boolean,
@@ -317,7 +339,9 @@ private fun Sources(
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit,
 ) {
     val saved = rememberSaveableStateHolder()
-    val state = sources.state.collectAsState().value
+    val searching = route == HomeRoute.Search || route == HomeRoute.LibrarySearch
+    val fromLibrary = route == HomeRoute.LibrarySources || route == HomeRoute.LibrarySearch
+    val state = key(sources) { sources.state.collectAsState().value }
     val browsing = state.browsing
     val opened = browsing?.opened
     val source = browsing?.source?.value
@@ -346,12 +370,16 @@ private fun Sources(
         browsing != null -> saved.SaveableStateProvider("browse:${browsing.source.value}") { SourceBrowseScreen(browsing, state, sources, leave, backHandler) }
         searching -> saved.SaveableStateProvider("search") { SourceSearchScreen(sources.found.collectAsState().value, state, sources, leave, prefilled, onPrefilledTaken) }
         else -> saved.SaveableStateProvider("list") {
-            SourcesScreen(state, sources, leave, onSearch = {
-                if (isCurrent()) {
-                    sources.resumeSearch()
-                    navigate(HomeRoute.Search)
-                }
-            })
+            SourcesScreen(
+                state, sources, leave,
+                backLabel = if (fromLibrary) "Back to library" else "Back to Browse",
+                onSearch = {
+                    if (isCurrent()) {
+                        sources.resumeSearch()
+                        navigate(if (fromLibrary) HomeRoute.LibrarySearch else HomeRoute.Search)
+                    }
+                },
+            )
         }
     }
     val link = state.link
@@ -378,7 +406,7 @@ private fun Repositories(
 ) {
     val saved = rememberSaveableStateHolder()
     var chosen by rememberSaveable { mutableStateOf<String?>(null) }
-    val state = repositories.state.collectAsState().value
+    val state = key(repositories) { repositories.state.collectAsState().value }
     val open = chosen?.let(::RepositoryId)?.takeIf { id -> !state.loaded || state.repositories.any { it.id == id } }
     LaunchedEffect(repositories, open) { repositories.open(open) }
     backHandler(true) { if (open != null) chosen = null else onBack() }

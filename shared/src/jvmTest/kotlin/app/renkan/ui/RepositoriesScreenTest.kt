@@ -71,7 +71,7 @@ import kotlinx.coroutines.flow.update
 @OptIn(ExperimentalTestApi::class)
 class RepositoriesScreenTest {
 
-    private class FakeRepositories(state: RepositoriesState, private val catalog: SourceCatalog? = null) : SourceRepositories {
+    internal class FakeRepositories(state: RepositoriesState, private val catalog: SourceCatalog? = null) : SourceRepositories {
         override val state = MutableStateFlow(state)
         val calls = mutableListOf<String>()
         val answers = mutableListOf<Pair<RepositoryId, RepositoryQuestion>>()
@@ -172,7 +172,10 @@ class RepositoriesScreenTest {
         body()
     }
 
-    private fun ComposeUiTest.openRepositories() = onNodeWithContentDescription("Extension repositories").performClick()
+    private fun ComposeUiTest.openRepositories() {
+        onNodeWithText("Browse").performClick()
+        onNodeWithText("Extension repositories").performClick()
+    }
 
     private fun ComposeUiTest.scrollTo(text: String) = onNode(hasScrollToNodeAction()).performScrollToNode(hasText(text, substring = true))
 
@@ -192,7 +195,7 @@ class RepositoriesScreenTest {
 
     @Test
     fun platformsWithoutRepositoriesOfferNone() = ui(null) {
-        onNodeWithContentDescription("Extension repositories").assertDoesNotExist()
+        onNodeWithText("Browse").assertDoesNotExist()
     }
 
     @Test
@@ -210,7 +213,9 @@ class RepositoriesScreenTest {
             onNodeWithText("You already added this repository.").assertIsDisplayed()
             onNodeWithText("Dismiss").performClick()
             assertAbsent("You already added")
-            onNodeWithContentDescription("Back to library").performClick()
+            onNodeWithContentDescription("Back to Browse").performClick()
+            onNodeWithText("Extension repositories").assertIsDisplayed()
+            onNodeWithText("Library").performClick()
             onNodeWithText("Your library is empty").assertIsDisplayed()
         }
     }
@@ -436,6 +441,8 @@ class RepositoriesScreenTest {
         runOnIdle { checkNotNull(back)() }
         onNodeWithText("Add repository").assertIsDisplayed()
         runOnIdle { checkNotNull(back)() }
+        onNodeWithText("Extension repositories").assertIsDisplayed()
+        runOnIdle { checkNotNull(back)() }
         onNodeWithText("Your library is empty").assertIsDisplayed()
     }
 
@@ -602,7 +609,7 @@ class RepositoriesScreenTest {
             assertShown("ID: 9007199254740993")
             val other = one.copy(id = RepositoryId("other"), origin = "https://other.example", address = "https://other.example/index.pb")
             repositories.state.update { it.copy(repositories = listOf(other)) }
-            onNodeWithContentDescription("Back to library").assertIsDisplayed()
+            onNodeWithContentDescription("Back to Browse").assertIsDisplayed()
             assertShown("From https://other.example")
             onNodeWithContentDescription("Back to repositories").assertDoesNotExist()
             assertEquals(null, repositories.state.value.opened)
@@ -616,7 +623,9 @@ class RepositoriesScreenTest {
         click("Show 2 sources")
         onNodeWithContentDescription("Back to repositories").performClick()
         onNodeWithText("Add repository").assertIsDisplayed()
-        onNodeWithContentDescription("Back to library").performClick()
+        onNodeWithContentDescription("Back to Browse").performClick()
+        onNodeWithText("Extension repositories").assertIsDisplayed()
+        onNodeWithText("Library").performClick()
         onNodeWithText("Your library is empty").assertIsDisplayed()
     }
 

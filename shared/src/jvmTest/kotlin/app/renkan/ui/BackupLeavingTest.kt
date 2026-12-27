@@ -121,7 +121,7 @@ class BackupLeavingTest {
         onNodeWithText("Closing the backup…").assertExists()
         val closingBack = runOnIdle { back }
         release.complete(Unit)
-        onNodeWithText("Library").assertExists()
+        onNodeWithText("Your library is empty").assertExists()
         runOnIdle { closingBack() }
         assertEquals(1, ends)
     }
@@ -144,6 +144,7 @@ class BackupLeavingTest {
                 backHandler = { enabled, action -> if (enabled) back = action },
             )
         }
+        onNodeWithText("More").performClick()
         onNodeWithText("Check a backup").performClick()
         runOnIdle { back(); back() }
         onNodeWithText("Closing the backup…").assertExists()
@@ -153,6 +154,7 @@ class BackupLeavingTest {
         assertEquals(emptyList(), sources.calls)
         release.complete(Unit)
         onNodeWithText("hello").assertExists()
+        assertEquals(listOf("search "), sources.calls.filter { it.startsWith("search ") })
         assertEquals(1, ends)
     }
 
