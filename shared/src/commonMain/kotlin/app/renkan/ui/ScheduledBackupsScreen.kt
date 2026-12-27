@@ -1,9 +1,8 @@
 package app.renkan.ui
 
+import androidx.compose.foundation.focusable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.ExperimentalLayoutApi
-import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
@@ -17,6 +16,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -24,6 +24,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -32,6 +33,8 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
@@ -89,7 +92,7 @@ internal fun ScheduledBackupsScreen(backups: ScheduledBackups, onBack: () -> Uni
             state.problem?.let { problem ->
                 Text(
                     problem.text(),
-                    Modifier.repositoryContent().semantics { liveRegion = LiveRegionMode.Polite },
+                    Modifier.repositoryContent().announceWhen(state.recovery == RecoveryState.Idle),
                     color = MaterialTheme.colorScheme.error,
                     style = MaterialTheme.typography.bodyMedium,
                 )
@@ -104,80 +107,84 @@ internal fun ScheduledBackupsScreen(backups: ScheduledBackups, onBack: () -> Uni
                     else -> Setup(state, backups)
                 }
             }
-            Recovery(state.recovery, backups)
+            BackupSection("Recover a library") { Recovery(state.recovery, backups) }
             onExport?.let { export ->
-                Heading("Export for another app")
-                Explanation("Saves a file of your library or one collection that ${ExportTarget.apps} can restore.")
-                OutlinedButton(onClick = export, modifier = Modifier.repositoryContent()) { Text("Export a backup") }
+                BackupSection("Export for another app") {
+                    Explanation("Saves a file of your library or one collection that ${ExportTarget.apps} can restore.")
+                    OutlinedButton(onClick = export, modifier = Modifier.repositoryContent()) { Text("Export a backup") }
+                }
             }
         }
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
+private fun Modifier.announceWhen(active: Boolean) = if (active) semantics { liveRegion = LiveRegionMode.Polite } else this
+
 @Composable
 private fun Running(state: ScheduleState, schedule: DailySchedule, backups: ScheduledBackups) {
-    Heading("Daily backup")
-    Line("Folder: ${state.folder}")
-    Line(if (state.paused) PAUSED else "Next copy is due ${schedule.nextDue.text}.")
-    Line(schedule.kept?.let { "Keeps the newest $it copies." } ?: "The number of copies to keep can't be read, so no copy is deleted.")
-    Line(if (schedule.notes) "Includes notes." else "Leaves out notes.")
-    Line(if (schedule.searches) "Includes saved searches." else "Leaves out saved searches.")
-    Line(if (schedule.encrypted) "Copies are encrypted." else "Copies aren't encrypted.")
-    Line(schedule.lastSuccess?.let { "Last saved ${it.text}." } ?: "No copy has been saved yet.")
-    Text(
-        schedule.latest.text(schedule.encrypted),
-        Modifier.repositoryContent().testTag(LATEST_COPY_TAG).semantics { liveRegion = LiveRegionMode.Polite },
-        style = MaterialTheme.typography.bodyMedium,
-    )
-    if (schedule.unfinished) Line("An unfinished copy is checked before the next one.")
-    if (state.backingUp) Line("Making a copy now…")
-    Button(onClick = backups::backUpNow, enabled = !state.working && !state.backingUp, modifier = Modifier.repositoryContent()) {
-        Text("Back up now")
+    BackupSection("Daily backup") {
+        Line("Folder: ${state.folder}")
+        Line(if (state.paused) PAUSED else "Next copy is due ${schedule.nextDue.text}.")
+        Line(schedule.kept?.let { "Keeps the newest $it copies." } ?: "The number of copies to keep can't be read, so no copy is deleted.")
+        Explanation(if (schedule.notes) "Includes notes." else "Leaves out notes.")
+        Explanation(if (schedule.searches) "Includes saved searches." else "Leaves out saved searches.")
+        Explanation(if (schedule.encrypted) "Copies are encrypted." else "Copies aren't encrypted.")
     }
-    Explanation(BACK_UP_NOW_EXPLANATION)
-    var kept by rememberSaveable(schedule.kept) { mutableStateOf((schedule.kept ?: SUGGESTED_KEPT).toString()) }
-    val count = kept.toIntOrNull()?.takeIf { it in FEWEST_KEPT_COPIES..MOST_KEPT_COPIES }
-    KeptField(kept) { kept = it }
-    FlowRow(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(onClick = { count?.let(backups::keep) }, enabled = count != null && count != schedule.kept && !state.working) {
-            Text("Change number to keep")
+    BackupSection("Latest backup") {
+        Line(schedule.lastSuccess?.let { "Last saved ${it.text}." } ?: "No copy has been saved yet.")
+        Text(
+            schedule.latest.text(schedule.encrypted),
+            Modifier.repositoryContent().testTag(LATEST_COPY_TAG).announceWhen(state.problem == null && state.recovery == RecoveryState.Idle),
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        if (schedule.unfinished) Line("An unfinished copy is checked before the next one.")
+        if (state.backingUp) Line("Making a copy now…")
+        Button(onClick = backups::backUpNow, enabled = !state.working && !state.backingUp, modifier = Modifier.repositoryContent()) {
+            Text("Back up now")
         }
-        if (state.paused) {
-            OutlinedButton(onClick = backups::resume, enabled = !state.working) { Text("Resume") }
-        } else {
-            OutlinedButton(onClick = backups::pause, enabled = !state.working) { Text("Pause") }
-        }
-        OutlinedButton(onClick = backups::changeFolder, enabled = !state.working) { Text("Change folder") }
-        OutlinedButton(onClick = backups::turnOff, enabled = !state.working) { Text("Turn off") }
+        Explanation(BACK_UP_NOW_EXPLANATION)
     }
-    Explanation("Pausing keeps the schedule's settings and copies.")
-    Explanation(OLD_FOLDER_COPIES)
-    Explanation("Turning off keeps every copy in the folder.")
-    Explanation(SEPARATE_SCHEDULE)
+    BackupSection("Schedule settings") {
+        var kept by rememberSaveable(schedule.kept) { mutableStateOf((schedule.kept ?: SUGGESTED_KEPT).toString()) }
+        val count = kept.toIntOrNull()?.takeIf { it in FEWEST_KEPT_COPIES..MOST_KEPT_COPIES }
+        KeptField(kept) { kept = it }
+        OutlinedButton(
+            onClick = { count?.let(backups::keep) },
+            enabled = count != null && count != schedule.kept && !state.working,
+            modifier = Modifier.repositoryContent(),
+        ) { Text("Change number to keep") }
+        HorizontalDivider()
+        OutlinedButton(
+            onClick = if (state.paused) backups::resume else backups::pause,
+            enabled = !state.working,
+            modifier = Modifier.repositoryContent(),
+        ) { Text(if (state.paused) "Resume" else "Pause") }
+        Explanation("Pausing keeps the schedule's settings and copies.")
+        HorizontalDivider()
+        OutlinedButton(onClick = backups::changeFolder, enabled = !state.working, modifier = Modifier.repositoryContent()) { Text("Change folder") }
+        Explanation(OLD_FOLDER_COPIES)
+        HorizontalDivider()
+        TurnOff(state, backups)
+    }
 }
 
-/** A schedule whose records can't be read, which can only be turned off. */
 @Composable
-private fun Unreadable(state: ScheduleState, backups: ScheduledBackups) {
-    Heading("Daily backup")
-    Line("Folder: ${state.folder}")
+private fun TurnOff(state: ScheduleState, backups: ScheduledBackups) {
     OutlinedButton(onClick = backups::turnOff, enabled = !state.working, modifier = Modifier.repositoryContent()) { Text("Turn off") }
     Explanation("Turning off keeps every copy in the folder.")
     Explanation(SEPARATE_SCHEDULE)
 }
 
 @Composable
-private fun Setup(state: ScheduleState, backups: ScheduledBackups) {
-    Heading("Daily backup is off")
-    Line(
-        "A copy holds a library of up to ${grouped(backups.rowLimit)} chapters and pages together. " +
-            "A larger library is refused before anything is written.",
-    )
-    Line(state.folder?.let { "Folder: $it" } ?: "No folder chosen.")
-    OutlinedButton(onClick = backups::chooseFolder, enabled = !state.working, modifier = Modifier.repositoryContent()) {
-        Text(if (state.folder == null) "Choose a folder" else "Choose another folder")
+private fun Unreadable(state: ScheduleState, backups: ScheduledBackups) {
+    BackupSection("Daily backup") {
+        Line("Folder: ${state.folder}")
+        TurnOff(state, backups)
     }
+}
+
+@Composable
+private fun Setup(state: ScheduleState, backups: ScheduledBackups) {
     var kept by rememberSaveable { mutableStateOf(SUGGESTED_KEPT.toString()) }
     var notes by rememberSaveable { mutableStateOf(false) }
     var searches by rememberSaveable { mutableStateOf(false) }
@@ -185,20 +192,34 @@ private fun Setup(state: ScheduleState, backups: ScheduledBackups) {
     var chosenEncryption by rememberSaveable { mutableStateOf(false) }
     val encrypted = chosenEncryption && state.encryptionAvailable
     val count = kept.toIntOrNull()?.takeIf { it in FEWEST_KEPT_COPIES..MOST_KEPT_COPIES }
-    KeptField(kept) { kept = it }
-    Choice("Include notes", notes) { notes = it }
-    Choice("Include saved searches", searches) { searches = it }
-    EncryptionChoice(state.encryptionAvailable, encrypted) { chosenEncryption = it }
-    if (!encrypted) {
-        Text(UNENCRYPTED_COPY_WARNING, Modifier.repositoryContent(), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
-        Choice("I understand", acknowledged) { acknowledged = it }
+    BackupSection("Daily backup is off") {
+        Line(
+            "A copy holds a library of up to ${grouped(backups.rowLimit)} chapters and pages together. " +
+                "A larger library is refused before anything is written.",
+        )
+        Line(state.folder?.let { "Folder: $it" } ?: "No folder chosen.")
+        OutlinedButton(onClick = backups::chooseFolder, enabled = !state.working, modifier = Modifier.repositoryContent()) {
+            Text(if (state.folder == null) "Choose a folder" else "Choose another folder")
+        }
+        KeptField(kept) { kept = it }
     }
-    val ready = encrypted || acknowledged
-    Button(
-        onClick = { if (count != null && ready) backups.turnOn(count, notes, searches, acknowledged && !encrypted, encrypted) },
-        enabled = state.folder != null && count != null && ready && !state.working,
-        modifier = Modifier.repositoryContent(),
-    ) { Text("Back up daily") }
+    BackupSection("Copy contents") {
+        Choice("Include notes", notes) { notes = it }
+        Choice("Include saved searches", searches) { searches = it }
+    }
+    BackupSection("Encryption") {
+        EncryptionChoice(state.encryptionAvailable, encrypted) { chosenEncryption = it }
+        if (!encrypted) {
+            Text(UNENCRYPTED_COPY_WARNING, Modifier.repositoryContent(), color = MaterialTheme.colorScheme.error, style = MaterialTheme.typography.bodyMedium)
+            Choice("I understand", acknowledged) { acknowledged = it }
+        }
+        val ready = encrypted || acknowledged
+        Button(
+            onClick = { if (count != null && ready) backups.turnOn(count, notes, searches, acknowledged && !encrypted, encrypted) },
+            enabled = state.folder != null && count != null && ready && !state.working,
+            modifier = Modifier.repositoryContent(),
+        ) { Text("Back up daily") }
+    }
 }
 
 @Composable
@@ -227,12 +248,16 @@ internal fun Choice(label: String, checked: Boolean, enabled: Boolean = true, on
     }
 }
 
-@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Recovery(recovery: RecoveryState, backups: ScheduledBackups) {
-    Heading("Recover a library")
     Explanation("Renkan checks every copy in the folder you choose and recovers only into an empty library. It never merges a copy into a library.")
     var typedSecret by remember(recovery is RecoveryState.Found || recovery == RecoveryState.Checking) { mutableStateOf("") }
+    val busy = recovery == RecoveryState.Checking || recovery is RecoveryState.Recovering
+    OutlinedButton(
+        onClick = { typedSecret = ""; backups.findCopies() },
+        enabled = !busy,
+        modifier = Modifier.repositoryContent(),
+    ) { Text("Choose a folder to recover from") }
     val status = when (recovery) {
         RecoveryState.Idle -> null
         RecoveryState.Checking -> "Checking the copies…"
@@ -243,7 +268,16 @@ private fun Recovery(recovery: RecoveryState, backups: ScheduledBackups) {
             ?: "This folder has no intact copy."
     }
     status?.let {
-        Text(it, Modifier.repositoryContent().testTag(RECOVERY_STATUS_TAG).semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
+        val result = remember { FocusRequester() }
+        Text(
+            it,
+            Modifier.repositoryContent().testTag(RECOVERY_STATUS_TAG).focusRequester(result).focusable()
+                .announceWhen(recovery !is RecoveryState.Found || !recovery.wrongSecret),
+            style = MaterialTheme.typography.bodyMedium,
+        )
+        if (recovery == RecoveryState.Checking) {
+            LaunchedEffect(result) { result.requestFocus() }
+        }
     }
     if (recovery is RecoveryState.Found) {
         val firstSchedule = recovery.schedules.indexOfFirst { it.newest.run != null }
@@ -251,6 +285,7 @@ private fun Recovery(recovery: RecoveryState, backups: ScheduledBackups) {
             val newest = copies.newest
             val madeNow = newest.run == null
             if (index > 0) {
+                HorizontalDivider()
                 Line(
                     when {
                         madeNow -> "The newest intact copy made with Back up now is from ${newest.created.text}."
@@ -277,11 +312,7 @@ private fun Recovery(recovery: RecoveryState, backups: ScheduledBackups) {
         }
         UnlockCopies(recovery, typedSecret, { typedSecret = it }, backups::unlockCopies)
     }
-    val busy = recovery == RecoveryState.Checking || recovery is RecoveryState.Recovering
-    FlowRow(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        OutlinedButton(onClick = { typedSecret = ""; backups.findCopies() }, enabled = !busy) { Text("Choose a folder to recover from") }
-        if (recovery != RecoveryState.Idle && !busy) TextButton(onClick = backups::dismissRecovery) { Text("Dismiss") }
-    }
+    if (recovery != RecoveryState.Idle && !busy) TextButton(onClick = backups::dismissRecovery) { Text("Dismiss") }
 }
 
 /** When [this] copy was made, and its run, or that it was made with Back up now. */

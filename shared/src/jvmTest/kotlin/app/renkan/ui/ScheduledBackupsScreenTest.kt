@@ -1,19 +1,38 @@
 package app.renkan.ui
 
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.runtime.saveable.SaveableStateRegistry
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
+import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
+import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsOff
+import androidx.compose.ui.test.getUnclippedBoundsInRoot
+import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isHeading
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithTag
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.test.v2.runDesktopComposeUiTest
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import app.renkan.backup.BACKUP_GETS_OLD_AFTER_DAYS
 import app.renkan.backup.BackupNotice
 import app.renkan.backup.CopyFileProblem
@@ -32,6 +51,7 @@ import app.renkan.backup.UNENCRYPTED_COPY_WARNING
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlinx.coroutines.flow.MutableStateFlow
 
 @OptIn(ExperimentalTestApi::class)
@@ -60,6 +80,103 @@ class ScheduledBackupsScreenTest {
 
     private val folder = "/private/backups/folder"
     private val running = DailySchedule(7, notes = false, searches = false, Moment(2, "tomorrow"), Moment(1, "today"), CopyOutcome.Saved, unfinished = false)
+
+    @Test
+    fun theLibraryNoticeWrapsItsActionBelowTheMessageAtLargeType() = runDesktopComposeUiTest(width = 360, height = 640) {
+        setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 2f)) {
+                BackupNoticeBar(BackupNotice.Old, onOpen = {})
+            }
+        }
+        val message = onNodeWithTag(BACKUP_NOTICE_TAG).assertIsDisplayed().getUnclippedBoundsInRoot()
+        val action = onNodeWithText("Open Backups").assertIsDisplayed().getUnclippedBoundsInRoot()
+        assertTrue(action.top >= message.bottom && action.bottom - action.top >= 48.dp && action.right <= 360.dp)
+    }
+
+    @Test
+    fun setupSeparatesContentsAndEncryptionFromRecoveryAndExport() = runComposeUiTest {
+        val schedule = FakeSchedule(ScheduleState(loaded = true, folder = folder))
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}, onExport = {}) }
+        onNodeWithText(NO_SECRET_STORE).assertExists()
+        onNodeWithText(UNENCRYPTED_COPY_WARNING).assertExists()
+        onNodeWithText("Back up daily").assertIsNotEnabled()
+        val headings = onAllNodes(isHeading()).fetchSemanticsNodes().map { it.config[SemanticsProperties.Text].single().text }
+        assertEquals(listOf("Daily backup is off", "Copy contents", "Encryption", "Recover a library", "Export for another app"), headings)
+    }
+
+    @Test
+    fun aPausedScheduleKeepsTheLastSuccessAndOffersAnIndependentRetry() = runComposeUiTest {
+        val failed = running.copy(latest = CopyOutcome.Full)
+        val schedule = FakeSchedule(ScheduleState(loaded = true, folder = folder, scheduled = true, paused = true, schedule = failed))
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
+        onNodeWithText("Last saved today.").assertExists()
+        onNodeWithText("The latest copy failed because the folder's disk is too full.").assertExists()
+        onNodeWithText("Back up now").performScrollTo().performClick()
+        assertEquals(listOf("backUpNow"), schedule.calls)
+        onNodeWithText("Resume").assertIsEnabled()
+        onNodeWithText("Latest backup").assert(isHeading())
+        onNodeWithText("Schedule settings").assert(isHeading())
+    }
+
+    @Test
+    fun onlyTheWrongSecretIsAnnouncedWhileTheLastBackupAndSettingsProblemStayVisible() = runComposeUiTest {
+        val locked = RecoveryState.Found(emptyList(), mapOf(CopyFileProblem.Locked to 1), wrongSecret = true)
+        val schedule = FakeSchedule(ScheduleState(loaded = true, schedule = running, problem = ScheduleProblem.SameFolder, recovery = locked))
+        setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
+        val polite = SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)
+        onNodeWithText("That is already the schedule's folder.").assertExists()
+        onNodeWithTag(LATEST_COPY_TAG).assertExists()
+        onAllNodes(polite).assertCountEquals(1)
+        onNode(polite).assert(hasText("That recovery secret doesn't open", substring = true))
+        schedule.state.value = schedule.state.value.copy(recovery = RecoveryState.Idle)
+        onNode(polite).assert(hasText("That is already the schedule's folder."))
+        schedule.state.value = schedule.state.value.copy(problem = null)
+        onNodeWithTag(LATEST_COPY_TAG).assert(polite)
+    }
+
+    @Test
+    fun theTypedSecretStaysOutOfSavedStateAndTextSemantics() = runComposeUiTest {
+        val locked = RecoveryState.Found(emptyList(), mapOf(CopyFileProblem.Locked to 1))
+        val schedule = FakeSchedule(ScheduleState(loaded = true, recovery = locked))
+        val saved = SaveableStateRegistry(null) { true }
+        setContent {
+            CompositionLocalProvider(LocalSaveableStateRegistry provides saved) {
+                ScheduledBackupsScreen(schedule, onBack = {})
+            }
+        }
+        val typed = "synthetic-recovery-value"
+        onNodeWithText("Recovery secret", substring = true).performScrollTo().performTextReplacement(typed)
+        onNodeWithText("Open encrypted copies").assertIsEnabled()
+        val field = onNode(SemanticsMatcher.keyIsDefined(SemanticsProperties.Password), useUnmergedTree = true).fetchSemanticsNode()
+        assertFalse(typed in field.config[SemanticsProperties.EditableText].text)
+        assertFalse(typed in runOnIdle { saved.performSave() }.toString())
+        assertFalse(typed in field.config.getOrNull(SemanticsProperties.InputText)?.text.orEmpty())
+    }
+
+    @Test
+    fun tabReachesTheNewestCopyThenItsFallbackAfterChoosingAFolder() = runDesktopComposeUiTest(width = 360, height = 640) {
+        val schedule = FakeSchedule(ScheduleState(loaded = true, scheduled = true, folder = folder, schedule = running))
+        setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, 2f)) {
+                ScheduledBackupsScreen(schedule, onBack = {})
+            }
+        }
+        onNodeWithText("Turn off").requestFocus().performKeyInput { pressKey(Key.Tab) }
+        val choose = onNodeWithText("Choose a folder to recover from")
+        choose.assertIsFocused().assertIsDisplayed().performKeyInput { pressKey(Key.Enter) }
+        assertEquals(listOf("findCopies"), schedule.calls)
+        schedule.state.value = schedule.state.value.copy(recovery = RecoveryState.Checking)
+        choose.assertIsNotEnabled()
+        val pair = ScheduleCopies(FoundCopy("s", 4, Moment(4, "Monday")), FoundCopy("s", 3, Moment(3, "Sunday")))
+        schedule.state.value = schedule.state.value.copy(recovery = RecoveryState.Found(listOf(pair), emptyMap()))
+        choose.performKeyInput { pressKey(Key.Tab) }
+        onNodeWithText("Recover the copy from Monday").assertIsFocused().assertIsDisplayed().performKeyInput { pressKey(Key.Tab) }
+        val fallback = onNodeWithText("Recover the earlier copy from Sunday").assertIsFocused().assertIsDisplayed()
+        val bounds = fallback.getUnclippedBoundsInRoot()
+        assertTrue(bounds.bottom - bounds.top >= 48.dp && bounds.left >= 0.dp && bounds.right <= 360.dp && bounds.bottom <= 640.dp)
+        fallback.performKeyInput { pressKey(Key.Enter) }
+        assertEquals(listOf("findCopies", "recover 3"), schedule.calls)
+    }
 
     @Test
     fun theWarningBlocksTheFirstScheduleUntilAcknowledged() = runComposeUiTest {
@@ -313,6 +430,10 @@ class ScheduledBackupsScreenTest {
         setContent { ScheduledBackupsScreen(schedule, onBack = {}) }
         onNodeWithText("The schedule's settings could not be read or saved.").assertExists()
         onNodeWithText("Back up daily").assertDoesNotExist()
+        onNodeWithText("Back up now").assertDoesNotExist()
+        onNodeWithText("Change folder").assertDoesNotExist()
+        onNodeWithText("Pause").assertDoesNotExist()
+        onNodeWithText("Change number to keep").assertDoesNotExist()
         onNodeWithText("Turn off").performScrollTo().performClick()
         assertEquals(listOf("turnOff"), schedule.calls)
     }

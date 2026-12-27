@@ -1,7 +1,7 @@
 package app.renkan.ui
 
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
 import androidx.compose.material3.MaterialTheme
@@ -25,14 +25,14 @@ internal const val BACKUP_NOTICE_TAG = "backup-notice"
 @Composable
 internal fun BackupNoticeBar(notice: BackupNotice, onOpen: () -> Unit) {
     Surface(color = MaterialTheme.colorScheme.errorContainer, contentColor = MaterialTheme.colorScheme.onErrorContainer) {
-        Row(
+        FlowRow(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
             horizontalArrangement = Arrangement.spacedBy(12.dp),
-            verticalAlignment = Alignment.CenterVertically,
+            itemVerticalAlignment = Alignment.CenterVertically,
         ) {
             Text(
                 notice.text(),
-                Modifier.weight(1f).testTag(BACKUP_NOTICE_TAG).semantics { liveRegion = LiveRegionMode.Polite },
+                Modifier.testTag(BACKUP_NOTICE_TAG).semantics { liveRegion = LiveRegionMode.Polite },
                 style = MaterialTheme.typography.bodyMedium,
             )
             TextButton(onClick = onOpen) { Text("Open Backups") }
