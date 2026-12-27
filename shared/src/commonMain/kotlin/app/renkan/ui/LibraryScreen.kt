@@ -26,7 +26,8 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.itemsIndexed
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.verticalScroll
@@ -37,7 +38,6 @@ import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
@@ -51,15 +51,12 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.Saver
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,8 +66,14 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
@@ -95,6 +98,7 @@ import app.renkan.library.LocalLibrary
 import app.renkan.library.editionsFor
 import app.renkan.library.downloads.Downloads
 import app.renkan.library.historyFor
+import app.renkan.library.isHidden
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.CategoryImpact
 import app.renkan.library.storage.ChapterGroup
@@ -162,10 +166,12 @@ fun LibraryScreen(
     downloads: Downloads? = null,
     onDownloads: () -> Unit = {},
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
+    selection: EditionSelection? = null,
+    onSelection: ((EditionSelection?) -> Unit)? = null,
 ) {
     val display = LocalRestoreDisplay.current
-    val visibility = display?.visibility
-    val listed = display?.rows ?: key(library) { library?.state?.collectAsState()?.value ?: LibraryState(loaded = true) }
+    val visibility = display?.visibility ?: remember(library) { RestoreVisibility() }
+    val listed = display?.publication?.rows ?: key(library) { library?.state?.collectAsState()?.value ?: LibraryState(loaded = true) }
     val stale = !listed.categoriesCurrent && listed.listingVersion > 0
     val failedListing = stale && !listed.updatingPrivacy
     val state = if (!failedListing) listed else listed.copy(
@@ -175,21 +181,32 @@ fun LibraryScreen(
         history = emptyList(),
     )
     var dialog by remember(library) { mutableStateOf<LibraryDialog?>(null) }
-    var filter by visibility?.filter ?: rememberSaveable(stateSaver = LibraryFilterSaver) { mutableStateOf<LibraryFilter>(LibraryFilter.All) }
-    val reveal: MutableState<Boolean> = visibility?.reveal ?: rememberSaveable { mutableStateOf(false) }
-    var showHidden by reveal
+    var filter by visibility.filter
+    var showHidden by visibility.reveal
     val shownFilter = state.shownFilter(filter, showHidden)
     if (state.categoriesCurrent && shownFilter != filter) SideEffect { filter = shownFilter }
-    val chapters = remember(historyOnly, downloads, state.listingVersion, shownFilter, showHidden, state.writable, stale) {
-        downloads?.takeIf { !historyOnly && it.canRequest && state.writable && !stale }?.let(::ChapterDownloads)
+    var local by remember(library, visibility, historyOnly) { mutableStateOf<EditionSelection?>(null) }
+    val select = onSelection ?: { next: EditionSelection? -> local = next }
+    val selected = if (onSelection == null) local else selection
+    val detail = selected?.takeUnless { historyOnly }?.resolve(state, visibility, shownFilter, showHidden)
+    val suspended = selected != null && state.updatingPrivacy && !historyOnly
+    if (selected != null && detail == null && !suspended) SideEffect { select(null) }
+    val chapters = remember(detail != null, selected, downloads, state.listingVersion, shownFilter, showHidden, state.writable, stale) {
+        downloads?.takeIf { detail != null && it.canRequest && state.writable && !stale }?.let(::ChapterDownloads)
     }
-    if (chapters != null) {
-        backHandler(chapters.selecting != null) { chapters.select(null) }
-        DownloadConfirmation(chapters)
+    val leaveDetail: () -> Unit = {
+        if (chapters?.selecting != null) chapters.select(null) else select(null)
     }
+    if (detail != null) backHandler(true, leaveDetail)
+    if (chapters != null) DownloadConfirmation(chapters)
     val showBackupNotice = backupNotice != null && onScheduledBackups != null
     Scaffold(
-        modifier = modifier,
+        modifier = modifier.onPreviewKeyEvent {
+            if (detail != null && it.key == Key.Escape && it.type == KeyEventType.KeyDown) {
+                leaveDetail()
+                true
+            } else false
+        },
         topBar = {
             Column {
                 if (historyOnly) {
@@ -265,20 +282,27 @@ fun LibraryScreen(
         when {
             !state.loaded -> Box(contentModifier)
             library == null -> EmptyLibrary(contentModifier) { onCheckBackup?.let { CheckBackupButton(it) } }
-            !historyOnly && state.editions.isEmpty() && state.history.isEmpty() -> EmptyLibrary(contentModifier) {
+            !historyOnly && !suspended && state.editions.isEmpty() && state.history.isEmpty() -> EmptyLibrary(contentModifier) {
                 AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, rescan = state.hasLocalFiles)
                 OutsideButton(state, library) { dialog = LibraryDialog.Outside }
-                if (visibility != null && state.categories.any { it.hidden }) {
+                if (display?.publication?.restoreLifetime != null && state.categories.any { it.hidden }) {
                     HiddenChip(showHidden) { showHidden = it }
                 }
             }
             else -> LibraryContent(
                 state = state,
                 library = library,
+                detail = detail,
+                selection = selected,
+                select = select,
                 filter = shownFilter,
-                onFilter = { filter = it },
+                onFilter = {
+                    if (it != shownFilter) select(null)
+                    filter = it
+                },
                 showHidden = showHidden,
                 onShowHidden = { reveal ->
+                    if (reveal != showHidden) select(null)
                     showHidden = reveal
                     if (!reveal && (filter as? LibraryFilter.Category)?.chosenHidden == true) filter = LibraryFilter.All
                 },
@@ -294,11 +318,13 @@ fun LibraryScreen(
         }
     }
     if (library != null) dialog?.let { open ->
-        if (failedListing && open != LibraryDialog.Outside) {
-            if (open !is LibraryDialog.EditionCategories) SideEffect { dialog = null }
+        if (open is LibraryDialog.EditionCategories && suspended) return@let
+        val withdrawn = open is LibraryDialog.EditionCategories && open.editionId != detail?.id
+        if (withdrawn || failedListing && open != LibraryDialog.Outside) {
+            SideEffect { dialog = null }
         } else {
             val actions = key(open) { dialogActions(library, listed.listingVersion) }
-            LibraryDialogs(open, state, if (open == LibraryDialog.Outside) library else actions, shownFilter, onLinkToSource, sources) { next ->
+            LibraryDialogs(open, state, if (open == LibraryDialog.Outside) library else actions, detail, onLinkToSource, sources) { next ->
                 if (open == LibraryDialog.Outside || actions.current()) dialog = next
             }
         }
@@ -306,27 +332,8 @@ fun LibraryScreen(
     state.question?.let { QuestionDialog(it) }
 }
 
-/** Keeps a [LibraryFilter] as a string, which every platform can save. */
-private val LibraryFilterSaver = Saver<LibraryFilter, String>(
-    save = { filter ->
-        when (filter) {
-            LibraryFilter.All -> "all"
-            LibraryFilter.Favorites -> "favorites"
-            is LibraryFilter.Category -> if (filter.chosenHidden) "hidden:${filter.id.value}" else "category:${filter.id.value}"
-        }
-    },
-    restore = { saved ->
-        when {
-            saved == "favorites" -> LibraryFilter.Favorites
-            saved.startsWith("hidden:") -> LibraryFilter.Category(CategoryId(saved.removePrefix("hidden:")), chosenHidden = true)
-            saved.startsWith("category:") -> LibraryFilter.Category(CategoryId(saved.removePrefix("category:")))
-            else -> LibraryFilter.All
-        }
-    },
-)
-
 /** An open category becoming hidden needs a new choice, even when hidden chips are already shown. */
-private fun LibraryState.shownFilter(filter: LibraryFilter, showHidden: Boolean): LibraryFilter {
+internal fun LibraryState.shownFilter(filter: LibraryFilter, showHidden: Boolean): LibraryFilter {
     if (filter !is LibraryFilter.Category) return filter
     val category = categories.firstOrNull { it.id == filter.id } ?: return LibraryFilter.All
     return when {
@@ -475,6 +482,9 @@ private fun Status(state: LibraryState, library: LocalLibrary, noticeLines: Int,
 private fun LibraryContent(
     state: LibraryState,
     library: LocalLibrary,
+    detail: LibraryEdition?,
+    selection: EditionSelection?,
+    select: (EditionSelection?) -> Unit,
     filter: LibraryFilter,
     onFilter: (LibraryFilter) -> Unit,
     showHidden: Boolean,
@@ -489,16 +499,11 @@ private fun LibraryContent(
     modifier: Modifier = Modifier,
 ) {
     val history = state.historyFor(includeHidden = showHidden)
-    // A hidden category is revealed by the filter that chose it. Another listing, filter or reveal ends
-    // what was agreed here, and crossing the two panes keeps it.
-    val revealed = (filter as? LibraryFilter.Category)?.takeIf { it.chosenHidden }?.id
-    val agreement = remember(library, state.listingVersion, filter, showHidden) { Agreement() }
-    DisposableEffect(agreement) { onDispose { agreement.end() } }
     if (historyOnly) {
         History(history, heading = false, onOpen = library::openChapter, modifier = modifier)
     } else Panes(
-        state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
-        revealed, agreement, onLinkToSource, chapters, modifier,
+        state, library, history, detail, selection, select, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
+        onLinkToSource, chapters, modifier,
     )
 }
 
@@ -507,6 +512,9 @@ private fun Panes(
     state: LibraryState,
     library: LocalLibrary,
     history: List<LibraryHistoryEntry>,
+    detail: LibraryEdition?,
+    selection: EditionSelection?,
+    select: (EditionSelection?) -> Unit,
     filter: LibraryFilter,
     onFilter: (LibraryFilter) -> Unit,
     showHidden: Boolean,
@@ -515,21 +523,34 @@ private fun Panes(
     onRefresh: ((EditionId) -> Unit)?,
     sources: Map<SourceInstanceId, SourceStanding>,
     onCheckBackup: (() -> Unit)?,
-    revealed: CategoryId?,
-    agreement: Agreement,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
     chapters: ChapterDownloads?,
     modifier: Modifier = Modifier,
 ) {
+    val list = rememberLazyListState()
+    if (state.updatingPrivacy && selection != null) return
+    val visit = remember(library, selection, state.listingVersion, filter, showHidden) { Agreement() }
+    DisposableEffect(visit) { onDispose { visit.end() } }
+    val agreement = if (detail != null) remember(library, selection, state.listingVersion, filter, showHidden, visit) { Agreement() } else null
+    if (agreement != null) DisposableEffect(agreement) { onDispose { agreement.end() } }
     BoxWithConstraints(modifier.fillMaxWidth()) {
         val wide = maxWidth >= TwoPaneWidth
         Row(Modifier.fillMaxSize()) {
-            Editions(
-                state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
-                revealed, agreement, onLinkToSource, chapters, Modifier.weight(1f).fillMaxHeight(),
-            )
-            if (wide) {
-                VerticalDivider()
+            if (wide || detail == null) {
+                Editions(
+                    state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onCheckBackup,
+                    list, visit, select, Modifier.weight(1f).fillMaxHeight(),
+                )
+            }
+            if (wide) VerticalDivider()
+            if (detail != null && agreement != null) key(selection) {
+                EditionScreen(
+                    detail, state, library, agreement,
+                    { onDialog(LibraryDialog.EditionCategories(detail.id)) }, onRefresh, sources, onLinkToSource,
+                    (filter as? LibraryFilter.Category)?.takeIf { it.chosenHidden }?.id, chapters,
+                    onBack = { select(null) }, modifier = Modifier.weight(1f).fillMaxHeight(),
+                )
+            } else if (wide) {
                 History(history, heading = true, onOpen = library::openChapter, modifier = Modifier.width(HistoryWidth).fillMaxHeight())
             }
         }
@@ -545,13 +566,10 @@ private fun Editions(
     showHidden: Boolean,
     onShowHidden: (Boolean) -> Unit,
     onDialog: (LibraryDialog) -> Unit,
-    onRefresh: ((EditionId) -> Unit)?,
-    sources: Map<SourceInstanceId, SourceStanding>,
     onCheckBackup: (() -> Unit)?,
-    revealed: CategoryId?,
-    agreement: Agreement,
-    onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
-    chapters: ChapterDownloads?,
+    list: LazyListState,
+    visit: Agreement,
+    select: (EditionSelection?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
     if (state.editions.isEmpty()) {
@@ -562,24 +580,24 @@ private fun Editions(
         }
         return
     }
-    val idle = state.activity == null && state.writable
-    val shown = state.editionsFor(filter)
+    val shown = state.editionsFor(filter).filter { it.removedAt == null }
     LazyColumn(
+        state = list,
         modifier = modifier,
         contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
     ) {
-        item {
+        item(key = "add") {
             Box(Modifier.widthIn(max = ContentWidth).fillMaxWidth()) {
                 AddButtons(library, enabled = state.canStartAction, centered = false, onCheckBackup = null, rescan = state.hasLocalFiles)
             }
         }
-        item { OutsideButton(state, library) { onDialog(LibraryDialog.Outside) } }
-        item {
+        item(key = "outside") { OutsideButton(state, library) { onDialog(LibraryDialog.Outside) } }
+        item(key = "filters") {
             Filters(state, filter, onFilter, showHidden, onShowHidden, Modifier.padding(top = 16.dp).widthIn(max = ContentWidth).fillMaxWidth())
         }
         if (shown.isEmpty()) {
-            item {
+            item(key = "empty") {
                 Text(
                     text = state.emptyMessage(filter),
                     style = MaterialTheme.typography.bodyLarge,
@@ -589,31 +607,23 @@ private fun Editions(
             }
         }
         for (edition in shown) {
-            val actions = chapters?.takeIf { edition.sourceId != null && edition.fromSource && (it.selecting == null || it.selecting?.id == edition.id) }
-            // A source can list thousands of chapters, so each is an item of its own in the edition's card.
             item(key = "edition:${edition.id.value}", contentType = "edition") {
-                CardPart(first = true, last = edition.chapters.isEmpty(), Modifier.padding(top = 16.dp)) {
-                    EditionHeader(
-                        edition, state.categories, state.writable, idle, library, onDialog, onRefresh,
-                        edition.sourceId?.let(sources::get), onLinkToSource, revealed, sources, actions,
-                    )
-                }
-            }
-            itemsIndexed(edition.chapters, key = { _, chapter -> "chapter:${chapter.id.value}" }, contentType = { _, _ -> "chapter" }) { index, chapter ->
-                CardPart(first = false, last = index == edition.chapters.lastIndex) {
-                    if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant)
-                    val selectable = actions?.takeIf { chapter.listedBySource }
-                    if (selectable?.selecting != null) SelectableChapter(chapter, selectable)
-                    else Chapter(
-                        chapter,
-                        edition.label(),
-                        chapters?.selecting == null && state.canOpen(edition, chapter),
-                        state.writable,
-                        state.canStartAction,
-                        library,
-                        edition.linkFor(state.listingVersion, revealed, agreement),
-                        onSelect = selectable?.let { { it.select(edition, chapter.id) } },
-                    )
+                CardPart(first = true, last = true, Modifier.padding(top = 12.dp)) {
+                    Column(
+                        Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                            .clickable(role = Role.Button, onClickLabel = "Open edition", enabled = !state.staleListing) {
+                                val current = library.state.value
+                                if (visit.active && current.listingVersion == state.listingVersion &&
+                                    !current.staleListing && current.shownFilter(filter, showHidden) == filter &&
+                                    current.isHidden(edition) == state.isHidden(edition) && edition in current.editionsFor(filter)
+                                ) select(EditionSelection(edition.id, filter, showHidden, state.isHidden(edition)))
+                            }
+                            .padding(horizontal = 16.dp, vertical = 8.dp),
+                    ) {
+                        Text(edition.seriesTitle, style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+                        edition.editionName?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
+                        Text(edition.chapterCount(), style = MaterialTheme.typography.bodySmall)
+                    }
                 }
             }
         }
@@ -661,7 +671,7 @@ private fun CategoryChip(category: LibraryCategory, filter: LibraryFilter, onFil
 
 /** One list item of a card that consists of several, rounded where the card starts and ends. */
 @Composable
-private fun CardPart(first: Boolean, last: Boolean, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
+internal fun CardPart(first: Boolean, last: Boolean, modifier: Modifier = Modifier, content: @Composable ColumnScope.() -> Unit) {
     val whole = MaterialTheme.shapes.large
     val square = CornerSize(0.dp)
     Surface(
@@ -679,19 +689,21 @@ private fun CardPart(first: Boolean, last: Boolean, modifier: Modifier = Modifie
 }
 
 @Composable
-private fun EditionHeader(
+internal fun EditionHeader(
     edition: LibraryEdition,
     categories: List<LibraryCategory>,
     writable: Boolean,
     idle: Boolean,
     library: LocalLibrary,
-    onDialog: (LibraryDialog) -> Unit,
+    onCategories: () -> Unit,
     onRefresh: ((EditionId) -> Unit)?,
     standing: SourceStanding?,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
     revealed: CategoryId?,
     sources: Map<SourceInstanceId, SourceStanding>,
     downloads: ChapterDownloads?,
+    agreement: Agreement,
+    listingVersion: Long,
 ) {
     Row(Modifier.padding(start = 16.dp, end = 4.dp, top = 8.dp, bottom = 8.dp)) {
         Column(Modifier.weight(1f)) {
@@ -716,49 +728,42 @@ private fun EditionHeader(
         val canLink = !edition.fromSource && edition.removedAt == null && !edition.hasFile &&
             edition.importedFrom?.canLinkToSource(edition.importedSource, sources) == true
         Menu("More actions for ${edition.label()}", edition) { edition, close ->
+            fun act(action: () -> Unit) {
+                close()
+                val current = library.state.value
+                if (agreement.active && !current.staleListing && current.listingVersion == listingVersion &&
+                    edition in current.editions
+                ) action()
+            }
+
             if (onLinkToSource != null && canLink) {
                 DropdownMenuItem(
                     text = { Text("Link to its source") },
                     enabled = writable,
-                    onClick = {
-                        close()
-                        onLinkToSource(edition.id, revealed)
-                    },
+                    onClick = { act { onLinkToSource(edition.id, revealed) } },
                 )
             }
             if (edition.fromSource && onRefresh != null) {
                 DropdownMenuItem(
                     text = { Text("Check for new chapters") },
                     enabled = writable,
-                    onClick = {
-                        close()
-                        onRefresh(edition.id)
-                    },
+                    onClick = { act { onRefresh(edition.id) } },
                 )
             }
             DropdownMenuItem(
                 text = { Text(if (edition.favorite) "Remove from favorites" else "Add to favorites") },
                 enabled = writable,
-                onClick = {
-                    close()
-                    library.setFavorite(edition.id, !edition.favorite)
-                },
+                onClick = { act { library.setFavorite(edition.id, !edition.favorite) } },
             )
             DropdownMenuItem(
                 text = { Text("Categories…") },
                 enabled = writable,
-                onClick = {
-                    close()
-                    onDialog(LibraryDialog.EditionCategories(edition.id))
-                },
+                onClick = { act(onCategories) },
             )
             DropdownMenuItem(
                 text = { Text("Remove from library") },
                 enabled = idle,
-                onClick = {
-                    close()
-                    library.removeEdition(edition.id)
-                },
+                onClick = { act { library.removeEdition(edition.id) } },
             )
         }
     }
@@ -964,7 +969,7 @@ private fun LibraryChapter.downloadDetail(): String? = when {
  * The link a chapter of this edition is offered, or null when the edition cannot be linked: only a title
  * that came from a backup, without a source and not removed, is linked chapter by chapter.
  */
-private fun LibraryEdition.linkFor(listingVersion: Long, hiddenCategory: CategoryId?, agreement: Agreement): ChapterLink? =
+internal fun LibraryEdition.linkFor(listingVersion: Long, hiddenCategory: CategoryId?, agreement: Agreement): ChapterLink? =
     if (importedFrom == null || fromSource || removedAt != null) null else ChapterLink(hiddenCategory, listingVersion, agreement)
 
 private fun Instant.futureDate(offset: Duration): String = "Future date · ${localDate(offset)}"
@@ -1037,7 +1042,7 @@ private fun LibraryDialogs(
     dialog: LibraryDialog,
     state: LibraryState,
     library: LocalLibrary,
-    filter: LibraryFilter,
+    detail: LibraryEdition?,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
     standings: Map<SourceInstanceId, SourceStanding>,
     onDialog: (LibraryDialog?) -> Unit,
@@ -1046,13 +1051,7 @@ private fun LibraryDialogs(
     when (dialog) {
         LibraryDialog.ManageCategories -> ManageCategoriesDialog(state.categories, library, onDialog)
         is LibraryDialog.EditionCategories -> {
-            val edition = state.editions.firstOrNull { it.id == dialog.editionId }
-                ?.takeIf { it.importedFrom == null || it in state.editionsFor(filter) }
-            if (edition != null) {
-                EditionCategoriesDialog(edition, state.categories, library) { onDialog(null) }
-            } else if (state.categoriesCurrent) {
-                SideEffect { onDialog(null) }
-            }
+            if (detail != null) EditionCategoriesDialog(detail, state.categories, library) { onDialog(null) }
         }
         is LibraryDialog.RenameCategory -> {
             val category = state.categories.firstOrNull { it.id == dialog.categoryId }

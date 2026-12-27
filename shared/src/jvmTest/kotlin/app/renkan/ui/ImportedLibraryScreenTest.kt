@@ -22,6 +22,7 @@ import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryActivity
+import app.renkan.library.LibraryCategory
 import app.renkan.library.LibraryController
 import app.renkan.library.LibraryEdition
 import app.renkan.library.LibraryState
@@ -37,6 +38,7 @@ import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.PathDocuments
 import app.renkan.library.index.TestImages.png
 import app.renkan.library.index.TestZip
+import app.renkan.library.storage.ImportedOrigin
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportOutcome
 import app.renkan.library.storage.ImportRecord
@@ -50,7 +52,11 @@ import kotlin.test.assertNotSame
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -592,6 +598,114 @@ class ImportedLibraryScreenTest {
         } finally {
             library.close()
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun choosingAPrivateCategoryWithdrawsThePublicEditionsActions() = runComposeUiTest {
+        val fixtures = LibraryScreenTest()
+        val category = LibraryCategory(CategoryId("private"), "Private", hidden = true)
+        val edition = fixtures.standard.copy(importedFrom = ImportedOrigin("7", "Site"))
+        val library = fixtures.libraryForHome(
+            LibraryState(loaded = true, categoriesCurrent = true, listingVersion = 1, categories = listOf(category), editions = listOf(edition)),
+        )
+        setContent { RenkanApp(library = library) }
+        onNodeWithText("Standard").performClick()
+        onNodeWithText("Show hidden categories").performClick()
+        onNodeWithText("Private").performClick()
+        onNodeWithContentDescription("More actions for Standard").assertDoesNotExist()
+        onNodeWithText("Standard").assertDoesNotExist()
+    }
+
+    @Test
+    fun removingOpenEditionShowsUndoWithoutReopeningOnRestore() = libraryTest { path ->
+        withController(path, archive(path, "Moonlit")) { library ->
+            val edition = library.categorized("Reading")
+            runComposeUiTest {
+                setContent { RenkanApp(library = library) }
+                onNodeWithText("Moonlit").performClick()
+                onNodeWithContentDescription("More actions for Moonlit").performClick()
+                onNodeWithText("Remove from library").performClick()
+                waitUntil(timeoutMillis = 10_000) { library.state.value.undoableRemoval == edition.id }
+                onNodeWithText("Back to editions").assertDoesNotExist()
+                onNodeWithContentDescription("More actions for Moonlit").assertDoesNotExist()
+                onNodeWithText("Undo").performClick()
+                waitUntil(timeoutMillis = 10_000) { library.state.value.editions.any { it.id == edition.id } }
+                onNodeWithText("Moonlit").assertIsDisplayed()
+                onNodeWithText("Back to editions").assertDoesNotExist()
+            }
+        }
+    }
+
+    @Test
+    fun failedListingWithdrawsOpenEditionEvenAfterRetry() = libraryTest { path ->
+        withController(path, archive(path, "Moonlit")) { library ->
+            library.categorized("Reading")
+            runComposeUiTest {
+                setContent { RenkanApp(library = library) }
+                onNodeWithText("Moonlit").performClick()
+                onNodeWithText("Back to editions").assertIsDisplayed()
+                rawExecute(path, "ALTER TABLE reading_history RENAME TO history_away")
+                try {
+                    library.retryListing()
+                    waitUntil(timeoutMillis = 10_000) { !library.state.value.categoriesCurrent }
+                    onNodeWithText("Back to editions").assertDoesNotExist()
+                    onAllNodesWithText("Moonlit", substring = true, useUnmergedTree = true).assertCountEquals(0)
+                } finally {
+                    rawExecute(path, "ALTER TABLE history_away RENAME TO reading_history")
+                }
+                library.retryListing()
+                waitUntil(timeoutMillis = 10_000) { library.state.value.categoriesCurrent }
+                onNodeWithText("Moonlit").assertIsDisplayed()
+                onNodeWithText("Back to editions").assertDoesNotExist()
+            }
+        }
+    }
+
+    @Test
+    fun privacyEditSuspendsDetailAndOnlyRestoresAnEligibleEdition() = libraryTest { path ->
+        withController(path, archive(path, "Moonlit")) { library ->
+            val edition = library.categorized("Reading")
+            val category = edition.categories.single()
+            val db = library.openDatabase()
+            coroutineScope {
+                val entered = CompletableDeferred<Unit>()
+                val release = CountDownLatch(1)
+                val blocker = async(Dispatchers.Default) {
+                    db.read {
+                        entered.complete(Unit)
+                        check(release.await(30, TimeUnit.SECONDS))
+                    }
+                }
+                try {
+                    withTimeout(10_000) { entered.await() }
+                    runComposeUiTest {
+                        setContent { RenkanApp(library = library) }
+                        onNodeWithText("Moonlit").performClick()
+                        onNodeWithText("Back to editions").assertIsDisplayed()
+                        library.setCategoryMember(edition.id, category, false)
+                        waitUntil(timeoutMillis = 10_000) { library.state.value.updatingPrivacy }
+                        onNodeWithText("Back to editions").assertDoesNotExist()
+                        onNodeWithContentDescription("More actions for Moonlit").assertDoesNotExist()
+                        onAllNodesWithText("Moonlit", useUnmergedTree = true).assertCountEquals(0)
+                        release.countDown()
+                        waitUntil(timeoutMillis = 10_000) { library.state.value.categoriesCurrent }
+                        onNodeWithText("Back to editions").assertIsDisplayed()
+                        library.setCategoryMember(edition.id, category, true)
+                        waitUntil(timeoutMillis = 10_000) { library.state.value.editions.single().categories.contains(category) }
+                        library.hideCategory(category)
+                        waitUntil(timeoutMillis = 10_000) { library.state.value.categories.single().hidden }
+                        onNodeWithText("Back to editions").assertDoesNotExist()
+                        onNodeWithText("Show hidden categories").performClick()
+                        onNodeWithText("Reading").performClick()
+                        onNodeWithText("Moonlit").assertIsDisplayed()
+                        onNodeWithText("Back to editions").assertDoesNotExist()
+                    }
+                } finally {
+                    release.countDown()
+                    blocker.await()
+                }
+            }
         }
     }
 }

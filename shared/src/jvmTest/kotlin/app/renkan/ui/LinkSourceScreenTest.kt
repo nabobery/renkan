@@ -7,6 +7,7 @@ import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithText
+import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.v2.runComposeUiTest
@@ -32,6 +33,7 @@ import java.nio.file.Path
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.ImportedOrigin
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportOutcome
 import app.renkan.library.storage.ImportRecord
@@ -308,5 +310,31 @@ class LinkSourceScreenTest {
         assertEquals(true, visit.agreement.active)
         visit.agreement.end()
         assertEquals(false, visit.agreement.active)
+    }
+
+    @Test
+    fun refreshedListingRequiresOpeningTheSourceLinkMenuAgain() = runComposeUiTest {
+        val fixtures = LibraryScreenTest()
+        val edition = fixtures.standard.copy(importedFrom = ImportedOrigin("7", "Site"), chapters = emptyList())
+        val rows = LibraryState(loaded = true, categoriesCurrent = true, listingVersion = 1, editions = listOf(edition))
+        val library = fixtures.FakeLibrary(rows)
+        var asked: EditionId? = null
+        setContent {
+            RenkanTheme(darkTheme = false) {
+                LibraryScreen(
+                    library,
+                    sources = mapOf(SourceInstanceId("source") to SourceStanding.Ready),
+                    onLinkToSource = { id, _ -> asked = id },
+                )
+            }
+        }
+        onNodeWithText("Standard").performClick()
+        onNodeWithContentDescription("More actions for Standard").performClick()
+        onNodeWithText("Link to its source").assertExists()
+        library.state.value = rows.copy(listingVersion = 2)
+        onNodeWithText("Link to its source").assertDoesNotExist()
+        onNodeWithContentDescription("More actions for Standard").performClick()
+        onNodeWithText("Link to its source").performClick()
+        assertEquals(edition.id, asked)
     }
 }

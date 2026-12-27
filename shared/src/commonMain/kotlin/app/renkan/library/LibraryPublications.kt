@@ -1,5 +1,6 @@
 package app.renkan.library
 
+import kotlin.uuid.Uuid
 import kotlinx.coroutines.ExperimentalForInheritanceCoroutinesApi
 import kotlinx.coroutines.flow.FlowCollector
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -12,6 +13,7 @@ internal data class LibraryPublication(val rows: LibraryState, val restoreLifeti
 /** The library and its restore-aware screens observe two views of the same atomic publication. */
 @OptIn(ExperimentalForInheritanceCoroutinesApi::class)
 internal class LibraryPublications(initial: LibraryState) : StateFlow<LibraryState> {
+    val instanceId = Uuid.random().toString()
     private val current = MutableStateFlow(LibraryPublication(initial))
     val publications = current.asStateFlow()
 

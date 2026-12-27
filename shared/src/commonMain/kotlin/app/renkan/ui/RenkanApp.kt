@@ -14,24 +14,29 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.saveable.mapSaver
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import app.renkan.activation.Extensions
 import app.renkan.backup.BackupExports
 import app.renkan.backup.BackupPreviews
+import app.renkan.backup.BackupWindows
 import app.renkan.backup.PreviewWork
 import app.renkan.backup.RestoreWindow
 import app.renkan.backup.ScheduledBackups
 import app.renkan.catalog.SourceRepositories
 import app.renkan.library.LibraryFilter
+import app.renkan.library.LibraryPublication
 import app.renkan.library.LibraryPublications
-import app.renkan.library.Agreement
 import app.renkan.library.LibraryState
+import app.renkan.library.Agreement
 import app.renkan.library.LocalLibrary
 import app.renkan.library.NotificationStatus
 import app.renkan.library.SettingsController
 import app.renkan.library.downloads.Downloads
+import app.renkan.library.storage.CategoryId
+import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.RepositoryId
 import app.renkan.source.LinkSourceSelection
 import app.renkan.source.PendingSourceLink
@@ -45,9 +50,57 @@ import kotlinx.coroutines.launch
 internal class RestoreVisibility {
     val filter = mutableStateOf<LibraryFilter>(LibraryFilter.All)
     val reveal = mutableStateOf(false)
+    val selection = mutableStateOf<EditionSelection?>(null)
+
+    fun validFor(rows: LibraryState): Boolean {
+        if (rows.staleListing || rows.shownFilter(filter.value, reveal.value) != filter.value) return false
+        val selected = selection.value ?: return true
+        return selected.resolve(rows, this) != null
+    }
 }
 
-internal class RestoreDisplay(val rows: LibraryState, val visibility: RestoreVisibility)
+private fun visibilitySaver(library: LibraryPublications, window: BackupWindows.Window) = mapSaver(
+    save = { visibility: RestoreVisibility ->
+        if (!visibility.validFor(library.value)) return@mapSaver emptyMap()
+        val filter = when (val chosen = visibility.filter.value) {
+            LibraryFilter.All -> "all"
+            LibraryFilter.Favorites -> "favorites"
+            is LibraryFilter.Category -> if (chosen.chosenHidden) "hidden:${chosen.id.value}" else "category:${chosen.id.value}"
+        }
+        buildMap {
+            put("library", library.instanceId)
+            put("window", window.instanceId)
+            put("filter", filter)
+            put("reveal", visibility.reveal.value)
+            visibility.selection.value?.let {
+                put("edition", it.id.value)
+                put("hidden", it.hidden)
+            }
+        }
+    },
+    restore = { saved ->
+        if (saved["library"] != library.instanceId || saved["window"] != window.instanceId) return@mapSaver null
+        val name = saved["filter"] as? String ?: return@mapSaver null
+        val filter = when {
+            name == "all" -> LibraryFilter.All
+            name == "favorites" -> LibraryFilter.Favorites
+            name.startsWith("hidden:") -> LibraryFilter.Category(CategoryId(name.removePrefix("hidden:")), chosenHidden = true)
+            name.startsWith("category:") -> LibraryFilter.Category(CategoryId(name.removePrefix("category:")))
+            else -> return@mapSaver null
+        }
+        val reveal = saved["reveal"] as? Boolean ?: return@mapSaver null
+        val visibility = RestoreVisibility()
+        visibility.filter.value = filter
+        visibility.reveal.value = reveal
+        (saved["edition"] as? String)?.let { id ->
+            val hidden = saved["hidden"] as? Boolean ?: return@mapSaver null
+            visibility.selection.value = EditionSelection(EditionId(id), filter, reveal, hidden)
+        }
+        visibility.takeIf { it.validFor(library.value) }
+    },
+)
+
+internal class RestoreDisplay(val publication: LibraryPublication?, val visibility: RestoreVisibility)
 internal val LocalRestoreDisplay = compositionLocalOf<RestoreDisplay?> { null }
 
 /**
@@ -163,11 +216,17 @@ fun RenkanApp(
             onDispose { window.detachView(replaced = currentWindow !== window) }
         }
         val endings = rememberCoroutineScope()
-        val published = key(library) { (library?.state as? LibraryPublications)?.publications?.collectAsState()?.value }
-        val display = published?.restoreLifetime?.let { lifetime ->
-            val visibility = remember(library, window, lifetime) { RestoreVisibility() }
-            RestoreDisplay(published.rows, visibility)
+        val publications = library?.state as? LibraryPublications
+        val published = key(library) { publications?.publications?.collectAsState()?.value }
+        val lifetime = published?.restoreLifetime
+        val visibility = if (publications != null && paired is BackupWindows.Window && lifetime == null) {
+            rememberSaveable(library, paired, saver = visibilitySaver(publications, paired)) { RestoreVisibility() }
+        } else {
+            remember(library, paired, lifetime) { RestoreVisibility() }
         }
+        val display = RestoreDisplay(published, visibility)
+        var selection by visibility.selection
+        if (shown != HomeRoute.Library && selection != null) SideEffect { selection = null }
         val visit = if (showingBackup && reader == null && window != null) remember(window) { window.visit() } else null
         if (visit != null) DisposableEffect(visit) { onDispose { visit.leave() } }
         val frame = key(visit) { if (visit != null) window?.frame?.collectAsState()?.value else null }
@@ -221,6 +280,9 @@ fun RenkanApp(
         backHandler(reader != null, closeReader)
         if (library != null && reader != null) {
             val state = library.state.collectAsState().value
+            selection?.let { selected ->
+                if (selected.resolve(state, visibility) == null && !state.updatingPrivacy) SideEffect { selection = null }
+            }
             // A chapter opened in place of another starts afresh: its view size, input and keyboard focus belong to it.
             key(reader) {
                 ReaderScreen(
@@ -296,9 +358,11 @@ fun RenkanApp(
             HomeScreen(shown, history = library != null, browse, more, navigate) {
                 saved.SaveableStateProvider("library") {
                     CompositionLocalProvider(LocalRestoreDisplay provides display) {
-                        key(library, display?.visibility) {
+                        key(library, paired, lifetime) {
                             LibraryScreen(
                                 library,
+                                selection = selection,
+                                onSelection = { selection = it },
                                 downloads = downloads,
                                 onDownloads = { navigate(HomeRoute.LibraryDownloads) },
                                 historyOnly = shown == HomeRoute.History,

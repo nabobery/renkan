@@ -11,7 +11,7 @@ Build shared Material 3 screens in `shared/src/commonMain/kotlin/app/renkan/ui/`
 
 - Observe shared `LocalLibrary` and `ChapterReader` state through `StateFlow.collectAsState()` in `commonMain`. Do not import Android-only `ViewModel` or `collectAsStateWithLifecycle()` into `commonMain`.
 - Preserve screen state across destination switches by wrapping removed destinations in `rememberSaveableStateHolder().SaveableStateProvider(...)` when their state should survive navigation back.
-- Store only Android-Bundle-safe primitives (`String`, `Int`, `Boolean`, or primitive `List`) in `rememberSaveable` (such as `showHidden` in `LibraryScreen.kt`) or provide a custom `Saver` for sealed classes and data classes like `LibraryFilter`. Custom Kotlin types fail Android state restoration without a `Saver`.
+- Store only Android-Bundle-safe primitives (`String`, `Int`, `Boolean`, or primitive `List`) in `rememberSaveable` (such as `expanded` in `SettingsScreen.kt`) or provide a custom `Saver` for sealed classes and data classes like `LibraryFilter`. Custom Kotlin types fail Android state restoration without a `Saver`.
 - Wrap switched stateful screens such as `ReaderScreen` in `key(reader)` so remembered scroll, gesture, and focus state resets cleanly when changing chapters.
 
 ## Recomposition and lists
