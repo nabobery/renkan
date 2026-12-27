@@ -935,6 +935,9 @@ class LibraryScreenTest {
     fun disposingALibraryLinkLeavesAnotherWindowsLinkAlone() = leaveLink(LinkExit.Dispose)
 
     @Test
+    fun sharedTextLeavesAnotherWindowsLibraryLinkAlone() = leaveLink(LinkExit.ShareAfterReplacement)
+
+    @Test
     fun disposingCancelsOnlyThePendingLibraryLink() = leaveLink(LinkExit.DisposePending)
 
     @Test
@@ -943,7 +946,7 @@ class LibraryScreenTest {
     @Test
     fun backEndsAMatchLinkAfterConfirmingTheLibraryLink() = leaveLink(LinkExit.Back, afterMatch = true)
 
-    private enum class LinkExit { Back, SharedText, Dispose, DisposePending }
+    private enum class LinkExit { Back, SharedText, ShareAfterReplacement, Dispose, DisposePending }
 
     private fun ComposeUiTest.startLibraryLink() {
         onNodeWithContentDescription("More actions for Backup title").performClick()
@@ -974,9 +977,20 @@ class LibraryScreenTest {
 
             override fun confirmLink() = endLink()
 
+            override fun cancelLink() {
+                linkFromMatch = false
+                fake.state.value.link?.agreement?.end()
+                fake.cancelLink()
+            }
+
             override fun open(title: ListedTitle?) {
                 if (linkFromMatch) endLink()
                 fake.open(title)
+            }
+
+            override fun browse(source: SourceInstanceId?) {
+                if (linkFromMatch) endLink()
+                fake.browse(source)
             }
 
             override fun linkMatch(editionId: EditionId) {
@@ -1049,25 +1063,32 @@ class LibraryScreenTest {
                     assertEquals(listOf("cancel link"), fake.calls)
                     return@runComposeUiTest
                 }
-                LinkExit.Dispose -> {
+                LinkExit.Dispose, LinkExit.ShareAfterReplacement -> {
                     val other = pending.copy(agreement = Agreement())
                     runOnIdle {
                         fake.state.value = fake.state.value.copy(link = other)
-                        attached = false
+                        if (exit == LinkExit.Dispose) attached = false else shared = "Seed"
                     }
                     waitForIdle()
                     assertFalse(pending.agreement.active)
                     assertTrue(other.agreement.active)
                     assertTrue(fake.state.value.link === other)
-                    assertEquals(emptyList(), fake.calls)
+                    if (exit == LinkExit.Dispose) {
+                        assertEquals(emptyList(), fake.calls)
+                    } else {
+                        onNodeWithText("Seed").assertExists()
+                        assertEquals(listOf("pause", "browse null"), fake.calls.take(2))
+                        assertFalse("cancel link" in fake.calls)
+                    }
                     return@runComposeUiTest
                 }
             }
             assertEquals(null, sources.state.value.link)
             assertFalse(pending.agreement.active)
             assertEquals(null, sources.state.value.browsing)
-            if (afterMatch && exit == LinkExit.Back) {
-                assertEquals(listOf("pause", "browse null"), fake.calls)
+            if (afterMatch) {
+                assertEquals(listOf("pause", "browse null"), fake.calls.take(2))
+                assertFalse("cancel link" in fake.calls)
             } else {
                 assertEquals(listOf("cancel link", "pause", "browse null"), fake.calls.take(3))
                 assertEquals(1, fake.calls.count { it == "cancel link" })

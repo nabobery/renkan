@@ -102,25 +102,22 @@ fun RenkanApp(
 
         var linkStarted by remember(library, sources) { mutableStateOf<PendingSourceLink?>(null) }
         var prefilled by rememberSaveable(sources) { mutableStateOf<String?>(null) }
-        fun leaveSources(owner: Sources) {
-            val pending = owner.state.value.link
-            linkStarted?.agreement?.end()
+        fun endLibraryLink(owner: Sources) {
+            val started = linkStarted ?: return
             linkStarted = null
-            if (pending != null) owner.cancelLink()
-            pending?.agreement?.end()
+            started.agreement.end()
+            if (owner.state.value.link === started) owner.cancelLink()
+        }
+        fun leaveSources(owner: Sources) {
+            endLibraryLink(owner)
             owner.pauseSearch()
             owner.browse(null)
         }
         val currentSources by rememberUpdatedState(sources)
         if (sources != null) DisposableEffect(library, sources) {
             onDispose {
-                if (route.inSources && currentSources !== sources) {
-                    leaveSources(sources)
-                } else {
-                    val started = linkStarted
-                    if (started != null && sources.state.value.link === started) sources.cancelLink()
-                    started?.agreement?.end()
-                }
+                if (route.inSources && currentSources !== sources) leaveSources(sources)
+                else endLibraryLink(sources)
             }
         }
 

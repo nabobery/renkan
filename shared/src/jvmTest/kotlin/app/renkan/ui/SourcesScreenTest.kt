@@ -644,6 +644,20 @@ class SourcesScreenTest {
     }
 
     @Test
+    fun backToLibraryPreservesAnotherWindowsPendingLink() = runComposeUiTest {
+        val sources = FakeSources(SourcesState(loaded = true, sources = listOf(ready)))
+        setContent { RenkanApp(sources = sources) }
+        onNodeWithText("Sources").performClick()
+        val other = PendingSourceLink(EditionId("other"), null, 1, Agreement())
+        sources.state.update { it.copy(link = other) }
+        onNodeWithContentDescription("Back to library").performClick()
+        onNodeWithText("Library").assertExists()
+        assertTrue(sources.state.value.link === other)
+        assertTrue(other.agreement.active)
+        assertEquals(listOf("pause", "browse null"), sources.calls)
+    }
+
+    @Test
     fun replacingSourcesEndsOnlyTheFormerFlowAndRevokesItsBack() = runComposeUiTest {
         val link = PendingSourceLink(EditionId("old"), null, 1, Agreement())
         val first = FakeSources(SourcesState(loaded = true, sources = listOf(ready), link = link))
@@ -656,8 +670,9 @@ class SourcesScreenTest {
         onNodeWithText("Work").assertExists()
         runOnIdle { stale() }
         onNodeWithText("Work").assertExists()
-        assertEquals(listOf("cancel link", "pause", "browse null"), first.calls)
-        assertFalse(link.agreement.active)
+        assertEquals(listOf("pause", "browse null"), first.calls)
+        assertTrue(first.state.value.link === link)
+        assertTrue(link.agreement.active)
         assertEquals(emptyList(), second.calls)
         runOnIdle { back() }
         onNodeWithText("Library").assertExists()
