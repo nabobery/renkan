@@ -123,7 +123,8 @@ class ExtensionControlsTest {
 
     private fun catalogOf(repositories: Repositories, body: ComposeUiTest.() -> Unit) = runComposeUiTest {
         setContent { Box(Modifier.size(400.dp, 900.dp)) { RenkanApp(darkTheme = false, repositories = repositories, extensions = extensions) } }
-        onNodeWithContentDescription("Extension repositories").performClick()
+        onNodeWithText("Browse").performClick()
+        onNodeWithText("Extension repositories").performClick()
         click("Show extensions")
         body()
     }
@@ -283,7 +284,8 @@ class ExtensionControlsTest {
             ExtensionStatus("app.Beta", problem = ExtensionProblem.Interrupted(5)),
         )
         setContent { Box(Modifier.size(400.dp, 900.dp)) { RenkanApp(darkTheme = false, repositories = Repositories(), extensions = extensions) } }
-        onNodeWithContentDescription("Extension repositories").performClick()
+        onNodeWithText("Browse").performClick()
+        onNodeWithText("Extension repositories").performClick()
         onNode(hasScrollToNodeAction()).performScrollToNode(hasText("app.Beta"))
         assertShown("Renkan stopped while it tried version code 5")
         assertShown("Its repository was removed, so Renkan doesn't use it any more.")

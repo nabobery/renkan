@@ -93,7 +93,7 @@ internal fun RepositoriesScreen(
     Scaffold(
         modifier = modifier,
         topBar = {
-            RepositoryTopBar("Extension repositories", "Back to library", onBack, state.notice, repositories::dismissNotice)
+            RepositoryTopBar("Extension repositories", "Back to Browse", onBack, state.notice, repositories::dismissNotice)
         },
         bottomBar = {
             if (state.loaded && state.available) {
@@ -243,6 +243,7 @@ internal fun RepositoryCard(repository: SourceRepository, repositories: SourceRe
 @Composable
 private fun RepositoryStatus(repository: SourceRepository) {
     val now = currentMinute()
+    val offsetAt = LocalUtcOffset.current
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text("From ${repository.origin}", style = MaterialTheme.typography.bodyMedium)
         if (repository.enabled) {
@@ -252,7 +253,7 @@ private fun RepositoryStatus(repository: SourceRepository) {
         }
         Text(
             text = repository.refreshedAt?.let { at ->
-                "Last good list: ${readAgo(at, now)} · ${counted(repository.packageCount, "extension")}, ${counted(repository.sourceCount, "source")}"
+                "Last good list: ${readAgo(at, now, offsetAt)} · ${counted(repository.packageCount, "extension")}, ${counted(repository.sourceCount, "source")}"
             } ?: "Not refreshed yet",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -267,7 +268,7 @@ private fun RepositoryStatus(repository: SourceRepository) {
         repository.failure?.let { failure ->
             val needsApproval = failure.reason == RefreshProblem.NeedsApproval
             if (!needsApproval || !repository.enabled || (repository.question == null && !repository.refreshing)) {
-                val whenFailed = readAgo(failure.at, now)
+                val whenFailed = readAgo(failure.at, now, offsetAt)
                 val reason = if (needsApproval && !repository.enabled) "It needed your approval." else failure.reason.explanation()
                 Text(
                     text = if (repository.enabled && repository.published != null) {

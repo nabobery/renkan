@@ -65,13 +65,14 @@ import kotlin.test.assertEquals
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Instant
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
 @OptIn(ExperimentalTestApi::class)
 class RepositoriesScreenTest {
 
-    private class FakeRepositories(state: RepositoriesState, private val catalog: SourceCatalog? = null) : SourceRepositories {
+    internal class FakeRepositories(state: RepositoriesState, private val catalog: SourceCatalog? = null) : SourceRepositories {
         override val state = MutableStateFlow(state)
         val calls = mutableListOf<String>()
         val answers = mutableListOf<Pair<RepositoryId, RepositoryQuestion>>()
@@ -172,7 +173,10 @@ class RepositoriesScreenTest {
         body()
     }
 
-    private fun ComposeUiTest.openRepositories() = onNodeWithContentDescription("Extension repositories").performClick()
+    private fun ComposeUiTest.openRepositories() {
+        onNodeWithText("Browse").performClick()
+        onNodeWithText("Extension repositories").performClick()
+    }
 
     private fun ComposeUiTest.scrollTo(text: String) = onNode(hasScrollToNodeAction()).performScrollToNode(hasText(text, substring = true))
 
@@ -192,7 +196,7 @@ class RepositoriesScreenTest {
 
     @Test
     fun platformsWithoutRepositoriesOfferNone() = ui(null) {
-        onNodeWithContentDescription("Extension repositories").assertDoesNotExist()
+        onNodeWithText("Browse").assertDoesNotExist()
     }
 
     @Test
@@ -210,7 +214,9 @@ class RepositoriesScreenTest {
             onNodeWithText("You already added this repository.").assertIsDisplayed()
             onNodeWithText("Dismiss").performClick()
             assertAbsent("You already added")
-            onNodeWithContentDescription("Back to library").performClick()
+            onNodeWithContentDescription("Back to Browse").performClick()
+            onNodeWithText("Extension repositories").assertIsDisplayed()
+            onNodeWithText("Library").performClick()
             onNodeWithText("Your library is empty").assertIsDisplayed()
         }
     }
@@ -224,6 +230,21 @@ class RepositoriesScreenTest {
             assertShown("Last good list: 3 hours ago · 4 extensions, 5 sources")
             assertShown("Last refresh failed: 5 minutes ago. Renkan couldn't reach the server, or the connection broke off. The last list is still available.")
         }
+    }
+
+    @Test
+    fun futureRefreshesShowTheLocalDate() = runComposeUiTest {
+        val at = Instant.parse("2999-02-03T04:05:06Z")
+        val failed = one.copy(refreshedAt = at, failure = RepositoryFailure(RefreshProblem.Unreachable, at))
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(failed)))
+        setContent {
+            CompositionLocalProvider(LocalUtcOffset provides { (-8).hours }) {
+                RenkanApp(repositories = repositories)
+            }
+        }
+        openRepositories()
+        assertShown("Last good list: Future date · 2999-02-02 ·")
+        assertShown("Last refresh failed: Future date · 2999-02-02.")
     }
 
     @Test
@@ -436,6 +457,8 @@ class RepositoriesScreenTest {
         runOnIdle { checkNotNull(back)() }
         onNodeWithText("Add repository").assertIsDisplayed()
         runOnIdle { checkNotNull(back)() }
+        onNodeWithText("Extension repositories").assertIsDisplayed()
+        runOnIdle { checkNotNull(back)() }
         onNodeWithText("Your library is empty").assertIsDisplayed()
     }
 
@@ -602,7 +625,7 @@ class RepositoriesScreenTest {
             assertShown("ID: 9007199254740993")
             val other = one.copy(id = RepositoryId("other"), origin = "https://other.example", address = "https://other.example/index.pb")
             repositories.state.update { it.copy(repositories = listOf(other)) }
-            onNodeWithContentDescription("Back to library").assertIsDisplayed()
+            onNodeWithContentDescription("Back to Browse").assertIsDisplayed()
             assertShown("From https://other.example")
             onNodeWithContentDescription("Back to repositories").assertDoesNotExist()
             assertEquals(null, repositories.state.value.opened)
@@ -616,7 +639,9 @@ class RepositoriesScreenTest {
         click("Show 2 sources")
         onNodeWithContentDescription("Back to repositories").performClick()
         onNodeWithText("Add repository").assertIsDisplayed()
-        onNodeWithContentDescription("Back to library").performClick()
+        onNodeWithContentDescription("Back to Browse").performClick()
+        onNodeWithText("Extension repositories").assertIsDisplayed()
+        onNodeWithText("Library").performClick()
         onNodeWithText("Your library is empty").assertIsDisplayed()
     }
 

@@ -2,10 +2,9 @@ package app.renkan.ui
 
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.assertIsOff
-import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
@@ -20,8 +19,10 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.unit.dp
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryActivity
+import app.renkan.library.LibraryCategory
 import app.renkan.library.LibraryController
 import app.renkan.library.LibraryEdition
 import app.renkan.library.LibraryState
@@ -37,6 +38,7 @@ import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.PathDocuments
 import app.renkan.library.index.TestImages.png
 import app.renkan.library.index.TestZip
+import app.renkan.library.storage.ImportedOrigin
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportOutcome
 import app.renkan.library.storage.ImportRecord
@@ -50,7 +52,11 @@ import kotlin.test.assertNotSame
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.coroutineScope
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.first
@@ -152,6 +158,45 @@ class ImportedLibraryScreenTest {
                 onAllNodesWithText("Shared Source", substring = true, useUnmergedTree = true).assertCountEquals(0)
                 onNodeWithText("Back").performClick()
                 waitUntil(timeoutMillis = 10_000) { onAllNodes(name).fetchSemanticsNodes().size == 1 }
+            }
+        }
+    }
+
+    @Test
+    fun hidingCategoriesWhileOutsideLoadsDiscardsTheLatePage() = libraryTest { path ->
+        seedPrivateTitle(path)
+        withController(path) { library ->
+            withTimeout(10_000) { library.state.first { it.categoriesCurrent && it.outside.hidden == 1 } }
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val returned = CompletableDeferred<Unit>()
+            val window = object : LocalLibrary by library {
+                override suspend fun outsideTitles(hiddenCategory: CategoryId?, page: Int) =
+                    library.outsideTitles(hiddenCategory, page).also {
+                        if (hiddenCategory != null) {
+                            started.complete(Unit)
+                            withContext(NonCancellable) { release.await() }
+                            returned.complete(Unit)
+                        }
+                    }
+            }
+            runComposeUiTest {
+                setContent { RenkanApp(library = window, darkTheme = false) }
+                onNodeWithText("Outside the library (0 visible, 1 hidden)").performScrollTo().performClick()
+                val reveal = hasText("Show hidden categories") and hasAnyAncestor(isDialog())
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Nothing here.").fetchSemanticsNodes().isNotEmpty() }
+                onNode(reveal).performClick()
+                onNode(hasText("Private") and hasAnyAncestor(isDialog())).performClick()
+                try {
+                    waitUntil(timeoutMillis = 10_000) { started.isCompleted }
+                    onNode(reveal).assertHeightIsAtLeast(48.dp).performClick()
+                    waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Nothing here.").fetchSemanticsNodes().isNotEmpty() }
+                } finally {
+                    release.complete(Unit)
+                }
+                waitUntil(timeoutMillis = 10_000) { returned.isCompleted }
+                onAllNodesWithText("Private", substring = true, useUnmergedTree = true).assertCountEquals(0)
+                onNodeWithText("Nothing here.").assertIsDisplayed()
             }
         }
     }
@@ -462,9 +507,9 @@ class ImportedLibraryScreenTest {
                 setContent { RenkanApp(library = library, darkTheme = false) }
                 onNodeWithText("Categories").performClick()
                 val before = library.state.value.listingVersion
-                onNodeWithContentDescription("Hide Reading").assertIsOff().performClick()
+                onNodeWithContentDescription("Hide Reading").assertIsDisplayed().performClick()
                 waitUntil(timeoutMillis = 10_000) { library.state.value.let { it.categoriesCurrent && it.listingVersion >= before + 2 } }
-                onNodeWithContentDescription("Hide Reading").assertIsOn()
+                onNodeWithContentDescription("Unhide Reading").assertIsDisplayed()
                 onNodeWithContentDescription("Rename Reading").performClick()
                 onNode(hasSetTextAction()).performTextReplacement("Private")
                 onNodeWithText("Rename").performClick()
@@ -553,6 +598,114 @@ class ImportedLibraryScreenTest {
         } finally {
             library.close()
             scope.cancel()
+        }
+    }
+
+    @Test
+    fun choosingAPrivateCategoryWithdrawsThePublicEditionsActions() = runComposeUiTest {
+        val fixtures = LibraryScreenTest()
+        val category = LibraryCategory(CategoryId("private"), "Private", hidden = true)
+        val edition = fixtures.standard.copy(importedFrom = ImportedOrigin("7", "Site"))
+        val library = fixtures.libraryForHome(
+            LibraryState(loaded = true, categoriesCurrent = true, listingVersion = 1, categories = listOf(category), editions = listOf(edition)),
+        )
+        setContent { RenkanApp(library = library) }
+        onNodeWithText("Standard").performClick()
+        onNodeWithText("Show hidden categories").performClick()
+        onNodeWithText("Private").performClick()
+        onNodeWithContentDescription("More actions for Standard").assertDoesNotExist()
+        onNodeWithText("Standard").assertDoesNotExist()
+    }
+
+    @Test
+    fun removingOpenEditionShowsUndoWithoutReopeningOnRestore() = libraryTest { path ->
+        withController(path, archive(path, "Moonlit")) { library ->
+            val edition = library.categorized("Reading")
+            runComposeUiTest {
+                setContent { RenkanApp(library = library) }
+                onNodeWithText("Moonlit").performClick()
+                onNodeWithContentDescription("More actions for Moonlit").performClick()
+                onNodeWithText("Remove from library").performClick()
+                waitUntil(timeoutMillis = 10_000) { library.state.value.undoableRemoval == edition.id }
+                onNodeWithText("Back to editions").assertDoesNotExist()
+                onNodeWithContentDescription("More actions for Moonlit").assertDoesNotExist()
+                onNodeWithText("Undo").performClick()
+                waitUntil(timeoutMillis = 10_000) { library.state.value.editions.any { it.id == edition.id } }
+                onNodeWithText("Moonlit").assertIsDisplayed()
+                onNodeWithText("Back to editions").assertDoesNotExist()
+            }
+        }
+    }
+
+    @Test
+    fun failedListingWithdrawsOpenEditionEvenAfterRetry() = libraryTest { path ->
+        withController(path, archive(path, "Moonlit")) { library ->
+            library.categorized("Reading")
+            runComposeUiTest {
+                setContent { RenkanApp(library = library) }
+                onNodeWithText("Moonlit").performClick()
+                onNodeWithText("Back to editions").assertIsDisplayed()
+                rawExecute(path, "ALTER TABLE reading_history RENAME TO history_away")
+                try {
+                    library.retryListing()
+                    waitUntil(timeoutMillis = 10_000) { !library.state.value.categoriesCurrent }
+                    onNodeWithText("Back to editions").assertDoesNotExist()
+                    onAllNodesWithText("Moonlit", substring = true, useUnmergedTree = true).assertCountEquals(0)
+                } finally {
+                    rawExecute(path, "ALTER TABLE history_away RENAME TO reading_history")
+                }
+                library.retryListing()
+                waitUntil(timeoutMillis = 10_000) { library.state.value.categoriesCurrent }
+                onNodeWithText("Moonlit").assertIsDisplayed()
+                onNodeWithText("Back to editions").assertDoesNotExist()
+            }
+        }
+    }
+
+    @Test
+    fun privacyEditSuspendsDetailAndOnlyRestoresAnEligibleEdition() = libraryTest { path ->
+        withController(path, archive(path, "Moonlit")) { library ->
+            val edition = library.categorized("Reading")
+            val category = edition.categories.single()
+            val db = library.openDatabase()
+            coroutineScope {
+                val entered = CompletableDeferred<Unit>()
+                val release = CountDownLatch(1)
+                val blocker = async(Dispatchers.Default) {
+                    db.read {
+                        entered.complete(Unit)
+                        check(release.await(30, TimeUnit.SECONDS))
+                    }
+                }
+                try {
+                    withTimeout(10_000) { entered.await() }
+                    runComposeUiTest {
+                        setContent { RenkanApp(library = library) }
+                        onNodeWithText("Moonlit").performClick()
+                        onNodeWithText("Back to editions").assertIsDisplayed()
+                        library.setCategoryMember(edition.id, category, false)
+                        waitUntil(timeoutMillis = 10_000) { library.state.value.updatingPrivacy }
+                        onNodeWithText("Back to editions").assertDoesNotExist()
+                        onNodeWithContentDescription("More actions for Moonlit").assertDoesNotExist()
+                        onAllNodesWithText("Moonlit", useUnmergedTree = true).assertCountEquals(0)
+                        release.countDown()
+                        waitUntil(timeoutMillis = 10_000) { library.state.value.categoriesCurrent }
+                        onNodeWithText("Back to editions").assertIsDisplayed()
+                        library.setCategoryMember(edition.id, category, true)
+                        waitUntil(timeoutMillis = 10_000) { library.state.value.editions.single().categories.contains(category) }
+                        library.hideCategory(category)
+                        waitUntil(timeoutMillis = 10_000) { library.state.value.categories.single().hidden }
+                        onNodeWithText("Back to editions").assertDoesNotExist()
+                        onNodeWithText("Show hidden categories").performClick()
+                        onNodeWithText("Reading").performClick()
+                        onNodeWithText("Moonlit").assertIsDisplayed()
+                        onNodeWithText("Back to editions").assertDoesNotExist()
+                    }
+                } finally {
+                    release.countDown()
+                    blocker.await()
+                }
+            }
         }
     }
 }

@@ -86,6 +86,7 @@ class SourceFiltersScreenTest {
                     RenkanApp(darkTheme = false, sources = sources)
                 }
             }
+            onNodeWithText("Browse").performClick()
             onNodeWithText("Sources").performClick()
             body(sources)
         }
@@ -336,6 +337,7 @@ class SourceFiltersScreenTest {
                 }
             })
         }
+        onNodeWithText("Browse").performClick()
         onNodeWithText("Sources").performClick()
         onNodeWithText("Filters").performClick()
         onNodeWithText("Type").performClick()
@@ -493,6 +495,7 @@ class SourceFiltersScreenTest {
                 }
             }
         }
+        onNodeWithText("Browse").performClick()
         onNodeWithText("Sources").performClick()
         onNodeWithText("Save this search…").performClick()
         onNode(hasSetTextAction() and hasAnyAncestor(isDialog())).performTextReplacement("Draft name")

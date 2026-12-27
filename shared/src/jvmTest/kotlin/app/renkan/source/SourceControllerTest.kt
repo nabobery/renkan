@@ -2952,6 +2952,34 @@ class SourceControllerTest {
     }
 
     @Test
+    fun leavingTheSourceKeepsAnUnconfirmedLibraryLink() = sourcesTest {
+        val source = setUp()
+        val pending = startLibraryLink()
+        sources.chooseLinkSource(source.id)
+        browsing { it.titles.isNotEmpty() }
+
+        sources.browse(null)
+
+        assertNull(sources.state.value.browsing)
+        assertTrue(sources.state.value.link === pending)
+        assertTrue(pending.agreement.active)
+    }
+
+    @Test
+    fun leavingTheSourceEndsAnUnconfirmedMatchLink() = sourcesTest {
+        val edition = openMatch()
+        sources.linkMatch(edition)
+        val pending = assertNotNull(sources.state.value.link)
+        assertTrue(pending.agreement.active)
+
+        sources.browse(null)
+
+        assertNull(sources.state.value.browsing)
+        assertNull(sources.state.value.link)
+        assertFalse(pending.agreement.active)
+    }
+
+    @Test
     fun leavingWhileALinkWaitsToBeWrittenRefusesIt() = sourcesTest(links = { GatedLinks(it.gateway).also { held -> gated = held } }) {
         val source = setUp()
         val edition = seedImported()

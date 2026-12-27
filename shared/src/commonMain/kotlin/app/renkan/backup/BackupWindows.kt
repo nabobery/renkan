@@ -1,5 +1,6 @@
 package app.renkan.backup
 
+import kotlin.uuid.Uuid
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharingStarted
@@ -23,7 +24,8 @@ class BackupWindows(private val backups: BackupPreviews) {
      */
     fun open(scope: CoroutineScope, choose: () -> Unit): BackupPreviews = Window(scope, choose)
 
-    private inner class Window(scope: CoroutineScope, private val chooseFile: () -> Unit) : BackupPreviews {
+    internal inner class Window(scope: CoroutineScope, private val chooseFile: () -> Unit) : BackupPreviews {
+        val instanceId = Uuid.random().toString()
         override val state: StateFlow<BackupState> =
             combine(owner, backups.state) { _, _ -> shown() }
                 .stateIn(scope, SharingStarted.Eagerly, BackupState.Idle())
