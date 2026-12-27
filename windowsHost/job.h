@@ -42,7 +42,7 @@ inline Handle makeJob(const string& mode) {
     return job;
 }
 
-inline void verify(HANDLE child, HANDLE job, PSID expected, HANDLE input, HANDLE output) {
+inline void verify(HANDLE child, HANDLE job, PSID expected, HANDLE input, HANDLE output, PSID capability) {
     BOOL member;
     check(IsProcessInJob(child, job, &member), "job membership");
     require(member && active(job) == 1, "job assignment");
@@ -59,11 +59,17 @@ inline void verify(HANDLE child, HANDLE job, PSID expected, HANDLE input, HANDLE
     auto groups = tokenInfo(raw, TokenGroups);
     auto sid = reinterpret_cast<TOKEN_APPCONTAINER_INFORMATION*>(container.data())->TokenAppContainer;
     auto level = reinterpret_cast<TOKEN_MANDATORY_LABEL*>(il.data())->Label.Sid;
-    auto count = reinterpret_cast<TOKEN_GROUPS*>(capabilities.data())->GroupCount;
+    auto caps = reinterpret_cast<TOKEN_GROUPS*>(capabilities.data());
     require(*reinterpret_cast<DWORD*>(app.data()) && sid && EqualSid(sid, expected) &&
-            IsWellKnownSid(level, WinLowLabelSid) && count == 0, "unexpected token");
+            IsWellKnownSid(level, WinLowLabelSid), "unexpected token");
+    require(caps->GroupCount == (capability ? 1u : 0u), "capability count");
+    if (capability) {
+        require(EqualSid(caps->Groups[0].Sid, capability) && (caps->Groups[0].Attributes & SE_GROUP_ENABLED),
+                "unexpected capability");
+        std::wcout << L"registryRead " << sidText(capability) << L"\n";
+    }
     std::wcout << L"token " << sidText(sid) << L" integrity=" << sidText(level)
-               << L" capabilities=" << count << L" noChild=" << policy.NoChildProcessCreation << L"\n";
+               << L" capabilities=" << caps->GroupCount << L" noChild=" << policy.NoChildProcessCreation << L"\n";
     auto list = reinterpret_cast<TOKEN_GROUPS*>(groups.data());
     std::wcout << L"groups";
     for (DWORD i = 0; i < list->GroupCount; ++i) std::wcout << L" " << sidText(list->Groups[i].Sid);

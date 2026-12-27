@@ -9,9 +9,9 @@ import shutil
 import socket
 import struct
 import subprocess as sp
+import sys
 import tempfile
 import time
-import sys
 import uuid
 import winreg
 
@@ -22,12 +22,14 @@ K.CreateEventW.restype = K.CreateNamedPipeW.restype = K.OpenProcess.restype = w.
 K.CloseHandle.argtypes = [w.HANDLE]
 K.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
 MAPPINGS = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings"
-SOCKET_DENIED = ("SocketException:Permission denied", "SocketException:Permission denied: getsockopt")
+SOCKET_DENIED = ("SocketException:Permission denied", "SocketException:Permission denied: getsockopt",
+                 "SocketException:Permission denied: socket")
+CONNECT_TIMEOUT = ("SocketTimeoutException:Connect timed out", "ConnectException:Connection timed out: getsockopt")
 DENIALS = {
     **dict.fromkeys("db page archive sibling backup secret temp diagnostic packages imageWrite".split(), ("denied",)),
     "inherited": ("win6",), "event": ("win5",), "pipe": ("win5",),
-    "clipboard": ("win5",), "preferences": ("win5",), "dns": ("unresolved",),
-    "loopback": SOCKET_DENIED, "network": SOCKET_DENIED,
+    "clipboard": ("win5", "win232"), "preferences": ("win5",), "dns": ("unresolved",),
+    "loopback": SOCKET_DENIED + CONNECT_TIMEOUT, "network": SOCKET_DENIED,
     "child": ("error=5,", "error=367,"),
 }
 EXPECTED = {
@@ -48,6 +50,69 @@ def handle(stack, value):
         raise c.WinError(c.get_last_error())
     stack.callback(K.CloseHandle, value)
     return value
+
+
+@contextmanager
+def preferences(path=r"Software\JavaSoft\Prefs"):
+    created = w.DWORD()
+    key = w.HKEY()
+    registry = c.WinDLL("advapi32")
+    status = registry.RegCreateKeyExW(w.HKEY(-2147483647), path, 0, None, 0, winreg.KEY_READ,
+                                      None, c.byref(key), c.byref(created))
+    if status:
+        raise c.WinError(status)
+    registry.RegCloseKey(key)
+    try:
+        yield
+    finally:
+        if created.value == 1:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as current:
+                empty = winreg.QueryInfoKey(current)[:2] == (0, 0)
+            if empty:
+                winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
+
+
+@contextmanager
+def clipboard(label):
+    if os.environ.get("RENKAN_CLIPBOARD_FIXTURE") != "1":
+        yield 0
+        return
+    user = c.WinDLL("user32", use_last_error=True)
+    user.CreateWindowExW.restype = w.HWND
+    user.SetClipboardData.restype = K.GlobalAlloc.restype = K.GlobalLock.restype = w.HANDLE
+
+    def checked(result):
+        if not result:
+            raise c.WinError(c.get_last_error())
+        return result
+
+    fmt = checked(user.RegisterClipboardFormatW(label))
+    owner = w.HWND(checked(user.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, w.HWND(-3), None, None, None)))
+    try:
+        checked(user.OpenClipboard(owner))
+        try:
+            checked(user.EmptyClipboard())
+            text = c.create_unicode_buffer(label)
+            memory = w.HANDLE(checked(K.GlobalAlloc(2, c.sizeof(text))))
+            try:
+                c.memmove(checked(K.GlobalLock(memory)), text, c.sizeof(text))
+                K.GlobalUnlock(memory)
+                checked(user.SetClipboardData(fmt, memory))
+            except BaseException:
+                K.GlobalFree(memory)
+                raise
+        finally:
+            checked(user.CloseClipboard())
+        try:
+            yield fmt
+        finally:
+            checked(user.OpenClipboard(owner))
+            try:
+                checked(user.EmptyClipboard())
+            finally:
+                checked(user.CloseClipboard())
+    finally:
+        checked(user.DestroyWindow(owner))
 
 
 @contextmanager
@@ -76,13 +141,26 @@ def fixtures():
         server.bind(("127.0.0.1", 0))
         server.listen(1)
         server.settimeout(2)
-        lines = ["check", label, *files, inherited, pipe, event, server.getsockname()[1], "1.1.1.1"]
+        stack.enter_context(preferences(r"Software\JavaSoft"))
+        stack.enter_context(preferences())
+        fmt = stack.enter_context(clipboard(label))
+        lines = ["check", label, *files, inherited, pipe, event, fmt, server.getsockname()[1], "1.1.1.1"]
         startup = sp.STARTUPINFO(lpAttributeList={"handle_list": [inherited]})
         yield ("\n".join(map(str, lines)) + "\n").encode(), startup, server, inherited, root, pipe_handle
 
 
 def parse(data):
     return dict(line.split("=", 1) for line in data.decode().splitlines() if "=" in line)
+
+
+def unconfined(image, cwd, data, startup=None):
+    cmd = [image / "bin/java.exe", "-Xmx64m", "-XX:+UseSerialGC", "-Djava.awt.headless=true",
+           "-Duser.home=.", "-Djava.io.tmpdir=.", "-cp", r"..\image\probe.jar", "Probe"]
+    proc = sp.run(cmd, input=data, capture_output=True, startupinfo=startup, cwd=cwd, timeout=30)
+    if proc.returncode or len(proc.stdout) < 4 or struct.unpack(">I", proc.stdout[:4])[0] != len(proc.stdout) - 4:
+        raise RuntimeError((proc.returncode, proc.stderr[:800], proc.stdout[:200]))
+    report = parse(proc.stdout[4:])
+    return report
 
 
 def control(fixture):
@@ -95,12 +173,7 @@ def control(fixture):
         shutil.copytree(ROOT / "image", image)
         cwd = Path(tmp) / "読"
         cwd.mkdir()
-        cmd = [image / "bin/java.exe", "-Xmx64m", "-XX:+UseSerialGC", "-Djava.awt.headless=true",
-               "-Duser.home=.", "-Djava.io.tmpdir=.", "-cp", r"..\image\probe.jar", "Probe"]
-        proc = sp.run(cmd, input=data, capture_output=True, startupinfo=startup, cwd=cwd, timeout=30)
-        if proc.returncode or len(proc.stdout) < 4 or struct.unpack(">I", proc.stdout[:4])[0] != len(proc.stdout) - 4:
-            raise RuntimeError((proc.returncode, proc.stderr[:800], proc.stdout[:200]))
-        report = parse(proc.stdout[4:])
+        report = unconfined(image, cwd, data, startup)
         if report["loopback"] == "open":
             server.accept()[0].close()
         if K.WaitForSingleObject(inherited, 0) != 0:
@@ -110,20 +183,32 @@ def control(fixture):
         return report
 
 
-def compare(before, after):
+def compare(before, ordinary, limited):
     for key, errors in DENIALS.items():
-        value = after.get(key, "missing")
-        denied = value in errors or (key == "child" and any(code in value for code in errors))
-        row(key, before.get(key) == "open" and denied, f"{before.get(key)} -> {value}")
+        initial, standard, lpac = (run.get(key, "missing") for run in (before, ordinary, limited))
+        detail = f"{initial} -> {standard} -> {lpac}"
+        if key == "clipboard" and os.environ.get("RENKAN_CLIPBOARD_FIXTURE") != "1":
+            results.append((key, "UNVERIFIED", "disposable clipboard fixture disabled"))
+        elif key in ("network", "dns") and initial not in ("open", "missing"):
+            results.append((key, "UNVERIFIED", "control unavailable: " + detail))
+        else:
+            def denied(value):
+                return value in errors or (key == "child" and any(code in value for code in errors))
+
+            row(key, initial == "open" and denied(standard) and denied(lpac), detail)
     for key, value in EXPECTED.items():
-        row(key, after.get(key) == value, f"{before.get(key)} -> {after.get(key)}")
+        control_ok = key != "environment" or before.get(key) == "open"
+        row(key, control_ok and ordinary.get(key) == limited.get(key) == value,
+            f"{before.get(key)} -> {ordinary.get(key)} -> {limited.get(key)}")
 
 
 def table():
-    print("CHECK                         RESULT  CONTROL -> OBSERVED")
+    print("CHECK                         RESULT      CONTROL -> APPCONTAINER -> LPAC")
     for name, status, detail in results:
-        print(f"{name:29} {status:7} {detail}")
-    return int(not results or any(r[1] != "PASS" for r in results))
+        print(f"{name:29} {status:11} {detail}")
+    unverified = [name for name, status, _ in results if status == "UNVERIFIED"]
+    print("Unverified:", ", ".join(unverified) or "none")
+    return int(not results or any(r[1] == "FAIL" for r in results))
 
 
 def profiles():
@@ -152,7 +237,7 @@ def clean():
     return not profiles() and not any(packages.glob("renkan.test.*")) and not any((ROOT / "sessions").iterdir())
 
 
-def parent_death(mode):
+def parent_death(mode, report=True):
     with ExitStack() as stack, sp.Popen([EXE, mode], stdout=sp.PIPE, stderr=sp.STDOUT, bufsize=0) as parent:
         try:
             deadline = time.monotonic() + 35
@@ -172,7 +257,9 @@ def parent_death(mode):
                         parent.kill()
                         ended = K.WaitForSingleObject(child, 5000)
                         elapsed = (time.perf_counter() - started) * 1000
-                        row(mode, ended == 0, f"only member exited in {elapsed:.1f} ms")
+                        assert ended == 0
+                        if report:
+                            row(mode, ended == 0, f"only member exited in {elapsed:.1f} ms")
                         return
                 elif parent.poll() is not None:
                     break
@@ -188,7 +275,29 @@ def parent_death(mode):
             parent.wait(timeout=5)
 
 
+def junction_test():
+    directory = ROOT / "junction-canary"
+    directory.mkdir()
+    marker = directory / "parent"
+    try:
+        marker.write_bytes(b"parent")
+        parent_death("suspended", report=False)
+        session, = (ROOT / "sessions").iterdir()
+        scratch, = [p for p in session.iterdir() if p.name != "image"]
+        report = unconfined(session / "image", scratch, b"junction\n")
+        assert report["junction"] == "open" and (scratch / "junction/parent").read_bytes() == b"parent"
+        code, log = launch("recover")
+        row("junction cleanup", not code and "recovered" in log and clean()
+            and marker.read_bytes() == b"parent", log[-120:] if code else "parent intact")
+    finally:
+        marker.unlink(missing_ok=True)
+        directory.rmdir()
+
+
 def lifecycle():
+    junction_test()
+    code, log = launch("printing")
+    row("safe frame output", not code and "print=A????B\n" in log and "\033" not in log)
     for stage in ("profile", "acl", "job", "attributes", "assignment"):
         code, log = launch("fail-" + stage)
         row("refuse " + stage, code != 0 and "injected " + stage in log and "resumed" not in log and clean())
@@ -238,17 +347,21 @@ def token(log):
 
 
 def confined(mode, fixture):
-    data, startup, server, inherited, root, _ = fixture
+    data, startup, server, inherited, root, pipe = fixture
     request = root / "request"
     request.write_bytes(data)
     code, log = launch(mode, request, startupinfo=startup)
-    print(mode, log.partition("resumed")[0].strip(), timing(log), sep="\n")
+    print(mode, log.strip() if code else log.partition("resumed")[0].strip(), timing(log), sep="\n")
     report = parse(log.encode()) if not code else {}
     if K.WaitForSingleObject(inherited, 0) != 258:
         report["inherited"] = "open"
-    if mode == "check":
-        row("listener unreachable", not code and "loopback" in report and
-            report["loopback"] != "open" and not select.select([server], [], [], 0)[0])
+    if select.select([server], [], [], 0)[0]:
+        server.accept()[0].close()
+        report["loopback"] = "listener accepted"
+    if report.get("pipe") == "open" and not K.DisconnectNamedPipe(w.HANDLE(pipe)):
+        raise c.WinError(c.get_last_error())
+    if not K.ResetEvent(w.HANDLE(inherited)):
+        raise c.WinError(c.get_last_error())
     return report
 
 
@@ -259,13 +372,9 @@ def run_suite():
         raise RuntimeError("startup cleanup failed " + log)
     with fixtures() as fixture:
         before = control(fixture)
-        after = confined("check", fixture)
-        compare(before, after)
-    with fixtures() as fixture:
+        ordinary = confined("check", fixture)
         limited = confined("lpac", fixture)
-        row("LPAC JVM", limited.get("runtime") == "open")
-        if limited:
-            row("LPAC packages", limited.get("packages") == "denied")
+        compare(before, ordinary, limited)
     code, log = launch("scratch")
     row("scratch cutoff", code != 0 and "write limit exceeded" in log and "active=0 exit=77" in log
         and clean(), timing(log))

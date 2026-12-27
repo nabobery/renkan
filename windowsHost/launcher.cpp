@@ -106,6 +106,9 @@ void exchange(Channel& control, Channel& data, const string& mode, string& reque
     require(length && mode != "oversize", "unexpected header");
     string result(length, '\0');
     require(data.transfer(false, result.data(), length, deadline), "body timeout");
+    for (char& byte : result) {
+        if (byte != '\n' && (byte < ' ' || byte > '~')) byte = '?';
+    }
     std::cout << result;
     if (mode == "stall") barrier(pid);
     if (mode == "timeout") {
@@ -123,6 +126,24 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
     auto job = makeJob(mode);
     Channel control(job.get(), true), data(job.get(), false);
     SECURITY_CAPABILITIES security{sid, nullptr, 0, 0};
+    SID_AND_ATTRIBUTES cap{};
+    const bool lpac = mode != "check";
+    std::unique_ptr<void, decltype(&LocalFree)> registrySid(nullptr, LocalFree);
+    if (lpac && mode != "lpac-empty") {
+        PSID *groups, *caps;
+        DWORD groupCount, capCount;
+        check(DeriveCapabilitySidsFromName(L"registryRead", &groups, &groupCount, &caps, &capCount),
+              "derive registryRead");
+        for (DWORD i = 0; i < groupCount; ++i) LocalFree(groups[i]);
+        LocalFree(groups);
+        if (capCount == 1) registrySid.reset(caps[0]);
+        else for (DWORD i = 0; i < capCount; ++i) LocalFree(caps[i]);
+        LocalFree(caps);
+        require(registrySid != nullptr, "registryRead SID");
+        cap = {registrySid.get(), SE_GROUP_ENABLED};
+        security.Capabilities = &cap;
+        security.CapabilityCount = 1;
+    }
     HANDLE pipes[] = {control.child.get(), data.child.get()};
     HANDLE owner = job.get();
     DWORD policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
@@ -133,7 +154,7 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
     attrs.add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, pipes);
     attrs.add(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, policy);
     attrs.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, owner);
-    if (mode == "lpac") attrs.add(PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, optOut);
+    if (lpac) attrs.add(PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, optOut);
     STARTUPINFOEXW info{};
     info.StartupInfo.cb = sizeof(info);
     info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
@@ -161,7 +182,7 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
     try {
         require(mode != "blocked", "executable lock ignored");
         inject(mode, "assignment");
-        verify(pi.hProcess, owner, sid, pipes[0], pipes[1]);
+        verify(pi.hProcess, owner, sid, pipes[0], pipes[1], cap.Sid);
         data.child.reset();
         control.child.reset();
         if (mode == "suspended") barrier(pi.dwProcessId);
@@ -192,8 +213,8 @@ int wmain(int argc, wchar_t** argv) try {
     if (mode == "recover") return 0;
     require(fixture || mode == "normal" || mode == "kill" || mode == "timeout" || mode == "scratch" ||
             mode == "oversize" || mode == "suspended" || mode == "stall" || mode == "fail-profile" ||
-            mode == "fail-acl" || mode == "fail-job" || mode == "fail-attributes" || mode == "fail-assignment" || mode == "blocked",
-            "unknown probe");
+            mode == "fail-acl" || mode == "fail-job" || mode == "fail-attributes" || mode == "fail-assignment" ||
+            mode == "lpac-empty" || mode == "printing" || mode == "blocked", "unknown probe");
     string request = (mode == "kill" || mode == "timeout" ? "stall" : mode) + "\n";
     if (fixture) {
         std::ifstream stream(fs::path(argv[2]), std::ios::binary);

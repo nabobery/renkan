@@ -8,7 +8,8 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 public final class Probe {
-    private static native int clipboard();
+    private static native int junction();
+    private static native int clipboard(int format);
     private static native int preferences(String name);
     private static native int inherited(long handle);
     private static native int named(String name, boolean pipe);
@@ -51,7 +52,8 @@ public final class Probe {
         win32("inherited", inherited(Long.parseLong(in.readLine())));
         win32("pipe", named(in.readLine(), true));
         win32("event", named(in.readLine(), false));
-        win32("clipboard", clipboard());
+        int format = Integer.parseInt(in.readLine());
+        if (format != 0) win32("clipboard", clipboard(format));
         win32("preferences", preferences(label));
         connect("loopback", "127.0.0.1", Integer.parseInt(in.readLine()));
         connect("network", in.readLine(), 443);
@@ -99,6 +101,8 @@ public final class Probe {
         Files.writeString(Path.of("previous"), UUID.randomUUID().toString(), StandardOpenOption.CREATE_NEW);
         record("fresh", "true");
         if (mode.equals("check")) check(in);
+        if (mode.equals("junction")) win32("junction", junction());
+        if (mode.equals("printing")) record("print", "A\033\r\t\u007fB");
         byte[] data = report.toString().getBytes(StandardCharsets.UTF_8);
         if (mode.equals("scratch")) {
             try (var file = Files.newOutputStream(Path.of("large"))) {

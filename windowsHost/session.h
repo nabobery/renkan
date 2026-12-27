@@ -100,6 +100,28 @@ inline void inject(const string& mode, const string& stage) {
 
 using Sid = std::unique_ptr<void, decltype(&FreeSid)>;
 
+inline DWORD attributes(HANDLE entry) {
+    FILE_ATTRIBUTE_TAG_INFO info;
+    check(GetFileInformationByHandleEx(entry, FileAttributeTagInfo, &info, sizeof(info)), "inspect session entry");
+    return info.FileAttributes;
+}
+
+inline Handle openEntry(const fs::path& path) {
+    return own(CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
+               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr), "pin session entry");
+}
+
+inline void removeEntry(const fs::path& path) {
+    auto entry = openEntry(path);
+    DWORD flags = attributes(entry.get());
+    if ((flags & FILE_ATTRIBUTE_DIRECTORY) && !(flags & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        for (const auto& child : fs::directory_iterator(path)) removeEntry(child.path());
+    }
+    require(((attributes(entry.get()) ^ flags) & FILE_ATTRIBUTE_REPARSE_POINT) == 0, "session entry changed");
+    FILE_DISPOSITION_INFO remove{TRUE};
+    check(SetFileInformationByHandle(entry.get(), FileDispositionInfo, &remove, sizeof(remove)), "remove session entry");
+}
+
 inline void cleanup(const fs::path& directory) {
     auto name = directory.filename().wstring();
     require(name.size() == 44 && name.substr(0, 12) == L"renkan.test." &&
@@ -113,12 +135,9 @@ inline void cleanup(const fs::path& directory) {
     auto length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
     require(length && length < MAX_PATH, "local app data");
     auto package = fs::path(local) / "Packages" / name;
-    auto reparse = [](const fs::path& path) {
-        require(!(GetFileAttributesW(path.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT), "unsafe session path");
-    };
-    reparse(directory);
-    for (auto& entry : fs::recursive_directory_iterator(directory)) reparse(entry.path());
-    for (auto& entry : fs::directory_iterator(directory)) fs::remove_all(entry.path());
+    auto session = openEntry(directory);
+    require(!(attributes(session.get()) & FILE_ATTRIBUTE_REPARSE_POINT), "unsafe session root");
+    for (const auto& entry : fs::directory_iterator(directory)) removeEntry(entry.path());
     HRESULT result = DeleteAppContainerProfile(name.c_str());
     require(SUCCEEDED(result) || result == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) ||
             result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND), "delete profile", result);
@@ -127,7 +146,8 @@ inline void cleanup(const fs::path& directory) {
     if (status == ERROR_SUCCESS) RegCloseKey(key);
     require(status == ERROR_FILE_NOT_FOUND, "profile remains", status);
     require(!fs::exists(package), "profile data remains");
-    require(fs::remove(directory), "remove session");
+    FILE_DISPOSITION_INFO remove{TRUE};
+    check(SetFileInformationByHandle(session.get(), FileDispositionInfo, &remove, sizeof(remove)), "remove session");
 }
 
 inline void recover(const fs::path& sessions) {
@@ -136,6 +156,27 @@ inline void recover(const fs::path& sessions) {
         cleanup(entry.path());
         std::cout << "recovered\n";
     }
+}
+
+inline void verifyRuntimeAcl(const fs::path& image, PSID sid) {
+    PACL dacl;
+    PSECURITY_DESCRIPTOR sd;
+    auto error = GetNamedSecurityInfoW((image / L"bin\\server\\jvm.dll").c_str(), SE_FILE_OBJECT,
+                                       DACL_SECURITY_INFORMATION, nullptr, nullptr, &dacl, nullptr, &sd);
+    require(error == ERROR_SUCCESS, "read JVM ACL", error);
+    std::unique_ptr<void, decltype(&LocalFree)> descriptor(sd, LocalFree);
+    require(dacl != nullptr, "missing JVM ACL");
+    bool found = false;
+    for (DWORD i = 0; i < dacl->AceCount; ++i) {
+        void* entry;
+        check(GetAce(dacl, i, &entry), "JVM ACE");
+        auto ace = static_cast<ACCESS_ALLOWED_ACE*>(entry);
+        if (ace->Header.AceType != ACCESS_ALLOWED_ACE_TYPE || !EqualSid(&ace->SidStart, sid)) continue;
+        require((ace->Header.AceFlags & INHERITED_ACE) && ace->Mask == (FILE_GENERIC_READ | FILE_GENERIC_EXECUTE),
+                "unexpected JVM access");
+        found = true;
+    }
+    require(found, "missing JVM access");
 }
 
 inline Sid prepare(const fs::path& root, const fs::path& directory, const string& mode) {
@@ -151,7 +192,7 @@ inline Sid prepare(const fs::path& root, const fs::path& directory, const string
     require(fs::create_directory(image) && fs::create_directory(scratch), "session layout");
     grant(image, raw, FILE_GENERIC_READ | FILE_GENERIC_EXECUTE);
     grant(scratch, raw, FILE_GENERIC_READ | FILE_GENERIC_WRITE);
-    if (mode == "check" || mode == "lpac") {
+    if (mode == "check" || mode == "lpac" || mode == "lpac-empty") {
         auto shared = directory / "shared";
         require(fs::create_directory(shared), "new shared fixture");
         BYTE packages[SECURITY_MAX_SID_SIZE];
@@ -162,5 +203,6 @@ inline Sid prepare(const fs::path& root, const fs::path& directory, const string
         require(fs::file_size(shared / "canary") == 1, "shared canary");
     }
     fs::copy(root / "image", image, fs::copy_options::recursive);
+    verifyRuntimeAcl(image, raw);
     return sid;
 }
