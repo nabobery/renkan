@@ -28,6 +28,25 @@ class DeviceSettingsStorageTest {
     private fun stored(path: String) = withRawConnection(path) { it.rows("SELECT key, value FROM device_setting ORDER BY key") }
 
     @Test
+    fun setupAndNotificationHistoryAreIndependentAndLeaveRestoreAvailable() = libraryTest { path ->
+        withLibrary(path) { db ->
+            assertFalse(db.read { it.settings[DeviceSetting.SetupCompleted] })
+            assertFalse(db.read { it.settings[DeviceSetting.NotificationsRequested] })
+            db.write { it.settings[DeviceSetting.NotificationsRequested] = true }
+        }
+        withLibrary(path) { db ->
+            assertFalse(db.read { it.settings[DeviceSetting.SetupCompleted] })
+            assertTrue(db.read { it.settings[DeviceSetting.NotificationsRequested] })
+            db.write { it.settings[DeviceSetting.SetupCompleted] = true }
+        }
+        withLibrary(path) { db ->
+            assertTrue(db.read { it.settings[DeviceSetting.SetupCompleted] && it.settings[DeviceSetting.NotificationsRequested] })
+            assertTrue(db.read { it.imports.isFresh() })
+        }
+        assertEquals(listOf("notifications_requested|true", "setup_completed|true"), stored(path))
+    }
+
+    @Test
     fun settingsWithoutRowsHaveTheirDefaults() = libraryTest { path ->
         withLibrary(path) { db ->
             val edition = db.add()
@@ -276,6 +295,8 @@ class DeviceSettingsStorageTest {
             db.write {
                 it.settings[DeviceSetting.UnmeteredOnly] = false
                 it.settings[DeviceSetting.DownloadsPaused] = true
+                it.settings[DeviceSetting.SetupCompleted] = true
+                it.settings[DeviceSetting.NotificationsRequested] = true
                 it.settings[DeviceSetting.DownloadRetention] = Retention.LastPerTitle(3)
                 it.settings.setOnlyUnmetered(exported, true)
                 it.settings.setOnlyUnmetered(local, true)
