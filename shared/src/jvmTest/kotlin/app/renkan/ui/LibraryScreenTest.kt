@@ -4,6 +4,7 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasAnyAncestor
@@ -26,6 +27,7 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
@@ -716,6 +718,61 @@ class LibraryScreenTest {
     }
 
     @Test
+    fun choosingMembershipDoesNotUnhideTheCategory() {
+        val mixed = collector.copy(categories = setOf(reading.id, hiddenCategory.id), importedFrom = ImportedOrigin("9", "Site"))
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(mixed), categories = listOf(reading, hiddenCategory)))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Show hidden categories").performClick()
+            onNodeWithText("Fixture Hidden").performClick()
+            onNodeWithContentDescription("More actions for Collector").performClick()
+            onNodeWithText("Categories…").performClick()
+            onNode(hasText("Fixture Reading") and hasAnyAncestor(isDialog())).assertIsOn()
+            onNode(hasText("Fixture Hidden") and hasText("Hidden") and hasAnyAncestor(isDialog())).assertIsOn().performClick()
+            onNodeWithText("Done").performClick()
+        }
+        assertEquals(listOf("member e2 hidden false"), library.calls)
+    }
+
+    @Test
+    fun removedNeedsItsOwnRevealForEveryVisitEvenWithHiddenCategoriesShown() {
+        val library = FakeLibrary(LibraryState(
+            loaded = true, editions = listOf(standard), categories = listOf(hiddenCategory), removed = listOf(collector),
+        ))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Show hidden categories").performClick()
+            onNodeWithText("Removed (1)").performClick()
+            onAllNodesWithText("Collector", useUnmergedTree = true).assertCountEquals(0)
+            onNodeWithText("Show hidden titles").performClick()
+            onNodeWithContentDescription("Restore Collector").assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+            onNodeWithText("Close").performClick()
+            onNodeWithText("Removed (1)").performClick()
+            onNodeWithContentDescription("Restore Collector").assertDoesNotExist()
+            onNodeWithText("Show hidden titles").performClick()
+            onNodeWithContentDescription("Restore Collector").performClick()
+        }
+        assertEquals(listOf("restore e2"), library.calls)
+    }
+
+    @Test
+    fun categoryNameAndActionsAreKeyboardAccessibleAtLargeText() = runComposeUiTest {
+        val library = FakeLibrary(LibraryState(loaded = true, categories = listOf(reading)))
+        setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                Box(Modifier.size(360.dp, 640.dp)) { RenkanApp(library = library, darkTheme = false) }
+            }
+        }
+        onNodeWithText("Categories").performClick()
+        onNodeWithText("Add category").assertIsDisplayed().assertHeightIsAtLeast(48.dp).requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNode(hasSetTextAction()).performTextInput("Travel")
+        onNodeWithText("Add").assertIsDisplayed().requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNode(hasText("Fixture Reading") and hasAnyAncestor(isDialog())).performScrollTo().requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNodeWithText("Cancel").assertIsDisplayed().performClick()
+        assertEquals(listOf("create Travel"), library.calls)
+    }
+
+    @Test
     fun importedMixedTitlesStayPrivateInAnOpenCategoryAndRemoved() {
         val mixed = collector.copy(categories = setOf(reading.id, hiddenCategory.id), importedFrom = ImportedOrigin("9", "Secret site"))
         val library = FakeLibrary(LibraryState(
@@ -1171,11 +1228,15 @@ class LibraryScreenTest {
         runComposeUiTest {
             setContent { RenkanApp(library = library, darkTheme = false) }
             onNodeWithText("Categories").performClick()
-            onNodeWithContentDescription("Hide Fixture Hidden").performClick()
-            onNodeWithText("Outside the library · 1", substring = true).assertIsDisplayed()
+            onNodeWithContentDescription("Unhide Fixture Hidden").performClick()
+            onNodeWithText("Unhide “Fixture Hidden”?").assertIsDisplayed()
+            onNodeWithText("Library · 0").assertIsDisplayed()
+            onNodeWithText("Outside the library · 1").assertIsDisplayed()
+            onNodeWithText("Removed · 0").assertIsDisplayed()
+            onNodeWithText("Recent reading may reappear.", substring = true).assertIsDisplayed()
             onNodeWithText("Cancel").performClick()
             assertTrue(library.calls.isEmpty())
-            onNodeWithContentDescription("Hide Fixture Hidden").performClick()
+            onNodeWithContentDescription("Unhide Fixture Hidden").performClick()
             onNodeWithText("Unhide").performClick()
         }
         assertEquals(listOf("unhide hidden"), library.calls)
@@ -1582,9 +1643,10 @@ class LibraryScreenTest {
             setContent { RenkanApp(library = library, darkTheme = false) }
 
             onNodeWithText("Categories").performClick()
+            onNodeWithText("Add category").performClick()
             onNode(hasSetTextAction()).performTextInput("Later")
             onNodeWithText("Add").performClick()
-            onNodeWithContentDescription("Hide Fixture Reading").assertIsOff().performClick()
+            onNodeWithContentDescription("Hide Fixture Reading").assertHeightIsAtLeast(48.dp).performClick()
             onNodeWithContentDescription("Rename Fixture Reading").performClick()
             onNode(hasSetTextAction()).performTextReplacement("Now reading")
             onNodeWithText("Rename").performClick()
@@ -1604,12 +1666,15 @@ class LibraryScreenTest {
             setContent { RenkanApp(library = library, darkTheme = false) }
 
             onNodeWithText("Categories").performClick()
+            onNodeWithText("Add category").performClick()
             onNode(hasSetTextAction()).performTextInput(" fixture reading ")
             onNodeWithText("A category with this name already exists.").assertIsDisplayed()
             onNodeWithText("Add").assertIsNotEnabled()
             onNode(hasSetTextAction() and hasText(" fixture reading ")).assertIsDisplayed()
 
+            onNodeWithText("Cancel").performClick()
             onNodeWithContentDescription("Rename Fixture Reading").performClick()
+            onNodeWithText("Rename").assertIsNotEnabled()
             onNode(hasSetTextAction()).performTextReplacement("later")
             onNodeWithText("A category with this name already exists.").assertIsDisplayed()
             onNodeWithText("Rename").assertIsNotEnabled()

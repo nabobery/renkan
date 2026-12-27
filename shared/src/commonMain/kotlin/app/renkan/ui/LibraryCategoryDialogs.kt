@@ -1,5 +1,13 @@
+// Based on CategoryScreen.kt, components/CategoryListItem.kt and components/CategoryDialogs.kt
+// under app/src/main/java/eu/kanade/presentation/category/ in Mihon and Komikku.
+// Mihon (https://github.com/mihonapp/mihon, commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e)
+// Komikku (https://github.com/komikku-app/komikku, commit 1cda457c90aa92fee885c73ecf4037641ca8e107)
+// Licensed under the Apache License, Version 2.0.
+// Renkan uses its own name comparison, separate visibility actions and immediate membership changes.
+
 package app.renkan.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -10,6 +18,8 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.text.KeyboardActions
@@ -17,6 +27,7 @@ import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Checkbox
+import androidx.compose.material3.ElevatedCard
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
@@ -41,117 +52,108 @@ import app.renkan.library.LibraryCategory
 import app.renkan.library.LibraryEdition
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
-import app.renkan.library.isHidden
 import app.renkan.library.storage.CategoryId
 
-/** Creates categories, and renames, hides, shows and deletes them. */
+internal val LibraryActionSize = Modifier.heightIn(min = 48.dp)
+
 @Composable
 internal fun ManageCategoriesDialog(categories: List<LibraryCategory>, library: LocalLibrary, onDialog: (LibraryDialog?) -> Unit) {
-    var name by remember { mutableStateOf("") }
-    val taken = categories.nameTaken(name)
-    val add = {
-        if (name.isNotBlank() && !taken) {
-            library.createCategory(name)
-            name = ""
-        }
+    var creating by remember { mutableStateOf(false) }
+    if (creating) {
+        CategoryNameDialog(null, categories, library) { creating = false }
+        return
     }
     AlertDialog(
         onDismissRequest = { onDialog(null) },
         title = { Text("Categories") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    "Group editions into categories. Editions in a hidden category are left out of All, Favorites and " +
-                        "Recently read. Choose a hidden category to see imported titles there. Show hidden categories " +
-                        "includes hidden titles in Recently read.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                categories.forEach { category ->
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                items(categories, key = { it.id.value }) { category ->
                     CategoryRow(category, library, onDialog)
                 }
-                Row(verticalAlignment = Alignment.CenterVertically) {
-                    OutlinedTextField(
-                        value = name,
-                        onValueChange = { name = it },
-                        label = { Text("New category") },
-                        isError = taken,
-                        supportingText = if (taken) ({ Text(NAME_TAKEN) }) else null,
-                        singleLine = true,
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                        keyboardActions = KeyboardActions(onDone = { add() }),
-                        modifier = Modifier.weight(1f),
+                item {
+                    Text(
+                        if (categories.isEmpty()) "Add a category to group editions in your library."
+                        else "Hidden titles stay out of All and Favorites. Show hidden categories includes them in Recently read. " +
+                            "Choose a hidden category to see its imported titles.",
+                        style = MaterialTheme.typography.bodyMedium,
                     )
-                    Spacer(Modifier.size(8.dp))
-                    TextButton(onClick = add, enabled = name.isNotBlank() && !taken) { Text("Add") }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = { onDialog(null) }) { Text("Done") } },
+        confirmButton = { TextButton(modifier = LibraryActionSize, onClick = { onDialog(null) }) { Text("Done") } },
+        dismissButton = { TextButton(modifier = LibraryActionSize, onClick = { creating = true }) { Text("Add category") } },
     )
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CategoryRow(category: LibraryCategory, library: LocalLibrary, onDialog: (LibraryDialog?) -> Unit) {
-    Column {
-        Text(category.name, style = MaterialTheme.typography.titleSmall)
-        FlowRow(verticalArrangement = Arrangement.Center) {
-            Row(
-                Modifier
-                    .heightIn(min = 48.dp)
-                    .toggleable(value = category.hidden, role = Role.Checkbox) { hidden ->
-                        if (hidden) library.hideCategory(category.id) else onDialog(LibraryDialog.ChangeCategory(category.id, delete = false))
-                    }
-                    .semantics { contentDescription = "Hide ${category.name}" }
-                    .padding(end = 8.dp),
-                verticalAlignment = Alignment.CenterVertically,
-            ) {
-                Checkbox(checked = category.hidden, onCheckedChange = null)
-                Spacer(Modifier.size(4.dp))
-                Text("Hidden")
+    val rename = { onDialog(LibraryDialog.RenameCategory(category.id)) }
+    val visibility = if (category.hidden) "Unhide" else "Hide"
+    ElevatedCard(Modifier.fillMaxWidth()) {
+        Text(
+            category.name,
+            Modifier.fillMaxWidth().heightIn(min = 48.dp)
+                .clickable(role = Role.Button, onClickLabel = "Rename", onClick = rename)
+                .padding(12.dp),
+            style = MaterialTheme.typography.titleMedium,
+            maxLines = 2,
+            overflow = TextOverflow.Ellipsis,
+        )
+        FlowRow {
+            TextButton(onClick = rename, modifier = LibraryActionSize.semantics { contentDescription = "Rename ${category.name}" }) {
+                Text("Rename")
             }
             TextButton(
-                onClick = { onDialog(LibraryDialog.RenameCategory(category.id)) },
-                modifier = Modifier.semantics { contentDescription = "Rename ${category.name}" },
-            ) { Text("Rename") }
+                onClick = {
+                    if (category.hidden) onDialog(LibraryDialog.ChangeCategory(category.id, delete = false))
+                    else library.hideCategory(category.id)
+                },
+                modifier = LibraryActionSize.semantics { contentDescription = "$visibility ${category.name}" },
+            ) { Text(visibility) }
             TextButton(
                 onClick = { onDialog(LibraryDialog.ChangeCategory(category.id, delete = true)) },
-                modifier = Modifier.semantics { contentDescription = "Delete ${category.name}" },
-            ) { Text("Delete") }
+                modifier = LibraryActionSize.semantics { contentDescription = "Delete ${category.name}" },
+            ) { Text("Delete", color = MaterialTheme.colorScheme.error) }
         }
     }
 }
 
 @Composable
-internal fun RenameCategoryDialog(category: LibraryCategory, categories: List<LibraryCategory>, library: LocalLibrary, onDone: () -> Unit) {
-    var name by remember(category.id) { mutableStateOf(category.name) }
-    val taken = categories.nameTaken(name, except = category.id)
+internal fun CategoryNameDialog(category: LibraryCategory?, categories: List<LibraryCategory>, library: LocalLibrary, onDone: () -> Unit) {
+    var name by remember(category) { mutableStateOf(category?.name.orEmpty()) }
+    val taken = categories.nameTaken(name, except = category?.id)
+    val valid = name.isNotBlank() && !taken && name.trim() != category?.name
+    val action = if (category == null) "Add" else "Rename"
     val focus = remember { FocusRequester() }
-    val rename = {
-        if (name.isNotBlank() && !taken) {
-            library.renameCategory(category.id, name)
+    val save = {
+        if (valid) {
+            if (category == null) library.createCategory(name) else library.renameCategory(category.id, name)
             onDone()
         }
     }
     AlertDialog(
         onDismissRequest = onDone,
-        title = { Text("Rename category") },
+        title = { Text("$action category") },
         text = {
-            OutlinedTextField(
-                value = name,
-                onValueChange = { name = it },
-                label = { Text("Name") },
-                isError = taken,
-                supportingText = if (taken) ({ Text(NAME_TAKEN) }) else null,
-                singleLine = true,
-                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
-                keyboardActions = KeyboardActions(onDone = { rename() }),
-                modifier = Modifier.focusRequester(focus),
-            )
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                OutlinedTextField(
+                    value = name,
+                    onValueChange = { name = it },
+                    label = { Text("Name") },
+                    isError = taken,
+                    supportingText = { Text(if (taken) NAME_TAKEN else "Required") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { save() }),
+                    modifier = Modifier.fillMaxWidth().focusRequester(focus),
+                )
+            }
             LaunchedEffect(focus) { focus.requestFocus() }
         },
-        confirmButton = { TextButton(onClick = rename, enabled = name.isNotBlank() && !taken) { Text("Rename") } },
-        dismissButton = { TextButton(onClick = onDone) { Text("Cancel") } },
+        confirmButton = { TextButton(modifier = LibraryActionSize, onClick = save, enabled = valid) { Text(action) } },
+        dismissButton = { TextButton(modifier = LibraryActionSize, onClick = onDone) { Text("Cancel") } },
     )
 }
 
@@ -168,14 +170,14 @@ internal fun EditionCategoriesDialog(edition: LibraryEdition, categories: List<L
         onDismissRequest = onDone,
         title = { NamingTitle("Categories for ${edition.label()}") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
-                if (categories.isEmpty()) {
+            LazyColumn {
+                if (categories.isEmpty()) item {
                     Text(
                         "No categories yet. To create one, open Categories from the Library menu or the top of the library.",
                         style = MaterialTheme.typography.bodyMedium,
                     )
                 }
-                categories.forEach { category ->
+                items(categories, key = { it.id.value }) { category ->
                     val member = category.id in edition.categories
                     Row(
                         Modifier
@@ -186,12 +188,17 @@ internal fun EditionCategoriesDialog(edition: LibraryEdition, categories: List<L
                     ) {
                         Checkbox(checked = member, onCheckedChange = null)
                         Spacer(Modifier.size(8.dp))
-                        Text(if (category.hidden) "${category.name} (hidden)" else category.name)
+                        Column(Modifier.padding(vertical = 8.dp)) {
+                            Text(category.name, style = MaterialTheme.typography.titleMedium)
+                            if (category.hidden) {
+                                Text("Hidden", style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            }
+                        }
                     }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDone) { Text("Done") } },
+        confirmButton = { TextButton(modifier = LibraryActionSize, onClick = onDone) { Text("Done") } },
     )
 }
 
@@ -199,26 +206,28 @@ internal fun EditionCategoriesDialog(edition: LibraryEdition, categories: List<L
 @Composable
 internal fun RemovedDialog(state: LibraryState, enabled: Boolean, library: LocalLibrary, onDone: () -> Unit) {
     var reveal by remember { mutableStateOf(false) }
-    val visible = state.removed.filterNot { it.importedFrom != null && state.isHidden(it) }
+    val hidden = state.categories.filter { it.hidden }.mapTo(mutableSetOf()) { it.id }
+    val visible = state.removed.filterNot { edition -> edition.categories.any { it in hidden } }
     val removed = if (reveal) state.removed else visible
     AlertDialog(
         onDismissRequest = onDone,
         title = { Text("Removed from library") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    state.removed.whatIsKept(),
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                if (visible.size != state.removed.size) {
-                    Text("${state.removed.size - visible.size} hidden")
-                    TextButton(onClick = { reveal = !reveal }) { Text(if (reveal) "Hide titles" else "Show hidden titles") }
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (visible.size != state.removed.size) item {
+                    Text("${state.removed.size - visible.size} hidden", style = MaterialTheme.typography.titleMedium)
+                    TextButton(modifier = LibraryActionSize, onClick = { reveal = !reveal }) { Text(if (reveal) "Hide titles" else "Show hidden titles") }
                 }
-                if (state.removed.isEmpty()) Text("Nothing is removed.", style = MaterialTheme.typography.bodyMedium)
-                removed.forEach { edition ->
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Column(Modifier.weight(1f)) {
-                            Text(edition.label(), style = MaterialTheme.typography.bodyLarge)
+                item {
+                    Text(
+                        if (state.removed.isEmpty()) "Nothing is removed." else state.removed.whatIsKept(),
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+                items(removed, key = { it.id.value }) { edition ->
+                    ElevatedCard(Modifier.fillMaxWidth()) {
+                        Column(Modifier.padding(start = 12.dp, end = 12.dp, top = 12.dp)) {
+                            Text(edition.label(), style = MaterialTheme.typography.titleMedium)
                             Text(
                                 if (edition.chapters.size == 1) "1 chapter" else "${edition.chapters.size} chapters",
                                 style = MaterialTheme.typography.bodyMedium,
@@ -228,14 +237,24 @@ internal fun RemovedDialog(state: LibraryState, enabled: Boolean, library: Local
                         TextButton(
                             onClick = { library.restoreEdition(edition.id) },
                             enabled = enabled,
-                            modifier = Modifier.semantics { contentDescription = "Restore ${edition.label()}" },
+                            modifier = LibraryActionSize.align(Alignment.End).semantics { contentDescription = "Restore ${edition.label()}" },
                         ) { Text("Restore") }
                     }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDone) { Text("Close") } },
+        confirmButton = { TextButton(modifier = LibraryActionSize, onClick = onDone) { Text("Close") } },
     )
+}
+
+private fun List<LibraryEdition>.whatIsKept(): String = when {
+    any { it.importedFrom != null } ->
+        "Renkan keeps the chapters and reading data. Any local files and source connections stay as they are."
+    none { it.fromSource } ->
+        "Files stay on this device. Renkan keeps access to them and their reading data, so you can restore these editions."
+    all { it.fromSource } -> "Renkan keeps their reading data, so you can restore these editions. Nothing changes at their sources."
+    else -> "Files you added stay on this device, and Renkan keeps access to them. Nothing changes at the source of other editions. " +
+        "Renkan keeps the reading data of all of them, so you can restore these editions."
 }
 
 private const val NAME_TAKEN = "A category with this name already exists."

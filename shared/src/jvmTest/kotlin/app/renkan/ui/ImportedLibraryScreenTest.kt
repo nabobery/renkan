@@ -2,10 +2,9 @@ package app.renkan.ui
 
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
-import androidx.compose.ui.test.assertIsOff
-import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
@@ -20,6 +19,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performTextReplacement
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.unit.dp
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryActivity
 import app.renkan.library.LibraryController
@@ -152,6 +152,45 @@ class ImportedLibraryScreenTest {
                 onAllNodesWithText("Shared Source", substring = true, useUnmergedTree = true).assertCountEquals(0)
                 onNodeWithText("Back").performClick()
                 waitUntil(timeoutMillis = 10_000) { onAllNodes(name).fetchSemanticsNodes().size == 1 }
+            }
+        }
+    }
+
+    @Test
+    fun hidingCategoriesWhileOutsideLoadsDiscardsTheLatePage() = libraryTest { path ->
+        seedPrivateTitle(path)
+        withController(path) { library ->
+            withTimeout(10_000) { library.state.first { it.categoriesCurrent && it.outside.hidden == 1 } }
+            val started = CompletableDeferred<Unit>()
+            val release = CompletableDeferred<Unit>()
+            val returned = CompletableDeferred<Unit>()
+            val window = object : LocalLibrary by library {
+                override suspend fun outsideTitles(hiddenCategory: CategoryId?, page: Int) =
+                    library.outsideTitles(hiddenCategory, page).also {
+                        if (hiddenCategory != null) {
+                            started.complete(Unit)
+                            withContext(NonCancellable) { release.await() }
+                            returned.complete(Unit)
+                        }
+                    }
+            }
+            runComposeUiTest {
+                setContent { RenkanApp(library = window, darkTheme = false) }
+                onNodeWithText("Outside the library (0 visible, 1 hidden)").performScrollTo().performClick()
+                val reveal = hasText("Show hidden categories") and hasAnyAncestor(isDialog())
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Nothing here.").fetchSemanticsNodes().isNotEmpty() }
+                onNode(reveal).performClick()
+                onNode(hasText("Private") and hasAnyAncestor(isDialog())).performClick()
+                try {
+                    waitUntil(timeoutMillis = 10_000) { started.isCompleted }
+                    onNode(reveal).assertHeightIsAtLeast(48.dp).performClick()
+                    waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Nothing here.").fetchSemanticsNodes().isNotEmpty() }
+                } finally {
+                    release.complete(Unit)
+                }
+                waitUntil(timeoutMillis = 10_000) { returned.isCompleted }
+                onAllNodesWithText("Private", substring = true, useUnmergedTree = true).assertCountEquals(0)
+                onNodeWithText("Nothing here.").assertIsDisplayed()
             }
         }
     }
@@ -462,9 +501,9 @@ class ImportedLibraryScreenTest {
                 setContent { RenkanApp(library = library, darkTheme = false) }
                 onNodeWithText("Categories").performClick()
                 val before = library.state.value.listingVersion
-                onNodeWithContentDescription("Hide Reading").assertIsOff().performClick()
+                onNodeWithContentDescription("Hide Reading").assertIsDisplayed().performClick()
                 waitUntil(timeoutMillis = 10_000) { library.state.value.let { it.categoriesCurrent && it.listingVersion >= before + 2 } }
-                onNodeWithContentDescription("Hide Reading").assertIsOn()
+                onNodeWithContentDescription("Unhide Reading").assertIsDisplayed()
                 onNodeWithContentDescription("Rename Reading").performClick()
                 onNode(hasSetTextAction()).performTextReplacement("Private")
                 onNodeWithText("Rename").performClick()

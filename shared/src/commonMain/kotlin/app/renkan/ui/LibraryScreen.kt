@@ -988,17 +988,6 @@ private fun <T> Menu(description: String, subject: T, items: @Composable (opened
 
 private class Opened<T>(val subject: T)
 
-/** What stays after these editions were removed. Only editions added from files have any on this device. */
-internal fun List<LibraryEdition>.whatIsKept(): String = when {
-    any { it.importedFrom != null } ->
-        "Renkan keeps the chapters and reading data. Imported titles have no pages here. Any local files and source connections stay as they are."
-    none { it.fromSource } ->
-        "Files stay on this device. Renkan keeps access to them and their reading data, so you can restore these editions."
-    all { it.fromSource } -> "Renkan keeps their reading data, so you can restore these editions. Nothing changes at their sources."
-    else -> "Files you added stay on this device, and Renkan keeps access to them. Nothing changes at the source of other editions. " +
-        "Renkan keeps the reading data of all of them, so you can restore these editions."
-}
-
 /** What the other app said about an imported chapter, and its bookmark here, in the order the details list them. */
 private fun LibraryChapter.claimDetails(): List<String> = buildList {
     number?.takeIf { it.isNotBlank() }?.let { add("Chapter $it") }
@@ -1204,7 +1193,11 @@ private fun LibraryDialogs(
         }
         is LibraryDialog.RenameCategory -> {
             val category = state.categories.firstOrNull { it.id == dialog.categoryId }
-            if (category == null) SideEffect { onDialog(LibraryDialog.ManageCategories) } else RenameCategoryDialog(category, state.categories, library) { onDialog(LibraryDialog.ManageCategories) }
+            if (category == null) {
+                SideEffect { onDialog(LibraryDialog.ManageCategories) }
+            } else {
+                CategoryNameDialog(category, state.categories, library) { onDialog(LibraryDialog.ManageCategories) }
+            }
         }
         is LibraryDialog.ChangeCategory -> CategoryChangeDialog(dialog.categoryId, dialog.delete, library) {
             onDialog(LibraryDialog.ManageCategories)
