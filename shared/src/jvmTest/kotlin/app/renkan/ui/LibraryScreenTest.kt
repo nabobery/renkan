@@ -449,9 +449,9 @@ class LibraryScreenTest {
             runOnIdle {
                 click()
                 click()
-                assertEquals(1, starts)
             }
             waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("Added 1 chapter.").fetchSemanticsNodes().isNotEmpty() }
+            assertEquals(1, starts)
         }
         assertEquals(ids.first(), db.read { it.downloads.requests().single().chapterId })
     }
@@ -2579,5 +2579,40 @@ class LibraryScreenTest {
             onNodeWithText("Your library is empty").assertIsDisplayed()
             onNodeWithText("Add folder").assertIsEnabled()
         }
+    }
+
+    @Test
+    fun aKeyboardMenuCannotFollowAReplacementWithTheSameTitle() = runComposeUiTest {
+        val shown = standard.chapters.first().copy(translation = "East")
+        val library = libraryOf(standard.copy(chapters = listOf(shown)))
+        setContent { LibraryScreen(library) }
+        onNodeWithText("Standard").performClick()
+        onNodeWithContentDescription("More actions for Ch. 41 in Standard").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNodeWithText("Bookmark").assertIsDisplayed()
+        val replacement = shown.copy(id = ChapterId("replacement"), translation = "West")
+        library.state.value = library.state.value.copy(editions = listOf(standard.copy(chapters = listOf(replacement))))
+        onNodeWithText("Bookmark").assertDoesNotExist()
+        onNode(hasText("Ch. 41") and hasText("West")).assertIsDisplayed()
+        assertTrue(library.calls.isEmpty())
+    }
+
+    @Test
+    fun sourceRowsDistinguishUnreadProgressAndUnavailablePagesFromTheDownload() = runComposeUiTest {
+        val chapter = standard.chapters.first().copy(listedBySource = true)
+        val title = standard.copy(
+            sourceName = "North",
+            chapters = listOf(
+                chapter.copy(translation = "East"),
+                chapter.copy(id = ChapterId("partial"), title = "Partial", started = true, download = ChapterDownload.Partial),
+                chapter.copy(id = ChapterId("complete"), title = "Complete", read = true, bookmarked = true, download = ChapterDownload.Complete),
+                chapter.copy(id = ChapterId("damaged"), title = "Damaged", failedPages = 1, download = ChapterDownload.Partial),
+            ),
+        )
+        setContent { LibraryScreen(libraryOf(title)) }
+        onNodeWithText("Standard").performClick()
+        onNode(hasText("Ch. 41") and hasText("Unread") and hasText("East") and hasText("Not downloaded")).assertIsDisplayed()
+        onNode(hasText("Partial") and hasText("3 pages · In progress · Partly downloaded")).assertIsDisplayed()
+        onNode(hasText("Complete") and hasText("3 pages · Read · Bookmarked · Downloaded")).assertIsDisplayed()
+        onNode(hasText("Damaged") and hasText("3 pages · 1 can't be shown · Partly downloaded")).assertIsDisplayed()
     }
 }
