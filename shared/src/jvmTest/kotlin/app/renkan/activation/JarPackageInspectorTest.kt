@@ -17,6 +17,7 @@ import java.nio.ByteOrder
 import java.nio.file.Files
 import java.nio.file.Path
 import java.security.KeyStore.PrivateKeyEntry
+import java.util.jar.JarFile
 import java.util.jar.JarInputStream
 import kotlin.test.AfterTest
 import kotlin.test.Test
@@ -50,8 +51,20 @@ class JarPackageInspectorTest {
         }
     }
 
-    private suspend fun inspect(bytes: ByteArray) =
-        JarPackageInspector.inspect(Files.write(directory.resolve("app.example.one-1.6.1.jar"), bytes))
+    private fun write(bytes: ByteArray) = Files.write(directory.resolve("app.example.one-1.6.1.jar"), bytes)
+
+    private suspend fun inspect(bytes: ByteArray) = JarPackageInspector.inspect(write(bytes))
+
+    private suspend fun assertRefused(expected: JarRefusal, bytes: ByteArray, variant: String = expected.name) {
+        val file = write(bytes)
+        assertEquals(expected, JarPackageInspector.verify(file), variant)
+        assertNull(JarPackageInspector.inspect(file), variant)
+    }
+
+    private suspend fun assertSnapshotRefused(expected: JarRefusal, request: PackageApproval) {
+        assertEquals(expected, JarPackageInspector.verify(files, request))
+        assertNull(JarPackageInspector.snapshot(files, request))
+    }
 
     private fun approval(bytes: ByteArray) =
         PackageApproval(RepositoryId("r"), "app.example.one", signer, 20, digest(bytes), PackageFormat.Jar)
@@ -81,78 +94,133 @@ class JarPackageInspectorTest {
             entry.bytes().fill(0)
             assertContentEquals(entries.getValue(entry.name), entry.bytes())
         }
-        assertNull(JarPackageInspector.snapshot(files, approval(bytes).copy(format = PackageFormat.Apk)))
-        assertNull(JarPackageInspector.snapshot(files, approval(bytes).copy(repositoryId = null)))
-        assertNull(JarPackageInspector.snapshot(files, approval(bytes).copy(packageName = "other")))
-        assertNull(JarPackageInspector.snapshot(files, approval(bytes).copy(versionCode = 21)))
+    }
+
+    @Test
+    fun snapshotRequiresARepositoryAndMatchingJarApproval() = runBlocking {
+        val bytes = zip(signed(key))
+        files.add { bytes.inputStream() }
+        val request = approval(bytes)
+        assertNotNull(JarPackageInspector.snapshot(files, request))
+        assertSnapshotRefused(JarRefusal.Format, request.copy(format = PackageFormat.Apk))
+        assertSnapshotRefused(JarRefusal.Repository, request.copy(repositoryId = null))
+        assertSnapshotRefused(JarRefusal.ApprovalMismatch, request.copy(packageName = "other"))
+        assertSnapshotRefused(JarRefusal.ApprovalMismatch, request.copy(versionCode = 21))
     }
 
     @Test
     fun everyPayloadIncludingMetadataMustHaveTheSameSingleApprovedSigner() = runBlocking {
         val control = signed(key)
         assertNotNull(inspect(zip(control)))
-        assertNull(inspect(zip(control + ("META-INF/CERT.RSA" to byteArrayOf(0)))))
-        assertNull(inspect(zip(control - SF)))
-        for (name in listOf("more.class", "assets/text", "META-INF/NOTICE", "androidmanifest.xml", "META-INF/SIG-EXTRA")) {
-            assertNull(inspect(zip(control + (name to byteArrayOf(4)))), name)
+        assertRefused(JarRefusal.Unsigned, zip(control + ("META-INF/CERT.RSA" to byteArrayOf(0))))
+        assertRefused(JarRefusal.MissingEntry, zip(control - SF))
+        for (name in listOf("more.class", "assets/text", "META-INF/NOTICE", "META-INF/SIG-EXTRA")) {
+            val entries = payload() + (name to byteArrayOf(4))
+            assertRefused(JarRefusal.MissingManifestSection, zip(signed(key, entries, missingManifestSection = name)), name)
+            assertRefused(JarRefusal.MissingSignatureSection, zip(signed(key, entries, unsigned = name)), name)
         }
         for (name in payload().keys) {
             val changed = if (name == XML) xml.replace("one", "two").encodeToByteArray() else byteArrayOf(42)
-            assertNull(inspect(zip(control + (name to changed))), name)
+            assertRefused(JarRefusal.SignatureVerification, zip(control + (name to changed)), name)
         }
         val second = SignedJarFixtures.key(directory)
-        assertNull(inspect(zip(signed(key, second = second))))
+        assertRefused(JarRefusal.MultipleSigners, zip(signed(key, second = second)))
         val other = zip(signed(second))
-        assertNull(JarPackageInspector.inspect(Files.write(directory.resolve("other.jar"), other), signer.hex))
+        val file = Files.write(directory.resolve("other.jar"), other)
+        assertEquals(JarRefusal.SignerMismatch, JarPackageInspector.verify(file, signer))
+        assertNull(JarPackageInspector.inspect(file, signer.hex))
         files.add { other.inputStream() }
-        assertNull(JarPackageInspector.snapshot(files, approval(other)))
+        assertSnapshotRefused(JarRefusal.SignerMismatch, approval(other))
         assertNotNull(JarPackageInspector.snapshot(files, approval(other).copy(signer = digest(second.certificate.encoded))))
         Unit
     }
 
     @Test
+    fun secondXmlResourceRequiresItsOwnSignatureSection() = runBlocking {
+        val name = "res/xml/settings.xml"
+        val entries = payload() + (name to "<settings/>".encodeToByteArray())
+        assertNotNull(inspect(zip(signed(key, entries))))
+        val unsigned = zip(signed(key, entries, unsigned = name))
+        JarFile(write(unsigned).toFile(), true).use { jar ->
+            for (path in listOf(XML, name)) {
+                val entry = jar.getJarEntry(path)
+                jar.getInputStream(entry).use { assertContentEquals(entries.getValue(path), it.readBytes()) }
+                if (path == XML) assertNotNull(entry.codeSigners) else assertNull(entry.codeSigners)
+            }
+        }
+        assertRefused(JarRefusal.MissingSignatureSection, unsigned)
+    }
+
+    @Test
     fun ambiguousNamesDependenciesAndNativeAssetsAreRefusedEvenWhenSigned() = runBlocking {
-        for (name in listOf(
-            "META-INF/versions/21/$ENTRY", "lib/other.jar", "assets/file.so", "lib/file.DLL", "lib/file.dylib",
-            "assets/file.jnilib", "classes.dex", "other.apk", "META-INF/manifest.mf", "ANDROIDMANIFEST.XML",
-            "a/../b", "./x", "/root", "a//b", "a\\b", "dir/", "$ENTRY/child", "keiyoushi", "C:/root",
-        )) {
-            assertNull(inspect(zip(signed(key, payload() + (name to byteArrayOf(0))))), name)
+        val variants = mapOf(
+            JarRefusal.VersionedEntry to listOf("META-INF/versions/21/$ENTRY"),
+            JarRefusal.ForbiddenType to listOf(
+                "lib/other.jar", "assets/file.so", "lib/file.DLL", "lib/file.dylib", "assets/file.jnilib", "classes.dex", "other.apk",
+            ),
+            JarRefusal.DuplicateName to listOf("META-INF/manifest.mf", "ANDROIDMANIFEST.XML", "androidmanifest.xml"),
+            JarRefusal.InvalidName to listOf("a/../b", "./x", "/root", "a//b", "a\\b", "dir/", "C:/root"),
+            JarRefusal.PathConflict to listOf("$ENTRY/child", "keiyoushi"),
+        )
+        for ((reason, names) in variants) for (name in names) {
+            assertRefused(reason, zip(signed(key, payload() + (name to byteArrayOf(0)))), name)
         }
-        assertNull(inspect(zip(signed(key, payload() + ("META-INF/versions/21/$ENTRY" to byteArrayOf(0)), "Multi-Release: true\r\n"))))
-        for (attributes in listOf("Class-Path: sibling.jar", "Multi-Release: true", "Manifest-Version: 1.0")) {
-            assertNull(inspect(zip(signed(key, attributes = "$attributes\r\n"))))
+    }
+
+    @Test
+    fun manifestHeadersMustBeUniqueAndContainOnlyTheVersion() = runBlocking {
+        for (attributes in listOf("Class-Path: sibling.jar", "Multi-Release: true")) {
+            assertRefused(JarRefusal.MainAttributes, zip(signed(key, attributes = "$attributes\r\n")), attributes)
         }
-        assertNull(inspect(zip(signed(key, sectionExtra = "Name: other\r\n"))))
-        val amended = signed(key)
-        amended[MANIFEST] = amended.getValue(MANIFEST).decodeToString()
-            .replace("Manifest-Version: 1.0", "Manifest-Version: 1.0\r\nClass-Path: sibling.jar").encodeToByteArray()
-        assertNull(inspect(zip(amended)))
+        assertRefused(JarRefusal.DuplicateHeader, zip(signed(key, attributes = "Manifest-Version: 1.0\r\n")))
+        assertRefused(JarRefusal.DuplicateHeader, zip(signed(key, sectionExtra = "Name: $XML\r\n")))
+    }
+
+    @Test
+    fun signatureMustCoverTheWholeManifestEvenWhenAllSectionsMatch() = runBlocking {
+        assertRefused(JarRefusal.ManifestDigest, zip(signed(key, wrongManifestDigest = true)))
+    }
+
+    @Test
+    fun truncatedDirectoryRecordWithConsistentEndRecordIsRefused() = runBlocking {
+        val bytes = zip(signed(key))
+        val end = bytes.size - 22
+        val start = bytes.buffer().getInt(end + 16)
+        val last = end - 46 - MANIFEST.length
+        assertEquals(0x02014b50, bytes.buffer().getInt(last))
+        val cut = last + 45
+        val truncated = bytes.copyOf(cut) + bytes.copyOfRange(end, bytes.size)
+        truncated.buffer().putInt(cut + 12, cut - start)
+        assertRefused(JarRefusal.TruncatedRecord, truncated)
     }
 
     @Test
     fun directoryLocalHeadersAndDescriptorsMustDescribeExactlyOneLayout() = runBlocking {
-        val bytes = zip(signed(key, payload() + mapOf("one" to byteArrayOf(7), "two" to byteArrayOf(7))))
+        val bytes = zip(signed(key))
         assertNotNull(inspect(bytes))
         val central = bytes.buffer().getInt(bytes.size - 6)
         fun patch(change: ByteBuffer.() -> Unit) = bytes.copyOf().buffer().apply(change).array()
-        assertNull(inspect(bytes.copyOf(bytes.size - 1)))
-        assertNull(inspect(patch { putShort(26, 0x7fff) }))
-        assertNull(inspect(patch { put(30, 'B'.code.toByte()) }))
-        assertNull(inspect(patch { putShort(8, 0) }))
-        assertNull(inspect(patch { putInt(22, 1) }))
-        assertNull(inspect(patch { putInt(central + 24, 1) }))
-        assertNull(inspect(patch { putShort(bytes.size - 12, 1) }))
-        val duplicate = patch {
-            var record = central
-            repeat(payload().size + 1) {
-                record += 46 + getShort(record + 28) + getShort(record + 30) + getShort(record + 32)
-            }
-            assertEquals("two", bytes.decodeToString(record + 46, record + 49))
-            position(getInt(record + 42) + 30).put("one".encodeToByteArray())
-            position(record + 46).put("one".encodeToByteArray())
-        }
-        assertNull(inspect(duplicate))
+        assertRefused(JarRefusal.EndRecord, bytes.copyOf(bytes.size - 1))
+        assertRefused(JarRefusal.LocalNameLength, patch { putShort(26, (XML.length - 1).toShort()) })
+        assertRefused(JarRefusal.LocalName, patch { put(30, 'B'.code.toByte()) })
+        assertRefused(JarRefusal.LocalMethod, patch { putShort(8, 0) })
+        assertRefused(JarRefusal.LocalFields, patch { putInt(22, 1) })
+        val descriptor = 30 + XML.length + bytes.buffer().getInt(central + 20)
+        assertEquals(0x08074b50, bytes.buffer().getInt(descriptor))
+        assertRefused(JarRefusal.Descriptor, patch { putInt(descriptor + 12, 1) })
+        assertRefused(JarRefusal.EntryCount, patch { putShort(bytes.size - 12, 1) })
+    }
+
+    @Test
+    fun duplicateRecordIsRefusedEvenWhenBothCopiesHaveTheSameContent() = runBlocking {
+        val entries = signed(key, payload() + ("one" to byteArrayOf(7)))
+        val bytes = zip(entries + ("two" to entries.getValue("one")))
+        val record = bytes.size - 22 - 46 - "two".length
+        assertEquals("two", bytes.decodeToString(record + 46, record + 49))
+        val buffer = bytes.buffer()
+        buffer.position(buffer.getInt(record + 42) + 30).put("one".encodeToByteArray())
+        buffer.position(record + 46).put("one".encodeToByteArray())
+        assertRefused(JarRefusal.DuplicateName, bytes)
     }
 
     private fun ByteArray.buffer() = ByteBuffer.wrap(this).order(ByteOrder.LITTLE_ENDIAN)
@@ -163,10 +231,10 @@ class JarPackageInspectorTest {
         val large = ByteArray(limit + 1)
         val single = zip(signed(key, linkedMapOf("large" to large) + payload()))
         assertTrue(single.size < 4 * 1024 * 1024)
-        assertNull(inspect(single))
+        assertRefused(JarRefusal.DeclaredSize, single)
         val half = ByteArray(limit / 2)
         val total = zip(signed(key, linkedMapOf("large" to half, "another" to half) + payload()))
-        assertNull(inspect(total))
+        assertRefused(JarRefusal.DeclaredSize, total)
         for (bytes in listOf(single, total)) {
             val buffer = bytes.buffer()
             val directory = buffer.getInt(bytes.size - 6)
@@ -174,33 +242,36 @@ class JarPackageInspectorTest {
             assertEquals(0x08074b50, buffer.getInt(descriptor))
             buffer.putInt(descriptor + 12, 1)
             buffer.putInt(directory + 24, 1)
-            assertNull(inspect(bytes))
+            assertRefused(JarRefusal.ExpandedSize, bytes)
         }
         val random = kotlin.random.Random(42).nextBytes(4 * 1024 * 1024)
         val oversized = zip(signed(key, payload() + ("noisy" to random)))
         assertTrue(oversized.size > random.size)
-        assertNull(inspect(oversized))
+        assertRefused(JarRefusal.InputSize, oversized)
     }
 
     @Test
     fun metadataMustBeExplicitUnambiguousAndPointToSignedClasses() = runBlocking {
         for (attribute in listOf("package=\"app.example.one\"", "android:versionCode=\"20\"", "android:versionName=\"1.6.1\"")) {
-            assertNull(inspect(zip(signed(key, payload(xml.replace(attribute, ""))))), attribute)
+            assertRefused(JarRefusal.Metadata, zip(signed(key, payload(xml.replace(attribute, "")))), attribute)
         }
         for (field in listOf("uses-feature", "tachiyomix.name", "extensionLib", "extension.class", "contentWarning")) {
-            val missing = xml.lines().filterNot { field in it }.joinToString("\n")
-            assertNull(inspect(zip(signed(key, payload(missing)))), field)
+            val missing = xml.lines().filterNot {
+                field in it || (field == "contentWarning" && "extension.nsfw" in it)
+            }.joinToString("\n")
+            assertRefused(JarRefusal.Metadata, zip(signed(key, payload(missing))), field)
         }
         val warning = xml.lines().single { "contentWarning" in it }
         for (bad in listOf(
-            xml.replace(warning, warning + warning), xml.replace("Generated", "Missing"),
+            xml.replace(warning, warning + warning),
             xml.replace("android:versionCode=\"20\"", "android:versionCode=\"-1\""),
             xml.replace("contentWarning\" android:value=\"0", "contentWarning\" android:value=\"1"),
-            xml.replace("android:value=\"0", "android:value=\"3"),
-            xml.replace("http://schemas.android.com/apk/res/android", "urn:other"),
-            "<!DOCTYPE manifest [<!ENTITY x 'one'>]>" + xml.replace("app.example.one", "app.example.&x;"),
-        )) assertNull(inspect(zip(signed(key, payload(bad)))), bad)
-        assertNull(inspect(zip(signed(key, payload() - ENTRY))))
+            xml.lines().filterNot { "extension.nsfw" in it }.joinToString("\n").replace("android:value=\"0", "android:value=\"3"),
+            xml.replace("android:versionCode", "xmlns:other=\"urn:other\" other:versionCode"),
+            "<!DOCTYPE manifest>" + xml,
+        )) assertRefused(JarRefusal.Metadata, zip(signed(key, payload(bad))), bad)
+        assertRefused(JarRefusal.EntryClass, zip(signed(key, payload(xml.replace("Generated", "Missing")))))
+        assertRefused(JarRefusal.EntryClass, zip(signed(key, payload() - ENTRY)))
         for ((number, expected) in listOf(ContentWarning.Safe, ContentWarning.Mixed, ContentWarning.Nsfw).withIndex()) {
             val document = xml.replace(warning, warning.replace("value=\"0", "value=\"$number"))
                 .replace("nsfw\" android:value=\"0", "nsfw\" android:value=\"${minOf(1, number)}")
@@ -233,8 +304,9 @@ class JarPackageInspectorTest {
             replaced.complete(Unit)
         }
         assertNull(starting.await())
+        assertEquals(JarRefusal.Substituted, JarPackageInspector.verify(file, request.signer, request.digest))
         assertEquals(digest, snapshot.digest)
         snapshot.entries.forEach { assertContentEquals(payload().getValue(it.name), it.bytes()) }
-        assertNull(JarPackageInspector.snapshot(files, request))
+        assertSnapshotRefused(JarRefusal.Unavailable, request)
     }
 }

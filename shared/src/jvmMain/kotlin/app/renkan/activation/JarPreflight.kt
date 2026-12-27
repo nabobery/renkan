@@ -26,9 +26,9 @@ internal object JarPreflight {
     fun directory(bytes: ByteArray): Map<String, Int> {
         val data = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
         val end = bytes.size - 22
-        require(end >= 0 && data.getInt(end) == 0x06054b50 && data.shortAt(end + 20) == 0)
+        requireJar(end >= 0 && data.getInt(end) == 0x06054b50 && data.shortAt(end + 20) == 0, JarRefusal.EndRecord)
         val count = data.shortAt(end + 10)
-        require(count in 1..MAX_ENTRIES && data.shortAt(end + 8) == count && data.getInt(end + 4) == 0)
+        requireJar(count in 1..MAX_ENTRIES && data.shortAt(end + 8) == count && data.getInt(end + 4) == 0, JarRefusal.EntryCount)
         val start = data.getInt(end + 16)
         require(start in 0..end && data.getInt(end + 12) == end - start)
         var record = start
@@ -37,7 +37,8 @@ internal object JarPreflight {
         val entries = linkedMapOf<String, Int>()
         val paths = TreeSet<String>()
         repeat(count) {
-            require(record <= end - 46 && data.getInt(record) == 0x02014b50)
+            requireJar(record <= end - 46, JarRefusal.TruncatedRecord)
+            require(data.getInt(record) == 0x02014b50)
             val flags = data.shortAt(record + 8)
             val method = data.shortAt(record + 10)
             val stored = data.getInt(record + 20)
@@ -46,7 +47,7 @@ internal object JarPreflight {
             val extra = data.shortAt(record + 30)
             require(flags and 0x080e == flags && method in setOf(ZipEntry.STORED, ZipEntry.DEFLATED))
             require(method != ZipEntry.STORED || (size == stored && flags and 14 == 0))
-            require(stored in 0..start && size in 0..room)
+            requireJar(stored in 0..start && size in 0..room, JarRefusal.DeclaredSize)
             room -= size
             require(length in 1..1024 && record + 46 + length + extra <= end)
             require(data.getInt(record + 32) == 0 && data.getInt(record + 42) == local)
@@ -57,9 +58,9 @@ internal object JarPreflight {
             data.checkExtras(record + 46 + length, extra)
 
             require(local <= start - 30 && data.getInt(local) == 0x04034b50)
-            require(data.shortAt(local + 6) == flags && data.shortAt(local + 8) == method)
-            require(data.shortAt(local + 26) == length && local + 30 + length <= start)
-            require((0 until length).all { data[local + 30 + it] == data[record + 46 + it] })
+            requireJar(data.shortAt(local + 6) == flags && data.shortAt(local + 8) == method, JarRefusal.LocalMethod)
+            requireJar(data.shortAt(local + 26) == length && local + 30 + length <= start, JarRefusal.LocalNameLength)
+            requireJar((0 until length).all { data[local + 30 + it] == data[record + 46 + it] }, JarRefusal.LocalName)
             val padding = data.shortAt(local + 28)
             val body = local + 30 + length + padding
             require(body + stored <= start)
@@ -67,23 +68,23 @@ internal object JarPreflight {
             val streamed = flags and DESCRIPTOR != 0
             for (offset in 0..8 step 4) {
                 val field = data.getInt(local + 14 + offset)
-                require((streamed && field == 0) || field == data.getInt(record + 16 + offset))
+                requireJar((streamed && field == 0) || field == data.getInt(record + 16 + offset), JarRefusal.LocalFields)
             }
             local = body + stored
             if (streamed) {
                 require(local <= start - 12)
                 if (data.getInt(local) == 0x08074b50) local += 4
                 require(local <= start - 12)
-                require((0..8 step 4).all { data.getInt(local + it) == data.getInt(record + 16 + it) })
+                requireJar((0..8 step 4).all { data.getInt(local + it) == data.getInt(record + 16 + it) }, JarRefusal.Descriptor)
                 local += 12
             }
             record += 46 + length + extra
         }
         require(record == end && local == start)
-        require(entries.keys.containsAll(machinery) && XML in entries)
+        requireJar(entries.keys.containsAll(machinery) && XML in entries, JarRefusal.MissingEntry)
         for (path in paths) {
             val prefix = "$path/"
-            require(paths.ceiling(prefix)?.startsWith(prefix) != true)
+            requireJar(paths.ceiling(prefix)?.startsWith(prefix) != true, JarRefusal.PathConflict)
         }
         return entries
     }
@@ -105,15 +106,15 @@ internal object JarPreflight {
     }
 
     private fun checkPath(name: String, paths: MutableSet<String>) {
-        require(Normalizer.isNormalized(name, Normalizer.Form.NFC))
-        require(name.none { it == '\\' || it == ':' || it.isISOControl() })
-        require(name.split('/').all { it.isNotBlank() && !it.endsWith('.') && !it.endsWith(' ') })
+        requireJar(Normalizer.isNormalized(name, Normalizer.Form.NFC), JarRefusal.InvalidName)
+        requireJar(name.none { it == '\\' || it == ':' || it.isISOControl() }, JarRefusal.InvalidName)
+        requireJar(name.split('/').all { it.isNotBlank() && !it.endsWith('.') && !it.endsWith(' ') }, JarRefusal.InvalidName)
         val path = name.lowercase()
-        require(paths.add(path))
-        require(!path.startsWith("meta-inf/versions/"))
-        require(path.substringAfterLast('.') !in setOf("jar", "so", "dll", "dylib", "jnilib", "dex"))
-        require(!path.endsWith(".apk") || name == ANDROID_ASSET)
-        require(!path.endsWith(".class") || name.endsWith(".class"))
+        requireJar(paths.add(path), JarRefusal.DuplicateName)
+        requireJar(!path.startsWith("meta-inf/versions/"), JarRefusal.VersionedEntry)
+        requireJar(path.substringAfterLast('.') !in setOf("jar", "so", "dll", "dylib", "jnilib", "dex"), JarRefusal.ForbiddenType)
+        requireJar(!path.endsWith(".apk") || name == ANDROID_ASSET, JarRefusal.ForbiddenType)
+        requireJar(!path.endsWith(".class") || name.endsWith(".class"), JarRefusal.ForbiddenType)
     }
 
     /** JarFile can parse signature files and stop reading entries at their declared size. Check actual EOF first. */
@@ -131,12 +132,12 @@ internal object JarPreflight {
                     coroutineContext.ensureActive()
                     val count = zip.read(scratch, 0, minOf(scratch.size, size - read + 1))
                     if (count < 0) break
-                    require(count <= size - read)
+                    requireJar(count <= size - read, JarRefusal.ExpandedSize)
                     if (header != null) scratch.copyInto(header, read, 0, count)
                     if (signed) payload.update(scratch, 0, count)
                     read += count
                 }
-                require(read == size)
+                requireJar(read == size, JarRefusal.ExpandedSize)
                 if (header != null) headers[name] = header
             }
             require(zip.nextEntry == null)

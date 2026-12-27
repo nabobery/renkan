@@ -33,7 +33,7 @@ internal fun extensionManifest(bytes: ByteArray, signer: Sha256, digest: Sha256,
         var depth = 0
         while (xml.hasNext()) {
             when (xml.next()) {
-                XMLStreamConstants.DTD, XMLStreamConstants.ENTITY_REFERENCE -> error("Unexpected XML declaration")
+                XMLStreamConstants.DTD, XMLStreamConstants.ENTITY_REFERENCE -> throw IllegalArgumentException("Unexpected XML declaration")
                 XMLStreamConstants.START_ELEMENT -> {
                     depth++
                     require(depth <= 32 && xml.namespaceURI.isNullOrEmpty())
@@ -86,7 +86,8 @@ internal fun extensionManifest(bytes: ByteArray, signer: Sha256, digest: Sha256,
         val facts = requireNotNull(manifest.describe(setOf(signer), digest))
         require(facts.entryClasses.distinct().size == facts.entryClasses.size)
         for (entry in facts.entryClasses) {
-            require(entry.split('.').all(identifier::matches) && entry.replace('.', '/') + ".class" in paths)
+            require(entry.split('.').all(identifier::matches))
+            requireJar(entry.replace('.', '/') + ".class" in paths, JarRefusal.EntryClass)
         }
         return facts.copy(format = PackageFormat.Jar, versionName = versionName, containsAndroidCode = JarPreflight.ANDROID_ASSET in paths)
     } finally {

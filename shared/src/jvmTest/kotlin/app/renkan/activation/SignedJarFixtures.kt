@@ -91,23 +91,26 @@ internal object SignedJarFixtures {
         attributes: String = "",
         second: PrivateKeyEntry? = null,
         sectionExtra: String = "",
+        unsigned: String? = null,
+        missingManifestSection: String? = null,
+        wrongManifestDigest: Boolean = false,
     ): MutableMap<String, ByteArray> {
         fun section(name: String, bytes: ByteArray, extra: String = "") =
             "Name: $name\r\nSHA-256-Digest: ${encoded(bytes)}\r\n$extra\r\n"
-        val sections = payload.mapValues { (name, bytes) -> section(name, bytes, sectionExtra) }
-        val manifest = ("Manifest-Version: 1.0\r\n$attributes\r\n" + sections.values.joinToString("")).encodeToByteArray()
+        val sections = payload.mapValues { (name, bytes) -> section(name, bytes, if (name == XML) sectionExtra else "") }
+        val body = sections.filterKeys { it != missingManifestSection }.values.joinToString("")
+        val manifest = "Manifest-Version: 1.0\r\n$attributes\r\n$body".encodeToByteArray()
+        val manifestDigest = encoded(if (wrongManifestDigest) byteArrayOf() else manifest)
         val sf = buildString {
             append("Signature-Version: 1.0\r\nCreated-By: 1.0 (Android)\r\n")
-            append("SHA-256-Digest-Manifest: ${encoded(manifest)}\r\n\r\n")
-            for ((name, value) in sections) append(section(name, value.encodeToByteArray()))
+            append("SHA-256-Digest-Manifest: $manifestDigest\r\n\r\n")
+            for ((name, value) in sections) {
+                if (name != unsigned) append(section(name, value.encodeToByteArray()))
+            }
         }.encodeToByteArray()
         return payload.toMutableMap().apply {
             put(SF, sf)
-            put("META-INF/CERT.RSA", block(key, sf))
-            if (second != null) {
-                put("META-INF/OTHER.SF", sf)
-                put("META-INF/OTHER.RSA", block(second, sf))
-            }
+            put("META-INF/CERT.RSA", block(listOfNotNull(key, second), sf))
             put(MANIFEST, manifest)
         }
     }
@@ -140,18 +143,21 @@ internal object SignedJarFixtures {
         }.toByteArray()
     }
 
-    private fun block(key: PrivateKeyEntry, sf: ByteArray): ByteArray {
-        val cert = key.certificate as X509Certificate
-        val signature = Signature.getInstance("SHA256withRSA").apply {
-            initSign(key.privateKey)
-            update(sf)
-        }
+    private fun block(keys: List<PrivateKeyEntry>, sf: ByteArray): ByteArray {
         val version = "020101".hexToByteArray()
         val sha = "300d06096086480165030402010500".hexToByteArray()
         val rsa = "300d06092a864886f70d0101010500".hexToByteArray()
-        val issuer = der(0x30, cert.issuerX500Principal.encoded, der(2, cert.serialNumber.toByteArray()))
-        val signer = der(0x30, version, issuer, sha, rsa, der(4, signature.sign()))
-        val data = der(0x30, version, der(0x31, sha), "300b06092a864886f70d010701".hexToByteArray(), der(0xa0, cert.encoded), der(0x31, signer))
+        val signers = keys.map { key ->
+            val cert = key.certificate as X509Certificate
+            val signature = Signature.getInstance("SHA256withRSA").apply {
+                initSign(key.privateKey)
+                update(sf)
+            }
+            val issuer = der(0x30, cert.issuerX500Principal.encoded, der(2, cert.serialNumber.toByteArray()))
+            der(0x30, version, issuer, sha, rsa, der(4, signature.sign()))
+        }
+        val certificates = der(0xa0, *keys.map { it.certificate.encoded }.toTypedArray())
+        val data = der(0x30, version, der(0x31, sha), "300b06092a864886f70d010701".hexToByteArray(), certificates, der(0x31, *signers.toTypedArray()))
         return der(0x30, "06092a864886f70d010702".hexToByteArray(), der(0xa0, data))
     }
 }
