@@ -32,11 +32,12 @@ class SourceWireTest {
 
     @Test
     fun pageOrderIsFixedOnEachSideOfTheWire() {
-        val pages = listOf(SourcePage(0, "/z", null), SourcePage(1, "/a", null))
+        val pages = listOf(SourcePage(1, "/z", null), SourcePage(0, "/a", null), SourcePage(2, "/m", null))
         val encoded = byteArrayOf(
-            0, 0, 0, 2,
-            0, 0, 0, 0, 0, 0, 0, 2, 47, 122, 0,
-            0, 0, 0, 1, 0, 0, 0, 2, 47, 97, 0,
+            0, 0, 0, 3,
+            0, 0, 0, 1, 0, 0, 0, 2, 47, 122, 0,
+            0, 0, 0, 0, 0, 0, 0, 2, 47, 97, 0,
+            0, 0, 0, 2, 0, 0, 0, 2, 47, 109, 0,
         )
         assertContentEquals(encoded, SourceWire.write(pages))
         assertEquals(pages, SourceWire.pages(encoded))

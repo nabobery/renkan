@@ -34,10 +34,14 @@ internal data class PinnedCatalog(val compressed: ByteArray, val sourceIds: List
                 return null
             }
             if (indexPath == null || idsPath == null) fail("Supply both renkan.catalogIndex and renkan.catalogSourceIds")
-            val compressed = File(indexPath).readBytes()
+            val index = File(indexPath)
+            val ids = File(idsPath)
+            if (!index.isFile) fail("renkan.catalogIndex points to a missing file")
+            if (!ids.isFile) fail("renkan.catalogSourceIds points to a missing file")
+            val compressed = index.readBytes()
             val digest = MessageDigest.getInstance("SHA-256").digest(compressed).toHexString()
             val pin = CatalogPin.entries.singleOrNull { it.sha256 == digest } ?: fail("Unknown catalog SHA-256: $digest")
-            return PinnedCatalog(compressed, decimalStrings(File(idsPath).readText()), pin)
+            return PinnedCatalog(compressed, decimalStrings(ids.readText()), pin)
         }
 
         /** Reads a JSON array of strings holding only `-` and digits, as the extraction writes it. */

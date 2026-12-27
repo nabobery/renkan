@@ -128,7 +128,8 @@ listOf("renkan.catalogIndex", "renkan.catalogSourceIds").forEach { property ->
     providers.gradleProperty(property).orNull?.let { path ->
         tasks.withType<Test>().configureEach {
             systemProperty(property, path)
-            inputs.file(path).withPropertyName(property).withPathSensitivity(PathSensitivity.NONE)
+            // Let PinnedCatalog name a missing input without Gradle printing its path.
+            if (file(path).isFile) inputs.file(path).withPropertyName(property).withPathSensitivity(PathSensitivity.NONE)
         }
     }
 }

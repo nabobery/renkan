@@ -106,7 +106,7 @@ class SourceProfileTest {
         assertEquals(keys, chapters.map { it.key })
         for ((index, chapter) in chapters.withIndex()) {
             val prefix = profile.name + keys[index]
-            val expected = listOf("$prefix/back-0", "$prefix/front-1").map { TestImages.png(30, 40, it) }
+            val expected = listOf("$prefix/back-1", "$prefix/front-0").map { TestImages.png(30, 40, it) }
             val hashes = expected.map(::sha256)
             suspend fun stored() = db.read { it.manifestRevisions(chapter.chapterId).single().pages }
             if (reopened) assertEquals(hashes, stored().map { it.contentSha256 })
@@ -127,7 +127,7 @@ class SourceProfileTest {
             assertNotNull(SourceWire.chapters(SourceWire.write(answer)))
         }
         pages = { chapter ->
-            val pages = listOf(SourcePage(0, chapter.key + "/back", null), SourcePage(1, chapter.key + "/front", null))
+            val pages = listOf(SourcePage(1, chapter.key + "/back", null), SourcePage(0, chapter.key + "/front", null))
             assertNotNull(SourceWire.pages(SourceWire.write(pages)))
         }
         image = { page -> TestImages.png(30, 40, "$name${page.url}-${page.index}") }
