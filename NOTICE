@@ -60,3 +60,16 @@ AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
 LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
 OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE.
+
+Renkan adapted the browsing and search results in SourcesScreen.kt from these files under the Apache License 2.0.
+
+- Mihon (https://github.com/mihonapp/mihon), commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e
+  app/src/main/java/eu/kanade/presentation/browse/BrowseSourceScreen.kt
+  app/src/main/java/eu/kanade/presentation/browse/GlobalSearchScreen.kt
+  app/src/main/java/eu/kanade/presentation/browse/components/BrowseSourceList.kt
+  app/src/main/java/eu/kanade/presentation/browse/components/GlobalSearchResultItems.kt
+- Komikku (https://github.com/komikku-app/komikku), commit 1cda457c90aa92fee885c73ecf4037641ca8e107
+  app/src/main/java/eu/kanade/presentation/browse/BrowseSourceScreen.kt
+  app/src/main/java/eu/kanade/presentation/browse/GlobalSearchScreen.kt
+
+Renkan changed the screens to use its source connections, keep a place for missing covers and show text-only search results with separate retries.
