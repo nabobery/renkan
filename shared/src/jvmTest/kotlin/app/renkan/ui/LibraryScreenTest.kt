@@ -4,13 +4,13 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsOff
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.isDialog
-import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.swipeUp
@@ -30,6 +30,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
@@ -275,7 +276,9 @@ class LibraryScreenTest {
 
     private val r1 = ManifestRevisionId("r1")
 
-    private val standard = LibraryEdition(
+    internal fun libraryForHome(state: LibraryState): LocalLibrary = FakeLibrary(state)
+
+    internal val standard = LibraryEdition(
         id = EditionId("e1"),
         seriesTitle = "Standard",
         editionName = null,
@@ -495,7 +498,7 @@ class LibraryScreenTest {
     }
 
     @Test
-    fun switchingToRecentlyReadClearsDownloadSelection() = queueTest {
+    fun switchingToHistoryClearsDownloadSelection() = queueTest {
         val source = source()
         val (edition, ids) = edition(source)
         val title = standard.copy(id = edition, sourceId = source, sourceName = "North",
@@ -503,10 +506,20 @@ class LibraryScreenTest {
         val library = libraryOf(title, readsSources = true)
         val downloads = DownloadController(db, gateway, queue, scope)
         runComposeUiTest {
-            setContent { Box(Modifier.size(400.dp, 800.dp)) { RenkanApp(library = library, downloads = downloads) } }
+            var back: (() -> Unit)? = null
+            setContent {
+                Box(Modifier.size(400.dp, 800.dp)) {
+                    RenkanApp(library = library, downloads = downloads, backHandler = { enabled, action -> back = action.takeIf { enabled } })
+                }
+            }
             onNodeWithText("Ch. 41").performTouchInput { longClick() }
             onNodeWithText("1 selected").assertExists()
-            onNodeWithText("Recently read").performClick()
+            runOnIdle { checkNotNull(back)() }
+            onNodeWithText("Download selected").assertDoesNotExist()
+            runOnIdle { assertEquals(null, back) }
+            onNodeWithText("Ch. 41").performTouchInput { longClick() }
+            onNodeWithText("1 selected").assertExists()
+            onNodeWithText("History").performClick()
             onNodeWithText("Download selected").assertDoesNotExist()
             onNode(hasText("Library") and hasClickAction()).performClick()
             onNodeWithText("Ch. 41").performClick()
@@ -550,7 +563,7 @@ class LibraryScreenTest {
     )
 
     @Test
-    fun queueAndStorageOpenSeparatelyFromTheLibrary() = queueTest {
+    fun queueAndStorageRefreshTheListingAndReturnToTheirOrigin() = queueTest {
         var refreshes = 0
         val library = object : LocalLibrary by FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true)) {
             override fun retryListing() { refreshes++ }
@@ -575,14 +588,18 @@ class LibraryScreenTest {
             onNodeWithText("Download queue").assertExists()
             onNodeWithContentDescription("Back").performClick()
             assertEquals(1, refreshes)
+            onNodeWithText("More").performClick()
             onNodeWithText("Download storage").performClick()
             onNodeWithText("No downloads").assertExists()
             onNodeWithContentDescription("Back").performClick()
-            onNodeWithText("Add CBZ file").assertExists()
+            onNode(hasText("More") and hasClickAction()).assertIsSelected()
             assertEquals(2, refreshes)
-            onNodeWithContentDescription("Download queue").performClick()
+            onNodeWithText("Download queue").performClick()
             runOnIdle { back() }
+            onNode(hasText("More") and hasClickAction()).assertIsSelected()
             onNodeWithText("Download storage").performClick()
+            runOnIdle { back() }
+            onNode(hasText("More") and hasClickAction()).assertIsSelected()
             runOnIdle { back() }
             onNodeWithText("Add CBZ file").assertExists()
             assertEquals(4, refreshes)
@@ -602,9 +619,9 @@ class LibraryScreenTest {
             onNodeWithContentDescription("Download queue").performClick()
             onNodeWithText("Download queue").assertExists()
             available = false
-            onNodeWithText("Library").assertExists()
+            onNode(hasText("Library") and hasClickAction()).assertIsSelected()
             available = true
-            onNodeWithText("Library").assertExists()
+            onNode(hasText("Library") and hasClickAction()).assertIsSelected()
             assertEquals(1, refreshes)
         }
     }
@@ -620,6 +637,7 @@ class LibraryScreenTest {
         runComposeUiTest {
             var shared by mutableStateOf<String?>(null)
             setContent { RenkanApp(library = library, sources = sources, shared = shared, onSharedTaken = { shared = null }) }
+            onNodeWithText("More").performClick()
             onNodeWithText("Download storage").performClick()
             onNodeWithContentDescription("Back").assertExists()
             shared = "Seed"
@@ -629,7 +647,7 @@ class LibraryScreenTest {
     }
 
     @Test
-    fun theLibraryMenuOpensStorageAndSettingsOnANarrowScreen() = queueTest {
+    fun moreOpensStorageAndSettingsOnANarrowScreen() = queueTest {
         val state = LibraryState(loaded = true, editions = listOf(standard), removed = listOf(collector))
         val library = object : LocalLibrary by FakeLibrary(state) {
             override val downloadStorage = RetentionPass(db, store)
@@ -642,14 +660,12 @@ class LibraryScreenTest {
                         RenkanApp(library = library, settings = settings)
                     }
                 }
-                onNodeWithText("Download storage").assertIsDisplayed()
-                onNodeWithContentDescription("Library menu").performClick()
-                onNodeWithText("Categories").assertIsDisplayed()
-                onNodeWithText("Removed (1)").assertIsDisplayed()
-                onNode(hasText("Download storage") and hasAnyAncestor(isPopup())).performClick()
+                onNodeWithText("Download storage").assertDoesNotExist()
+                onNodeWithText("More").performClick()
+                onNodeWithText("Download storage").performClick()
                 waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("No downloads").fetchSemanticsNodes().isNotEmpty() }
                 onNodeWithContentDescription("Back").performClick()
-                onNodeWithContentDescription("Library menu").performClick()
+                onNode(hasText("More") and hasClickAction()).assertIsSelected()
                 onNodeWithText("Settings").performClick()
                 waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Pause downloads").fetchSemanticsNodes().isNotEmpty() }
                 onNodeWithContentDescription("Back").performClick()
@@ -661,23 +677,24 @@ class LibraryScreenTest {
     }
 
     @Test
-    fun aNarrowLibraryKeepsRoomForDownloadsSettingsAndSourceActions() = queueTest {
+    fun aNarrowLibraryKeepsTheQueueAndItsOwnMenuActions() = queueTest {
         val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), removed = listOf(collector)))
         val downloads = DownloadController(db, gateway, queue, scope)
         runComposeUiTest {
             setContent {
                 Box(Modifier.size(360.dp, 640.dp)) {
-                    LibraryScreen(library, onSources = {}, onRepositories = {}, onSettings = {}, downloads = downloads)
+                    RenkanApp(library = library, downloads = downloads, sources = SourcesScreenTest.FakeSources(SourcesState()))
                 }
             }
             onNode(hasText("Library") and !hasClickAction()).assertIsDisplayed()
             onNodeWithContentDescription("Download queue").assertIsDisplayed()
-            onNodeWithText("Sources").assertIsDisplayed()
-            onNodeWithContentDescription("Extension repositories").assertIsDisplayed()
+            onNodeWithText("Browse").assertIsDisplayed()
+            onNodeWithText("Sources").assertDoesNotExist()
+            onNodeWithContentDescription("Extension repositories").assertDoesNotExist()
             onNodeWithText("Categories").assertDoesNotExist()
             onNodeWithText("Removed (1)").assertDoesNotExist()
             onNodeWithContentDescription("Library menu").performClick()
-            onNodeWithText("Settings").assertIsDisplayed()
+            onNodeWithText("Settings").assertDoesNotExist()
             onNodeWithText("Categories").assertIsDisplayed()
             onNodeWithText("Removed (1)").performClick()
             onNodeWithText("Collector").assertIsDisplayed()
@@ -689,27 +706,26 @@ class LibraryScreenTest {
         val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard)))
         setContent {
             Box(Modifier.size(360.dp, 640.dp)) {
-                LibraryScreen(library, onSettings = {}, onScheduledBackups = {})
+                RenkanApp(library = library, schedule = BackupExportScreenTest.FakeSchedule())
             }
         }
-        onNodeWithText("Backups").assertIsDisplayed()
+        onNodeWithText("Backups").assertDoesNotExist()
         onNodeWithContentDescription("More actions for Standard").performClick()
         onNodeWithText("Categories…").performClick()
         onNodeWithText("No categories yet. To create one, open Categories from the Library menu or the top of the library.").assertIsDisplayed()
     }
 
     @Test
-    fun atExpandedWidthTheSettingsMenuLeavesLibraryActionsInTheToolbar() = runComposeUiTest {
+    fun atExpandedWidthLibraryActionsStayInTheToolbar() = runComposeUiTest {
         val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), removed = listOf(collector)))
         setContent {
             Box(Modifier.size(600.dp, 640.dp)) {
-                LibraryScreen(library, onSettings = {})
+                LibraryScreen(library)
             }
         }
         onNodeWithText("Categories").assertIsDisplayed()
         onNodeWithText("Removed (1)").assertIsDisplayed()
-        onNodeWithContentDescription("Library menu").performClick()
-        onNodeWithText("Settings").assertIsDisplayed()
+        onNodeWithContentDescription("Library menu").assertDoesNotExist()
     }
 
     @Test
@@ -773,6 +789,64 @@ class LibraryScreenTest {
             onNodeWithText("Clear imported reading").performClick()
         }
         assertEquals(listOf("clear outside 0"), library.calls)
+    }
+
+    @Test
+    fun choosingMembershipDoesNotUnhideTheCategory() {
+        val mixed = collector.copy(categories = setOf(reading.id, hiddenCategory.id), importedFrom = ImportedOrigin("9", "Site"))
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(mixed), categories = listOf(reading, hiddenCategory)))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Show hidden categories").performClick()
+            onNodeWithText("Fixture Hidden").performClick()
+            onNodeWithContentDescription("More actions for Collector").performClick()
+            onNodeWithText("Categories…").performClick()
+            onNode(hasText("Fixture Reading") and hasAnyAncestor(isDialog())).assertIsOn()
+            onNode(hasText("Fixture Hidden") and hasText("Hidden") and hasAnyAncestor(isDialog())).assertIsOn().performClick()
+            onNodeWithText("Done").performClick()
+        }
+        assertEquals(listOf("member e2 hidden false"), library.calls)
+    }
+
+    @Test
+    fun removedNeedsItsOwnRevealForEveryVisitEvenWithHiddenCategoriesShown() {
+        val library = FakeLibrary(LibraryState(
+            loaded = true, editions = listOf(standard), categories = listOf(hiddenCategory), removed = listOf(collector),
+        ))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, darkTheme = false) }
+            onNodeWithText("Show hidden categories").performClick()
+            onNodeWithText("Removed (1)").performClick()
+            onAllNodesWithText("Collector", useUnmergedTree = true).assertCountEquals(0)
+            onNodeWithText("Show hidden titles").performClick()
+            onNodeWithContentDescription("Restore Collector").assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+            onNodeWithText("Close").performClick()
+            onNodeWithText("Removed (1)").performClick()
+            onNodeWithContentDescription("Restore Collector").assertDoesNotExist()
+            onNodeWithText("Show hidden titles").performClick()
+            onNodeWithContentDescription("Restore Collector").performClick()
+        }
+        assertEquals(listOf("restore e2"), library.calls)
+    }
+
+    @Test
+    fun categoryNameAndActionsAreKeyboardAccessibleAtLargeText() = runComposeUiTest {
+        val library = FakeLibrary(LibraryState(loaded = true, categories = listOf(reading)))
+        setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                Box(Modifier.size(360.dp, 640.dp)) { RenkanApp(library = library, darkTheme = false) }
+            }
+        }
+        onNodeWithContentDescription("Library menu").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNodeWithText("Categories").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNodeWithText("Add category").assertIsDisplayed().assertHeightIsAtLeast(48.dp).requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNode(hasSetTextAction()).performTextInput("Travel")
+        onNodeWithText("Add").assertIsDisplayed().requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNode(hasText("Fixture Reading") and hasAnyAncestor(isDialog()) and !hasClickAction()).assertIsDisplayed()
+        onNodeWithContentDescription("Rename Fixture Reading").performScrollTo().assertHeightIsAtLeast(48.dp)
+            .requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNodeWithText("Cancel").assertIsDisplayed().performClick()
+        assertEquals(listOf("create Travel"), library.calls)
     }
 
     @Test
@@ -913,15 +987,17 @@ class LibraryScreenTest {
         val sources = SourcesScreenTest.FakeSources(SourcesState(loaded = true))
         val backups = BackupScreenTest.FakeBackups()
         setContent { RenkanApp(library = library, sources = sources, backups = backups) }
+        onNodeWithText("Browse").performClick()
         onNodeWithText("Sources").performClick()
-        onNodeWithContentDescription("Back to library").assertExists()
+        onNodeWithContentDescription("Back to Browse").assertExists()
         library = libraryOf(collector)
-        onNodeWithContentDescription("Back to library").performClick()
+        onNodeWithContentDescription("Back to Browse").performClick()
         assertEquals(listOf("pause", "browse null"), sources.calls)
+        onNodeWithText("More").performClick()
         onNodeWithText("Check a backup").performClick()
         onNodeWithText("Choose a file").assertExists()
         library = libraryOf(standard)
-        onNodeWithText("Library").assertExists()
+        onNode(hasText("Library") and hasClickAction()).assertIsSelected()
         onNodeWithText("Choose a file").assertDoesNotExist()
     }
 
@@ -1049,7 +1125,7 @@ class LibraryScreenTest {
                     assertFalse(pending.agreement.active)
                     assertEquals(null, sources.state.value.link)
                     mainClock.autoAdvance = true
-                    onNodeWithText("Library").assertExists()
+                    onNode(hasText("Library") and hasClickAction()).assertIsSelected()
                 }
                 LinkExit.SharedText -> {
                     shared = "Seed"
@@ -1391,11 +1467,15 @@ class LibraryScreenTest {
         runComposeUiTest {
             setContent { RenkanApp(library = library, darkTheme = false) }
             onNodeWithText("Categories").performClick()
-            onNodeWithContentDescription("Hide Fixture Hidden").performClick()
-            onNodeWithText("Outside the library · 1", substring = true).assertIsDisplayed()
+            onNodeWithContentDescription("Unhide Fixture Hidden").performClick()
+            onNodeWithText("Unhide “Fixture Hidden”?").assertIsDisplayed()
+            onNodeWithText("Library · 0").assertIsDisplayed()
+            onNodeWithText("Outside the library · 1").assertIsDisplayed()
+            onNodeWithText("Removed · 0").assertIsDisplayed()
+            onNodeWithText("Recent reading may reappear.", substring = true).assertIsDisplayed()
             onNodeWithText("Cancel").performClick()
             assertTrue(library.calls.isEmpty())
-            onNodeWithContentDescription("Hide Fixture Hidden").performClick()
+            onNodeWithContentDescription("Unhide Fixture Hidden").performClick()
             onNodeWithText("Unhide").performClick()
         }
         assertEquals(listOf("unhide hidden"), library.calls)
@@ -1681,14 +1761,14 @@ class LibraryScreenTest {
     }
 
     @Test
-    fun compactLibraryShowsRecentReadingOnItsOwnTab() {
+    fun historyShowsRecentReadingOnCompactScreens() {
         val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), history = listOf(entry("c2", standard, "Ch. 42", minutesAgo = 0))))
         runComposeUiTest {
             setContent { Box(Modifier.size(400.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
 
             onAllNodesWithText("Standard · Just now").assertCountEquals(0)
             onNode(isHeading() and hasText("Standard")).assertIsDisplayed()
-            onNodeWithText("Recently read").performClick()
+            onNodeWithText("History").performClick()
             onAllNodes(isHeading() and hasText("Standard")).assertCountEquals(0)
             onNode(hasText("Ch. 42") and hasText("Standard · Just now")).performClick()
         }
@@ -1708,7 +1788,7 @@ class LibraryScreenTest {
                 onAllNodes(isHeading() and hasText("Standard")).assertCountEquals(0)
                 onAllNodesWithText("Every edition is in a hidden category", substring = true).assertCountEquals(0)
                 onAllNodesWithText("Favorites").assertCountEquals(0)
-                if (tabs) onNodeWithText("Recently read").performClick()
+                if (tabs) onNodeWithText("History").performClick()
                 onNode(hasText("Ch. 42") and hasText("Standard · 5 minutes ago")).performClick()
                 waitForIdle()
                 onNodeWithContentDescription("Next chapter").performClick()
@@ -1746,6 +1826,9 @@ class LibraryScreenTest {
             onAllNodes(isHeading() and hasText("Collector")).assertCountEquals(0)
             onAllNodesWithText("Fixture Hidden").assertCountEquals(0)
             onAllNodesWithText("Collector · 3 minutes ago").assertCountEquals(0)
+            onNodeWithText("History").performClick()
+            onAllNodesWithText("Collector · 3 minutes ago").assertCountEquals(0)
+            onNode(hasText("Library") and hasClickAction()).performClick()
             onNodeWithText("Favorites").performClick()
             onNodeWithText("No favorites here yet. Add one from an edition's menu.").assertIsDisplayed()
 
@@ -1754,6 +1837,10 @@ class LibraryScreenTest {
             onNode(isHeading() and hasText("Collector")).assertIsDisplayed()
             onAllNodes(isHeading() and hasText("Standard")).assertCountEquals(0)
             onNodeWithText("Collector · 3 minutes ago").assertIsDisplayed()
+            onNodeWithText("History").performClick()
+            onNodeWithText("Collector · 3 minutes ago").assertIsDisplayed()
+            onNode(hasText("Library") and hasClickAction()).performClick()
+            onNodeWithText("Fixture Hidden").assertIsSelected()
         }
     }
 
@@ -1779,16 +1866,16 @@ class LibraryScreenTest {
     }
 
     @Test
-    fun compactLibraryStaysOnRecentlyReadAfterReadingAChapterFromIt() {
+    fun compactLibraryStaysOnHistoryAfterReadingAChapterFromIt() {
         val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), history = listOf(entry("c2", standard, "Ch. 42", minutesAgo = 0))))
         runComposeUiTest {
             setContent { Box(Modifier.size(400.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
 
-            onNodeWithText("Recently read").performClick()
+            onNodeWithText("History").performClick()
             onNode(hasText("Ch. 42") and hasText("Standard · Just now")).performClick()
             onNodeWithContentDescription("Back to library").performClick()
 
-            onNodeWithText("Recently read").assertIsSelected()
+            onNodeWithText("History").assertIsSelected()
             onNode(hasText("Ch. 42") and hasText("Standard · Just now")).assertIsDisplayed()
             onAllNodes(isHeading() and hasText("Standard")).assertCountEquals(0)
         }
@@ -1802,9 +1889,10 @@ class LibraryScreenTest {
             setContent { RenkanApp(library = library, darkTheme = false) }
 
             onNodeWithText("Categories").performClick()
+            onNodeWithText("Add category").performClick()
             onNode(hasSetTextAction()).performTextInput("Later")
             onNodeWithText("Add").performClick()
-            onNodeWithContentDescription("Hide Fixture Reading").assertIsOff().performClick()
+            onNodeWithContentDescription("Hide Fixture Reading").assertHeightIsAtLeast(48.dp).performClick()
             onNodeWithContentDescription("Rename Fixture Reading").performClick()
             onNode(hasSetTextAction()).performTextReplacement("Now reading")
             onNodeWithText("Rename").performClick()
@@ -1824,12 +1912,15 @@ class LibraryScreenTest {
             setContent { RenkanApp(library = library, darkTheme = false) }
 
             onNodeWithText("Categories").performClick()
+            onNodeWithText("Add category").performClick()
             onNode(hasSetTextAction()).performTextInput(" fixture reading ")
             onNodeWithText("A category with this name already exists.").assertIsDisplayed()
             onNodeWithText("Add").assertIsNotEnabled()
             onNode(hasSetTextAction() and hasText(" fixture reading ")).assertIsDisplayed()
 
+            onNodeWithText("Cancel").performClick()
             onNodeWithContentDescription("Rename Fixture Reading").performClick()
+            onNodeWithText("Rename").assertIsNotEnabled()
             onNode(hasSetTextAction()).performTextReplacement("later")
             onNodeWithText("A category with this name already exists.").assertIsDisplayed()
             onNodeWithText("Rename").assertIsNotEnabled()
@@ -1860,7 +1951,7 @@ class LibraryScreenTest {
             onNode(hasScrollToNodeAction()).performScrollToNode(isHeading() and hasText("Series 12"))
             onNodeWithText("Removed “Series 1” from your library.").assertIsDisplayed()
             onNodeWithText("Undo").assertIsDisplayed()
-            onNodeWithText("Recently read").performClick()
+            onNodeWithText("History").performClick()
             onNodeWithText("Removed “Series 1” from your library.").assertIsDisplayed()
             onNodeWithText("Undo").performClick()
         }
@@ -2049,7 +2140,7 @@ class LibraryScreenTest {
                 onNode(isHeading() and hasText("Your library is empty")).assertIsDisplayed()
                 onNodeWithText("Add CBZ file").performClick()
                 onNodeWithText("Add folder").performClick()
-                onAllNodes(hasClickAction()).assertCountEquals(2)
+                onAllNodes(hasClickAction() and !hasText("Library") and !hasText("History")).assertCountEquals(2)
             }
             assertEquals(listOf("addFile", "addFolder"), library.calls)
         }
@@ -2178,12 +2269,14 @@ class LibraryScreenTest {
     }
 
     @Test
-    fun nothingIsShownBeforeTheLibraryIsRead() {
+    fun onlyNavigationIsAvailableBeforeTheLibraryIsRead() {
         runComposeUiTest {
             setContent { RenkanApp(library = FakeLibrary(LibraryState()), darkTheme = false) }
 
             onAllNodesWithText("Your library is empty").assertCountEquals(0)
-            onAllNodes(hasClickAction()).assertCountEquals(0)
+            onNode(hasClickAction() and hasText("Library")).assertIsSelected()
+            onNode(hasClickAction() and hasText("History")).assertIsDisplayed()
+            onAllNodes(hasClickAction()).assertCountEquals(2)
         }
     }
 
@@ -2208,7 +2301,7 @@ class LibraryScreenTest {
         "and their reading data so you can restore it."
 
     @Test
-    fun longNoticeLeavesUndoTheTabsAndTheLibraryReachableInAShortWindowAtLargeText() {
+    fun longNoticeLeavesUndoHistoryAndTheLibraryReachableInAShortWindowAtLargeText() {
         for (fontScale in listOf(1f, 2f)) {
             val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), notice = longNotice, undoableRemoval = EditionId("other")))
             runComposeUiTest {
@@ -2219,13 +2312,13 @@ class LibraryScreenTest {
                 }
 
                 onNodeWithText("Undo").assertIsDisplayed()
-                onNodeWithText("Recently read").assertIsDisplayed()
+                onNodeWithText("History").assertIsDisplayed()
                 onNodeWithText("Add folder").assertIsDisplayed()
                 onNodeWithText("Show all").performClick()
                 onNode(hasText(longNotice) and hasAnyAncestor(isDialog())).assertIsDisplayed()
                 onNodeWithText("Close").performClick()
                 onNodeWithText("Undo").performClick()
-                onNodeWithText("Recently read").performClick()
+                onNodeWithText("History").performClick()
                 onNodeWithText("Chapters you read appear here.").assertIsDisplayed()
             }
             assertEquals(listOf("restore other"), library.calls)
@@ -2294,7 +2387,7 @@ class LibraryScreenTest {
     }
 
     @Test
-    fun runningActionAndLongNoticeTogetherLeaveCancelTheTabsAndTheLibraryReachableInAShortWindowAtLargeText() {
+    fun runningActionAndLongNoticeTogetherLeaveCancelHistoryAndTheLibraryReachableInAShortWindowAtLargeText() {
         val library = FakeLibrary(
             LibraryState(loaded = true, editions = listOf(standard), activity = LibraryActivity.Checking, notice = longNotice, undoableRemoval = EditionId("other")),
         )
@@ -2308,7 +2401,7 @@ class LibraryScreenTest {
             onNodeWithText("Cancel").assertIsDisplayed()
             onNodeWithText("Show all").assertIsDisplayed()
             onNodeWithText("Undo").assertIsDisplayed().assertIsNotEnabled()
-            onNodeWithText("Recently read").assertIsDisplayed()
+            onNodeWithText("History").assertIsDisplayed()
             onNodeWithText("Add folder").assertIsDisplayed()
             onNodeWithText("Cancel").performClick()
         }
@@ -2347,6 +2440,7 @@ class LibraryScreenTest {
             onNodeWithContentDescription("More actions for $longName").performClick()
             onNodeWithText("Categories…").performClick()
             onNodeWithText("Done").assertIsDisplayed().performClick()
+            onNodeWithContentDescription("Library menu").performClick()
             onNodeWithText("Categories").performClick()
             onNodeWithContentDescription("Delete $longName").performScrollTo().performClick()
             onNodeWithText("Cancel").assertIsDisplayed()

@@ -32,7 +32,18 @@ class HomeRouteTest {
     fun backReturnsThroughTheParentAndLibraryHandsBackToTheHost() {
         assertEquals(HomeRoute.Sources, HomeRoute.Search.origin)
         assertEquals(HomeRoute.Backups, HomeRoute.Export.origin)
-        for (route in HomeRoute.entries - setOf(HomeRoute.Library, HomeRoute.Search, HomeRoute.Export)) {
+        for (route in listOf(HomeRoute.Sources, HomeRoute.Repositories)) {
+            assertEquals(HomeRoute.Browse, route.origin)
+        }
+        for (route in listOf(HomeRoute.Downloads, HomeRoute.Storage, HomeRoute.Settings, HomeRoute.Backup, HomeRoute.Backups)) {
+            assertEquals(HomeRoute.More, route.origin)
+        }
+        assertEquals(HomeRoute.LibrarySources, HomeRoute.LibrarySearch.origin)
+        assertEquals(HomeRoute.LibraryBackups, HomeRoute.LibraryExport.origin)
+        for (route in listOf(
+            HomeRoute.History, HomeRoute.Browse, HomeRoute.More, HomeRoute.LibraryDownloads,
+            HomeRoute.LibraryBackup, HomeRoute.LibraryBackups, HomeRoute.LibrarySources,
+        )) {
             assertEquals(HomeRoute.Library, route.origin)
         }
         assertEquals(null, HomeRoute.Library.origin)

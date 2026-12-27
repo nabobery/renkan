@@ -1,6 +1,7 @@
 package app.renkan.ui
 
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
@@ -27,6 +28,7 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import app.renkan.backup.DEVICE_FILES
@@ -77,9 +79,9 @@ internal class ChapterLink(val hiddenCategory: CategoryId?, val listingVersion: 
 internal fun OutsideButton(state: LibraryState, library: LocalLibrary, open: () -> Unit) {
     val counts = state.outside
     if (!state.categoriesCurrent && !state.updatingPrivacy && !state.updatingRestore && state.writable && state.listingVersion > 0) {
-        TextButton(onClick = library::retryListing) { Text("Library out of date · Try again") }
+        TextButton(modifier = LibraryActionSize, onClick = library::retryListing) { Text("Library out of date · Try again") }
     } else if (counts.visible + counts.hidden > 0) {
-        OutlinedButton(onClick = open) { Text("Outside the library (${counts.visible} visible, ${counts.hidden} hidden)") }
+        OutlinedButton(modifier = LibraryActionSize, onClick = open) { Text("Outside the library (${counts.visible} visible, ${counts.hidden} hidden)") }
     }
 }
 
@@ -103,7 +105,7 @@ internal fun OutsideDialog(
     var selected by remember(library) { mutableStateOf<EditionId?>(null) }
     var chapterPage by remember(library) { mutableIntStateOf(0) }
     // Held above the details page, because adding a title leaves that page while the window stays open.
-    val agreement = remember(library, reveal, category) { Agreement() }
+    val agreement = remember(library, state.listingVersion, reveal, category) { Agreement() }
     DisposableEffect(agreement) { onDispose { agreement.end() } }
     val chosen = selected
     val back = { if (chosen != null) selected = null else close() }
@@ -113,7 +115,7 @@ internal fun OutsideDialog(
         text = {
             when {
                 state.updatingPrivacy || state.updatingRestore -> Text("Loading…")
-                !state.categoriesCurrent -> TextButton(onClick = library::retryListing) { Text("Library out of date · Try again") }
+                !state.categoriesCurrent -> TextButton(modifier = LibraryActionSize, onClick = library::retryListing) { Text("Library out of date · Try again") }
                 category != null && state.categories.none { it.hidden && it.id == category } -> SideEffect {
                     selected = null
                     category = null
@@ -127,20 +129,20 @@ internal fun OutsideDialog(
                             load = { library.outsideTitles(category, titlePage) },
                             rows = { it },
                             id = { it.editionId.value },
-                            header = {
-                                if (state.outside.hidden > 0 || reveal) {
-                                    Text("${state.outside.hidden} hidden")
-                                    FilterChip(selected = reveal, onClick = {
-                                        reveal = !reveal
-                                        category = null
-                                        titlePage = 0
-                                    }, label = { Text("Show hidden categories") })
-                                }
-                            },
                             filters = {
-                                if (reveal) state.categories.filter { it.hidden }.forEach { hidden ->
-                                    item(key = "category:${hidden.id.value}") {
-                                        FilterChip(selected = hidden.id == category, onClick = {
+                                if (state.outside.hidden > 0 || reveal) {
+                                    item { Text("${state.outside.hidden} hidden", style = MaterialTheme.typography.titleMedium) }
+                                    item {
+                                        FilterChip(modifier = LibraryActionSize, selected = reveal, onClick = {
+                                            reveal = !reveal
+                                            category = null
+                                            titlePage = 0
+                                        }, label = { Text("Show hidden categories") })
+                                    }
+                                }
+                                if (reveal) {
+                                    items(state.categories.filter { it.hidden }, key = { "category:${it.id.value}" }) { hidden ->
+                                        FilterChip(modifier = LibraryActionSize, selected = hidden.id == category, onClick = {
                                             category = hidden.id.takeUnless { it == category }
                                             titlePage = 0
                                         }, label = { Text(hidden.name) })
@@ -148,13 +150,19 @@ internal fun OutsideDialog(
                                 }
                             },
                         ) { _, row ->
-                            Text(row.seriesTitle, Modifier.fillMaxWidth().heightIn(min = 48.dp).clickable {
-                                selected = row.editionId
-                                chapterPage = 0
-                            }.padding(vertical = 12.dp))
+                            Text(
+                                row.seriesTitle,
+                                Modifier.fillMaxWidth().clickable(role = Role.Button) {
+                                    selected = row.editionId
+                                    chapterPage = 0
+                                }.heightIn(min = 48.dp).padding(vertical = 12.dp),
+                                style = MaterialTheme.typography.titleMedium,
+                            )
                         }
                     } else {
                         val actions = dialogActions(library, state.listingVersion)
+                        val chapterAgreement = remember { Agreement() }
+                        DisposableEffect(chapterAgreement) { onDispose { chapterAgreement.end() } }
                         Page(
                             page = chapterPage,
                             change = { chapterPage = it },
@@ -163,9 +171,10 @@ internal fun OutsideDialog(
                             rows = { it.chapters },
                             id = { it.id.value },
                             header = { details ->
-                                Text(details.title.seriesTitle, style = MaterialTheme.typography.titleLarge)
+                                Text(details.title.seriesTitle, style = MaterialTheme.typography.titleMedium)
                                 ImportedHeader(details.title.origin, linked = details.title.linked || details.title.hasFile)
                                 TextButton(
+                                    modifier = LibraryActionSize,
                                     onClick = {
                                         actions.addToLibrary(chosen, category, state.listingVersion, agreement)
                                         selected = null
@@ -176,7 +185,8 @@ internal fun OutsideDialog(
                                     details.title.origin.canLinkToSource(details.title.follows, standings)
                                 ) {
                                     TextButton(
-                                        onClick = { onLinkToSource(chosen, category) },
+                                        modifier = LibraryActionSize,
+                                        onClick = { if (actions.current()) onLinkToSource(chosen, category) },
                                         enabled = state.writable && state.canStartAction,
                                     ) { Text("Link to its source") }
                                 }
@@ -190,14 +200,14 @@ internal fun OutsideDialog(
                                 writable = state.writable,
                                 canRelink = state.canStartAction,
                                 library = actions,
-                                link = ChapterLink(category, state.listingVersion, agreement),
+                                link = ChapterLink(category, state.listingVersion, chapterAgreement),
                             )
                         }
                     }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = back) { Text(if (chosen == null) "Close" else "Back") } },
+        confirmButton = { TextButton(modifier = LibraryActionSize, onClick = back) { Text(if (chosen == null) "Close" else "Back") } },
     )
 }
 
@@ -212,7 +222,7 @@ private fun <T, R> Page(
     load: suspend () -> R?,
     rows: (R) -> ListingPage<T>,
     id: (T) -> String,
-    header: @Composable (R) -> Unit,
+    header: (@Composable (R) -> Unit)? = null,
     filters: LazyListScope.() -> Unit = {},
     onMissing: () -> Unit = {},
     row: @Composable (R, T) -> Unit,
@@ -238,17 +248,19 @@ private fun <T, R> Page(
         }
     }
     val current = result
-    when {
-        failed -> TextButton(onClick = { retry++ }) { Text("Unavailable · Try again") }
-        current == null -> Text("Loading…")
-        else -> LazyColumn {
-            item { Column { header(current) } }
-            filters()
-            val listed = rows(current)
-            if (page > 0) item { TextButton(onClick = { change(page - 1) }) { Text("Previous page") } }
-            if (listed.rows.isEmpty()) item { Text("Nothing here.") }
-            items(listed.rows, key = id) { row(current, it) }
-            if (listed.hasNext) item { TextButton(onClick = { change(page + 1) }) { Text("Next page") } }
+    LazyColumn {
+        filters()
+        when {
+            failed -> item { TextButton(modifier = LibraryActionSize, onClick = { retry++ }) { Text("Unavailable · Try again") } }
+            current == null -> item { Text("Loading…") }
+            else -> {
+                if (header != null) item { Column(verticalArrangement = Arrangement.spacedBy(4.dp)) { header(current) } }
+                val listed = rows(current)
+                if (page > 0) item { TextButton(modifier = LibraryActionSize, onClick = { change(page - 1) }) { Text("Previous page") } }
+                if (listed.rows.isEmpty()) item { Text("Nothing here.") }
+                items(listed.rows, key = id) { row(current, it) }
+                if (listed.hasNext) item { TextButton(modifier = LibraryActionSize, onClick = { change(page + 1) }) { Text("Next page") } }
+            }
         }
     }
 }
@@ -273,18 +285,20 @@ internal fun CategoryChangeDialog(id: CategoryId, delete: Boolean, library: Loca
         onDismissRequest = done,
         title = { Text(current?.let { "$action “${it.category.name}”?" } ?: action, maxLines = 2, overflow = TextOverflow.Ellipsis) },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState())) {
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 when {
                     failed -> Text("Couldn’t check the category. Close and try again.")
                     current == null -> Text("Checking…")
                     else -> {
                         if (delete) {
-                            Text("Assignments removed · ${current.assignments}")
+                            Text("Assignments removed · ${current.assignments}", style = MaterialTheme.typography.titleMedium)
                             Text("Titles stay in or outside your library as before.")
                         }
                         if (current.category.hidden) {
-                            Text("Titles that will become visible")
-                            Text("Library · ${current.revealed}   Outside the library · ${current.outside}   Removed · ${current.removed}")
+                            Text("Titles that will become visible", style = MaterialTheme.typography.titleMedium)
+                            Text("Library · ${current.revealed}")
+                            Text("Outside the library · ${current.outside}")
+                            Text("Removed · ${current.removed}")
                             Text("Recent reading may reappear. Other hidden categories still protect their titles.")
                         }
                     }
@@ -292,11 +306,11 @@ internal fun CategoryChangeDialog(id: CategoryId, delete: Boolean, library: Loca
             }
         },
         confirmButton = {
-            if (current != null && (delete || current.category.hidden)) TextButton(onClick = {
+            if (current != null && (delete || current.category.hidden)) TextButton(modifier = LibraryActionSize, onClick = {
                 library.confirmCategoryChange(current, delete)
                 done()
             }) { Text(action) }
         },
-        dismissButton = { TextButton(onClick = done) { Text("Cancel") } },
+        dismissButton = { TextButton(modifier = LibraryActionSize, onClick = done) { Text("Cancel") } },
     )
 }

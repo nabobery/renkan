@@ -72,11 +72,17 @@ private const val SEPARATE_SCHEDULE = "Setting up again starts a separate schedu
  * [onExport] a file for another app can be exported from here.
  */
 @Composable
-internal fun ScheduledBackupsScreen(backups: ScheduledBackups, onBack: () -> Unit, modifier: Modifier = Modifier, onExport: (() -> Unit)? = null) {
+internal fun ScheduledBackupsScreen(
+    backups: ScheduledBackups,
+    onBack: () -> Unit,
+    modifier: Modifier = Modifier,
+    onExport: (() -> Unit)? = null,
+    backLabel: String = "Back to More",
+) {
     val state = backups.state.collectAsState().value
     Scaffold(
         modifier = modifier,
-        topBar = { RepositoryTopBar("Scheduled backups", "Back to library", onBack, notice = null, onDismissNotice = {}) },
+        topBar = { RepositoryTopBar("Scheduled backups", backLabel, onBack, notice = null, onDismissNotice = {}) },
         contentWindowInsets = WindowInsets.safeDrawing,
     ) { innerPadding ->
         Column(

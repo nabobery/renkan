@@ -2,25 +2,35 @@ package app.renkan.ui
 
 import androidx.compose.runtime.saveable.Saver
 
-internal enum class HomeRoute(
-    private val root: String,
-    private val child: String = "",
-    val origin: HomeRoute? = null,
-) {
+internal enum class HomeRoute(segment: String, val origin: HomeRoute? = null) {
     Library("library"),
-    Downloads("library", "downloads", Library),
-    Storage("library", "storage", Library),
-    Settings("library", "settings", Library),
-    Backup("library", "backup", Library),
-    Repositories("repositories", origin = Library),
-    Sources("sources", origin = Library),
-    Search("sources", "search", Sources),
-    Backups("backups", origin = Library),
-    Export("backups", "export", Backups);
+    History("history", Library),
+    Browse("browse", Library),
+    More("more", Library),
 
-    val inSources get() = root == Sources.root
+    Repositories("repositories", Browse),
+    Sources("sources", Browse),
+    Search("search", Sources),
 
-    private val id = "$root/$child/${origin?.root.orEmpty()}"
+    Settings("settings", More),
+    Downloads("downloads", More),
+    Storage("storage", More),
+    Backup("backup", More),
+    Backups("backups", More),
+    Export("export", Backups),
+
+    LibraryDownloads("downloads", Library),
+    LibraryBackup("backup", Library),
+    LibraryBackups("backups", Library),
+    LibraryExport("export", LibraryBackups),
+    LibrarySources("sources", Library),
+    LibrarySearch("search", LibrarySources);
+
+    val inSources get() = this == Sources || this == Search || this == LibrarySources || this == LibrarySearch
+    val isQueue get() = this == Downloads || this == LibraryDownloads
+    val isBackup get() = this == Backup || this == LibraryBackup
+
+    private val id: String = if (origin == null) segment else "${origin.id}/$segment"
 
     companion object {
         val Saver = Saver<HomeRoute, Any>(

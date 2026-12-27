@@ -93,7 +93,7 @@ internal fun RepositoriesScreen(
     Scaffold(
         modifier = modifier,
         topBar = {
-            RepositoryTopBar("Extension repositories", "Back to library", onBack, state.notice, repositories::dismissNotice)
+            RepositoryTopBar("Extension repositories", "Back to Browse", onBack, state.notice, repositories::dismissNotice)
         },
         bottomBar = {
             if (state.loaded && state.available) {

@@ -182,6 +182,7 @@ class ScheduledBackupsScreenTest {
     fun theWarningBlocksTheFirstScheduleUntilAcknowledged() = runComposeUiTest {
         val schedule = FakeSchedule(ScheduleState(loaded = true))
         setContent { RenkanApp(darkTheme = false, schedule = schedule) }
+        onNodeWithText("More").performClick()
         onNodeWithText("Backups").performClick()
         onNodeWithText(UNENCRYPTED_COPY_WARNING).performScrollTo().assertExists()
         onNodeWithText("A copy holds a library of up to 50,000 chapters and pages together. A larger library is refused before anything is written.")
@@ -194,7 +195,7 @@ class ScheduledBackupsScreenTest {
         onNodeWithText("I understand").performScrollTo().performClick()
         turnOn.performScrollTo().assertIsEnabled().performClick()
         assertEquals(listOf("turnOn 7 false false true"), schedule.calls)
-        onNodeWithContentDescription("Back to library").performClick()
+        onNodeWithContentDescription("Back to More").performClick()
         onNodeWithText("Backups").assertExists()
     }
 

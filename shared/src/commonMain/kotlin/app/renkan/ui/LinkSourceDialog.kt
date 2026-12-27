@@ -6,6 +6,8 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -46,12 +48,14 @@ internal fun chapters(counts: SourceLinkCounts): String {
 internal fun LinkSourceDialog(choice: SourceLinkChoice, sourceName: String, onConfirm: () -> Unit, onCancel: () -> Unit) {
     AlertDialog(
         onDismissRequest = onCancel,
+        title = { Text("Link to source?") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Link “${choice.title}” to $sourceName", Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall)
+                Text("Link “${choice.title}” to $sourceName", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
                 Text(
                     "Collection ${choice.collectionNumber} · first imported ${readAgoInstant(choice.firstImported)}",
                     style = MaterialTheme.typography.bodyMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
                 Text(chapters(choice.counts), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
                 Text(
@@ -64,8 +68,8 @@ internal fun LinkSourceDialog(choice: SourceLinkChoice, sourceName: String, onCo
                 )
             }
         },
-        confirmButton = { TextButton(onClick = onConfirm, modifier = Modifier.heightIn(min = 48.dp)) { Text("Link it") } },
-        dismissButton = { TextButton(onClick = onCancel, modifier = Modifier.heightIn(min = 48.dp)) { Text("Cancel") } },
+        confirmButton = { TextButton(modifier = LibraryActionSize, onClick = onConfirm) { Text("Link it") } },
+        dismissButton = { TextButton(modifier = LibraryActionSize, onClick = onCancel) { Text("Cancel") } },
     )
 }
 
@@ -84,30 +88,31 @@ internal fun SourceMatchDialog(
         onDismissRequest = onClose,
         title = { Text("Link an imported title?") },
         text = {
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    if (matches.size == 1) {
-                        "This title may match one in your backup. Choose it to review the link, or keep them apart."
-                    } else {
-                        "Your backups have ${matches.size} possible matches. Choose one to review the link, or keep them all apart."
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                for (match in matches) {
-                    TextButton(onClick = { onChoose(match) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
-                        Column {
-                            Text(match.title, style = MaterialTheme.typography.titleMedium)
-                            Text(
-                                "Collection ${match.collectionNumber} · first imported ${readAgoInstant(match.firstImported)}",
-                                style = MaterialTheme.typography.bodySmall,
-                            )
-                        }
+            LazyColumn {
+                item {
+                    Text(
+                        if (matches.size == 1) "This title may match one in your backup. Choose it to review the link, or keep them apart."
+                        else "Choose one of the ${matches.size} possible matches to review the link, or keep them apart.",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
+                }
+                items(matches, key = { it.editionId.value }) { match ->
+                    Column(
+                        Modifier.fillMaxWidth().clickable(role = Role.Button) { onChoose(match) }
+                            .heightIn(min = 48.dp).padding(vertical = 12.dp),
+                    ) {
+                        Text(match.title, style = MaterialTheme.typography.titleMedium)
+                        Text(
+                            "Collection ${match.collectionNumber} · first imported ${readAgoInstant(match.firstImported)}",
+                            style = MaterialTheme.typography.bodyMedium,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
                     }
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onKeepApart, modifier = Modifier.heightIn(min = 48.dp)) { Text("Keep them apart") } },
-        dismissButton = { TextButton(onClick = onClose, modifier = Modifier.heightIn(min = 48.dp)) { Text("Close") } },
+        confirmButton = { TextButton(modifier = LibraryActionSize, onClick = onKeepApart) { Text("Keep them apart") } },
+        dismissButton = { TextButton(modifier = LibraryActionSize, onClick = onClose) { Text("Close") } },
     )
 }
 
@@ -137,30 +142,32 @@ internal fun LinkSourceChooser(
         title = { Text(if (checking) "Checking this collection's source…" else "Choose this collection's source") },
         text = {
             if (checking) return@AlertDialog
-            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(
-                    "Every later link of this collection's source will use the same one. A link can't be undone.",
-                    style = MaterialTheme.typography.bodyMedium,
-                )
-                Text("Find “$title” in one of them:", style = MaterialTheme.typography.bodyMedium)
-                val ready = sources.filter { it.standing == SourceStanding.Ready }
-                if (ready.isEmpty()) {
-                    Text("No source can be asked now. Check them under Sources.", style = MaterialTheme.typography.bodyMedium)
+            val ready = sources.filter { it.standing == SourceStanding.Ready }
+            LazyColumn(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                item {
+                    Text(
+                        "Every later link of this collection's source will use the same one. A link can't be undone.",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
                 }
-                for (source in ready) {
+                if (ready.isEmpty()) item {
+                    Text("No source can be asked now. Check them under Sources.", style = MaterialTheme.typography.bodyMedium)
+                } else item {
+                    Text("Find “$title” in one of them:", style = MaterialTheme.typography.bodyMedium)
+                }
+                items(ready, key = { it.id.value }) { source ->
                     Text(
                         source.name,
-                        Modifier
-                            .fillMaxWidth()
+                        Modifier.fillMaxWidth()
                             .clickable(role = Role.Button, onClickLabel = "Find the title in ${source.name}") { onChoose(source.id) }
                             .heightIn(min = 48.dp)
                             .padding(vertical = 12.dp),
-                        style = MaterialTheme.typography.bodyLarge,
+                        style = MaterialTheme.typography.titleMedium,
                     )
                 }
             }
         },
         confirmButton = {},
-        dismissButton = { TextButton(onClick = onCancel, modifier = Modifier.heightIn(min = 48.dp)) { Text("Cancel") } },
+        dismissButton = { TextButton(modifier = LibraryActionSize, onClick = onCancel) { Text("Cancel") } },
     )
 }

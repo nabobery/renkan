@@ -114,11 +114,18 @@ import app.renkan.source.sourceProblem
 
 /** The sources the person set up, and the ones installed extensions offer. */
 @Composable
-internal fun SourcesScreen(state: SourcesState, sources: Sources, onBack: () -> Unit, onSearch: () -> Unit, modifier: Modifier = Modifier) {
+internal fun SourcesScreen(
+    state: SourcesState,
+    sources: Sources,
+    onBack: () -> Unit,
+    onSearch: () -> Unit,
+    modifier: Modifier = Modifier,
+    backLabel: String = "Back to Browse",
+) {
     val canChoose = state.loaded && !state.unread && state.available
     var settingUp by remember(sources, canChoose) { mutableStateOf<SourceOffer?>(null) }
     var changingKey by remember(sources, canChoose) { mutableStateOf<ConfiguredSource?>(null) }
-    SourceList("Sources", "Back to library", onBack, state, sources, modifier) {
+    SourceList("Sources", backLabel, onBack, state, sources, modifier) {
         if (!state.loaded || state.unread) {
             item(key = "status") {
                 Explanation(
