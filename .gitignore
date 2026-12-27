@@ -15,3 +15,4 @@ xcuserdata/
 /docs/plans/
 /docs/reviews/
 /docs/spikes/
+__pycache__/

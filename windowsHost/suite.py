@@ -213,7 +213,6 @@ def compare(before, ordinary, limited):
             def denied(value):
                 return value in errors or (key == "child" and any(code in value for code in errors))
 
-            # The ordinary AppContainer must read the All Application Packages canary, proving it is reachable.
             reachable = standard == "open" if key == "packages" else denied(standard)
             row(key, initial == "open" and reachable and denied(lpac), detail)
     for key, value in EXPECTED.items():
