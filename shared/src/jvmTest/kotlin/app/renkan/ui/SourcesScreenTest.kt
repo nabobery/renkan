@@ -593,7 +593,7 @@ class SourcesScreenTest {
     }
 
     @Test
-    fun platformBackLeavesOneLevelAtATimeAndOnlyLeavingSourcesEndsTheLink() = runComposeUiTest {
+    fun platformBackLeavesOneLevelAtATimeAndPreservesAnotherWindowsLink() = runComposeUiTest {
         val link = PendingSourceLink(EditionId("linked"), null, 1, Agreement())
         val sources = FakeSources(SourcesState(
             loaded = true, sources = listOf(ready), link = link,
@@ -631,9 +631,9 @@ class SourcesScreenTest {
         assertEquals(link, sources.state.value.link)
         runOnIdle { back() }
         onNodeWithText("Sources").assertExists()
-        assertFalse(link.agreement.active)
-        assertEquals(null, sources.state.value.link)
-        assertEquals(listOf("open null", "browse null", "cancel link", "pause", "browse null"), sources.calls)
+        assertTrue(link.agreement.active)
+        assertTrue(sources.state.value.link === link)
+        assertEquals(listOf("open null", "browse null", "pause", "browse null"), sources.calls)
         runOnIdle { back() }
         onNodeWithText("Your library is empty").assertExists()
         assertTrue(handlers.isEmpty())
@@ -682,11 +682,14 @@ class SourcesScreenTest {
     fun backToLibraryPreservesAnotherWindowsPendingLink() = runComposeUiTest {
         val sources = FakeSources(SourcesState(loaded = true, sources = listOf(ready)))
         setContent { RenkanApp(sources = sources) }
+        onNodeWithText("Browse").performClick()
         onNodeWithText("Sources").performClick()
         val other = PendingSourceLink(EditionId("other"), null, 1, Agreement())
         sources.state.update { it.copy(link = other) }
-        onNodeWithContentDescription("Back to library").performClick()
-        onNodeWithText("Library").assertExists()
+        onNodeWithContentDescription("Back to Browse").performClick()
+        onNodeWithText("Sources").assertIsDisplayed()
+        onNodeWithText("Library").performClick()
+        onNodeWithText("Your library is empty").assertIsDisplayed()
         assertTrue(sources.state.value.link === other)
         assertTrue(other.agreement.active)
         assertEquals(listOf("pause", "browse null"), sources.calls)
@@ -1153,7 +1156,7 @@ class SourcesScreenTest {
                 })
             }
         }
-        onNodeWithText("Library").assertExists()
+        onNodeWithText("Your library is empty").assertExists()
         shared = "Seed"
         waitForIdle()
         assertEquals(null, shared)
