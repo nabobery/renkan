@@ -19,6 +19,7 @@ import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertWidthIsAtLeast
+import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.isHeading
@@ -28,6 +29,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import app.renkan.backup.BackupNotice
 import app.renkan.library.Agreement
@@ -63,6 +65,8 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
+import kotlin.test.assertFalse
+import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
@@ -123,10 +127,15 @@ class HistoryScreenTest {
     }
 
     @Test
-    fun onlyOneListFitsAtAndAboveTheSplitAfterTheRail() = runComposeUiTest {
+    fun onlyOneListFitsAtAndAboveTheSplitAfterTheRail() = checkSplit(640.dp)
+
+    @Test
+    fun shortWindowsUseTheSameSplitAfterTheRail() = checkSplit(360.dp)
+
+    private fun checkSplit(height: Dp) = runComposeUiTest {
         val library = fixture.libraryForHome(LibraryState(loaded = true, history = listOf(entry)))
         var width by mutableStateOf(919.dp)
-        setContent { Box(Modifier.size(width, 640.dp)) { RenkanApp(library = library) } }
+        setContent { Box(Modifier.size(width, height)) { RenkanApp(library = library) } }
         onNodeWithText("First").assertDoesNotExist()
         for (size in listOf(920.dp, 921.dp)) {
             width = size
@@ -189,7 +198,36 @@ class HistoryScreenTest {
     }
 
     @Test
-    fun linkingAnImportedChapterLetsHistoryOpenItAndBackReturnsThere() = libraryTest { path ->
+    fun disconnectedImportedHistoryWithoutADownloadHasNoReadAction() = withImportedHistory { library, listed ->
+        val entry = listed.history.single()
+        assertTrue(entry.disconnected)
+        assertFalse(entry.downloaded)
+        runComposeUiTest {
+            setContent { Box(Modifier.size(360.dp, 640.dp)) { RenkanApp(library = library) } }
+            onNodeWithText("History").performClick()
+            val row = hasText(entry.chapterTitle) and hasText("Not connected", substring = true)
+            onNode(row).assertIsDisplayed()
+            onNode(row and hasClickAction()).assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun linkingAnImportedChapterLetsHistoryOpenItAndBackReturnsThere() = withImportedHistory { library, listed ->
+        val row = listed.editions.single().chapters.single()
+        library.linkFile(row, null, listed.listingVersion, Agreement())
+        withTimeout(10_000) { library.state.first { it.notice == "Linked 1 chapter." } }
+        runComposeUiTest {
+            setContent { Box(Modifier.size(360.dp, 640.dp)) { RenkanApp(library = library) } }
+            onNodeWithText("History").performClick()
+            onNode(hasText(row.title) and hasText("In the other app", substring = true)).performClick()
+            waitUntil(timeoutMillis = 10_000) { library.reader.value?.view?.value is ReaderView.Showing }
+            onNodeWithContentDescription("Back to library").performClick()
+            onNodeWithText("History").assertIsSelected()
+            onNode(isHeading() and hasText("2023-11-14 UTC")).assertIsDisplayed()
+        }
+    }
+
+    private fun withImportedHistory(block: suspend (LibraryController, LibraryState) -> Unit) = libraryTest { path ->
         val chapter = ImportFixture.chapter("/1", history = ImportedHistoryFacts(1_700_000_000_000, 0))
         val title = ImportFixture.title("/title", chapters = listOf(chapter))
         val counts = listOf(ImportRecord.Title, ImportRecord.Chapter, ImportRecord.History).associateWith { mapOf(ImportOutcome.Stored to 1) }
@@ -207,18 +245,7 @@ class HistoryScreenTest {
         val library = LibraryController(path, PathDocuments(), picker, NoGrants, scope, reading = PageReading(resources, DesktopPageImaging()))
         try {
             val listed = withTimeout(10_000) { library.state.first { it.loaded && it.categoriesCurrent } }
-            val row = listed.editions.single().chapters.single()
-            library.linkFile(row, null, listed.listingVersion, Agreement())
-            withTimeout(10_000) { library.state.first { it.notice == "Linked 1 chapter." } }
-            runComposeUiTest {
-                setContent { Box(Modifier.size(360.dp, 640.dp)) { RenkanApp(library = library) } }
-                onNodeWithText("History").performClick()
-                onNode(hasText(row.title) and hasText("In the other app", substring = true)).performClick()
-                waitUntil(timeoutMillis = 10_000) { library.reader.value?.view?.value is ReaderView.Showing }
-                onNodeWithContentDescription("Back to library").performClick()
-                onNodeWithText("History").assertIsSelected()
-                onNode(isHeading() and hasText("2023-11-14 UTC")).assertIsDisplayed()
-            }
+            block(library, listed)
         } finally {
             library.close()
             scope.cancel()
