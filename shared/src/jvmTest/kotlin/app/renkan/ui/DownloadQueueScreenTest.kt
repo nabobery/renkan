@@ -1,21 +1,38 @@
 package app.renkan.ui
 
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.hasAnyDescendant
+import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasScrollAction
+import androidx.compose.ui.test.hasScrollToNodeAction
+import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithTag
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performScrollTo
+import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.swipe
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
+import app.renkan.library.NotificationStatus
 import app.renkan.library.offline.DownloadController
 import app.renkan.library.offline.DownloadQueueStop
 import app.renkan.library.offline.QueueFixture
@@ -31,6 +48,7 @@ import app.renkan.library.storage.DownloadStatus
 import app.renkan.library.storage.DownloadWait
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.rawExecute
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -72,12 +90,19 @@ class DownloadQueueScreenTest {
             DownloadPause.entries.map { DownloadStatus.Paused(it) to pauseWords.getValue(it) } +
             DownloadFailure.entries.map { DownloadStatus.Failed(it) to failureWords.getValue(it) }
 
-    private fun androidx.compose.ui.test.ComposeUiTest.show(initial: DownloadQueueState, update: ((DownloadQueueState) -> Unit) -> Unit = {}) {
+    private fun androidx.compose.ui.test.ComposeUiTest.show(
+        initial: DownloadQueueState,
+        notificationStatus: NotificationStatus = NotificationStatus.NotApplicable,
+        modifier: Modifier = Modifier,
+        update: ((DownloadQueueState) -> Unit) -> Unit = {},
+    ) {
         var state by mutableStateOf(initial)
         update { state = it }
         setContent {
             DownloadQueueScreen(
                 state = state,
+                notificationStatus = notificationStatus,
+                modifier = modifier,
                 onBack = { calls += "back" },
                 onPauseAll = { calls += "pauseAll" },
                 onResumeAll = { calls += "resumeAll" },
@@ -91,6 +116,122 @@ class DownloadQueueScreenTest {
 
     private fun androidx.compose.ui.test.ComposeUiTest.texts(tag: String): List<List<String>> =
         onAllNodesWithTag(tag).fetchSemanticsNodes().map { node -> node.config.getOrNull(SemanticsProperties.Text).orEmpty().map { it.text } }
+
+    @Test
+    fun notificationSettingsFollowTheStatusWithoutBlockingTheQueue() = queueTest {
+        enqueue(chapters(source()).first())
+        val downloads = DownloadController(db, gateway, queue, scope)
+        val status = MutableStateFlow(NotificationStatus.Off)
+        var settingsOpened = 0
+        runComposeUiTest {
+            setContent {
+                RenkanApp(downloads = downloads, notificationStatus = status, onOpenNotificationSettings = { settingsOpened++ })
+            }
+            onNodeWithContentDescription("Download queue").performClick()
+            waitUntil(timeoutMillis = 5_000) { downloads.state.value.rows.size == 1 }
+            onNodeWithText("Download notifications are off").assertIsDisplayed()
+            onNodeWithText("Download progress won't show outside the app.").assertIsDisplayed()
+            onNodeWithText("Open settings").performClick()
+            assertEquals(1, settingsOpened)
+            onNodeWithText("Pause all").performClick()
+            waitUntil(timeoutMillis = 5_000) { downloads.state.value.pausedCount == 1 }
+            onNodeWithText("Resume all").assertIsDisplayed()
+
+            for (hidden in listOf(NotificationStatus.On, NotificationStatus.RefreshOff, NotificationStatus.NotApplicable)) {
+                status.value = NotificationStatus.DownloadsOff
+                waitForIdle()
+                onNodeWithText("Download notifications are off").assertIsDisplayed()
+                status.value = hidden
+                waitForIdle()
+                onNodeWithText("Download notifications are off").assertDoesNotExist()
+                onNodeWithText("Open settings").assertDoesNotExist()
+            }
+        }
+    }
+
+    @Test
+    fun theDefaultLauncherShowsNoNotificationSettings() = queueTest {
+        enqueue(chapters(source()).first())
+        val downloads = DownloadController(db, gateway, queue, scope)
+        runComposeUiTest {
+            setContent { RenkanApp(downloads = downloads) }
+            onNodeWithContentDescription("Download queue").performClick()
+            waitUntil(timeoutMillis = 5_000) { downloads.state.value.rows.size == 1 }
+            onNodeWithText("Pause all").assertIsDisplayed()
+            onNodeWithText("Download notifications are off").assertDoesNotExist()
+            onNodeWithText("Open settings").assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun notificationWarningStaysAtTheTopWhileOnlyTheQueueMessageIsCentred() = runComposeUiTest {
+        var set: (DownloadQueueState) -> Unit = {}
+        show(DownloadQueueState(loading = true), NotificationStatus.Off, Modifier.size(400.dp, 700.dp)) { set = it }
+        fun checkLayout(message: String?) {
+            waitForIdle()
+            val viewport = onNode(hasScrollAction()).getBoundsInRoot()
+            val warning = onNodeWithText("Download notifications are off").assertIsDisplayed().getBoundsInRoot()
+            assertTrue(warning.top - viewport.top in 0.dp..24.dp, "Warning at ${warning.top}, list at ${viewport.top}")
+            if (message != null) {
+                val button = onNodeWithText("Open settings").getBoundsInRoot()
+                val expected = (maxOf(warning.bottom, button.bottom) + viewport.bottom) / 2
+                val text = onNodeWithText(message).getBoundsInRoot()
+                val center = (text.top + text.bottom) / 2
+                assertTrue(center in (expected - 4.dp)..(expected + 4.dp), "Message at $center, expected near $expected")
+            }
+        }
+        checkLayout("Loading downloads…")
+        set(DownloadQueueState())
+        checkLayout(NO_DOWNLOADS)
+        set(DownloadQueueState(listOf(row(1))))
+        checkLayout(null)
+    }
+
+    @Test
+    fun aShortEmptyQueueCanScrollPastTheWarningAndBack() = runComposeUiTest {
+        show(DownloadQueueState(), NotificationStatus.Off, Modifier.size(320.dp, 120.dp))
+        onNodeWithText(NO_DOWNLOADS).performScrollTo().assertIsDisplayed()
+        onNodeWithText("Open settings").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test
+    fun largeTextKeepsTheExplanationTogetherAboveTheSettingsButton() = runComposeUiTest {
+        setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                Box(Modifier.size(360.dp, 480.dp)) { NotificationsOffRow {} }
+            }
+        }
+        val explanation = onNode(hasText("Download notifications are off") and hasText("Download progress won't show outside the app."))
+            .assertIsDisplayed().getBoundsInRoot()
+        val button = onNodeWithText("Open settings").assertIsDisplayed().getBoundsInRoot()
+        assertTrue(button.top >= explanation.bottom + 8.dp)
+    }
+
+    @Test
+    fun chapterActionsStayReachableInAShortWindowWithNotificationsOff() = queueTest {
+        enqueue(chapters(source()).first())
+        val downloads = DownloadController(db, gateway, queue, scope)
+        var status by mutableStateOf(NotificationStatus.On)
+        runComposeUiTest {
+            setContent {
+                Box(Modifier.size(400.dp, 190.dp)) {
+                    DownloadQueueScreen(downloads, onBack = {}, notificationStatus = status)
+                }
+            }
+            waitUntil(timeoutMillis = 5_000) { downloads.state.value.rows.size == 1 }
+            onNodeWithText("Pause all").assertIsDisplayed()
+            status = NotificationStatus.DownloadsOff
+            waitForIdle()
+            onNodeWithText("Download notifications are off").assertIsDisplayed()
+            val menu = hasContentDescription("More actions for Seed, 1 from Komga")
+            onNode(hasScrollToNodeAction()).assertIsDisplayed().performScrollToNode(hasAnyDescendant(menu) or menu)
+            onNode(menu).assertIsDisplayed().performClick()
+            onNodeWithText("Cancel").performClick()
+            waitUntil(timeoutMillis = 5_000) { downloads.state.value.rows.isEmpty() }
+            onNodeWithText(NO_DOWNLOADS).assertIsDisplayed()
+            onNodeWithText("Open settings").assertIsDisplayed()
+        }
+    }
 
     @Test
     fun everyStatusAndReasonShowsItsWords() = runComposeUiTest {
@@ -118,6 +259,7 @@ class DownloadQueueScreenTest {
     fun anEmptyQueueSaysSoAndOffersNoQueueActions() = runComposeUiTest {
         show(DownloadQueueState(paused = true))
         onNodeWithText(NO_DOWNLOADS).assertExists()
+        onNodeWithText("Open settings").assertDoesNotExist()
         onNodeWithText("Pause all").assertDoesNotExist()
         onNodeWithText("Resume all").assertDoesNotExist()
         assertEquals(emptyList(), texts(DOWNLOAD_ROW_TAG))
