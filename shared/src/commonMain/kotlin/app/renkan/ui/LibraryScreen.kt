@@ -107,6 +107,7 @@ import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.source.SourceStanding
 import kotlin.time.Clock
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
@@ -818,7 +819,7 @@ internal fun Chapter(
             Text(chapter.title, style = MaterialTheme.typography.bodyLarge)
             val needsAttention = chapter.availability == ChapterAvailability.Unavailable || chapter.availability == ChapterAvailability.Changed
             Text(
-                text = chapter.detail(),
+                text = chapter.detail(LocalUtcOffset.current),
                 style = MaterialTheme.typography.bodyMedium,
                 color = if (needsAttention) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
             )
@@ -922,7 +923,7 @@ private fun <T> Menu(description: String, subject: T, items: @Composable (opened
 private class Opened<T>(val subject: T)
 
 /** What the other app said about an imported chapter, and its bookmark here, in the order the details list them. */
-private fun LibraryChapter.claimDetails(): List<String> = buildList {
+private fun LibraryChapter.claimDetails(offsetAt: (Instant) -> Duration): List<String> = buildList {
     number?.takeIf { it.isNotBlank() }?.let { add("Chapter $it") }
     translation?.takeIf { it.isNotBlank() }?.let { add(it) }
     if (claim?.isRead == true) add("Read in the other app")
@@ -931,17 +932,18 @@ private fun LibraryChapter.claimDetails(): List<String> = buildList {
     }
     if (bookmarked) add("Bookmarked")
     importedDate?.let {
-        val date = if (it > Clock.System.now()) it.futureDate() else it.utcDate()
+        val offset = offsetAt(it)
+        val date = if (it > Clock.System.now()) it.futureDate(offset) else it.localDate(offset)
         add("Last read in the other app · $date")
     }
 }
 
-private fun LibraryChapter.detail(): String = when (availability) {
-    ChapterAvailability.Disconnected -> (listOf("Not connected") + claimDetails()).joinToString(" · ")
+private fun LibraryChapter.detail(offsetAt: (Instant) -> Duration): String = when (availability) {
+    ChapterAvailability.Disconnected -> (listOf("Not connected") + claimDetails(offsetAt)).joinToString(" · ")
     ChapterAvailability.Unavailable -> "Can't open the file"
     ChapterAvailability.Changed -> "Pages changed. Rescan to update."
     ChapterAvailability.Unresolved ->
-        if (imported) (listOf("Pages not loaded") + claimDetails()).joinToString(" · ")
+        if (imported) (listOf("Pages not loaded") + claimDetails(offsetAt)).joinToString(" · ")
         else if (bookmarked) "Pages not loaded · Bookmarked" else "Pages not loaded"
     ChapterAvailability.Ready, ChapterAvailability.Unchecked, ChapterAvailability.Unverified -> buildString {
         append(if (pageCount == 1) "1 page" else "$pageCount pages")
@@ -970,19 +972,18 @@ private fun LibraryChapter.downloadDetail(): String? = when {
 internal fun LibraryEdition.linkFor(listingVersion: Long, hiddenCategory: CategoryId?, agreement: Agreement): ChapterLink? =
     if (importedFrom == null || fromSource || removedAt != null) null else ChapterLink(hiddenCategory, listingVersion, agreement)
 
-internal fun Instant.utcDate(): String = "${toString().substringBefore('T')} UTC"
-
-private fun Instant.futureDate(): String = "Future date · ${utcDate()}"
+private fun Instant.futureDate(offset: Duration): String = "Future date · ${localDate(offset)}"
 
 /** How long before [now] something was read, in words. */
-internal fun readAgo(readAt: Instant, now: Instant, useYesterday: Boolean = true): String {
-    if (readAt > now) return readAt.futureDate()
+internal fun readAgo(readAt: Instant, now: Instant, offsetAt: (Instant) -> Duration, useYesterday: Boolean = true): String {
+    if (readAt > now) return readAt.futureDate(offsetAt(readAt))
     val elapsed = now - readAt
     return when {
         elapsed < 1.minutes -> "Just now"
         elapsed < 1.hours -> elapsed.inWholeMinutes.let { if (it == 1L) "1 minute ago" else "$it minutes ago" }
         elapsed < 1.days -> elapsed.inWholeHours.let { if (it == 1L) "1 hour ago" else "$it hours ago" }
-        elapsed < 2.days -> if (useYesterday) "Yesterday" else "1 day ago"
+        useYesterday && readAt.localDate(offsetAt(readAt)) == now.previousLocalDate(offsetAt(now)) -> "Yesterday"
+        elapsed < 2.days -> "1 day ago"
         else -> "${elapsed.inWholeDays} days ago"
     }
 }

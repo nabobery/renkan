@@ -57,6 +57,7 @@ import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.seed
 import app.renkan.ui.BackupScreen
+import app.renkan.ui.LocalUtcOffset
 import app.renkan.ui.RenkanApp
 import app.renkan.ui.RenkanTheme
 import java.io.IOException
@@ -66,6 +67,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.hours
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.first
@@ -189,11 +191,16 @@ class MergeScreenTest {
         val before = libraryRows(path)
         val w = f.window(proto(later))
         runComposeUiTest {
-            setContent { RenkanApp(library = f.library, backups = w) }
+            setContent {
+                CompositionLocalProvider(LocalUtcOffset provides { 3.hours }) {
+                    RenkanApp(library = f.library, backups = w)
+                }
+            }
             openBackup()
             pick(w)
             awaitText("Nothing was imported. Say where the file belongs.")
             find("Collection 1").assertIsNotSelected()
+            onNodeWithText("First import 2023-11-15 · ", substring = true).assertExists()
             find("A new collection of its own").assertIsNotSelected()
             find("1 source that no listed title uses").assertExists()
             find("Compare").assertIsNotEnabled()
