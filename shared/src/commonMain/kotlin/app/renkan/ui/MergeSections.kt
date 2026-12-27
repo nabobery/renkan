@@ -175,7 +175,8 @@ private fun LazyListScope.collections(page: CollectionPage, session: Long, answe
     }
 }
 
-private fun CollectionRow.detail() = "First import ${since.utcDate()} · " + if (titles == null) "Too many titles to count" else "${counted(titles, "title")} showing now"
+@Composable
+private fun CollectionRow.detail() = "First import ${since.localDate()} · " + if (titles == null) "Too many titles to count" else "${counted(titles, "title")} showing now"
 
 private fun LazyListScope.collection(number: Int, answers: MergeAnswers, actions: MergeActions) {
     item(key = "merge same library") {

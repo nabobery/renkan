@@ -65,6 +65,7 @@ import kotlin.test.assertEquals
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Instant
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.update
 
@@ -229,6 +230,21 @@ class RepositoriesScreenTest {
             assertShown("Last good list: 3 hours ago · 4 extensions, 5 sources")
             assertShown("Last refresh failed: 5 minutes ago. Renkan couldn't reach the server, or the connection broke off. The last list is still available.")
         }
+    }
+
+    @Test
+    fun futureRefreshesShowTheLocalDate() = runComposeUiTest {
+        val at = Instant.parse("2999-02-03T04:05:06Z")
+        val failed = one.copy(refreshedAt = at, failure = RepositoryFailure(RefreshProblem.Unreachable, at))
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(failed)))
+        setContent {
+            CompositionLocalProvider(LocalUtcOffset provides { (-8).hours }) {
+                RenkanApp(repositories = repositories)
+            }
+        }
+        openRepositories()
+        assertShown("Last good list: Future date · 2999-02-02 ·")
+        assertShown("Last refresh failed: Future date · 2999-02-02.")
     }
 
     @Test
