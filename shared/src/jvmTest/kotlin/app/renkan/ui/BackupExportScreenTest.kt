@@ -1,5 +1,10 @@
 package app.renkan.ui
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -70,12 +75,43 @@ class BackupExportScreenTest {
     private val collection = ExportSource.Collection(1, Moment(5, "yesterday"))
     private val loaded = ExportState(loaded = true, sources = listOf(ExportSource.Library, collection))
 
+    private fun ComposeUiTest.openExport() {
+        onNodeWithText("Backups").performClick()
+        onNodeWithText("Export a backup").performScrollTo().performClick()
+    }
+
+    @Test
+    fun restoringExportWithoutItsControllerReturnsToLibrary() = runComposeUiTest {
+        val schedule = FakeSchedule()
+        val exports = FakeExports(loaded)
+        var attached by mutableStateOf(true)
+        var available by mutableStateOf(true)
+        setContent {
+            val saved = rememberSaveableStateHolder()
+            if (attached) saved.SaveableStateProvider("app") {
+                RenkanApp(schedule = schedule, exports = exports.takeIf { available })
+            }
+        }
+        openExport()
+        onNodeWithContentDescription("Back to backups").assertExists()
+        attached = false
+        waitForIdle()
+        attached = true
+        onNodeWithContentDescription("Back to backups").assertExists()
+        attached = false
+        waitForIdle()
+        available = false
+        attached = true
+        onNodeWithText("Library").assertExists()
+        available = true
+        onNodeWithText("Library").assertExists()
+    }
+
     @Test
     fun theBackupsScreenOpensTheExportAndBackReturnsToIt() = runComposeUiTest {
         val exports = FakeExports(loaded)
         setContent { RenkanApp(darkTheme = false, schedule = FakeSchedule(), exports = exports) }
-        onNodeWithText("Backups").performClick()
-        onNodeWithText("Export a backup").performScrollTo().performClick()
+        openExport()
         onNodeWithText("A file for Mihon 0.21.3 holds up to 20,000 chapters. A larger library is refused before anything is written.").performScrollTo().assertExists()
         assertEquals(listOf<Any>("findSources"), exports.calls)
         onNodeWithContentDescription("Back to backups").performClick()

@@ -24,6 +24,10 @@ import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.unit.dp
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.test.assertIsEnabled
@@ -120,6 +124,7 @@ import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import app.renkan.source.ConfiguredSource
 import app.renkan.source.Browsing
+import app.renkan.source.ListedTitle
 import app.renkan.source.PendingSourceLink
 import app.renkan.source.Sources
 import app.renkan.source.SourceStanding
@@ -546,7 +551,9 @@ class LibraryScreenTest {
 
     @Test
     fun queueAndStorageOpenSeparatelyFromTheLibrary() = queueTest {
+        var refreshes = 0
         val library = object : LocalLibrary by FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true)) {
+            override fun retryListing() { refreshes++ }
             override val downloadStorage = object : DownloadStorage {
                 override suspend fun usage() = DownloadUsage(Retention.Off, emptyList())
                 override suspend fun preview(rule: Retention) = error("Unexpected preview")
@@ -557,14 +564,67 @@ class LibraryScreenTest {
         }
         val downloads = DownloadController(db, gateway, queue, scope)
         runComposeUiTest {
-            setContent { RenkanApp(library = library, downloads = downloads, darkTheme = false) }
+            lateinit var back: () -> Unit
+            setContent {
+                RenkanApp(
+                    library = library, downloads = downloads, darkTheme = false,
+                    backHandler = { enabled, action -> if (enabled) back = action },
+                )
+            }
             onNodeWithContentDescription("Download queue").performClick()
             onNodeWithText("Download queue").assertExists()
             onNodeWithContentDescription("Back").performClick()
+            assertEquals(1, refreshes)
             onNodeWithText("Download storage").performClick()
             onNodeWithText("No downloads").assertExists()
             onNodeWithContentDescription("Back").performClick()
             onNodeWithText("Add CBZ file").assertExists()
+            assertEquals(2, refreshes)
+            onNodeWithContentDescription("Download queue").performClick()
+            runOnIdle { back() }
+            onNodeWithText("Download storage").performClick()
+            runOnIdle { back() }
+            onNodeWithText("Add CBZ file").assertExists()
+            assertEquals(4, refreshes)
+        }
+    }
+
+    @Test
+    fun losingTheQueueControllerReturnsToTheLibraryAndRefreshesOnce() = queueTest {
+        var refreshes = 0
+        val library = object : LocalLibrary by FakeLibrary(LibraryState(loaded = true)) {
+            override fun retryListing() { refreshes++ }
+        }
+        val downloads = DownloadController(db, gateway, queue, scope)
+        runComposeUiTest {
+            var available by mutableStateOf(true)
+            setContent { RenkanApp(library = library, downloads = downloads.takeIf { available }) }
+            onNodeWithContentDescription("Download queue").performClick()
+            onNodeWithText("Download queue").assertExists()
+            available = false
+            onNodeWithText("Library").assertExists()
+            available = true
+            onNodeWithText("Library").assertExists()
+            assertEquals(1, refreshes)
+        }
+    }
+
+    @Test
+    fun sharedTextRefreshesTheListingWhenItReplacesDownloadStorage() = queueTest {
+        var refreshes = 0
+        val library = object : LocalLibrary by FakeLibrary(LibraryState(loaded = true)) {
+            override val downloadStorage = RetentionPass(db, store)
+            override fun retryListing() { refreshes++ }
+        }
+        val sources = SourcesScreenTest.FakeSources(SourcesState(loaded = true))
+        runComposeUiTest {
+            var shared by mutableStateOf<String?>(null)
+            setContent { RenkanApp(library = library, sources = sources, shared = shared, onSharedTaken = { shared = null }) }
+            onNodeWithText("Download storage").performClick()
+            onNodeWithContentDescription("Back").assertExists()
+            shared = "Seed"
+            onNodeWithText("Seed").assertExists()
+            assertEquals(1, refreshes)
         }
     }
 
@@ -848,7 +908,49 @@ class LibraryScreenTest {
     }
 
     @Test
-    fun onlyLeavingSourcesCancelsTheLibraryLink() {
+    fun changingLibraryKeepsSourcesButReturnsFromThePreviousLibrarysBackup() = runComposeUiTest {
+        var library by mutableStateOf(libraryOf(standard))
+        val sources = SourcesScreenTest.FakeSources(SourcesState(loaded = true))
+        val backups = BackupScreenTest.FakeBackups()
+        setContent { RenkanApp(library = library, sources = sources, backups = backups) }
+        onNodeWithText("Sources").performClick()
+        onNodeWithContentDescription("Back to library").assertExists()
+        library = libraryOf(collector)
+        onNodeWithContentDescription("Back to library").performClick()
+        assertEquals(listOf("pause", "browse null"), sources.calls)
+        onNodeWithText("Check a backup").performClick()
+        onNodeWithText("Choose a file").assertExists()
+        library = libraryOf(standard)
+        onNodeWithText("Library").assertExists()
+        onNodeWithText("Choose a file").assertDoesNotExist()
+    }
+
+    @Test
+    fun onlyLeavingSourcesCancelsTheLibraryLink() = leaveLink(LinkExit.Back)
+
+    @Test
+    fun sharedTextEndsTheLibraryLinkBeforeOpeningSearch() = leaveLink(LinkExit.SharedText)
+
+    @Test
+    fun disposingALibraryLinkLeavesAnotherWindowsLinkAlone() = leaveLink(LinkExit.Dispose)
+
+    @Test
+    fun disposingCancelsOnlyThePendingLibraryLink() = leaveLink(LinkExit.DisposePending)
+
+    @Test
+    fun sharedTextEndsAMatchLinkAfterConfirmingTheLibraryLink() = leaveLink(LinkExit.SharedText, afterMatch = true)
+
+    @Test
+    fun backEndsAMatchLinkAfterConfirmingTheLibraryLink() = leaveLink(LinkExit.Back, afterMatch = true)
+
+    private enum class LinkExit { Back, SharedText, Dispose, DisposePending }
+
+    private fun ComposeUiTest.startLibraryLink() {
+        onNodeWithContentDescription("More actions for Backup title").performClick()
+        onNodeWithText("Link to its source").performClick()
+    }
+
+    private fun leaveLink(exit: LinkExit, afterMatch: Boolean = false) {
         val ready = ConfiguredSource(SourceInstanceId("source"), "Home", "https://library.example", SourceStanding.Ready, 3, "app.example")
         val title = imported(ready.id)
         val rows = libraryOf(title)
@@ -860,19 +962,85 @@ class LibraryScreenTest {
             override fun linkToSource(request: PendingSourceLink) {
                 fake.state.value = fake.state.value.copy(link = request, browsing = Browsing(ready.id))
             }
+
+            override fun confirmLink() {
+                checkNotNull(fake.state.value.link).agreement.end()
+                fake.state.value = fake.state.value.copy(link = null)
+            }
+
+            override fun linkMatch(editionId: EditionId) {
+                check(fake.state.value.link == null && fake.state.value.browsing?.opened != null)
+                fake.state.value = fake.state.value.copy(link = PendingSourceLink(editionId, null, 1, Agreement()))
+            }
         }
         runComposeUiTest {
-            setContent { RenkanApp(library = library, sources = sources, darkTheme = false) }
-            onNodeWithContentDescription("More actions for Backup title").performClick()
-            onNodeWithText("Link to its source").performClick()
-            onNodeWithContentDescription("Back to sources").performClick()
+            var shared by mutableStateOf<String?>(null)
+            var attached by mutableStateOf(true)
+            setContent {
+                if (attached) RenkanApp(
+                    library = library, sources = sources, darkTheme = false,
+                    shared = shared, onSharedTaken = { shared = null },
+                )
+            }
+            startLibraryLink()
+            onNodeWithContentDescription("Back to sources").assertExists()
+            val started = assertNotNull(sources.state.value.link)
+            assertEquals(title.id, started.editionId)
+            if (afterMatch) {
+                sources.open(ListedTitle("/first", "First"))
+                sources.confirmLink()
+                sources.open(ListedTitle("/next", "Next"))
+                sources.linkMatch(EditionId("matched"))
+                onNodeWithContentDescription("Back to the list").assertExists()
+                assertFalse(started.agreement.active)
+                if (exit == LinkExit.Back) onNodeWithContentDescription("Back to the list").performClick()
+            }
+            if (exit == LinkExit.Back) onNodeWithContentDescription("Back to sources").performClick()
             val pending = assertNotNull(sources.state.value.link)
-            assertEquals(title.id, pending.editionId)
+            assertEquals(if (afterMatch) EditionId("matched") else title.id, pending.editionId)
             assertTrue(pending.agreement.active)
-            onNodeWithContentDescription("Back to library").performClick()
-            waitForIdle()
+            fake.calls.clear()
+            when (exit) {
+                LinkExit.Back -> {
+                    waitForIdle()
+                    mainClock.autoAdvance = false
+                    onNodeWithContentDescription("Back to library").performClick()
+                    assertFalse(pending.agreement.active)
+                    assertEquals(null, sources.state.value.link)
+                    mainClock.autoAdvance = true
+                    onNodeWithText("Library").assertExists()
+                }
+                LinkExit.SharedText -> {
+                    shared = "Seed"
+                    onNodeWithText("Seed").assertExists()
+                }
+                LinkExit.DisposePending -> {
+                    attached = false
+                    waitForIdle()
+                    assertFalse(started.agreement.active)
+                    assertEquals(null, fake.state.value.link)
+                    assertEquals(listOf("cancel link"), fake.calls)
+                    return@runComposeUiTest
+                }
+                LinkExit.Dispose -> {
+                    val other = pending.copy(agreement = Agreement())
+                    runOnIdle {
+                        fake.state.value = fake.state.value.copy(link = other)
+                        attached = false
+                    }
+                    waitForIdle()
+                    assertFalse(pending.agreement.active)
+                    assertTrue(other.agreement.active)
+                    assertTrue(fake.state.value.link === other)
+                    assertEquals(emptyList(), fake.calls)
+                    return@runComposeUiTest
+                }
+            }
             assertEquals(null, sources.state.value.link)
             assertFalse(pending.agreement.active)
+            assertEquals(null, sources.state.value.browsing)
+            assertEquals(listOf("cancel link", "pause", "browse null"), fake.calls.take(3))
+            assertEquals(1, fake.calls.count { it == "cancel link" })
         }
     }
 

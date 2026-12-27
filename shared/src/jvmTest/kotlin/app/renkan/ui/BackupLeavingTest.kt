@@ -12,10 +12,12 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.v2.runComposeUiTest
 import app.renkan.backup.BackupController
+import app.renkan.backup.BackupPreviews
 import app.renkan.backup.BackupState
 import app.renkan.backup.BackupWindows
 import app.renkan.backup.PickedBackup
 import app.renkan.backup.PreviewStep
+import app.renkan.backup.PreviewWork
 import app.renkan.library.LibraryState
 import app.renkan.source.SourcesState
 import java.io.InputStream
@@ -101,6 +103,57 @@ class BackupLeavingTest {
         onNodeWithText("Check a backup").assertExists()
         assertEquals(BackupState.Working(PreviewStep.Choosing), backups.state.value)
         waitUntil(timeoutMillis = 10_000) { another.state.value == BackupState.Working(PreviewStep.Choosing) }
+    }
+
+    @Test
+    fun backRetainedWhileClosingCannotEndAnotherPreview() = runComposeUiTest {
+        var ends = 0
+        val window = object : BackupPreviews by backups {
+            override fun current() = PreviewWork {
+                ends++
+                release.await()
+            }
+        }
+        lateinit var back: () -> Unit
+        setContent { RenkanApp(backups = window, backHandler = { enabled, action -> if (enabled) back = action }) }
+        onNodeWithText("Check a backup").performClick()
+        runOnIdle { back() }
+        onNodeWithText("Closing the backup…").assertExists()
+        val closingBack = runOnIdle { back }
+        release.complete(Unit)
+        onNodeWithText("Library").assertExists()
+        runOnIdle { closingBack() }
+        assertEquals(1, ends)
+    }
+
+    @Test
+    fun sharedTextJoinsTheAcceptedBackWithoutEndingThePreviewTwice() = runComposeUiTest {
+        var ends = 0
+        val window = object : BackupPreviews by backups {
+            override fun current() = PreviewWork {
+                ends++
+                release.await()
+            }
+        }
+        val sources = SourcesScreenTest.FakeSources(SourcesState(loaded = true))
+        var shared by mutableStateOf<String?>(null)
+        lateinit var back: () -> Unit
+        setContent {
+            RenkanApp(
+                backups = window, sources = sources, shared = shared, onSharedTaken = { shared = null },
+                backHandler = { enabled, action -> if (enabled) back = action },
+            )
+        }
+        onNodeWithText("Check a backup").performClick()
+        runOnIdle { back(); back() }
+        onNodeWithText("Closing the backup…").assertExists()
+        shared = "hello"
+        waitForIdle()
+        assertEquals("hello", shared)
+        assertEquals(emptyList(), sources.calls)
+        release.complete(Unit)
+        onNodeWithText("hello").assertExists()
+        assertEquals(1, ends)
     }
 
     @Test
