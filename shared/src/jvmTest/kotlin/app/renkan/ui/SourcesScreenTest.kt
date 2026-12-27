@@ -16,6 +16,7 @@ import androidx.compose.ui.graphics.toPixelMap
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ComposeUiTest
@@ -365,6 +366,144 @@ class SourcesScreenTest {
     }
 
     @Test
+    fun theTitleKeepsReadingSeparateFromAddingAndReturnsToTheSameSearch() = test(
+        SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, titles = listOf(seed))),
+    ) { sources ->
+        onNode(hasSetTextAction()).performTextInput("seed")
+        onNodeWithText("Seed").performClick()
+        val chapter = RemoteChapterListing("/one", "Departure", "1", "North")
+        sources.state.update { it.copy(browsing = it.browsing!!.copy(opened = OpenedTitle(seed, listOf(chapter)))) }
+        onNode(isHeading() and hasText("Seed")).assertIsDisplayed()
+        onNodeWithText("Home").assertIsDisplayed()
+        onNode(isHeading() and hasText("1 chapter")).assertIsDisplayed()
+        onNode(hasText("Departure") and hasText("North") and hasText("Read") and hasClickAction())
+            .assertHeightIsAtLeast(48.dp).performClick()
+        onNodeWithText("Add to library").assertIsDisplayed()
+        onNodeWithContentDescription("Back to the list").performClick()
+        onNode(hasSetTextAction() and hasText("seed")).assertIsDisplayed()
+        onNode(hasText("Seed") and hasClickAction()).assertIsDisplayed()
+        assertEquals(listOf("open /seed", "read /one", "open null"), sources.calls)
+    }
+
+    @Test
+    fun aLongDescriptionKeepsItsKeyboardToggleInReachBeforeTheChapters() = runComposeUiTest {
+        val description = "The view from the pass changes every season. ".repeat(50)
+        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), TitleDetails(description = description, cover = "/cover"))
+        val state = SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = opened, connection = ready.connection))
+        val sources = FakeSources(state)
+        setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                RenkanTheme(darkTheme = false) {
+                    SourceTitleScreen(opened, state, sources, onBack = {}, modifier = Modifier.size(360.dp, 640.dp))
+                }
+            }
+        }
+        fun press(key: Key) = onRoot().performKeyInput { pressKey(key) }
+        fun focused(text: String) = onNodeWithText(text).assertIsFocused().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+        onNodeWithContentDescription("Back to the list").requestFocus()
+        press(Key.Tab)
+        focused("Add to library")
+        press(Key.Tab)
+        focused("Show the whole description")
+        val short = onNodeWithText(description).getUnclippedBoundsInRoot().height
+        press(Key.Enter)
+        focused("Show less")
+        assertTrue(onNodeWithText(description).getUnclippedBoundsInRoot().height > short)
+        press(Key.Enter)
+        focused("Show the whole description")
+        assertEquals(short, onNodeWithText(description).getUnclippedBoundsInRoot().height)
+        press(Key.Tab)
+        focused("One")
+        press(Key.Enter)
+        assertEquals(listOf("read /1"), sources.calls)
+    }
+
+    @Test
+    fun replacingTheConnectionWithdrawsTheTitleAndItsCover() = test(
+        SourcesState(loaded = true, sources = listOf(ready)),
+    ) { sources ->
+        val opened = OpenedTitle(seed.copy(cover = "/cover"), listOf(RemoteChapterListing("/1", "One")))
+        val browsing = Browsing(ready.id, opened = opened, connection = ready.connection)
+        sources.coverColors["/cover"] = Color.Cyan
+        sources.state.update { it.copy(browsing = browsing) }
+        onNodeWithText("One").assertIsDisplayed()
+        assertTrue(showsCover(Color.Cyan))
+        sources.state.update { it.copy(sources = listOf(ready.copy(connection = ready.connection + 1))) }
+        onNodeWithText(SourceProblem.Unavailable.explanation()).assertIsDisplayed()
+        onNodeWithText("One").assertDoesNotExist()
+        onNodeWithText("Add to library").assertDoesNotExist()
+        assertFalse(showsCover(Color.Cyan))
+        assertEquals(listOf<Long?>(ready.connection), sources.coversFrom)
+    }
+
+    @Test
+    fun aNewListingNeedsItsOwnConfirmationEvenForTheSameImportedTitle() {
+        val choice = SourceLinkChoice(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000), SourceLinkCounts(1, 0, 0))
+        val pending = PendingSourceLink(choice.editionId, null, 1, Agreement())
+        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), link = choice)
+        val browsing = Browsing(ready.id, opened = opened, connection = ready.connection)
+        test(SourcesState(loaded = true, sources = listOf(ready), link = pending, browsing = browsing)) { sources ->
+            onNodeWithText("Link to Home").performClick()
+            onNodeWithText("Link it").assertIsDisplayed()
+            val confirm = onNodeWithText("Link it").fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+            runOnIdle {
+                sources.state.update { it.copy(link = pending.copy(listingVersion = 2, agreement = Agreement())) }
+                confirm()
+                assertEquals(emptyList(), sources.calls)
+            }
+            onNodeWithText("Link it").assertDoesNotExist()
+            onNodeWithText("Link to Home").performClick()
+            onNodeWithText("Link it").assertIsDisplayed()
+            sources.state.update { it.copy(browsing = browsing.copy(opened = opened.copy(link = null))) }
+            onNodeWithText("Link it").assertDoesNotExist()
+            sources.state.update { it.copy(browsing = browsing) }
+            onNodeWithText("Link it").assertDoesNotExist()
+            onNodeWithText("Link to Home").performClick()
+            val oldAction = onNodeWithText("Link it").fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+            runOnIdle {
+                val replacement = opened.copy(title = ListedTitle("/other", "Other"))
+                sources.state.update { it.copy(browsing = browsing.copy(opened = replacement)) }
+                oldAction()
+                assertEquals(emptyList(), sources.calls)
+            }
+        }
+    }
+
+    @Test
+    fun anUnreadableExtensionCanKeepTheListingButCannotLink() {
+        val choice = SourceLinkChoice(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000), SourceLinkCounts(1, 0, 0))
+        val pending = PendingSourceLink(choice.editionId, null, 1, Agreement())
+        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), link = choice)
+        val browsing = Browsing(ready.id, opened = opened, connection = ready.connection)
+        test(SourcesState(loaded = true, sources = listOf(ready), link = pending, browsing = browsing)) { sources ->
+            onNodeWithText("Link to Home").performClick()
+            onNodeWithText("Link it").assertIsDisplayed()
+            sources.state.update { it.copy(sources = listOf(ready.copy(standing = SourceStanding.ExtensionUnreadable))) }
+            onNodeWithText("One").assertIsDisplayed()
+            onNodeWithText("Link to Home").assertDoesNotExist()
+            onNodeWithText("Link it").assertDoesNotExist()
+            onNodeWithText("Imported title", substring = true, useUnmergedTree = true).assertDoesNotExist()
+            assertEquals(emptyList(), sources.calls)
+        }
+    }
+
+    @Test
+    fun aTitleNoticeAndAListingFailureShareOneLiveRegion() = test(
+        SourcesState(
+            loaded = true, sources = listOf(ready), notice = "The library changed.",
+            browsing = Browsing(ready.id, opened = OpenedTitle(seed, problem = SourceProblem.TimedOut)),
+        ),
+    ) { sources ->
+        onNodeWithText("The library changed.").assertIsDisplayed()
+        onNodeWithText(SourceProblem.TimedOut.explanation()).assertIsDisplayed()
+        onAllNodes(polite).assertCountEquals(1)
+        onNodeWithText("Dismiss").performClick()
+        onNode(polite and hasText(SourceProblem.TimedOut.explanation())).assertIsDisplayed()
+        onNodeWithText("Try again").performClick()
+        assertEquals(listOf("retry"), sources.calls)
+    }
+
+    @Test
     fun theLinkConfirmationClosesWhenItsOfferIsWithdrawn() {
         val choice = SourceLinkChoice(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000), SourceLinkCounts(1, 0, 0))
         val pending = PendingSourceLink(EditionId("imported"), null, 1, Agreement())
@@ -398,16 +537,18 @@ class SourcesScreenTest {
         test(SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = opened))) { sources ->
             onNodeWithText("Close").performClick()
             assertEquals(emptyList(), sources.calls)
-            onNodeWithText("One").performClick()
+            onNodeWithText("Imported title", substring = true, useUnmergedTree = true).assertDoesNotExist()
+            onNode(hasText("One") and hasText("Read")).performClick()
             onNodeWithText("Link an imported title?").assertIsDisplayed()
             onNodeWithText("Close").performClick()
             onNodeWithText("Add to library").performClick()
-            onNodeWithText("Imported title", substring = true).performClick()
+            onNode(hasText("Imported title") and hasText("Collection 1 · first imported 1970-01-01 UTC")).performClick()
             val pending = PendingSourceLink(match.editionId, null, 1, Agreement())
             val choice = SourceLinkChoice(match.editionId, match.title, match.collectionNumber, match.firstImported, SourceLinkCounts(1, 0, 0))
             sources.state.update {
                 it.copy(link = pending, browsing = it.browsing?.copy(opened = opened.copy(matchLookup = MatchLookup.Known(), link = choice)))
             }
+            onNodeWithText("Collection 1 · first imported 1970-01-01 UTC").assertExists()
             onNodeWithText("Link it").performClick()
             assertEquals(listOf("read /1", "add false", "link match imported", "confirm link"), sources.calls)
         }
@@ -434,7 +575,7 @@ class SourcesScreenTest {
         for (action in listOf("One", "Add to library")) {
             test(SourcesState(loaded = true, sources = listOf(ready), link = pending, browsing = Browsing(ready.id, opened = opened))) { sources ->
                 onNodeWithText(action).performClick()
-                onNodeWithText("Link it").performClick()
+                onNodeWithText("Link it").assertHeightIsAtLeast(48.dp).performClick()
                 assertEquals(listOf(if (action == "One") "read /1" else "add false", "confirm link"), sources.calls)
             }
         }
@@ -572,7 +713,7 @@ class SourcesScreenTest {
         onAllNodesWithText("Seed").assertCountEquals(2)
         onAllNodesWithText("Seed")[0].performClick()
         sources.state.update { state -> state.copy(browsing = state.browsing!!.copy(opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One"), RemoteChapterListing("/2", null, "2", "Group"))))) }
-        onNodeWithText("Chapter 2 · Group").performClick()
+        onNode(hasText("Chapter 2") and hasText("Group") and hasClickAction()).performClick()
         onNodeWithText("Add to library").performClick()
         sources.state.update { state -> state.copy(browsing = state.browsing!!.copy(opened = state.browsing!!.opened!!.copy(asksSameTitle = true))) }
         onNodeWithText("Add anyway").performClick()
@@ -1196,7 +1337,7 @@ class SourcesScreenTest {
     fun titleWithoutANameIsShownByItsKey() = test(
         SourcesState(loaded = true, sources = listOf(ready), browsing = Browsing(ready.id, opened = OpenedTitle(ListedTitle("/unnamed", " "), emptyList(), asksSameTitle = true))),
     ) {
-        onNodeWithText("/unnamed").assertExists()
+        onNode(isHeading() and hasText("/unnamed")).assertExists()
         onNodeWithText("Add another “/unnamed”?").assertIsDisplayed()
     }
 

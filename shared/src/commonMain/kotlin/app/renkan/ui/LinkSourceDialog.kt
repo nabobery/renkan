@@ -1,8 +1,11 @@
 package app.renkan.ui
 
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
@@ -11,7 +14,9 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceLinkCounts
@@ -20,9 +25,6 @@ import app.renkan.source.ConfiguredSource
 import app.renkan.source.SourceLinkChoice
 import app.renkan.source.SourceLinkMatch
 import app.renkan.source.SourceStanding
-import androidx.compose.foundation.clickable
-import androidx.compose.foundation.layout.heightIn
-import androidx.compose.foundation.layout.padding
 
 /**
  * The numbers a link would make, as [choice] says: the chapters that match, the ones the source adds
@@ -44,10 +46,14 @@ internal fun chapters(counts: SourceLinkCounts): String {
 internal fun LinkSourceDialog(choice: SourceLinkChoice, sourceName: String, onConfirm: () -> Unit, onCancel: () -> Unit) {
     AlertDialog(
         onDismissRequest = onCancel,
-        title = { Text("Link “${choice.title}” to $sourceName", maxLines = 2, overflow = TextOverflow.Ellipsis) },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text(chapters(choice.counts), style = MaterialTheme.typography.titleMedium)
+                Text("Link “${choice.title}” to $sourceName", Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall)
+                Text(
+                    "Collection ${choice.collectionNumber} · first imported ${readAgoInstant(choice.firstImported)}",
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                Text(chapters(choice.counts), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
                 Text(
                     "Every later link of this collection's source will use the same one. A link can't be undone.",
                     style = MaterialTheme.typography.bodyMedium,
@@ -56,11 +62,10 @@ internal fun LinkSourceDialog(choice: SourceLinkChoice, sourceName: String, onCo
                     "Later imports of a backup will leave this title alone, also its chapters that have no file or source.",
                     style = MaterialTheme.typography.bodyMedium,
                 )
-                Text("Collection ${choice.collectionNumber}", style = MaterialTheme.typography.bodyMedium)
             }
         },
-        confirmButton = { TextButton(onClick = onConfirm) { Text("Link it") } },
-        dismissButton = { TextButton(onClick = onCancel) { Text("Cancel") } },
+        confirmButton = { TextButton(onClick = onConfirm, modifier = Modifier.heightIn(min = 48.dp)) { Text("Link it") } },
+        dismissButton = { TextButton(onClick = onCancel, modifier = Modifier.heightIn(min = 48.dp)) { Text("Cancel") } },
     )
 }
 
@@ -82,16 +87,16 @@ internal fun SourceMatchDialog(
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text(
                     if (matches.size == 1) {
-                        "Your backup has a title this source may be the same one. Link it, or keep the two apart."
+                        "This title may match one in your backup. Choose it to review the link, or keep them apart."
                     } else {
-                        "Your backup has ${matches.size} titles this source may be one of. Choose one, or keep all of them apart."
+                        "Your backups have ${matches.size} possible matches. Choose one to review the link, or keep them all apart."
                     },
                     style = MaterialTheme.typography.bodyMedium,
                 )
                 for (match in matches) {
-                    TextButton(onClick = { onChoose(match) }, modifier = Modifier.fillMaxWidth()) {
+                    TextButton(onClick = { onChoose(match) }, modifier = Modifier.fillMaxWidth().heightIn(min = 48.dp)) {
                         Column {
-                            Text(match.title, maxLines = 2, overflow = TextOverflow.Ellipsis)
+                            Text(match.title, style = MaterialTheme.typography.titleMedium)
                             Text(
                                 "Collection ${match.collectionNumber} · first imported ${readAgoInstant(match.firstImported)}",
                                 style = MaterialTheme.typography.bodySmall,
@@ -101,8 +106,8 @@ internal fun SourceMatchDialog(
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onKeepApart) { Text("Keep them apart") } },
-        dismissButton = { TextButton(onClick = onClose) { Text("Close") } },
+        confirmButton = { TextButton(onClick = onKeepApart, modifier = Modifier.heightIn(min = 48.dp)) { Text("Keep them apart") } },
+        dismissButton = { TextButton(onClick = onClose, modifier = Modifier.heightIn(min = 48.dp)) { Text("Close") } },
     )
 }
 
@@ -147,7 +152,7 @@ internal fun LinkSourceChooser(
                         source.name,
                         Modifier
                             .fillMaxWidth()
-                            .clickable(onClickLabel = "Find the title in ${source.name}") { onChoose(source.id) }
+                            .clickable(role = Role.Button, onClickLabel = "Find the title in ${source.name}") { onChoose(source.id) }
                             .heightIn(min = 48.dp)
                             .padding(vertical = 12.dp),
                         style = MaterialTheme.typography.bodyLarge,
@@ -156,6 +161,6 @@ internal fun LinkSourceChooser(
             }
         },
         confirmButton = {},
-        dismissButton = { TextButton(onClick = onCancel) { Text("Cancel") } },
+        dismissButton = { TextButton(onClick = onCancel, modifier = Modifier.heightIn(min = 48.dp)) { Text("Cancel") } },
     )
 }
