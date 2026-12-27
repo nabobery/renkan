@@ -446,8 +446,10 @@ class MergeRunTest {
             val w = opened { secret(); series(7, "S") { text(3, "Shown"); varint(17, 1) }; series(7, "K") { text(3, "Kept"); varint(17, 1) } }
             w.compareInto()
             w.merge.change(MergeEdit.Consent(MergeConsent.HideShownTitles, true))
+            // A press on a frame that was replaced meanwhile does nothing, so the next consent waits for the frame it answers.
+            w.merging { it.stage == MergeStage.Compared && it.isSettled() && it.choices.hidesShownTitles }
             w.merge.change(MergeEdit.Consent(MergeConsent.ChangeHidden, true))
-            val agreed = w.compared()
+            val agreed = w.merging { it.stage == MergeStage.Compared && it.isSettled() && it.choices.changesHidden }
             assertTrue(agreed.choices.hidesShownTitles && agreed.choices.changesHidden)
             assertEquals(HiddenCounts(newCategories = 0, titles = 1, filedInHidden = 1, newlyHidden = 1), agreed.preview!!.hidden)
             val kept = w.frame.value
