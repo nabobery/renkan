@@ -3,7 +3,11 @@ package app.renkan.ui
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
+import androidx.compose.runtime.saveable.SaveableStateRegistry
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalDensity
@@ -26,6 +30,7 @@ import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import app.renkan.backup.BackupWindows
 import app.renkan.library.LibraryCategory
 import app.renkan.library.LibraryPublications
 import app.renkan.library.LibraryState
@@ -34,6 +39,11 @@ import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.EditionId
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertFalse
+import kotlin.time.Instant
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.cancel
 
 @OptIn(ExperimentalTestApi::class)
 class EditionScreenTest {
@@ -56,6 +66,93 @@ class EditionScreenTest {
         onNodeWithText("Back to editions").performClick()
         onNodeWithText("Ch. 42").assertDoesNotExist()
         assertEquals(listOf("open c2", "close"), library.calls)
+    }
+
+    @Test
+    fun recreationWhileReadingReturnsToTheSamePublicEditionAndFilter() = recreate(Recreation.Same)
+
+    @Test
+    fun recreationSavesNeitherHiddenSelectionNorReveal() = recreate(Recreation.Private)
+
+    @Test
+    fun recreationRejectsNewlyHiddenRemovedMissingAndStaleEditions() {
+        for (change in listOf(Recreation.Hidden, Recreation.Removed, Recreation.Missing, Recreation.Stale)) recreate(change)
+    }
+
+    @Test
+    fun recreationRequiresTheSameLibraryWindowAndLifetime() {
+        for (change in listOf(Recreation.Library, Recreation.Window, Recreation.Lifetime)) recreate(change)
+    }
+
+    private enum class Recreation { Same, Private, Hidden, Removed, Missing, Stale, Library, Window, Lifetime }
+
+    private fun recreate(change: Recreation) {
+        val hidden = change == Recreation.Private
+        val chosen = second.copy(
+            id = EditionId("selected-edition"),
+            favorite = true,
+            categories = if (hidden) setOf(category.id) else emptySet(),
+        )
+        val before = rows.copy(categories = listOf(category), editions = listOf(first.copy(favorite = true), chosen))
+        val actions = fixtures.FakeLibrary(before)
+        fun library() = object : LocalLibrary by actions {
+            override val state = LibraryPublications(before)
+        }
+        var owner = library()
+        val scope = CoroutineScope(Dispatchers.Unconfined)
+        val windows = BackupWindows(BackupScreenTest.FakeBackups())
+        var window = windows.open(scope) {}
+        var kept by mutableStateOf<SaveableStateRegistry?>(SaveableStateRegistry(null) { true })
+        try {
+            runComposeUiTest {
+                setContent {
+                    kept?.let { registry ->
+                        CompositionLocalProvider(LocalSaveableStateRegistry provides registry) {
+                            Box(Modifier.size(400.dp, 720.dp)) { RenkanApp(library = owner, backups = window) }
+                        }
+                    }
+                }
+                onNodeWithText("Show hidden categories").performClick()
+                onNodeWithText(if (hidden) "Private" else "Favorites").performClick()
+                onAllNodesWithText("Standard")[if (hidden) 0 else 1].performClick()
+                onNodeWithText("Ch. 42").performClick()
+                onNodeWithContentDescription("Back to library").assertExists()
+                val saved = runOnIdle { kept!!.performSave() }
+                if (hidden) {
+                    assertFalse(chosen.id.value in saved.toString())
+                    assertFalse(category.id.value in saved.toString())
+                }
+                runOnIdle { kept = null }
+                waitForIdle()
+                when (change) {
+                    Recreation.Library -> owner = library()
+                    Recreation.Window -> window = windows.open(scope) {}
+                    Recreation.Lifetime -> owner.state.startRestoreLifetime { it }
+                    Recreation.Hidden -> owner.state.update { it.copy(editions = listOf(first, chosen.copy(categories = setOf(category.id)))) }
+                    Recreation.Removed -> owner.state.update { it.copy(editions = listOf(first, chosen.copy(removedAt = Instant.fromEpochMilliseconds(1)))) }
+                    Recreation.Missing -> owner.state.update { it.copy(editions = listOf(first)) }
+                    Recreation.Stale -> owner.state.update { it.copy(categoriesCurrent = false, updatingPrivacy = true) }
+                    Recreation.Same, Recreation.Private -> Unit
+                }
+                runOnIdle { kept = SaveableStateRegistry(saved) { true } }
+                onNodeWithContentDescription("Back to library").assertExists()
+                if (change == Recreation.Stale) owner.state.update { before }
+                onNodeWithContentDescription("Back to library").performClick()
+                onNodeWithText("Ch. 41").assertDoesNotExist()
+                if (change == Recreation.Same) {
+                    onNodeWithText("Ch. 42").assertIsDisplayed()
+                    onNodeWithText("Back to editions").performClick()
+                    onNodeWithText("Favorites").assertIsSelected()
+                } else {
+                    onNodeWithText("Back to editions").assertDoesNotExist()
+                    onNodeWithText("Ch. 42").assertDoesNotExist()
+                }
+                onNodeWithText("All").assertExists()
+                onNodeWithText("Private").assertDoesNotExist()
+            }
+        } finally {
+            scope.cancel()
+        }
     }
 
     @Test

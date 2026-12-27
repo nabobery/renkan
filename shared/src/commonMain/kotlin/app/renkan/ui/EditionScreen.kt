@@ -35,11 +35,14 @@ class EditionSelection internal constructor(
     private val revealed: Boolean,
     private val hidden: Boolean,
 ) {
+    internal fun publicId(rows: LibraryState, visibility: RestoreVisibility): EditionId? =
+        if (hidden) null else resolve(rows, visibility)?.id
+
     internal fun resolve(
         rows: LibraryState,
-        visibility: RestoreVisibility?,
-        current: LibraryFilter = visibility?.filter?.value ?: filter,
-        showHidden: Boolean = visibility?.reveal?.value ?: revealed,
+        visibility: RestoreVisibility,
+        current: LibraryFilter = visibility.filter.value,
+        showHidden: Boolean = visibility.reveal.value,
     ): LibraryEdition? {
         if (rows.staleListing) return null
         val edition = rows.editions.firstOrNull { it.id == id && it.removedAt == null } ?: return null

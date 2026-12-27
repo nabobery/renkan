@@ -51,15 +51,12 @@ import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.Saver
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -172,8 +169,8 @@ fun LibraryScreen(
     onSelection: ((EditionSelection?) -> Unit)? = null,
 ) {
     val display = LocalRestoreDisplay.current
-    val visibility = display?.visibility
-    val listed = display?.rows ?: key(library) { library?.state?.collectAsState()?.value ?: LibraryState(loaded = true) }
+    val visibility = display?.visibility ?: remember(library) { RestoreVisibility() }
+    val listed = display?.publication?.rows ?: key(library) { library?.state?.collectAsState()?.value ?: LibraryState(loaded = true) }
     val stale = !listed.categoriesCurrent && listed.listingVersion > 0
     val failedListing = stale && !listed.updatingPrivacy
     val state = if (!failedListing) listed else listed.copy(
@@ -183,9 +180,8 @@ fun LibraryScreen(
         history = emptyList(),
     )
     var dialog by remember(library) { mutableStateOf<LibraryDialog?>(null) }
-    var filter by visibility?.filter ?: rememberSaveable(stateSaver = LibraryFilterSaver) { mutableStateOf<LibraryFilter>(LibraryFilter.All) }
-    val reveal: MutableState<Boolean> = visibility?.reveal ?: rememberSaveable { mutableStateOf(false) }
-    var showHidden by reveal
+    var filter by visibility.filter
+    var showHidden by visibility.reveal
     val shownFilter = state.shownFilter(filter, showHidden)
     if (state.categoriesCurrent && shownFilter != filter) SideEffect { filter = shownFilter }
     var local by remember(library, visibility, historyOnly) { mutableStateOf<EditionSelection?>(null) }
@@ -288,7 +284,7 @@ fun LibraryScreen(
             !historyOnly && !suspended && state.editions.isEmpty() && state.history.isEmpty() -> EmptyLibrary(contentModifier) {
                 AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, rescan = state.hasLocalFiles)
                 OutsideButton(state, library) { dialog = LibraryDialog.Outside }
-                if (visibility != null && state.categories.any { it.hidden }) {
+                if (display?.publication?.restoreLifetime != null && state.categories.any { it.hidden }) {
                     HiddenChip(showHidden) { showHidden = it }
                 }
             }
@@ -334,25 +330,6 @@ fun LibraryScreen(
     }
     state.question?.let { QuestionDialog(it) }
 }
-
-/** Keeps a [LibraryFilter] as a string, which every platform can save. */
-private val LibraryFilterSaver = Saver<LibraryFilter, String>(
-    save = { filter ->
-        when (filter) {
-            LibraryFilter.All -> "all"
-            LibraryFilter.Favorites -> "favorites"
-            is LibraryFilter.Category -> if (filter.chosenHidden) "hidden:${filter.id.value}" else "category:${filter.id.value}"
-        }
-    },
-    restore = { saved ->
-        when {
-            saved == "favorites" -> LibraryFilter.Favorites
-            saved.startsWith("hidden:") -> LibraryFilter.Category(CategoryId(saved.removePrefix("hidden:")), chosenHidden = true)
-            saved.startsWith("category:") -> LibraryFilter.Category(CategoryId(saved.removePrefix("category:")))
-            else -> LibraryFilter.All
-        }
-    },
-)
 
 /** An open category becoming hidden needs a new choice, even when hidden chips are already shown. */
 private fun LibraryState.shownFilter(filter: LibraryFilter, showHidden: Boolean): LibraryFilter {
