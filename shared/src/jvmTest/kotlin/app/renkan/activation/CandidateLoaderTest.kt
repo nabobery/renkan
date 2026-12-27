@@ -10,6 +10,7 @@ import app.renkan.catalog.CatalogResponse
 import app.renkan.catalog.CatalogTransport
 import app.renkan.catalog.ContentWarning
 import app.renkan.catalog.OriginUse
+import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.RepositoryFetcher
 import app.renkan.catalog.UnsupportedReason
 import app.renkan.library.storage.LibraryDatabase
@@ -67,8 +68,15 @@ class CandidateLoaderTest {
 
     private val serving = Transport { CatalogResponse.Body(bytes) }
 
-    private fun LibraryWriter.publish(id: RepositoryId, apkUrl: String = "https://one.example/one.apk", library: String = "1.6") {
-        val store = CatalogFixtures.store(listOf(extension(name, listOf(source(11)), library = library, apkUrl = apkUrl, versionCode = 20)), signingKey = key.hex)
+    private fun LibraryWriter.publish(
+        id: RepositoryId,
+        apkUrl: String = "https://one.example/one.apk",
+        library: String = "1.6",
+        jarUrl: String? = null,
+        signer: Sha256 = key,
+    ) {
+        val listing = extension(name, listOf(source(11)), library = library, apkUrl = apkUrl, jarUrl = jarUrl, versionCode = 20)
+        val store = CatalogFixtures.store(listOf(listing), signingKey = signer.hex)
         catalog.activateCatalog(catalog.beginRefresh(id), assertIs<CatalogDecoding.Decoded>(CatalogDecoder.decode(store)).catalog, Instant.fromEpochSeconds(1))
     }
 
@@ -80,6 +88,79 @@ class CandidateLoaderTest {
 
     private fun loader(db: LibraryDatabase, transport: Transport, deadline: Duration = 60.seconds, inspector: PackageInspector = PackageInspector(::inspected)) =
         CandidateLoader({ db }, RepositoryFetcher(transport), files, inspector, deadline)
+
+    @Test
+    fun desktopUsesOnlyTheListedJarAndAsksBeforeFollowingItsRedirect() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val id = db.repository()
+            val transport = Transport { if ("assets" in it) CatalogResponse.Body(bytes) else CatalogResponse.Redirect("https://assets.example/file") }
+            val desktop = PackageFiles.desktop(directory)
+            val loader = CandidateLoader({ db }, RepositoryFetcher(transport), desktop, PackageInspector {
+                inspected(it).copy(format = PackageFormat.Jar, versionName = "1.6.1")
+            })
+            val jar = "https://one.example/one.jar"
+            assertEquals(CandidateLoad.NotOffered, loader.load(id, name))
+            db.write { it.publish(id, jarUrl = jar, library = "1.7") }
+            assertIs<CandidateLoad.Unsupported>(loader.load(id, name))
+            assertEquals(emptyList(), transport.requests)
+            db.write { it.publish(id, jarUrl = jar) }
+            assertEquals(CandidateLoad.NeedsApproval("Example", OriginUse.Redirect, "https://assets.example", 3), loader.load(id, name))
+            assertEquals(listOf(jar), transport.requests)
+            db.write { it.catalog.approveOrigin(id, "https://assets.example") }
+            val checked = assertIs<CandidateLoad.Checked>(loader.load(id, name))
+            assertEquals(PackageFormat.Jar, assertIs<CandidateVerdict.NeedsApproval>(checked.verdict).request.format)
+            assertEquals(listOf(jar, jar, "https://assets.example/file"), transport.requests)
+            val wrong = CandidateLoader({ db }, RepositoryFetcher(transport), desktop, PackageInspector(::inspected))
+            assertEquals(CandidateLoad.NotAnExtension, wrong.load(id, name))
+            val changing = Transport {
+                db.write { it.publish(id, jarUrl = jar) }
+                CatalogResponse.Body(bytes)
+            }
+            val stale = CandidateLoader({ db }, RepositoryFetcher(changing), desktop, PackageInspector {
+                inspected(it).copy(format = PackageFormat.Jar, versionName = "1.6.1")
+            })
+            assertEquals(CandidateLoad.NotOffered, stale.load(id, name))
+        }
+    }
+
+    @Test
+    fun verifiedJarMustMatchTheListingAndItsApprovalSurvivesAReopen() = libraryTest { path ->
+        val signing = SignedJarFixtures.key(directory)
+        val signer = SignedJarFixtures.digest(signing.certificate.encoded)
+        val jar = "https://one.example/one.jar"
+        val desktop = PackageFiles.desktop(directory)
+        val db = LibraryDatabase.open(path, PackageFormat.Jar)
+        val request = try {
+            val id = db.repository()
+            db.write { it.publish(id, apkUrl = "", jarUrl = jar, signer = signer) }
+            suspend fun check(document: String): CandidateLoad.Checked {
+                val signed = SignedJarFixtures.signed(signing, SignedJarFixtures.payload(document))
+                val transport = Transport { CatalogResponse.Body(SignedJarFixtures.zip(signed)) }
+                val loader = CandidateLoader({ db }, RepositoryFetcher(transport), desktop, JarPackageInspector)
+                return assertIs<CandidateLoad.Checked>(loader.load(id, name))
+            }
+            val xml = SignedJarFixtures.xml
+            for (lie in listOf(xml.replace(name, "app.example.two"), xml.replace("1.6.1", "1.6.2"), xml.replace("20", "21"))) {
+                assertIs<CandidateVerdict.Rejected>(check(lie).verdict)
+            }
+            val checked = check(xml)
+            val approval = assertIs<CandidateVerdict.NeedsApproval>(checked.verdict).request
+            assertEquals(PackageFormat.Jar, approval.format)
+            db.write { it.activation.startProbe(approval, checked.snapshot) }
+            db.write { it.activation.activate(approval) }
+            approval
+        } finally {
+            db.close()
+        }
+        val reopened = LibraryDatabase.open(path, PackageFormat.Jar)
+        try {
+            assertEquals(request, reopened.read { it.activation.record(name).active })
+            assertNotNull(JarPackageInspector.snapshot(desktop, request))
+        } finally {
+            reopened.close()
+        }
+        Unit
+    }
 
     @Test
     fun aListedPackageIsStoredAndChecked() = libraryTest { path ->

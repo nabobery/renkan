@@ -1,0 +1,157 @@
+package app.renkan.activation
+
+import java.io.ByteArrayOutputStream
+import java.io.DataOutputStream
+import java.nio.file.Files
+import java.nio.file.Path
+import java.security.KeyStore
+import java.security.KeyStore.PrivateKeyEntry
+import java.security.MessageDigest
+import java.security.Signature
+import java.security.cert.X509Certificate
+import java.util.Base64
+import java.util.UUID
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+
+internal object SignedJarFixtures {
+    const val XML = "AndroidManifest.xml"
+    const val ENTRY = "keiyoushi/source/Generated.class"
+    const val MANIFEST = "META-INF/MANIFEST.MF"
+    const val SF = "META-INF/CERT.SF"
+    val xml = """
+        <manifest xmlns:android="http://schemas.android.com/apk/res/android"
+            package="app.example.one" android:versionCode="20" android:versionName="1.6.1">
+            <uses-feature android:name="tachiyomi.extension"/>
+            <application>
+                <meta-data android:name="tachiyomix.name" android:value="One"/>
+                <meta-data android:name="tachiyomix.extensionLib" android:value="1.6"/>
+                <meta-data android:name="tachiyomi.extension.class" android:value="keiyoushi.source.Generated"/>
+                <meta-data android:name="tachiyomix.contentWarning" android:value="0"/>
+                <meta-data android:name="tachiyomi.extension.nsfw" android:value="0"/>
+            </application>
+        </manifest>
+    """.trimIndent()
+
+    fun payload(document: String = xml) = linkedMapOf(
+        XML to document.encodeToByteArray(),
+        ENTRY to emptyClass(),
+        "META-INF/LICENSE" to "License".encodeToByteArray(),
+        "resources.arsc" to byteArrayOf(1, 2),
+    )
+
+    private fun emptyClass(): ByteArray {
+        val bytes = ByteArrayOutputStream()
+        DataOutputStream(bytes).use {
+            it.writeInt(0xcafebabe.toInt())
+            it.writeInt(52)
+            it.writeShort(5)
+            for ((index, name) in listOf(ENTRY.removeSuffix(".class"), "java/lang/Object").withIndex()) {
+                it.writeByte(1)
+                it.writeUTF(name)
+                it.writeByte(7)
+                it.writeShort(1 + 2 * index)
+            }
+            it.writeShort(0x21)
+            it.writeShort(2)
+            it.writeShort(4)
+            repeat(4) { _ -> it.writeShort(0) }
+        }
+        return bytes.toByteArray()
+    }
+
+    fun key(directory: Path): PrivateKeyEntry {
+        val store = directory.resolve("fixture.p12")
+        val password = UUID.randomUUID().toString()
+        val bin = Path.of(System.getProperty("java.home"), "bin")
+        val tool = bin.resolve(if (Files.exists(bin.resolve("keytool.exe"))) "keytool.exe" else "keytool")
+        try {
+            val child = ProcessBuilder(
+                tool.toString(), "-genkeypair", "-storetype", "PKCS12", "-keystore", store.toString(),
+                "-alias", "fixture", "-keyalg", "RSA", "-keysize", "2048", "-sigalg", "SHA256withRSA",
+                "-dname", "CN=Fixture", "-validity", "2", "-storepass:env", "ONE_USE_PASS",
+            ).apply { environment()["ONE_USE_PASS"] = password }.redirectErrorStream(true).start()
+            val output = child.inputStream.bufferedReader().use { it.readText() }
+            check(child.waitFor() == 0) { output }
+            val keys = KeyStore.getInstance("PKCS12")
+            Files.newInputStream(store).use { keys.load(it, password.toCharArray()) }
+            return keys.getEntry("fixture", KeyStore.PasswordProtection(password.toCharArray())) as PrivateKeyEntry
+        } finally {
+            Files.deleteIfExists(store)
+        }
+    }
+
+    fun digest(bytes: ByteArray) = Sha256(hash(bytes).toHexString())
+    private fun hash(bytes: ByteArray) = MessageDigest.getInstance("SHA-256").digest(bytes)
+    private fun encoded(bytes: ByteArray) = Base64.getEncoder().encodeToString(hash(bytes))
+
+    fun signed(
+        key: PrivateKeyEntry,
+        payload: Map<String, ByteArray> = payload(),
+        attributes: String = "",
+        second: PrivateKeyEntry? = null,
+        sectionExtra: String = "",
+    ): MutableMap<String, ByteArray> {
+        fun section(name: String, bytes: ByteArray, extra: String = "") =
+            "Name: $name\r\nSHA-256-Digest: ${encoded(bytes)}\r\n$extra\r\n"
+        val sections = payload.mapValues { (name, bytes) -> section(name, bytes, sectionExtra) }
+        val manifest = ("Manifest-Version: 1.0\r\n$attributes\r\n" + sections.values.joinToString("")).encodeToByteArray()
+        val sf = buildString {
+            append("Signature-Version: 1.0\r\nCreated-By: 1.0 (Android)\r\n")
+            append("SHA-256-Digest-Manifest: ${encoded(manifest)}\r\n\r\n")
+            for ((name, value) in sections) append(section(name, value.encodeToByteArray()))
+        }.encodeToByteArray()
+        return payload.toMutableMap().apply {
+            put(SF, sf)
+            put("META-INF/CERT.RSA", block(key, sf))
+            if (second != null) {
+                put("META-INF/OTHER.SF", sf)
+                put("META-INF/OTHER.RSA", block(second, sf))
+            }
+            put(MANIFEST, manifest)
+        }
+    }
+
+    fun zip(entries: Map<String, ByteArray>): ByteArray {
+        val bytes = ByteArrayOutputStream()
+        ZipOutputStream(bytes).use { zip ->
+            for ((name, value) in entries) {
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(value)
+                zip.closeEntry()
+            }
+        }
+        return bytes.toByteArray()
+    }
+
+    private fun der(tag: Int, vararg fields: ByteArray): ByteArray {
+        val size = fields.sumOf { it.size }
+        require(size <= 65535)
+        return ByteArrayOutputStream().apply {
+            write(tag)
+            if (size >= 256) {
+                write(0x82)
+                write(size shr 8)
+            } else if (size >= 128) {
+                write(0x81)
+            }
+            write(size)
+            fields.forEach { write(it) }
+        }.toByteArray()
+    }
+
+    private fun block(key: PrivateKeyEntry, sf: ByteArray): ByteArray {
+        val cert = key.certificate as X509Certificate
+        val signature = Signature.getInstance("SHA256withRSA").apply {
+            initSign(key.privateKey)
+            update(sf)
+        }
+        val version = "020101".hexToByteArray()
+        val sha = "300d06096086480165030402010500".hexToByteArray()
+        val rsa = "300d06092a864886f70d0101010500".hexToByteArray()
+        val issuer = der(0x30, cert.issuerX500Principal.encoded, der(2, cert.serialNumber.toByteArray()))
+        val signer = der(0x30, version, issuer, sha, rsa, der(4, signature.sign()))
+        val data = der(0x30, version, der(0x31, sha), "300b06092a864886f70d010701".hexToByteArray(), der(0xa0, cert.encoded), der(0x31, signer))
+        return der(0x30, "06092a864886f70d010702".hexToByteArray(), der(0xa0, data))
+    }
+}

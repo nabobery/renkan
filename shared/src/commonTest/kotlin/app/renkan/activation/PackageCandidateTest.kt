@@ -6,6 +6,9 @@ import app.renkan.catalog.CatalogFixtures
 import app.renkan.catalog.CatalogFixtures.extension
 import app.renkan.catalog.CatalogFixtures.source
 import app.renkan.catalog.ContentWarning
+import app.renkan.catalog.PackageFormat
+import app.renkan.catalog.PackageHost
+import app.renkan.catalog.PackageSupport
 import app.renkan.catalog.SourceCatalog
 import app.renkan.catalog.UnsupportedReason
 import app.renkan.library.storage.RepositoryId
@@ -13,6 +16,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertIs
+import kotlin.test.assertNull
 
 class PackageCandidateTest {
 
@@ -64,6 +68,41 @@ class PackageCandidateTest {
 
     private fun PackageCandidate.assertEligible(approval: PackageApproval?, held: HeldVersions = HeldVersions()) =
         assertIs<CandidateVerdict.Eligible>(evaluate(approval, held))
+
+    @Test
+    fun eachHostConsidersOnlyItsOwnArtifact() {
+        val both = candidate().listed
+        val jar = both.copy(apkUrl = "")
+        val apk = both.copy(jarUrl = " ")
+        assertEquals(both.jarUrl, both.offer(PackageHost.Desktop)?.url)
+        assertEquals(both.apkUrl, both.offer(PackageHost.Android)?.url)
+        assertEquals(PackageSupport.Supported, jar.support(PackageHost.Desktop))
+        assertEquals(PackageSupport.Supported, apk.support(PackageHost.Android))
+        assertNull(jar.offer(PackageHost.Android))
+        assertNull(apk.offer(PackageHost.Desktop))
+        assertNull(both.offer(PackageHost.Other))
+        assertEquals(
+            PackageSupport.Unsupported(listOf(UnsupportedReason.ExtensionLibrary("1.7"))),
+            jar.copy(extensionLibrary = "1.7").support(PackageHost.Desktop),
+        )
+    }
+
+    @Test
+    fun desktopChecksTheSignedVersionNameAndRequiresItsOwnApproval() {
+        val android = candidate()
+        val jar = android.copy(
+            listed = android.listed.copy(apkUrl = ""),
+            inspected = android.inspected.copy(format = PackageFormat.Jar, versionName = android.listed.versionName),
+        )
+        val request = jar.question(approval).request
+        assertEquals(PackageFormat.Jar, request.format)
+        jar.question(olderApproval)
+        jar.assertEligible(request)
+        android.question(request)
+        jar.copy(listed = android.listed.copy(jarUrl = "")).problems(approval = request)
+        jar.copy(inspected = jar.inspected.copy(versionName = "1.6.2")).problems(approval = request)
+        jar.copy(inspected = jar.inspected.copy(versionName = null)).problems(approval = request)
+    }
 
     @Test
     fun firstUseAsksAndTheStoredAnswerIsEnough() {
