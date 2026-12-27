@@ -17,6 +17,8 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.heading
+import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.unit.dp
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.library.storage.SourceLinkCounts
@@ -49,13 +51,13 @@ internal fun LinkSourceDialog(choice: SourceLinkChoice, sourceName: String, onCo
         title = { Text("Link to source?") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("Link “${choice.title}” to $sourceName", style = MaterialTheme.typography.titleMedium)
+                Text("Link “${choice.title}” to $sourceName", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
                 Text(
                     "Collection ${choice.collectionNumber} · first imported ${choice.firstImported.localDate()}",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
-                Text(chapters(choice.counts), style = MaterialTheme.typography.titleMedium)
+                Text(chapters(choice.counts), style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.primary)
                 Text(
                     "Every later link of this collection's source will use the same one. A link can't be undone.",
                     style = MaterialTheme.typography.bodyMedium,
