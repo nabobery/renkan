@@ -16,7 +16,7 @@ class PinnedCatalogStorageTest {
 
     @Test
     fun everyExactSourceIdSurvivesStorageReopeningAndText() = libraryTest { path ->
-        val (compressed, expectedIds) = PinnedCatalog.supplied() ?: return@libraryTest
+        val (compressed, expectedIds, pin) = PinnedCatalog.supplied() ?: return@libraryTest
         val catalog = assertIs<CatalogDecoding.Decoded>(CompressedCatalog.decode(compressed)).catalog
 
         val (id, stored) = withLibrary(path) { db ->
@@ -28,8 +28,8 @@ class PinnedCatalogStorageTest {
         val (reopened, loaded) = withLibrary(path) { db -> measureTimedValue { db.read { it.catalog.catalog(id) } } }
 
         assertEquals(catalog, reopened)
-        assertEquals(1_732, reopened?.packages?.size)
-        assertEquals(2_849, reopened?.sources?.size)
+        assertEquals(pin.packages, reopened?.packages?.size)
+        assertEquals(pin.sources, reopened?.sources?.size)
         assertEquals(expectedIds, reopened?.sources?.map { it.id.toString() })
         assertEquals<List<SourceId?>?>(reopened?.sources?.map { it.id }, expectedIds.map(SourceId::parse))
         // SQLite's own decimal text, without this app's reading of the column.

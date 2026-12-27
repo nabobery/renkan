@@ -2,14 +2,29 @@ package app.renkan.catalog
 
 import java.io.File
 import java.security.MessageDigest
-import kotlin.test.assertEquals
 import kotlin.test.fail
 
-/** The published index [PinnedCatalogTest] describes, and its source IDs as decimal text in index order. */
-internal data class PinnedCatalog(val compressed: ByteArray, val sourceIds: List<String>) {
-    companion object {
-        private const val SHA256 = "3bdc03ab1ae9fa7129d060285ed2db328bb9efdb26c82843c404e8e778e0a64e"
+internal enum class CatalogPin(
+    val sha256: String,
+    val packages: Int,
+    val multiSourcePackages: Int,
+    val sources: Int,
+    val aboveSafeInteger: Int,
+    val changedByDouble: Int,
+) {
+    December13(
+        "3bdc03ab1ae9fa7129d060285ed2db328bb9efdb26c82843c404e8e778e0a64e",
+        packages = 1_732, multiSourcePackages = 125, sources = 2_849, aboveSafeInteger = 2_842, changedByDouble = 2_827,
+    ),
+    December27(
+        "12695056819376c8cf0530dc17171c0967ae5d3e01485f721a52ce5b1451a102",
+        packages = 1_834, multiSourcePackages = 131, sources = 2_949, aboveSafeInteger = 2_941, changedByDouble = 2_925,
+    ),
+}
 
+/** The published index [PinnedCatalogTest] describes, and its source IDs as decimal text in index order. */
+internal data class PinnedCatalog(val compressed: ByteArray, val sourceIds: List<String>, val pin: CatalogPin) {
+    companion object {
         /** The inputs the build was given, checked, or null when it was given none. */
         fun supplied(): PinnedCatalog? {
             val indexPath = System.getProperty("renkan.catalogIndex")
@@ -20,8 +35,9 @@ internal data class PinnedCatalog(val compressed: ByteArray, val sourceIds: List
             }
             if (indexPath == null || idsPath == null) fail("Supply both renkan.catalogIndex and renkan.catalogSourceIds")
             val compressed = File(indexPath).readBytes()
-            assertEquals(SHA256, MessageDigest.getInstance("SHA-256").digest(compressed).joinToString("") { "%02x".format(it) })
-            return PinnedCatalog(compressed, decimalStrings(File(idsPath).readText()))
+            val digest = MessageDigest.getInstance("SHA-256").digest(compressed).toHexString()
+            val pin = CatalogPin.entries.singleOrNull { it.sha256 == digest } ?: fail("Unknown catalog SHA-256: $digest")
+            return PinnedCatalog(compressed, decimalStrings(File(idsPath).readText()), pin)
         }
 
         /** Reads a JSON array of strings holding only `-` and digits, as the extraction writes it. */
