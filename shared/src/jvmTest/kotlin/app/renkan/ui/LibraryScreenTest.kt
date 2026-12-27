@@ -449,9 +449,9 @@ class LibraryScreenTest {
             runOnIdle {
                 click()
                 click()
-                assertEquals(1, starts)
             }
             waitUntil(timeoutMillis = 5_000) { onAllNodesWithText("Added 1 chapter.").fetchSemanticsNodes().isNotEmpty() }
+            assertEquals(1, starts)
         }
         assertEquals(ids.first(), db.read { it.downloads.requests().single().chapterId })
     }
@@ -2513,5 +2513,106 @@ class LibraryScreenTest {
             onNodeWithText("Delete").assertIsDisplayed().performClick()
         }
         assertEquals(listOf("delete long"), library.calls)
+    }
+
+    @Test
+    fun listAndGridOpenTheSameEditionAndBackKeepsTheScrolledTitle() = runComposeUiTest {
+        val editions = List(60) {
+            standard.copy(id = EditionId("e$it"), seriesTitle = "Title $it", chapters = if (it == 59) standard.chapters else emptyList())
+        }
+        val library = FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true, editions = editions))
+        setContent { Box(Modifier.size(540.dp, 720.dp)) { RenkanApp(library = library) } }
+        for (grid in listOf(false, true)) {
+            val list = onNode(hasScrollToNodeAction())
+            if (grid) onNodeWithContentDescription("Show as grid").performClick()
+            list.performScrollToNode(hasText("Title 59"))
+            onNodeWithText("Title 59").performClick()
+            onNodeWithText("Ch. 41").assertIsDisplayed()
+            onNodeWithText("Back to editions").performClick()
+            onNodeWithText("Title 59").assertIsDisplayed()
+            list.performScrollToIndex(0)
+            onNodeWithContentDescription(if (grid) "Show as list" else "Show as grid").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun libraryGridAndListNeverRequestSourceCoversOfflineOrOnline() = runComposeUiTest {
+        val source = ConfiguredSource(SourceInstanceId("home"), "Home", "https://library.example", SourceStanding.Off, 3, "app.example")
+        val sources = SourcesScreenTest.FakeSources(SourcesState(loaded = true, sources = listOf(source)))
+        val edition = standard.copy(sourceName = source.name, sourceId = source.id)
+        val library = FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true, editions = listOf(edition)))
+        setContent { Box(Modifier.size(540.dp, 720.dp)) { RenkanApp(library = library, sources = sources) } }
+        for (standing in listOf(SourceStanding.Off, SourceStanding.Ready)) {
+            sources.state.value = SourcesState(loaded = true, sources = listOf(source.copy(standing = standing)))
+            library.state.value = library.state.value.copy(readsSources = standing == SourceStanding.Ready)
+            for (layout in listOf("grid", "list")) {
+                onNodeWithContentDescription("Show as $layout").performClick()
+                onNodeWithText("Standard").assertIsDisplayed()
+                assertEquals(emptyList(), sources.covers)
+                assertEquals(emptyList(), sources.calls)
+            }
+        }
+    }
+
+    @Test
+    fun emptyFiltersAndFailedListingsReplaceBothRowsAndGridTiles() = runComposeUiTest {
+        val rows = LibraryState(loaded = true, categoriesCurrent = true, listingVersion = 1, editions = listOf(
+            standard.copy(categories = setOf(reading.id)),
+        ), categories = listOf(reading))
+        val library = FakeLibrary(rows)
+        setContent { Box(Modifier.size(540.dp, 720.dp)) { RenkanApp(library = library) } }
+        for (grid in listOf(false, true)) {
+            library.state.value = rows
+            if (grid) onNodeWithContentDescription("Show as grid").performClick()
+            onNodeWithText("Favorites").performClick()
+            onNodeWithText("No favorites here yet.", substring = true).assertIsDisplayed()
+            onNodeWithText("Standard").assertDoesNotExist()
+            onNodeWithText("All").performClick()
+            onNodeWithText("Standard").assertIsDisplayed()
+            library.state.value = rows.copy(categoriesCurrent = false, writable = false, notice = "Listing failed")
+            onNodeWithText("Listing failed").assertIsDisplayed()
+            onNodeWithText("Add CBZ file").assertIsNotEnabled()
+            onNodeWithText("Standard").assertDoesNotExist()
+            onNodeWithText("4 chapters").assertDoesNotExist()
+            onNodeWithText(reading.name).assertDoesNotExist()
+            library.state.value = rows.copy(editions = emptyList())
+            onNodeWithText("Your library is empty").assertIsDisplayed()
+            onNodeWithText("Add folder").assertIsEnabled()
+        }
+    }
+
+    @Test
+    fun aKeyboardMenuCannotFollowAReplacementWithTheSameTitle() = runComposeUiTest {
+        val shown = standard.chapters.first().copy(translation = "East")
+        val library = libraryOf(standard.copy(chapters = listOf(shown)))
+        setContent { LibraryScreen(library) }
+        onNodeWithText("Standard").performClick()
+        onNodeWithContentDescription("More actions for Ch. 41 in Standard").requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNodeWithText("Bookmark").assertIsDisplayed()
+        val replacement = shown.copy(id = ChapterId("replacement"), translation = "West")
+        library.state.value = library.state.value.copy(editions = listOf(standard.copy(chapters = listOf(replacement))))
+        onNodeWithText("Bookmark").assertDoesNotExist()
+        onNode(hasText("Ch. 41") and hasText("West")).assertIsDisplayed()
+        assertTrue(library.calls.isEmpty())
+    }
+
+    @Test
+    fun sourceRowsDistinguishUnreadProgressAndUnavailablePagesFromTheDownload() = runComposeUiTest {
+        val chapter = standard.chapters.first().copy(listedBySource = true)
+        val title = standard.copy(
+            sourceName = "North",
+            chapters = listOf(
+                chapter.copy(translation = "East"),
+                chapter.copy(id = ChapterId("partial"), title = "Partial", started = true, download = ChapterDownload.Partial),
+                chapter.copy(id = ChapterId("complete"), title = "Complete", read = true, bookmarked = true, download = ChapterDownload.Complete),
+                chapter.copy(id = ChapterId("damaged"), title = "Damaged", failedPages = 1, download = ChapterDownload.Partial),
+            ),
+        )
+        setContent { LibraryScreen(libraryOf(title)) }
+        onNodeWithText("Standard").performClick()
+        onNode(hasText("Ch. 41") and hasText("Unread") and hasText("East") and hasText("Not downloaded")).assertIsDisplayed()
+        onNode(hasText("Partial") and hasText("3 pages · In progress · Partly downloaded")).assertIsDisplayed()
+        onNode(hasText("Complete") and hasText("3 pages · Read · Bookmarked · Downloaded")).assertIsDisplayed()
+        onNode(hasText("Damaged") and hasText("3 pages · 1 can't be shown · Partly downloaded")).assertIsDisplayed()
     }
 }

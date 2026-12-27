@@ -25,14 +25,19 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.LazyListState
-import androidx.compose.foundation.lazy.rememberLazyListState
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.GridItemSpan
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.items
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -49,18 +54,25 @@ import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.MutableState
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -166,6 +178,7 @@ fun LibraryScreen(
     downloads: Downloads? = null,
     onDownloads: () -> Unit = {},
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
+    grid: MutableState<Boolean> = rememberSaveable { mutableStateOf(false) },
     selection: EditionSelection? = null,
     onSelection: ((EditionSelection?) -> Unit)? = null,
 ) {
@@ -199,6 +212,7 @@ fun LibraryScreen(
     }
     if (detail != null) backHandler(true, leaveDetail)
     if (chapters != null) DownloadConfirmation(chapters)
+    val layout = EditionLayout(grid, rememberLazyGridState(), detail?.id)
     val showBackupNotice = backupNotice != null && onScheduledBackups != null
     Scaffold(
         modifier = modifier.onPreviewKeyEvent {
@@ -289,32 +303,34 @@ fun LibraryScreen(
                     HiddenChip(showHidden) { showHidden = it }
                 }
             }
-            else -> LibraryContent(
-                state = state,
-                library = library,
-                detail = detail,
-                selection = selected,
-                select = select,
-                filter = shownFilter,
-                onFilter = {
-                    if (it != shownFilter) select(null)
-                    filter = it
-                },
-                showHidden = showHidden,
-                onShowHidden = { reveal ->
-                    if (reveal != showHidden) select(null)
-                    showHidden = reveal
-                    if (!reveal && (filter as? LibraryFilter.Category)?.chosenHidden == true) filter = LibraryFilter.All
-                },
-                onDialog = { dialog = it },
-                onRefresh = onRefresh,
-                sources = sources,
-                onCheckBackup = onCheckBackup,
-                historyOnly = historyOnly,
-                onLinkToSource = onLinkToSource,
-                chapters = chapters,
-                modifier = contentModifier,
-            )
+            else -> CompositionLocalProvider(LocalEditionLayout provides layout) {
+                LibraryContent(
+                    state = state,
+                    library = library,
+                    detail = detail,
+                    selection = selected,
+                    select = select,
+                    filter = shownFilter,
+                    onFilter = {
+                        if (it != shownFilter) select(null)
+                        filter = it
+                    },
+                    showHidden = showHidden,
+                    onShowHidden = { reveal ->
+                        if (reveal != showHidden) select(null)
+                        showHidden = reveal
+                        if (!reveal && (filter as? LibraryFilter.Category)?.chosenHidden == true) filter = LibraryFilter.All
+                    },
+                    onDialog = { dialog = it },
+                    onRefresh = onRefresh,
+                    sources = sources,
+                    onCheckBackup = onCheckBackup,
+                    historyOnly = historyOnly,
+                    onLinkToSource = onLinkToSource,
+                    chapters = chapters,
+                    modifier = contentModifier,
+                )
+            }
         }
     }
     if (library != null) dialog?.let { open ->
@@ -527,7 +543,6 @@ private fun Panes(
     chapters: ChapterDownloads?,
     modifier: Modifier = Modifier,
 ) {
-    val list = rememberLazyListState()
     if (state.updatingPrivacy && selection != null) return
     val visit = remember(library, selection, state.listingVersion, filter, showHidden) { Agreement() }
     DisposableEffect(visit) { onDispose { visit.end() } }
@@ -539,7 +554,7 @@ private fun Panes(
             if (wide || detail == null) {
                 Editions(
                     state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onCheckBackup,
-                    list, visit, select, Modifier.weight(1f).fillMaxHeight(),
+                    visit, select, Modifier.weight(1f).fillMaxHeight(),
                 )
             }
             if (wide) VerticalDivider()
@@ -557,6 +572,10 @@ private fun Panes(
     }
 }
 
+private data class EditionLayout(val grid: MutableState<Boolean>, val scroll: LazyGridState, val selected: EditionId?)
+
+private val LocalEditionLayout = compositionLocalOf<EditionLayout> { error("Missing edition layout") }
+
 @Composable
 private fun Editions(
     state: LibraryState,
@@ -567,11 +586,14 @@ private fun Editions(
     onShowHidden: (Boolean) -> Unit,
     onDialog: (LibraryDialog) -> Unit,
     onCheckBackup: (() -> Unit)?,
-    list: LazyListState,
     visit: Agreement,
     select: (EditionSelection?) -> Unit,
     modifier: Modifier = Modifier,
 ) {
+    if (state.updatingPrivacy) {
+        Box(modifier)
+        return
+    }
     if (state.editions.isEmpty()) {
         EmptyLibrary(modifier) {
             AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, rescan = state.hasLocalFiles)
@@ -581,49 +603,65 @@ private fun Editions(
         return
     }
     val shown = state.editionsFor(filter).filter { it.removedAt == null }
-    LazyColumn(
-        state = list,
-        modifier = modifier,
-        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 16.dp),
-        horizontalAlignment = Alignment.CenterHorizontally,
-    ) {
-        item(key = "add") {
-            Box(Modifier.widthIn(max = ContentWidth).fillMaxWidth()) {
-                AddButtons(library, enabled = state.canStartAction, centered = false, onCheckBackup = null, rescan = state.hasLocalFiles)
-            }
+    val layout = LocalEditionLayout.current
+    val focus = remember { FocusRequester() }
+    val firstRow = remember { FocusRequester() }
+    var layoutButtonFocused by remember { mutableStateOf(false) }
+    BoxWithConstraints(modifier, contentAlignment = Alignment.TopCenter) {
+        val tileWidth = 156.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
+        val gap = 12.dp
+        val inset = 16.dp
+        val canGrid = maxWidth >= inset * 2 + tileWidth * 2 + gap
+        val grid = canGrid && layout.grid.value
+        val restoreFocus = remember(canGrid) { !canGrid && layoutButtonFocused }
+        if (restoreFocus) LaunchedEffect(focus, firstRow, layout.scroll) {
+            val firstKey = shown.firstOrNull()?.let { "edition:${it.id.value}" }
+            val firstVisible = layout.scroll.layoutInfo.visibleItemsInfo.any { it.key == firstKey }
+            if (!(firstVisible && firstRow.requestFocus())) focus.requestFocus()
         }
-        item(key = "outside") { OutsideButton(state, library) { onDialog(LibraryDialog.Outside) } }
-        item(key = "filters") {
-            Filters(state, filter, onFilter, showHidden, onShowHidden, Modifier.padding(top = 16.dp).widthIn(max = ContentWidth).fillMaxWidth())
-        }
-        if (shown.isEmpty()) {
-            item(key = "empty") {
-                Text(
-                    text = state.emptyMessage(filter),
-                    style = MaterialTheme.typography.bodyLarge,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(top = 16.dp).widthIn(max = ContentWidth).fillMaxWidth(),
-                )
-            }
-        }
-        for (edition in shown) {
-            item(key = "edition:${edition.id.value}", contentType = "edition") {
-                CardPart(first = true, last = true, Modifier.padding(top = 12.dp)) {
-                    Column(
-                        Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                            .clickable(role = Role.Button, onClickLabel = "Open edition", enabled = !state.staleListing) {
-                                val current = library.state.value
-                                if (visit.active && current.listingVersion == state.listingVersion &&
-                                    !current.staleListing && current.shownFilter(filter, showHidden) == filter &&
-                                    current.isHidden(edition) == state.isHidden(edition) && edition in current.editionsFor(filter)
-                                ) select(EditionSelection(edition.id, filter, showHidden, state.isHidden(edition)))
-                            }
-                            .padding(horizontal = 16.dp, vertical = 8.dp),
-                    ) {
-                        Text(edition.seriesTitle, style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
-                        edition.editionName?.let { Text(it, style = MaterialTheme.typography.bodyMedium) }
-                        Text(edition.chapterCount(), style = MaterialTheme.typography.bodySmall)
+        LazyVerticalGrid(
+            columns = if (grid) GridCells.Adaptive(tileWidth) else GridCells.Fixed(1),
+            state = layout.scroll,
+            contentPadding = PaddingValues(inset),
+            horizontalArrangement = Arrangement.spacedBy(gap),
+            modifier = Modifier.widthIn(max = if (grid) maxWidth else ContentWidth + inset * 2).fillMaxSize().focusRequester(focus),
+        ) {
+            item(key = "add", span = { GridItemSpan(maxLineSpan) }) {
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                    Box(Modifier.weight(1f)) {
+                        AddButtons(library, enabled = state.canStartAction, centered = false, onCheckBackup = null, rescan = state.hasLocalFiles)
                     }
+                    if (canGrid) LibraryLayoutButton(
+                        grid, focus, Modifier.onFocusChanged { layoutButtonFocused = it.isFocused },
+                    ) { layout.grid.value = !grid }
+                }
+            }
+            item(key = "outside", span = { GridItemSpan(maxLineSpan) }) {
+                Box(contentAlignment = Alignment.Center) { OutsideButton(state, library) { onDialog(LibraryDialog.Outside) } }
+            }
+            item(key = "filters", span = { GridItemSpan(maxLineSpan) }) {
+                Filters(state, filter, onFilter, showHidden, onShowHidden, Modifier.padding(top = 16.dp).fillMaxWidth())
+            }
+            if (shown.isEmpty()) {
+                item(key = "empty", span = { GridItemSpan(maxLineSpan) }) {
+                    Text(
+                        text = state.emptyMessage(filter),
+                        style = MaterialTheme.typography.bodyLarge,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(top = 16.dp).fillMaxWidth(),
+                    )
+                }
+            }
+            items(shown, key = { "edition:${it.id.value}" }, contentType = { "edition" }) { edition ->
+                LibraryItem(
+                    edition, grid, layout.selected == edition.id, enabled = !state.staleListing,
+                    modifier = if (edition.id == shown.first().id) Modifier.focusRequester(firstRow) else Modifier,
+                ) {
+                    val current = library.state.value
+                    if (visit.active && current.listingVersion == state.listingVersion &&
+                        !current.staleListing && current.shownFilter(filter, showHidden) == filter &&
+                        current.isHidden(edition) == state.isHidden(edition) && edition in current.editionsFor(filter)
+                    ) select(EditionSelection(edition.id, filter, showHidden, state.isHidden(edition)))
                 }
             }
         }
@@ -780,6 +818,7 @@ private fun LibraryEdition.tags(categories: List<LibraryCategory>): String? {
  * used, a way to give a chapter of a title from a backup a file when [link] is given, and a menu to mark it and
  * bookmark it.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun Chapter(
     chapter: LibraryChapter,
@@ -789,51 +828,78 @@ internal fun Chapter(
     canRelink: Boolean,
     library: LocalLibrary,
     link: ChapterLink? = null,
+    selection: ChapterDownloads? = null,
     onSelect: (() -> Unit)? = null,
 ) {
+    val checked = selection != null && chapter.id in selection.selected
+    val read = { library.openChapter(chapter.id) }
+    val interaction = when {
+        selection != null -> Modifier.toggleable(checked, role = Role.Checkbox) { selection.toggle(chapter.id) }
+        canOpen && onSelect != null -> Modifier.combinedClickable(
+            role = Role.Button, onClickLabel = "Read", onClick = read,
+            onLongClickLabel = "Select chapter", onLongClick = onSelect,
+        )
+        canOpen -> Modifier.clickable(role = Role.Button, onClickLabel = "Read", onClick = read)
+        else -> Modifier.semantics(mergeDescendants = true) {}
+    }
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 56.dp)
-            .padding(start = 8.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        Modifier.fillMaxWidth().padding(start = 8.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(
-            Modifier
-                .weight(1f)
-                .clip(MaterialTheme.shapes.small)
-                .then(
-                    if (canOpen && onSelect != null) {
-                        Modifier.combinedClickable(
-                            onClickLabel = "Read", onClick = { library.openChapter(chapter.id) },
-                            onLongClickLabel = "Select chapter", onLongClick = onSelect,
-                        )
-                    } else if (canOpen) {
-                        Modifier.clickable(onClickLabel = "Read") { library.openChapter(chapter.id) }
-                    } else {
-                        Modifier.semantics(mergeDescendants = true) {}
-                    },
-                )
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+        Row(
+            Modifier.weight(1f).clip(MaterialTheme.shapes.small).then(interaction)
+                .heightIn(min = 48.dp).padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(chapter.title, style = MaterialTheme.typography.bodyLarge)
-            val needsAttention = chapter.availability == ChapterAvailability.Unavailable || chapter.availability == ChapterAvailability.Changed
-            Text(
-                text = chapter.detail(LocalUtcOffset.current),
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (needsAttention) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (selection != null) Checkbox(checked, onCheckedChange = null, modifier = Modifier.padding(end = 12.dp))
+            Column {
+                val hasClaimDetails = chapter.availability == ChapterAvailability.Disconnected ||
+                    chapter.availability == ChapterAvailability.Unresolved && chapter.imported
+                val translation = chapter.translation?.takeIf { it.isNotBlank() && !hasClaimDetails }
+                val needsAttention = chapter.availability == ChapterAvailability.Unavailable || chapter.availability == ChapterAvailability.Changed
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+                    val title = if (selection != null && translation != null) "${chapter.title} · $translation" else chapter.title
+                    Text(title, style = MaterialTheme.typography.titleMedium)
+                    if (!chapter.read && !chapter.started) {
+                        Text("Unread", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+                    val style = MaterialTheme.typography.bodyMedium
+                    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
+                    if (selection == null && translation != null) Text(translation, style = style, color = secondary)
+                    Text(
+                        chapter.detail(LocalUtcOffset.current), style = style,
+                        color = if (needsAttention || chapter.failedPages > 0) MaterialTheme.colorScheme.error else secondary,
+                    )
+                    if (needsAttention) {
+                        if (chapter.read) Text("Read", style = style) else if (chapter.started) Text("In progress", style = style)
+                        if (chapter.bookmarked) Text("Bookmarked", style = style)
+                    }
+                    if (!hasClaimDetails && chapter.claim != null) {
+                        val claim = chapter.copy(number = null, translation = null, bookmarked = false).claimDetails(LocalUtcOffset.current)
+                        if (claim.isNotEmpty()) Text(claim.joinToString(" · "), style = style, color = secondary)
+                    }
+                    when {
+                        chapter.group == ChapterGroup.FromImportOnly -> Text("Only in the backup", style = style, color = secondary)
+                        chapter.unlisted || chapter.group == ChapterGroup.NoLongerListed -> Text("No longer listed", style = style, color = secondary)
+                        chapter.listedBySource && chapter.downloadDetail() == null -> Text("Not downloaded", style = style, color = secondary)
+                    }
+                }
+            }
         }
+        if (selection != null) return@Row
+        if (onSelect != null) ChapterDownloadIndicator(chapter, onSelect)
         if (chapter.availability == ChapterAvailability.Unavailable || chapter.availability == ChapterAvailability.Changed) {
             Spacer(Modifier.size(8.dp))
             OutlinedButton(
                 onClick = { library.relink(chapter.id) },
                 enabled = canRelink,
-                modifier = Modifier.semantics { contentDescription = "Relink ${chapter.title}" },
+                modifier = LibraryActionSize.semantics { contentDescription = "Relink ${chapter.title}" },
             ) { Text("Relink") }
         }
         Menu("More actions for ${chapter.title} in $editionLabel", chapter to link) { (chapter, link), close ->
-            if (link != null && chapter.revision == null) {
+            if (link != null && chapter.group == null && chapter.revision == null) {
                 DropdownMenuItem(
                     text = { Text("Link a file…") },
                     enabled = canRelink,
