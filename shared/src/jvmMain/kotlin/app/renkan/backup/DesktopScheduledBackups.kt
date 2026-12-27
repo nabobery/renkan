@@ -20,7 +20,6 @@ import java.time.ZoneId
 import java.time.format.DateTimeFormatter
 import java.time.format.FormatStyle
 import java.util.Properties
-import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.time.Clock
 import kotlin.uuid.Uuid
 import kotlinx.coroutines.CancellationException
@@ -35,6 +34,7 @@ import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.getAndUpdate
 import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
@@ -122,9 +122,6 @@ class DesktopScheduledBackups internal constructor(
      * records hold a copy saved after it, as another window may have made.
      */
     @Volatile private var reported: Reported? = null
-
-    /** Held while a copy asked for with [backUpNow] is made, so that pressing again starts no second one. */
-    private val backingUp = AtomicBoolean()
 
     /** One attempt per copy, so that a retry after an unknown commit finds its receipt. */
     private val attempts = HashMap<String, String>()
@@ -603,14 +600,13 @@ class DesktopScheduledBackups internal constructor(
 
     override fun backUpNow() = background {
         val current = active ?: return@background
-        if (!backingUp.compareAndSet(false, true)) return@background
+        // The shown state is the only guard, so a press is ignored exactly while it says a copy is being made.
+        if (mutableState.getAndUpdate { if (it.backingUp) it else it.copy(backingUp = true) }.backingUp) return@background
         try {
-            mutableState.update { it.copy(backingUp = true) }
             current.schedule.backUpNow(library.openDatabase()) { show(current.schedule, it) }
             refresh()
         } finally {
             mutableState.update { it.copy(backingUp = false) }
-            backingUp.set(false)
         }
     }
 

@@ -40,6 +40,7 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
 private const val DAY = 86_400_000L
@@ -764,6 +765,37 @@ class DesktopScheduledBackupsTest {
             assertEquals(1, DesktopDestination(folder).scan(RenkanFiles(testLimits), null).manual.size)
         } finally {
             space.release()
+            desktop.close()
+        }
+    }
+
+    @Test
+    fun aPressAsSoonAsBackingUpEndsMakesAnotherCopy() = libraryTest { path ->
+        val root = Path.of(path).parent
+        val folder = Files.createDirectory(root.resolve("copies"))
+        var now = 0L
+        val desktop = Desktop(path, root.resolve("data"), { now })
+        val accepted = CompletableDeferred<Boolean>()
+        // Unconfined, so the second press runs on the thread that ends the first copy, the moment that copy is shown as
+        // ended. Holding that thread until the press is taken up keeps the first copy from finishing anything after that.
+        val pressAgain = CoroutineScope(Dispatchers.Unconfined).launch {
+            desktop.backups.state.first { it.backingUp }
+            desktop.backups.state.first { !it.backingUp }
+            now = DAY / 2 + 1
+            desktop.backups.backUpNow()
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (!desktop.backups.state.value.backingUp && System.nanoTime() < deadline) Thread.onSpinWait()
+            accepted.complete(desktop.backups.state.value.backingUp)
+        }
+        try {
+            desktop.scheduleTo(folder)
+            now = DAY / 2
+            desktop.backups.backUpNow()
+            assertTrue(withTimeout(20_000) { accepted.await() }, "A press once backing up is shown as ended starts a copy.")
+            desktop.await { it.schedule?.lastSuccess?.epochMillis == DAY / 2 + 1 && !it.backingUp }
+            assertEquals(3, copies(folder), "The scheduled copy and both copies made now.")
+        } finally {
+            pressAgain.cancel()
             desktop.close()
         }
     }
