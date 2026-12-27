@@ -38,7 +38,7 @@ internal fun History(
     clock: Clock = Clock.System,
 ) {
     val offsetAt = LocalUtcOffset.current
-    val days = entries.groupBy { it.readAt.localDate(offsetAt(it.readAt)) }
+    val days = remember(entries, offsetAt) { entries.groupBy { it.readAt.localDate(offsetAt(it.readAt)) } }
     var now by remember(clock) { mutableStateOf(clock.now()) }
     if (days.isNotEmpty()) LaunchedEffect(clock, entries) {
         while (true) {
