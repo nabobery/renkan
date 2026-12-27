@@ -10,6 +10,7 @@ import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.InspectableValue
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.ProgressBarRangeInfo
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.semantics.getOrNull
 import androidx.compose.ui.test.ComposeUiTest
@@ -25,6 +26,7 @@ import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasContentDescription
+import androidx.compose.ui.test.hasProgressBarRangeInfo
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithText
@@ -231,27 +233,70 @@ class RestoreScreenTest {
         assertEquals(text, notice[SemanticsProperties.Text].single().text)
     }
 
-    @Test
-    fun theOuterNoticeAnnouncesEachFreshImportStep() = withWindow { f ->
+    private fun withPreviewNotices(
+        check: ComposeUiTest.(BackupState, MutableStateFlow<RestoreFrame>, MutableStateFlow<RestoreOutcome>) -> Unit,
+    ) = withWindow { f ->
         val w = f.window(proto { category("Only", 1) })
         w.choose()
         val shown = withTimeout(10_000) { w.shown() }.state
         val visit = w.visit()
-        val frames = MutableStateFlow(RestoreFrame(shown, RestoreStep.Checking))
+        val frames = MutableStateFlow(RestoreFrame(shown))
+        val outcomes = MutableStateFlow(RestoreOutcome())
         val window = object : RestoreWindow by w {
             override val frame = frames
+            override val outcome = outcomes
         }
         runComposeUiTest {
             setContent { BackupScreen(window, onBack = {}, library = f.library, visit = visit) }
-            assertOnlyNotice("Checking your selection…")
-            frames.value = RestoreFrame(shown, RestoreStep.Preparing)
-            assertOnlyNotice("Preparing the import…")
-            onNodeWithText("Cancel preparation").assertExists()
-            frames.value = RestoreFrame(shown, RestoreStep.Refused)
-            assertOnlyNotice("Import needs a fresh library. Check the library and try again.")
-            frames.value = RestoreFrame(BackupState.Idle(PreviewProblem.Unreadable), RestoreStep.Refused)
-            assertOnlyNotice("The file is damaged, incomplete or no backup. Nothing was imported.")
+            check(shown, frames, outcomes)
         }
+    }
+
+    @Test
+    fun anUnknownResultReplacesTheOpenPreviewNotice() = withPreviewNotices { _, _, outcomes ->
+        onNodeWithText("What the file holds").assertExists()
+        outcomes.value = RestoreOutcome(RestoreStatus.Unknown)
+        assertOnlyNotice("The import result could not be read, so no new import can start.")
+        onNodeWithText("What the file holds").assertDoesNotExist()
+        onNodeWithText("Check again").assertExists()
+    }
+
+    @Test
+    fun theLastImportNoticeYieldsToPreviewAndFileErrors() = withPreviewNotices { shown, frames, outcomes ->
+        val last = RestoreStatus.Imported(kotlin.time.Instant.fromEpochMilliseconds(1), emptySet(), emptyMap(), false, false)
+        outcomes.value = RestoreOutcome(last, last)
+        frames.value = RestoreFrame()
+        assertOnlyNotice("Last import · ${last.at}")
+        onNode(hasText("Last import · ${last.at}") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)).assertExists()
+        frames.value = RestoreFrame(shown)
+        assertOnlyNotice("Nothing was imported. Your choice covers 0 titles, reading progress of 0 chapters, 0 last-read times, 0 saved searches.")
+        frames.value = RestoreFrame()
+        assertOnlyNotice("Last import · ${last.at}")
+        frames.value = RestoreFrame(BackupState.Idle(PreviewProblem.Unreadable))
+        assertOnlyNotice("The file is damaged, incomplete or no backup. Nothing was imported.")
+    }
+
+    @Test
+    fun theOuterNoticeAnnouncesEachFreshImportStep() = withPreviewNotices { shown, frames, _ ->
+        val spinner = hasProgressBarRangeInfo(ProgressBarRangeInfo.Indeterminate)
+        frames.value = RestoreFrame(shown, RestoreStep.Checking)
+        assertOnlyNotice("Checking your selection…")
+        onAllNodesWithText("Checking your selection…").assertCountEquals(1)
+        onNode(spinner).assertIsDisplayed()
+        frames.value = RestoreFrame(shown, RestoreStep.Confirm)
+        assertOnlyNotice("Check what would be imported, then confirm the import. Nothing was imported yet.")
+        onNode(spinner).assertDoesNotExist()
+        frames.value = RestoreFrame(shown, RestoreStep.Preparing)
+        assertOnlyNotice("Preparing the import…")
+        onNode(spinner).assertIsDisplayed()
+        onNodeWithText("Cancel preparation").assertExists()
+        frames.value = RestoreFrame(shown, RestoreStep.Refused)
+        val refusal = "Import needs a fresh library. Check the library and try again."
+        assertOnlyNotice(refusal)
+        onAllNodesWithText(refusal).assertCountEquals(1)
+        onNode(spinner).assertDoesNotExist()
+        frames.value = RestoreFrame(BackupState.Idle(PreviewProblem.Unreadable), RestoreStep.Refused)
+        assertOnlyNotice("The file is damaged, incomplete or no backup. Nothing was imported.")
     }
 
     @Test
