@@ -134,7 +134,7 @@ class DownloadRuntimeTest {
             onPersonRequested = { personRequests += it },
         )
         val settings = SettingsController({ db }, scope, onDownloadSettingsChanged = runtime::settingsChanged)
-        suspend fun change(key: DeviceSetting<Boolean>, value: Boolean) {
+        suspend fun change(key: DeviceSetting.Switch, value: Boolean) {
             settings.set(key, value)
             settings.state.first { it is SettingsState.Ready && it.saving.isEmpty() }
             assertEquals(value, db.read { it.settings[key] })
@@ -268,6 +268,33 @@ class DownloadRuntimeTest {
         controls.resumeAll()
         controls.message.first { it != null }
         assertTrue(signals.tryReceive().isFailure)
+    }
+
+    @Test
+    fun retentionCanUseTheStoreAfterTheQueueRetriesABusyOpen() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val root = Path.of(path).resolveSibling("offline")
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val offlineStore = LazyOfflineStore { OfflineStore.open(root, db) }
+            val runtime = DownloadRuntime(
+                { db }, offlineStore::get, DesktopDownloadSource, MutableStateFlow(false),
+                DesktopNetworkPolicy(), scope, canRequest = false,
+            )
+            val busy = OfflineStore.open(root, db)
+            val retention = DownloadStorageController(offlineStore::get, scope, { db }, ReaderAdmission())
+            try {
+                assertFailsWith<IllegalStateException> { retention.usage() }
+                busy.close()
+                assertNotNull(runtime.open())
+                assertTrue(retention.usage().copies.isEmpty())
+            } finally {
+                busy.close()
+                runtime.close()
+                retention.close()
+                offlineStore.close()
+                scope.cancel()
+            }
+        }
     }
 
     @Test

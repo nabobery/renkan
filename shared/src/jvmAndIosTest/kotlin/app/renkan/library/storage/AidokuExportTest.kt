@@ -174,7 +174,7 @@ class AidokuExportTest {
             "INSERT INTO page (id, manifest_revision_id, ordinal, entry_name) VALUES ('a', '/resume', 0, 'a'), ('b', '/resume', 1, 'b'), ('c', '/resume', 2, 'c')",
             "INSERT INTO reading_progress (chapter_id, generation, manifest_revision_id, page_id, page_offset, mode, direction, furthest_page_id, furthest_offset) " +
                 "SELECT chapter_id, 0, id, 'b', 0, 'single_page', 'left_to_right', 'c', 0 FROM manifest_revision WHERE id = '/resume'",
-            "INSERT INTO chapter_completion SELECT chapter_id, 0, id FROM manifest_revision WHERE id = '/read'",
+            "INSERT INTO chapter_completion (chapter_id, generation, manifest_revision_id) SELECT chapter_id, 0, id FROM manifest_revision WHERE id = '/read'",
         )
         val book = withLibrary(path) { db -> requireNotNull(db.readExport(ExportScope.Library(), exportLimits()).aidoku()).export.books.single() }
         assertEquals("/series", book.id)

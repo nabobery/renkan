@@ -40,6 +40,7 @@ import app.renkan.source.SourceController
 import app.renkan.source.SourceGateway
 import app.renkan.source.isolatedSessions
 import java.io.File
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -106,7 +107,11 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
             ReaderResources(ReaderLimits.Android, ArchiveStaging(File(data, "pages").toPath(), MAX_STAGED_BYTES)),
             AndroidPageImaging(),
         )
-        val offlineStore = LazyOfflineStore { OfflineStore.open(File(data, "offline").toPath(), library.openDatabase()) }
+        val libraryReady = CompletableDeferred<LibraryController>()
+        val offlineStore = LazyOfflineStore {
+            val owner = libraryReady.await()
+            OfflineStore.open(File(data, "offline").toPath(), owner.openDatabase(), onCompleted = owner::downloadCompleted)
+        }
         val store = offlineStore::get
         val network = AndroidNetworkPolicy(this)
         downloads = DownloadRuntime(
@@ -126,9 +131,11 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
             links = gateway,
             onEditionRemoved = { downloads.queue?.editionRemoved(it) },
             beforeReading = { backups.current()::end },
+            offlineStore = store,
             offline = OfflineChapters(store),
             downloads = downloads.readerRequests,
         )
+        libraryReady.complete(library)
         // Decoded pages don't count, since Android keeps bitmaps outside the heap.
         val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Android.inputBytes - OTHER_HEAP_BYTES
         // Each activity chooses with its own picker, so there is none for the whole app.

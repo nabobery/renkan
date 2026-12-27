@@ -27,10 +27,15 @@ import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.index.TestImages.jpeg
 import app.renkan.library.index.TestImages.png
 import app.renkan.library.index.TestZip
+import app.renkan.library.offline.ChapterDownloadResult
+import app.renkan.library.offline.ChapterDownloader
 import app.renkan.library.offline.DesktopDownloadSource
 import app.renkan.library.offline.DownloadRuntime
 import app.renkan.library.offline.LazyOfflineStore
 import app.renkan.library.offline.OfflineStore
+import app.renkan.library.offline.OfflineStoreBusyException
+import app.renkan.library.offline.QueueFixture
+import app.renkan.library.offline.queueFixture
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ChapterKind
 import app.renkan.library.storage.EditionId
@@ -184,6 +189,72 @@ class LibraryControllerTest {
         } finally {
             library.scope.cancel()
             root.toFile().deleteRecursively()
+        }
+    }
+
+    @Test
+    fun startupReleasesAnExpiredDownloadWithoutWaitingForTheReader() = library {
+        withLibrary(databasePath) { db ->
+            queueFixture(db, databasePath) {
+                val chapter = chapters(source()).first()
+                assertEquals(ChapterDownloadResult.Complete, ChapterDownloader(gateway, store, db).download(chapter))
+                db.write { it.markRead(chapter, it.manifestRevisions(chapter).single().id, 0) }
+            }
+        }
+        rawExecute(
+            databasePath,
+            "UPDATE offline_copy SET eligible_since = 1",
+            "INSERT INTO device_setting VALUES ('download_retention', 'after:PT24H')",
+        )
+        val ready = CompletableDeferred<OfflineStore>()
+        val controller = LibraryController(databasePath, PathDocuments(), picker, grants, scope, offlineStore = ready::await)
+        OfflineStore.open(root.resolve("offline"), controller.openDatabase()).use { store ->
+            ready.complete(store)
+            try {
+                controller.idle()
+            } finally {
+                controller.close()
+            }
+        }
+        assertEquals(emptyList(), withLibrary(databasePath) { db -> db.read { it.offline.all() } })
+    }
+
+    @Test
+    fun completingAReplacementWakesTheLibraryStoreAndReleasesTheOlderCopy() = replacement(busyAtStartup = false)
+
+    @Test
+    fun completingAReplacementAfterABusyStartStillReleasesTheOlderCopy() = replacement(busyAtStartup = true)
+
+    private fun replacement(busyAtStartup: Boolean) = library {
+        val folder = root.resolve("offline")
+        val ready = CompletableDeferred<LibraryController>()
+        val attempted = CompletableDeferred<Unit>()
+        val files = LazyOfflineStore {
+            if (attempted.complete(Unit) && busyAtStartup) throw OfflineStoreBusyException()
+            val owner = ready.await()
+            OfflineStore.open(folder, owner.openDatabase(), onCompleted = owner::downloadCompleted)
+        }
+        val library = LibraryController(databasePath, PathDocuments(), picker, grants, scope, offlineStore = files::get)
+        ready.complete(library)
+        val db = library.openDatabase()
+        attempted.await()
+        val store = assertNotNull(files.get())
+        val downloads = QueueFixture(db, databasePath, folder)
+        try {
+            val source = downloads.source()
+            val chapter = downloads.chapters(source).first()
+            val downloader = ChapterDownloader(downloads.gateway, store, db)
+            assertEquals(ChapterDownloadResult.Complete, downloader.download(chapter))
+            val original = db.read { it.offline.all().single().copy }
+            db.write { it.remote.storePages(it.remote.sourceTicket(source), chapter, original.revisionId, QueueFixture.IMAGES.size) }
+            assertEquals(ChapterDownloadResult.Complete, downloader.download(chapter))
+            withTimeout(5_000) { store.changes.first { it > 0 } }
+            assertFalse(Files.exists(folder.resolve(original.id.value)))
+            assertTrue(db.read { it.offline.all().single().copy.id != original.id })
+        } finally {
+            downloads.close()
+            library.close()
+            files.close()
         }
     }
 

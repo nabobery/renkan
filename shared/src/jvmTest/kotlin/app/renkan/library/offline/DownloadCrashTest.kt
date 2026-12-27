@@ -3,6 +3,8 @@ package app.renkan.library.offline
 import app.renkan.activation.ActivePackages
 import app.renkan.library.downloads.DesktopNetworkPolicy
 import app.renkan.library.index.TestImages
+import app.renkan.library.downloads.Retention
+import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.DownloadStatus
@@ -47,6 +49,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotEquals
 import kotlin.test.assertNull
+import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineScope
@@ -108,6 +111,21 @@ class DownloadCrashTest {
             val revision = db.read { reader -> reader.series().flatMap { reader.editions(it.id) }.flatMap { reader.chapters(it.id) }.single() }
             val again = db.write { it.offline.begin(revision.id, it.manifestRevisions(revision.id).single().id, Instant.fromEpochSeconds(9)) }
             assertNotEquals(copy, again.id)
+        }
+        assertFalse(folder.exists())
+        assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun aRetentionMarkSurvivesDeathBeforeTheFirstFileGoes() = libraryTest { path ->
+        prepare(path)
+        val copy = OfflineCopyId(killChildWhenReady(DownloadCrashChild::class.java, DownloadCrashChild.RETENTION, path).single())
+        val folder = root(path).resolve(copy.value)
+        assertContentEquals(DownloadCrashChild.PAGE, folder.resolve("0").readBytes())
+        withLibrary(path) { db ->
+            assertEquals(OfflineCopyState.Releasing, db.read { it.offline.copy(copy)!!.copy.state })
+            OfflineStore.open(root(path), db).close()
+            assertNull(db.read { it.offline.copy(copy) })
         }
         assertFalse(folder.exists())
         assertEquals(emptyList(), integrityProblems(path))
@@ -188,6 +206,7 @@ class DownloadCrashTest {
  * copy's ID and a marker and waits until the test kills it. Arguments: the scenario and the library path.
  */
 object DownloadCrashChild {
+    const val RETENTION = "retention"
     const val AFTER_MOVE = "after-move"
     const val AFTER_RELEASING = "after-releasing"
     val PAGE = "a downloaded page".encodeToByteArray()
@@ -206,7 +225,14 @@ object DownloadCrashChild {
             awaitKill()
         }
         val rows = Stopping(LibraryOfflineRows(db), scenario, stop)
-        val store = OfflineStore.open(Path(path).resolveSibling("offline"), rows, headroomBytes = 0)
+        var deleting = false
+        val files = object : OfflineFiles by OfflineFiles.System {
+            override fun attributes(path: java.nio.file.Path): java.nio.file.attribute.BasicFileAttributes? {
+                if (deleting && path.name == copy.id.value) stop()
+                return OfflineFiles.System.attributes(path)
+            }
+        }
+        val store = OfflineStore.open(Path(path).resolveSibling("offline"), rows, headroomBytes = 0, files = files)
         store.lease(copy.id).use { lease ->
             store.sink(lease, page.id).use { sink ->
                 sink.begin(PAGE.size.toLong())
@@ -216,6 +242,19 @@ object DownloadCrashChild {
                     db.write { it.offline.keepPage(copy, kept.pageId, kept.sha256, byteCount, at) }
                 }
             }
+        }
+        if (scenario == RETENTION) {
+            db.write {
+                it.markRead(chapter.id, copy.revisionId, 0)
+                it.settings[DeviceSetting.DownloadRetention] = Retention.AfterDelay(1.days)
+            }
+            var now = Instant.fromEpochSeconds(50)
+            val pass = RetentionPass(db, store) { now }
+            pass.run()
+            now += 1.days
+            deleting = true
+            pass.run()
+            error("Retention did not release the copy.")
         }
         check(scenario == AFTER_RELEASING) { "Unknown scenario $scenario" }
         store.release(copy.id)

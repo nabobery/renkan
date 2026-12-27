@@ -231,7 +231,7 @@ class BackupSnapshotTest {
                                 fileName,
                                 "BEGIN IMMEDIATE",
                                 "UPDATE reading_progress SET generation = 1",
-                                "INSERT INTO chapter_completion SELECT chapter_id, 1, id FROM manifest_revision",
+                                "INSERT INTO chapter_completion (chapter_id, generation, manifest_revision_id) SELECT chapter_id, 1, id FROM manifest_revision",
                                 "COMMIT",
                             )
                         }

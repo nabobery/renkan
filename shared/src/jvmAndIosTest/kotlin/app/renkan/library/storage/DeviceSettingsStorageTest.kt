@@ -2,11 +2,13 @@ package app.renkan.library.storage
 
 import app.renkan.backup.AndroidBackupApp
 import app.renkan.backup.ExportChoices
+import app.renkan.library.downloads.Retention
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.days
 import kotlin.time.Instant
 
 class DeviceSettingsStorageTest {
@@ -274,6 +276,7 @@ class DeviceSettingsStorageTest {
             db.write {
                 it.settings[DeviceSetting.UnmeteredOnly] = false
                 it.settings[DeviceSetting.DownloadsPaused] = true
+                it.settings[DeviceSetting.DownloadRetention] = Retention.LastPerTitle(3)
                 it.settings.setOnlyUnmetered(exported, true)
                 it.settings.setOnlyUnmetered(local, true)
                 it.settings.setNewChapters(exported, NewChapterRule.Queue)
@@ -282,6 +285,26 @@ class DeviceSettingsStorageTest {
 
             assertEquals(rows, db.backupSnapshot(limits, BackupSelection(notes = true, searches = true)))
             assertEquals(exports, AndroidBackupApp.entries.map { requireNotNull(export().prepare(it, choices)).snapshot })
+        }
+    }
+
+    @Test
+    fun downloadRetentionDefaultsToOffAndSurvivesReopening() = libraryTest { path ->
+        val setting = DeviceSetting.DownloadRetention
+        withLibrary(path) { db -> assertEquals(Retention.Off, db.read { it.settings[setting] }) }
+        assertEquals(emptyList(), stored(path))
+        for (rule in listOf(Retention.AfterDelay(7.days), Retention.LastPerTitle(2), Retention.Off)) {
+            withLibrary(path) { db -> db.write { it.settings[setting] = rule } }
+            withLibrary(path) { db -> assertEquals(rule, db.read { it.settings[setting] }) }
+        }
+    }
+
+    @Test
+    fun malformedDownloadRetentionCannotEnableDeletion() = libraryTest { path ->
+        withLibrary(path) {}
+        for (value in listOf("last:0", "last:-1", "last:01", "last:2147483648", "after:PT0S", "after:7d", "after:-PT1H", "unknown")) {
+            rawExecute(path, "INSERT OR REPLACE INTO device_setting VALUES ('download_retention', '$value')")
+            withLibrary(path) { db -> assertEquals(Retention.Off, db.read { it.settings[DeviceSetting.DownloadRetention] }, value) }
         }
     }
 }

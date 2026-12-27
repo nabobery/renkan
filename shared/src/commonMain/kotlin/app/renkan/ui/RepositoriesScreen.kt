@@ -1,3 +1,10 @@
+// Based on Mihon (https://github.com/mihonapp/mihon, commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e)
+// Based on Komikku (https://github.com/komikku-app/komikku, commit 1cda457c90aa92fee885c73ecf4037641ca8e107)
+// app/src/main/java/eu/kanade/presentation/more/settings/screen/browse/components/ExtensionStoresScreen.kt
+// app/src/main/java/eu/kanade/presentation/more/settings/screen/browse/components/ExtensionStoresContent.kt
+// Licensed under the Apache License, Version 2.0.
+// Renkan groups repositories by enabled state and shows the last good list, refresh failures and approvals.
+
 package app.renkan.ui
 
 import androidx.compose.foundation.layout.Arrangement
@@ -12,6 +19,7 @@ import androidx.compose.foundation.layout.WindowInsetsSides
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -50,6 +58,7 @@ import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
@@ -86,6 +95,17 @@ internal fun RepositoriesScreen(
         topBar = {
             RepositoryTopBar("Extension repositories", "Back to library", onBack, state.notice, repositories::dismissNotice)
         },
+        bottomBar = {
+            if (state.loaded && state.available) {
+                val sides = WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom
+                Row(
+                    Modifier.fillMaxWidth().windowInsetsPadding(WindowInsets.safeDrawing.only(sides)).padding(horizontal = 16.dp, vertical = 8.dp),
+                    horizontalArrangement = Arrangement.Center,
+                ) {
+                    Button(onClick = { adding = true }, modifier = Modifier.repositoryContent()) { Text("Add repository") }
+                }
+            }
+        },
         contentWindowInsets = WindowInsets.safeDrawing,
     ) { innerPadding ->
         LazyColumn(
@@ -94,28 +114,25 @@ internal fun RepositoriesScreen(
             verticalArrangement = Arrangement.spacedBy(16.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            if (!state.loaded) return@LazyColumn
-            if (!state.available) {
-                item { Explanation("Renkan can't open the library on this device, so repositories aren't available.") }
+            if (!state.loaded) {
+                item(key = "loading") { Explanation("Loading repositories…") }
                 return@LazyColumn
             }
-            item {
-                Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Explanation(
-                        "A repository lists extensions for reading from online sources. Renkan contacts it only when you add or refresh it, " +
-                            "and keeps its last list for use offline. Listing an extension doesn't install or trust it.",
-                    )
-                    Button(onClick = { adding = true }) { Text("Add repository") }
-                }
+            if (!state.available) {
+                item(key = "unavailable") { Explanation(REPOSITORIES_UNAVAILABLE) }
+                return@LazyColumn
             }
-            if (state.repositories.isEmpty()) item { Explanation("You haven't added a repository.") }
-            items(state.repositories, key = { it.id.value }) { repository ->
-                RepositoryCard(repository, repositories, onOpen = { onOpen(repository.id) }, modifier = Modifier.repositoryContent())
+            item(key = "about") {
+                Explanation("A repository lists extensions for reading from online sources. Renkan contacts it only when you add or refresh it, and keeps its last list for use offline. Listing an extension doesn't install or trust it.")
             }
+            if (state.repositories.isEmpty()) item(key = "empty") { Explanation("You haven't added a repository.") }
+            val (enabled, disabled) = state.repositories.partition { it.enabled }
+            repositorySection("Enabled repositories", enabled, repositories, onOpen)
+            repositorySection("Disabled repositories", disabled, repositories, onOpen)
             if (extensions != null && installed != null) yourExtensions(installed, extensions, state.choices)
         }
     }
-    if (adding) {
+    if (adding && state.loaded && state.available) {
         AddRepositoryDialog(
             onAdd = {
                 adding = false
@@ -126,16 +143,30 @@ internal fun RepositoriesScreen(
     }
 }
 
-/** Every extension the person installed or is installing, also those no repository lists any more. */
-private fun LazyListScope.yourExtensions(state: ExtensionsState, extensions: Extensions, choices: ContentChoices) {
-    state.unreadyExplanation()?.let { item { Explanation(it) } }
-    if (state.extensions.isEmpty()) return
-    item {
-        Text("Your extensions", Modifier.repositoryContent().semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+private fun LazyListScope.repositorySection(
+    title: String,
+    entries: List<SourceRepository>,
+    repositories: SourceRepositories,
+    onOpen: (RepositoryId) -> Unit,
+) {
+    if (entries.isEmpty()) return
+    item(key = "section:$title") { SourceHeading(title) }
+    items(entries, key = { "repository:${it.id.value}" }) { repository ->
+        RepositoryCard(repository, repositories, onOpen = { onOpen(repository.id) })
     }
-    items(state.extensions, key = { "extension:${it.packageName}" }) { ExtensionCard(it, extensions, choices, Modifier.repositoryContent()) }
 }
 
+/** Every extension the person installed or is installing, also those no repository lists any more. */
+private fun LazyListScope.yourExtensions(state: ExtensionsState, extensions: Extensions, choices: ContentChoices) {
+    state.unreadyExplanation()?.let { item(key = "extension-status") { Explanation(it) } }
+    if (state.extensions.isEmpty()) return
+    item(key = "installed") { SourceHeading("Your extensions") }
+    items(state.extensions, key = { "extension:${it.packageName}" }) { status ->
+        ExtensionCard(status, extensions, choices, Modifier.repositoryContent())
+    }
+}
+
+internal const val REPOSITORIES_UNAVAILABLE = "Renkan can't open the library on this device, so repositories aren't available."
 internal const val CHECKING_EXTENSIONS = "Checking the extensions on this device…"
 
 /** Why nothing can be installed yet, or null when it can. */
@@ -198,10 +229,10 @@ private fun AddRepositoryDialog(onAdd: (String) -> Unit, onDismiss: () -> Unit) 
 }
 
 @Composable
-private fun RepositoryCard(repository: SourceRepository, repositories: SourceRepositories, onOpen: () -> Unit, modifier: Modifier = Modifier) {
-    Surface(modifier, shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
+internal fun RepositoryCard(repository: SourceRepository, repositories: SourceRepositories, onOpen: (() -> Unit)?) {
+    Surface(Modifier.repositoryContent(), shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(repository.title(), style = MaterialTheme.typography.titleLarge, modifier = Modifier.semantics { heading() })
+            Text(repository.title(), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
             RepositoryStatus(repository)
             RepositoryActions(repository, repositories, onOpen)
         }
@@ -210,29 +241,40 @@ private fun RepositoryCard(repository: SourceRepository, repositories: SourceRep
 
 /** Where [repository] comes from, what it published last and how its last refresh went. */
 @Composable
-internal fun RepositoryStatus(repository: SourceRepository) {
+private fun RepositoryStatus(repository: SourceRepository) {
     val now = currentMinute()
     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
         Text("From ${repository.origin}", style = MaterialTheme.typography.bodyMedium)
+        if (repository.enabled) {
+            Text("Enabled", style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        } else {
+            Explanation("Off. Renkan doesn't refresh it, list its extensions or use the ones installed from it.")
+        }
         Text(
             text = repository.refreshedAt?.let { at ->
-                "Last refreshed: ${readAgo(at, now)} · ${counted(repository.packageCount, "extension")}, ${counted(repository.sourceCount, "source")}"
+                "Last good list: ${readAgo(at, now)} · ${counted(repository.packageCount, "extension")}, ${counted(repository.sourceCount, "source")}"
             } ?: "Not refreshed yet",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
-        if (!repository.enabled) Text("Off. Renkan doesn't refresh it, list its extensions or use the ones installed from it.", style = MaterialTheme.typography.bodyMedium)
-        if (repository.refreshing) {
+        if (repository.enabled && repository.refreshing) {
             Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
                 CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                 Spacer(Modifier.size(12.dp))
                 Text("Refreshing…", style = MaterialTheme.typography.bodyMedium)
             }
-        } else if (repository.question == null) {
-            repository.failure?.let { failure ->
+        }
+        repository.failure?.let { failure ->
+            val needsApproval = failure.reason == RefreshProblem.NeedsApproval
+            if (!needsApproval || !repository.enabled || (repository.question == null && !repository.refreshing)) {
+                val whenFailed = readAgo(failure.at, now)
+                val reason = if (needsApproval && !repository.enabled) "It needed your approval." else failure.reason.explanation()
                 Text(
-                    text = "Last refresh failed: ${readAgo(failure.at, now)}. ${failure.reason.explanation()}" +
-                        if (repository.published != null) " The last list is still available." else "",
+                    text = if (repository.enabled && repository.published != null) {
+                        "Last refresh failed: $whenFailed. $reason The last list is still available."
+                    } else {
+                        "Last refresh failed: $whenFailed. $reason"
+                    },
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.error,
                     modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
@@ -244,9 +286,10 @@ internal fun RepositoryStatus(repository: SourceRepository) {
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-internal fun RepositoryActions(repository: SourceRepository, repositories: SourceRepositories, onOpen: (() -> Unit)?) {
+private fun RepositoryActions(repository: SourceRepository, repositories: SourceRepositories, onOpen: (() -> Unit)?) {
     var removing by rememberSaveable { mutableStateOf(false) }
-    repository.question?.let { question -> Question(repository, question, repositories) }
+    var details by rememberSaveable { mutableStateOf(false) }
+    if (repository.enabled) repository.question?.let { question -> Question(repository, question, repositories) }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (onOpen != null && repository.enabled && repository.published != null) {
             TextButton(onClick = onOpen) { Text("Show extensions") }
@@ -254,19 +297,25 @@ internal fun RepositoryActions(repository: SourceRepository, repositories: Sourc
         when {
             !repository.enabled -> TextButton(onClick = { repositories.setEnabled(repository.id, true) }) { Text("Turn on") }
             repository.refreshing -> TextButton(onClick = { repositories.cancelRefresh(repository.id) }) { Text("Cancel refresh") }
+            repository.question != null -> Unit
+            onOpen == null -> Button(onClick = { repositories.refresh(repository.id) }) { Text("Refresh") }
             else -> TextButton(onClick = { repositories.refresh(repository.id) }) { Text("Refresh") }
+        }
+        TextButton(onClick = { details = !details }, modifier = Modifier.disclosureButton(details)) {
+            Text(if (details) "Hide details" else "Repository details")
         }
         if (repository.enabled) TextButton(onClick = { repositories.setEnabled(repository.id, false) }) { Text("Turn off") }
         TextButton(onClick = { removing = true }) { Text("Remove") }
     }
+    if (details) RepositoryDetails(repository)
     if (removing) {
         AlertDialog(
             onDismissRequest = { removing = false },
             title = { Text("Remove this repository?") },
             text = {
                 Text(
-                    "Renkan forgets ${repository.origin} and its list of extensions. Your library and reading progress stay. " +
-                        "Extensions you installed from it can't be used any more, even if you add the repository again, until you install them again.",
+                    "Renkan forgets ${repository.origin} and its list of extensions. Your library and reading progress stay. Extensions you installed from it can't be used any more, even if you add the repository again, until you install them again.",
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
                 )
             },
             confirmButton = {
@@ -282,6 +331,26 @@ internal fun RepositoryActions(repository: SourceRepository, repositories: Sourc
     }
 }
 
+internal fun Modifier.disclosureButton(expanded: Boolean): Modifier = heightIn(min = 48.dp).semantics {
+    stateDescription = if (expanded) "Expanded" else "Collapsed"
+}
+
+@Composable
+private fun RepositoryDetails(repository: SourceRepository) {
+    RepositoryDetail("Index", repository.address)
+    repository.separateListUrl?.let { RepositoryDetail("Extension list", it) }
+    repository.published?.let { published ->
+        RepositoryDetail("Signing key stated by the repository", published.signingKey)
+        if (published.website.isNotBlank()) RepositoryDetail("Website", published.website)
+        published.discord?.takeIf { it.isNotBlank() }?.let { RepositoryDetail("Discord", it) }
+    }
+}
+
+@Composable
+internal fun RepositoryDetail(label: String, value: String) {
+    Text("$label: $value", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Question(repository: SourceRepository, question: RepositoryQuestion, repositories: SourceRepositories) {
@@ -292,14 +361,14 @@ private fun Question(repository: SourceRepository, question: RepositoryQuestion,
             "Don't allow",
         )
         is RepositoryQuestion.AcceptSigningKey -> Triple(
-            "This repository now states a different signing key for its extensions. This can mean that someone else controls it. " +
-                "Accept the new key only if the repository announced the change.\n\nBefore: ${question.previous}\nNow: ${question.stated}",
+            "This repository now states a different signing key for its extensions. This can mean that someone else controls it. Accept the new key only if the repository announced the change.\n\nBefore: ${question.previous}\nNow: ${question.stated}",
             "Accept new key",
             "Keep the last list",
         )
     }
     Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.secondaryContainer) {
         Column(Modifier.fillMaxWidth().padding(12.dp)) {
+            Text("Repository approval", style = MaterialTheme.typography.titleSmall, modifier = Modifier.semantics { heading() })
             Text(text, style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 TextButton(onClick = { repositories.answer(repository.id, question, allow = true) }) { Text(allow) }
@@ -310,10 +379,10 @@ private fun Question(repository: SourceRepository, question: RepositoryQuestion,
 }
 
 internal fun originQuestion(subject: String, use: OriginUse, origin: String): String = when (use) {
-    OriginUse.Redirect -> "$subject sends Renkan to another server, $origin."
-    OriginUse.PackageList -> "$subject keeps its list of extensions on another server, $origin."
-    OriginUse.Package -> "$subject keeps its extensions on another server, $origin."
-} + " Allow this repository to use it from now on?"
+    OriginUse.Redirect -> "$subject sends Renkan to another server, $origin. Allow this repository to use it from now on?"
+    OriginUse.PackageList -> "$subject keeps its list of extensions on another server, $origin. Allow this repository to use it from now on?"
+    OriginUse.Package -> "$subject keeps its extensions on another server, $origin. Allow this repository to use it from now on?"
+}
 
 internal fun SourceRepository.title(): String = published?.name?.ifBlank { null } ?: origin
 

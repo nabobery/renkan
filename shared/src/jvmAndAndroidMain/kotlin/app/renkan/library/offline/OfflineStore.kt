@@ -1,5 +1,6 @@
 package app.renkan.library.offline
 
+import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.OfflineCopyId
 import app.renkan.library.storage.OfflineCopyPages
@@ -19,6 +20,7 @@ import java.nio.file.StandardOpenOption.CREATE
 import java.nio.file.StandardOpenOption.WRITE
 import java.nio.file.attribute.BasicFileAttributes
 import java.util.concurrent.atomic.AtomicBoolean
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
@@ -49,6 +51,7 @@ class OfflineStore private constructor(
     private val files: OfflineFiles,
     private val headroomBytes: Long,
     private val clock: () -> Instant,
+    internal val onCompleted: () -> Unit,
 ) : Closeable {
 
     /** Held while a lease is taken and while a copy is marked for deletion, so the two never overlap. */
@@ -211,6 +214,42 @@ class OfflineStore private constructor(
             }
             synchronized(state) { if ((leases[copy] ?: 0) > 0) idle.getOrPut(copy, ::CompletableDeferred) else null }
         }
+        finishRelease(copy, leased)
+    }
+
+    internal suspend fun awaitSelection() = selection.withLock { }
+
+    internal fun leasedCopies(): Set<OfflineCopyId> = synchronized(state) {
+        requireOpen()
+        leases.keys.toSet()
+    }
+
+    /** [mark] selects and marks copies in a single write, while no new lease can start. */
+    internal suspend fun releaseSelected(mark: suspend (Set<OfflineCopyId>) -> List<OfflineCopyId>) {
+        val marked = selection.withLock {
+            withContext(NonCancellable) {
+                val copies = mark(leasedCopies())
+                synchronized(state) {
+                    releasing.addAll(copies)
+                    copies.map { it to if (it in leases) idle.getOrPut(it, ::CompletableDeferred) else null }
+                }
+            }
+        }
+        var firstFailure: Exception? = null
+        for ((copy, leased) in marked) {
+            try {
+                finishRelease(copy, leased)
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                if (firstFailure == null) firstFailure = failure
+                else if (failure !== firstFailure) firstFailure.addSuppressed(failure)
+            }
+        }
+        firstFailure?.let { throw it }
+    }
+
+    private suspend fun finishRelease(copy: OfflineCopyId, leased: CompletableDeferred<Unit>?) {
         leased?.await()
         withContext(Dispatchers.IO) { deleteTree(root.resolve(copy.value)) }
         // Once the rows are gone, whatever waits for room must hear of it, also when the deletion was cancelled meanwhile.
@@ -220,6 +259,9 @@ class OfflineStore private constructor(
             freed.update { it + 1 }
         }
     }
+
+    @Volatile
+    internal var withDownloadStopped: suspend (ChapterId, suspend () -> Unit) -> Unit = { _, block -> block() }
 
     private val freed = MutableStateFlow(0L)
 
@@ -364,14 +406,19 @@ class OfflineStore private constructor(
          *
          * @throws OfflineStoreBusyException when another process, or another store in this one, owns it. Nothing is changed then.
          */
-        suspend fun open(root: Path, library: LibraryDatabase, headroomBytes: Long = DEFAULT_HEADROOM_BYTES): OfflineStore =
-            open(root, LibraryOfflineRows(library), headroomBytes)
+        suspend fun open(
+            root: Path,
+            library: LibraryDatabase,
+            headroomBytes: Long = DEFAULT_HEADROOM_BYTES,
+            onCompleted: () -> Unit = {},
+        ): OfflineStore = open(root, LibraryOfflineRows(library), headroomBytes, onCompleted = onCompleted)
 
         internal suspend fun open(
             root: Path,
             rows: OfflineRows,
             headroomBytes: Long = DEFAULT_HEADROOM_BYTES,
             files: OfflineFiles = OfflineFiles.System,
+            onCompleted: () -> Unit = {},
             clock: () -> Instant = Clock.System::now,
         ): OfflineStore {
             require(headroomBytes >= 0)
@@ -388,7 +435,7 @@ class OfflineStore private constructor(
                     channel = FileChannel.open(real.resolve(OWNER_LOCK), CREATE, WRITE)
                     lock = channel?.tryLock() ?: throw OfflineStoreBusyException()
                 }
-                store = OfflineStore(reserved!!, rows, channel!!, lock!!, files, headroomBytes, clock)
+                store = OfflineStore(reserved!!, rows, channel!!, lock!!, files, headroomBytes, clock, onCompleted)
                 store.reconcile()
                 return store
             } catch (failure: Throwable) {
