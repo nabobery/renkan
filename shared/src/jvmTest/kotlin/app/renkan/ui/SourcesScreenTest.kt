@@ -826,7 +826,8 @@ class SourcesScreenTest {
             assertTrue(other.agreement.active)
         }
         onNodeWithContentDescription(back).assertExists()
-        onNodeWithText("Seed").assertExists()
+        val restoredTitle = if (openTitle) isHeading() else hasClickAction()
+        onNode(hasText("Seed") and restoredTitle).assertExists()
     }
 
     @Test
