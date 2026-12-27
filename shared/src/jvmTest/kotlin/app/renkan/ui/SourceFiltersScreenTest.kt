@@ -305,6 +305,23 @@ class SourceFiltersScreenTest {
     }
 
     @Test
+    fun toolbarBackClosesChoicesAndRestoresFocusBeforeLeavingFilters() {
+        test(browse(SourceFilter.Select("Type", listOf("Any", "Series"), 0))) { sources ->
+            onNodeWithText("Filters").performClick()
+            onNodeWithText("Type").performClick()
+            onNodeWithText("Series").requestFocus()
+            onNodeWithContentDescription("Back to the list").performClick()
+            onNodeWithText("Series").assertDoesNotExist()
+            onNodeWithText("Type").assertIsFocused()
+            onNodeWithText("Search with these").assertIsDisplayed()
+            onNodeWithContentDescription("Back to the list").performClick()
+            onNodeWithText("Search with these").assertDoesNotExist()
+            onNodeWithText("Search this source").assertIsDisplayed()
+            assertEquals(emptyList(), sources.calls)
+        }
+    }
+
+    @Test
     fun systemBackClosesChoicesBeforeLeavingFilters() = runDesktopComposeUiTest {
         val visit = browse(SourceFilter.Select("Type", listOf("Any", "Series"), 0))
         val sources = FakeSources(SourcesState(loaded = true, sources = listOf(home), browsing = visit))
@@ -389,6 +406,46 @@ class SourceFiltersScreenTest {
         onNodeWithText("Unread").requestFocus().performKeyInput { pressKey(Key.Escape) }
         onNodeWithText("Search with these").assertDoesNotExist()
         onNodeWithText("Filters").assertIsDisplayed()
+    }
+
+    @Test
+    fun retryingRejectedFiltersOnlyOffersSaveAfterAcceptanceEvenWithNoResults() {
+        val query = SourceQuery.Search("seed", listOf(chosen))
+        val visit = browse(unread).copy(query = query, filters = query.filters)
+        val rejected = visit.copy(problem = SourceProblem.FiltersChanged)
+        test(rejected) { sources ->
+            onNodeWithText("Save this search…").assertDoesNotExist()
+            onNodeWithText("Search").performClick()
+            assertEquals(listOf("list $query"), sources.calls)
+            sources.show(visit.copy(loading = true))
+            onNodeWithText("Save this search…").assertDoesNotExist()
+            sources.show(rejected)
+            onNodeWithText("Save this search…").assertDoesNotExist()
+
+            onNodeWithText("Search").performClick()
+            assertEquals(listOf("list $query", "list $query"), sources.calls)
+            sources.show(visit.copy(loading = true))
+            onNodeWithText("Filters (1)").performClick()
+            onNodeWithContentDescription("Save this search…").assertDoesNotExist()
+            sources.show(visit)
+            onNodeWithContentDescription("Save this search…").assertIsDisplayed()
+            onNodeWithContentDescription("Back to the list").performClick()
+            onNodeWithText("Nothing found.").assertIsDisplayed()
+            onNodeWithText("Save this search…").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun saveRemainsAvailableWhileLoadingMoreResults() {
+        val visit = browse(unread).copy(query = SourceQuery.Search("seed"), loading = true)
+        test(visit) { sources ->
+            onNodeWithText("Save this search…").assertDoesNotExist()
+            val page = visit.copy(titles = listOf(ListedTitle("/seed", "Seed")), loading = false, hasMore = true)
+            sources.show(page)
+            onNodeWithText("Save this search…").assertIsDisplayed()
+            sources.show(page.copy(loading = true))
+            onNodeWithText("Save this search…").assertIsDisplayed()
+        }
     }
 
     @Test

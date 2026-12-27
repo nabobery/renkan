@@ -138,12 +138,13 @@ internal fun rememberSearchSelection(browsing: Browsing, text: String, filtering
     val missing = remember(offered, browsing.filters) {
         if (offered == null) emptyList() else browsing.filters.filter { placed[it.path]?.accepts(it.value) != true }
     }
-    return remember(placed, missing, browsing.query, browsing.filters, browsing.saved, browsing.problem, text) {
+    val awaitingFirstPage = browsing.loading && browsing.titles.isEmpty()
+    return remember(placed, missing, browsing.query, browsing.filters, browsing.saved, browsing.problem, awaitingFirstPage, text) {
         val query = browsing.query as? SourceQuery.Search
         val filters = query?.filters?.toSet()
         val matches = query?.text == text && filters == browsing.filters.toSet()
         val saved = if (!matches) null else browsing.saved.firstOrNull { it.query.text == text && it.query.filters.toSet() == filters }
-        val canSave = matches && saved == null && browsing.problem != SourceProblem.FiltersChanged && missing.isEmpty()
+        val canSave = matches && saved == null && missing.isEmpty() && !awaitingFirstPage && browsing.problem != SourceProblem.FiltersChanged
         SearchSelection(saved, canSave, missing, placed)
     }
 }
@@ -199,19 +200,20 @@ internal fun SourceFiltersScreen(
         focusTarget = openChooser
         choosing = null
     }
-    backHandler(openChooser != null) { closeChooser() }
+    val back = { if (openChooser != null) closeChooser() else onBack() }
+    backHandler(openChooser != null, back)
     fun choose(row: PlacedFilter, value: FilterValue) {
         val visit = sources.state.value.browsing ?: return
         if (visit.source == browsing.source) sources.choose(visit.filters.with(row.path, row.filter, value))
     }
     val keyboard = Modifier.onPreviewKeyEvent {
         if (it.key != Key.Escape || it.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
-        if (openChooser != null) closeChooser() else onBack()
+        back()
         true
     }
     Scaffold(
         modifier = keyboard,
-        topBar = { RepositoryTopBar("Filters", "Back to the list", onBack, state.notice, sources::dismissNotice) },
+        topBar = { RepositoryTopBar("Filters", "Back to the list", back, state.notice, sources::dismissNotice) },
         contentWindowInsets = WindowInsets.safeDrawing,
     ) { insets ->
         Column(
