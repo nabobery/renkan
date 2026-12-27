@@ -10,6 +10,7 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.swipeUp
@@ -56,6 +57,7 @@ import app.renkan.library.LibraryQuestion
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.OutsideTitleDetails
+import app.renkan.library.SettingsController
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
@@ -69,6 +71,7 @@ import app.renkan.library.downloads.StoredDownload
 import app.renkan.library.offline.ChapterDownloadResult
 import app.renkan.library.offline.ChapterDownloader
 import app.renkan.library.offline.DownloadController
+import app.renkan.library.offline.RetentionPass
 import app.renkan.library.offline.queueFixture
 import app.renkan.library.offline.queueTest
 import app.renkan.library.storage.AccountConfirmation
@@ -563,6 +566,90 @@ class LibraryScreenTest {
             onNodeWithContentDescription("Back").performClick()
             onNodeWithText("Add CBZ file").assertExists()
         }
+    }
+
+    @Test
+    fun theLibraryMenuOpensStorageAndSettingsOnANarrowScreen() = queueTest {
+        val state = LibraryState(loaded = true, editions = listOf(standard), removed = listOf(collector))
+        val library = object : LocalLibrary by FakeLibrary(state) {
+            override val downloadStorage = RetentionPass(db, store)
+        }
+        val settings = SettingsController({ db }, scope)
+        try {
+            runComposeUiTest {
+                setContent {
+                    Box(Modifier.size(360.dp, 640.dp)) {
+                        RenkanApp(library = library, settings = settings)
+                    }
+                }
+                onNodeWithText("Download storage").assertIsDisplayed()
+                onNodeWithContentDescription("Library menu").performClick()
+                onNodeWithText("Categories").assertIsDisplayed()
+                onNodeWithText("Removed (1)").assertIsDisplayed()
+                onNode(hasText("Download storage") and hasAnyAncestor(isPopup())).performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("No downloads").fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithContentDescription("Back").performClick()
+                onNodeWithContentDescription("Library menu").performClick()
+                onNodeWithText("Settings").performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Pause downloads").fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithContentDescription("Back").performClick()
+                onNodeWithText("Download storage").assertIsDisplayed()
+            }
+        } finally {
+            settings.close()
+        }
+    }
+
+    @Test
+    fun aNarrowLibraryKeepsRoomForDownloadsSettingsAndSourceActions() = queueTest {
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), removed = listOf(collector)))
+        val downloads = DownloadController(db, gateway, queue, scope)
+        runComposeUiTest {
+            setContent {
+                Box(Modifier.size(360.dp, 640.dp)) {
+                    LibraryScreen(library, onSources = {}, onRepositories = {}, onSettings = {}, downloads = downloads)
+                }
+            }
+            onNode(hasText("Library") and !hasClickAction()).assertIsDisplayed()
+            onNodeWithContentDescription("Download queue").assertIsDisplayed()
+            onNodeWithText("Sources").assertIsDisplayed()
+            onNodeWithContentDescription("Extension repositories").assertIsDisplayed()
+            onNodeWithText("Categories").assertDoesNotExist()
+            onNodeWithText("Removed (1)").assertDoesNotExist()
+            onNodeWithContentDescription("Library menu").performClick()
+            onNodeWithText("Settings").assertIsDisplayed()
+            onNodeWithText("Categories").assertIsDisplayed()
+            onNodeWithText("Removed (1)").performClick()
+            onNodeWithText("Collector").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun theEmptyCategoryHintExplainsWhereToCreateOneOnNarrowAndWideScreens() = runComposeUiTest {
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard)))
+        setContent {
+            Box(Modifier.size(360.dp, 640.dp)) {
+                LibraryScreen(library, onSettings = {}, onScheduledBackups = {})
+            }
+        }
+        onNodeWithText("Backups").assertIsDisplayed()
+        onNodeWithContentDescription("More actions for Standard").performClick()
+        onNodeWithText("Categories…").performClick()
+        onNodeWithText("No categories yet. To create one, open Categories from the Library menu or the top of the library.").assertIsDisplayed()
+    }
+
+    @Test
+    fun atExpandedWidthTheSettingsMenuLeavesLibraryActionsInTheToolbar() = runComposeUiTest {
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), removed = listOf(collector)))
+        setContent {
+            Box(Modifier.size(600.dp, 640.dp)) {
+                LibraryScreen(library, onSettings = {})
+            }
+        }
+        onNodeWithText("Categories").assertIsDisplayed()
+        onNodeWithText("Removed (1)").assertIsDisplayed()
+        onNodeWithContentDescription("Library menu").performClick()
+        onNodeWithText("Settings").assertIsDisplayed()
     }
 
     @Test

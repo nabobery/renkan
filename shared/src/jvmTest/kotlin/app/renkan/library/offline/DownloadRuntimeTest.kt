@@ -1,10 +1,14 @@
 package app.renkan.library.offline
 
+import app.renkan.library.SettingsController
+import app.renkan.library.SettingsNotice
+import app.renkan.library.SettingsState
 import app.renkan.library.downloads.ChapterChoice
 import app.renkan.library.downloads.CurrentNetwork
 import app.renkan.library.downloads.DesktopNetworkPolicy
 import app.renkan.library.downloads.DownloadHold
 import app.renkan.library.downloads.NetworkKind
+import app.renkan.library.refresh.scheduleDownloads
 import app.renkan.library.storage.AccountConfirmation
 import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.DownloadFailure
@@ -34,12 +38,167 @@ import kotlinx.coroutines.async
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.filterIsInstance
 import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withTimeout
 
 class DownloadRuntimeTest {
+    @Test
+    fun aLateRuleSignalCannotRestoreTheOldNetworkRequirement() = queueTest {
+        enqueue(chapters(source()).first())
+        val submitted = mutableListOf<Boolean>()
+        val runtime = DownloadRuntime(
+            { db }, { store }, gateway, visible, DesktopNetworkPolicy(), scope,
+            onBackgroundRequested = { submitted += it },
+        )
+        try {
+            db.write { it.settings[DeviceSetting.UnmeteredOnly] = false }
+            runtime.settingsChanged()
+            scheduleDownloads(true, runtime.ruleDownloadsQueued)
+            assertEquals(listOf(false, false), submitted)
+            db.write { it.settings[DeviceSetting.DownloadsPaused] = true }
+            scheduleDownloads(true, runtime.ruleDownloadsQueued)
+            assertEquals(listOf(false, false), submitted)
+        } finally {
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun settingsWaitForAPersonRequestBeforeReadingTheNewRule() = queueTest {
+        visible.value = false
+        enqueue(chapters(source()).first())
+        val entered = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        val reads = AtomicInteger()
+        val submitted = Channel<Boolean>(Channel.UNLIMITED)
+        val runtime = DownloadRuntime(
+            { reads.incrementAndGet(); db }, { store }, gateway, visible, DesktopNetworkPolicy(), scope,
+            onPersonRequested = { entered.complete(Unit); release.await(); submitted.send(it) },
+            onBackgroundRequested = { submitted.trySend(it).getOrThrow() },
+        )
+        try {
+            val controls = assertNotNull(runtime.open())
+            val person = scope.launch { controls.personRequested() }
+            entered.await()
+            db.write { it.settings[DeviceSetting.UnmeteredOnly] = false }
+            val before = reads.get()
+            val settings = scope.async(start = CoroutineStart.UNDISPATCHED) { runtime.settingsChanged() }
+            assertEquals(before, reads.get())
+            release.complete(Unit)
+            person.join()
+            settings.await()
+            assertEquals(true, submitted.receive())
+            assertEquals(false, submitted.receive())
+        } finally {
+            release.complete(Unit)
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun aRejectedJobLeavesTheSettingSavedAndAClosedRuntimeIgnoresChanges() = queueTest {
+        enqueue(chapters(source()).first())
+        var reads = 0
+        val runtime = DownloadRuntime(
+            { reads++; db }, { store }, gateway, visible, DesktopNetworkPolicy(), scope,
+            onBackgroundRequested = { error("Scheduling refused") },
+        )
+        val settings = SettingsController({ db }, scope, onDownloadSettingsChanged = runtime::settingsChanged)
+        try {
+            settings.load()
+            settings.state.first { it is SettingsState.Ready }
+            settings.set(DeviceSetting.UnmeteredOnly, false)
+            val saved = settings.state.filterIsInstance<SettingsState.Ready>().first { it.saving.isEmpty() }
+            assertFalse(db.read { it.settings[DeviceSetting.UnmeteredOnly] })
+            assertEquals(setOf(SettingsNotice.Downloads), saved.notices)
+            runtime.close()
+            val before = reads
+            runtime.settingsChanged()
+            assertEquals(before, reads)
+        } finally {
+            settings.close()
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun settingsRescheduleQueuedWorkWithTheCommittedRuleEvenBeforeTheQueueOpens() = queueTest {
+        val scheduled = mutableListOf<Boolean>()
+        val personRequests = mutableListOf<Boolean>()
+        val runtime = DownloadRuntime(
+            { db }, { store }, gateway, visible, DesktopNetworkPolicy(), scope,
+            onBackgroundRequested = { scheduled += it },
+            onPersonRequested = { personRequests += it },
+        )
+        val settings = SettingsController({ db }, scope, onDownloadSettingsChanged = runtime::settingsChanged)
+        suspend fun change(key: DeviceSetting.Switch, value: Boolean) {
+            settings.set(key, value)
+            settings.state.first { it is SettingsState.Ready && it.saving.isEmpty() }
+            assertEquals(value, db.read { it.settings[key] })
+        }
+        try {
+            settings.load()
+            settings.state.first { it is SettingsState.Ready }
+            change(DeviceSetting.UnmeteredOnly, false)
+            assertTrue(scheduled.isEmpty())
+            val request = enqueue(chapters(source()).first()).single()
+            change(DeviceSetting.UnmeteredOnly, true)
+            change(DeviceSetting.UnmeteredOnly, false)
+            assertEquals(listOf(true, false), scheduled)
+            change(DeviceSetting.DownloadsPaused, true)
+            change(DeviceSetting.UnmeteredOnly, true)
+            assertEquals(listOf(true, false), scheduled)
+            change(DeviceSetting.DownloadsPaused, false)
+            assertEquals(listOf(true, false, true), scheduled)
+            db.write { assertTrue(it.downloads.pause(request.id, DownloadState.Queued)) }
+            change(DeviceSetting.UnmeteredOnly, false)
+            assertEquals(listOf(true, false, true), scheduled)
+            assertTrue(personRequests.isEmpty())
+            assertNull(runtime.queue)
+        } finally {
+            settings.close()
+            runtime.close()
+        }
+    }
+
+    @Test
+    fun changingDeviceSettingsUpdatesTheRunningQueueWithoutANetworkChange() = libraryTest { path ->
+        withLibrary(path) { db ->
+            val root = Path.of(path).resolveSibling("offline")
+            val network = object : CurrentNetwork { override val kind = MutableStateFlow(NetworkKind.Metered) }
+            val offlineStore = LazyOfflineStore { OfflineStore.open(root, db) }
+            val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+            val runtime = DownloadRuntime(
+                { db }, offlineStore::get, DesktopDownloadSource, MutableStateFlow(true), network, scope, canRequest = false,
+            )
+            val settings = SettingsController({ db }, scope, onDownloadSettingsChanged = runtime::settingsChanged)
+            try {
+                withTimeout(10.seconds) {
+                    settings.load()
+                    settings.state.first { it is SettingsState.Ready }
+                    val queue = assertNotNull(runtime.open()).queue
+                    queue.state.first { it.hold == DownloadHold.Metered }
+                    settings.set(DeviceSetting.DownloadsPaused, true)
+                    settings.state.first { it is SettingsState.Ready && it.paused && it.saving.isEmpty() }
+                    queue.state.first { it.hold == DownloadHold.Paused }
+                    settings.set(DeviceSetting.DownloadsPaused, false)
+                    queue.state.first { it.hold == DownloadHold.Metered }
+                    settings.set(DeviceSetting.UnmeteredOnly, false)
+                    queue.state.first { it.hold == null }
+                    assertSame(queue, runtime.queue)
+                }
+            } finally {
+                settings.close()
+                runtime.close()
+                offlineStore.close()
+                scope.cancel()
+            }
+        }
+    }
+
     @Test
     fun personRequestsSignalAfterCommitWithTheCurrentDeviceRule() = queueTest {
         val source = source()

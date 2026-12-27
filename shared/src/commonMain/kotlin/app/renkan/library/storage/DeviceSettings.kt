@@ -15,7 +15,10 @@ sealed class DeviceSetting<T>(internal val key: String, val default: T) {
     /** Null when [stored] is not a value of this setting. */
     internal abstract fun decode(stored: String): T?
 
-    sealed class Switch(key: String, default: Boolean) : DeviceSetting<Boolean>(key, default) {
+    /** Settings that can be applied directly. Download retention requires a confirmed preview. */
+    sealed class Direct<T>(key: String, default: T) : DeviceSetting<T>(key, default)
+
+    sealed class Switch(key: String, default: Boolean) : Direct<Boolean>(key, default) {
         override fun encode(value: Boolean) = value.toString()
 
         override fun decode(stored: String) = when (stored) {
@@ -48,7 +51,7 @@ sealed class DeviceSetting<T>(internal val key: String, val default: T) {
     }
 
     /** How often the library is refreshed on a schedule. Off by default. See ADR 0035. */
-    data object RefreshSchedule : DeviceSetting<RefreshInterval>("refresh_interval", default = RefreshInterval.Off) {
+    data object RefreshSchedule : Direct<RefreshInterval>("refresh_interval", default = RefreshInterval.Off) {
         override fun encode(value: RefreshInterval) = value.code
 
         override fun decode(stored: String) = RefreshInterval.entries.firstOrNull { it.code == stored }
