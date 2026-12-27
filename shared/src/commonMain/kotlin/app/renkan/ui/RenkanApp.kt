@@ -134,6 +134,7 @@ fun RenkanApp(
     RenkanTheme(darkTheme = darkTheme) {
         val reader = key(library) { library?.reader?.collectAsState()?.value }
         val saved = rememberSaveableStateHolder()
+        val libraryGrid = rememberSaveable { mutableStateOf(false) }
         val storage = library?.downloadStorage
         val paired = backups?.takeUnless { it is RestoreWindow && !it.belongsTo(library) }
         val browse = buildList {
@@ -361,6 +362,7 @@ fun RenkanApp(
                         key(library, paired, lifetime) {
                             LibraryScreen(
                                 library,
+                                grid = libraryGrid,
                                 selection = selection,
                                 onSelection = { selection = it },
                                 downloads = downloads,
