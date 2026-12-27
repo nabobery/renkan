@@ -40,7 +40,7 @@ internal fun History(
 ) {
     val days = remember(entries) { entries.groupBy { it.readAt.utcDate() } }
     var now by remember(clock) { mutableStateOf(clock.now()) }
-    if (days.isNotEmpty()) LaunchedEffect(clock) {
+    if (days.isNotEmpty()) LaunchedEffect(clock, entries) {
         while (true) {
             now = clock.now()
             delay(1.minutes)

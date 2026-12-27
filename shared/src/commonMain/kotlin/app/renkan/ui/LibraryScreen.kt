@@ -232,7 +232,27 @@ fun LibraryScreen(
                 }
                 if (chapters?.selecting != null) SelectionBar(chapters)
                 downloads?.message?.collectAsState()?.value?.let { DownloadMessage(it, downloads::dismissMessage) }
-                if (showBackupNotice) BackupNoticeBar(backupNotice, onScheduledBackups)
+                val showStatus = library != null && state.loaded && (state.activity != null || state.notice != null)
+                val announceStatus = showStatus && state.notice != null
+                val notices = if (announceStatus) {
+                    Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }
+                } else Modifier
+                Column(notices) {
+                    if (showBackupNotice) BackupNoticeBar(backupNotice, onScheduledBackups, announce = !announceStatus)
+                    if (showStatus) BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                        Status(
+                            state,
+                            library,
+                            noticeLines(maxHeight),
+                            Modifier
+                                .widthIn(max = ContentWidth)
+                                .fillMaxWidth()
+                                .heightIn(max = state.statusHeight(maxHeight))
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp, vertical = 4.dp),
+                        )
+                    }
+                }
             }
         },
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -244,30 +264,11 @@ fun LibraryScreen(
         when {
             !state.loaded -> Box(contentModifier)
             library == null -> EmptyLibrary(contentModifier) { onCheckBackup?.let { CheckBackupButton(it) } }
-            !historyOnly && state.editions.isEmpty() && state.history.isEmpty() -> BoxWithConstraints(contentModifier) {
-                val lines = noticeLines(maxHeight)
-                val statusHeight = state.statusHeight(maxHeight)
-                Column(Modifier.fillMaxSize()) {
-                    Status(
-                        state,
-                        library,
-                        lines,
-                        !showBackupNotice,
-                        Modifier
-                            .align(Alignment.CenterHorizontally)
-                            .widthIn(max = ContentWidth)
-                            .fillMaxWidth()
-                            .heightIn(max = statusHeight)
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
-                    )
-                    EmptyLibrary(Modifier.weight(1f)) {
-                        AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, rescan = state.hasLocalFiles)
-                        OutsideButton(state, library) { dialog = LibraryDialog.Outside }
-                        if (visibility != null && state.categories.any { it.hidden }) {
-                            HiddenChip(showHidden) { showHidden = it }
-                        }
-                    }
+            !historyOnly && state.editions.isEmpty() && state.history.isEmpty() -> EmptyLibrary(contentModifier) {
+                AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, rescan = state.hasLocalFiles)
+                OutsideButton(state, library) { dialog = LibraryDialog.Outside }
+                if (visibility != null && state.categories.any { it.hidden }) {
+                    HiddenChip(showHidden) { showHidden = it }
                 }
             }
             else -> LibraryContent(
@@ -285,7 +286,6 @@ fun LibraryScreen(
                 sources = sources,
                 onCheckBackup = onCheckBackup,
                 historyOnly = historyOnly,
-                announceNotice = !showBackupNotice,
                 onLinkToSource = onLinkToSource,
                 chapters = chapters,
                 modifier = contentModifier,
@@ -424,10 +424,9 @@ private fun LibraryState.statusHeight(height: Dp): Dp =
  * Callers bound its height and let it scroll, so the library keeps most of a short window.
  */
 @Composable
-private fun Status(state: LibraryState, library: LocalLibrary, noticeLines: Int, announceNotice: Boolean, modifier: Modifier = Modifier) {
+private fun Status(state: LibraryState, library: LocalLibrary, noticeLines: Int, modifier: Modifier = Modifier) {
     val activity = state.activity
     val notice = state.notice
-    if (activity == null && notice == null) return
     Column(modifier) {
         if (activity != null) {
             Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
@@ -449,9 +448,7 @@ private fun Status(state: LibraryState, library: LocalLibrary, noticeLines: Int,
                     maxLines = noticeLines,
                     overflow = TextOverflow.Ellipsis,
                     onTextLayout = { cut = it.hasVisualOverflow },
-                    modifier = Modifier
-                        .weight(1f, fill = false)
-                        .semantics { if (announceNotice) liveRegion = LiveRegionMode.Polite },
+                    modifier = Modifier.weight(1f, fill = false),
                 )
                 if (cut) {
                     Spacer(Modifier.size(4.dp))
@@ -486,7 +483,6 @@ private fun LibraryContent(
     sources: Map<SourceInstanceId, SourceStanding>,
     onCheckBackup: (() -> Unit)?,
     historyOnly: Boolean,
-    announceNotice: Boolean,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
     chapters: ChapterDownloads?,
     modifier: Modifier = Modifier,
@@ -497,31 +493,12 @@ private fun LibraryContent(
     val revealed = (filter as? LibraryFilter.Category)?.takeIf { it.chosenHidden }?.id
     val agreement = remember(library, state.listingVersion, filter, showHidden) { Agreement() }
     DisposableEffect(agreement) { onDispose { agreement.end() } }
-    BoxWithConstraints(modifier) {
-        val lines = noticeLines(maxHeight)
-        val statusHeight = state.statusHeight(maxHeight)
-        Column(Modifier.fillMaxSize()) {
-            Status(
-                state,
-                library,
-                lines,
-                announceNotice,
-                Modifier
-                    .align(Alignment.CenterHorizontally)
-                    .widthIn(max = ContentWidth)
-                    .fillMaxWidth()
-                    .heightIn(max = statusHeight)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-            )
-            if (historyOnly) {
-                History(history, heading = false, onOpen = library::openChapter, modifier = Modifier.weight(1f))
-            } else Panes(
-                state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
-                revealed, agreement, onLinkToSource, chapters, Modifier.weight(1f),
-            )
-        }
-    }
+    if (historyOnly) {
+        History(history, heading = false, onOpen = library::openChapter, modifier = modifier)
+    } else Panes(
+        state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
+        revealed, agreement, onLinkToSource, chapters, modifier,
+    )
 }
 
 @Composable

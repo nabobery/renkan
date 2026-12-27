@@ -23,7 +23,7 @@ internal const val BACKUP_NOTICE_TAG = "backup-notice"
 
 /** Says under the library's top bar that the last backup is getting old or the latest one failed, and opens Backups. */
 @Composable
-internal fun BackupNoticeBar(notice: BackupNotice, onOpen: () -> Unit) {
+internal fun BackupNoticeBar(notice: BackupNotice, onOpen: () -> Unit, announce: Boolean = true) {
     Surface(color = MaterialTheme.colorScheme.errorContainer, contentColor = MaterialTheme.colorScheme.onErrorContainer) {
         FlowRow(
             Modifier.fillMaxWidth().padding(horizontal = 16.dp, vertical = 4.dp),
@@ -32,7 +32,7 @@ internal fun BackupNoticeBar(notice: BackupNotice, onOpen: () -> Unit) {
         ) {
             Text(
                 notice.text(),
-                Modifier.testTag(BACKUP_NOTICE_TAG).semantics { liveRegion = LiveRegionMode.Polite },
+                Modifier.testTag(BACKUP_NOTICE_TAG).semantics { if (announce) liveRegion = LiveRegionMode.Polite },
                 style = MaterialTheme.typography.bodyMedium,
             )
             TextButton(onClick = onOpen) { Text("Open Backups") }

@@ -11,6 +11,7 @@ import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
@@ -37,6 +38,7 @@ import app.renkan.library.LibraryActivity
 import app.renkan.library.LibraryController
 import app.renkan.library.LibraryHistoryEntry
 import app.renkan.library.LibraryState
+import app.renkan.library.LocalLibrary
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.NoGrants
@@ -62,6 +64,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 import kotlin.test.Test
@@ -70,6 +73,7 @@ import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
+import kotlin.time.Duration.Companion.seconds
 import kotlin.time.Instant
 
 @OptIn(ExperimentalTestApi::class)
@@ -99,6 +103,24 @@ class HistoryScreenTest {
         onNode(isHeading() and hasText("Yesterday · 2026-12-31 UTC")).assertIsDisplayed()
         onNode(isHeading() and hasText("Today · 2027-01-01 UTC")).assertIsDisplayed()
         onNodeWithText("23:59 UTC · 1 minute ago").assertIsDisplayed()
+    }
+
+    @Test
+    fun newEntriesRefreshTheClockAcrossMidnightBeforeTheNextTick() = runComposeUiTest {
+        val clock = object : Clock {
+            var time = at + 50.seconds
+            override fun now() = time
+        }
+        var entries by mutableStateOf(listOf(entry))
+        setContent { History(entries, heading = false, onOpen = {}, clock = clock) }
+        onNodeWithText("Today · 2026-12-31 UTC").assertIsDisplayed()
+        runOnIdle {
+            clock.time = at + 65.seconds
+            entries = listOf(entry.copy(chapterId = ChapterId("new"), chapterTitle = "New", readAt = at + 61.seconds), entry)
+        }
+        onNodeWithText("Today · 2027-01-01 UTC").assertIsDisplayed()
+        onNode(hasText("New") and hasText("00:00 UTC · Just now")).assertIsDisplayed()
+        onNodeWithText("Yesterday · 2026-12-31 UTC").assertIsDisplayed()
     }
 
     @Test
@@ -186,15 +208,31 @@ class HistoryScreenTest {
     }
 
     @Test
-    fun backupAndLibraryNoticesShareOneAnnouncementOnHistory() = runComposeUiTest {
-        val library = fixture.libraryForHome(LibraryState(loaded = true, notice = "Removed"))
+    fun backupAndLibraryNoticesShareOneAnnouncementOnHistory() = checkAnnouncements(history = true)
+
+    @Test
+    fun backupAndLibraryNoticesShareOneAnnouncementOnLibrary() = checkAnnouncements(history = false)
+
+    private fun checkAnnouncements(history: Boolean) = runComposeUiTest {
+        val rows = MutableStateFlow(LibraryState(loaded = true, notice = "Removed"))
+        val library = object : LocalLibrary by fixture.libraryForHome(rows.value) {
+            override val state = rows
+        }
         val schedule = BackupExportScreenTest.FakeSchedule()
         schedule.state.value = schedule.state.value.copy(notice = BackupNotice.Failed)
         setContent { RenkanApp(library = library, schedule = schedule) }
-        onNodeWithText("History").performClick()
-        onNodeWithText("Removed").assertIsDisplayed()
-        onNodeWithText("Your latest backup failed.").assertIsDisplayed()
-        onAllNodes(SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion), useUnmergedTree = true).assertCountEquals(1)
+        if (history) onNodeWithText("History").performClick()
+        val live = SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion)
+        fun checkNotice(message: String) {
+            onNodeWithText(message, useUnmergedTree = true).assertIsDisplayed()
+            onNodeWithText("Your latest backup failed.", useUnmergedTree = true).assertIsDisplayed()
+            onAllNodes(live, useUnmergedTree = true).assertCountEquals(1)
+            onNode(live).assert(hasText("Your latest backup failed.") and hasText(message))
+        }
+        checkNotice("Removed")
+        rows.value = rows.value.copy(notice = "Restored")
+        checkNotice("Restored")
+        onNode(live).assert(!hasText("Removed"))
     }
 
     @Test
