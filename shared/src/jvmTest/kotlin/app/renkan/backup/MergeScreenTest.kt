@@ -295,18 +295,34 @@ class MergeScreenTest {
 
     @Test
     fun cancellingAFilePickKeepsThePreviousReceiptOutOfTheNotice() = withWindow { f, _ ->
+        cancelPickAfter(f, "Last import · ${checkNotNull(f.controller.outcome.value.last).at}")
+    }
+
+    @Test
+    fun cancellingAFilePickKeepsThePreviousRefusalOutOfTheNotice() = withWindow { f, path ->
+        withTimeout(10_000) {
+            val w = f.opened(later)
+            w.comparedWith()
+            val reviewed = w.reviewedMerge()
+            rawExecute(path, "UPDATE series SET title = 'Other' WHERE title = 'Shown'")
+            reviewed.confirm()
+            w.status.first { it is RestoreStatus.NotMerged }
+        }
+        cancelPickAfter(f, "Your library changed after the review, so nothing was imported.")
+    }
+
+    private fun cancelPickAfter(f: RestoreFixture, notice: String) {
         val w = f.controller.openWindow { if (it.claim()) awaitCancellation() else null }
-        val last = "Last import · ${checkNotNull(w.outcome.value.last).at}"
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
             onNodeWithText("Check a backup").performClick()
-            assertOnlyNotice(last)
+            assertOnlyNotice(notice)
             onNodeWithText("Choose a file").performClick()
             awaitText("Waiting for a file…")
             onNodeWithText("Cancel").performScrollTo().performClick()
             waitUntil(timeoutMillis = 10_000) { w.frame.value.state == BackupState.Idle() }
             assertOnlyNotice("No backup is open.")
-            find(last).assertExists()
+            find(notice).assertExists()
         }
     }
 

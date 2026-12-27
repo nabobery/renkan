@@ -148,9 +148,9 @@ internal fun BackupScreen(
             comparisonReady = true
         }
     }
-    var receiptIsHistory by remember(window, result) { mutableStateOf(false) }
-    if (result is RestoreStatus.Imported && shown !is BackupState.Idle) {
-        SideEffect { receiptIsHistory = true }
+    var outcomeIsHistory by remember(window, result) { mutableStateOf(false) }
+    if ((result is RestoreStatus.Imported || result is RestoreStatus.NotMerged) && shown !is BackupState.Idle) {
+        SideEffect { outcomeIsHistory = true }
     }
     Scaffold(
         modifier = modifier,
@@ -159,7 +159,7 @@ internal fun BackupScreen(
     ) { innerPadding ->
         BoxWithConstraints(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding)) {
             val statusHeight = maxHeight / 3
-            val showOutcome = (state == BackupState.Idle() && !receiptIsHistory) || result == RestoreStatus.Finishing
+            val showOutcome = (state == BackupState.Idle() && !outcomeIsHistory) || result == RestoreStatus.Finishing
             val receiptNotice = if (showOutcome) result?.notice() else null
             val reviewNotice = if (state is BackupState.Shown) frame?.step?.notice() else null
             val notice = receiptNotice ?: merge?.status() ?: reviewNotice ?: state.status()

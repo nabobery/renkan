@@ -468,11 +468,14 @@ private fun PageButton(label: String, actions: MergeActions, enabled: Boolean, o
     key(actions) {
         // Capture focus before the previous button detaches. A held press ends with that button.
         val restoreFocus = remember { focused }
+        var hasBeenFocused by remember { mutableStateOf(false) }
         val requester = remember { FocusRequester() }
         TextButton(
             onClick,
             Modifier.focusRequester(requester).onFocusChanged {
-                if (actions === currentActions) focused = it.isFocused
+                if (actions !== currentActions) return@onFocusChanged
+                if (it.isFocused) hasBeenFocused = true
+                if (hasBeenFocused) focused = it.isFocused
             },
             enabled = enabled,
         ) {
