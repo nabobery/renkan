@@ -63,9 +63,17 @@ sealed class DeviceSetting<T>(internal val key: String, val default: T) {
     /** Scheduled refreshes wait while the battery is low. On by default. */
     data object RefreshBatteryNotLow : Switch("refresh_battery_not_low", default = true)
 
+    data object SetupCompleted : Switch("setup_completed", default = false)
+
+    data object NotificationsRequested : Switch("notifications_requested", default = false)
+
     internal companion object {
         val all: List<DeviceSetting<*>>
-            get() = listOf(UnmeteredOnly, DownloadsPaused, DownloadRetention, RefreshSchedule, RefreshUnmeteredOnly, RefreshBatteryNotLow)
+            get() = listOf(
+                UnmeteredOnly, DownloadsPaused, DownloadRetention,
+                RefreshSchedule, RefreshUnmeteredOnly, RefreshBatteryNotLow,
+                SetupCompleted, NotificationsRequested,
+            )
     }
 }
 
