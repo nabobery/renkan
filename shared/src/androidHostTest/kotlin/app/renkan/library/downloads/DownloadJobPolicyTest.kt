@@ -11,6 +11,68 @@ import kotlinx.coroutines.runBlocking
 
 class DownloadJobPolicyTest {
     @Test
+    fun onlyTheDeviceMeteredHoldRetiresAJobThatAllowsMobileData() {
+        val queued = DownloadCounts(queued = 1)
+        assertFalse(retryDownloads(queued, DownloadHold.Metered, retryDue = false, unmeteredOnly = false))
+        assertTrue(retryDownloads(queued, DownloadHold.Metered, retryDue = false, unmeteredOnly = true))
+        assertTrue(retryDownloads(queued, DownloadHold.MeteredForTitle, retryDue = false, unmeteredOnly = false))
+    }
+
+    @Test
+    fun changingTheNetworkRuleReplacesPendingBackgroundWorkInBothDirections() {
+        for (sdk in listOf(26, 31, 34)) {
+            val execution = DownloadExecution()
+            execution.shown(true)
+            val pending = mutableMapOf(DownloadJobScheduler.CONTINUATION_ID to true)
+            val scheduler = DownloadJobScheduler(sdk, { pending.remove(it) }) { kind, id, strict ->
+                assertEquals(if (sdk >= 31) Transfer.Expedited else Transfer.Regular, kind)
+                pending[id] = strict
+                true
+            }
+            for (strict in listOf(false, true)) {
+                assertTrue(scheduler.backgroundStarted(execution, strict))
+                assertEquals(mapOf(DownloadJobScheduler.JOB_ID to strict), pending)
+            }
+        }
+    }
+
+    @Test
+    fun aPersonJobStillPendingAfterReleaseKeepsTheBackgroundJob() {
+        val execution = DownloadExecution()
+        val person = DownloadJobScheduler.PERSON_ID
+        execution.acquire(person)
+        assertTrue(execution.finishIfUnchanged(person, execution.requestEpoch(person)))
+        execution.release(person)
+        val pending = mutableMapOf(person to true, DownloadJobScheduler.JOB_ID to false)
+        val scheduler = DownloadJobScheduler(34, { pending.remove(it) }, pendingPersonRule = { pending[person] }) { _, _, _ ->
+            error("A matching person job is still pending")
+        }
+        assertTrue(scheduler.backgroundStarted(execution, unmeteredOnly = true))
+        assertEquals(mapOf(person to true, DownloadJobScheduler.JOB_ID to false), pending)
+    }
+
+    @Test
+    fun aPersonOrContinuationJobAcceptingWorkRemovesTheObsoleteBackgroundJob() {
+        for (held in listOf(DownloadJobScheduler.PERSON_ID, DownloadJobScheduler.CONTINUATION_ID)) {
+            val execution = DownloadExecution()
+            execution.shown(true)
+            execution.acquire(held, unmeteredOnly = true)
+            val pending = mutableMapOf(held to true)
+            val scheduler = DownloadJobScheduler(
+                34, { pending.remove(it) }, pendingPersonRule = { pending[DownloadJobScheduler.PERSON_ID] },
+            ) { _, id, strict ->
+                pending[id] = strict
+                true
+            }
+            assertTrue(scheduler.backgroundStarted(execution, unmeteredOnly = false))
+            assertEquals(mapOf(held to true, DownloadJobScheduler.JOB_ID to false), pending)
+            assertTrue(scheduler.backgroundStarted(execution, unmeteredOnly = true))
+            assertEquals(mapOf(held to true), pending)
+            assertEquals(1L, execution.requestEpoch(held))
+        }
+    }
+
+    @Test
     fun backgroundWorkKeepsAWaitingUserInitiatedJobEvenWhenTheNetworkRuleDiffers() {
         val execution = DownloadExecution()
         val submitted = mutableListOf<Int>()

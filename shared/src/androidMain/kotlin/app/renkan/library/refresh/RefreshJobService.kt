@@ -15,6 +15,8 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.sync.Mutex
+import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 
 /** The application that holds the scheduled refresh of the library. A job that starts while it holds none does nothing. */
@@ -25,16 +27,23 @@ interface HasRefreshJobs {
 /**
  * What [RefreshJobService] runs, for the whole process. [prepare] runs as each start begins, as to read the battery
  * again. [release] ends the source process that the job may have started, when nothing uses it, once a start ends
- * or is stopped. [scheduler] keeps the periodic job as the settings say, after each start and whenever [sync] is
+ * or is stopped. [syncSchedule] keeps the periodic job as the settings say, after each start and whenever [sync] is
  * called, as after the settings change.
  */
-class RefreshJobs(
-    private val database: suspend () -> LibraryDatabase,
-    private val job: RefreshJob,
-    private val scheduler: RefreshJobScheduler,
-    private val prepare: () -> Unit = {},
+class RefreshJobs internal constructor(
+    private val runJob: suspend ((Boolean) -> Unit) -> Boolean,
+    private val syncSchedule: suspend () -> RefreshJobSync,
+    private val prepare: () -> Unit,
     private val release: suspend () -> Unit,
 ) {
+    constructor(
+        database: suspend () -> LibraryDatabase,
+        job: RefreshJob,
+        scheduler: RefreshJobScheduler,
+        prepare: () -> Unit = {},
+        release: suspend () -> Unit,
+    ) : this(job::run, { scheduler.apply(database().read(RefreshJobScheduler::specOf)) }, prepare, release)
+
     private val mutableStarts = MutableStateFlow(0)
 
     /** How many times the job started in this process. */
@@ -45,6 +54,7 @@ class RefreshJobs(
     /** How the latest start ended. Null while none ended. */
     val lastEnd: StateFlow<RefreshJobEnd?> = mutableLastEnd.asStateFlow()
 
+    private val scheduling = Mutex()
     private val mutableLastSync = MutableStateFlow<RefreshJobSync?>(null)
 
     /** What the latest [sync] did. Null before the first. */
@@ -59,7 +69,7 @@ class RefreshJobs(
         val end = try {
             attempt(RUN_FAILED) {
                 prepare()
-                job.run(retry)
+                runJob(retry)
             }.onFailure { retry(false) }
         } finally {
             withContext(NonCancellable) {
@@ -75,11 +85,11 @@ class RefreshJobs(
     fun describe(): String = refreshJobReport(starts.value, lastEnd.value, lastSync.value)
 
     /** Schedules or cancels the periodic job as the settings say now, and returns what it did. */
-    suspend fun sync(): RefreshJobSync {
-        val synced = attempt(SYNC_FAILED) { scheduler.apply(database().read(RefreshJobScheduler::specOf)) }.getOrDefault(RefreshJobSync.Failed)
+    suspend fun sync(): RefreshJobSync = scheduling.withLock {
+        val synced = attempt(SYNC_FAILED, syncSchedule).getOrDefault(RefreshJobSync.Failed)
         if (synced == RefreshJobSync.Rejected) Log.w(TAG, SYNC_REFUSED)
         mutableLastSync.value = synced
-        return synced
+        synced
     }
 
     private companion object {

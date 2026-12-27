@@ -94,13 +94,20 @@ class DownloadRecoveryTest {
     @Test
     fun availableStorageSchedulesOnlyWhileWorkRemains() = queueTest {
         val (one, two) = chapters(source())
+        val free = files.free
         for (chapter in listOf(one, two)) {
             files.corrupt = true
-            val (request) = enqueue(chapter)
             withScheduler { queue, calls ->
+                // A late initial visibility check must still find no room until we restore storage.
+                queue.beforeRecord = {
+                    queue.beforeRecord = {}
+                    files.free = QueueFixture.HEADROOM
+                }
+                val (request) = enqueue(chapter)
                 assertEquals(DownloadQueueStop.StorageUnavailable, queue.awaitIdle().stopped)
                 if (chapter == two) queue.cancel(request.id, DownloadState.Queued)
                 files.corrupt = false
+                files.free = free
                 queue.shown()
                 assertNull(queue.awaitIdle().stopped)
                 assertNull(request(chapter))

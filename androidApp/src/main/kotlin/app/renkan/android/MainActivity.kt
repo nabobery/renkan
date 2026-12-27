@@ -37,6 +37,7 @@ class MainActivity : ComponentActivity() {
         setContent {
             RenkanApp(
                 library = application.library,
+                settings = application.settings,
                 downloads = application.downloads.controller.collectAsState().value,
                 notificationStatus = notificationStatus,
                 onOpenNotificationSettings = { openNotificationSettings() },

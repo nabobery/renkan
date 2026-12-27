@@ -536,6 +536,58 @@ class LibraryScreenTest {
     )
 
     @Test
+    fun aNarrowLibraryKeepsRoomForDownloadsSettingsAndSourceActions() = queueTest {
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), removed = listOf(collector)))
+        val downloads = DownloadController(db, gateway, queue, scope)
+        runComposeUiTest {
+            setContent {
+                Box(Modifier.size(360.dp, 640.dp)) {
+                    LibraryScreen(library, onSources = {}, onRepositories = {}, onSettings = {}, downloads = downloads)
+                }
+            }
+            onNode(hasText("Library") and !hasClickAction()).assertIsDisplayed()
+            onNodeWithContentDescription("Download queue").assertIsDisplayed()
+            onNodeWithText("Sources").assertIsDisplayed()
+            onNodeWithContentDescription("Extension repositories").assertIsDisplayed()
+            onNodeWithText("Categories").assertDoesNotExist()
+            onNodeWithText("Removed (1)").assertDoesNotExist()
+            onNodeWithContentDescription("Library menu").performClick()
+            onNodeWithText("Settings").assertIsDisplayed()
+            onNodeWithText("Categories").assertIsDisplayed()
+            onNodeWithText("Removed (1)").performClick()
+            onNodeWithText("Collector").assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun theEmptyCategoryHintExplainsWhereToCreateOneOnNarrowAndWideScreens() = runComposeUiTest {
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard)))
+        setContent {
+            Box(Modifier.size(360.dp, 640.dp)) {
+                LibraryScreen(library, onSettings = {}, onScheduledBackups = {})
+            }
+        }
+        onNodeWithText("Backups").assertIsDisplayed()
+        onNodeWithContentDescription("More actions for Standard").performClick()
+        onNodeWithText("Categories…").performClick()
+        onNodeWithText("No categories yet. To create one, open Categories from the Library menu or the top of the library.").assertIsDisplayed()
+    }
+
+    @Test
+    fun atExpandedWidthTheSettingsMenuLeavesLibraryActionsInTheToolbar() = runComposeUiTest {
+        val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), removed = listOf(collector)))
+        setContent {
+            Box(Modifier.size(600.dp, 640.dp)) {
+                LibraryScreen(library, onSettings = {})
+            }
+        }
+        onNodeWithText("Categories").assertIsDisplayed()
+        onNodeWithText("Removed (1)").assertIsDisplayed()
+        onNodeWithContentDescription("Library menu").performClick()
+        onNodeWithText("Settings").assertIsDisplayed()
+    }
+
+    @Test
     fun staleListingRevokesCategoryFilterAndOpenDialogBeforeRetry() {
         val current = LibraryState(loaded = true, categoriesCurrent = true, listingVersion = 1,
             editions = listOf(standard.copy(categories = setOf(reading.id))), categories = listOf(reading))
