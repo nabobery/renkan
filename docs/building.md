@@ -158,7 +158,9 @@ tools/device/demo-source.py start
 
 ## Navigation
 
-**Library** lists your editions. Choose one to see its chapters and actions. In a wide window, the edition replaces recent reading beside the list. Choose **Back to editions** to return to the list. **History** lists recently read chapters. **Browse** opens **Sources** and **Extension repositories**. **More** holds device settings, downloads and backups. Each platform shows only the destinations it supports. If only Library is available, the navigation bar stays hidden.
+**Library** starts as a list. Choose **Show as grid** beside the Add buttons to see editions side by side, or **Show as list** to switch back. The choice lasts for this window. If the window is too narrow or the text too large for two tiles, the library uses the list until they fit again.
+
+Choose an edition to see its chapters and actions. In a wide window, the edition replaces recent reading beside the library. Choose **Back to editions** to return to your place. **History** lists recently read chapters. **Browse** opens **Sources** and **Extension repositories**. **More** holds device settings, downloads and backups. Each platform shows only the destinations it supports. If only Library is available, the navigation bar stays hidden.
 
 Navigation sits at the bottom in windows narrower than 600 dp and along the side in wider windows. Back returns to the screen you came from. From History, Browse or More, Back returns to Library.
 
