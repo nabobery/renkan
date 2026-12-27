@@ -71,7 +71,10 @@ class BackupExportScreenTest {
         override fun review(request: ExportRequest) { calls += request }
         override fun save() { calls += "save" }
         override fun cancel() { calls += "cancel" }
-        override fun dismiss() { calls += "dismiss" }
+        override fun dismiss() {
+            calls += "dismiss"
+            state.value = state.value.copy(step = ExportStep.Idle)
+        }
     }
 
     internal class FakeSchedule : ScheduledBackups {
@@ -258,14 +261,16 @@ class BackupExportScreenTest {
         onNodeWithText("Save the file…").assertDoesNotExist()
         onNodeWithText("1,200 titles with 15,000 chapters.").assertDoesNotExist()
         click("Review the export")
-        assertEquals(listOf<Any>("findSources", request, request), exports.calls)
-        onNodeWithText("Save the file…").assertDoesNotExist()
-        exports.state.value = loaded.copy(step = ExportStep.Reading)
         waitForIdle()
-        exports.state.value = loaded.copy(step = ExportStep.Reviewed(review))
+        assertEquals(listOf<Any>("findSources", request, "dismiss", request), exports.calls)
+        onNodeWithText("Save the file…").assertDoesNotExist()
+        runOnIdle {
+            exports.state.value = loaded.copy(step = ExportStep.Reading)
+            exports.state.value = loaded.copy(step = ExportStep.Reviewed(review.copy()))
+        }
         waitForIdle()
         click("Save the file…")
-        assertEquals("save", exports.calls.last())
+        assertEquals(1, exports.calls.count { it == "save" })
     }
 
     @Test

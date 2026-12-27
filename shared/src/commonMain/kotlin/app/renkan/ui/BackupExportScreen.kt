@@ -77,6 +77,8 @@ internal fun BackupExportScreen(exports: BackupExports, onBack: () -> Unit, modi
     }
 }
 
+private enum class ReviewAction { None, AwaitingDismissal, Requested }
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Choices(sources: List<ExportSource>, step: ExportStep, exports: BackupExports) {
@@ -142,10 +144,16 @@ private fun Choices(sources: List<ExportSource>, step: ExportStep, exports: Back
     )
     val request = liveRequest()
     val ready = paths && (target.warning == null || acknowledged)
-    // A new review can have identical counts and choices. Never reuse the one visible when Review was pressed.
-    var requestedFrom by remember(exports, request) { mutableStateOf<ExportStep?>(null) }
+    var reviewAction by remember(exports, request) { mutableStateOf(ReviewAction.None) }
+    // Observe Idle before repeating a review. StateFlow can skip Reading between two equal reviews.
+    if (reviewAction == ReviewAction.AwaitingDismissal && step == ExportStep.Idle) {
+        LaunchedEffect(exports, request) {
+            reviewAction = ReviewAction.Requested
+            exports.review(request)
+        }
+    }
     val current = when (step) {
-        is ExportStep.Reviewed -> step.review.takeIf { requestedFrom != null && step !== requestedFrom && it.request == request }
+        is ExportStep.Reviewed -> step.review.takeIf { reviewAction == ReviewAction.Requested && it.request == request }
         is ExportStep.Saving -> step.review
         is ExportStep.Saved -> step.review
         else -> null
@@ -173,14 +181,27 @@ private fun Choices(sources: List<ExportSource>, step: ExportStep, exports: Back
             } else {
                 Button(
                     onClick = {
-                        requestedFrom = exports.state.value.step
-                        exports.review(request)
+                        if (step is ExportStep.Reviewed) {
+                            reviewAction = ReviewAction.AwaitingDismissal
+                            exports.dismiss()
+                        } else {
+                            reviewAction = ReviewAction.Requested
+                            exports.review(request)
+                        }
                     },
                     modifier = action,
                     enabled = ready,
                 ) { Text("Review the export") }
             }
-            if (!busy && step != ExportStep.Idle) TextButton(onClick = exports::dismiss, modifier = action) { Text("Dismiss") }
+            if (!busy && step != ExportStep.Idle) {
+                TextButton(
+                    onClick = {
+                        reviewAction = ReviewAction.None
+                        exports.dismiss()
+                    },
+                    modifier = action,
+                ) { Text("Dismiss") }
+            }
         }
     }
 }
