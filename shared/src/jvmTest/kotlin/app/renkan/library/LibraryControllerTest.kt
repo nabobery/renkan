@@ -4,9 +4,12 @@ import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
+import app.renkan.activation.PackageApproval
+import app.renkan.activation.Sha256
 import app.renkan.backup.CountingDispatcher
 import app.renkan.backup.RestoreDriver
 import app.renkan.backup.until
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.ChapterAvailability.Changed
 import app.renkan.library.ChapterAvailability.Ready
 import app.renkan.library.ChapterAvailability.Unavailable
@@ -160,9 +163,9 @@ class LibraryControllerTest {
             afterCommit: suspend () -> Unit = {},
             database: (suspend (String) -> LibraryDatabase)? = null,
         ) = if (database == null) {
-            LibraryController(databasePath, documents, picker, grants, scope, indexer, afterCommit)
+            LibraryController(databasePath, PackageFormat.Apk, documents, picker, grants, scope, indexer, afterCommit)
         } else {
-            LibraryController(databasePath, documents, picker, grants, scope, indexer, afterCommit, open = database)
+            LibraryController(databasePath, PackageFormat.Apk, documents, picker, grants, scope, indexer, afterCommit, open = database)
         }
 
         /** A CBZ with one PNG page per label, so equal labels mean equal page bytes. */
@@ -193,6 +196,25 @@ class LibraryControllerTest {
     }
 
     @Test
+    fun theLibraryOpensForTheChosenPackageFormat() = library {
+        for (format in PackageFormat.entries) {
+            val controller = LibraryController(root.resolve("$format.db").toString(), format, PathDocuments(), picker, grants, scope)
+            try {
+                val db = controller.openDatabase()
+                val version = db.write {
+                    val id = it.catalog.addRepository("https://one.example/index.pb")
+                    val approval = PackageApproval(id, "app.one", Sha256("ab".repeat(32)), 1, Sha256("cd".repeat(32)), format)
+                    it.activation.startProbe(approval, snapshot = 0)
+                    approval
+                }
+                assertEquals(version, db.read { it.activation.record(version.packageName).probing })
+            } finally {
+                controller.close()
+            }
+        }
+    }
+
+    @Test
     fun startupReleasesAnExpiredDownloadWithoutWaitingForTheReader() = library {
         withLibrary(databasePath) { db ->
             queueFixture(db, databasePath) {
@@ -207,7 +229,7 @@ class LibraryControllerTest {
             "INSERT INTO device_setting VALUES ('download_retention', 'after:PT24H')",
         )
         val ready = CompletableDeferred<OfflineStore>()
-        val controller = LibraryController(databasePath, PathDocuments(), picker, grants, scope, offlineStore = ready::await)
+        val controller = LibraryController(databasePath, PackageFormat.Apk, PathDocuments(), picker, grants, scope, offlineStore = ready::await)
         OfflineStore.open(root.resolve("offline"), controller.openDatabase()).use { store ->
             ready.complete(store)
             try {
@@ -234,7 +256,7 @@ class LibraryControllerTest {
             val owner = ready.await()
             OfflineStore.open(folder, owner.openDatabase(), onCompleted = owner::downloadCompleted)
         }
-        val library = LibraryController(databasePath, PathDocuments(), picker, grants, scope, offlineStore = files::get)
+        val library = LibraryController(databasePath, PackageFormat.Apk, PathDocuments(), picker, grants, scope, offlineStore = files::get)
         ready.complete(library)
         val db = library.openDatabase()
         attempted.await()
@@ -336,7 +358,7 @@ class LibraryControllerTest {
             entered.send(checkNotNull(currentCoroutineContext()[Job]))
             awaitCancellation()
         }, store::get, DesktopDownloadSource, MutableStateFlow(false), DesktopNetworkPolicy(), scope, canRequest = false)
-        controller = LibraryController(databasePath, PathDocuments(), picker, grants, scope, downloads = runtime.readerRequests)
+        controller = LibraryController(databasePath, PackageFormat.Apk, PathDocuments(), picker, grants, scope, downloads = runtime.readerRequests)
         try {
             controller.idle()
             val chapter = ChapterId("chapter")
@@ -1664,7 +1686,7 @@ class LibraryControllerTest {
     @Test
     fun aFailedQueueReadAfterRemovalKeepsTheRemovalNoticeAndUndo() = library {
         remoteEdition("Remote")
-        val controller = LibraryController(databasePath, PathDocuments(), picker, grants, scope, onEditionRemoved = {
+        val controller = LibraryController(databasePath, PackageFormat.Apk, PathDocuments(), picker, grants, scope, onEditionRemoved = {
             error("Could not read the queue")
         })
         try {
@@ -1685,7 +1707,7 @@ class LibraryControllerTest {
         remoteEdition("Remote")
         val stopped = CompletableDeferred<EditionId>()
         lateinit var controller: LibraryController
-        controller = LibraryController(databasePath, PathDocuments(), picker, grants, scope, onEditionRemoved = { id ->
+        controller = LibraryController(databasePath, PackageFormat.Apk, PathDocuments(), picker, grants, scope, onEditionRemoved = { id ->
             if (controller.openDatabase().read { it.edition(id)?.removedAt != null }) stopped.complete(id)
         })
         val remote = controller.idle().edition("Remote")
@@ -1981,7 +2003,7 @@ class LibraryControllerTest {
                 }
             }
         }
-        val controller = open(database = { path -> LibraryDatabase.open(path, driver) })
+        val controller = open(database = { path -> LibraryDatabase.open(path, driver, PackageFormat.Apk) })
         try {
             check(opening.await(10, SECONDS))
             val closing = controller.closeInBackground()
@@ -2000,7 +2022,7 @@ class LibraryControllerTest {
     fun aLibraryWhoseScopeIsAlreadyCancelledDoesNotLeaveCallersWaitingForItsDatabase() = library {
         val opens = AtomicInteger()
         val cancelled = CoroutineScope(SupervisorJob().apply { cancel() })
-        val controller = open(scope = cancelled, database = { path -> opens.incrementAndGet(); LibraryDatabase.open(path) })
+        val controller = open(scope = cancelled, database = { path -> opens.incrementAndGet(); LibraryDatabase.open(path, PackageFormat.Apk) })
 
         val failure = runCatching { withTimeout(5_000) { controller.openDatabase() } }.exceptionOrNull()
 
@@ -2550,7 +2572,7 @@ class LibraryControllerTest {
         val driver = RestoreDriver()
         val tasks = CountingDispatcher()
         val published = CoroutineScope(SupervisorJob() + tasks)
-        val controller = open(scope = published, database = { path -> LibraryDatabase.open(path, driver) })
+        val controller = open(scope = published, database = { path -> LibraryDatabase.open(path, driver, PackageFormat.Apk) })
         val publishing = CompletableDeferred<Unit>()
         val release = CountDownLatch(1)
         try {
@@ -2626,7 +2648,7 @@ class LibraryControllerTest {
         val driver = RestoreDriver()
         val tasks = CountingDispatcher()
         val published = CoroutineScope(SupervisorJob() + tasks)
-        val controller = open(scope = published, database = { path -> LibraryDatabase.open(path, driver) })
+        val controller = open(scope = published, database = { path -> LibraryDatabase.open(path, driver, PackageFormat.Apk) })
         val holding = CompletableDeferred<Unit>()
         val released = CountDownLatch(1)
         val began = AtomicInteger()
@@ -2706,7 +2728,7 @@ class LibraryControllerTest {
         val driver = RestoreDriver()
         val tasks = CountingDispatcher()
         val published = CoroutineScope(SupervisorJob() + tasks)
-        val controller = open(scope = published, database = { path -> LibraryDatabase.open(path, driver) })
+        val controller = open(scope = published, database = { path -> LibraryDatabase.open(path, driver, PackageFormat.Apk) })
         val holding = CompletableDeferred<Unit>()
         val released = CountDownLatch(1)
         val began = AtomicInteger()

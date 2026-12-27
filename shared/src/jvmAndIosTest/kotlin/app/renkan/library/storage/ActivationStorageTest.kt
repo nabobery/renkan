@@ -11,6 +11,7 @@ import app.renkan.catalog.CatalogDecoding
 import app.renkan.catalog.CatalogFixtures
 import app.renkan.catalog.CatalogFixtures.extension
 import app.renkan.catalog.CatalogFixtures.source
+import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.SourceCatalog
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -34,7 +35,7 @@ class ActivationStorageTest {
         catalog.activateCatalog(catalog.beginRefresh(id), published, Instant.fromEpochSeconds(1))
 
     private fun version(repository: RepositoryId?, code: Long, packageName: String = name) =
-        PackageApproval(repository, packageName, key, code, Sha256(code.toString().padStart(64, '0')))
+        PackageApproval(repository, packageName, key, code, Sha256(code.toString().padStart(64, '0')), PackageFormat.Apk)
 
     private fun LibraryWriter.install(version: PackageApproval) {
         activation.startProbe(version, snapshot = checkNotNull(catalog.repository(checkNotNull(version.repositoryId))).snapshot)

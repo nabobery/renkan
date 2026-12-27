@@ -3,6 +3,7 @@ package app.renkan.library.storage
 import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import androidx.sqlite.execSQL
+import app.renkan.catalog.PackageFormat
 import kotlinx.coroutines.runBlocking
 
 /** Creates a new empty directory and returns its path. */
@@ -28,7 +29,7 @@ suspend fun <T> LibraryDatabase.useThenClose(block: suspend (LibraryDatabase) ->
     }
 
 suspend fun <T> withLibrary(path: String, block: suspend (LibraryDatabase) -> T): T =
-    LibraryDatabase.open(path).useThenClose(block)
+    LibraryDatabase.open(path, PackageFormat.Apk).useThenClose(block)
 
 /** Every row the reader returns, including identities, in a form tests compare exactly. */
 suspend fun LibraryDatabase.contents(): List<String> = read { it.describe(withIds = true) }

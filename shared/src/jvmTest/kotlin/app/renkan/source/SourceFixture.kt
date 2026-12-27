@@ -7,6 +7,7 @@ import app.renkan.activation.Sha256
 import app.renkan.catalog.CatalogDecoder
 import app.renkan.catalog.CatalogDecoding
 import app.renkan.catalog.CatalogFixtures
+import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.SourceId
 import app.renkan.library.storage.LibraryDatabase
 import app.renkan.library.storage.LibraryWriter
@@ -33,7 +34,7 @@ internal object SourceFixture {
     fun LibraryWriter.approveExtension(packageName: String = KOMGA, versionCode: Long = 1, address: String = "https://$packageName.example/index.pb"): SourceOrigin {
         activation.record(packageName).active?.takeIf { it.versionCode == versionCode }?.let { return SourceOrigin(it.repositoryId!!, it.signer) }
         val id = listExtension(packageName, versionCode, address)
-        val version = PackageApproval(id, packageName, signer, versionCode, digest(versionCode))
+        val version = PackageApproval(id, packageName, signer, versionCode, digest(versionCode), PackageFormat.Apk)
         activation.startProbe(version, checkNotNull(catalog.repository(id)).snapshot)
         activation.activate(version)
         return SourceOrigin(id, signer)

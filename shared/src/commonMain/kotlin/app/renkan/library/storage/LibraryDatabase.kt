@@ -488,17 +488,15 @@ class LibraryDatabase private constructor(private val connection: SQLiteConnecti
     companion object {
         /**
          * Opens the library at [path], creating it when the file is new or empty. When the caller is
-         * cancelled before this returns, the file is closed again.
+         * cancelled before this returns, the file is closed again. Activation records are device-local.
+         * Use the same [packageFormat] every time this library opens.
          *
          * @throws UnsupportedLibraryDatabaseException when the file belongs to another application,
          *   has a newer schema or has broken references. The file is left unchanged.
          */
-        suspend fun open(path: String): LibraryDatabase = open(path, BundledSQLiteDriver())
-
-        /** Activation records are device-local. Use the same package format every time this library opens. */
         suspend fun open(path: String, packageFormat: PackageFormat): LibraryDatabase = open(path, BundledSQLiteDriver(), packageFormat)
 
-        internal suspend fun open(path: String, driver: SQLiteDriver, packageFormat: PackageFormat = PackageFormat.Apk): LibraryDatabase {
+        internal suspend fun open(path: String, driver: SQLiteDriver, packageFormat: PackageFormat): LibraryDatabase {
             var opened: LibraryDatabase? = null
             try {
                 return withContext(Dispatchers.IO) {

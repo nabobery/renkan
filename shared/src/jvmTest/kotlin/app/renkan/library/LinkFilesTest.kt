@@ -2,6 +2,7 @@ package app.renkan.library
 
 import app.renkan.backup.CountingDispatcher
 import app.renkan.backup.until
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.LibraryActivity.Adding
 import app.renkan.library.LibraryActivity.Linking
 import app.renkan.library.access.ChapterPicker
@@ -114,9 +115,9 @@ class LinkFilesTest {
             afterCommit: suspend () -> Unit = {},
             database: (suspend (String) -> LibraryDatabase)? = null,
         ) = if (database == null) {
-            LibraryController(databasePath, documents, picker, grants, scope, LocalChapterIndexer(), afterCommit)
+            LibraryController(databasePath, PackageFormat.Apk, documents, picker, grants, scope, LocalChapterIndexer(), afterCommit)
         } else {
-            LibraryController(databasePath, documents, picker, grants, scope, LocalChapterIndexer(), afterCommit, open = database)
+            LibraryController(databasePath, PackageFormat.Apk, documents, picker, grants, scope, LocalChapterIndexer(), afterCommit, open = database)
         }
 
         /** A CBZ with one PNG page per label, so equal labels mean equal page bytes. */
@@ -452,7 +453,7 @@ class LinkFilesTest {
     private fun linkWriteFailure(committed: Boolean, unreadable: Boolean) = library {
         val seeded = seed()
         val driver = LinkDriver()
-        val controller = open(database = { LibraryDatabase.open(it, driver) })
+        val controller = open(database = { LibraryDatabase.open(it, driver, PackageFormat.Apk) })
         try {
             val chapter = controller.memberChapters().first()
             picker.choose(archive("Linked/Chapter.cbz", "1"))

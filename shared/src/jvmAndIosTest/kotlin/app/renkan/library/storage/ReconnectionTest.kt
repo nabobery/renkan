@@ -8,6 +8,7 @@ import androidx.sqlite.driver.bundled.BundledSQLiteDriver
 import app.renkan.activation.Sha256
 import app.renkan.backup.RenkanCopy
 import app.renkan.backup.manual
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.Agreement
 import app.renkan.library.storage.SourceLinkFixture.linkWrite
 import app.renkan.source.SourceQuery
@@ -353,7 +354,7 @@ class ReconnectionTest {
                 }
             }
         }
-        LibraryDatabase.open(path, driver).useThenClose { db ->
+        LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db ->
             val match = db.reviewReconnection(seed.edition, seed.source, listing, seed.match, Agreement())
             val before = stored(path)
             assertFailsWith<CancellationException> { withContext(job) { db.confirmReconnection(match) } }
@@ -368,7 +369,7 @@ class ReconnectionTest {
         val job = Job()
         val agreement = Agreement()
         val driver = CommitDriver()
-        LibraryDatabase.open(path, driver).useThenClose { db ->
+        LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db ->
             val match = db.reviewReconnection(seed.edition, seed.source, listing, seed.match, agreement)
             driver.atCommit = {
                 job.cancel()
@@ -394,7 +395,7 @@ class ReconnectionTest {
     fun aLostCommitAnswerIsReadBackWithoutRepeatingTheTransfer() = libraryTest { path ->
         val seed = recover(path)
         val driver = CommitDriver()
-        LibraryDatabase.open(path, driver).useThenClose { db ->
+        LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db ->
             val match = db.reviewReconnection(seed.edition, seed.source, listing, seed.match, Agreement())
             driver.afterCommit = { error("Lost answer") }
             assertEquals(ReconnectionResult.Reconnected, db.confirmReconnection(match))
@@ -407,7 +408,7 @@ class ReconnectionTest {
     fun aFailedReadBackLeavesOnlyTheOutcomeToCheck() = libraryTest { path ->
         val seed = recover(path)
         val driver = CommitDriver()
-        LibraryDatabase.open(path, driver).useThenClose { db ->
+        LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db ->
             val match = db.reviewReconnection(seed.edition, seed.source, listing, seed.match, Agreement())
             driver.writes = 0
             driver.afterCommit = { driver.failNextRead = true }

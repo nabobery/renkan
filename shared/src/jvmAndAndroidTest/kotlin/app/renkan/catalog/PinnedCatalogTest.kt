@@ -35,7 +35,7 @@ class PinnedCatalogTest {
         assertEquals(1_732, packages.map { it.packageName }.toSet().size)
         assertEquals(1_732, packages.count { it.extensionLibrary == "1.6" })
         assertEquals(1_732, packages.count { it.apkUrl.isNotEmpty() && it.jarUrl.isNotEmpty() })
-        assertEquals(1_732, packages.count { it.support == PackageSupport.Supported })
+        assertEquals(1_732, packages.count { it.support(PackageHost.Android) == PackageSupport.Supported })
         assertEquals(125, packages.count { it.sources.size > 1 })
 
         val sources = catalog.sources

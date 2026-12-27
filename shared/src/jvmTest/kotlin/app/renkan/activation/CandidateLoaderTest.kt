@@ -44,7 +44,7 @@ import kotlinx.coroutines.withTimeout
 class CandidateLoaderTest {
 
     private val directory: Path = Files.createTempDirectory("renkan-candidates")
-    private val files = PackageFiles(directory, maxBytes = 1_000)
+    private val files = PackageFiles.android(directory, maxBytes = 1_000)
     private val key = Sha256("ab".repeat(32))
     private val name = "app.example.one"
     private val bytes = byteArrayOf(1, 2, 3)
@@ -86,7 +86,7 @@ class CandidateLoaderTest {
         write { writer -> writer.catalog.addRepository("https://one.example/index.pb").also { writer.publish(it, apkUrl, library) } }
 
     private fun inspected(file: Path, signer: Sha256 = key) =
-        InspectedPackage(name, 20, "1.6", setOf(signer), if (Files.readAllBytes(file).contentEquals(bytes)) digest else Sha256("0".repeat(64)), ContentWarning.Safe, listOf("app.example.One"))
+        InspectedPackage(name, 20, "1.6", setOf(signer), if (Files.readAllBytes(file).contentEquals(bytes)) digest else Sha256("0".repeat(64)), ContentWarning.Safe, listOf("app.example.One"), format = PackageFormat.Apk)
 
     private fun loader(db: LibraryDatabase, transport: Transport, deadline: Duration = 60.seconds, inspector: PackageInspector = PackageInspector(::inspected)) =
         CandidateLoader({ db }, RepositoryFetcher(transport), files, inspector, deadline)
@@ -180,7 +180,7 @@ class CandidateLoaderTest {
         val signer = SignedJarFixtures.digest(signing.certificate.encoded)
         val id = withLibrary(path) { db ->
             val id = db.repository()
-            val android = PackageApproval(id, name, signer, 19, digest)
+            val android = PackageApproval(id, name, signer, 19, digest, PackageFormat.Apk)
             db.write { it.publish(id, jarUrl = "https://one.example/one.jar", signer = signer) }
             db.write { it.activation.startProbe(android, 2) }
             db.write { it.activation.activate(android) }
@@ -207,12 +207,12 @@ class CandidateLoaderTest {
 
             val checked = assertIs<CandidateLoad.Checked>(loader(db, serving).load(id, name))
 
-            assertEquals(CandidateVerdict.NeedsApproval(PackageApproval(id, name, key, 20, digest), listOf(ApprovalReason.NotYetApproved)), checked.verdict)
+            assertEquals(CandidateVerdict.NeedsApproval(PackageApproval(id, name, key, 20, digest, PackageFormat.Apk), listOf(ApprovalReason.NotYetApproved)), checked.verdict)
             assertEquals(1, checked.snapshot)
             assertContentEquals(bytes, Files.readAllBytes(assertNotNull(files.find(checked.candidate.stagedDigest))))
             assertEquals(ActivationRecord(), db.read { it.activation.record(name) })
             // What was checked is what a probe can start with.
-            db.write { it.activation.startProbe(PackageApproval(id, name, key, 20, digest), checked.snapshot) }
+            db.write { it.activation.startProbe(PackageApproval(id, name, key, 20, digest, PackageFormat.Apk), checked.snapshot) }
         }
     }
 
@@ -224,10 +224,10 @@ class CandidateLoaderTest {
                 it.activation.startProbe(version, 1)
                 it.activation.activate(version)
             }
-            activate(PackageApproval(id, name, key, 19, Sha256("1".repeat(64))))
+            activate(PackageApproval(id, name, key, 19, Sha256("1".repeat(64)), PackageFormat.Apk))
             assertIs<CandidateVerdict.Eligible>(assertIs<CandidateLoad.Checked>(loader(db, serving).load(id, name)).verdict)
 
-            activate(PackageApproval(id, name, key, 21, Sha256("2".repeat(64))))
+            activate(PackageApproval(id, name, key, 21, Sha256("2".repeat(64)), PackageFormat.Apk))
             assertEquals(
                 CandidateVerdict.Rejected(listOf(CandidateProblem.OlderThanActive(active = 21, found = 20))),
                 assertIs<CandidateLoad.Checked>(loader(db, serving).load(id, name)).verdict,

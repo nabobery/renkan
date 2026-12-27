@@ -1,5 +1,6 @@
 package app.renkan.library.storage
 
+import app.renkan.catalog.PackageFormat
 import kotlin.time.Instant
 import kotlinx.coroutines.runBlocking
 
@@ -26,7 +27,7 @@ object ReadingPositionChild {
     @JvmStatic
     fun main(args: Array<String>): Unit = runBlocking {
         val (scenario, path) = args
-        val db = LibraryDatabase.open(path)
+        val db = LibraryDatabase.open(path, PackageFormat.Apk)
         val chapterId = db.read { reader -> reader.series().flatMap { reader.editions(it.id) }.flatMap { reader.chapters(it.id) } }.single().id
         val revision = db.read { it.manifestRevisions(chapterId).last() }
         val update = ReadingPositionUpdate(

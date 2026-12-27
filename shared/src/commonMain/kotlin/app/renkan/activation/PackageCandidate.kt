@@ -36,7 +36,7 @@ data class InspectedPackage(
     val entryClasses: List<String>,
     /** Whether its code looks for the modules of a Runtime. */
     val usesRuntime: Boolean = false,
-    val format: PackageFormat = PackageFormat.Apk,
+    val format: PackageFormat,
     val versionName: String? = null,
     val containsAndroidCode: Boolean = false,
 )
@@ -76,7 +76,7 @@ data class PackageApproval(
     val signer: Sha256,
     val versionCode: Long,
     val digest: Sha256,
-    val format: PackageFormat = PackageFormat.Apk,
+    val format: PackageFormat,
 )
 
 sealed interface CandidateVerdict {

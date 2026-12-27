@@ -49,6 +49,7 @@ import app.renkan.catalog.ContentChoices
 import app.renkan.catalog.ContentKind
 import app.renkan.catalog.ContentWarning
 import app.renkan.catalog.ListedPackage
+import app.renkan.catalog.PackageHost
 import app.renkan.catalog.PackageSupport
 import app.renkan.catalog.SourceCatalog
 import app.renkan.catalog.SourceRepositories
@@ -68,7 +69,9 @@ internal fun RepositoryCatalogScreen(
     modifier: Modifier = Modifier,
     extensions: Extensions? = null,
 ) {
-    val installed = extensions?.state?.collectAsState()?.value
+    val host = repositories.host
+    val activation = extensions.takeIf { host == PackageHost.Android }
+    val installed = activation?.state?.collectAsState()?.value
     val state = repositories.state.collectAsState().value
     val repository = state.repositories.firstOrNull { it.id == id }
     val catalog = state.opened?.takeIf {
@@ -76,8 +79,8 @@ internal fun RepositoryCatalogScreen(
     }?.catalog
     var expanded by rememberSaveable(stateSaver = listSaver<Set<String>, String>({ it.toList() }, { it.toSet() })) { mutableStateOf(emptySet()) }
     val listed = remember(catalog, state.choices) { catalog?.listedBy(state.choices) }
-    val (supported, unsupported) = remember(listed) {
-        listed?.packages.orEmpty().partition { it.extension.support == PackageSupport.Supported }
+    val (supported, unsupported) = remember(listed, host) {
+        listed?.packages.orEmpty().partition { it.extension.support(host) == PackageSupport.Supported }
     }
     Scaffold(
         modifier = modifier,
@@ -118,14 +121,27 @@ internal fun RepositoryCatalogScreen(
                 )
             }
             installed?.unreadyExplanation()?.let { item(key = "extensions") { Explanation(it) } }
+            val announced = if (state.notice == null && repository.failure == null && repository.question == null) {
+                installed?.extensions?.firstOrNull { it.step != null || it.question != null || it.problem != null }
+            } else null
             val controls: @Composable (CatalogPackage) -> Unit = { extension ->
-                if (extensions != null && installed != null && installed.unreadyExplanation() == null) {
-                    ExtensionControls(installed.of(extension.packageName), extensions, extension.packageName, state.choices, offer = id to extension)
+                if (activation != null && installed != null && installed.unreadyExplanation() == null) {
+                    val status = installed.of(extension.packageName)
+                    val question = status?.question
+                    val current = question == null || (question.repositoryId == id && question.snapshot == repository.snapshot)
+                    ExtensionControls(
+                        status = if (current) status else status?.copy(question = null),
+                        extensions = activation,
+                        packageName = extension.packageName,
+                        choices = state.choices,
+                        announce = announced?.packageName == extension.packageName,
+                        offer = (id to extension).takeIf { current && extension.support(host) == PackageSupport.Supported },
+                    )
                 }
             }
             val toggle: (String) -> Unit = { expanded = expanded.toggled(it) }
-            extensionSection("Extensions", supported, expanded, controls, toggle)
-            extensionSection("Unsupported extensions", unsupported, expanded, controls, toggle)
+            extensionSection("Extensions", supported, expanded, host, catalog.repository.signingKey, controls, toggle)
+            extensionSection("Unsupported extensions", unsupported, expanded, host, catalog.repository.signingKey, controls, toggle)
         }
     }
 }
@@ -192,6 +208,8 @@ private fun LazyListScope.extensionSection(
     title: String,
     packages: List<ListedPackage>,
     expanded: Set<String>,
+    host: PackageHost,
+    signingKey: String,
     controls: @Composable (CatalogPackage) -> Unit,
     onToggle: (String) -> Unit,
 ) {
@@ -202,7 +220,7 @@ private fun LazyListScope.extensionSection(
         item(key = "package:$name", contentType = "package") {
             Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                 if (index > 0) HorizontalDivider()
-                Extension(listed, name in expanded, onToggle = { onToggle(name) })
+                Extension(listed, host, signingKey, name in expanded, onToggle = { onToggle(name) })
                 controls(listed.extension)
             }
         }
@@ -212,18 +230,24 @@ private fun LazyListScope.extensionSection(
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun Extension(listed: ListedPackage, expanded: Boolean, onToggle: () -> Unit) {
+private fun Extension(listed: ListedPackage, host: PackageHost, signingKey: String, expanded: Boolean, onToggle: () -> Unit) {
     val extension = listed.extension
+    val offer = extension.offer(host)
     Text(extension.name.ifBlank { extension.packageName }, style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
     RepositoryDetail("Package", extension.packageName)
     FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
         RepositoryDetail("Version", extension.versionName)
+        offer?.let { RepositoryDetail("Format", it.format.name.uppercase()) }
         RepositoryDetail("Languages", listed.sources.map { it.language }.distinct().sorted().joinToString { languageLabel(it) }.ifEmpty { "none" })
         Text(extension.contentWarning.label(), style = MaterialTheme.typography.labelMedium)
     }
-    (extension.support as? PackageSupport.Unsupported)?.let { unsupported ->
+    if (host == PackageHost.Desktop && offer != null) {
+        RepositoryDetail("Signer stated by repository", signingKey)
+        Explanation("Renkan cannot run desktop extensions yet.")
+    }
+    (extension.support(host) as? PackageSupport.Unsupported)?.let { unsupported ->
         Text(
-            "Not supported: ${unsupported.reasons.distinct().joinToString("; ") { it.label() }}",
+            "Not supported: ${unsupported.label()}",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.error,
         )
@@ -270,7 +294,19 @@ private fun ContentKind.label(): String = when (this) {
     ContentKind.Unrecognized -> "Unknown warning"
 }
 
-internal fun ContentWarning.label(): String = ContentKind.of(this)?.let { "Content: ${it.label()}" } ?: "Content: Declared safe"
+internal fun ContentWarning.label(): String = "Content: ${description()}"
+
+internal fun ContentWarning.description(): String = ContentKind.of(this)?.label() ?: "Declared safe"
+
+internal fun PackageSupport.Unsupported.label(): String = buildList {
+    reasons.distinct().mapTo(this) { it.label() }
+    when (missingFor) {
+        PackageHost.Desktop -> add("no desktop package")
+        PackageHost.Other -> add("extensions are unavailable on this device")
+        PackageHost.Android -> add("no Android package")
+        null -> Unit
+    }
+}.joinToString("; ")
 
 internal fun UnsupportedReason.label(): String = when (this) {
     is UnsupportedReason.ExtensionLibrary -> "extension library ${declared.ifBlank { "not stated" }}"

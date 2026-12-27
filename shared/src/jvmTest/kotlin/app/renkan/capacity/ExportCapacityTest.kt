@@ -17,6 +17,7 @@ import app.renkan.backup.ExportSource
 import app.renkan.backup.ExportStep
 import app.renkan.backup.ExportTarget
 import app.renkan.backup.androidContents
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
@@ -107,7 +108,7 @@ internal object ExportTrial {
         }
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val library = LibraryController(
-            path, PathDocuments(), picker, NoGrants, scope,
+            path, PackageFormat.Apk, PathDocuments(), picker, NoGrants, scope,
             reading = PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), 16 * MIB)), DesktopPageImaging()),
         )
         // The launcher's share: what is left beside an open chapter's budgets and the rest of the app.

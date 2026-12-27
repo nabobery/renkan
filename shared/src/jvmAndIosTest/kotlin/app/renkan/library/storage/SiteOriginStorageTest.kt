@@ -7,6 +7,7 @@ import app.renkan.catalog.CatalogDecoding
 import app.renkan.catalog.CatalogFixtures
 import app.renkan.catalog.CatalogFixtures.extension
 import app.renkan.catalog.CatalogFixtures.source
+import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.SourceId
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -26,7 +27,7 @@ class SiteOriginStorageTest {
         val id = catalog.addRepository("https://one.example/index.pb")
         val index = CatalogFixtures.store(listOf(extension(packageName, listOf(source(7)), versionCode = 1)), signingKey = signer.hex)
         catalog.activateCatalog(catalog.beginRefresh(id), assertIs<CatalogDecoding.Decoded>(CatalogDecoder.decode(index)).catalog, Instant.fromEpochSeconds(1))
-        val version = PackageApproval(id, packageName, signer, 1, Sha256("1".padStart(64, '0')))
+        val version = PackageApproval(id, packageName, signer, 1, Sha256("1".padStart(64, '0')), PackageFormat.Apk)
         activation.startProbe(version, checkNotNull(catalog.repository(id)).snapshot)
         activation.activate(version)
         return SourceOrigin(id, signer)

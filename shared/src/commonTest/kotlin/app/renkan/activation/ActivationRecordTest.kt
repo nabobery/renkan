@@ -1,5 +1,6 @@
 package app.renkan.activation
 
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.storage.RepositoryId
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -9,7 +10,7 @@ import kotlin.test.assertNull
 class ActivationRecordTest {
 
     private fun version(code: Long, digest: String = code.toString(), repository: String = "r1") =
-        PackageApproval(RepositoryId(repository), "app.example.one", Sha256("ab".repeat(32)), code, Sha256(digest.padStart(64, '0')))
+        PackageApproval(RepositoryId(repository), "app.example.one", Sha256("ab".repeat(32)), code, Sha256(digest.padStart(64, '0')), PackageFormat.Apk)
 
     private val old = version(19)
     private val current = version(20)

@@ -1,6 +1,7 @@
 package app.renkan.library.offline
 
 import app.renkan.activation.ActivePackages
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.ChapterDownload
 import app.renkan.library.DownloadAgainState
 import app.renkan.library.LibraryController
@@ -138,7 +139,7 @@ class OfflineReadingTest {
         val offline = OfflineChapters({ stores.await() })
         val downloads = Downloads({ library.openDatabase() }, { stores.await() }, gateway, clock = { Instant.fromEpochSeconds(9) })
         val library: LibraryController = LibraryController(
-            root.resolve("library.db").toString(), PathDocuments(), NoPicker, NoGrants, scope, PageReading(resources, DesktopPageImaging()), gateway,
+            root.resolve("library.db").toString(), PackageFormat.Apk, PathDocuments(), NoPicker, NoGrants, scope, PageReading(resources, DesktopPageImaging()), gateway,
             offline = offline, downloads = downloads,
         )
 

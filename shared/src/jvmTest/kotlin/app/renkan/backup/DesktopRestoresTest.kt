@@ -1,5 +1,6 @@
 package app.renkan.backup
 
+import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.proto
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ChapterPicker
@@ -65,10 +66,10 @@ class DesktopRestoresTest {
     private class Desktop(path: String, available: Long, freeSpace: ((Path) -> Long)?) {
         val driver = RestoreDriver()
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val library = LibraryController(path, PathDocuments(), object : ChapterPicker {
+        val library = LibraryController(path, PackageFormat.Apk, PathDocuments(), object : ChapterPicker {
             override suspend fun pickArchive() = error("Unexpected archive")
             override suspend fun pickFolder() = error("Unexpected folder")
-        }, NoGrants, scope, LocalChapterIndexer(), {}, null, open = { LibraryDatabase.open(it, driver) })
+        }, NoGrants, scope, LocalChapterIndexer(), {}, null, open = { LibraryDatabase.open(it, driver, PackageFormat.Apk) })
         val restores = if (freeSpace == null) DesktopRestores(library, Path.of("$path.backups"), available, scope)
         else DesktopRestores(library, Path.of("$path.backups"), available, scope, freeSpace)
 

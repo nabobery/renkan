@@ -48,6 +48,7 @@ import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.v2.runComposeUiTest
 import app.renkan.activation.Sha256
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.Agreement
 import app.renkan.library.ChapterAvailability
 import app.renkan.library.ChapterDownload
@@ -365,7 +366,7 @@ class LibraryScreenTest {
             override suspend fun pickArchive() = null
             override suspend fun pickFolder() = null
         }
-        val library = LibraryController(path, PathDocuments(), picker, NoGrants, owner)
+        val library = LibraryController(path, PackageFormat.Apk, PathDocuments(), picker, NoGrants, owner)
         try {
             queueFixture(library.openDatabase(), path) {
                 val chapter = chapters(source()).first()

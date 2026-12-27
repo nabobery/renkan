@@ -324,7 +324,8 @@ On Android, **Extension repositories** under **Browse** lists the repositories y
 
 ### Extensions
 
-- **Install** downloads an extension of at most 4 MiB and checks its signature, name and version against the repository's list. Renkan then shows the signing key and asks you to approve it. If the file is on another server, Renkan names that server and asks first.
+- **Install** downloads an extension of at most 4 MiB and checks its signature, name and version against the repository's list. If the file is on another server, Renkan names that server and asks first.
+- When approval is needed, review the repository, package, version, format and signing key. Renkan explains why it asks, shows the package's content warning and compares the listed sources with those the installed version last provided, when known. **Approve and try** starts the trial. **Cancel** declines without starting it.
 - Renkan first tries an approved version in a separate process that cannot reach your library, files or network. The version becomes active only if it starts within 30 seconds. **Cancel installation** stops the download or the trial.
 - An extension must be signed with APK signature scheme 2, alone or with later schemes, so that the signature covers the whole file. It may expand to at most 32 MiB.
 - Renkan provides version 1.6 of the library extensions are built against. One that needs a part Renkan does not have is reported as incompatible.

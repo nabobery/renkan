@@ -11,6 +11,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -51,6 +52,8 @@ import app.renkan.catalog.ContentKind
 import app.renkan.catalog.ContentWarning
 import app.renkan.catalog.OpenedCatalog
 import app.renkan.catalog.OriginUse
+import app.renkan.catalog.PackageFormat
+import app.renkan.catalog.PackageHost
 import app.renkan.catalog.RepositoriesState
 import app.renkan.catalog.RepositoryQuestion
 import app.renkan.catalog.SourceCatalog
@@ -72,7 +75,11 @@ import kotlinx.coroutines.flow.update
 @OptIn(ExperimentalTestApi::class)
 class RepositoriesScreenTest {
 
-    internal class FakeRepositories(state: RepositoriesState, private val catalog: SourceCatalog? = null) : SourceRepositories {
+    internal class FakeRepositories(
+        state: RepositoriesState,
+        private val catalog: SourceCatalog? = null,
+        override val host: PackageHost = PackageHost.Android,
+    ) : SourceRepositories {
         override val state = MutableStateFlow(state)
         val calls = mutableListOf<String>()
         val answers = mutableListOf<Pair<RepositoryId, RepositoryQuestion>>()
@@ -124,7 +131,10 @@ class RepositoriesScreenTest {
     private class FakeExtensions(initial: ExtensionsState) : Extensions {
         override val state = MutableStateFlow(initial)
         override fun install(repositoryId: RepositoryId, packageName: String) = error("Unexpected install")
-        override fun answer(packageName: String, question: ExtensionQuestion, allow: Boolean) = error("Unexpected answer")
+        val answers = mutableListOf<Pair<ExtensionQuestion, Boolean>>()
+        override fun answer(packageName: String, question: ExtensionQuestion, allow: Boolean) {
+            answers += question to allow
+        }
         override fun check(packageName: String) = error("Unexpected check")
         override fun cancel(packageName: String) = error("Unexpected cancellation")
         override fun remove(packageName: String) = error("Unexpected removal")
@@ -532,6 +542,37 @@ class RepositoriesScreenTest {
     }
 
     @Test
+    fun onlyTheHostsArtifactIsGroupedUnderExtensions() {
+        val apk = extension("Phone", source(1, "phone", "en"))
+        val jar = extension("Computer", source(2, "computer", "en")).copy(apkUrl = "", jarUrl = "https://one.example/a.jar")
+        for ((host, supported, unsupported) in listOf(
+            Triple(PackageHost.Android, apk, jar),
+            Triple(PackageHost.Desktop, jar, apk),
+        )) {
+            val list = catalog.copy(packages = listOf(unsupported, supported))
+            val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), list, host)
+            ui(repositories) {
+                openRepositories()
+                click("Show extensions")
+                scrollTo("Unsupported extensions")
+                val rows = listOf("Extensions", supported.name, "Unsupported extensions", unsupported.name)
+                val positions = rows.map { onNode(heading and hasText(it)).fetchSemanticsNode().positionInRoot.y }
+                assertEquals(positions.sorted(), positions, host.name)
+            }
+        }
+    }
+
+    @Test
+    fun refreshingTheListingHidesThePendingConsentBeforeExtensionStateCatchesUp() = withCatalogActions { repositories ->
+        repositories.state.update { state ->
+            val refreshed = checkNotNull(state.opened).copy(snapshot = 2)
+            state.copy(repositories = listOf(one.copy(snapshot = 2)), opened = refreshed)
+        }
+        assertShown("Package: app.Pending")
+        assertAbsent("Approve and try")
+    }
+
+    @Test
     fun unsupportedListingsKeepAllReasonsAndSourceDetails() {
         val unsupported = extension("Future", source(0, "reserved", "en"), library = "1.7").copy(apkUrl = "")
         val list = catalog.copy(packages = listOf(unsupported))
@@ -709,7 +750,7 @@ class RepositoriesScreenTest {
         }
     }
 
-    private val active = PackageApproval(one.id, "app.Nihongo", Sha256("ab".repeat(32)), 1, Sha256("cd".repeat(32)))
+    private val active = PackageApproval(one.id, "app.Nihongo", Sha256("ab".repeat(32)), 1, Sha256("cd".repeat(32)), PackageFormat.Apk)
     private val installed = ExtensionStatus(active.packageName, active = active)
 
     @Test
@@ -776,7 +817,7 @@ class RepositoriesScreenTest {
         val list = catalog.copy(packages = catalog.packages + pending)
         val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), list)
         val question = ExtensionQuestion.Approve(
-            one.id, published.name, pending, active.copy(packageName = pending.packageName), listOf(ApprovalReason.NotYetApproved),
+            one.id, published.name, pending, active.copy(packageName = pending.packageName), listOf(ApprovalReason.NotYetApproved), 1, ContentWarning.Safe, null,
         )
         val asked = ExtensionStatus(pending.packageName, question = question)
         val extensions = FakeExtensions(ExtensionsState(loaded = true, extensions = listOf(installed, asked)))
@@ -828,6 +869,32 @@ class RepositoriesScreenTest {
         for (label in listOf("All languages", "en", "ja")) {
             onNodeWithText(label).assertHeightIsAtLeast(48.dp)
         }
+    }
+
+    @Test
+    fun consentAndCancellationAreReachableAtLargeTextSize() = runComposeUiTest {
+        val pending = catalog.packages.last()
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)
+        val question = ExtensionQuestion.Approve(one.id, published.name, pending, active, listOf(ApprovalReason.NotYetApproved), 1, ContentWarning.Safe, null)
+        val asked = ExtensionStatus(pending.packageName, question = question)
+        val extensions = FakeExtensions(ExtensionsState(loaded = true, extensions = listOf(asked)))
+        repositories.open(one.id)
+        setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                RenkanTheme(darkTheme = true) {
+                    RepositoryCatalogScreen(one.id, repositories, onBack = {}, modifier = Modifier.size(360.dp, 640.dp), extensions = extensions)
+                }
+            }
+        }
+        assertShown("Signing key: ${active.signer}")
+        assertShown("Package format: APK")
+        onAllNodes(polite).assertCountEquals(1)
+        for (label in listOf("Cancel", "Approve and try")) {
+            scrollTo(label)
+            onNodeWithText(label).performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+                .requestFocus().performKeyInput { pressKey(Key.Enter) }
+        }
+        assertEquals(listOf<Pair<ExtensionQuestion, Boolean>>(question to false, question to true), extensions.answers)
     }
 
     @Test

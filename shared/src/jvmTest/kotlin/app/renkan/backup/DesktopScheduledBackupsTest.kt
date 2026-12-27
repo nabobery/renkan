@@ -1,5 +1,6 @@
 package app.renkan.backup
 
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.LocalDocuments
@@ -63,7 +64,7 @@ class DesktopScheduledBackupsTest {
         sleep: suspend (Long) -> Unit = { delay(it) },
     ) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val library = LibraryController(databasePath, documents, object : ChapterPicker {
+        val library = LibraryController(databasePath, PackageFormat.Apk, documents, object : ChapterPicker {
             override suspend fun pickArchive() = error("Unexpected archive")
             override suspend fun pickFolder() = error("Unexpected folder")
         }, NoGrants, scope)
@@ -1286,7 +1287,7 @@ class DesktopScheduledBackupsTest {
         val heap = 1024 * MIB
         val available = heap - ReaderLimits.Desktop.run { inputBytes + tileBytes } - 64 * MIB
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
-        val library = LibraryController(path, PathDocuments(), object : ChapterPicker {
+        val library = LibraryController(path, PackageFormat.Apk, PathDocuments(), object : ChapterPicker {
             override suspend fun pickArchive() = null
             override suspend fun pickFolder() = null
         }, NoGrants, scope)

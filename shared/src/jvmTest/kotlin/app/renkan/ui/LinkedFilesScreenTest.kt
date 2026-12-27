@@ -19,6 +19,7 @@ import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryChapter
 import app.renkan.library.LibraryController
@@ -155,7 +156,7 @@ class LinkedFilesScreenTest {
         }
         val staging = Files.createTempDirectory("renkan-linked-pages")
         val library = LibraryController(
-            path, documents, picker, NoGrants, scope, LocalChapterIndexer(), {},
+            path, PackageFormat.Apk, documents, picker, NoGrants, scope, LocalChapterIndexer(), {},
             PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(staging, Long.MAX_VALUE)), DesktopPageImaging()),
         )
         try {

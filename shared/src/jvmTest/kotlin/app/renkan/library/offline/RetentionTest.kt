@@ -4,6 +4,7 @@ import androidx.sqlite.SQLiteConnection
 import androidx.sqlite.SQLiteDriver
 import androidx.sqlite.SQLiteStatement
 import androidx.sqlite.driver.bundled.BundledSQLiteDriver
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.ChapterDownload
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
@@ -83,7 +84,7 @@ class RetentionTest {
         }
         val pages = ArchiveStaging(root.resolveSibling("pages"), Long.MAX_VALUE)
         return LibraryController(
-            path, PathDocuments(), picker, NoGrants, scope, LocalChapterIndexer(), {}, open = { db },
+            path, PackageFormat.Apk, PathDocuments(), picker, NoGrants, scope, LocalChapterIndexer(), {}, open = { db },
             reading = PageReading(ReaderResources(ReaderLimits.Desktop, pages), DesktopPageImaging()),
             remoteChapters = gateway, offlineStore = offlineStore, offline = offline, beforeReading = beforeReading,
         )
@@ -258,7 +259,7 @@ class RetentionTest {
                 }
             }
         }
-        LibraryDatabase.open(path, driver).useThenClose { db ->
+        LibraryDatabase.open(path, driver, PackageFormat.Apk).useThenClose { db ->
             queueFixture(db, path) {
                 val chapter = chapters(source()).first()
                 val copy = complete(chapter)

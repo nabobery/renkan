@@ -1,5 +1,6 @@
 package app.renkan.backup
 
+import app.renkan.catalog.PackageFormat
 import app.renkan.catalog.proto
 import app.renkan.library.LibraryController
 import app.renkan.library.access.ArchiveStaging
@@ -71,8 +72,8 @@ class MergeReaderTest {
         @Volatile var beforeReading: () -> suspend () -> Unit = { {} }
         private val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
         val library = LibraryController(
-            path, PathDocuments(), picker, NoGrants, libraryScope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()),
-            beforeReading = { beforeReading() }, open = { LibraryDatabase.open(it, driver) },
+            path, PackageFormat.Apk, PathDocuments(), picker, NoGrants, libraryScope, LocalChapterIndexer(), {}, PageReading(resources, DesktopPageImaging()),
+            beforeReading = { beforeReading() }, open = { LibraryDatabase.open(it, driver, PackageFormat.Apk) },
         )
         val restore = RestoreController(
             library, root.resolve("backups"), 1L shl 30, scope, RestoreCapacity { _, _ -> RestoreSpace(64L shl 20, 1024) }, merge = MergeProbe().policy,

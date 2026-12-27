@@ -7,17 +7,22 @@ import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -44,6 +49,7 @@ import app.renkan.activation.SourceDifference
 import app.renkan.activation.Standing
 import app.renkan.activation.TrialOutcome
 import app.renkan.activation.chosenBy
+import app.renkan.activation.differencesFrom
 import app.renkan.catalog.CatalogPackage
 import app.renkan.catalog.ContentChoices
 import app.renkan.catalog.PackageSupport
@@ -72,13 +78,16 @@ internal fun ExtensionControls(
     packageName: String,
     choices: ContentChoices,
     offer: Pair<RepositoryId, CatalogPackage>? = null,
+    announce: Boolean = false,
 ) {
     var removing by rememberSaveable { mutableStateOf(false) }
     val step = status?.step
-    status?.active?.let { active ->
-        Text("Installed: version code ${active.versionCode}", style = MaterialTheme.typography.bodyMedium)
+    val announcement = if (announce) Modifier.semantics { liveRegion = LiveRegionMode.Polite } else Modifier
+    val active = status?.active?.takeIf { status.standing == Standing.Usable }
+    status?.active?.let { installed ->
+        Text("Installed: version code ${installed.versionCode}", style = MaterialTheme.typography.bodyMedium)
         status.standing.explanation()?.let { ErrorText(it) }
-        if ((status.standing == Standing.Damaged || status.standing == Standing.Unreadable) && offer != null && offer.second.versionCode < active.versionCode) {
+        if ((status.standing == Standing.Damaged || status.standing == Standing.Unreadable) && offer != null && offer.second.versionCode < installed.versionCode) {
             Text("This repository lists only an older version. To use that one, remove this extension first and then install it.", style = MaterialTheme.typography.bodyMedium)
         }
         if (packageName == RuntimePackage.NAME) {
@@ -88,9 +97,17 @@ internal fun ExtensionControls(
         }
     }
     status?.runtime?.let { Text(it.explanation(), style = MaterialTheme.typography.bodyMedium) }
-    if (step != null) Progress(step)
-    if (step == null) status?.question?.let { ExtensionQuestionCard(it, packageName, extensions) }
-    if (step == null) status?.problem?.let { ErrorText(it.explanation(status.usableVersion())) }
+    if (step != null) {
+        Progress(step, announcement)
+        if (step == ExtensionStep.Trying && active != null) Text("Version code ${active.versionCode} remains in use until the trial succeeds.")
+    } else if (status?.question != null) {
+        ExtensionQuestionCard(status.question, status, extensions, announcement)
+    } else if (status?.problem != null) {
+        ErrorText(status.problem.explanation(status.usableVersion()), announcement)
+        if (active != null && status.problem.keepsVersion()) {
+            Text("Version code ${active.versionCode} remains in use.", style = MaterialTheme.typography.bodyMedium)
+        }
+    }
     FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
         if (step != null) {
             if (step != ExtensionStep.Removing) TextButton(onClick = { extensions.cancel(packageName) }) { Text(if (step == ExtensionStep.Checking) "Stop checking" else "Cancel installation") }
@@ -132,7 +149,6 @@ private fun ExtensionStatus.usableVersion(): PackageApproval? = active.takeUnles
 private fun ExtensionStatus?.installLabel(listed: CatalogPackage): String? {
     val active = this?.active
     return when {
-        listed.support != PackageSupport.Supported -> null
         active == null -> "Install"
         listed.versionCode < active.versionCode -> null
         standing == Standing.Damaged || standing == Standing.Unreadable || standing == Standing.Revoked -> "Install again"
@@ -142,19 +158,19 @@ private fun ExtensionStatus?.installLabel(listed: CatalogPackage): String? {
 }
 
 @Composable
-private fun ErrorText(text: String) {
+private fun ErrorText(text: String, modifier: Modifier = Modifier) {
     Text(
         text,
         style = MaterialTheme.typography.bodyMedium,
         color = MaterialTheme.colorScheme.error,
-        modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+        modifier = modifier,
     )
 }
 
 @Composable
-private fun Progress(step: ExtensionStep) {
-    Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
-        CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
+private fun Progress(step: ExtensionStep, modifier: Modifier) {
+    Row(modifier.fillMaxWidth().heightIn(min = 48.dp).semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
+        CircularProgressIndicator(Modifier.size(32.dp), strokeWidth = 2.dp)
         Spacer(Modifier.size(12.dp))
         Text(
             when (step) {
@@ -163,50 +179,125 @@ private fun Progress(step: ExtensionStep) {
                 ExtensionStep.Checking -> "Checking the extension…"
                 ExtensionStep.Removing -> "Removing…"
             },
-            style = MaterialTheme.typography.bodyMedium,
+            style = MaterialTheme.typography.titleSmall,
         )
     }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun ExtensionQuestionCard(question: ExtensionQuestion, packageName: String, extensions: Extensions) {
+private fun ExtensionQuestionCard(
+    question: ExtensionQuestion,
+    status: ExtensionStatus,
+    extensions: Extensions,
+    announcement: Modifier,
+) {
+    val approval = question is ExtensionQuestion.Approve
     Surface(shape = MaterialTheme.shapes.medium, color = MaterialTheme.colorScheme.secondaryContainer) {
-        Column(Modifier.fillMaxWidth().padding(12.dp)) {
-            Text(question.text(), style = MaterialTheme.typography.bodyMedium, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+        Column(Modifier.fillMaxWidth().padding(12.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            when (question) {
+                is ExtensionQuestion.ContactOrigin -> Text(
+                    originQuestion(question.repositoryName.ifBlank { "The repository" }, question.use, question.origin),
+                    modifier = announcement,
+                    style = MaterialTheme.typography.bodyMedium,
+                )
+                is ExtensionQuestion.Approve -> ApprovalDetails(question, status, announcement)
+            }
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                TextButton(onClick = { extensions.answer(packageName, question, allow = true) }) {
-                    Text(if (question is ExtensionQuestion.Approve) "Approve and try" else "Allow server")
-                }
-                TextButton(onClick = { extensions.answer(packageName, question, allow = false) }) { Text("Don't allow") }
+                Button(
+                    onClick = { extensions.answer(status.packageName, question, allow = true) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text(if (approval) "Approve and try" else "Allow server") }
+                TextButton(
+                    onClick = { extensions.answer(status.packageName, question, allow = false) },
+                    modifier = Modifier.heightIn(min = 48.dp),
+                ) { Text(if (approval) "Cancel" else "Don't allow") }
             }
         }
     }
 }
 
-private fun ExtensionQuestion.text(): String = when (this) {
-    is ExtensionQuestion.ContactOrigin -> originQuestion(repositoryName.ifBlank { "The repository" }, use, origin)
-    is ExtensionQuestion.Approve -> buildString {
-        append("Approve ${listed.name.ifBlank { listed.packageName }} ${listed.versionName} from ${repositoryName.ifBlank { "this repository" }}?\n\n")
-        reasons.forEach { append(it.explanation()).append('\n') }
-        append("\nRenkan first tries its code in a separate process that can't reach your library, files or network. ")
-        if (request.packageName == RuntimePackage.NAME) {
-            append("From then on it runs there together with each extension that uses it. The version becomes active only if it starts and offers modules. ")
-        } else {
-            append("The version becomes active only if it starts with the sources the repository lists. ")
+@Composable
+private fun ApprovalDetails(question: ExtensionQuestion.Approve, status: ExtensionStatus, announcement: Modifier) {
+    val request = question.request
+    val listed = question.listed
+    Text(
+        "Review ${listed.name.ifBlank { request.packageName }}",
+        modifier = announcement.semantics { heading() },
+        style = MaterialTheme.typography.titleLarge,
+    )
+    Text("Package: ${request.packageName}", style = MaterialTheme.typography.bodyMedium)
+    Text("Repository: ${question.repositoryName.ifBlank { question.repositoryId.value }}", style = MaterialTheme.typography.bodyMedium)
+    Text("Version: ${listed.versionName.ifBlank { "not stated" }} (code ${request.versionCode})", style = MaterialTheme.typography.bodyMedium)
+    Text("Package format: ${request.format.name.uppercase()}", style = MaterialTheme.typography.bodyMedium)
+    Text("Signing key: ${request.signer}", style = MaterialTheme.typography.bodyMedium)
+    HorizontalDivider()
+    Text("Why Renkan asks", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+    question.reasons.forEach { reason ->
+        Text(reason.explanation(), style = MaterialTheme.typography.bodyMedium)
+        if (reason is ApprovalReason.SignerChanged) Text("Previous signing key: ${reason.previous}")
+        if (reason is ApprovalReason.SameVersionRebuilt) Text("File SHA-256: ${request.digest}")
+    }
+    Text("Package content: ${question.contentWarning.description()}")
+    if (question.contentWarning != listed.contentWarning) Text("Listed content: ${listed.contentWarning.description()}")
+    question.previousWarning?.let { Text("Previous content: ${it.description()}") }
+    val runtime = request.packageName == RuntimePackage.NAME
+    if (!runtime) SourceChanges(listed, status)
+    HorizontalDivider()
+    Text("What happens next", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+    Text("Renkan first tries its code in a separate process that can't reach your library, files or network.")
+    Text(
+        if (runtime) "The Runtime must start and offer modules. It then runs alongside each extension that uses it."
+        else "The version becomes active only if it starts with the sources the repository lists.",
+    )
+    Text("Approve only if you trust this repository and signer. Renkan may try newer versions from the same repository and signer without asking again.")
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun SourceChanges(listed: CatalogPackage, status: ExtensionStatus) {
+    val previous = status.sources
+    val rows = remember(listed, previous) { listed.sourceChanges(previous) }
+    Text(if (previous == null) "Listed sources" else "Source changes", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
+    if (previous == null && status.active != null) Text("The previous source list is unavailable.")
+    if (rows.isEmpty()) Text("Source IDs and languages are unchanged.")
+    var first by remember(rows) { mutableIntStateOf(0) }
+    val end = minOf(first + MAX_NAMED, rows.size)
+    rows.subList(first, end).forEach { Text(it, style = MaterialTheme.typography.bodyMedium) }
+    if (rows.size > MAX_NAMED) {
+        Text("Showing ${first + 1}–$end of ${rows.size}", style = MaterialTheme.typography.labelMedium)
+        FlowRow {
+            TextButton(onClick = { first = maxOf(0, first - MAX_NAMED) }, enabled = first > 0) { Text("Previous sources") }
+            TextButton(onClick = { first = end }, enabled = end < rows.size) { Text("Next sources") }
         }
-        append("Approve it only if you trust the repository.")
-        append("\n\nPackage: ${request.packageName}\nSigning key: ${request.signer}")
     }
 }
+
+private fun CatalogPackage.sourceChanges(previous: List<ProvidedSource>?): List<String> {
+    if (previous == null) return sources.map { "${it.name} (${it.language}, ID ${it.id})" }
+    val before = previous.associateBy { it.id }
+    val after = sources.associateBy { it.id }
+    return differencesFrom(previous).map { change ->
+        val id = change.id
+        when (change) {
+            is SourceDifference.NotProvided -> after.getValue(id).let { "Added: ${it.name} (${it.language}, ID $id)" }
+            is SourceDifference.NotListed -> before.getValue(id).let { "Removed: ${it.name} (${it.language}, ID $id)" }
+            is SourceDifference.OtherLanguage -> "Language changed: ${after.getValue(id).name} (ID $id) from ${change.provided} to ${change.listed}"
+            is SourceDifference.Repeated -> "The previous version repeated source ID $id."
+        }
+    }
+}
+
+private fun ExtensionProblem.keepsVersion() =
+    this is ExtensionProblem.TrialFailed || this is ExtensionProblem.SourcesDiffer || this is ExtensionProblem.NoModules || this is ExtensionProblem.Interrupted
 
 private fun ApprovalReason.explanation(): String = when (this) {
     ApprovalReason.NotYetApproved -> "You haven't approved this extension from this repository yet."
     is ApprovalReason.RepositoryChanged -> "The version you use came from another repository."
     is ApprovalReason.SignerChanged -> "It is signed with another key than the version you use. This can mean that someone else made it."
     is ApprovalReason.SameVersionRebuilt -> "Its file differs from the one you have with the same version number."
-    is ApprovalReason.OlderThanApproved -> "It is older than the version you approved."
-    is ApprovalReason.ContentUnderstated -> "It declares other content than the repository lists. The extension says: ${found.label()}. The repository says: ${listed.label()}."
+    is ApprovalReason.OlderThanApproved -> "It is older than the version you approved (code $approved)."
+    is ApprovalReason.ContentUnderstated -> "The package warns of more content than the repository lists."
 }
 
 private fun Standing.explanation(): String? = when (this) {
@@ -299,7 +390,7 @@ private fun TrialOutcome.explanation(): String = when (this) {
 
 private fun CandidateProblem.explanation(): String = when (this) {
     is CandidateProblem.BytesChanged -> "Its file changed after the download."
-    is CandidateProblem.UnsupportedListing -> "Renkan can't use it: ${reasons.distinct().joinToString("; ") { it.label() }}."
+    is CandidateProblem.UnsupportedListing -> "Renkan can't use it: ${PackageSupport.Unsupported(reasons, missingFor).label()}."
     is CandidateProblem.DifferentPackage -> "The repository lists $listed, but the file is $found."
     is CandidateProblem.DifferentVersion -> "The repository lists version code $listed, but the file is $found."
     is CandidateProblem.UnsupportedLibrary -> "It needs extension library ${found ?: "not stated"}, which Renkan doesn't support."
