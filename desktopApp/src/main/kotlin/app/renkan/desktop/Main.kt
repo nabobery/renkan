@@ -18,6 +18,7 @@ import app.renkan.backup.DesktopBackupExports
 import app.renkan.backup.DesktopRestores
 import app.renkan.backup.DesktopScheduledBackups
 import app.renkan.library.LibraryController
+import app.renkan.library.SettingsController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
@@ -72,6 +73,9 @@ fun main() {
     val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Desktop.run { inputBytes + tileBytes } - OTHER_HEAP_BYTES
     backups = DesktopRestores(library, data.resolve("backups"), available, scope)
     val backupWindow = backups.openWindow(picker.backups)
+    val settings = SettingsController(
+        library::openDatabase, scope, pauseOnly = true, onDownloadSettingsChanged = downloads::settingsChanged,
+    )
     val schedule = DesktopScheduledBackups(library, data, backups, scope, picker.backupFolders)
     val exports = DesktopBackupExports(library, backups, scope, picker.exportFiles)
     application {
@@ -82,6 +86,7 @@ fun main() {
             if (!quitting) {
                 quitting = true
                 interfaceScope.launch {
+                    settings.close()
                     downloads.close()
                     schedule.close()
                     exports.close()
@@ -122,7 +127,14 @@ fun main() {
                     override fun windowGainedFocus(e: WindowEvent) = schedule.foreground()
                 })
             }
-            RenkanApp(library, backups = backupWindow, schedule = schedule, exports = exports, downloads = downloads.controller.collectAsState().value)
+            RenkanApp(
+                library,
+                settings = settings,
+                backups = backupWindow,
+                schedule = schedule,
+                exports = exports,
+                downloads = downloads.controller.collectAsState().value,
+            )
         }
     }
 }
