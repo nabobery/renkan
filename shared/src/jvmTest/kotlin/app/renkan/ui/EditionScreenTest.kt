@@ -385,12 +385,12 @@ class EditionScreenTest {
     )
 
     private inner class Requests(fixture: QueueFixture) : Downloads by DownloadController(fixture.db, fixture.gateway, fixture.queue, fixture.scope) {
-        var token = AccountToken.random()
+        var token: AccountToken? = AccountToken.random()
         var checking: CompletableDeferred<Unit>? = null
         val eligible = MutableStateFlow(remote.chapters.map { it.id })
         val starts = mutableListOf<Triple<AccountConfirmation, ChapterChoice, Int>>()
 
-        override suspend fun account(source: SourceInstanceId): AccountToken {
+        override suspend fun account(source: SourceInstanceId): AccountToken? {
             checking?.await()
             return token
         }
@@ -461,7 +461,7 @@ class EditionScreenTest {
             }
             waitForIdle()
             val choice: ChapterChoice = ChapterChoice.Selected(remote.id, remote.chapters.map { it.id })
-            assertEquals(listOf(Triple(AccountConfirmation(remote.sourceId!!, requests.token), choice, 1)), requests.starts)
+            assertEquals(listOf(Triple(AccountConfirmation(remote.sourceId!!, checkNotNull(requests.token)), choice, 1)), requests.starts)
             assertTrue(library.calls.isEmpty())
         }
     }
@@ -587,5 +587,27 @@ class EditionScreenTest {
         onNodeWithText("Part 1").assertIsDisplayed()
         onNodeWithText("Part 5000").assertDoesNotExist()
         assertTrue(onAllNodesWithText("Part ", substring = true).fetchSemanticsNodes().size in 1..12)
+    }
+
+    @Test
+    fun retryAfterAnAccountCheckFailsKeepsSelectionAndRequiresConfirmation() = queueTest {
+        val requests = Requests(this)
+        runComposeUiTest {
+            selectBoth(requests)
+            onNodeWithText("Adds 2 chapters").assertExists()
+            requests.token = null
+            onNodeWithText("Download").performClick()
+            onNodeWithText("Could not check the source account. Try again.").assertIsDisplayed()
+            onNodeWithText("Download").assertDoesNotExist()
+            requests.token = AccountToken.random()
+            onNodeWithText("Retry").assertHeightIsAtLeast(48.dp).performClick()
+            onNodeWithText("2 selected").assertExists()
+            onNodeWithText("North · Signed in").assertExists()
+            onNodeWithText("Adds 2 chapters").assertExists()
+            assertTrue(requests.starts.isEmpty())
+            onNodeWithText("Download").performClick()
+            waitForIdle()
+            assertEquals(requests.token, requests.starts.single().first.token)
+        }
     }
 }

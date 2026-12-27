@@ -26,6 +26,7 @@ import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -106,9 +107,9 @@ internal fun SelectionBar(actions: ChapterDownloads) {
         horizontalArrangement = Arrangement.SpaceBetween,
         itemVerticalAlignment = Alignment.CenterVertically,
     ) {
-        TextButton(onClick = { actions.select(null) }) { Text("Cancel") }
+        TextButton(modifier = LibraryActionSize, onClick = { actions.select(null) }) { Text("Cancel") }
         Text("${actions.selected.size} selected", style = MaterialTheme.typography.labelLarge)
-        TextButton(enabled = actions.selected.isNotEmpty(), onClick = actions::askForSelected) { Text("Download selected") }
+        TextButton(modifier = LibraryActionSize, enabled = actions.selected.isNotEmpty(), onClick = actions::askForSelected) { Text("Download selected") }
     }
 }
 
@@ -141,11 +142,14 @@ internal fun DownloadConfirmation(actions: ChapterDownloads) {
     var error by remember(actions, source, choice) { mutableStateOf<String?>(null) }
     var changed by remember(actions, source, choice) { mutableStateOf<String?>(null) }
     var confirmed by remember(actions, source, choice) { mutableStateOf<ConfirmedDownload?>(null) }
+    var retry by remember(actions, source, choice) { mutableIntStateOf(0) }
     val submission = confirmed
-    LaunchedEffect(actions, source, choice, submission) {
+    LaunchedEffect(actions, source, choice, submission, retry) {
         val latest = actions.downloads.account(source)
         if (latest == null) {
             account = null
+            count = null
+            changed = null
             error = "Could not check the source account. Try again."
             return@LaunchedEffect
         }
@@ -192,7 +196,16 @@ internal fun DownloadConfirmation(actions: ChapterDownloads) {
             }
         },
         confirmButton = {
+            if (shown == null && error != null) TextButton(
+                modifier = LibraryActionSize,
+                onClick = {
+                    confirmed = null
+                    error = null
+                    retry++
+                },
+            ) { Text("Retry") }
             if (shown != null && shownCount != null) TextButton(
+                modifier = LibraryActionSize,
                 enabled = shownCount > 0 && submission == null,
                 onClick = {
                     if (confirmed == null && actions.choice === pending && count == shownCount && account == shown && shownCount > 0) {
@@ -201,7 +214,7 @@ internal fun DownloadConfirmation(actions: ChapterDownloads) {
                 },
             ) { Text(if (shown == AccountToken.None) "Download signed out" else "Download") }
         },
-        dismissButton = { TextButton(onClick = dismiss) { Text("Cancel") } },
+        dismissButton = { TextButton(modifier = LibraryActionSize, onClick = dismiss) { Text("Cancel") } },
     )
 }
 

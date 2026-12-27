@@ -29,10 +29,12 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.selection.toggleable
 import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
@@ -857,7 +859,7 @@ internal fun Chapter(
             OutlinedButton(
                 onClick = { library.relink(chapter.id) },
                 enabled = canRelink,
-                modifier = Modifier.semantics { contentDescription = "Relink ${chapter.title}" },
+                modifier = LibraryActionSize.semantics { contentDescription = "Relink ${chapter.title}" },
             ) { Text("Relink") }
         }
         Menu("More actions for ${chapter.title} in $editionLabel", chapter to link) { (chapter, link), close ->

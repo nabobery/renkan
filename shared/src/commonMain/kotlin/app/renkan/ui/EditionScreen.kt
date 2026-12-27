@@ -85,7 +85,10 @@ internal fun EditionScreen(
     }
     LazyColumn(modifier, contentPadding = PaddingValues(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         item(key = "back") {
-            TextButton(onClick = { if (actions?.selecting != null) actions.select(null) else onBack() }) { Text("Back to editions") }
+            TextButton(
+                modifier = LibraryActionSize,
+                onClick = { if (actions?.selecting != null) actions.select(null) else onBack() },
+            ) { Text("Back to editions") }
         }
         item(key = "edition") {
             CardPart(first = true, last = false) {
