@@ -82,7 +82,7 @@ import kotlinx.coroutines.runBlocking
 @OptIn(ExperimentalTestApi::class)
 class BackupScreenTest {
 
-    private class FakeBackups(state: BackupState = BackupState.Idle()) : BackupPreviews {
+    internal class FakeBackups(state: BackupState = BackupState.Idle()) : BackupPreviews {
         override val state = MutableStateFlow(state)
         val calls = mutableListOf<String>()
         override fun choose() { calls += "choose" }

@@ -14,8 +14,9 @@ import kotlin.time.Instant
 class ReadAgoTest {
 
     private val now = Instant.fromEpochMilliseconds(1_800_000_000_000)
+    private val zeroOffset: (Instant) -> Duration = { Duration.ZERO }
 
-    private fun ago(elapsed: Duration) = readAgo(now - elapsed, now)
+    private fun ago(elapsed: Duration) = readAgo(now - elapsed, now, zeroOffset)
 
     @Test
     fun saysHowLongAgoInTheLargestWholeUnit() {
@@ -25,14 +26,41 @@ class ReadAgoTest {
         assertEquals("1 hour ago", ago(1.hours))
         assertEquals("23 hours ago", ago(23.hours + 59.minutes))
         assertEquals("Yesterday", ago(1.days))
-        assertEquals("Yesterday", ago(2.days - 1.seconds))
+        assertEquals("1 day ago", ago(2.days - 1.seconds))
         assertEquals("2 days ago", ago(2.days))
     }
 
     @Test
     fun onlyTimesAfterNowAreFutureDates() {
-        assertEquals("Just now", readAgo(now, now))
-        assertEquals("Future date · 2027-01-15 UTC", readAgo(now + 1.nanoseconds, now))
-        assertTrue(readAgo(Instant.fromEpochMilliseconds(Long.MAX_VALUE), now).startsWith("Future date"))
+        assertEquals("Just now", readAgo(now, now, zeroOffset))
+        assertEquals("Future date · 2027-01-15", readAgo(now + 1.nanoseconds, now, zeroOffset))
+        assertTrue(readAgo(Instant.fromEpochMilliseconds(Long.MAX_VALUE), now, zeroOffset).startsWith("Future date"))
+    }
+
+    @Test
+    fun eachReadUsesItsOwnOffsetAcrossDaylightSaving() {
+        val before = Instant.parse("2026-03-08T07:30:00Z")
+        val after = Instant.parse("2026-03-09T07:30:00Z")
+        val transition = Instant.parse("2026-03-08T10:00:00Z")
+        val offsetAt: (Instant) -> Duration = { if (it < transition) (-8).hours else (-7).hours }
+        assertEquals("2026-03-07", before.localDate(offsetAt(before)))
+        assertEquals("2026-03-09", after.localDate(offsetAt(after)))
+        assertEquals("1 day ago", readAgo(before, after, offsetAt))
+        assertEquals("Yesterday", readAgo(before + 1.hours, after + 1.hours, offsetAt))
+    }
+
+    @Test
+    fun yesterdayCanStartMoreThanTwoElapsedDaysAgoWhenTheClocksGoBack() {
+        val read = Instant.parse("2026-11-01T07:10:00Z")
+        val now = Instant.parse("2026-11-03T07:40:00Z")
+        val transition = Instant.parse("2026-11-01T09:00:00Z")
+        assertEquals("Yesterday", readAgo(read, now, { if (it < transition) (-7).hours else (-8).hours }))
+    }
+
+    @Test
+    fun aFutureInstantCanHaveAnEarlierWallTimeWhenTheClocksGoBack() {
+        val first = Instant.parse("2026-11-01T08:55:00Z")
+        val second = first + 10.minutes
+        assertEquals("Future date · 2026-11-01", readAgo(second, first, { if (it == first) (-7).hours else (-8).hours }))
     }
 }

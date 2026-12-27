@@ -18,6 +18,29 @@ import kotlin.test.assertIs
 
 class SettingsControllerTest {
     @Test
+    fun setupChangesLeaveRefreshAndDownloadsAlone() = libraryTest { path ->
+        withLibrary(path) { db ->
+            withTimeout(10_000) {
+                val notified = mutableListOf<String>()
+                val controller = SettingsController(
+                    { db }, this,
+                    onDownloadSettingsChanged = { notified += "downloads" },
+                    onRefreshScheduleChanged = { notified += "refresh" },
+                )
+                controller.load()
+                controller.state.first { it is SettingsState.Ready }
+                for (setting in listOf(DeviceSetting.SetupCompleted, DeviceSetting.NotificationsRequested)) {
+                    controller.set(setting, true)
+                    controller.state.first { it is SettingsState.Ready && it.saving.isEmpty() }
+                    assertEquals(true, db.read { it.settings[setting] })
+                }
+                controller.close()
+                assertEquals(emptyList(), notified)
+            }
+        }
+    }
+
+    @Test
     fun aReloadQueuedBeforeAnEditCannotReviveItAfterAWriteFails() = libraryTest { path ->
         withLibrary(path) { db ->
             val category = db.write { writer ->

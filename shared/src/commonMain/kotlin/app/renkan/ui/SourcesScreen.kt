@@ -78,6 +78,7 @@ import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
@@ -89,6 +90,7 @@ import androidx.compose.ui.unit.dp
 import app.renkan.discovery.PageStatus
 import app.renkan.discovery.SearchState
 import app.renkan.discovery.SourceResults
+import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.RemoteChapterListing
 import app.renkan.library.storage.SavedSearch
 import app.renkan.library.storage.SourceInstanceId
@@ -104,9 +106,7 @@ import app.renkan.source.SourceQuery
 import app.renkan.source.SourceStanding
 import app.renkan.source.Sources
 import app.renkan.source.SourcesState
-import app.renkan.source.TitleDetails
 import app.renkan.source.TitleStatus
-import app.renkan.source.WebsiteAccess
 import app.renkan.source.explanation
 import app.renkan.source.linkIn
 import app.renkan.source.mayGoOn
@@ -114,11 +114,18 @@ import app.renkan.source.sourceProblem
 
 /** The sources the person set up, and the ones installed extensions offer. */
 @Composable
-internal fun SourcesScreen(state: SourcesState, sources: Sources, onBack: () -> Unit, onSearch: () -> Unit, modifier: Modifier = Modifier) {
+internal fun SourcesScreen(
+    state: SourcesState,
+    sources: Sources,
+    onBack: () -> Unit,
+    onSearch: () -> Unit,
+    modifier: Modifier = Modifier,
+    backLabel: String = "Back to Browse",
+) {
     val canChoose = state.loaded && !state.unread && state.available
     var settingUp by remember(sources, canChoose) { mutableStateOf<SourceOffer?>(null) }
     var changingKey by remember(sources, canChoose) { mutableStateOf<ConfiguredSource?>(null) }
-    SourceList("Sources", "Back to library", onBack, state, sources, modifier) {
+    SourceList("Sources", backLabel, onBack, state, sources, modifier) {
         if (!state.loaded || state.unread) {
             item(key = "status") {
                 Explanation(
@@ -552,34 +559,61 @@ private fun Cover(source: SourceInstanceId, address: String?, sources: Sources, 
     }
 }
 
-/** What the source says about a title beside its chapters. */
 @Composable
-private fun Details(source: SourceInstanceId?, from: Long?, cover: String?, details: TitleDetails, website: WebsiteAccess?, sources: Sources) {
-    val pages = LocalUriHandler.current
-    var whole by rememberSaveable { mutableStateOf(false) }
-    var clipped by rememberSaveable { mutableStateOf(false) }
-    Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        Row(horizontalArrangement = Arrangement.spacedBy(16.dp)) {
-            if (source != null && cover != null) Cover(source, cover, sources, Modifier.size(112.dp, 168.dp), from)
-            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                val people = listOfNotNull(details.author?.let { "Author: $it" }, details.artist?.takeIf { it != details.author }?.let { "Artist: $it" })
-                for (line in people + listOfNotNull(details.status?.label)) Text(line, style = MaterialTheme.typography.bodyMedium)
-                if (details.genres.isNotEmpty()) Text(details.genres.joinToString(), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+private fun Details(name: String, opened: OpenedTitle, source: ConfiguredSource, from: Long?, sources: Sources) {
+    val details = opened.details
+    val cover = details.cover ?: opened.title.cover
+    Row(
+        Modifier.repositoryContent().background(MaterialTheme.colorScheme.surfaceContainerLow, MaterialTheme.shapes.medium).padding(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(16.dp),
+    ) {
+        if (cover != null) Cover(source.id, cover, sources, Modifier.size(96.dp, 144.dp), from)
+        Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+            Text(source.name, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
+            Text(name, Modifier.semantics { heading() }, style = MaterialTheme.typography.titleLarge)
+            details.author?.let { Text("Author: $it", style = MaterialTheme.typography.bodyMedium) }
+            details.artist?.takeIf { it != details.author }?.let { Text("Artist: $it", style = MaterialTheme.typography.bodyMedium) }
+            details.status?.let { Text(it.label, style = MaterialTheme.typography.labelLarge) }
+        }
+    }
+}
+
+@Composable
+private fun Description(text: String) {
+    var whole by rememberSaveable(text) { mutableStateOf(false) }
+    var clipped by remember(text) { mutableStateOf(false) }
+    Column(Modifier.repositoryContent()) {
+        if (whole || clipped) {
+            TextButton(onClick = { whole = !whole }, modifier = Modifier.heightIn(min = 48.dp)) {
+                Text(if (whole) "Show less" else "Show the whole description")
             }
         }
-        details.description?.let {
-            Text(
-                it,
-                maxLines = if (whole) Int.MAX_VALUE else SHORT_LINES,
-                overflow = TextOverflow.Ellipsis,
-                onTextLayout = { layout -> if (!whole) clipped = layout.hasVisualOverflow },
-                style = MaterialTheme.typography.bodyMedium,
-            )
-            if (clipped) {
-                TextButton(onClick = { whole = !whole }) { Text(if (whole) "Show less" else "Show the whole description") }
+        Text(
+            text,
+            maxLines = if (whole) Int.MAX_VALUE else SHORT_LINES,
+            overflow = TextOverflow.Ellipsis,
+            onTextLayout = { layout -> if (!whole) clipped = layout.hasVisualOverflow },
+            style = MaterialTheme.typography.bodyMedium,
+        )
+    }
+}
+
+@Composable
+private fun ChapterRow(chapter: RemoteChapterListing, read: () -> Unit) {
+    Row(
+        Modifier.repositoryContent().clip(MaterialTheme.shapes.medium).background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .clickable(role = Role.Button, onClickLabel = "Read", onClick = read)
+            .heightIn(min = 48.dp).padding(12.dp),
+        horizontalArrangement = Arrangement.spacedBy(12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+    ) {
+        Column(Modifier.weight(1f)) {
+            Text(chapter.name ?: chapter.number?.let { "Chapter $it" } ?: "Chapter", style = MaterialTheme.typography.titleMedium)
+            chapter.translation?.let {
+                Text(it, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
         }
-        details.page?.let { page -> TextButton(onClick = { runCatching { pages.openUri(page) } }) { Text(if (website == null) "Open its page on your server" else "Open its page on the website") } }
+        Text("Read", Modifier.clearAndSetSemantics {}, style = MaterialTheme.typography.labelLarge, color = MaterialTheme.colorScheme.primary)
     }
 }
 
@@ -595,75 +629,142 @@ private val TitleStatus.label: String
         TitleStatus.OnHiatus -> "On hiatus"
     }
 
+@Composable
+private fun TitleMessages(notice: String?, problem: SourceProblem?, refused: String?, source: ConfiguredSource?, sources: Sources) {
+    Column(
+        Modifier.repositoryContent().background(MaterialTheme.colorScheme.surface)
+            .heightIn(max = 192.dp).verticalScroll(rememberScrollState())
+            .semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite },
+    ) {
+        if (notice != null) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Text(notice, Modifier.weight(1f))
+                TextButton(onClick = sources::dismissNotice, modifier = Modifier.heightIn(min = 48.dp)) { Text("Dismiss") }
+            }
+        }
+        if (source == null) {
+            Explanation(SourceProblem.Unavailable.explanation())
+            return@Column
+        }
+        if (problem != null) {
+            Text(problem.explanation(), color = MaterialTheme.colorScheme.error)
+            if (problem == SourceProblem.SignInNeeded) WebsiteSignInButton(source, sources)
+            TextButton(onClick = sources::retry, modifier = Modifier.heightIn(min = 48.dp)) { Text("Try again") }
+        }
+        if (refused != null) {
+            Text(refused, style = MaterialTheme.typography.bodyMedium)
+            SitesButton(source, sources)
+        }
+    }
+}
+
 /** The chapters of [opened], which can be read at once or added to the library. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources: Sources, onBack: () -> Unit, modifier: Modifier = Modifier) {
     val name = opened.title.title.ifBlank { opened.title.key }
-    var asking by rememberSaveable(opened.title.key) { mutableStateOf(true) }
-    var linking by rememberSaveable(opened.title.key) { mutableStateOf(false) }
+    val browsing = state.browsing
+    val source = state.sources.firstOrNull {
+        it.id == browsing?.source && it.standing.mayGoOn && (browsing.connection == null || it.connection == browsing.connection)
+    }
+    val ready = source?.standing == SourceStanding.Ready && state.loaded && state.available && !state.unread
+    val pending = state.link?.takeIf { ready && it.agreement.active && state.linkSourceSelection == null }
+    val choice = opened.link?.takeIf { it.editionId == pending?.editionId }
+    var asking by rememberSaveable(browsing?.source?.value, browsing?.connection, opened.title.key) { mutableStateOf(true) }
+    var selectedMatch by remember(sources, source?.id, source?.connection, opened.title.key, ready) { mutableStateOf<EditionId?>(null) }
+    var linking by remember(sources, source?.id, source?.connection, pending, choice, opened.title.key) { mutableStateOf(false) }
     fun askBeforeStoring() {
         asking = true
-        linking = state.link != null
+        linking = choice != null
     }
-    val source = state.sources.firstOrNull { it.id == state.browsing?.source }
-    SourceList(name, if (state.browsing?.titleOnly == true) "Back to the search" else "Back to the list", onBack, state, sources, modifier) {
-        val chapters = opened.chapters
-        val cover = opened.details.cover ?: opened.title.cover
-        if (cover != null || opened.details != TitleDetails()) {
-            item(key = "details") { Details(state.browsing?.source, state.browsing?.connection, cover, opened.details, source?.website, sources) }
+    val problem = opened.problem.takeUnless { opened.loading }
+    val refused = source?.website?.let(::refusedSites)
+    // The pinned title messages announce the notice together with any current failure.
+    val listState = state.copy(notice = null)
+    SourceList(name, if (browsing?.titleOnly == true) "Back to the search" else "Back to the list", onBack, listState, sources, modifier) {
+        if (state.notice != null || source == null || problem != null || refused != null) {
+            stickyHeader(key = "messages") {
+                TitleMessages(state.notice, problem, refused, source, sources)
+            }
         }
-        if (chapters != null) {
-            item(key = "add") {
-                Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (source == null) return@SourceList
+        val chapters = opened.chapters
+        val details = opened.details
+        item(key = "details") { Details(name, opened, source, browsing?.connection, sources) }
+        item(key = "actions") {
+            FlowRow(Modifier.repositoryContent(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                if (chapters != null) {
                     if (opened.added) {
-                        Text("In your library", style = MaterialTheme.typography.bodyLarge)
+                        Text("In your library", Modifier.padding(vertical = 12.dp), style = MaterialTheme.typography.titleMedium)
                     } else {
                         Button(onClick = {
                             askBeforeStoring()
                             sources.add()
-                        }) { Text("Add to library") }
+                        }, modifier = Modifier.heightIn(min = 48.dp)) { Text("Add to library") }
                     }
-                    Text(if (chapters.isEmpty()) "This title has no chapters." else counted(chapters.size, "chapter"), style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
+                    if (choice != null) {
+                        Button(onClick = { linking = true }, modifier = Modifier.heightIn(min = 48.dp)) { Text("Link to ${source.name}") }
+                    }
                 }
-            }
-            items(chapters, key = { "chapter:${it.key}" }) { chapter ->
-                Choice(chapter.label(), "Read") {
-                    askBeforeStoring()
-                    sources.read(chapter.key)
-                }
-            }
-            val link = state.link
-            if (link != null) {
-                item(key = "link") {
-                    Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                        when {
-                            opened.link != null -> Button(onClick = { linking = true }) { Text("Link to ${source?.name ?: "its source"}") }
-                            opened.linkRefusal != null -> LinkRefused(opened.linkRefusal)
-                        }
+                details.page?.let { page ->
+                    val pages = LocalUriHandler.current
+                    TextButton(onClick = { runCatching { pages.openUri(page) } }, modifier = Modifier.heightIn(min = 48.dp)) {
+                        Text(if (source.website == null) "Open its page on your server" else "Open its page on the website")
                     }
                 }
             }
         }
-        item(key = "end") { ListEnd(opened.loading, opened.problem, source, sources) {} }
+        if (pending != null && opened.linkRefusal != null) {
+            item(key = "refusal") { LinkRefused(opened.linkRefusal) }
+        }
+        if (details.genres.isNotEmpty()) {
+            item(key = "genres") {
+                Text(details.genres.joinToString(), Modifier.repositoryContent(), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+        }
+        details.description?.let { item(key = "description") { Description(it) } }
+        if (chapters != null) {
+            item(key = "count") { SourceHeading(if (chapters.isEmpty()) "This title has no chapters." else counted(chapters.size, "chapter")) }
+            items(chapters, key = { "chapter:${it.key}" }) { chapter ->
+                ChapterRow(chapter) {
+                    askBeforeStoring()
+                    sources.read(chapter.key)
+                }
+            }
+        }
+        if (opened.loading) item(key = "loading") { Column(Modifier.repositoryContent()) { Asking() } }
     }
-    // The numbers, then what the link costs; the person confirms them or goes back to the list.
-    val choice = opened.link
-    if (state.link != null && choice != null && linking) {
-        LinkSourceDialog(choice, source?.name ?: "its source", onConfirm = {
-            linking = false
-            sources.confirmLink()
+    if (source == null || !ready) return
+    if (selectedMatch != null && (choice != null || opened.linkRefusal != null || state.link == null && opened.matches.isEmpty())) {
+        SideEffect {
+            linking = choice?.editionId == selectedMatch
+            selectedMatch = null
+        }
+    }
+    if (pending != null && choice != null && linking) {
+        fun current(): Boolean {
+            val now = sources.state.value
+            return now.link === pending && pending.agreement.active && now.linkSourceSelection == null &&
+                now.browsing?.opened === opened && now.browsing.source == source.id && now.browsing.connection == browsing?.connection &&
+                now.loaded && now.available && !now.unread && source in now.sources
+        }
+        LinkSourceDialog(choice, source.name, onConfirm = {
+            if (linking && current()) {
+                linking = false
+                sources.confirmLink()
+            }
         }, onCancel = {
-            linking = false
-            sources.cancelLink()
+            if (linking && current()) {
+                linking = false
+                sources.cancelLink()
+            }
         })
     }
-    // Read or Add waits for this answer, whether a link is being set up or the person only found the title.
-    if (asking && !opened.added && opened.matches.isNotEmpty() && !opened.keepsApart) {
+    if (state.link == null && asking && !opened.added && opened.matches.isNotEmpty() && !opened.keepsApart) {
         SourceMatchDialog(
             opened.matches,
             onChoose = {
-                linking = true
+                selectedMatch = it.editionId
                 sources.linkMatch(it.editionId)
             },
             onKeepApart = sources::keepApart,
@@ -673,10 +774,14 @@ internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources
     if (opened.asksSameTitle) {
         AlertDialog(
             onDismissRequest = sources::declineSameTitle,
-            title = { Text("Add another “$name”?") },
-            text = { Text("Your library already has an edition with this title. This one is kept apart, with its own chapters and reading progress.") },
-            confirmButton = { TextButton(onClick = { sources.add(allowSameTitle = true) }) { Text("Add anyway") } },
-            dismissButton = { TextButton(onClick = sources::declineSameTitle) { Text("Cancel") } },
+            text = {
+                Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("Add another “$name”?", Modifier.semantics { heading() }, style = MaterialTheme.typography.headlineSmall)
+                    Text("Your library already has an edition with this title. This one is kept apart, with its own chapters and reading progress.")
+                }
+            },
+            confirmButton = { TextButton(onClick = { sources.add(allowSameTitle = true) }, modifier = Modifier.heightIn(min = 48.dp)) { Text("Add anyway") } },
+            dismissButton = { TextButton(onClick = sources::declineSameTitle, modifier = Modifier.heightIn(min = 48.dp)) { Text("Cancel") } },
         )
     }
 }
@@ -791,13 +896,6 @@ internal fun Asking() {
         Spacer(Modifier.size(12.dp))
         Text("Asking the source…", style = MaterialTheme.typography.bodyMedium)
     }
-}
-
-private fun RemoteChapterListing.label(): String = listOfNotNull(name ?: number?.let { "Chapter $it" } ?: "Chapter", translation).joinToString(" · ")
-
-@Composable
-private fun Choice(text: String, action: String, onClick: () -> Unit) {
-    Text(text, Modifier.repositoryContent().clickable(onClickLabel = action, onClick = onClick).heightIn(min = 48.dp).padding(vertical = 12.dp), style = MaterialTheme.typography.bodyLarge)
 }
 
 /** That more is on its way, why it is not, or [otherwise]. Sites [source] asked for in vain can be allowed here, even when only covers needed them. */

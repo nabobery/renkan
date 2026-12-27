@@ -98,6 +98,7 @@ class SettingsScreenTest {
                     }
                 }
                 waitUntil(timeoutMillis = 10_000) { library.state.value.loaded }
+                onNodeWithText("More").performClick()
                 openSettings()
                 check(db)
             }
@@ -108,7 +109,6 @@ class SettingsScreenTest {
     }
 
     private fun ComposeUiTest.openSettings() {
-        onNodeWithContentDescription("Library menu").performClick()
         onNodeWithText("Settings").performClick()
         waitUntil(timeoutMillis = 10_000) { onAllNodesWithText(pause).fetchSemanticsNodes().isNotEmpty() }
     }
@@ -139,7 +139,7 @@ class SettingsScreenTest {
         assertEquals(true, db.readSetting(DeviceSetting.RefreshBatteryNotLow))
         assertEquals(emptyList(), calls)
         onNodeWithContentDescription("Back").performClick()
-        onNodeWithText("Library").assertExists()
+        onNodeWithText("Settings").assertExists()
     }
 
     private fun ComposeUiTest.toggle(label: String, enabled: Boolean) {

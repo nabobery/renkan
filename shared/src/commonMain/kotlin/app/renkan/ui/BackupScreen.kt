@@ -102,6 +102,7 @@ internal fun BackupScreen(
     isLeaving: () -> Boolean = { false },
     library: LocalLibrary? = null,
     visit: RestoreVisit? = null,
+    backLabel: String = "Back to library",
 ) {
     val window = backups as? RestoreWindow
     val frame = window?.frame?.collectAsState()?.value
@@ -154,7 +155,7 @@ internal fun BackupScreen(
     }
     Scaffold(
         modifier = modifier,
-        topBar = { key(frame) { RepositoryTopBar("Check a backup", "Back to library", onBack, notice = null, onDismissNotice = {}) } },
+        topBar = { key(frame) { RepositoryTopBar("Check a backup", backLabel, onBack, notice = null, onDismissNotice = {}) } },
         contentWindowInsets = WindowInsets.safeDrawing,
     ) { innerPadding ->
         BoxWithConstraints(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding)) {
