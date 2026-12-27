@@ -22,6 +22,7 @@ import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryActivity
+import app.renkan.library.LibraryCategory
 import app.renkan.library.LibraryController
 import app.renkan.library.LibraryEdition
 import app.renkan.library.LibraryState
@@ -37,6 +38,7 @@ import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.PathDocuments
 import app.renkan.library.index.TestImages.png
 import app.renkan.library.index.TestZip
+import app.renkan.library.storage.ImportedOrigin
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportOutcome
 import app.renkan.library.storage.ImportRecord
@@ -593,5 +595,21 @@ class ImportedLibraryScreenTest {
             library.close()
             scope.cancel()
         }
+    }
+
+    @Test
+    fun choosingAPrivateCategoryWithdrawsThePublicEditionsActions() = runComposeUiTest {
+        val fixtures = LibraryScreenTest()
+        val category = LibraryCategory(CategoryId("private"), "Private", hidden = true)
+        val edition = fixtures.standard.copy(importedFrom = ImportedOrigin("7", "Site"))
+        val library = fixtures.FakeLibrary(
+            LibraryState(loaded = true, categoriesCurrent = true, listingVersion = 1, categories = listOf(category), editions = listOf(edition)),
+        )
+        setContent { RenkanApp(library = library) }
+        onNodeWithText("Standard").performClick()
+        onNodeWithText("Show hidden categories").performClick()
+        onNodeWithText("Private").performClick()
+        onNodeWithContentDescription("More actions for Standard").assertDoesNotExist()
+        onNodeWithText("Standard").assertDoesNotExist()
     }
 }

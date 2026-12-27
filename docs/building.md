@@ -158,7 +158,7 @@ tools/device/demo-source.py start
 
 ## Navigation
 
-**Library** opens your titles. **History** lists recently read chapters. **Browse** opens **Sources** and **Extension repositories**. **More** holds device settings, downloads and backups. Each platform shows only the destinations it supports. If only Library is available, the navigation bar stays hidden.
+**Library** lists your editions. Choose one to see its chapters and actions. In a wide window, the edition replaces recent reading beside the list. Choose **Back to editions** to return to the list. **History** lists recently read chapters. **Browse** opens **Sources** and **Extension repositories**. **More** holds device settings, downloads and backups. Each platform shows only the destinations it supports. If only Library is available, the navigation bar stays hidden.
 
 Navigation sits at the bottom in windows narrower than 600 dp and along the side in wider windows. Back returns to the screen you came from. From History, Browse or More, Back returns to Library.
 
@@ -217,7 +217,7 @@ On the desktop, **Backups** under **More** sets up a daily copy of your library 
 
 ### Reading
 
-Choose a chapter in the library to read it. Pages appear in one column, scaled to the window's width, until you choose another layout. Drag, use the mouse wheel, or press Page Up, Page Down, Space or the arrow keys to move through the column. The back arrow, Escape or the Android Back gesture returns to the library.
+Open an edition in the library and choose a chapter to read it. Pages appear in one column, scaled to the window's width, until you choose another layout. Drag, use the mouse wheel, or press Page Up, Page Down, Space or the arrow keys to move through the column. The back arrow, Escape or the Android Back gesture returns to the edition or history you opened the chapter from.
 
 - Renkan saves where you stopped once scrolling comes to rest, along with the furthest point you reached. Opening, resizing or restoring a chapter never changes the saved place.
 - A chapter opens where you stopped, without showing the first page first.

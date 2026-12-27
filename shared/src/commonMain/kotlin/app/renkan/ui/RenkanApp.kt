@@ -168,6 +168,7 @@ fun RenkanApp(
             val visibility = remember(library, window, lifetime) { RestoreVisibility() }
             RestoreDisplay(published.rows, visibility)
         }
+        var selection by remember(library, window, published?.restoreLifetime, shown) { mutableStateOf<EditionSelection?>(null) }
         val visit = if (showingBackup && reader == null && window != null) remember(window) { window.visit() } else null
         if (visit != null) DisposableEffect(visit) { onDispose { visit.leave() } }
         val frame = key(visit) { if (visit != null) window?.frame?.collectAsState()?.value else null }
@@ -221,6 +222,9 @@ fun RenkanApp(
         backHandler(reader != null, closeReader)
         if (library != null && reader != null) {
             val state = library.state.collectAsState().value
+            selection?.let { selected ->
+                if (selected.resolve(state, display?.visibility) == null) SideEffect { selection = null }
+            }
             // A chapter opened in place of another starts afresh: its view size, input and keyboard focus belong to it.
             key(reader) {
                 ReaderScreen(
@@ -299,6 +303,8 @@ fun RenkanApp(
                         key(library, display?.visibility) {
                             LibraryScreen(
                                 library,
+                                selection = selection,
+                                onSelection = { selection = it },
                                 downloads = downloads,
                                 onDownloads = { navigate(HomeRoute.LibraryDownloads) },
                                 historyOnly = shown == HomeRoute.History,

@@ -263,12 +263,15 @@ class LinkedFilesScreenTest {
 
             runComposeUiTest {
                 setContent { RenkanApp(library = library, darkTheme = false) }
+                onNodeWithText("Ordinary").performClick()
                 // An ordinary chapter offers no link, however it is reached.
                 onNodeWithContentDescription("More actions for Ordinary in Ordinary").performScrollTo().performClick()
                 onAllNodesWithText("Link a file…").assertCountEquals(0)
                 onNodeWithText("Bookmark").performClick()
                 awaitBookmarked(library, "Ordinary")
 
+                onNodeWithText("Back to editions").performClick()
+                onNodeWithText("Member title").performClick()
                 // A chapter of a title from a backup is linked from its own place.
                 onNodeWithContentDescription("More actions for Name of /m1 in Member title").performScrollTo().performClick()
                 onNodeWithText("Link a file…").performClick()
@@ -318,6 +321,7 @@ class LinkedFilesScreenTest {
 
             runComposeUiTest {
                 setContent { RenkanApp(library = library, darkTheme = false) }
+                onNodeWithText(linked.seriesTitle).performClick()
                 // A title that follows a source gets its pages from there, chapter by chapter, never from a file.
                 for (chapter in linked.chapters) {
                     onNodeWithContentDescription("More actions for ${chapter.title} in ${linked.seriesTitle}").performScrollTo().performClick()
@@ -328,6 +332,8 @@ class LinkedFilesScreenTest {
                     waitForIdle()
                 }
 
+                onNodeWithText("Back to editions").performClick()
+                onNodeWithText("Plain title").performClick()
                 // A title from the same backup without a source still links a file.
                 val chapter = plain.chapters.single()
                 onNodeWithContentDescription("More actions for ${chapter.title} in Plain title").performScrollTo().performClick()
@@ -509,6 +515,7 @@ class LinkedFilesScreenTest {
                 setContent { RenkanApp(library = library, darkTheme = false) }
                 onNodeWithText("Show hidden categories").performScrollTo().performClick()
                 onNodeWithText("Private").performScrollTo().performClick()
+                onNodeWithText("Member title").performClick()
                 val menu = hasContentDescription("More actions for Name of /m1 in Member title")
                 waitUntil(timeoutMillis = 10_000) { onAllNodes(menu).fetchSemanticsNodes().size == 1 }
                 onNode(menu).performScrollTo().performClick()
@@ -538,6 +545,7 @@ class LinkedFilesScreenTest {
                 setContent { RenkanApp(library = screen, darkTheme = false) }
                 onNodeWithText("Show hidden categories").performScrollTo().performClick()
                 onNodeWithText("Private").performScrollTo().performClick()
+                onNodeWithText("Member title").performClick()
                 val menu = hasContentDescription("More actions for Name of /m1 in Member title")
                 waitUntil(timeoutMillis = 10_000) { onAllNodes(menu).fetchSemanticsNodes().size == 1 }
                 onNode(menu).performScrollTo().performClick()
@@ -554,6 +562,7 @@ class LinkedFilesScreenTest {
                 // Revealing the same category again begins another agreement rather than bringing that one back.
                 onNodeWithText("Show hidden categories").performScrollTo().performClick()
                 onNodeWithText("Private").performScrollTo().performClick()
+                onNodeWithText("Member title").performClick()
                 waitUntil(timeoutMillis = 10_000) { onAllNodes(menu).fetchSemanticsNodes().size == 1 }
                 onNode(menu).performScrollTo().performClick()
                 onNodeWithText("Link a file…").performClick()
@@ -577,6 +586,7 @@ class LinkedFilesScreenTest {
             val width = mutableStateOf(1000.dp)
             runComposeUiTest {
                 setContent { Box(Modifier.size(width.value, 700.dp)) { RenkanApp(library = library, darkTheme = false) } }
+                onNodeWithText("Member title").performClick()
                 onNodeWithContentDescription("More actions for Name of /m1 in Member title").performScrollTo().performClick()
                 onNodeWithText("Link a file…").performClick()
                 waitUntil(timeoutMillis = 10_000) { gated.entered.isCompleted }
