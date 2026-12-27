@@ -20,9 +20,13 @@ Skip, Back on the welcome and Finish all open the library immediately. None requ
 
 ### Notification requests
 
-Only the foreground Android activity may ask the system for notification permission, and only after the person chooses that action. The optional step can be skipped. Opening the welcome, finishing setup and running background jobs never trigger a request.
+When notifications are off, **Next** opens an optional step about download progress and scheduled library refreshes. **Continue without notifications** finishes setup. Downloads and refreshes still run. When notifications are already on or the platform has no notification controls, the welcome offers **Finish** directly.
 
-`notifications_requested` records a request attempt independently of completion. The activity owns the pending request and its result. Record the attempt before handing control to Android. If the activity disappears or the result is lost, check the system's current notification status on return. Never repeat a prompt automatically or infer permission from the stored flag. If the attempt cannot be recorded, leave setup skippable and offer system settings.
+Only **Allow** can ask Android for permission. The resumed activity checks `POST_NOTIFICATIONS` separately from the app and channel settings. Android versions before 13 need no runtime request. When permission is already granted or unnecessary, **Open settings** lets the person unmute the app or either channel. A channel that has yet to be created counts as enabled. The queue and background jobs never ask.
+
+The controller records `notifications_requested` independently of setup completion. It checks and sets the flag in one write so concurrent taps or activities cannot both launch. After commit it checks that the same activity is still resumed, setup is still open and permission is still missing before handing control to Android. If the commit outcome is unclear, the controller reads the flag again and leaves the request to system settings. An interrupted attempt, a failed save or a missing settings screen never prevents leaving setup.
+
+Each activity registers its launcher unconditionally. On resume and on a result it reads the current permission and notification status. A request can end without a visible dialog or an answer. Renkan never labels that a denial, counts prompts or tries to predict whether Android will show another dialog. After a recorded attempt it offers settings if notices remain off. A late result only updates status.
 
 ### Recovery
 

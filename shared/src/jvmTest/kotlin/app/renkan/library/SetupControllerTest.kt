@@ -14,6 +14,9 @@ import java.io.IOException
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
+import kotlin.test.assertNotNull
+import kotlin.test.assertNull
+import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
@@ -93,6 +96,152 @@ class SetupControllerTest {
     @Test
     fun aLostAcknowledgementDoesNotReplayTheWelcome() = dismissWithFailure(committed = true)
 
+    @Test
+    fun doubleTapRecordsOnceBeforeLaunchAndDoesNotCompleteSetup() = libraryTest { path ->
+        withLibrary(path) { db ->
+            withTimeout(10_000) {
+                val setup = SetupController({ db }, this)
+                setup.load().join()
+                var launches = 0
+                val first = assertNotNull(setup.requestNotifications({ true }) {
+                    assertEquals(1L, db.changes.value)
+                    launches++
+                })
+                assertNull(setup.requestNotifications({ true }) { launches++ })
+                first.join()
+                assertEquals(1, launches)
+                assertTrue(db.read { it.settings[DeviceSetting.NotificationsRequested] })
+                assertFalse(db.read { it.settings[DeviceSetting.SetupCompleted] })
+                assertEquals(NotificationAttempt.Recorded, setup.notificationAttempt.value)
+                assertNull(setup.requestNotifications({ true }) { launches++ })
+                val reopened = SetupController({ db }, this)
+                reopened.load().join()
+                assertEquals(NotificationAttempt.Recorded, reopened.notificationAttempt.value)
+                assertNull(reopened.requestNotifications({ true }) { launches++ })
+            }
+        }
+    }
+
+    @Test
+    fun aGrantOrPausedActivityAtTheTapDoesNotRecordAnAttempt() = libraryTest { path ->
+        withLibrary(path) { db ->
+            coroutineScope {
+                val setup = SetupController({ db }, this)
+                setup.load().join()
+                assertNull(setup.requestNotifications({ false }) { error("Unexpected request") })
+                assertFalse(db.read { it.settings[DeviceSetting.NotificationsRequested] })
+                assertEquals(NotificationAttempt.Ready, setup.notificationAttempt.value)
+                var launched = false
+                assertNotNull(setup.requestNotifications({ true }) { launched = true }).join()
+                assertTrue(launched)
+            }
+        }
+    }
+
+    @Test
+    fun twoActivitiesThatReadTheSameHistoryCannotBothLaunch() = libraryTest { path ->
+        withLibrary(path) { db ->
+            coroutineScope {
+                val first = SetupController({ db }, this)
+                val second = SetupController({ db }, this)
+                first.load().join()
+                second.load().join()
+                var launches = 0
+                val one = assertNotNull(first.requestNotifications({ true }) { launches++ })
+                val two = assertNotNull(second.requestNotifications({ true }) { launches++ })
+                one.join()
+                two.join()
+                assertEquals(1, launches)
+                assertEquals(NotificationAttempt.Recorded, first.notificationAttempt.value)
+                assertEquals(NotificationAttempt.Recorded, second.notificationAttempt.value)
+            }
+        }
+    }
+
+    @Test
+    fun rotationOrAGrantDuringSaveInvalidatesTheOriginalRequest() = interruptAttempt { false }
+
+    @Test
+    fun leavingSetupDuringSaveSuppressesTheRequest() = interruptAttempt {
+        it.defer()
+        true
+    }
+
+    private fun interruptAttempt(interrupt: (SetupController) -> Boolean) = libraryTest { path ->
+        withLibrary(path) { db ->
+            withTimeout(10_000) {
+                val entered = CompletableDeferred<Unit>()
+                val release = CompletableDeferred<Unit>()
+                var saving = false
+                val setup = SetupController({
+                    if (saving) {
+                        entered.complete(Unit)
+                        release.await()
+                    }
+                    db
+                }, this)
+                setup.load().join()
+                saving = true
+                var eligible = true
+                var launches = 0
+                val job = assertNotNull(setup.requestNotifications({ eligible }) { launches++ })
+                try {
+                    entered.await()
+                    assertEquals(NotificationAttempt.Saving, setup.notificationAttempt.value)
+                    eligible = interrupt(setup)
+                    assertNull(setup.requestNotifications({ true }) { launches++ })
+                } finally {
+                    release.complete(Unit)
+                }
+                job.join()
+                assertTrue(db.read { it.settings[DeviceSetting.NotificationsRequested] })
+                assertEquals(NotificationAttempt.Recorded, setup.notificationAttempt.value)
+                assertEquals(0, launches)
+            }
+        }
+    }
+
+    @Test
+    fun aFailedAttemptWriteLeavesSettingsAndSkipAvailable() = uncertainAttempt(committed = false)
+
+    @Test
+    fun aLostAttemptCommitReplyIsReadBackWithoutLaunching() = uncertainAttempt(committed = true)
+
+    private fun uncertainAttempt(committed: Boolean) = libraryTest { path ->
+        val driver = FailingCommit(committed)
+        LibraryDatabase.open(path, driver).useThenClose { db ->
+            coroutineScope {
+                val setup = SetupController({ db }, this)
+                setup.load().join()
+                driver.armed = true
+                var launches = 0
+                assertNotNull(setup.requestNotifications({ true }) { launches++ }).join()
+                assertEquals(1, driver.failures)
+                assertEquals(0, launches)
+                assertEquals(if (committed) NotificationAttempt.Recorded else NotificationAttempt.Unavailable, setup.notificationAttempt.value)
+                assertNull(setup.requestNotifications({ true }) { launches++ })
+                setup.dismiss()
+                assertEquals(SetupState.Bypassed, setup.state.value)
+            }
+            assertTrue(db.read { it.settings[DeviceSetting.SetupCompleted] })
+            assertEquals(committed, db.read { it.settings[DeviceSetting.NotificationsRequested] })
+        }
+    }
+
+    @Test
+    fun anUnavailableLauncherDoesNotTrapTheReader() = libraryTest { path ->
+        withLibrary(path) { db ->
+            coroutineScope {
+                val setup = SetupController({ db }, this)
+                setup.load().join()
+                assertNotNull(setup.requestNotifications({ true }) { throw IllegalStateException() }).join()
+                assertEquals(NotificationAttempt.Recorded, setup.notificationAttempt.value)
+                setup.dismiss()
+                assertEquals(SetupState.Bypassed, setup.state.value)
+            }
+        }
+    }
+
     private fun dismissWithFailure(committed: Boolean) = libraryTest { path ->
         val driver = FailingCommit(committed)
         LibraryDatabase.open(path, driver).useThenClose { db ->
@@ -131,6 +280,7 @@ class SetupControllerTest {
                 override fun prepare(sql: String): SQLiteStatement {
                     val statement = db.prepare(sql)
                     if (!armed || sql != "COMMIT") return statement
+                    armed = false
                     return object : SQLiteStatement by statement {
                         override fun step(): Boolean {
                             if (committed) statement.step()
