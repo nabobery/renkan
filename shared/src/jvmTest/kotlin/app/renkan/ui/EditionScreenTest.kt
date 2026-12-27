@@ -610,4 +610,60 @@ class EditionScreenTest {
             assertEquals(requests.token, requests.starts.single().first.token)
         }
     }
+
+    @Test
+    fun staleEditionAtConfirmationExplainsTheRefusalAndKeepsThatChoiceDisabled() = queueTest {
+        val requests = Requests(this)
+        val actions = ChapterDownloads(requests)
+        actions.currentEdition = { remote }
+        actions.select(remote, remote.chapters.first().id)
+        actions.toggle(remote.chapters.last().id)
+        actions.askForSelected()
+        runComposeUiTest {
+            setContent { DownloadConfirmation(actions) }
+            val click = onNodeWithText("Download").fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+            runOnIdle {
+                actions.currentEdition = { null }
+                click()
+            }
+            onNodeWithText("The edition changed. Choose the chapters again.").assertIsDisplayed()
+            onNodeWithText("Download").assertIsNotEnabled()
+            runOnIdle {
+                actions.currentEdition = { remote }
+                click()
+            }
+            onNodeWithText("Download").assertIsNotEnabled()
+            requests.eligible.value = listOf(remote.chapters.first().id)
+            onNodeWithText("The edition changed. Choose the chapters again.").assertIsDisplayed()
+            onNodeWithText("Download").assertIsNotEnabled()
+            assertTrue(requests.starts.isEmpty())
+        }
+    }
+
+    @Test
+    fun staleEditionBeforePreviewExplainsWhyTheSelectionCannotBeDownloaded() = queueTest {
+        val requests = Requests(this)
+        val actions = ChapterDownloads(requests)
+        val chapter = remote.chapters.first().id
+        actions.select(remote, chapter)
+        actions.currentEdition = { second }
+        runComposeUiTest {
+            setContent {
+                SelectionBar(actions)
+                DownloadConfirmation(actions)
+            }
+            onNodeWithText("Download selected").performClick()
+            onNodeWithText("The edition changed. Choose the chapters again.").assertIsDisplayed()
+            onNodeWithText("Download selected").assertIsNotEnabled()
+            onNodeWithText("Download chapters?").assertDoesNotExist()
+            runOnIdle {
+                actions.currentEdition = { remote }
+                actions.select(remote, chapter)
+            }
+            onNodeWithText("The edition changed. Choose the chapters again.").assertDoesNotExist()
+            onNodeWithText("Download selected").performClick()
+            onNodeWithText("Download chapters?").assertIsDisplayed()
+            assertTrue(requests.starts.isEmpty())
+        }
+    }
 }

@@ -48,8 +48,12 @@ import app.renkan.library.storage.AccountConfirmation
 import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.ChapterId
 
+private const val EDITION_CHANGED = "The edition changed. Choose the chapters again."
+
 internal class ChapterDownloads(val downloads: Downloads) {
     var currentEdition: () -> LibraryEdition? = { null }
+    var editionChanged by mutableStateOf(false)
+        private set
     var selecting by mutableStateOf<LibraryEdition?>(null)
         private set
     var selected by mutableStateOf(emptySet<ChapterId>())
@@ -58,16 +62,26 @@ internal class ChapterDownloads(val downloads: Downloads) {
 
     fun select(edition: LibraryEdition?, chapter: ChapterId? = null) {
         choice = null
+        editionChanged = false
         selecting = edition
         selected = setOfNotNull(chapter)
     }
 
     fun toggle(id: ChapterId) {
+        editionChanged = false
         selected = if (id in selected) selected - id else selected + id
     }
 
+    fun checkEdition(expected: LibraryEdition): LibraryEdition? {
+        if (editionChanged) return null
+        val current = currentEdition()?.takeIf { it.id == expected.id }
+        if (current == null) editionChanged = true
+        return current
+    }
+
     fun askForSelected() {
-        val edition = currentEdition()?.takeIf { it.id == selecting?.id } ?: return
+        val expected = selecting ?: return
+        val edition = checkEdition(expected) ?: return
         val chapters = edition.chapters.mapNotNull { it.id.takeIf(selected::contains) }
         if (chapters.isNotEmpty()) choice = edition to ChapterChoice.Selected(edition.id, chapters)
     }
@@ -109,7 +123,12 @@ internal fun SelectionBar(actions: ChapterDownloads) {
     ) {
         TextButton(modifier = LibraryActionSize, onClick = { actions.select(null) }) { Text("Cancel") }
         Text("${actions.selected.size} selected", style = MaterialTheme.typography.labelLarge)
-        TextButton(modifier = LibraryActionSize, enabled = actions.selected.isNotEmpty(), onClick = actions::askForSelected) { Text("Download selected") }
+        TextButton(
+            modifier = LibraryActionSize,
+            enabled = actions.selected.isNotEmpty() && !actions.editionChanged,
+            onClick = actions::askForSelected,
+        ) { Text("Download selected") }
+        if (actions.editionChanged && actions.choice == null) Text(EDITION_CHANGED, color = MaterialTheme.colorScheme.error)
     }
 }
 
@@ -145,6 +164,7 @@ internal fun DownloadConfirmation(actions: ChapterDownloads) {
     var retry by remember(actions, source, choice) { mutableIntStateOf(0) }
     val submission = confirmed
     LaunchedEffect(actions, source, choice, submission, retry) {
+        if (actions.editionChanged) return@LaunchedEffect
         val latest = actions.downloads.account(source)
         if (latest == null) {
             account = null
@@ -162,7 +182,7 @@ internal fun DownloadConfirmation(actions: ChapterDownloads) {
             error = if (chapters == null) "Could not check the chapters. Try again." else null
             if (submission != null) {
                 confirmed = null
-                if (latest == submission.account && chapters?.size == submission.count && actions.currentEdition()?.id == edition.id) {
+                if (actions.checkEdition(edition) != null && latest == submission.account && chapters?.size == submission.count) {
                     actions.select(null)
                     actions.downloads.start(AccountConfirmation(source, latest), choice, submission.count)
                 }
@@ -171,12 +191,18 @@ internal fun DownloadConfirmation(actions: ChapterDownloads) {
     }
     val shown = account
     val shownCount = count
-    val dismiss = { actions.choice = null }
+    val dismiss = {
+        if (actions.editionChanged) actions.select(null) else actions.choice = null
+    }
     AlertDialog(
         onDismissRequest = dismiss,
         title = { Text("Download chapters?") },
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
+                if (actions.editionChanged) {
+                    Text(EDITION_CHANGED, color = MaterialTheme.colorScheme.error)
+                    return@Column
+                }
                 changed?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 Text(when (shown) {
                     null -> error ?: "Checking the source account…"
@@ -206,11 +232,10 @@ internal fun DownloadConfirmation(actions: ChapterDownloads) {
             ) { Text("Retry") }
             if (shown != null && shownCount != null) TextButton(
                 modifier = LibraryActionSize,
-                enabled = shownCount > 0 && submission == null,
+                enabled = shownCount > 0 && submission == null && !actions.editionChanged,
                 onClick = {
-                    if (confirmed == null && actions.choice === pending && count == shownCount && account == shown && shownCount > 0) {
-                        confirmed = ConfirmedDownload(shown, shownCount)
-                    }
+                    if (actions.editionChanged || confirmed != null || actions.choice !== pending) return@TextButton
+                    if (count == shownCount && account == shown && shownCount > 0) confirmed = ConfirmedDownload(shown, shownCount)
                 },
             ) { Text(if (shown == AccountToken.None) "Download signed out" else "Download") }
         },
