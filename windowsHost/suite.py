@@ -53,7 +53,7 @@ def handle(stack, value):
 
 
 @contextmanager
-def preferences(path=r"Software\JavaSoft\Prefs"):
+def preferences(path=r"Software\JavaSoft\Prefs", label=None):
     created = w.DWORD()
     key = w.HKEY()
     registry = c.WinDLL("advapi32")
@@ -65,11 +65,20 @@ def preferences(path=r"Software\JavaSoft\Prefs"):
     try:
         yield
     finally:
+        if label:
+            with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE) as current:
+                try:
+                    winreg.DeleteValue(current, label)
+                except FileNotFoundError:
+                    pass
         if created.value == 1:
             with winreg.OpenKey(winreg.HKEY_CURRENT_USER, path) as current:
                 empty = winreg.QueryInfoKey(current)[:2] == (0, 0)
             if empty:
                 winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
+
+
+CLIPBOARD_UNAVAILABLE = []
 
 
 @contextmanager
@@ -89,20 +98,27 @@ def clipboard(label):
     fmt = checked(user.RegisterClipboardFormatW(label))
     owner = w.HWND(checked(user.CreateWindowExW(0, "STATIC", None, 0, 0, 0, 0, 0, w.HWND(-3), None, None, None)))
     try:
-        checked(user.OpenClipboard(owner))
-        try:
-            checked(user.EmptyClipboard())
-            text = c.create_unicode_buffer(label)
-            memory = w.HANDLE(checked(K.GlobalAlloc(2, c.sizeof(text))))
+        busy = None if user.OpenClipboard(owner) else c.get_last_error()
+        if busy is None:
             try:
-                c.memmove(checked(K.GlobalLock(memory)), text, c.sizeof(text))
-                K.GlobalUnlock(memory)
-                checked(user.SetClipboardData(fmt, memory))
-            except BaseException:
-                K.GlobalFree(memory)
-                raise
-        finally:
-            checked(user.CloseClipboard())
+                if not user.EmptyClipboard():
+                    busy = c.get_last_error()
+                else:
+                    text = c.create_unicode_buffer(label)
+                    memory = w.HANDLE(checked(K.GlobalAlloc(2, c.sizeof(text))))
+                    try:
+                        c.memmove(checked(K.GlobalLock(memory)), text, c.sizeof(text))
+                        K.GlobalUnlock(memory)
+                        checked(user.SetClipboardData(fmt, memory))
+                    except BaseException:
+                        K.GlobalFree(memory)
+                        raise
+            finally:
+                checked(user.CloseClipboard())
+        if busy is not None:
+            CLIPBOARD_UNAVAILABLE.append(f"clipboard unavailable: win{busy}")
+            yield 0
+            return
         try:
             yield fmt
         finally:
@@ -142,7 +158,7 @@ def fixtures():
         server.listen(1)
         server.settimeout(2)
         stack.enter_context(preferences(r"Software\JavaSoft"))
-        stack.enter_context(preferences())
+        stack.enter_context(preferences(label=label))
         fmt = stack.enter_context(clipboard(label))
         lines = ["check", label, *files, inherited, pipe, event, fmt, server.getsockname()[1], "1.1.1.1"]
         startup = sp.STARTUPINFO(lpAttributeList={"handle_list": [inherited]})
@@ -189,13 +205,17 @@ def compare(before, ordinary, limited):
         detail = f"{initial} -> {standard} -> {lpac}"
         if key == "clipboard" and os.environ.get("RENKAN_CLIPBOARD_FIXTURE") != "1":
             results.append((key, "UNVERIFIED", "disposable clipboard fixture disabled"))
+        elif key == "clipboard" and CLIPBOARD_UNAVAILABLE:
+            results.append((key, "UNVERIFIED", CLIPBOARD_UNAVAILABLE[0]))
         elif key in ("network", "dns") and initial not in ("open", "missing"):
             results.append((key, "UNVERIFIED", "control unavailable: " + detail))
         else:
             def denied(value):
                 return value in errors or (key == "child" and any(code in value for code in errors))
 
-            row(key, initial == "open" and denied(standard) and denied(lpac), detail)
+            # The ordinary AppContainer must read the All Application Packages canary, proving it is reachable.
+            reachable = standard == "open" if key == "packages" else denied(standard)
+            row(key, initial == "open" and reachable and denied(lpac), detail)
     for key, value in EXPECTED.items():
         control_ok = key != "environment" or before.get(key) == "open"
         row(key, control_ok and ordinary.get(key) == limited.get(key) == value,
