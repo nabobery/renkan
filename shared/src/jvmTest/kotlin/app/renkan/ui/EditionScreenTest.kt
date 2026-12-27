@@ -12,20 +12,27 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
+import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
+import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.longClick
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
+import androidx.compose.ui.test.performTouchInput
 import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.v2.runComposeUiTest
@@ -36,10 +43,22 @@ import app.renkan.library.LibraryCategory
 import app.renkan.library.LibraryPublications
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
+import app.renkan.library.downloads.ChapterChoice
+import app.renkan.library.downloads.Downloads
+import app.renkan.library.offline.DownloadController
+import app.renkan.library.offline.QueueFixture
+import app.renkan.library.offline.queueTest
+import app.renkan.library.storage.AccountConfirmation
+import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.CategoryId
+import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
+import app.renkan.library.storage.SourceInstanceId
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlin.test.Test
 import kotlin.test.assertEquals
+import kotlin.test.assertTrue
 import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -358,5 +377,215 @@ class EditionScreenTest {
         onNodeWithText("Ch. 41").requestFocus().performKeyInput { pressKey(Key.Escape) }
         onNodeWithText("Series 29").assertIsDisplayed()
         onNodeWithText("Ch. 41").assertDoesNotExist()
+    }
+
+    private val remote = first.copy(
+        sourceName = "North", sourceId = SourceInstanceId("north"),
+        chapters = fixtures.standard.chapters.take(2).reversed().map { it.copy(listedBySource = true) },
+    )
+
+    private inner class Requests(fixture: QueueFixture) : Downloads by DownloadController(fixture.db, fixture.gateway, fixture.queue, fixture.scope) {
+        var token = AccountToken.random()
+        var checking: CompletableDeferred<Unit>? = null
+        val eligible = MutableStateFlow(remote.chapters.map { it.id })
+        val starts = mutableListOf<Triple<AccountConfirmation, ChapterChoice, Int>>()
+
+        override suspend fun account(source: SourceInstanceId): AccountToken {
+            checking?.await()
+            return token
+        }
+
+        override fun preview(source: SourceInstanceId, choice: ChapterChoice) = eligible
+
+        override fun start(confirmed: AccountConfirmation, choice: ChapterChoice, shownCount: Int) {
+            starts += Triple(confirmed, choice, shownCount)
+        }
+    }
+
+    private fun ComposeUiTest.selectBoth(requests: Requests): LibraryScreenTest.FakeLibrary {
+        val library = fixtures.FakeLibrary(rows.copy(readsSources = true, editions = listOf(remote)))
+        setContent { RenkanApp(library = library, downloads = requests) }
+        onNodeWithText("Standard").performClick()
+        onNodeWithText("Ch. 41").performTouchInput { longClick() }
+        onNodeWithText("Ch. 42").performClick()
+        onNodeWithText("2 selected").assertExists()
+        onNodeWithText("Download selected").performClick()
+        return library
+    }
+
+    @Test
+    fun longPressKeepsRowDetailsAndBackClearsSelectionBeforeLeaving() = queueTest {
+        val requests = Requests(this)
+        val library = fixtures.FakeLibrary(rows.copy(readsSources = true, editions = listOf(remote)))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, downloads = requests) }
+            onNodeWithText("Standard").performClick()
+            onNodeWithText("Ch. 42").performTouchInput { longClick() }
+            onNode(hasText("Ch. 42") and hasText("2 can't be shown", substring = true)).assertIsOn()
+            onNodeWithText("Back to editions").performClick()
+            onNodeWithText("Download selected").assertDoesNotExist()
+            onNodeWithText("Ch. 42").assertExists()
+            onNodeWithText("Back to editions").performClick()
+            onNodeWithText("Ch. 42").assertDoesNotExist()
+            onNodeWithText("Standard").performClick()
+            onNodeWithText("Ch. 42").requestFocus().performKeyInput { pressKey(Key.Enter) }
+            assertEquals(listOf("open c2"), library.calls)
+        }
+    }
+
+    @Test
+    fun keyboardSelectsAtLargeTextAndUsesTheDisplayedOrderAndPreviewCountOnce() = queueTest {
+        val requests = Requests(this)
+        requests.eligible.value = listOf(ChapterId("c1"))
+        val library = fixtures.FakeLibrary(rows.copy(readsSources = true, editions = listOf(remote)))
+        runComposeUiTest {
+            setContent {
+                CompositionLocalProvider(LocalDensity provides Density(1f, 2f)) {
+                    Box(Modifier.size(360.dp, 640.dp)) { RenkanApp(library = library, downloads = requests) }
+                }
+            }
+            onNodeWithText("Standard").performClick()
+            val list = onNode(hasScrollToNodeAction())
+            val select = hasContentDescription("Select Ch. 41 for download")
+            list.performScrollToNode(select)
+            onNode(select).assertHeightIsAtLeast(48.dp).requestFocus().performKeyInput { pressKey(Key.Enter) }
+            list.performScrollToNode(hasText("Ch. 42"))
+            onNodeWithText("Ch. 42").requestFocus().performKeyInput { pressKey(Key.Enter) }
+            onNodeWithText("2 selected").assertIsDisplayed()
+            onNodeWithText("Download selected").assertIsDisplayed().requestFocus().performKeyInput { pressKey(Key.Enter) }
+            onNodeWithText("Adds 1 chapter").assertIsDisplayed()
+            val click = onNodeWithText("Download").fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+            runOnIdle {
+                click()
+                click()
+            }
+            waitForIdle()
+            val choice: ChapterChoice = ChapterChoice.Selected(remote.id, remote.chapters.map { it.id })
+            assertEquals(listOf(Triple(AccountConfirmation(remote.sourceId!!, requests.token), choice, 1)), requests.starts)
+            assertTrue(library.calls.isEmpty())
+        }
+    }
+
+    @Test
+    fun noEligibleSelectionExplainsWhyDownloadIsDisabled() = queueTest {
+        val requests = Requests(this)
+        requests.eligible.value = emptyList()
+        runComposeUiTest {
+            selectBoth(requests)
+            onNodeWithText("No chapters to add").assertIsDisplayed()
+            onNodeWithText("Download").assertIsNotEnabled()
+            onNodeWithText("Already downloaded, in the queue, or no longer listed.").assertExists()
+            assertTrue(requests.starts.isEmpty())
+        }
+    }
+
+    @Test
+    fun checkingAndSignedOutRequireExplicitConfirmationAndKeepSelection() = queueTest {
+        val requests = Requests(this)
+        val gate = CompletableDeferred<Unit>()
+        requests.checking = gate
+        requests.token = AccountToken.None
+        runComposeUiTest {
+            selectBoth(requests)
+            onNodeWithText("Checking the source account…").assertIsDisplayed()
+            onNodeWithText("Download").assertDoesNotExist()
+            onNodeWithText("2 selected").assertExists()
+            gate.complete(Unit)
+            onNodeWithText("North · Signed out").assertIsDisplayed()
+            onNodeWithText("Adds 2 chapters").assertExists()
+            onNodeWithText("Download signed out").assertExists()
+            onNodeWithText("2 selected").assertExists()
+            assertTrue(requests.starts.isEmpty())
+        }
+    }
+
+    @Test
+    fun changingBetweenSignedInAccountsRequiresAnotherConfirmation() = queueTest {
+        val requests = Requests(this)
+        runComposeUiTest {
+            selectBoth(requests)
+            onNodeWithText("North · Signed in").assertExists()
+            requests.token = AccountToken.random()
+            onNodeWithText("Download").performClick()
+            onNodeWithText("The account changed. Check it again.").assertIsDisplayed()
+            onNodeWithText("2 selected").assertExists()
+            assertTrue(requests.starts.isEmpty())
+            onNodeWithText("Download").performClick()
+            waitForIdle()
+            assertEquals(requests.token, requests.starts.single().first.token)
+        }
+    }
+
+    @Test
+    fun aCountChangeInTheClickFrameRequiresAnotherConfirmation() = queueTest {
+        val requests = Requests(this)
+        runComposeUiTest {
+            selectBoth(requests)
+            onNodeWithText("Adds 2 chapters").assertExists()
+            val click = onNodeWithText("Download").fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+            runOnIdle {
+                requests.eligible.value = listOf(ChapterId("c2"))
+                click()
+            }
+            onNodeWithText("Adds 1 chapter").assertIsDisplayed()
+            assertTrue(requests.starts.isEmpty())
+            onNodeWithText("Download").performClick()
+            waitForIdle()
+            assertEquals(1, requests.starts.single().third)
+        }
+    }
+
+    @Test
+    fun removingTheEditionInTheClickFrameWithdrawsTheConfirmation() = queueTest {
+        val requests = Requests(this)
+        runComposeUiTest {
+            val library = selectBoth(requests)
+            val click = onNodeWithText("Download").fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+            runOnIdle {
+                library.state.value = rows.copy(editions = emptyList())
+                click()
+            }
+            onNodeWithText("Download chapters?").assertDoesNotExist()
+            onNodeWithText("Back to editions").assertDoesNotExist()
+            assertTrue(requests.starts.isEmpty())
+        }
+    }
+
+    @Test
+    fun selectingInOneEditionCannotSelectInTheOtherPaneOrAnotherTab() = queueTest {
+        val requests = Requests(this)
+        val other = remote.copy(id = second.id, seriesTitle = "Other", chapters = listOf(
+            remote.chapters.first().copy(id = ChapterId("other"), title = "Other chapter"),
+        ))
+        val library = fixtures.FakeLibrary(rows.copy(readsSources = true, editions = listOf(remote, other)))
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, downloads = requests) }
+            onNodeWithText("Standard").performClick()
+            onNodeWithContentDescription("Select Ch. 41 for download").performClick()
+            onNodeWithText("1 selected").assertExists()
+            onNodeWithText("Other").performClick()
+            onNodeWithText("1 selected").assertDoesNotExist()
+            onNodeWithContentDescription("Select Other chapter for download").performClick()
+            onNodeWithText("History").performClick()
+            onNodeWithText("1 selected").assertDoesNotExist()
+            assertTrue(requests.starts.isEmpty())
+        }
+    }
+
+    @Test
+    fun onlyVisibleRowsOfALongListingComposeInSourceOrder() = runComposeUiTest {
+        val many = remote.copy(chapters = List(5000) { index ->
+            remote.chapters.last().copy(id = ChapterId("id$index"), title = "Part ${5000 - index}", translation = "East")
+        })
+        val library = fixtures.FakeLibrary(rows.copy(editions = listOf(many)))
+        setContent { Box(Modifier.size(400.dp, 640.dp)) { LibraryScreen(library) } }
+        onNodeWithText("Standard").performClick()
+        val top = onNode(hasText("Part 5000") and hasText("East")).fetchSemanticsNode()
+        assertTrue(top.boundsInRoot.top < onNodeWithText("Part 4999").fetchSemanticsNode().boundsInRoot.top)
+        assertTrue(onAllNodesWithText("Part ", substring = true).fetchSemanticsNodes().size in 2..12)
+        onNode(hasScrollToNodeAction()).performScrollToIndex(5002)
+        onNodeWithText("Part 1").assertIsDisplayed()
+        onNodeWithText("Part 5000").assertDoesNotExist()
+        assertTrue(onAllNodesWithText("Part ", substring = true).fetchSemanticsNodes().size in 1..12)
     }
 }

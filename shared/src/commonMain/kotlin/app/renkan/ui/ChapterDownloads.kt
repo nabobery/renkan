@@ -4,14 +4,18 @@
 
 package app.renkan.ui
 
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.selection.toggleable
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material3.AlertDialog
-import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
 import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.Icon
@@ -31,8 +35,10 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
-import androidx.compose.ui.semantics.Role
+import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.unit.dp
+import app.renkan.library.ChapterDownload
 import app.renkan.library.LibraryChapter
 import app.renkan.library.LibraryEdition
 import app.renkan.library.downloads.ChapterChoice
@@ -42,6 +48,7 @@ import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.ChapterId
 
 internal class ChapterDownloads(val downloads: Downloads) {
+    var currentEdition: () -> LibraryEdition? = { null }
     var selecting by mutableStateOf<LibraryEdition?>(null)
         private set
     var selected by mutableStateOf(emptySet<ChapterId>())
@@ -49,6 +56,7 @@ internal class ChapterDownloads(val downloads: Downloads) {
     var choice by mutableStateOf<Pair<LibraryEdition, ChapterChoice>?>(null)
 
     fun select(edition: LibraryEdition?, chapter: ChapterId? = null) {
+        choice = null
         selecting = edition
         selected = setOfNotNull(chapter)
     }
@@ -58,7 +66,7 @@ internal class ChapterDownloads(val downloads: Downloads) {
     }
 
     fun askForSelected() {
-        val edition = selecting ?: return
+        val edition = currentEdition()?.takeIf { it.id == selecting?.id } ?: return
         val chapters = edition.chapters.mapNotNull { it.id.takeIf(selected::contains) }
         if (chapters.isNotEmpty()) choice = edition to ChapterChoice.Selected(edition.id, chapters)
     }
@@ -68,7 +76,7 @@ internal class ChapterDownloads(val downloads: Downloads) {
 internal fun ChapterDownloadMenu(edition: LibraryEdition, label: String, actions: ChapterDownloads) {
     var expanded by remember { mutableStateOf(false) }
     Box {
-        IconButton(onClick = { expanded = true }) { Icon(DownloadArrow, contentDescription = "Download chapters of $label") }
+        IconButton(onClick = { expanded = true }, modifier = Modifier.size(48.dp)) { Icon(DownloadArrow, contentDescription = "Download chapters of $label") }
         DropdownMenu(expanded = expanded, onDismissRequest = { expanded = false }) {
             for (count in listOf(1, 5, 10)) {
                 DropdownMenuItem(
@@ -90,27 +98,38 @@ internal fun ChapterDownloadMenu(edition: LibraryEdition, label: String, actions
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun SelectionBar(actions: ChapterDownloads) {
-    Row(Modifier.fillMaxWidth().padding(horizontal = 8.dp), verticalAlignment = Alignment.CenterVertically) {
+    FlowRow(
+        Modifier.fillMaxWidth().padding(horizontal = 8.dp),
+        horizontalArrangement = Arrangement.SpaceBetween,
+        itemVerticalAlignment = Alignment.CenterVertically,
+    ) {
         TextButton(onClick = { actions.select(null) }) { Text("Cancel") }
-        Text("${actions.selected.size} selected", Modifier.weight(1f), style = MaterialTheme.typography.labelLarge)
+        Text("${actions.selected.size} selected", style = MaterialTheme.typography.labelLarge)
         TextButton(enabled = actions.selected.isNotEmpty(), onClick = actions::askForSelected) { Text("Download selected") }
     }
 }
 
 @Composable
-internal fun SelectableChapter(chapter: LibraryChapter, actions: ChapterDownloads) {
-    val checked = chapter.id in actions.selected
-    Row(
-        Modifier.fillMaxWidth().toggleable(checked, role = Role.Checkbox) { actions.toggle(chapter.id) }.padding(16.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        Checkbox(checked, onCheckedChange = null)
-        val translation = chapter.translation?.takeIf(String::isNotBlank)
-        Text(listOfNotNull(chapter.title, translation).joinToString(" · "), Modifier.padding(start = 12.dp))
+internal fun ChapterDownloadIndicator(chapter: LibraryChapter, onSelect: () -> Unit) {
+    val (icon, state) = when {
+        chapter.downloadPagesChanged -> DownloadWarning to "New pages available"
+        chapter.failedPages > 0 -> DownloadWarning to "${chapter.failedPages} can't be shown"
+        chapter.download == ChapterDownload.Complete -> DownloadComplete to "Downloaded"
+        chapter.download == ChapterDownload.Partial -> DownloadPartial to "Partly downloaded"
+        else -> DownloadArrow to "Not downloaded"
+    }
+    IconButton(onClick = onSelect, modifier = Modifier.size(48.dp).semantics { stateDescription = state }) {
+        Icon(
+            icon, contentDescription = "Select ${chapter.title} for download",
+            tint = if (icon == DownloadWarning) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.primary,
+        )
     }
 }
+
+private data class ConfirmedDownload(val account: AccountToken, val count: Int)
 
 @Composable
 internal fun DownloadConfirmation(actions: ChapterDownloads) {
@@ -120,15 +139,30 @@ internal fun DownloadConfirmation(actions: ChapterDownloads) {
     var account by remember(actions, source, choice) { mutableStateOf<AccountToken?>(null) }
     var count by remember(actions, source, choice) { mutableStateOf<Int?>(null) }
     var error by remember(actions, source, choice) { mutableStateOf<String?>(null) }
-    LaunchedEffect(actions, source, choice) {
-        account = actions.downloads.account(source)
-        if (account == null) {
+    var changed by remember(actions, source, choice) { mutableStateOf<String?>(null) }
+    var confirmed by remember(actions, source, choice) { mutableStateOf<ConfirmedDownload?>(null) }
+    val submission = confirmed
+    LaunchedEffect(actions, source, choice, submission) {
+        val latest = actions.downloads.account(source)
+        if (latest == null) {
+            account = null
             error = "Could not check the source account. Try again."
             return@LaunchedEffect
         }
+        if (account != null && account != latest) changed = "The account changed. Check it again."
+        account = latest
         actions.downloads.preview(source, choice).collect { chapters ->
+            if (actions.choice !== pending || confirmed !== submission) return@collect
+            if (count != null && count != chapters?.size) changed = "The count changed. Check it again."
             count = chapters?.size
             error = if (chapters == null) "Could not check the chapters. Try again." else null
+            if (submission != null) {
+                confirmed = null
+                if (latest == submission.account && chapters?.size == submission.count && actions.currentEdition()?.id == edition.id) {
+                    actions.select(null)
+                    actions.downloads.start(AccountConfirmation(source, latest), choice, submission.count)
+                }
+            }
         }
     }
     val shown = account
@@ -138,7 +172,8 @@ internal fun DownloadConfirmation(actions: ChapterDownloads) {
         onDismissRequest = dismiss,
         title = { Text("Download chapters?") },
         text = {
-            Column {
+            Column(Modifier.verticalScroll(rememberScrollState())) {
+                changed?.let { Text(it, color = MaterialTheme.colorScheme.error) }
                 Text(when (shown) {
                     null -> error ?: "Checking the source account…"
                     AccountToken.None -> "${edition.sourceName} · Signed out"
@@ -150,15 +185,21 @@ internal fun DownloadConfirmation(actions: ChapterDownloads) {
                     1 -> "Adds 1 chapter"
                     else -> "Adds $shownCount chapters"
                 })
+                if (shownCount == 0) Text(
+                    if (choice is ChapterChoice.Selected) "Already downloaded, in the queue, or no longer listed."
+                    else "No listed unread chapters need downloading.",
+                )
             }
         },
         confirmButton = {
-            if (shown != null && shownCount != null) TextButton(enabled = shownCount > 0, onClick = {
-                if (actions.choice !== pending) return@TextButton
-                dismiss()
-                actions.select(null)
-                actions.downloads.start(AccountConfirmation(source, shown), choice, shownCount)
-            }) { Text("Download") }
+            if (shown != null && shownCount != null) TextButton(
+                enabled = shownCount > 0 && submission == null,
+                onClick = {
+                    if (confirmed == null && actions.choice === pending && count == shownCount && account == shown && shownCount > 0) {
+                        confirmed = ConfirmedDownload(shown, shownCount)
+                    }
+                },
+            ) { Text(if (shown == AccountToken.None) "Download signed out" else "Download") }
         },
         dismissButton = { TextButton(onClick = dismiss) { Text("Cancel") } },
     )
@@ -173,6 +214,9 @@ internal fun DownloadMessage(message: String, dismiss: () -> Unit) {
 }
 
 internal val DownloadArrow = downloadIcon("Download", "M11 3h2v10l4-4 1.5 1.5L12 17l-6.5-6.5L7 9l4 4zM4 18h16v2H4z")
+private val DownloadComplete = downloadIcon("Downloaded", "M4 10l5 5 11-11 1.5 1.5L9 18 2.5 11.5zM4 20h16v2H4z")
+private val DownloadPartial = downloadIcon("Partial", "M11 3h2v10l4-4 1.5 1.5L12 17l-6.5-6.5L7 9l4 4zM4 18h8v2H4zM14 18h2v2h-2zM18 18h2v2h-2z")
+private val DownloadWarning = downloadIcon("Warning", "M11 3h2v10h-2zM11 15h2v2h-2zM4 19h16v2H4z")
 internal val DragLines = downloadIcon("Drag lines", "M4 8h16v2H4zM4 14h16v2H4z")
 
 private fun downloadIcon(name: String, path: String) = ImageVector.Builder(name, 24.dp, 24.dp, 24f, 24f)

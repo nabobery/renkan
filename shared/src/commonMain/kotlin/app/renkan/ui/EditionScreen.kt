@@ -9,6 +9,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.key
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -69,9 +70,22 @@ internal fun EditionScreen(
     modifier: Modifier,
 ) {
     val actions = chapters?.takeIf { edition.sourceId != null && edition.fromSource }
+    if (actions != null) {
+        val version = state.listingVersion
+        val id = edition.id
+        val source = edition.sourceId
+        DisposableEffect(actions, library, agreement, version, id, source) {
+            actions.currentEdition = {
+                val rows = library.state.value
+                if (!agreement.active || rows.staleListing || !rows.writable || rows.listingVersion != version) null
+                else rows.editions.firstOrNull { it.id == id && it.sourceId == source && it.removedAt == null }
+            }
+            onDispose { actions.currentEdition = { null } }
+        }
+    }
     LazyColumn(modifier, contentPadding = PaddingValues(16.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         item(key = "back") {
-            TextButton(onClick = onBack) { Text("Back to editions") }
+            TextButton(onClick = { if (actions?.selecting != null) actions.select(null) else onBack() }) { Text("Back to editions") }
         }
         item(key = "edition") {
             CardPart(first = true, last = false) {
@@ -93,8 +107,7 @@ internal fun EditionScreen(
             CardPart(first = false, last = index == edition.chapters.lastIndex) {
                 if (index > 0) HorizontalDivider(Modifier.padding(horizontal = 16.dp), color = MaterialTheme.colorScheme.outlineVariant)
                 val selectable = actions?.takeIf { chapter.listedBySource }
-                if (selectable?.selecting != null) SelectableChapter(chapter, selectable)
-                else Chapter(
+                Chapter(
                     chapter,
                     edition.label(),
                     chapters?.selecting == null && state.canOpen(edition, chapter),
@@ -102,6 +115,7 @@ internal fun EditionScreen(
                     state.canStartAction,
                     library,
                     edition.linkFor(state.listingVersion, revealed, agreement),
+                    selection = selectable?.takeIf { it.selecting != null },
                     onSelect = selectable?.let { { it.select(edition, chapter.id) } },
                 )
             }

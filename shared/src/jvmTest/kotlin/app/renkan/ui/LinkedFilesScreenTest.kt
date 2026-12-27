@@ -20,6 +20,7 @@ import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.dp
 import app.renkan.library.Agreement
+import app.renkan.library.ChapterAvailability
 import app.renkan.library.LibraryChapter
 import app.renkan.library.LibraryController
 import app.renkan.library.LibraryState
@@ -35,6 +36,10 @@ import app.renkan.library.index.LocalChapterIndexer
 import app.renkan.library.index.TestImages.png
 import app.renkan.library.index.TestZip
 import app.renkan.library.storage.CategoryId
+import app.renkan.library.storage.ChapterGroup
+import app.renkan.library.storage.ChapterId
+import app.renkan.library.storage.ImportedOrigin
+import app.renkan.library.storage.ImportedReadingFacts
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.ImportFixture
 import app.renkan.library.storage.ImportOutcome
@@ -623,5 +628,34 @@ class LinkedFilesScreenTest {
                 onNodeWithText("Back to editions").assertDoesNotExist()
             }
         }
+    }
+
+    @Test
+    fun linkedGroupsKeepBackupClaimsSeparateFromProgressHere() = runComposeUiTest {
+        val fixtures = LibraryScreenTest()
+        val chapter = fixtures.standard.chapters.first().copy(
+            imported = true, translation = "East", claim = ImportedReadingFacts(isRead = true),
+        )
+        val edition = fixtures.standard.copy(
+            importedFrom = ImportedOrigin("7", null), sourceName = "North",
+            chapters = listOf(
+                chapter.copy(group = ChapterGroup.Listed, listedBySource = true),
+                chapter.copy(id = ChapterId("former"), title = "Former", group = ChapterGroup.NoLongerListed, unlisted = true),
+                chapter.copy(id = ChapterId("backup"), title = "Backup", group = ChapterGroup.FromImportOnly,
+                    availability = ChapterAvailability.Disconnected, revision = null, pageCount = 0),
+            ),
+        )
+        val library = fixtures.FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true, readsSources = true, editions = listOf(edition)))
+        val local: LocalLibrary = library
+        setContent { LibraryScreen(local) }
+        onNodeWithText("Standard").performClick()
+        onNode(hasText("Ch. 41") and hasText("Read in the other app", substring = true) and hasText("Unread")).assertIsDisplayed()
+        onNode(hasText("Former") and hasText("No longer listed")).assertIsDisplayed()
+        onNode(hasText("Backup") and hasText("Only in the backup")).assertIsDisplayed()
+        onNode(hasText("Backup") and hasClickAction()).assertDoesNotExist()
+        onNodeWithContentDescription("More actions for Backup in Standard").performClick()
+        onNodeWithText("Mark as read").assertDoesNotExist()
+        onNodeWithText("Clear imported reading").performClick()
+        assertEquals(listOf("clear backup 0"), library.calls)
     }
 }

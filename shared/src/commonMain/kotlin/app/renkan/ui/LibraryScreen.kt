@@ -780,6 +780,7 @@ private fun LibraryEdition.tags(categories: List<LibraryCategory>): String? {
  * used, a way to give a chapter of a title from a backup a file when [link] is given, and a menu to mark it and
  * bookmark it.
  */
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 internal fun Chapter(
     chapter: LibraryChapter,
@@ -789,41 +790,68 @@ internal fun Chapter(
     canRelink: Boolean,
     library: LocalLibrary,
     link: ChapterLink? = null,
+    selection: ChapterDownloads? = null,
     onSelect: (() -> Unit)? = null,
 ) {
+    val checked = selection != null && chapter.id in selection.selected
+    val read = { library.openChapter(chapter.id) }
+    val interaction = when {
+        selection != null -> Modifier.toggleable(checked, role = Role.Checkbox) { selection.toggle(chapter.id) }
+        canOpen && onSelect != null -> Modifier.combinedClickable(
+            role = Role.Button, onClickLabel = "Read", onClick = read,
+            onLongClickLabel = "Select chapter", onLongClick = onSelect,
+        )
+        canOpen -> Modifier.clickable(role = Role.Button, onClickLabel = "Read", onClick = read)
+        else -> Modifier.semantics(mergeDescendants = true) {}
+    }
     Row(
-        modifier = Modifier
-            .fillMaxWidth()
-            .heightIn(min = 56.dp)
-            .padding(start = 8.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
+        Modifier.fillMaxWidth().padding(start = 8.dp, end = 4.dp, top = 4.dp, bottom = 4.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        Column(
-            Modifier
-                .weight(1f)
-                .clip(MaterialTheme.shapes.small)
-                .then(
-                    if (canOpen && onSelect != null) {
-                        Modifier.combinedClickable(
-                            onClickLabel = "Read", onClick = { library.openChapter(chapter.id) },
-                            onLongClickLabel = "Select chapter", onLongClick = onSelect,
-                        )
-                    } else if (canOpen) {
-                        Modifier.clickable(onClickLabel = "Read") { library.openChapter(chapter.id) }
-                    } else {
-                        Modifier.semantics(mergeDescendants = true) {}
-                    },
-                )
-                .padding(horizontal = 8.dp, vertical = 4.dp),
+        Row(
+            Modifier.weight(1f).clip(MaterialTheme.shapes.small).then(interaction)
+                .heightIn(min = 48.dp).padding(horizontal = 8.dp, vertical = 4.dp),
+            verticalAlignment = Alignment.CenterVertically,
         ) {
-            Text(chapter.title, style = MaterialTheme.typography.bodyLarge)
-            val needsAttention = chapter.availability == ChapterAvailability.Unavailable || chapter.availability == ChapterAvailability.Changed
-            Text(
-                text = chapter.detail(LocalUtcOffset.current),
-                style = MaterialTheme.typography.bodyMedium,
-                color = if (needsAttention) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant,
-            )
+            if (selection != null) Checkbox(checked, onCheckedChange = null, modifier = Modifier.padding(end = 12.dp))
+            Column {
+                val hasClaimDetails = chapter.availability == ChapterAvailability.Disconnected ||
+                    chapter.availability == ChapterAvailability.Unresolved && chapter.imported
+                val translation = chapter.translation?.takeIf { it.isNotBlank() && !hasClaimDetails }
+                val needsAttention = chapter.availability == ChapterAvailability.Unavailable || chapter.availability == ChapterAvailability.Changed
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+                    val title = if (selection != null && translation != null) "${chapter.title} · $translation" else chapter.title
+                    Text(title, style = MaterialTheme.typography.titleMedium)
+                    if (!chapter.read && !chapter.started) {
+                        Text("Unread", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), itemVerticalAlignment = Alignment.CenterVertically) {
+                    val style = MaterialTheme.typography.bodyMedium
+                    val secondary = MaterialTheme.colorScheme.onSurfaceVariant
+                    if (selection == null && translation != null) Text(translation, style = style, color = secondary)
+                    Text(
+                        chapter.detail(LocalUtcOffset.current), style = style,
+                        color = if (needsAttention || chapter.failedPages > 0) MaterialTheme.colorScheme.error else secondary,
+                    )
+                    if (needsAttention) {
+                        if (chapter.read) Text("Read", style = style) else if (chapter.started) Text("In progress", style = style)
+                        if (chapter.bookmarked) Text("Bookmarked", style = style)
+                    }
+                    if (!hasClaimDetails && chapter.claim != null) {
+                        val claim = chapter.copy(number = null, translation = null, bookmarked = false).claimDetails(LocalUtcOffset.current)
+                        if (claim.isNotEmpty()) Text(claim.joinToString(" · "), style = style, color = secondary)
+                    }
+                    when {
+                        chapter.group == ChapterGroup.FromImportOnly -> Text("Only in the backup", style = style, color = secondary)
+                        chapter.unlisted || chapter.group == ChapterGroup.NoLongerListed -> Text("No longer listed", style = style, color = secondary)
+                        chapter.listedBySource && chapter.downloadDetail() == null -> Text("Not downloaded", style = style, color = secondary)
+                    }
+                }
+            }
         }
+        if (selection != null) return@Row
+        if (onSelect != null) ChapterDownloadIndicator(chapter, onSelect)
         if (chapter.availability == ChapterAvailability.Unavailable || chapter.availability == ChapterAvailability.Changed) {
             Spacer(Modifier.size(8.dp))
             OutlinedButton(
@@ -833,7 +861,7 @@ internal fun Chapter(
             ) { Text("Relink") }
         }
         Menu("More actions for ${chapter.title} in $editionLabel", chapter to link) { (chapter, link), close ->
-            if (link != null && chapter.revision == null) {
+            if (link != null && chapter.group == null && chapter.revision == null) {
                 DropdownMenuItem(
                     text = { Text("Link a file…") },
                     enabled = canRelink,
