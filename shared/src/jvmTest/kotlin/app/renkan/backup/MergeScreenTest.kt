@@ -1,11 +1,15 @@
 package app.renkan.backup
 
+import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.runtime.saveable.SaveableStateRegistry
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsNode
 import androidx.compose.ui.semantics.SemanticsProperties
@@ -14,6 +18,8 @@ import androidx.compose.ui.test.ComposeTimeoutException
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.SemanticsNodeInteraction
+import androidx.compose.ui.test.assertHeightIsAtLeast
+import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
 import androidx.compose.ui.test.assertIsNotFocused
@@ -24,19 +30,26 @@ import androidx.compose.ui.test.assertIsOn
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isHeading
 import androidx.compose.ui.test.isRoot
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
+import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToIndex
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
 import androidx.compose.ui.test.performTouchInput
+import androidx.compose.ui.test.pressKey
 import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.test.v2.runDesktopComposeUiTest
 import androidx.compose.ui.text.TextLayoutResult
+import androidx.compose.ui.unit.Density
+import androidx.compose.ui.unit.dp
 import app.renkan.catalog.proto
 import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.libraryRows
@@ -45,6 +58,7 @@ import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.seed
 import app.renkan.ui.BackupScreen
 import app.renkan.ui.RenkanApp
+import app.renkan.ui.RenkanTheme
 import java.io.IOException
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit.SECONDS
@@ -53,6 +67,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -150,15 +165,17 @@ class MergeScreenTest {
         return onAllNodes(isRoot(), useUnmergedTree = true).fetchSemanticsNodes().flatMap { it.texts() }.joinToString("\n")
     }
 
-    private fun ComposeUiTest.wholeScreen(minimum: Int = 20): String {
+    private fun ComposeUiTest.wholeScreen(expected: String, notice: String = "This is only a comparison. Nothing was imported."): String {
+        val status = assertOnlyNotice(notice)
         val list = onNode(hasScrollToNodeAction())
         val count = list.fetchSemanticsNode().config[SemanticsProperties.CollectionInfo].rowCount
         val text = StringBuilder(allText())
-        assertTrue(count > minimum)
-        for (at in 0 until count step 2) {
+        for (at in 0 until count) {
             list.performScrollToIndex(at)
+            assertEquals(status, assertOnlyNotice(notice))
             text.append('\n').append(allText())
         }
+        assertTrue(expected in text, expected)
         return text.toString()
     }
 
@@ -202,7 +219,7 @@ class MergeScreenTest {
             find("Chapter 1: Mark as read in the other app and set the place to page 3").assertIsOff()
             assertEquals(setOf<MergeItem>(MergeItem.Title(0, TitleValue.Title), MergeItem.Bookmark(0, 0)), w.frame.value.merge!!.choices.items)
             assertFalse(Q in w.frame.value.merge!!.choices.groups)
-            assertFalse("private-" in wholeScreen())
+            assertFalse("private-" in wholeScreen("Remove the bookmark"))
             find("Review import").assertIsEnabled()
             assertTrue(onAllNodesWithText("Confirm import").fetchSemanticsNodes().isEmpty())
             find("Change these answers").performClick()
@@ -230,12 +247,12 @@ class MergeScreenTest {
             await(w) { it.step == MergeStep.Choosing }
             find("Review import").performClick()
             await(w) { it.step == MergeStep.Confirm }
-            assertFalse("private-" in wholeScreen())
+            assertFalse("private-" in wholeScreen("Confirm import", "Check what would change, then confirm the import. Nothing was imported yet."))
             find("Confirm import").performClick()
             waitUntil(timeoutMillis = 10_000) { w.status.value.let { it is RestoreStatus.Imported && it.isMerge } }
             find("Merged into your library.").assertExists()
             find("Titles ·").assertExists()
-            assertFalse("private-" in wholeScreen(minimum = 0))
+            assertFalse("private-" in wholeScreen("Merged into your library.", "Last import · ${(w.status.value as RestoreStatus.Imported).at}"))
         }
         assertEquals(1, f.driver.writes)
     }
@@ -271,8 +288,41 @@ class MergeScreenTest {
             app.renkan.library.storage.rawExecute(path, "UPDATE series SET title = 'Other' WHERE title = 'Shown'")
             find("Confirm import").performClick()
             waitUntil(timeoutMillis = 10_000) { w.status.value is RestoreStatus.NotMerged }
-            find("Your library changed after the review, so nothing was imported.").assertExists()
+            assertOnlyNotice("Your library changed after the review, so nothing was imported.")
             find("Earlier import").assertExists()
+        }
+    }
+
+    @Test
+    fun cancellingAFilePickKeepsThePreviousReceiptOutOfTheNotice() = withWindow { f, _ ->
+        cancelPickAfter(f, "Last import · ${checkNotNull(f.controller.outcome.value.last).at}")
+    }
+
+    @Test
+    fun cancellingAFilePickKeepsThePreviousRefusalOutOfTheNotice() = withWindow { f, path ->
+        withTimeout(10_000) {
+            val w = f.opened(later)
+            w.comparedWith()
+            val reviewed = w.reviewedMerge()
+            rawExecute(path, "UPDATE series SET title = 'Other' WHERE title = 'Shown'")
+            reviewed.confirm()
+            w.status.first { it is RestoreStatus.NotMerged }
+        }
+        cancelPickAfter(f, "Your library changed after the review, so nothing was imported.")
+    }
+
+    private fun cancelPickAfter(f: RestoreFixture, notice: String) {
+        val w = f.controller.openWindow { if (it.claim()) awaitCancellation() else null }
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            assertOnlyNotice(notice)
+            onNodeWithText("Choose a file").performClick()
+            awaitText("Waiting for a file…")
+            onNodeWithText("Cancel").performScrollTo().performClick()
+            waitUntil(timeoutMillis = 10_000) { w.frame.value.state == BackupState.Idle() }
+            assertOnlyNotice("No backup is open.")
+            find(notice).assertExists()
         }
     }
 
@@ -294,9 +344,229 @@ class MergeScreenTest {
             find("Confirm import").performClick()
             waitUntil(timeoutMillis = 10_000) { w.status.value == RestoreStatus.Unknown }
             find("The import result could not be read.").assertExists()
-            find("Earlier import").assertExists()
+            val receipt = find("Earlier import").fetchSemanticsNode()
+            assertEquals(null, receipt.config.getOrNull(SemanticsProperties.LiveRegion))
+            val unresolved = wholeScreen("Earlier import", "The import result could not be read, so no new import can start.")
+            assertFalse("Choose a file" in unresolved || "Confirm import" in unresolved || "private-" in unresolved)
             find("This doesn't tell whether the import that was just confirmed was applied.").assertExists()
             f.driver.refuseReceipt = false
+            find("Check again").performClick()
+            waitUntil(timeoutMillis = 10_000) { w.status.value is RestoreStatus.Imported }
+            find("Merged into your library.").assertExists()
+            assertEquals(1, f.driver.writes)
+        }
+    }
+
+    @Test
+    fun changingGroupsDuringAPressDropsTheReviewAndNumberedAgreement() {
+        val probe = MergeProbe()
+        withWindow(probe = probe) { f, _ ->
+            f.driver.seesMerges = true
+            val w = f.window(proto(later))
+            runComposeUiTest {
+                setContent { RenkanApp(library = f.library, backups = w) }
+                onNodeWithText("Check a backup").performClick()
+                pick(w)
+                answerAndCompare(w)
+                find("Change 1 title hidden here").performClick()
+                await(w) { it.choices.changesHidden && it.isSettled() }
+                find("Review import").performClick()
+                await(w) { it.step == MergeStep.Confirm }
+                val confirm = find("Confirm import").retainedClick()
+                val title = "Use the title in the file: “Renamed”"
+                find(title).assertIsOff().performTouchInput { down(center) }
+                val release = CompletableDeferred<Unit>()
+                probe.plan = {
+                    release.await()
+                    6L shl 20
+                }
+                try {
+                    act(w) { change(MergeEdit.Group(PreviewGroup.Reading, false)) }
+                    await(w) { !it.isSettled() && it.step == MergeStep.Choosing }
+                    onRoot().performTouchInput { up() }
+                    runOnIdle { confirm() }
+                    awaitText("Working out what would change…")
+                    val pending = wholeScreen("Use the title in the file", "Working out what would change…")
+                    assertFalse("Change 1 title hidden here" in pending)
+                    assertFalse("Confirm import" in pending)
+                    assertFalse("What would happen" in pending)
+                    find(title).assertIsNotEnabled()
+                } finally {
+                    release.complete(Unit)
+                }
+                await(w) { it.isSettled() }
+                find("Change 1 title hidden here").assertIsOff()
+                find(title).assertIsOff()
+                find("Review import").assertIsEnabled()
+                assertTrue(w.frame.value.merge!!.choices.items.isEmpty())
+            }
+            assertEquals(0, f.driver.writes)
+        }
+    }
+
+    @Test
+    fun aRetainedConfirmationCannotAcceptAnotherWindowsComparison() = withWindow { f, _ ->
+        f.driver.seesMerges = true
+        val first = f.window(proto(later))
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = first) }
+            onNodeWithText("Check a backup").performClick()
+            pick(first)
+            answerAndCompare(first)
+            find("Review import").performClick()
+            await(first) { it.step == MergeStep.Confirm }
+            val confirm = find("Confirm import").retainedClick()
+            val other = runBlocking {
+                withTimeout(10_000) {
+                    f.opened(later).also {
+                        it.comparedWith()
+                        it.reviewedMerge()
+                    }
+                }
+            }
+            awaitText("Choose a file")
+            val reviewed = other.frame.value
+            runOnIdle { confirm() }
+            assertTrue(other.frame.value === reviewed)
+            assertEquals(MergeStep.Confirm, reviewed.merge!!.step)
+            assertFalse("Renamed" in allText())
+        }
+        assertEquals(0, f.driver.writes)
+    }
+
+    @Test
+    fun reorderingChaptersAfterReviewRequiresAnotherComparison() = withWindow(
+        before = { series(7, "S") { text(3, "Shown"); chapter("first"); chapter("second") } },
+    ) { f, path ->
+        val w = f.window(proto {
+            series(7, "S") { text(3, "Shown"); chapter("first"); chapter("second"); chapter("third") }
+            series(7, "new") { text(3, "New") }
+        })
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            val compared = w.frame.value.merge!!.comparison
+            find("Review import").performClick()
+            await(w) { it.step == MergeStep.Confirm }
+            rawExecute(path, "UPDATE imported_chapter SET position = position + 2", "UPDATE imported_chapter SET position = 3 - position")
+            val reordered = libraryRows(path)
+            val confirm = find("Confirm import").retainedClick()
+            runOnIdle { confirm() }
+            waitUntil(timeoutMillis = 10_000) { w.status.value is RestoreStatus.NotMerged }
+            find("Compare the file again.").assertExists()
+            assertEquals(reordered, libraryRows(path))
+            pick(w)
+            answerAndCompare(w)
+            assertTrue(w.frame.value.merge!!.comparison != compared)
+            find("Review import").performClick()
+            await(w) { it.step == MergeStep.Confirm }
+            val fresh = w.frame.value
+            runOnIdle { confirm() }
+            assertTrue(w.frame.value === fresh)
+            assertEquals(reordered, libraryRows(path))
+        }
+    }
+
+    @Test
+    fun crossingTheTitleSizeLimitReportsTheRefusalApartFromTheEarlierReceipt() {
+        val probe = MergeProbe()
+        withWindow(probe = probe) { f, path ->
+            val w = f.window(proto(later))
+            val earlier = checkNotNull(w.outcome.value.last)
+            runComposeUiTest {
+                setContent { RenkanApp(library = f.library, backups = w) }
+                onNodeWithText("Check a backup").performClick()
+                pick(w)
+                answerAndCompare(w)
+                find("Review import").performClick()
+                await(w) { it.step == MergeStep.Confirm }
+                rawExecute(path, "UPDATE series SET title = hex(zeroblob(${probe.limits.maxTitleBytes / 2 + 1})) WHERE title = 'Shown'")
+                val grown = libraryRows(path)
+                find("Confirm import").performClick()
+                waitUntil(timeoutMillis = 10_000) { w.status.value is RestoreStatus.NotMerged }
+                assertEquals(MergeRefusal.TooLarge, (w.status.value as RestoreStatus.NotMerged).reason)
+                assertOnlyNotice("Your library is now too large to compare with the file on this device, so nothing was imported.")
+                val receipt = find("Earlier import · ${earlier.at}").fetchSemanticsNode()
+                assertEquals(null, receipt.config.getOrNull(SemanticsProperties.LiveRegion))
+                assertTrue(w.outcome.value.last === earlier)
+                assertEquals(grown, libraryRows(path))
+            }
+        }
+    }
+
+    @Test
+    fun aPageTurnCannotFinishAPressThatStartedOnThePreviousPage() = withWindow { f, _ ->
+        val w = f.window(proto { repeat(151) { series(7, "t$it") { text(3, "Title $it") } } })
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            find("Next titles").performTouchInput { down(center) }
+            act(w) { showTitles(1) }
+            await(w) { it.preview?.page?.index == 1 }
+            onRoot().performTouchInput { up() }
+            act(w) { change(MergeEdit.Group(Q, true)) }
+            await(w) { Q in it.choices.groups && it.isSettled() }
+            assertEquals(1, w.frame.value.merge!!.preview!!.page.index)
+        }
+    }
+
+    @Test
+    fun comparisonAndConfirmationStayReachableWithLargeText() {
+        val probe = MergeProbe()
+        withWindow(probe = probe) { f, _ ->
+            f.driver.seesMerges = true
+            val longTitle = "The illustrated adventures of a traveller ".repeat(4)
+            val file: Fields = {
+                category("private-One", 1) { varint(900, 1) }
+                category("private-Two", 2) { varint(900, 1) }
+                series(7, "S") { text(3, longTitle) }
+                series(7, "private-path") { text(3, "private-Title"); varint(17, 1) }
+                series(7, "private-second") { text(3, "private-Other"); varint(17, 2) }
+                series(7, "new") { text(3, "New") }
+            }
+            val w = withTimeout(10_000) { f.opened(file) }
+            val visit = w.visit()
+            var height by mutableStateOf(360.dp)
+            runComposeUiTest {
+                setContent {
+                    CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                        RenkanTheme(darkTheme = height == 360.dp) {
+                            BackupScreen(w, onBack = {}, modifier = Modifier.size(360.dp, height), library = f.library, visit = visit)
+                        }
+                    }
+                }
+                fun reach(text: String) = find(text).performScrollTo().assertIsDisplayed().assertHeightIsAtLeast(48.dp)
+                reach("Collection 1").performClick()
+                reach("Yes, from the same library").performClick()
+                reach("Yes, from the same device").performClick()
+                reach("Compare").requestFocus().performKeyInput { pressKey(Key.Enter) }
+                await(w) { it.stage == MergeStage.Compared && it.isSettled() }
+                onNode(hasText("What to include") and isHeading()).assertIsFocused().assertIsDisplayed()
+                reach("Create 2 hidden categories").assertIsOff()
+                reach("Use the title in the file: “The illustrated").assertIsOff()
+                assertFalse("private-" in wholeScreen("Create 2 hidden categories"))
+                for (size in listOf(640.dp, 360.dp)) {
+                    height = size
+                    waitForIdle()
+                    val entered = CompletableDeferred<Unit>()
+                    probe.commit = {
+                        entered.complete(Unit)
+                        awaitCancellation()
+                    }
+                    reach("Review import").performClick()
+                    await(w) { it.step == MergeStep.Confirm }
+                    reach("Go back").assertIsEnabled()
+                    reach("Confirm import").requestFocus().performKeyInput { pressKey(Key.Enter) }
+                    waitUntil(timeoutMillis = 10_000) { entered.isCompleted }
+                    reach("Cancel").performClick()
+                    await(w) { it.step == MergeStep.Choosing }
+                }
+                assertEquals(0, f.driver.writes)
+            }
         }
     }
 
@@ -350,13 +620,58 @@ class MergeScreenTest {
             onNodeWithText("Check a backup").performClick()
             pick(w)
             answerAndCompare(w)
-            val next = find("Next titles")
-            next.requestFocus()
-            next.performClick()
+            val next = find("Next titles").requestFocus()
+            next.performKeyInput { pressKey(Key.Enter) }
             await(w) { it.preview?.page?.index == 1 }
             find("Titles 51–100 of 111").assertExists()
             find("Next titles")
             awaitFocus("Next titles")
+            next.performKeyInput { pressKey(Key.Enter) }
+            await(w) { it.preview?.page?.index == 2 }
+            find("Titles 101–111 of 111").assertExists()
+        }
+    }
+
+    @Test
+    fun consecutivePageFramesKeepFocusUntilTheButtonIsDisabled() = withWindow { f, _ ->
+        val w = f.window(proto { repeat(151) { series(7, "t$it") { text(3, "Title $it") } } })
+        runComposeUiTest {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            find("Next titles").requestFocus().assertIsFocused()
+            mainClock.autoAdvance = false
+            try {
+                for (page in 1..2) {
+                    w.merge.showTitles(page)
+                    runBlocking { withTimeout(10_000) { w.merging { it.preview?.page?.index == page } } }
+                    mainClock.advanceTimeByFrame()
+                }
+            } finally {
+                mainClock.autoAdvance = true
+            }
+            awaitFocus("Next titles")
+            onNodeWithText("Next titles").performKeyInput { pressKey(Key.Enter) }
+            await(w) { it.preview?.page?.index == 3 }
+            find("Next titles").assertIsNotEnabled()
+            act(w) { showTitles(2) }
+            await(w) { it.preview?.page?.index == 2 }
+            find("Next titles").assertIsEnabled().assertIsNotFocused()
+        }
+    }
+
+    @Test
+    fun aTallWindowKeepsTheDestinationAboveTheComparison() = withWindow { f, _ ->
+        val w = f.window(proto(later))
+        runDesktopComposeUiTest(width = 900, height = 1400) {
+            setContent { RenkanApp(library = f.library, backups = w) }
+            onNodeWithText("Check a backup").performClick()
+            pick(w)
+            answerAndCompare(w)
+            awaitFocus("What to include")
+            onNodeWithText("Choose another file").assertIsDisplayed()
+            onNodeWithText("Compared with collection 1.").assertIsDisplayed()
         }
     }
 
@@ -438,6 +753,7 @@ class MergeScreenTest {
             }
             waitForIdle()
             onRoot().performTouchInput { up() }
+            awaitFocus("What to include")
             // A new preview keeps the requested page, including a turn still being processed.
             act(w) { change(MergeEdit.Group(Q, true)) }
             await(w) { Q in it.choices.groups && it.isSettled() }
@@ -521,9 +837,9 @@ class MergeScreenTest {
             find("Check again").assertIsEnabled().performClick()
             await(w) { it !== before && it.stage == MergeStage.Compared && it.step == MergeStep.Choosing && it.isSettled() }
             assertEquals(version, w.frame.value.listingVersion)
-            assertFalse("typed-stale" in allText())
-            find("What to include")
             awaitFocus("What to include")
+            find("Another name for “word”").assertExists()
+            assertFalse("typed-stale" in allText())
         }
     }
 
@@ -665,7 +981,7 @@ class MergeScreenTest {
                 find(text).assertIsOn().performClick()
                 await(w) { !isGiven(it.choices) && it.isSettled() }
             }
-            assertFalse("private-" in wholeScreen())
+            assertFalse("private-" in wholeScreen("Hide 1 title showing now."))
         }
     }
 
@@ -692,7 +1008,7 @@ class MergeScreenTest {
             awaitText("This is only a comparison. Nothing was imported.")
             find("Use the title in the file: “Renamed”").assertExists()
             assertTrue(w.frame.value === frame)
-            assertFalse("typed-Name" in wholeScreen(minimum = 10))
+            assertFalse("typed-Name" in wholeScreen("Another name for"))
         }
     }
 
@@ -773,7 +1089,12 @@ class MergeScreenTest {
             onNodeWithText("Check a backup").performClick()
             pick(w)
             find("1 source that no listed title uses").assertExists()
-            assertFalse("private-" in allText())
+            assertFalse("private-" in wholeScreen("Where the file belongs", "Nothing was imported. Say where the file belongs."))
+            answerAndCompare(w)
+            val compared = wholeScreen("What would happen")
+            assertFalse("private-" in compared)
+            find("No titles to list")
+            onNode(hasText("No titles to list") and isHeading()).assertExists()
         }
     }
 

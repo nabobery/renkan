@@ -45,6 +45,7 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import app.renkan.catalog.proto
 import app.renkan.library.storage.libraryTest
+import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.seed
 import app.renkan.source.SourcesState
 import app.renkan.ui.BackupScreen
@@ -72,6 +73,16 @@ internal fun SemanticsNodeInteraction.retainedClick(): () -> Unit {
         .flatMap { it.inspectableElements }
         .single { it.name == "onClick" }.value as Function0<*>
     return { callback() }
+}
+
+@OptIn(ExperimentalTestApi::class)
+internal fun ComposeUiTest.assertOnlyNotice(text: String): Int {
+    val live = SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion)
+    onAllNodes(live and hasAnyAncestor(hasScrollToNodeAction()), useUnmergedTree = true).assertCountEquals(0)
+    val notice = onNode(live, useUnmergedTree = true).fetchSemanticsNode()
+    assertEquals(LiveRegionMode.Polite, notice.config.getOrNull(SemanticsProperties.LiveRegion))
+    assertEquals(text, notice.config[SemanticsProperties.Text].single().text)
+    return notice.id
 }
 
 @OptIn(ExperimentalTestApi::class)
@@ -225,14 +236,6 @@ class RestoreScreenTest {
         }
     }
 
-    private fun ComposeUiTest.assertOnlyNotice(text: String) {
-        val live = SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion)
-        onAllNodes(live and hasAnyAncestor(hasScrollToNodeAction()), useUnmergedTree = true).assertCountEquals(0)
-        val notice = onNode(live, useUnmergedTree = true).fetchSemanticsNode().config
-        assertEquals(LiveRegionMode.Polite, notice.getOrNull(SemanticsProperties.LiveRegion))
-        assertEquals(text, notice[SemanticsProperties.Text].single().text)
-    }
-
     private fun withPreviewNotices(
         check: ComposeUiTest.(BackupState, MutableStateFlow<RestoreFrame>, MutableStateFlow<RestoreOutcome>) -> Unit,
     ) = withWindow { f ->
@@ -267,11 +270,13 @@ class RestoreScreenTest {
         outcomes.value = RestoreOutcome(last, last)
         frames.value = RestoreFrame()
         assertOnlyNotice("Last import · ${last.at}")
-        onNode(hasText("Last import · ${last.at}") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)).assertExists()
+        val receiptHeading = hasText("Last import · ${last.at}") and SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
+        onNode(receiptHeading).assertExists()
         frames.value = RestoreFrame(shown)
         assertOnlyNotice("Nothing was imported. Your choice covers 0 titles, reading progress of 0 chapters, 0 last-read times, 0 saved searches.")
         frames.value = RestoreFrame()
-        assertOnlyNotice("Last import · ${last.at}")
+        assertOnlyNotice("No backup is open.")
+        onNode(receiptHeading).assertExists()
         frames.value = RestoreFrame(BackupState.Idle(PreviewProblem.Unreadable))
         assertOnlyNotice("The file is damaged, incomplete or no backup. Nothing was imported.")
     }
@@ -315,8 +320,8 @@ class RestoreScreenTest {
             assertOnlyNotice("Last import · ${last.at}")
             for ((result, text) in listOf(
                 RestoreStatus.NotApplied to "The import was not applied.",
-                RestoreStatus.NotMerged(MergeRefusal.Stale) to "Nothing was imported.",
-                RestoreStatus.NotMerged(MergeRefusal.TooLarge) to "Nothing was imported.",
+                RestoreStatus.NotMerged(MergeRefusal.Stale) to "Your library changed after the review, so nothing was imported.",
+                RestoreStatus.NotMerged(MergeRefusal.TooLarge) to "Your library is now too large to compare with the file on this device, so nothing was imported.",
                 RestoreStatus.Conflict to "The recorded import does not match.",
                 RestoreStatus.Unavailable to "The library could not be opened.",
                 RestoreStatus.Unknown to "The import result could not be read, so no new import can start.",
@@ -438,6 +443,48 @@ class RestoreScreenTest {
             assertEquals(1, f.maps)
             assertOnlyNotice("Last import · ${(w.status.value as RestoreStatus.Imported).at}")
             assertEquals(1, f.driver.writes)
+        }
+    }
+
+    @Test
+    fun recoveringAMergeReportsTheRecordedTotalsWhenTheyDiffer() = libraryTest { path ->
+        seed(path) { series(7, "first") }
+        val f = RestoreFixture(path, available = 1L shl 30, merge = MergeProbe().policy)
+        try {
+            f.ready()
+            f.driver.seesMerges = true
+            f.driver.afterCommit = {
+                f.driver.refuseReceipt = true
+                throw java.io.IOException()
+            }
+            val w = withTimeout(10_000) { f.opened { series(7, "new") { text(3, "Added") } } }
+            withTimeout(10_000) {
+                w.comparedWith()
+                w.reviewedMerge().confirm()
+                w.status.first { it == RestoreStatus.Unknown }
+            }
+            rawExecute(path, """
+                UPDATE import_receipt_count SET count = 7
+                WHERE attempt_id = (SELECT attempt_id FROM import_commit ORDER BY sequence DESC LIMIT 1)
+                AND record = 'title' AND outcome = 'stored'
+            """.trimIndent())
+            f.driver.refuseReceipt = false
+            runComposeUiTest {
+                setContent { RenkanApp(library = f.library, backups = w) }
+                onNodeWithText("Check a backup").performClick()
+                onNodeWithText("Check again").performScrollTo().performClick()
+                waitUntil(timeoutMillis = 10_000) { w.status.value is RestoreStatus.Imported }
+                val recorded = w.status.value as RestoreStatus.Imported
+                assertTrue(recorded.discrepancy && recorded.isMerge)
+                val warning = onNodeWithText("Recorded totals differ from the preview. These are the recorded totals.")
+                assertEquals(null, warning.fetchSemanticsNode().config.getOrNull(SemanticsProperties.LiveRegion))
+                assertOnlyNotice("Last import · ${recorded.at}")
+                onNodeWithText("Titles · 7 stored").performScrollTo().assertIsDisplayed()
+                onAllNodesWithText("Earlier import", substring = true).assertCountEquals(0)
+            }
+            assertEquals(1, f.driver.writes)
+        } finally {
+            f.end()
         }
     }
 
