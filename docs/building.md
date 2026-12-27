@@ -375,9 +375,11 @@ Filters that an extension loads from its server may be missing, because extensio
 
 ### Downloading chapters
 
-In the library, choose the download arrow beside an edition from a source. Choose **Select chapters**, tick the chapters you want and choose **Download selected**. You can also start selecting by holding down a chapter. Check the source and whether you're signed in, then choose **Download**.
+Open an edition from a source in **Library**. Tap a chapter title or press Enter to read it. To select it for download, use the download icon beside the chapter or hold down the title. Tick any other chapters you want and choose **Download selected**. Back clears the selection first.
 
-The same menu offers the next 1, 5 or 10 unread chapters. Renkan starts with the earliest unread chapter the source still lists, even if you've read later ones. It skips chapters already downloaded or in the queue. Each translation counts separately.
+The download arrow beside the edition offers **Select chapters** and the next 1, 5 or 10 unread chapters. Renkan starts with the earliest unread chapter the source still lists, even if you've read later ones. It skips chapters already downloaded or in the queue. Each translation counts separately.
+
+Check the source, sign-in status and how many chapters the queue will add. Choose **Download** or **Download signed out**. If the account or count changes, check the updated details and confirm again.
 
 Open **More**, choose **Settings** and look under **Downloads**. On Android, **Download on unmetered networks only** is on by default. **Pause downloads** holds every queued download on this device, including any you add later, until you turn it off.
 
