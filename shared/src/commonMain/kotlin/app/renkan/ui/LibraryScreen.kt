@@ -242,8 +242,8 @@ fun LibraryScreen(
                     )
                 }
                 if (chapters?.selecting != null) SelectionBar(chapters)
-                if (!historyOnly) downloads?.message?.collectAsState()?.value?.let { DownloadMessage(it, downloads::dismissMessage) }
-                if (!historyOnly && backupNotice != null && onScheduledBackups != null) BackupNoticeBar(backupNotice, onScheduledBackups)
+                downloads?.message?.collectAsState()?.value?.let { DownloadMessage(it, downloads::dismissMessage) }
+                if (backupNotice != null && onScheduledBackups != null) BackupNoticeBar(backupNotice, onScheduledBackups)
             }
         },
         contentWindowInsets = WindowInsets.safeDrawing,

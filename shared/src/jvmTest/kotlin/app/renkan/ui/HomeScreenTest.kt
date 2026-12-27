@@ -31,6 +31,7 @@ import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.v2.runComposeUiTest
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import app.renkan.backup.BackupNotice
 import app.renkan.backup.ExportState
 import app.renkan.catalog.RepositoriesState
 import app.renkan.library.LibraryState
@@ -64,6 +65,35 @@ class HomeScreenTest {
 
     @Test
     fun populatedLibraryOpensEveryDestination() = destinations(populated = true)
+
+    @Test
+    fun compactHistoryKeepsBothNoticesAndBackFromScheduledBackupsReturnsToLibrary() = queueTest {
+        val library = library()
+        val downloads = DownloadController(db, gateway, queue, scope)
+        schedule.state.value = schedule.state.value.copy(notice = BackupNotice.Failed)
+        downloads.pauseAll()
+        runComposeUiTest {
+            setContent {
+                Box(Modifier.size(360.dp, 640.dp)) {
+                    RenkanApp(library = library, downloads = downloads, schedule = schedule)
+                }
+            }
+            waitUntil(timeoutMillis = 10_000) { downloads.message.value != null }
+            val message = checkNotNull(downloads.message.value)
+            fun assertNotices() {
+                onNodeWithText(message).assertIsDisplayed()
+                onNodeWithText("Your latest backup failed.").assertIsDisplayed()
+            }
+            assertNotices()
+            action("History").performClick()
+            action("History").assertIsSelected()
+            assertNotices()
+            action("Open Backups").performClick()
+            onNodeWithText("Scheduled backups").assertIsDisplayed()
+            onNodeWithContentDescription("Back to library").performClick()
+            action("Library").assertIsSelected()
+        }
+    }
 
     private fun destinations(populated: Boolean) = queueTest {
         var refreshes = 0
