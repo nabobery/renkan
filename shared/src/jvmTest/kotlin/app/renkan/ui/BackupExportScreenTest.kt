@@ -113,10 +113,14 @@ class BackupExportScreenTest {
         onNodeWithText("Save the file…").assertIsEnabled()
     }
 
-    private fun ComposeUiTest.openExport() {
+    private fun ComposeUiTest.openBackups() {
         onNodeWithText("More").performClick()
         onNodeWithText("Backups").performClick()
-        onNodeWithText("Export a backup").performScrollTo().performClick()
+    }
+
+    private fun ComposeUiTest.openExport() {
+        openBackups()
+        click("Export a backup")
     }
 
     @Test
@@ -388,7 +392,7 @@ class BackupExportScreenTest {
         val secret = RecoverySecretText("sample-recovery-secret")
         schedule.state.value = ScheduleState(loaded = true, folder = folder, recoverySecret = secret)
         setContent { RenkanApp(darkTheme = false, schedule = schedule, exports = exports) }
-        onNodeWithText("Backups").performClick()
+        openBackups()
         onNodeWithText("Folder: $folder").assertExists()
         onNodeWithText(secret.text).assertExists()
         click("Export a backup")
