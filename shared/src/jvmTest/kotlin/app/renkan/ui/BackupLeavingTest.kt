@@ -104,7 +104,12 @@ class BackupLeavingTest {
     }
 
     @Test
-    fun sharedTextWaitsForThisWindowsCleanupAndLeavesAnotherWindowsChoiceAlone() = runComposeUiTest {
+    fun sharedTextWaitsForThisWindowsCleanupAndLeavesAnotherWindowsChoiceAlone() = share(backFirst = false)
+
+    @Test
+    fun sharingWhileBackWaitsForCleanupLeavesTheNewChoiceAlone() = share(backFirst = true)
+
+    private fun share(backFirst: Boolean) = runComposeUiTest {
         val window = windows.open(scope) { backups.choose { slowToEnd } }
         val another = windows.open(scope) { backups.choose { awaitCancellation() } }
         val sources = SourcesScreenTest.FakeSources(SourcesState(loaded = true))
@@ -114,11 +119,16 @@ class BackupLeavingTest {
         onNodeWithText("Choose a file").performClick()
         waitUntil(timeoutMillis = 10_000) { reading.isCompleted }
 
+        if (backFirst) {
+            onNodeWithContentDescription("Back to library").performClick()
+            onNodeWithText("Closing the backup…").assertExists()
+        }
         shared = "hello"
         waitUntil(timeoutMillis = 10_000) { backups.state.value == BackupState.Working(PreviewStep.Closing) }
         waitForIdle()
         assertEquals("hello", shared)
         assertEquals(emptyList(), sources.calls)
+        onAllNodesWithText("Cancel").assertCountEquals(0)
         onAllNodesWithText("Choose a file").assertCountEquals(0)
 
         another.choose()
