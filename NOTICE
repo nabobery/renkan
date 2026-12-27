@@ -103,3 +103,14 @@ from app/src/main/java/eu/kanade/tachiyomi/ui/browse/source/browse/SourceFilterD
 - Komikku (https://github.com/komikku-app/komikku), commit 1cda457c90aa92fee885c73ecf4037641ca8e107
 
 Apache License 2.0. Renkan changed the groups, controls and saved search actions to use its own source data.
+
+Renkan adapted the naming dialogs and category actions in LibraryCategoryDialogs.kt from these files
+under app/src/main/java/eu/kanade/presentation/category/ in both projects, under the Apache License 2.0.
+
+- Mihon (https://github.com/mihonapp/mihon), commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e
+- Komikku (https://github.com/komikku-app/komikku), commit 1cda457c90aa92fee885c73ecf4037641ca8e107
+  CategoryScreen.kt
+  components/CategoryListItem.kt
+  components/CategoryDialogs.kt
+
+Renkan changed the name comparison, separated visibility from membership and kept confirmation for unhiding and deletion.

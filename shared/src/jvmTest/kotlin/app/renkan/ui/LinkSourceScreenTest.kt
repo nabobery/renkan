@@ -2,12 +2,14 @@ package app.renkan.ui
 
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.onAllNodesWithText
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.unit.dp
 import app.renkan.library.Agreement
 import app.renkan.library.LibraryController
 import app.renkan.library.LibraryState
@@ -51,6 +53,7 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.withTimeout
 
@@ -160,6 +163,39 @@ class LinkSourceScreenTest {
     }
 
     @Test
+    fun anOutsideSourceOfferCannotStartAfterItsListingChanges() = libraryTest { path ->
+        seed(path)
+        withController(path) { library ->
+            val listed = library.listed()
+            val shown = MutableStateFlow(listed)
+            val window = object : LocalLibrary by library {
+                override val state = shown
+            }
+            val requests = mutableListOf<EditionId>()
+            runComposeUiTest {
+                setContent {
+                    RenkanTheme(darkTheme = false) {
+                        OutsideDialog(
+                            listed, window, onLinkToSource = { id, _ -> requests += id },
+                            standings = mapOf(SourceInstanceId("ready") to SourceStanding.Ready),
+                        ) {}
+                    }
+                }
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Outside title").fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithText("Outside title").performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Link to its source").fetchSemanticsNodes().isNotEmpty() }
+                val press = onNodeWithText("Link to its source").fetchSemanticsNode()
+                    .config[androidx.compose.ui.semantics.SemanticsActions.OnClick].action!!
+                runOnIdle {
+                    shown.value = listed.copy(listingVersion = listed.listingVersion + 1)
+                    press()
+                }
+                assertEquals(emptyList(), requests)
+            }
+        }
+    }
+
+    @Test
     fun outsideDoesNotOfferASourceForFilesOnTheOtherDevice() = libraryTest { path ->
         seed(path, source = "0")
         withController(path) { library ->
@@ -211,6 +247,8 @@ class LinkSourceScreenTest {
             onNodeWithText("Later imports of a backup will leave this title alone, also its chapters that have no file or source.", substring = true)
                 .assertExists()
             onNodeWithText("Link “Outside title” to Komga").assertExists()
+            onNodeWithText("Link it").assertHeightIsAtLeast(48.dp)
+            onNodeWithText("Collection 1 · first imported 2023-11-14 UTC").assertExists()
         }
     }
 
