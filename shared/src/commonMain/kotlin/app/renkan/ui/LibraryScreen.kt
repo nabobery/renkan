@@ -25,14 +25,12 @@ import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
 import androidx.compose.foundation.lazy.grid.GridItemSpan
 import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
-import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CornerSize
 import androidx.compose.foundation.verticalScroll
@@ -72,6 +70,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -540,7 +539,6 @@ private fun Panes(
     chapters: ChapterDownloads?,
     modifier: Modifier = Modifier,
 ) {
-    val list = rememberLazyListState()
     if (state.updatingPrivacy && selection != null) return
     val visit = remember(library, selection, state.listingVersion, filter, showHidden) { Agreement() }
     DisposableEffect(visit) { onDispose { visit.end() } }
@@ -552,7 +550,7 @@ private fun Panes(
             if (wide || detail == null) {
                 Editions(
                     state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onCheckBackup,
-                    list, visit, select, Modifier.weight(1f).fillMaxHeight(),
+                    visit, select, Modifier.weight(1f).fillMaxHeight(),
                 )
             }
             if (wide) VerticalDivider()
@@ -584,7 +582,6 @@ private fun Editions(
     onShowHidden: (Boolean) -> Unit,
     onDialog: (LibraryDialog) -> Unit,
     onCheckBackup: (() -> Unit)?,
-    list: LazyListState,
     visit: Agreement,
     select: (EditionSelection?) -> Unit,
     modifier: Modifier = Modifier,
@@ -604,12 +601,20 @@ private fun Editions(
     val shown = state.editionsFor(filter).filter { it.removedAt == null }
     val layout = LocalEditionLayout.current
     val focus = remember { FocusRequester() }
+    val firstRow = remember { FocusRequester() }
+    var layoutButtonFocused by remember { mutableStateOf(false) }
     BoxWithConstraints(modifier, contentAlignment = Alignment.TopCenter) {
         val tileWidth = 156.dp * LocalDensity.current.fontScale.coerceAtLeast(1f)
         val gap = 12.dp
         val inset = 16.dp
         val canGrid = maxWidth >= inset * 2 + tileWidth * 2 + gap
         val grid = canGrid && layout.grid.value
+        val restoreFocus = remember(canGrid) { !canGrid && layoutButtonFocused }
+        if (restoreFocus) LaunchedEffect(focus, firstRow, layout.scroll) {
+            val firstKey = shown.firstOrNull()?.let { "edition:${it.id.value}" }
+            if (layout.scroll.layoutInfo.visibleItemsInfo.any { it.key == firstKey }) firstRow.requestFocus()
+            else focus.requestFocus()
+        }
         LazyVerticalGrid(
             columns = if (grid) GridCells.Adaptive(tileWidth) else GridCells.Fixed(1),
             state = layout.scroll,
@@ -622,7 +627,9 @@ private fun Editions(
                     Box(Modifier.weight(1f)) {
                         AddButtons(library, enabled = state.canStartAction, centered = false, onCheckBackup = null, rescan = state.hasLocalFiles)
                     }
-                    if (canGrid) LibraryLayoutButton(grid, focus) { layout.grid.value = !grid }
+                    if (canGrid) LibraryLayoutButton(
+                        grid, focus, Modifier.onFocusChanged { layoutButtonFocused = it.isFocused },
+                    ) { layout.grid.value = !grid }
                 }
             }
             item(key = "outside", span = { GridItemSpan(maxLineSpan) }) {
@@ -642,7 +649,10 @@ private fun Editions(
                 }
             }
             items(shown, key = { "edition:${it.id.value}" }, contentType = { "edition" }) { edition ->
-                LibraryItem(edition, grid, layout.selected == edition.id, enabled = !state.staleListing) {
+                LibraryItem(
+                    edition, grid, layout.selected == edition.id, enabled = !state.staleListing,
+                    modifier = if (edition.id == shown.first().id) Modifier.focusRequester(firstRow) else Modifier,
+                ) {
                     val current = library.state.value
                     if (visit.active && current.listingVersion == state.listingVersion &&
                         !current.staleListing && current.shownFilter(filter, showHidden) == filter &&

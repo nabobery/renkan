@@ -164,6 +164,33 @@ class LibraryItemsTest {
     }
 
     @Test
+    fun losingTheFocusedLayoutButtonMovesKeyboardTraversalIntoTheEditions() = runComposeUiTest {
+        val library = fixtures.FakeLibrary(rows)
+        val width = mutableStateOf(540.dp)
+        val scale = mutableStateOf(1f)
+        setContent {
+            CompositionLocalProvider(LocalDensity provides Density(1f, scale.value)) {
+                Box(Modifier.size(width.value, 720.dp)) { LibraryScreen(library) }
+            }
+        }
+        fun checkTraversal() {
+            onNodeWithText("North").assertIsFocused().performKeyInput { pressKey(Key.Tab) }
+            onNodeWithText("South").assertIsFocused().assertIsDisplayed()
+        }
+        onNodeWithContentDescription("Show as grid").requestFocus().assertIsFocused()
+        width.value = 300.dp
+        onNodeWithContentDescription("Show as grid").assertDoesNotExist()
+        checkTraversal()
+
+        width.value = 540.dp
+        onNodeWithContentDescription("Show as grid").performClick()
+        onNodeWithContentDescription("Show as list").requestFocus().assertIsFocused()
+        scale.value = 2f
+        onNodeWithContentDescription("Show as list").assertDoesNotExist()
+        checkTraversal()
+    }
+
+    @Test
     fun narrowOrLargeTextReflowsToKeyboardReachableRowsWithoutForgettingTheGrid() = runComposeUiTest {
         val library = fixtures.FakeLibrary(rows)
         val width = mutableStateOf(540.dp)

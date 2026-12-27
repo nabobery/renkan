@@ -37,7 +37,7 @@ import app.renkan.library.ChapterDownload
 import app.renkan.library.LibraryEdition
 
 @Composable
-internal fun LibraryLayoutButton(grid: Boolean, focus: FocusRequester, onClick: () -> Unit) {
+internal fun LibraryLayoutButton(grid: Boolean, focus: FocusRequester, modifier: Modifier, onClick: () -> Unit) {
     val keepFocus = Modifier.pointerInput(focus) {
         awaitEachGesture {
             awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
@@ -49,7 +49,7 @@ internal fun LibraryLayoutButton(grid: Boolean, focus: FocusRequester, onClick: 
             }
         }
     }
-    IconButton(onClick, Modifier.size(48.dp).then(keepFocus)) {
+    IconButton(onClick, modifier.size(48.dp).then(keepFocus)) {
         if (grid) Icon(ListIcon, contentDescription = "Show as list")
         else Icon(GridIcon, contentDescription = "Show as grid")
     }
@@ -62,12 +62,13 @@ internal fun LibraryItem(
     grid: Boolean,
     isSelected: Boolean,
     enabled: Boolean,
+    modifier: Modifier,
     onOpen: () -> Unit,
 ) {
     val colors = MaterialTheme.colorScheme
     val downloaded = remember(edition.chapters) { edition.chapters.count { it.download == ChapterDownload.Complete } }
     Column(
-        Modifier.fillMaxWidth().padding(top = 12.dp)
+        modifier.fillMaxWidth().padding(top = 12.dp)
             .clip(MaterialTheme.shapes.large)
             .background(if (isSelected) colors.secondaryContainer else colors.surfaceContainerLow)
             .heightIn(min = 48.dp)
