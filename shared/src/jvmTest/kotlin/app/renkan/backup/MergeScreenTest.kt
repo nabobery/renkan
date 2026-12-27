@@ -138,6 +138,11 @@ class MergeScreenTest {
         }
     }
 
+    private fun ComposeUiTest.openBackup() {
+        onNodeWithText("More").performClick()
+        onNodeWithText("Check a backup").performClick()
+    }
+
     private fun ComposeUiTest.pick(w: RestoreWindow) {
         onNodeWithText("Choose a file").performClick()
         waitUntil(timeoutMillis = 10_000) { w.frame.value.state is BackupState.AppNeeded || w.frame.value.merge?.collections != null }
@@ -185,7 +190,7 @@ class MergeScreenTest {
         val w = f.window(proto(later))
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             awaitText("Nothing was imported. Say where the file belongs.")
             find("Collection 1").assertIsNotSelected()
@@ -236,7 +241,7 @@ class MergeScreenTest {
         val w = f.window(proto(later))
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             answerAndCompare(w)
             find("Review import").performClick()
@@ -263,7 +268,7 @@ class MergeScreenTest {
         val w = f.window(proto(stored))
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             answerAndCompare(w)
             assertTrue(onAllNodesWithText("Review import").fetchSemanticsNodes().isEmpty())
@@ -280,7 +285,7 @@ class MergeScreenTest {
         val w = f.window(proto(later))
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             answerAndCompare(w)
             find("Review import").performClick()
@@ -315,7 +320,7 @@ class MergeScreenTest {
         val w = f.controller.openWindow { if (it.claim()) awaitCancellation() else null }
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             assertOnlyNotice(notice)
             onNodeWithText("Choose a file").performClick()
             awaitText("Waiting for a file…")
@@ -332,7 +337,7 @@ class MergeScreenTest {
         val w = f.window(proto(later))
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             answerAndCompare(w)
             find("Review import").performClick()
@@ -365,7 +370,7 @@ class MergeScreenTest {
             val w = f.window(proto(later))
             runComposeUiTest {
                 setContent { RenkanApp(library = f.library, backups = w) }
-                onNodeWithText("Check a backup").performClick()
+                openBackup()
                 pick(w)
                 answerAndCompare(w)
                 find("Change 1 title hidden here").performClick()
@@ -410,7 +415,7 @@ class MergeScreenTest {
         val first = f.window(proto(later))
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = first) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(first)
             answerAndCompare(first)
             find("Review import").performClick()
@@ -444,7 +449,7 @@ class MergeScreenTest {
         })
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             answerAndCompare(w)
             val compared = w.frame.value.merge!!.comparison
@@ -477,7 +482,7 @@ class MergeScreenTest {
             val earlier = checkNotNull(w.outcome.value.last)
             runComposeUiTest {
                 setContent { RenkanApp(library = f.library, backups = w) }
-                onNodeWithText("Check a backup").performClick()
+                openBackup()
                 pick(w)
                 answerAndCompare(w)
                 find("Review import").performClick()
@@ -501,7 +506,7 @@ class MergeScreenTest {
         val w = f.window(proto { repeat(151) { series(7, "t$it") { text(3, "Title $it") } } })
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             answerAndCompare(w)
             find("Next titles").performTouchInput { down(center) }
@@ -576,7 +581,7 @@ class MergeScreenTest {
         val w = f.window(proto(later), declared = null)
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             answerAndCompare(w)
             find("The file may be incomplete. Choose a fresh gzip backup to import.").assertExists()
@@ -589,7 +594,7 @@ class MergeScreenTest {
         val w = f.window(proto { for (at in 1..21) category("word$at", at.toLong()); series(7, "S") { text(3, "Shown"); for (at in 1..21) varint(17, at.toLong()) } })
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             answerAndCompare(w)
             find("21 category names to settle").assertExists()
@@ -617,7 +622,7 @@ class MergeScreenTest {
         val w = f.window(proto { for (at in 0..110) series(7, "t$at") { text(3, "Title $at") } })
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             answerAndCompare(w)
             val next = find("Next titles").requestFocus()
@@ -637,7 +642,7 @@ class MergeScreenTest {
         val w = f.window(proto { repeat(151) { series(7, "t$it") { text(3, "Title $it") } } })
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             answerAndCompare(w)
             find("Next titles").requestFocus().assertIsFocused()
@@ -666,7 +671,7 @@ class MergeScreenTest {
         val w = f.window(proto(later))
         runDesktopComposeUiTest(width = 900, height = 1400) {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             answerAndCompare(w)
             awaitFocus("What to include")
@@ -680,7 +685,7 @@ class MergeScreenTest {
         val w = f.window(proto(later))
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             find("Collection 1").performClick()
             find("Yes, from the same library").performClick()
@@ -693,7 +698,7 @@ class MergeScreenTest {
             find("Compare").performClick()
             await(w) { it.stage == MergeStage.Compared && it.isSettled() }
             val change = find("Change these answers").retainedClick()
-            onNodeWithContentDescription("Back to library").performClick()
+            onNodeWithContentDescription("Back to More").performClick()
             onNodeWithText("Check a backup").performClick()
             pick(w)
             val fresh = w.frame.value
@@ -718,7 +723,7 @@ class MergeScreenTest {
         val w = f.window(proto(later))
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             find("Collection 1").performClick()
             find("Yes, from the same library").performClick()
@@ -740,7 +745,7 @@ class MergeScreenTest {
         val w = f.window(proto { for (at in 0..110) series(7, "t$at") { text(3, "Title $at") } })
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             answerAndCompare(w)
             find("Next titles").performTouchInput { down(center) }
@@ -767,7 +772,7 @@ class MergeScreenTest {
         val w = f.window(proto(later))
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             answerAndCompare(w)
             find("Review import").assertIsEnabled().performTouchInput { down(center) }
@@ -793,7 +798,7 @@ class MergeScreenTest {
         val w = f.window(proto(later))
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             answerAndCompare(w)
             find("Review import").performClick()
@@ -822,7 +827,7 @@ class MergeScreenTest {
         val w = f.window(proto { category("word", 1); series(7, "S") { text(3, "Shown"); varint(17, 1) } })
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             answerAndCompare(w)
             find("Leave out “word”").performClick()
@@ -848,7 +853,7 @@ class MergeScreenTest {
         val w = f.window(proto(later))
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             find("Collection 1").performClick()
             find("Yes, from the same library").performClick()
@@ -877,7 +882,7 @@ class MergeScreenTest {
         val observer = f.window(proto(later))
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = observer) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             owner.choose()
             waitUntil(timeoutMillis = 10_000) { owner.frame.value.merge?.collections != null || owner.frame.value.state is BackupState.AppNeeded }
             if (owner.frame.value.state is BackupState.AppNeeded) {
@@ -962,7 +967,7 @@ class MergeScreenTest {
         )
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             answerAndCompare(w)
             val agreements = listOf<Pair<String, (MergeChoices) -> Boolean>>(
@@ -1047,7 +1052,7 @@ class MergeScreenTest {
         val w = f.window(proto { category("word", 1); series(7, "S") { text(3, "Shown"); varint(17, 1) } })
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             answerAndCompare(w)
             find("Another name for “word”").performTextInput("typed")
@@ -1067,7 +1072,7 @@ class MergeScreenTest {
         val w = f.window(proto { source(7, "Files on the other device"); series(7, "S") { text(3, "Shown") }; series(0, "/file") { text(3, "File") } })
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             find("Files on the other device · 7").assertIsOn()
             find("Collection 1").performClick()
@@ -1086,7 +1091,7 @@ class MergeScreenTest {
         val w = f.window(proto { category("private-Secret", 1) { varint(900, 1) }; source(9, "private-Source"); series(9, "P") { text(3, "private-Other"); varint(17, 1) } })
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             find("1 source that no listed title uses").assertExists()
             assertFalse("private-" in wholeScreen("Where the file belongs", "Nothing was imported. Say where the file belongs."))
@@ -1105,7 +1110,7 @@ class MergeScreenTest {
             val w = f.window(proto { category("word", 1); series(7, "S") { text(3, "Shown"); varint(17, 1) } })
             runComposeUiTest {
                 setContent { RenkanApp(library = f.library, backups = w) }
-                onNodeWithText("Check a backup").performClick()
+                openBackup()
                 pick(w)
                 answerAndCompare(w)
                 find("Leave out “word”").performClick()
@@ -1140,7 +1145,7 @@ class MergeScreenTest {
         val w = f.window(proto(later))
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             find("Next collections").performClick()
             await(w) { it.collections?.index == 1 }
@@ -1186,7 +1191,7 @@ class MergeScreenTest {
             val w = f.window(proto { source(7, "Site"); for ((at, name) in names.withIndex()) series(7, "t$at") { text(3, name); text(5, "After") } })
             runComposeUiTest {
                 setContent { RenkanApp(library = f.library, backups = w) }
-                onNodeWithText("Check a backup").performClick()
+                openBackup()
                 pick(w)
                 answerAndCompare(w)
                 assertEquals(names.map { setOf(TitleValue.Author) }, w.frame.value.merge!!.preview!!.page.rows.map { it.offered })
@@ -1208,7 +1213,7 @@ class MergeScreenTest {
         val w = f.window(proto(later))
         runComposeUiTest {
             setContent { RenkanApp(library = f.library, backups = w) }
-            onNodeWithText("Check a backup").performClick()
+            openBackup()
             pick(w)
             find("Collection 1").performClick()
             find("Yes, from the same library").performClick()

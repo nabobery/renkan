@@ -42,7 +42,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 @OptIn(ExperimentalTestApi::class)
 class BackupExportScreenTest {
-    private class FakeExports(initial: ExportState) : BackupExports {
+    internal class FakeExports(initial: ExportState) : BackupExports {
         override val state = MutableStateFlow(initial)
         override fun chapterLimit(target: ExportTarget) = if (target == ExportTarget.Aidoku) 200_000 else 20_000
         val calls = mutableListOf<Any>()
@@ -53,7 +53,7 @@ class BackupExportScreenTest {
         override fun dismiss() { calls += "dismiss" }
     }
 
-    private class FakeSchedule : ScheduledBackups {
+    internal class FakeSchedule : ScheduledBackups {
         override val state = MutableStateFlow(ScheduleState(loaded = true))
         override val rowLimit = 50_000
         override fun chooseFolder() = Unit
@@ -76,6 +76,7 @@ class BackupExportScreenTest {
     private val loaded = ExportState(loaded = true, sources = listOf(ExportSource.Library, collection))
 
     private fun ComposeUiTest.openExport() {
+        onNodeWithText("More").performClick()
         onNodeWithText("Backups").performClick()
         onNodeWithText("Export a backup").performScrollTo().performClick()
     }
@@ -102,9 +103,9 @@ class BackupExportScreenTest {
         waitForIdle()
         available = false
         attached = true
-        onNodeWithText("Library").assertExists()
+        onNodeWithText("Your library is empty").assertExists()
         available = true
-        onNodeWithText("Library").assertExists()
+        onNodeWithText("Your library is empty").assertExists()
     }
 
     @Test

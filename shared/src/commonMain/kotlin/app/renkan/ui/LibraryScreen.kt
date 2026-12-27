@@ -48,10 +48,8 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
-import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
-import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
@@ -64,7 +62,6 @@ import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
-import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.Saver
@@ -80,6 +77,7 @@ import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.graphics.vector.addPathNodes
 import androidx.compose.ui.graphics.vector.rememberVectorPainter
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
 import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
@@ -146,22 +144,16 @@ private sealed interface LibraryDialog {
 }
 
 /**
- * The library. Without [library], as on a platform that cannot choose files yet, it shows the empty
- * state alone, with no actions.
+ * Library and History share the same listing and visibility choices. [historyOnly] shows the
+ * recent chapters alone. A wide Library also shows them beside the editions.
  *
- * A wide window shows the editions beside the chapters read most recently. A narrow one shows them
- * on two tabs. Chips choose which editions are listed: all of them, favorites, or one category.
- * An edition in a hidden category is left out of All, Favorites and the chapters read most recently.
- * Imported titles require choosing a hidden category to see them there. Show hidden categories adds the chips of hidden
- * categories and includes their editions among the chapters read most recently.
+ * An edition in a hidden category is left out of All, Favorites and recent chapters. Imported
+ * titles require choosing a hidden category to see them there. Show hidden categories adds the
+ * chips of hidden categories and includes their editions among recent chapters.
  *
- * Supplying [onSettings] adds Settings to the library's overflow menu. Below the expanded width
- * of 600 dp, it also moves Categories and Removed into that menu when those actions are available.
- *
- * [onRepositories] shows the extension repositories and [onSources] the sources set up with their
- * extensions, on a platform that has them. [onCheckBackup] looks into a backup file, and [onScheduledBackups] shows the
- * daily backup and recovery from one. [backupNotice] says under the top bar when the last backup is getting old or
- * failed. [onRefresh] asks an edition's source for new chapters.
+ * [onCheckBackup] opens a backup from the empty library. [backupNotice] says when the last
+ * backup is getting old or failed and opens [onScheduledBackups]. [onRefresh] asks an edition's
+ * source for new chapters.
  * An edition says so when its source is one of [sources] and can't be asked now.
  * [onLinkToSource] offers a title from a backup a link to its source, from the title's menu and from
  * Outside the library, on a platform that can ask a source.
@@ -171,16 +163,13 @@ private sealed interface LibraryDialog {
 fun LibraryScreen(
     library: LocalLibrary?,
     modifier: Modifier = Modifier,
-    onRepositories: (() -> Unit)? = null,
-    onSources: (() -> Unit)? = null,
+    historyOnly: Boolean = false,
     onRefresh: ((EditionId) -> Unit)? = null,
     sources: Map<SourceInstanceId, SourceStanding> = emptyMap(),
     onCheckBackup: (() -> Unit)? = null,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)? = null,
     onScheduledBackups: (() -> Unit)? = null,
     backupNotice: BackupNotice? = null,
-    onDownloadStorage: (() -> Unit)? = null,
-    onSettings: (() -> Unit)? = null,
     downloads: Downloads? = null,
     onDownloads: () -> Unit = {},
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
@@ -202,8 +191,8 @@ fun LibraryScreen(
     var showHidden by reveal
     val shownFilter = state.shownFilter(filter, showHidden)
     if (state.categoriesCurrent && shownFilter != filter) SideEffect { filter = shownFilter }
-    val chapters = remember(downloads, state.listingVersion, shownFilter, showHidden, state.writable, stale) {
-        downloads?.takeIf { it.canRequest && state.writable && !stale }?.let(::ChapterDownloads)
+    val chapters = remember(historyOnly, downloads, state.listingVersion, shownFilter, showHidden, state.writable, stale) {
+        downloads?.takeIf { !historyOnly && it.canRequest && state.writable && !stale }?.let(::ChapterDownloads)
     }
     if (chapters != null) {
         backHandler(chapters.selecting != null) { chapters.select(null) }
@@ -213,8 +202,10 @@ fun LibraryScreen(
         modifier = modifier,
         topBar = {
             Column {
-                BoxWithConstraints {
-                    val compact = onSettings != null && maxWidth < ExpandedWidth
+                if (historyOnly) {
+                    TopAppBar(title = { Text("Recently read", maxLines = 1, overflow = TextOverflow.Ellipsis) })
+                } else BoxWithConstraints {
+                    val compact = maxWidth < ExpandedWidth
                     val actions = buildList<Pair<String, LibraryDialog>> {
                         if (library != null && state.loaded && state.writable && !failedListing) {
                             if (state.editions.isNotEmpty() || state.categories.isNotEmpty()) {
@@ -234,12 +225,9 @@ fun LibraryScreen(
                             if (!compact) for ((label, target) in actions) {
                                 TextButton(onClick = { dialog = target }) { Text(label) }
                             }
-                            if (onScheduledBackups != null) TextButton(onClick = onScheduledBackups) { Text("Backups") }
-                            if (onSources != null) TextButton(onClick = onSources) { Text("Sources") }
-                            if (onRepositories != null) IconButton(onClick = onRepositories) { Icon(RepositoriesIcon, contentDescription = "Extension repositories") }
-                            if (onSettings != null) {
+                            if (compact && actions.isNotEmpty()) {
                                 Menu("Library menu", Unit) { _, close ->
-                                    if (compact) for ((label, target) in actions) {
+                                    for ((label, target) in actions) {
                                         DropdownMenuItem(
                                             text = { Text(label) },
                                             onClick = {
@@ -248,22 +236,6 @@ fun LibraryScreen(
                                             },
                                         )
                                     }
-                                    if (onDownloadStorage != null) {
-                                        DropdownMenuItem(
-                                            text = { Text("Download storage") },
-                                            onClick = {
-                                                close()
-                                                onDownloadStorage()
-                                            },
-                                        )
-                                    }
-                                    DropdownMenuItem(
-                                        text = { Text("Settings") },
-                                        onClick = {
-                                            close()
-                                            onSettings()
-                                        },
-                                    )
                                 }
                             }
                         },
@@ -283,9 +255,9 @@ fun LibraryScreen(
         when {
             !state.loaded -> Box(contentModifier)
             library == null -> EmptyLibrary(contentModifier) { onCheckBackup?.let { CheckBackupButton(it) } }
-            state.editions.isEmpty() && state.history.isEmpty() -> BoxWithConstraints(contentModifier) {
+            !historyOnly && state.editions.isEmpty() && state.history.isEmpty() -> BoxWithConstraints(contentModifier) {
                 val lines = noticeLines(maxHeight)
-                val statusHeight = maxHeight / 3
+                val statusHeight = state.statusHeight(maxHeight)
                 Column(Modifier.fillMaxSize()) {
                     Status(
                         state,
@@ -300,7 +272,7 @@ fun LibraryScreen(
                             .padding(horizontal = 16.dp, vertical = 4.dp),
                     )
                     EmptyLibrary(Modifier.weight(1f)) {
-                        AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, onDownloadStorage, rescan = state.hasLocalFiles)
+                        AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, rescan = state.hasLocalFiles)
                         OutsideButton(state, library) { dialog = LibraryDialog.Outside }
                         if (visibility != null && state.categories.any { it.hidden }) {
                             HiddenChip(showHidden) { showHidden = it }
@@ -322,7 +294,7 @@ fun LibraryScreen(
                 onRefresh = onRefresh,
                 sources = sources,
                 onCheckBackup = onCheckBackup,
-                onDownloadStorage = onDownloadStorage,
+                historyOnly = historyOnly,
                 onLinkToSource = onLinkToSource,
                 chapters = chapters,
                 modifier = contentModifier,
@@ -388,6 +360,7 @@ internal fun QuestionDialog(question: LibraryQuestion) {
 private fun EmptyLibrary(modifier: Modifier = Modifier, actions: @Composable () -> Unit) {
     BoxWithConstraints(modifier) {
         val expanded = maxWidth >= ExpandedWidth
+        val showLogo = maxHeight / LocalDensity.current.fontScale >= 320.dp
         Column(
             modifier = Modifier
                 .fillMaxSize()
@@ -397,12 +370,14 @@ private fun EmptyLibrary(modifier: Modifier = Modifier, actions: @Composable () 
             horizontalAlignment = Alignment.CenterHorizontally,
             verticalArrangement = Arrangement.Center,
         ) {
-            Image(
-                painter = rememberVectorPainter(RenkanLogo),
-                contentDescription = null,
-                modifier = Modifier.size(if (expanded) 128.dp else 96.dp),
-            )
-            Spacer(Modifier.height(if (expanded) 32.dp else 24.dp))
+            if (showLogo) {
+                Image(
+                    painter = rememberVectorPainter(RenkanLogo),
+                    contentDescription = null,
+                    modifier = Modifier.size(if (expanded) 128.dp else 96.dp),
+                )
+                Spacer(Modifier.height(if (expanded) 32.dp else 24.dp))
+            }
             Text(
                 text = "Your library is empty",
                 style = if (expanded) MaterialTheme.typography.headlineMedium else MaterialTheme.typography.headlineSmall,
@@ -427,7 +402,7 @@ private fun EmptyLibrary(modifier: Modifier = Modifier, actions: @Composable () 
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun AddButtons(library: LocalLibrary, enabled: Boolean, centered: Boolean, onCheckBackup: (() -> Unit)?, onDownloadStorage: (() -> Unit)?, rescan: Boolean = false) {
+private fun AddButtons(library: LocalLibrary, enabled: Boolean, centered: Boolean, onCheckBackup: (() -> Unit)?, rescan: Boolean = false) {
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(12.dp, if (centered) Alignment.CenterHorizontally else Alignment.Start),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -436,7 +411,6 @@ private fun AddButtons(library: LocalLibrary, enabled: Boolean, centered: Boolea
         OutlinedButton(onClick = library::addFolder, enabled = enabled) { Text("Add folder") }
         if (rescan) OutlinedButton(onClick = library::rescan, enabled = enabled) { Text("Rescan") }
         onCheckBackup?.let { CheckBackupButton(it) }
-        if (onDownloadStorage != null) OutlinedButton(onClick = onDownloadStorage) { Text("Download storage") }
     }
 }
 
@@ -448,6 +422,9 @@ private fun CheckBackupButton(onClick: () -> Unit) {
 
 /** How many lines of a notice to show in a window [height] tall, so the library keeps most of it. */
 private fun noticeLines(height: Dp): Int = if (height < ShortHeight) 1 else 3
+
+private fun LibraryState.statusHeight(height: Dp): Dp =
+    if (activity != null && notice != null && height < ShortHeight) height / 2 else height / 3
 
 /**
  * The running action with a way to stop it, and how the last action or change ended, with Undo
@@ -505,11 +482,6 @@ private fun Status(state: LibraryState, library: LocalLibrary, noticeLines: Int,
     }
 }
 
-/**
- * The editions, or that there are none yet, and the chapters read most recently beside them or on
- * their own tab, below the running action or the last notice, which stay in view however far the
- * list is scrolled.
- */
 @Composable
 private fun LibraryContent(
     state: LibraryState,
@@ -522,7 +494,7 @@ private fun LibraryContent(
     onRefresh: ((EditionId) -> Unit)?,
     sources: Map<SourceInstanceId, SourceStanding>,
     onCheckBackup: (() -> Unit)?,
-    onDownloadStorage: (() -> Unit)?,
+    historyOnly: Boolean,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
     chapters: ChapterDownloads?,
     modifier: Modifier = Modifier,
@@ -535,7 +507,7 @@ private fun LibraryContent(
     DisposableEffect(agreement) { onDispose { agreement.end() } }
     BoxWithConstraints(modifier) {
         val lines = noticeLines(maxHeight)
-        val statusHeight = maxHeight / 3
+        val statusHeight = state.statusHeight(maxHeight)
         Column(Modifier.fillMaxSize()) {
             Status(
                 state,
@@ -549,15 +521,16 @@ private fun LibraryContent(
                     .verticalScroll(rememberScrollState())
                     .padding(horizontal = 16.dp, vertical = 4.dp),
             )
-            Panes(
-                state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, onDownloadStorage,
+            if (historyOnly) {
+                History(history, heading = false, onOpen = library::openChapter, modifier = Modifier.weight(1f))
+            } else Panes(
+                state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
                 revealed, agreement, onLinkToSource, chapters, Modifier.weight(1f),
             )
         }
     }
 }
 
-@OptIn(ExperimentalMaterial3Api::class)
 @Composable
 private fun Panes(
     state: LibraryState,
@@ -571,7 +544,6 @@ private fun Panes(
     onRefresh: ((EditionId) -> Unit)?,
     sources: Map<SourceInstanceId, SourceStanding>,
     onCheckBackup: (() -> Unit)?,
-    onDownloadStorage: (() -> Unit)?,
     revealed: CategoryId?,
     agreement: Agreement,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
@@ -579,38 +551,15 @@ private fun Panes(
     modifier: Modifier = Modifier,
 ) {
     BoxWithConstraints(modifier.fillMaxWidth()) {
-        if (maxWidth >= TwoPaneWidth) {
-            Row(Modifier.fillMaxSize()) {
-                Editions(
-                    state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, onDownloadStorage,
-                    revealed, agreement, onLinkToSource, chapters, Modifier.weight(1f).fillMaxHeight(),
-                )
+        val wide = maxWidth >= TwoPaneWidth
+        Row(Modifier.fillMaxSize()) {
+            Editions(
+                state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
+                revealed, agreement, onLinkToSource, chapters, Modifier.weight(1f).fillMaxHeight(),
+            )
+            if (wide) {
                 VerticalDivider()
                 History(history, heading = true, onOpen = library::openChapter, modifier = Modifier.width(HistoryWidth).fillMaxHeight())
-            }
-        } else {
-            var tab by rememberSaveable { mutableIntStateOf(0) }
-            Column(Modifier.fillMaxSize()) {
-                // One line each, so large text leaves the list room in a short window. The full label is still read out.
-                PrimaryTabRow(selectedTabIndex = tab) {
-                    Tab(selected = tab == 0, onClick = { tab = 0 }, text = { Text("Library", maxLines = 1, overflow = TextOverflow.Ellipsis) })
-                    Tab(
-                        selected = tab == 1,
-                        onClick = {
-                            chapters?.select(null)
-                            tab = 1
-                        },
-                        text = { Text("Recently read", maxLines = 1, overflow = TextOverflow.Ellipsis) },
-                    )
-                }
-                if (tab == 0) {
-                    Editions(
-                        state, library, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup, onDownloadStorage,
-                        revealed, agreement, onLinkToSource, chapters, Modifier.weight(1f),
-                    )
-                } else {
-                    History(history, heading = false, onOpen = library::openChapter, modifier = Modifier.weight(1f))
-                }
             }
         }
     }
@@ -628,7 +577,6 @@ private fun Editions(
     onRefresh: ((EditionId) -> Unit)?,
     sources: Map<SourceInstanceId, SourceStanding>,
     onCheckBackup: (() -> Unit)?,
-    onDownloadStorage: (() -> Unit)?,
     revealed: CategoryId?,
     agreement: Agreement,
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)?,
@@ -637,7 +585,7 @@ private fun Editions(
 ) {
     if (state.editions.isEmpty()) {
         EmptyLibrary(modifier) {
-            AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, onDownloadStorage, rescan = state.hasLocalFiles)
+            AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, rescan = state.hasLocalFiles)
             OutsideButton(state, library) { onDialog(LibraryDialog.Outside) }
             if (state.categories.any { it.hidden }) HiddenChip(showHidden, onShowHidden)
         }
@@ -652,7 +600,7 @@ private fun Editions(
     ) {
         item {
             Box(Modifier.widthIn(max = ContentWidth).fillMaxWidth()) {
-                AddButtons(library, enabled = state.canStartAction, centered = false, onCheckBackup, onDownloadStorage, rescan = state.hasLocalFiles)
+                AddButtons(library, enabled = state.canStartAction, centered = false, onCheckBackup = null, rescan = state.hasLocalFiles)
             }
         }
         item { OutsideButton(state, library) { onDialog(LibraryDialog.Outside) } }
@@ -1455,8 +1403,3 @@ internal val MoreActions: ImageVector by lazy {
         )
         .build()
 }
-
-private val RepositoriesIcon = ImageVector.Builder("Repositories", 24.dp, 24.dp, 24f, 24f).addPath(
-    addPathNodes("M4 5h16v3H4zM4 10.5h16v3H4zM4 16h10v3H4zM17 15h2v2h2v2h-2v2h-2v-2h-2v-2h2z"),
-    fill = SolidColor(Color.Black),
-).build()
