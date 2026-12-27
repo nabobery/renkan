@@ -134,12 +134,13 @@ private fun Choices(sources: List<ExportSource>, step: ExportStep, exports: Back
         }
     }
 
-    val request = ExportRequest(
+    fun liveRequest() = ExportRequest(
         source, target, categories, paths,
         notes = notes && target.savesNotes,
         searches = searches && target.savesSearches,
         acknowledged = acknowledged && target.warning != null,
     )
+    val request = liveRequest()
     val ready = paths && (target.warning == null || acknowledged)
     // A new review can have identical counts and choices. Never reuse the one visible when Review was pressed.
     var requestedFrom by remember(exports, request) { mutableStateOf<ExportStep?>(null) }
@@ -151,7 +152,7 @@ private fun Choices(sources: List<ExportSource>, step: ExportStep, exports: Back
     }
     val result = step is ExportStep.Saved || step is ExportStep.Refused
     BackupSection(if (result) "Export result" else "Export review") {
-        if (!paths && !busy && step !is ExportStep.Saved) Line("A file can't hold any title without its paths.")
+        if (!paths && step !is ExportStep.Saved) Line("A file can't hold any title without its paths.")
         val focus = remember { FocusRequester() }
         LaunchedEffect(step, focus, current) {
             if (busy || result || current != null) focus.requestFocus()
@@ -163,7 +164,12 @@ private fun Choices(sources: List<ExportSource>, step: ExportStep, exports: Back
             if (busy) {
                 OutlinedButton(onClick = exports::cancel, modifier = action.focusRequester(focus)) { Text("Cancel") }
             } else if (step is ExportStep.Reviewed && current != null) {
-                Button(onClick = { if (exports.state.value.step === step) exports.save() }, modifier = action) { Text("Save the file…") }
+                Button(
+                    onClick = {
+                        if (exports.state.value.step === step && step.review.request == liveRequest()) exports.save()
+                    },
+                    modifier = action,
+                ) { Text("Save the file…") }
             } else {
                 Button(
                     onClick = {
@@ -181,10 +187,15 @@ private fun Choices(sources: List<ExportSource>, step: ExportStep, exports: Back
 
 @Composable
 private fun Status(step: ExportStep, current: ExportReview?, modifier: Modifier) {
+    val reviewOnEntry = remember { step as? ExportStep.Reviewed }
     val text = when (step) {
         ExportStep.Idle -> null
         ExportStep.Reading -> "Reading the library…"
-        is ExportStep.Reviewed -> if (current == null) "The choices changed after the review. Review the export again." else "Check what the file holds, then save it."
+        is ExportStep.Reviewed -> when {
+            current != null -> "Check what the file holds, then save it."
+            step === reviewOnEntry -> "Review the export again."
+            else -> "The choices changed after the review. Review the export again."
+        }
         is ExportStep.Saving -> "Saving and checking the file…"
         is ExportStep.Saved -> "The file was saved and checked."
         is ExportStep.Refused -> step.problem.text()

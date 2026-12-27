@@ -8,6 +8,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.input.key.Key
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
@@ -156,6 +157,7 @@ class BackupExportScreenTest {
         onNodeWithContentDescription("Back to backups").performClick()
         onNodeWithText("Scheduled backups").assertExists()
         click("Export a backup")
+        onNodeWithTag(EXPORT_STATUS_TAG).assertTextEquals("Review the export again.")
         onNodeWithText("Include title and chapter paths").assertIsOff()
         click("Include title and chapter paths")
         onNodeWithText("Save the file…").assertDoesNotExist()
@@ -222,6 +224,21 @@ class BackupExportScreenTest {
         onNodeWithText("Save the file…").assertDoesNotExist()
         onNodeWithTag(EXPORT_STATUS_TAG).assertTextEquals("The choices changed after the review. Review the export again.")
         onNodeWithText("Review the export").performScrollTo().assertIsEnabled()
+    }
+
+    @Test
+    fun withdrawingConsentBeforeTheNextFrameBlocksSave() = runComposeUiTest {
+        val exports = FakeExports(loaded)
+        setContent { BackupExportScreen(exports, onBack = {}) }
+        reviewLibrary(exports)
+        val withdraw = onNodeWithText("Include title and chapter paths").fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+        val save = onNodeWithText("Save the file…").fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+        runOnIdle {
+            withdraw()
+            save()
+        }
+        onNodeWithText("Include title and chapter paths").assertIsOff()
+        assertEquals(listOf<Any>("findSources", request), exports.calls)
     }
 
     @Test
@@ -316,6 +333,7 @@ class BackupExportScreenTest {
         val exports = FakeExports(loaded.copy(step = ExportStep.Reading))
         setContent { BackupExportScreen(exports, onBack = {}) }
         onNodeWithTag(EXPORT_STATUS_TAG).assertTextEquals("Reading the library…")
+        onNodeWithText("A file can't hold any title without its paths.").assertExists()
         onNodeWithText("Include title and chapter paths").assertIsNotEnabled()
         onNodeWithText("Save the file…").assertDoesNotExist()
         onNodeWithText("Cancel").assertIsDisplayed().performClick()
@@ -333,6 +351,7 @@ class BackupExportScreenTest {
         val exports = FakeExports(loaded.copy(step = ExportStep.Saving(review)))
         setContent { BackupExportScreen(exports, onBack = {}) }
         onNodeWithTag(EXPORT_STATUS_TAG).assertTextEquals("Saving and checking the file…")
+        onNodeWithText("A file can't hold any title without its paths.").assertExists()
         onNodeWithText("Review the export").assertDoesNotExist()
         for (choice in listOf("Include categories", "Include title and chapter paths", "Include notes", "Komikku 1.14.2")) {
             onNodeWithText(choice).performScrollTo().assertIsNotEnabled()
