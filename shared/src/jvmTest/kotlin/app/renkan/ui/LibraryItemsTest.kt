@@ -11,7 +11,9 @@ import androidx.compose.ui.semantics.SemanticsActions
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
+import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsFocused
+import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsSelected
 import androidx.compose.ui.test.assertWidthIsAtLeast
 import androidx.compose.ui.test.getUnclippedBoundsInRoot
@@ -19,6 +21,7 @@ import androidx.compose.ui.test.hasClickAction
 import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasText
+import androidx.compose.ui.test.isFocused
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
@@ -31,7 +34,9 @@ import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
 import app.renkan.library.ChapterDownload
 import app.renkan.library.LibraryCategory
+import app.renkan.library.LibraryPublications
 import app.renkan.library.LibraryState
+import app.renkan.library.LocalLibrary
 import app.renkan.library.storage.CategoryId
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
@@ -46,6 +51,22 @@ class LibraryItemsTest {
     private val first = fixtures.standard.copy(editionName = "North")
     private val second = first.copy(id = EditionId("second"), editionName = "South", chapters = emptyList())
     private val rows = LibraryState(loaded = true, categoriesCurrent = true, listingVersion = 1, editions = listOf(first, second))
+
+    @Test
+    fun changingRestoreLifetimeKeepsTheGridChoiceInTheSameWindow() = runComposeUiTest {
+        val library = object : LocalLibrary by fixtures.FakeLibrary(rows) {
+            override val state = LibraryPublications(rows)
+        }
+        library.state.startRestoreLifetime { it }
+        setContent { Box(Modifier.size(540.dp, 720.dp)) { RenkanApp(library = library) } }
+        onNodeWithContentDescription("Show as grid").performClick()
+        onNodeWithContentDescription("Show as list").assertIsDisplayed()
+        library.state.startRestoreLifetime { it }
+        onNodeWithContentDescription("Show as list").assertIsDisplayed()
+        val north = onNodeWithText("North").getUnclippedBoundsInRoot()
+        val south = onNodeWithText("South").getUnclippedBoundsInRoot()
+        assertTrue(north.right <= south.left)
+    }
 
     @Test
     fun selectedEditionKeepsItsNodeAndFocusAcrossInsertReorderAndLayoutChanges() = runComposeUiTest {
@@ -161,6 +182,18 @@ class LibraryItemsTest {
         onNodeWithText("North").assertDoesNotExist()
         onNodeWithText("South").assertIsDisplayed()
         onNodeWithContentDescription("Show as list").assertIsDisplayed()
+    }
+
+    @Test
+    fun losingTheLayoutButtonAfterListingFailureMovesFocusToAnEnabledControl() = runComposeUiTest {
+        val library = fixtures.FakeLibrary(rows.copy(categoriesCurrent = false, writable = false))
+        val width = mutableStateOf(540.dp)
+        setContent { Box(Modifier.size(width.value, 720.dp)) { LibraryScreen(library) } }
+        onNodeWithText("North").assertIsDisplayed().assertIsNotEnabled()
+        onNodeWithContentDescription("Show as grid").requestFocus().assertIsFocused()
+        width.value = 300.dp
+        onNodeWithContentDescription("Show as grid").assertDoesNotExist()
+        onNode(isFocused() and hasClickAction()).assertIsEnabled().assertIsDisplayed()
     }
 
     @Test

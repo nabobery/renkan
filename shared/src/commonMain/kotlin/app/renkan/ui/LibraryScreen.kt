@@ -175,6 +175,7 @@ fun LibraryScreen(
     downloads: Downloads? = null,
     onDownloads: () -> Unit = {},
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
+    grid: MutableState<Boolean> = rememberSaveable { mutableStateOf(false) },
     selection: EditionSelection? = null,
     onSelection: ((EditionSelection?) -> Unit)? = null,
 ) {
@@ -208,7 +209,7 @@ fun LibraryScreen(
     }
     if (detail != null) backHandler(true, leaveDetail)
     if (chapters != null) DownloadConfirmation(chapters)
-    val layout = EditionLayout(rememberSaveable { mutableStateOf(false) }, rememberLazyGridState(), detail?.id)
+    val layout = EditionLayout(grid, rememberLazyGridState(), detail?.id)
     val showBackupNotice = backupNotice != null && onScheduledBackups != null
     Scaffold(
         modifier = modifier.onPreviewKeyEvent {
@@ -612,8 +613,8 @@ private fun Editions(
         val restoreFocus = remember(canGrid) { !canGrid && layoutButtonFocused }
         if (restoreFocus) LaunchedEffect(focus, firstRow, layout.scroll) {
             val firstKey = shown.firstOrNull()?.let { "edition:${it.id.value}" }
-            if (layout.scroll.layoutInfo.visibleItemsInfo.any { it.key == firstKey }) firstRow.requestFocus()
-            else focus.requestFocus()
+            val firstVisible = layout.scroll.layoutInfo.visibleItemsInfo.any { it.key == firstKey }
+            if (!(firstVisible && firstRow.requestFocus())) focus.requestFocus()
         }
         LazyVerticalGrid(
             columns = if (grid) GridCells.Adaptive(tileWidth) else GridCells.Fixed(1),
