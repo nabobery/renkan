@@ -118,6 +118,8 @@ private fun List<SourceFilter>.placed(above: List<FilterStep> = emptyList()): Li
     listOf(PlacedFilter(path, filter)) + if (filter is SourceFilter.Group) filter.filters.placed(path) else emptyList()
 }
 
+private enum class FilterHeader { Saved, Loading, Missing, Limits }
+
 private class FilterLine(val row: PlacedFilter, val option: FilterOption? = null) {
     val key: String get() = if (option == null) row.key else "option:${row.key}:${option.key}"
 }
@@ -168,6 +170,12 @@ internal fun SourceFiltersScreen(
     var choosing by remember { mutableStateOf<List<FilterStep>?>(null) }
     val openChooser = choosing?.takeIf { placed[it]?.options?.isNotEmpty() == true }
     if (choosing != null && openChooser == null) SideEffect { choosing = null }
+    val headers = buildList {
+        if (browsing.saved.isNotEmpty()) add(FilterHeader.Saved)
+        if (browsing.offers == null) add(FilterHeader.Loading)
+        if (missing.isNotEmpty()) add(FilterHeader.Missing)
+        add(FilterHeader.Limits)
+    }
     val visible = remember(placed, collapsed, openChooser) {
         buildList {
             for (row in placed.values) {
@@ -177,16 +185,19 @@ internal fun SourceFiltersScreen(
             }
         }
     }
-    fun closeChooser() {
-        val path = openChooser ?: return
-        choosing = null
-        focusTarget = path
-        val layout = listState.layoutInfo
-        val key = placed.getValue(path).key
-        val firstFilter = layout.totalItemsCount - visible.size
-        if (firstFilter >= 0 && layout.visibleItemsInfo.none { it.key == key }) {
-            listState.requestScrollToItem(firstFilter + visible.indexOfFirst { it.row.path == path })
+    focusTarget?.let { path ->
+        LaunchedEffect(path, visible, headers, listState) {
+            val index = visible.indexOfFirst { it.row.path == path }
+            if (index < 0) {
+                focusTarget = null
+            } else if (listState.layoutInfo.visibleItemsInfo.none { it.key == visible[index].key }) {
+                listState.scrollToItem(headers.size + index)
+            }
         }
+    }
+    fun closeChooser() {
+        focusTarget = openChooser
+        choosing = null
     }
     backHandler(openChooser != null) { closeChooser() }
     fun choose(row: PlacedFilter, value: FilterValue) {
@@ -216,6 +227,7 @@ internal fun SourceFiltersScreen(
                 ) {
                     TextButton(
                         onClick = {
+                            focusTarget = null
                             choosing = null
                             sources.choose(emptyList())
                         },
@@ -234,27 +246,19 @@ internal fun SourceFiltersScreen(
                 contentPadding = PaddingValues(vertical = 12.dp),
                 verticalArrangement = Arrangement.spacedBy(12.dp),
             ) {
-                if (browsing.saved.isNotEmpty()) {
-                    item(key = "saved") {
-                        Column {
+                items(headers, key = { it.name }) { header ->
+                    when (header) {
+                        FilterHeader.Saved -> Column {
                             SavedSearches(browsing.saved, selection, sources, onSearch = onSavedSearch)
                         }
-                    }
-                }
-                if (browsing.offers == null) {
-                    item(key = "loading") { Column { browsing.offersProblem?.let { FiltersProblem(it, sources) } ?: Asking() } }
-                }
-                if (missing.isNotEmpty()) {
-                    item(key = "missing") {
-                        Text(
+                        FilterHeader.Loading -> Column { browsing.offersProblem?.let { FiltersProblem(it, sources) } ?: Asking() }
+                        FilterHeader.Missing -> Text(
                             "The source no longer offers: ${missing.joinToString { it.path.last().label }}. Reset the filters to search again.",
                             Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                             color = MaterialTheme.colorScheme.error,
                         )
+                        FilterHeader.Limits -> Explanation("Filters the extension loads from your server, such as its libraries or genres, may be missing. Renkan gives extensions no place to keep them.")
                     }
-                }
-                item(key = "limits") {
-                    Explanation("Filters the extension loads from your server, such as its libraries or genres, may be missing. Renkan gives extensions no place to keep them.")
                 }
                 items(visible, key = { it.key }) { line ->
                     val row = line.row
@@ -275,6 +279,7 @@ internal fun SourceFiltersScreen(
                             }
                         }
                         Filter(row, value, expanded, focus, onToggle = {
+                            focusTarget = null
                             if (group) collapsed = if (expanded) collapsed + setOf(row.path) else collapsed - setOf(row.path)
                             choosing = if (group || expanded) null else row.path
                         }) { choose(row, it) }

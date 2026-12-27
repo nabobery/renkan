@@ -352,6 +352,34 @@ class SourceFiltersScreenTest {
     }
 
     @Test
+    fun replacingTheLastMissingOptionReturnsToTypeWhenSavedSearchesAlsoDisappear() {
+        val type = SourceFilter.Select("Type", List(40) { "Series $it" }, 0)
+        val old = FilterChoice(listOf(FilterStep("Type")), FilterValue.Option(FilterStep("Old")))
+        val saved = SavedSearch(SavedSearchId("one"), "Books", SourceQuery.Search("books"))
+        val visit = browse(unread, type, *Array(20) { SourceFilter.Toggle("Later $it", false) })
+            .copy(filters = listOf(old), saved = listOf(saved))
+        test(visit, large = true) { sources ->
+            onNodeWithText("Filters (1)").performScrollTo().performClick()
+            onNodeWithText("no longer offers: Type", substring = true).assertIsDisplayed()
+            val list = onNode(hasScrollToNodeAction())
+            list.performScrollToNode(hasText("Type"))
+            onNodeWithText("Type").performClick()
+            onNodeWithText("Reset").requestFocus()
+            list.performScrollToNode(hasText("Series 39"))
+            onNodeWithText("Type").assertDoesNotExist()
+            mainClock.autoAdvance = false
+            onNodeWithText("Series 39").performClick()
+            sources.show(sources.state.value.browsing!!.copy(saved = emptyList()))
+            mainClock.autoAdvance = true
+            assertEquals(listOf(old.copy(value = FilterValue.Option(FilterStep("Series 39")))), sources.state.value.browsing!!.filters)
+            onNodeWithText("Search with these").assertIsEnabled()
+            onNodeWithText("Type").assertIsFocused().assertIsDisplayed().assert(hasText("Series 39"))
+            list.performScrollToNode(hasText("may be missing", substring = true))
+            onNodeWithText("no longer offers: Type", substring = true).assertDoesNotExist()
+        }
+    }
+
+    @Test
     fun removedChooserDoesNotConsumeEscape() = test(browse(SourceFilter.Select("Type", listOf("Any", "Series"), 0), unread)) { sources ->
         onNodeWithText("Filters").performClick()
         onNodeWithText("Type").performClick()
