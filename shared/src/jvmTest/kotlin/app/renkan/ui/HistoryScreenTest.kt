@@ -71,6 +71,7 @@ import kotlin.test.Test
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
 import kotlin.time.Clock
+import kotlin.time.Duration
 import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
@@ -78,31 +79,80 @@ import kotlin.time.Instant
 
 @OptIn(ExperimentalTestApi::class)
 class HistoryScreenTest {
+    private val zeroOffset = LocalUtcOffset provides { _: Instant -> Duration.ZERO }
     private val fixture = LibraryScreenTest()
     private val at = Instant.parse("2026-12-31T23:59:00Z")
     private val entry = LibraryHistoryEntry(ChapterId("c1"), EditionId("e1"), "First", "Series", "Print", at)
 
     @Test
-    fun oneHeadingPerUtcDayAgesAcrossMidnightWithoutMovingTheReadTime() = runComposeUiTest {
+    fun oneHeadingPerLocalDayAgesAcrossMidnightWithoutMovingTheReadTime() = runComposeUiTest {
+        val offset = 5.hours + 30.minutes
+        val at = Instant.parse("2026-12-31T18:29:00Z")
         val clock = object : Clock {
             var time = at
             override fun now() = time
         }
         val entries = listOf(
             entry.copy(chapterId = ChapterId("future"), chapterTitle = "Later", readAt = at + 2.minutes),
-            entry,
+            entry.copy(readAt = at),
             entry.copy(chapterId = ChapterId("older"), chapterTitle = "Earlier", readAt = at - 5.minutes),
         )
-        setContent { History(entries, heading = false, onOpen = {}, clock = clock) }
-        onNode(isHeading() and hasText("Today · 2026-12-31 UTC")).assertIsDisplayed()
-        onNode(isHeading() and hasText("2027-01-01 UTC")).assertIsDisplayed()
-        onNode(hasText("Later") and hasText("Future date · 2027-01-01 UTC", substring = true)).assertIsDisplayed()
-        onNode(hasText("Series (Print)") and hasText("First") and hasText("23:59 UTC · Just now")).assertIsDisplayed()
+        setContent {
+            CompositionLocalProvider(LocalUtcOffset provides { offset }) {
+                History(entries, heading = false, onOpen = {}, clock = clock)
+            }
+        }
+        onNode(isHeading() and hasText("Today · 2026-12-31")).assertIsDisplayed()
+        onNode(isHeading() and hasText("2027-01-01")).assertIsDisplayed()
+        onNode(hasText("Later") and hasText("00:01 · Future date · 2027-01-01")).assertIsDisplayed()
+        onNode(hasText("Series (Print)") and hasText("First") and hasText("23:59 · Just now")).assertIsDisplayed()
         clock.time = at + 1.minutes
         mainClock.advanceTimeBy(60_000)
-        onNode(isHeading() and hasText("Yesterday · 2026-12-31 UTC")).assertIsDisplayed()
-        onNode(isHeading() and hasText("Today · 2027-01-01 UTC")).assertIsDisplayed()
-        onNodeWithText("23:59 UTC · 1 minute ago").assertIsDisplayed()
+        onNode(isHeading() and hasText("Yesterday · 2026-12-31")).assertIsDisplayed()
+        onNode(isHeading() and hasText("Today · 2027-01-01")).assertIsDisplayed()
+        onNodeWithText("23:59 · 1 minute ago").assertIsDisplayed()
+    }
+
+    @Test
+    fun easternOffsetGroupsALateReadWithTheNextDay() = runComposeUiTest {
+        val read = Instant.parse("2026-12-31T23:30:00Z")
+        val clock = object : Clock { override fun now() = read + 1.hours }
+        val entries = listOf(entry.copy(chapterId = ChapterId("new"), readAt = clock.now()), entry.copy(readAt = read))
+        setContent {
+            CompositionLocalProvider(LocalUtcOffset provides { 5.hours + 30.minutes }) {
+                History(entries, heading = false, onOpen = {}, clock = clock)
+            }
+        }
+        onAllNodes(isHeading()).assertCountEquals(1)
+        onNode(isHeading() and hasText("Today · 2027-01-01")).assertIsDisplayed()
+        onNodeWithText("05:00 · 1 hour ago").assertIsDisplayed()
+    }
+
+    @Test
+    fun westernOffsetGroupsAnEarlyReadWithThePreviousDay() = runComposeUiTest {
+        val read = Instant.parse("2027-01-01T03:00:00Z")
+        val clock = object : Clock { override fun now() = read + 6.hours }
+        setContent {
+            CompositionLocalProvider(LocalUtcOffset provides { (-8).hours }) {
+                History(listOf(entry.copy(readAt = read)), heading = false, onOpen = {}, clock = clock)
+            }
+        }
+        onNode(isHeading() and hasText("Yesterday · 2026-12-31")).assertIsDisplayed()
+        onNodeWithText("19:00 · 6 hours ago").assertIsDisplayed()
+    }
+
+    @Test
+    fun yesterdayIsThePreviousCalendarDayAfterAShortDay() = runComposeUiTest {
+        val read = Instant.parse("2026-03-08T08:30:00Z")
+        val clock = object : Clock { override fun now() = Instant.parse("2026-03-09T07:30:00Z") }
+        val transition = Instant.parse("2026-03-08T10:00:00Z")
+        setContent {
+            CompositionLocalProvider(LocalUtcOffset provides { if (it < transition) (-8).hours else (-7).hours }) {
+                History(listOf(entry.copy(readAt = read)), heading = false, onOpen = {}, clock = clock)
+            }
+        }
+        onNode(isHeading() and hasText("Yesterday · 2026-03-08")).assertIsDisplayed()
+        onNodeWithText("00:30 · 23 hours ago").assertIsDisplayed()
     }
 
     @Test
@@ -112,25 +162,25 @@ class HistoryScreenTest {
             override fun now() = time
         }
         var entries by mutableStateOf(listOf(entry))
-        setContent { History(entries, heading = false, onOpen = {}, clock = clock) }
-        onNodeWithText("Today · 2026-12-31 UTC").assertIsDisplayed()
+        setContent { CompositionLocalProvider(zeroOffset) { History(entries, heading = false, onOpen = {}, clock = clock) } }
+        onNodeWithText("Today · 2026-12-31").assertIsDisplayed()
         runOnIdle {
             clock.time = at + 65.seconds
             entries = listOf(entry.copy(chapterId = ChapterId("new"), chapterTitle = "New", readAt = at + 61.seconds), entry)
         }
-        onNodeWithText("Today · 2027-01-01 UTC").assertIsDisplayed()
-        onNode(hasText("New") and hasText("00:00 UTC · Just now")).assertIsDisplayed()
-        onNodeWithText("Yesterday · 2026-12-31 UTC").assertIsDisplayed()
+        onNodeWithText("Today · 2027-01-01").assertIsDisplayed()
+        onNode(hasText("New") and hasText("00:00 · Just now")).assertIsDisplayed()
+        onNodeWithText("Yesterday · 2026-12-31").assertIsDisplayed()
     }
 
     @Test
-    fun aReadTwoUtcDatesBackDoesNotSayYesterday() = runComposeUiTest {
+    fun aReadTwoLocalDatesBackDoesNotSayYesterday() = runComposeUiTest {
         val clock = object : Clock {
             override fun now() = at + 26.hours
         }
-        setContent { History(listOf(entry), heading = false, onOpen = {}, clock = clock) }
-        onNode(isHeading() and hasText("2026-12-31 UTC")).assertIsDisplayed()
-        onNodeWithText("23:59 UTC · 1 day ago").assertIsDisplayed()
+        setContent { CompositionLocalProvider(zeroOffset) { History(listOf(entry), heading = false, onOpen = {}, clock = clock) } }
+        onNode(isHeading() and hasText("2026-12-31")).assertIsDisplayed()
+        onNodeWithText("23:59 · 1 day ago").assertIsDisplayed()
     }
 
     @Test
@@ -139,11 +189,11 @@ class HistoryScreenTest {
             entry.copy(chapterId = ChapterId("hidden$it"), seriesTitle = "Secret", hidden = true, readAt = at + 2.minutes)
         }
         val library = fixture.libraryForHome(LibraryState(loaded = true, history = hidden + entry))
-        setContent { Box(Modifier.size(360.dp, 640.dp)) { RenkanApp(library = library) } }
+        setContent { CompositionLocalProvider(zeroOffset) { Box(Modifier.size(360.dp, 640.dp)) { RenkanApp(library = library) } } }
         onNodeWithText("History").performClick()
         onNodeWithText("History").assertIsSelected()
         onNodeWithText("First").assertIsDisplayed()
-        onNode(isHeading() and hasText("2026-12-31 UTC", substring = true)).assertIsDisplayed()
+        onNode(isHeading() and hasText("2026-12-31", substring = true)).assertIsDisplayed()
         onAllNodes(hasText("Secret", substring = true) or hasContentDescription("Secret", substring = true)
             or hasText("2027-01-01", substring = true) or hasText("50"), useUnmergedTree = true).assertCountEquals(0)
     }
@@ -157,7 +207,7 @@ class HistoryScreenTest {
     private fun checkSplit(height: Dp) = runComposeUiTest {
         val library = fixture.libraryForHome(LibraryState(loaded = true, history = listOf(entry)))
         var width by mutableStateOf(919.dp)
-        setContent { Box(Modifier.size(width, height)) { RenkanApp(library = library) } }
+        setContent { CompositionLocalProvider(zeroOffset) { Box(Modifier.size(width, height)) { RenkanApp(library = library) } } }
         onNodeWithText("First").assertDoesNotExist()
         for (size in listOf(920.dp, 921.dp)) {
             width = size
@@ -167,7 +217,7 @@ class HistoryScreenTest {
         onNodeWithText("History").performClick()
         onNodeWithText("Your library is empty").assertDoesNotExist()
         onNodeWithText("First").assertIsDisplayed().assertWidthIsAtLeast(800.dp)
-        onNode(isHeading() and hasText("2026-12-31 UTC", substring = true)).assertIsDisplayed()
+        onNode(isHeading() and hasText("2026-12-31", substring = true)).assertIsDisplayed()
     }
 
     @Test
@@ -191,7 +241,7 @@ class HistoryScreenTest {
         var width by mutableStateOf(360.dp)
         var height by mutableStateOf(640.dp)
         setContent {
-            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+            CompositionLocalProvider(zeroOffset, LocalDensity provides Density(LocalDensity.current.density, 2f)) {
                 Box(Modifier.size(width, height)) { RenkanApp(library = library) }
             }
         }
@@ -204,7 +254,7 @@ class HistoryScreenTest {
             onNodeWithText("Cancel").assertIsDisplayed().assertIsEnabled()
             onNodeWithText("Undo").assertIsDisplayed().assertIsNotEnabled()
         }
-        onNodeWithText("23:59 UTC", substring = true).assertExists()
+        onNodeWithText("23:59", substring = true).assertExists()
     }
 
     @Test
@@ -241,7 +291,7 @@ class HistoryScreenTest {
         assertTrue(entry.disconnected)
         assertFalse(entry.downloaded)
         runComposeUiTest {
-            setContent { Box(Modifier.size(360.dp, 640.dp)) { RenkanApp(library = library) } }
+            setContent { CompositionLocalProvider(zeroOffset) { Box(Modifier.size(360.dp, 640.dp)) { RenkanApp(library = library) } } }
             onNodeWithText("History").performClick()
             val row = hasText(entry.chapterTitle) and hasText("Not connected", substring = true)
             onNode(row).assertIsDisplayed()
@@ -255,13 +305,13 @@ class HistoryScreenTest {
         library.linkFile(row, null, listed.listingVersion, Agreement())
         withTimeout(10_000) { library.state.first { it.notice == "Linked 1 chapter." } }
         runComposeUiTest {
-            setContent { Box(Modifier.size(360.dp, 640.dp)) { RenkanApp(library = library) } }
+            setContent { CompositionLocalProvider(zeroOffset) { Box(Modifier.size(360.dp, 640.dp)) { RenkanApp(library = library) } } }
             onNodeWithText("History").performClick()
             onNode(hasText(row.title) and hasText("In the other app", substring = true)).performClick()
             waitUntil(timeoutMillis = 10_000) { library.reader.value?.view?.value is ReaderView.Showing }
             onNodeWithContentDescription("Back to library").performClick()
             onNodeWithText("History").assertIsSelected()
-            onNode(isHeading() and hasText("2023-11-14 UTC")).assertIsDisplayed()
+            onNode(isHeading() and hasText("2023-11-14")).assertIsDisplayed()
         }
     }
 

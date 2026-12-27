@@ -120,7 +120,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Instant
-import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import app.renkan.source.ConfiguredSource
@@ -1417,7 +1417,7 @@ class LibraryScreenTest {
     }
 
     @Test
-    fun futureDateIncludesTheStoredUtcDayOnBothSurfaces() {
+    fun futureDateShowsTheLocalDayOnBothSurfacesWithoutChangingTheInstant() {
         val future = Instant.parse("2999-02-03T04:05:06Z")
         val item = entry("outside", collector, "Translated", 5).copy(readAt = future, fromBackup = true, disconnected = true)
         val imported = collector.copy(
@@ -1426,8 +1426,12 @@ class LibraryScreenTest {
         )
         val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(imported), history = listOf(item)))
         runComposeUiTest {
-            setContent { Box(Modifier.size(1000.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
-            onAllNodesWithText("Future date · 2999-02-03 UTC", substring = true, useUnmergedTree = true).assertCountEquals(2)
+            setContent {
+                CompositionLocalProvider(LocalUtcOffset provides { (-8).hours }) {
+                    Box(Modifier.size(1000.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) }
+                }
+            }
+            onAllNodesWithText("Future date · 2999-02-02", substring = true, useUnmergedTree = true).assertCountEquals(2)
         }
         assertEquals(future, library.state.value.history.single().readAt)
     }
@@ -1649,21 +1653,25 @@ class LibraryScreenTest {
     fun aListedChapterOfAnImportedTitleWithoutPagesShowsTheOtherAppsClaimAndNoConnectionState() {
         val listed = LibraryChapter(
             ChapterId("listed-chapter"), "Ch. 50", pageCount = 0, failedPages = 0, ChapterAvailability.Unresolved, revision = null,
-            translation = "A", number = "50", claim = ImportedReadingFacts(true, lastPage = 5), importedDate = Clock.System.now() - 3.days, imported = true,
+            translation = "A", number = "50", claim = ImportedReadingFacts(true, lastPage = 5), importedDate = Instant.parse("2023-11-14T23:30:00Z"), imported = true,
             group = ChapterGroup.Listed,
         )
         val library = FakeLibrary(
             LibraryState(loaded = true, editions = listOf(standard.copy(chapters = listOf(listed), sourceName = "Komga", importedFrom = ImportedOrigin("0", null)))),
         )
         runComposeUiTest {
-            setContent { RenkanApp(library = library, darkTheme = false) }
+            setContent {
+                CompositionLocalProvider(LocalUtcOffset provides { 5.hours + 30.minutes }) {
+                    RenkanApp(library = library, darkTheme = false)
+                }
+            }
 
             // The chapter says nothing about a connection, and still says what the other app claimed.
             onAllNodes(hasText("Ch. 50") and hasText("Not connected", substring = true)).assertCountEquals(0)
             onNode(hasText("Ch. 50") and hasText("Chapter 50", substring = true)).assertIsDisplayed()
             onNodeWithText("Read in the other app", substring = true).assertIsDisplayed()
             onNodeWithText("Page 6 in the other app", substring = true).assertIsDisplayed()
-            onNodeWithText("Last read in the other app", substring = true).assertIsDisplayed()
+            onNodeWithText("Last read in the other app · 2023-11-15", substring = true).assertIsDisplayed()
             onNodeWithText("Pages not loaded", substring = true).assertIsDisplayed()
         }
     }
