@@ -263,6 +263,45 @@ class RepositoriesScreenTest {
     }
 
     @Test
+    fun theListHidesRefreshUntilTheServerQuestionIsAnswered() {
+        val question = RepositoryQuestion.ContactOrigin(OriginUse.PackageList, "https://lists.example")
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one.copy(question = question))))
+        ui(repositories) {
+            openRepositories()
+            onNode(hasText("Allow server") and hasClickAction()).performScrollTo().assertIsDisplayed()
+            onNode(hasText("Don't allow") and hasClickAction()).performScrollTo().assertIsDisplayed()
+            onNodeWithText("Refresh").assertDoesNotExist()
+            click("Don't allow")
+            assertEquals(listOf("answer r1 false"), repositories.calls)
+            repositories.state.update { it.copy(repositories = listOf(one)) }
+            click("Refresh")
+            assertEquals(listOf("answer r1 false", "refresh r1"), repositories.calls)
+        }
+    }
+
+    @Test
+    fun theCatalogHidesRefreshWhileAcceptingANewKeyAndRetrying() {
+        val question = RepositoryQuestion.AcceptSigningKey("key-1", "key-2")
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)
+        ui(repositories) {
+            openRepositories()
+            click("Show extensions")
+            repositories.state.update { it.copy(repositories = listOf(one.copy(question = question))) }
+            onNode(hasText("Accept new key") and hasClickAction()).performScrollTo().assertIsDisplayed()
+            onNode(hasText("Keep the last list") and hasClickAction()).performScrollTo().assertIsDisplayed()
+            onNodeWithText("Refresh").assertDoesNotExist()
+            click("Accept new key")
+            assertEquals(listOf("answer r1 true"), repositories.calls)
+            repositories.state.update { it.copy(repositories = listOf(one.copy(refreshing = true))) }
+            onNode(hasText("Cancel refresh") and hasClickAction()).performScrollTo().assertIsDisplayed()
+            onNodeWithText("Refresh").assertDoesNotExist()
+            repositories.state.update { it.copy(repositories = listOf(one)) }
+            click("Refresh")
+            assertEquals(listOf("answer r1 true", "refresh r1"), repositories.calls)
+        }
+    }
+
+    @Test
     fun questionsNameWhatWouldBeAllowed() {
         val origin = RepositoryQuestion.ContactOrigin(OriginUse.PackageList, "https://lists.example")
         val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one.copy(question = origin))))

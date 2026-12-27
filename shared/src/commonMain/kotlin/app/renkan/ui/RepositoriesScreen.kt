@@ -297,6 +297,7 @@ private fun RepositoryActions(repository: SourceRepository, repositories: Source
         when {
             !repository.enabled -> TextButton(onClick = { repositories.setEnabled(repository.id, true) }) { Text("Turn on") }
             repository.refreshing -> TextButton(onClick = { repositories.cancelRefresh(repository.id) }) { Text("Cancel refresh") }
+            repository.question != null -> Unit
             onOpen == null -> Button(onClick = { repositories.refresh(repository.id) }) { Text("Refresh") }
             else -> TextButton(onClick = { repositories.refresh(repository.id) }) { Text("Refresh") }
         }
