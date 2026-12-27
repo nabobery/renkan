@@ -8,11 +8,18 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.saveable.LocalSaveableStateRegistry
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.autofill.FillableData
+import androidx.compose.ui.autofill.createFromText
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.fillableData
+import androidx.compose.ui.semantics.inputText
 import androidx.compose.ui.semantics.liveRegion
 import androidx.compose.ui.semantics.semantics
+import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.ui.text.input.PasswordVisualTransformation
@@ -42,15 +49,16 @@ internal fun EncryptionChoice(available: Boolean, encrypted: Boolean, onChange: 
 /** The recovery secret of a new encrypted schedule, shown until the person says they saved it. */
 @Composable
 internal fun RecoverySecretShown(secret: RecoverySecretText, onSaved: () -> Unit) {
-    Heading("Save your recovery secret")
-    Line(
-        "You need this secret to recover these copies on another device or after reinstalling Renkan. Keep it " +
-            "somewhere safe, such as a password manager. Renkan can't show it again.",
-    )
-    SelectionContainer {
-        Text(secret.text, Modifier.repositoryContent().testTag(RECOVERY_SECRET_TAG), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyLarge)
+    BackupSection("Save your recovery secret") {
+        Line(
+            "You need this secret to recover these copies on another device or after reinstalling Renkan. Keep it " +
+                "somewhere safe, such as a password manager. Renkan can't show it again.",
+        )
+        SelectionContainer {
+            Text(secret.text, Modifier.repositoryContent().testTag(RECOVERY_SECRET_TAG), fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyLarge)
+        }
+        Button(onClick = onSaved, modifier = Modifier.repositoryContent()) { Text("I've saved it") }
     }
-    Button(onClick = onSaved, modifier = Modifier.repositoryContent()) { Text("I've saved it") }
 }
 
 /**
@@ -68,16 +76,21 @@ internal fun UnlockCopies(found: RecoveryState.Found, typed: String, onType: (St
             style = MaterialTheme.typography.bodyMedium,
         )
     }
-    OutlinedTextField(
-        value = typed,
-        onValueChange = { onType(it.take(MOST_TYPED)) },
-        modifier = Modifier.repositoryContent(),
-        label = { Text("Recovery secret") },
-        supportingText = { Text("Type or paste the secret you saved when you set up the schedule.") },
-        singleLine = true,
-        visualTransformation = PasswordVisualTransformation(),
-        keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password),
-    )
+    CompositionLocalProvider(LocalSaveableStateRegistry provides null) {
+        OutlinedTextField(
+            value = typed,
+            onValueChange = { onType(it.take(MOST_TYPED)) },
+            modifier = Modifier.repositoryContent().semantics {
+                inputText = AnnotatedString("")
+                FillableData.createFromText("")?.let { fillableData = it }
+            },
+            label = { Text("Recovery secret") },
+            supportingText = { Text("Type or paste the secret you saved when you set up the schedule.") },
+            singleLine = true,
+            visualTransformation = PasswordVisualTransformation(),
+            keyboardOptions = KeyboardOptions(autoCorrectEnabled = false, keyboardType = KeyboardType.Password),
+        )
+    }
     OutlinedButton(onClick = { onUnlock(typed) }, enabled = typed.isNotBlank(), modifier = Modifier.repositoryContent()) {
         Text("Open encrypted copies")
     }
