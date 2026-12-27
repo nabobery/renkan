@@ -1,10 +1,17 @@
 // Based on Mihon (https://github.com/mihonapp/mihon, commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e)
 // app/src/main/java/eu/kanade/presentation/browse/SourcesScreen.kt
+// app/src/main/java/eu/kanade/presentation/browse/BrowseSourceScreen.kt
+// app/src/main/java/eu/kanade/presentation/browse/GlobalSearchScreen.kt
 // app/src/main/java/eu/kanade/presentation/browse/components/BaseSourceItem.kt
-// Section headings from Komikku (https://github.com/komikku-app/komikku, commit 1cda457c90aa92fee885c73ecf4037641ca8e107)
+// app/src/main/java/eu/kanade/presentation/browse/components/BrowseSourceList.kt
+// app/src/main/java/eu/kanade/presentation/browse/components/GlobalSearchResultItems.kt
+// Also based on Komikku (https://github.com/komikku-app/komikku, commit 1cda457c90aa92fee885c73ecf4037641ca8e107)
 // app/src/main/java/eu/kanade/presentation/browse/SourcesScreen.kt
+// app/src/main/java/eu/kanade/presentation/browse/BrowseSourceScreen.kt
+// app/src/main/java/eu/kanade/presentation/browse/GlobalSearchScreen.kt
 // Licensed under the Apache License, Version 2.0.
-// Renkan groups the rows by availability and uses its own source, account and setup actions.
+// Renkan changed the screens to group sources by availability, use its own account and setup actions,
+// show covers only when browsing one source and offer paging and retries for each source separately.
 
 package app.renkan.ui
 
@@ -23,6 +30,7 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
@@ -56,6 +64,7 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
@@ -93,6 +102,7 @@ import app.renkan.source.TitleStatus
 import app.renkan.source.WebsiteAccess
 import app.renkan.source.explanation
 import app.renkan.source.linkIn
+import app.renkan.source.mayGoOn
 import app.renkan.source.sourceProblem
 
 /** The sources the person set up, and the ones installed extensions offer. */
@@ -363,6 +373,14 @@ internal fun SourceBrowseScreen(
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
 ) {
     val source = state.sources.firstOrNull { it.id == browsing.source }
+    if (source == null || !source.standing.mayGoOn || (browsing.connection != null && source.connection != browsing.connection)) {
+        SourceList(source?.name.orEmpty(), "Back to sources", onBack, state, sources) {
+            item(key = "unavailable") {
+                Explanation(SourceProblem.Unavailable.explanation(), Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            }
+        }
+        return
+    }
     val shown = browsing.query as? SourceQuery.Search
     var search by rememberSaveable { mutableStateOf(shown?.text.orEmpty()) }
     var filtering by rememberSaveable { mutableStateOf(false) }
@@ -377,23 +395,24 @@ internal fun SourceBrowseScreen(
         }
         return
     }
-    SourceList(source?.name.orEmpty(), "Back to sources", onBack, state, sources) {
+    SourceList(source.name, "Back to sources", onBack, state, sources) {
         item(key = "queries") {
             Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 OutlinedTextField(
                     value = search,
                     onValueChange = { search = it.take(MAX_SEARCH_TEXT) },
+                    modifier = Modifier.fillMaxWidth(),
                     label = { Text("Search this source") },
                     singleLine = true,
                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                     keyboardActions = KeyboardActions(onSearch = { submit() }),
                 )
                 FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Button(onClick = submit) { Text("Search") }
                     FilterChip(browsing.query == SourceQuery.Popular, onClick = { sources.list(SourceQuery.Popular) }, label = { Text("Popular") })
                     if (browsing.offers?.latest != false) {
                         FilterChip(browsing.query == SourceQuery.Latest, onClick = { sources.list(SourceQuery.Latest) }, label = { Text("Latest") })
                     }
-                    FilterChip(shown != null, onClick = find, label = { Text("Search") })
                     if (browsing.offers?.filters?.isNotEmpty() == true || browsing.filters.isNotEmpty()) {
                         TextButton(onClick = { filtering = true }) { Text(if (browsing.filters.isEmpty()) "Filters" else "Filters (${browsing.filters.size})") }
                     }
@@ -405,8 +424,11 @@ internal fun SourceBrowseScreen(
                 }
             }
         }
-        // A source may list a title more than once, so its key cannot name the row.
-        itemsIndexed(browsing.titles) { _, title -> TitleRow(browsing, title, sources) }
+        // A source may list a title twice. Appending a page keeps both positions stable.
+        itemsIndexed(
+            browsing.titles,
+            key = { index, title -> "title:${source.connection}:$index:${source.id.value}:${title.key}" },
+        ) { _, title -> TitleRow(browsing, title, sources) }
         item(key = "end") {
             ListEnd(browsing.loading, browsing.problem, source, sources) {
                 if (browsing.hasMore) {
@@ -464,12 +486,14 @@ private const val MAX_NAME = 200
 @Composable
 private fun TitleRow(browsing: Browsing, title: ListedTitle, sources: Sources) {
     Row(
-        Modifier.repositoryContent().clickable(onClickLabel = "Show chapters") { sources.open(title) }.heightIn(min = 48.dp).padding(vertical = 4.dp),
+        Modifier.repositoryContent().clip(MaterialTheme.shapes.medium).background(MaterialTheme.colorScheme.surfaceContainerLow)
+            .clickable(role = Role.Button, onClickLabel = "Show chapters") { sources.open(title) }
+            .padding(end = 12.dp),
         horizontalArrangement = Arrangement.spacedBy(12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        title.cover?.let { Cover(browsing.source, it, sources, Modifier.size(48.dp, 72.dp), browsing.connection) }
-        Text(title.title.ifBlank { title.key }, style = MaterialTheme.typography.bodyLarge)
+        Cover(browsing.source, title.cover, sources, Modifier.size(48.dp, 72.dp), browsing.connection)
+        Text(title.title.ifBlank { title.key }, Modifier.padding(vertical = 8.dp), style = MaterialTheme.typography.titleMedium)
     }
 }
 
@@ -477,11 +501,12 @@ private fun TitleRow(browsing: Browsing, title: ListedTitle, sources: Sources) {
  * The cover at [address], or an empty place while it is asked for and when it cannot be shown.
  */
 @Composable
-private fun Cover(source: SourceInstanceId, address: String, sources: Sources, modifier: Modifier, from: Long? = null) {
-    val cover by key(sources, source, address, from) {
-        produceState<ImageBitmap?>(null) { value = sources.cover(source, address, from) }
-    }
-    Box(modifier.background(MaterialTheme.colorScheme.surfaceContainerHigh, MaterialTheme.shapes.small)) {
+private fun Cover(source: SourceInstanceId, address: String?, sources: Sources, modifier: Modifier, from: Long?) {
+    Box(modifier.clip(MaterialTheme.shapes.small).background(MaterialTheme.colorScheme.surfaceContainerHigh)) {
+        if (address == null) return@Box
+        val cover by key(sources, source, address, from) {
+            produceState<ImageBitmap?>(null) { value = sources.cover(source, address, from) }
+        }
         cover?.let { Image(it, contentDescription = null, Modifier.fillMaxSize(), contentScale = ContentScale.Fit) }
     }
 }
@@ -626,7 +651,7 @@ internal fun SourceSearchScreen(
     onPrefilledTaken: () -> Unit,
 ) {
     var text by rememberSaveable { mutableStateOf(found.query) }
-    val search = searching { if (state.loaded) sources.search(text) }
+    val search = searching { if (state.loaded && text.isNotBlank()) sources.search(text) }
     LaunchedEffect(prefilled) {
         if (prefilled != null) {
             text = prefilled
@@ -647,22 +672,38 @@ internal fun SourceSearchScreen(
             )
         }
         item(key = "search") { Button(onClick = search, modifier = Modifier.repositoryContent(), enabled = state.loaded && text.isNotBlank()) { Text("Search") } }
-        if (!state.loaded) item(key = "checking") { Explanation(CHECKING_EXTENSIONS) }
+        if (!state.loaded) {
+            item(key = "checking") { Explanation(CHECKING_EXTENSIONS) }
+            return@SourceList
+        }
         if (found.query.isNotEmpty() && found.sources.isEmpty()) {
             item(key = "none") {
                 Explanation(
                     if (linkIn(found.query) == null) "No source can be searched now. Check them under Sources."
                     else "Renkan opens links to a series on a server you set up, and this isn't one.",
+                    Modifier.semantics { liveRegion = LiveRegionMode.Polite },
                 )
             }
         }
         for (results in found.sources) {
-            val name = state.sources.firstOrNull { it.id == results.source.id }?.name.orEmpty()
-            item(key = "source:${results.source.id.value}") { Text(name, Modifier.repositoryContent().semantics { heading() }, style = MaterialTheme.typography.titleLarge) }
-            items(results.entries, key = { "title:${results.source.id.value}:${it.key}" }) { title ->
-                Choice(title.title.ifBlank { title.key }, "Show chapters") { sources.openFound(results.source, title) }
+            val source = state.sources.firstOrNull {
+                it.id == results.source.id && it.connection == results.source.connection && it.standing.mayGoOn
+            } ?: continue
+            val group = "${source.connection}:${source.id.value}"
+            item(key = "source:$group") { SourceHeading(source.name) }
+            itemsIndexed(results.entries, key = { index, title -> "title:$group:$index:${title.key}" }) { _, title ->
+                Text(
+                    title.title.ifBlank { title.key },
+                    Modifier.repositoryContent().clip(MaterialTheme.shapes.medium)
+                        .background(MaterialTheme.colorScheme.surfaceContainerLow)
+                        .clickable(role = Role.Button, onClickLabel = "Show chapters") { sources.openFound(results.source, title) }
+                        .heightIn(min = 48.dp).padding(12.dp),
+                    style = MaterialTheme.typography.titleMedium,
+                )
             }
-            item(key = "end:${results.source.id.value}") { FoundEnd(results, name, sources) }
+            if (results.status != PageStatus.Complete || results.entries.isEmpty()) {
+                item(key = "end:$group") { FoundEnd(results, source.name, sources) }
+            }
         }
     }
 }
@@ -684,11 +725,12 @@ private fun FoundEnd(results: SourceResults<SearchedSource, ListedTitle>, name: 
         when (val status = results.status) {
             is PageStatus.Loading -> Asking()
             PageStatus.More -> TextButton(onClick = { sources.searchMore(results.source) }) { Text("Show more from $name") }
-            PageStatus.Complete -> if (results.entries.isEmpty()) Explanation("Nothing found.")
-            PageStatus.Unsupported -> Explanation("This source can't be searched.")
-            PageStatus.Stopped -> TextButton(onClick = { sources.retrySearch(results.source) }) { Text("Ask $name again") }
-            is PageStatus.Failed -> {
-                Text(status.cause.sourceProblem().explanation(), color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            PageStatus.Complete -> Explanation("Nothing found.")
+            PageStatus.Unsupported -> Explanation("This source can't be searched.", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+            PageStatus.Stopped, is PageStatus.Failed -> {
+                if (status is PageStatus.Failed) {
+                    Text(status.cause.sourceProblem().explanation(), color = MaterialTheme.colorScheme.error, modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                }
                 TextButton(onClick = { sources.retrySearch(results.source) }) { Text("Ask $name again") }
             }
         }
@@ -731,7 +773,7 @@ private fun ListEnd(loading: Boolean, problem: SourceProblem?, source: Configure
             else -> otherwise()
         }
         source?.website?.let(::refusedSites)?.let { refused ->
-            Text(refused, style = MaterialTheme.typography.bodyMedium)
+            Text(refused, Modifier.semantics { liveRegion = LiveRegionMode.Polite }, style = MaterialTheme.typography.bodyMedium)
             SitesButton(source, sources)
         }
     }

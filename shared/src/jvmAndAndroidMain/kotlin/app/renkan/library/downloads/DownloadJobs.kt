@@ -3,6 +3,7 @@ package app.renkan.library.downloads
 import app.renkan.library.offline.DownloadQueue
 import app.renkan.library.offline.DownloadQueueStop
 import app.renkan.library.storage.LibraryDatabase
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.collectLatest
@@ -52,7 +53,9 @@ internal fun retryDownloads(
     hold: DownloadHold?,
     retryDue: Boolean,
     stopped: DownloadQueueStop? = null,
-): Boolean = counts.queued > 0 && hold != DownloadHold.Paused && (hold != null || retryDue || stopped == DownloadQueueStop.StatusNotSaved)
+    unmeteredOnly: Boolean = true,
+): Boolean = counts.queued > 0 && hold != DownloadHold.Paused && (unmeteredOnly || hold != DownloadHold.Metered) &&
+    (hold != null || retryDue || stopped == DownloadQueueStop.StatusNotSaved)
 
 /** Attaches a job to the same queue the application runs while shown, including on a start without an activity. */
 class DownloadJobs(
@@ -60,8 +63,9 @@ class DownloadJobs(
     private val queue: suspend () -> DownloadQueue,
     private val database: suspend () -> LibraryDatabase,
     internal val release: suspend () -> Unit,
+    private val onUnmeteredRequired: suspend () -> Unit = {},
 ) {
-    internal suspend fun run(id: Int, show: (JobNotice?) -> Unit): Boolean {
+    internal suspend fun run(id: Int, unmeteredOnly: Boolean, show: (JobNotice?) -> Unit): Boolean {
         val downloads = queue()
         val db = database()
         suspend fun counts() = db.read { reader -> DownloadCounts.of(reader.downloads.requests().map { it.status }) }
@@ -83,7 +87,15 @@ class DownloadJobs(
             val left = counts()
             publish(left, idle.hold, false)
             if (execution.finishIfUnchanged(id, epoch)) {
-                return retryDownloads(left, idle.hold, idle.retryDue, idle.stopped)
+                if (left.queued > 0 && !unmeteredOnly && idle.hold == DownloadHold.Metered) {
+                    try {
+                        onUnmeteredRequired()
+                    } catch (failure: Exception) {
+                        if (failure is CancellationException) throw failure
+                        // Retrying the old job would wake it on mobile data even if Android refused the replacement.
+                    }
+                }
+                return retryDownloads(left, idle.hold, idle.retryDue, idle.stopped, unmeteredOnly)
             }
         }
     }

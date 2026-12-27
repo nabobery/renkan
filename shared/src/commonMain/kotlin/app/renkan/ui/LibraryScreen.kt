@@ -155,6 +155,9 @@ private sealed interface LibraryDialog {
  * Imported titles require choosing a hidden category to see them there. Show hidden categories adds the chips of hidden
  * categories and includes their editions among the chapters read most recently.
  *
+ * Supplying [onSettings] adds Settings to the library's overflow menu. Below the expanded width
+ * of 600 dp, it also moves Categories and Removed into that menu when those actions are available.
+ *
  * [onRepositories] shows the extension repositories and [onSources] the sources set up with their
  * extensions, on a platform that has them. [onCheckBackup] looks into a backup file, and [onScheduledBackups] shows the
  * daily backup and recovery from one. [backupNotice] says under the top bar when the last backup is getting old or
@@ -176,6 +179,7 @@ fun LibraryScreen(
     onLinkToSource: ((EditionId, CategoryId?) -> Unit)? = null,
     onScheduledBackups: (() -> Unit)? = null,
     backupNotice: BackupNotice? = null,
+    onSettings: (() -> Unit)? = null,
     downloads: Downloads? = null,
     onDownloads: () -> Unit = {},
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
@@ -208,27 +212,53 @@ fun LibraryScreen(
         modifier = modifier,
         topBar = {
             Column {
-                TopAppBar(
-                    title = { Text("Library") },
-                    navigationIcon = {
-                        if (downloads != null) IconButton(onClick = onDownloads) {
-                            Icon(DownloadArrow, contentDescription = "Download queue")
-                        }
-                    },
-                    actions = {
+                BoxWithConstraints {
+                    val compact = onSettings != null && maxWidth < ExpandedWidth
+                    val actions = buildList<Pair<String, LibraryDialog>> {
                         if (library != null && state.loaded && state.writable && !failedListing) {
                             if (state.editions.isNotEmpty() || state.categories.isNotEmpty()) {
-                                TextButton(onClick = { dialog = LibraryDialog.ManageCategories }) { Text("Categories") }
+                                add("Categories" to LibraryDialog.ManageCategories)
                             }
-                            if (state.removed.isNotEmpty()) {
-                                TextButton(onClick = { dialog = LibraryDialog.Removed }) { Text("Removed (${state.removed.size})") }
-                            }
+                            if (state.removed.isNotEmpty()) add("Removed (${state.removed.size})" to LibraryDialog.Removed)
                         }
-                        if (onScheduledBackups != null) TextButton(onClick = onScheduledBackups) { Text("Backups") }
-                        if (onSources != null) TextButton(onClick = onSources) { Text("Sources") }
-                        if (onRepositories != null) IconButton(onClick = onRepositories) { Icon(RepositoriesIcon, contentDescription = "Extension repositories") }
-                    },
-                )
+                    }
+                    TopAppBar(
+                        title = { Text("Library") },
+                        navigationIcon = {
+                            if (downloads != null) IconButton(onClick = onDownloads) {
+                                Icon(DownloadArrow, contentDescription = "Download queue")
+                            }
+                        },
+                        actions = {
+                            if (!compact) for ((label, target) in actions) {
+                                TextButton(onClick = { dialog = target }) { Text(label) }
+                            }
+                            if (onScheduledBackups != null) TextButton(onClick = onScheduledBackups) { Text("Backups") }
+                            if (onSources != null) TextButton(onClick = onSources) { Text("Sources") }
+                            if (onRepositories != null) IconButton(onClick = onRepositories) { Icon(RepositoriesIcon, contentDescription = "Extension repositories") }
+                            if (onSettings != null) {
+                                Menu("Library menu", Unit) { _, close ->
+                                    if (compact) for ((label, target) in actions) {
+                                        DropdownMenuItem(
+                                            text = { Text(label) },
+                                            onClick = {
+                                                close()
+                                                dialog = target
+                                            },
+                                        )
+                                    }
+                                    DropdownMenuItem(
+                                        text = { Text("Settings") },
+                                        onClick = {
+                                            close()
+                                            onSettings()
+                                        },
+                                    )
+                                }
+                            }
+                        },
+                    )
+                }
                 if (chapters?.selecting != null) SelectionBar(chapters)
                 downloads?.message?.collectAsState()?.value?.let { DownloadMessage(it, downloads::dismissMessage) }
                 if (backupNotice != null && onScheduledBackups != null) BackupNoticeBar(backupNotice, onScheduledBackups)
@@ -1305,7 +1335,10 @@ private fun EditionCategoriesDialog(edition: LibraryEdition, categories: List<Li
         text = {
             Column(Modifier.verticalScroll(rememberScrollState())) {
                 if (categories.isEmpty()) {
-                    Text("No categories yet. Create one with Categories at the top of the library.", style = MaterialTheme.typography.bodyMedium)
+                    Text(
+                        "No categories yet. To create one, open Categories from the Library menu or the top of the library.",
+                        style = MaterialTheme.typography.bodyMedium,
+                    )
                 }
                 categories.forEach { category ->
                     val member = category.id in edition.categories

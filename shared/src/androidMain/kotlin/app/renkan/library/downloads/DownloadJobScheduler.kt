@@ -53,13 +53,21 @@ class DownloadJobScheduler internal constructor(
 
     private fun start(execution: DownloadExecution, first: Transfer, unmeteredOnly: Boolean) =
         scheduleTransfer(first, { execution.cancelPending(it, cancel) }) { kind ->
-            if (kind == Transfer.UserInitiated) {
-                execution.requestIfHeld(PERSON_ID, unmeteredOnly) || submit(kind, PERSON_ID, unmeteredOnly)
-            } else {
-                execution.requestIfHeld(JOB_ID, unmeteredOnly) ||
-                    execution.requestIfHeld(CONTINUATION_ID, unmeteredOnly) ||
-                    execution.requestIfHeld(PERSON_ID, unmeteredOnly) { sdk >= 34 && pendingPersonRule() == unmeteredOnly } ||
-                    submit(kind, JOB_ID, unmeteredOnly)
+            var pendingOnly = false
+            when {
+                kind == Transfer.UserInitiated ->
+                    execution.requestIfHeld(PERSON_ID, unmeteredOnly) || submit(kind, PERSON_ID, unmeteredOnly)
+                execution.requestIfHeld(JOB_ID, unmeteredOnly) -> true
+                execution.requestIfHeld(CONTINUATION_ID, unmeteredOnly) ||
+                    execution.requestIfHeld(PERSON_ID, unmeteredOnly) {
+                        pendingOnly = sdk >= 34 && pendingPersonRule() == unmeteredOnly
+                        pendingOnly
+                    } -> {
+                    // Android can still list a finishing person job after it released its hold.
+                    if (!pendingOnly) execution.cancelPending(JOB_ID, cancel)
+                    true
+                }
+                else -> submit(kind, JOB_ID, unmeteredOnly)
             }
         }
 

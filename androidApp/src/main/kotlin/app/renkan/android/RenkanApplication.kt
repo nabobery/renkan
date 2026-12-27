@@ -9,6 +9,7 @@ import app.renkan.backup.BackupController
 import app.renkan.backup.BackupWindows
 import app.renkan.catalog.RepositoryController
 import app.renkan.library.LibraryController
+import app.renkan.library.SettingsController
 import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.downloads.AndroidNetworkPolicy
 import app.renkan.library.downloads.DownloadExecution
@@ -27,6 +28,7 @@ import app.renkan.library.refresh.RefreshJob
 import app.renkan.library.refresh.RefreshJobScheduler
 import app.renkan.library.refresh.RefreshJobs
 import app.renkan.library.refresh.asRunner
+import app.renkan.library.refresh.refreshScheduleListener
 import app.renkan.reader.AndroidPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
@@ -56,6 +58,8 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
     lateinit var picker: AndroidChapterPicker
         private set
     lateinit var library: LibraryController
+        private set
+    lateinit var settings: SettingsController
         private set
     lateinit var downloads: DownloadRuntime
         private set
@@ -96,7 +100,7 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
         val sessions = isolatedSessions(this, scope, allowLoopbackHttp = BuildConfig.LOOPBACK_REPOSITORIES)
         val secrets = KeystoreSecrets(File(data, "source-keys"))
         val gateway = SourceGateway(
-            { library.openDatabase() }, sessions, { extensions }, secrets, onDownloadsQueued = ::ruleDownloadsQueued,
+            { library.openDatabase() }, sessions, { extensions }, secrets, onDownloadsQueued = { downloads.ruleDownloadsQueued(it) },
         )
         val reading = PageReading(
             ReaderResources(ReaderLimits.Android, ArchiveStaging(File(data, "pages").toPath(), MAX_STAGED_BYTES)),
@@ -108,6 +112,7 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
         downloads = DownloadRuntime(
             { library.openDatabase() }, store, gateway, downloadsMayRun, network, scope,
             remote = gateway,
+            onBackgroundRequested = { unmeteredOnly -> check(downloadScheduler.backgroundStarted(execution, unmeteredOnly)) },
             onPersonRequested = { unmeteredOnly -> downloadScheduler.personStarted(execution, unmeteredOnly) },
         )
         library = LibraryController(
@@ -150,18 +155,19 @@ class RenkanApplication : Application(), HasSignInPages, HasDownloadJobs, HasRef
             queue = { checkNotNull(downloads.open()).queue },
             database = library::openDatabase,
             release = { execution.releaseAfterStop(downloads.queue) { sessions.endIdle() } },
+            onUnmeteredRequired = downloads::scheduleBackground,
         )
         val battery = AndroidBattery(this)
-        refresh = LibraryRefresh(library::openDatabase, gateway, network.kind, battery.low, scope, onDownloadsQueued = ::ruleDownloadsQueued)
+        refresh = LibraryRefresh(library::openDatabase, gateway, network.kind, battery.low, scope, onDownloadsQueued = downloads.ruleDownloadsQueued)
         val job = RefreshJob(library::openDatabase, refresh.asRunner(), AndroidRefreshNotices(this, R.drawable.ic_launcher_monochrome), network.kind, battery.low)
         // A job may have started the source process with no one else using it. Once it stops, nothing keeps that running.
         refreshJobs = RefreshJobs(library::openDatabase, job, RefreshJobScheduler(this), prepare = battery::recheck) { sessions.endIdle() }
+        settings = SettingsController(
+            library::openDatabase, scope,
+            onRefreshScheduleChanged = refreshScheduleListener(refreshJobs::sync),
+            onDownloadSettingsChanged = downloads::settingsChanged,
+        )
         scope.launch { refreshJobs.sync() }
-    }
-
-    private fun ruleDownloadsQueued(unmeteredOnly: Boolean) {
-        downloads.queue?.wake()
-        downloadScheduler.backgroundStarted(execution, unmeteredOnly)
     }
 
     private companion object {
