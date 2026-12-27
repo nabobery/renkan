@@ -1,0 +1,219 @@
+#include "job.h"
+#include <fstream>
+
+struct Channel {
+    Handle parent, child;
+    HANDLE job;
+
+    bool withinBudget() const {
+        JOBOBJECT_BASIC_AND_IO_ACCOUNTING_INFORMATION info{};
+        if (!QueryInformationJobObject(job, JobObjectBasicAndIoAccountingInformation, &info, sizeof(info), nullptr))
+            return false;
+        if (info.IoInfo.WriteTransferCount <= 1024 * 1024) return true;
+        std::cout << "write limit exceeded at " << info.IoInfo.WriteTransferCount << " bytes\n";
+        return false;
+    }
+
+    bool wait(HANDLE event, ULONGLONG deadline) const {
+        for (;;) {
+            auto now = GetTickCount64();
+            if (now >= deadline || !withinBudget()) return false;
+            auto result = WaitForSingleObject(event, DWORD(std::min<ULONGLONG>(25, deadline - now)));
+            if (result != WAIT_TIMEOUT) return result == WAIT_OBJECT_0;
+        }
+    }
+
+    Channel(HANDLE owner, bool send) : job(owner) {
+        auto name = L"\\\\.\\pipe\\" + uniqueName();
+        parent = own(CreateNamedPipeW(name.c_str(), FILE_FLAG_FIRST_PIPE_INSTANCE | FILE_FLAG_OVERLAPPED |
+                          (send ? PIPE_ACCESS_OUTBOUND : PIPE_ACCESS_INBOUND), PIPE_REJECT_REMOTE_CLIENTS,
+                          1, 8192, 8192, 0, nullptr), "private pipe");
+        SECURITY_ATTRIBUTES security{sizeof(security), nullptr, TRUE};
+        child = own(CreateFileW(name.c_str(), send ? GENERIC_READ : GENERIC_WRITE, 0, &security,
+                                OPEN_EXISTING, SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION, nullptr), "pipe client");
+        ULONG pid;
+        check(GetNamedPipeClientProcessId(parent.get(), &pid), "pipe peer");
+        require(pid == GetCurrentProcessId(), "unexpected pipe peer");
+    }
+
+    bool transfer(bool send, void* data, DWORD size, ULONGLONG deadline) {
+        auto event = own(CreateEventW(nullptr, TRUE, FALSE, nullptr), "I/O event");
+        BYTE* bytes = static_cast<BYTE*>(data);
+        while (size) {
+            if (GetTickCount64() >= deadline) return false;
+            OVERLAPPED op{};
+            op.hEvent = event.get();
+            DWORD done;
+            BOOL ok = send ? WriteFile(parent.get(), bytes, size, &done, &op)
+                           : ReadFile(parent.get(), bytes, size, &done, &op);
+            if (!ok) {
+                check(GetLastError() == ERROR_IO_PENDING, "pipe transfer");
+                if (!wait(event.get(), deadline)) {
+                    CancelIoEx(parent.get(), &op);
+                    if (WaitForSingleObject(event.get(), 1000) != WAIT_OBJECT_0) ExitProcess(3);
+                    require(withinBudget(), "write limit or accounting unavailable");
+                    return false;
+                }
+                check(GetOverlappedResult(parent.get(), &op, &done, FALSE), "pipe completion");
+            }
+            require(withinBudget(), "write limit or accounting unavailable");
+            require(done && done <= size, "short transfer");
+            size -= done;
+            bytes += done;
+        }
+        return true;
+    }
+};
+
+struct Attributes {
+    std::vector<BYTE> memory;
+    LPPROC_THREAD_ATTRIBUTE_LIST list;
+
+    explicit Attributes(DWORD count) {
+        SIZE_T bytes = 0;
+        InitializeProcThreadAttributeList(nullptr, count, 0, &bytes);
+        require(bytes && bytes < 65536, "attribute length");
+        memory.resize(bytes);
+        list = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(memory.data());
+        check(InitializeProcThreadAttributeList(list, count, 0, &bytes), "attributes");
+    }
+    ~Attributes() { DeleteProcThreadAttributeList(list); }
+
+    template<class T>
+    void add(DWORD_PTR key, T& value) {
+        check(UpdateProcThreadAttribute(list, 0, key, &value, sizeof(value), nullptr, nullptr), "set attribute");
+    }
+};
+
+void barrier(DWORD pid) {
+    std::cout << "barrier " << pid << std::endl;
+    auto event = own(CreateEventW(nullptr, FALSE, FALSE, nullptr), "test barrier");
+    WaitForSingleObject(event.get(), 15000);
+    throw std::runtime_error("parent survived barrier");
+}
+
+void exchange(Channel& control, Channel& data, const string& mode, string& request, DWORD pid, HANDLE process) {
+    auto deadline = GetTickCount64() + 30000;
+    require(control.transfer(true, request.data(), DWORD(request.size()), deadline), "control timeout");
+    DWORD header;
+    require(data.transfer(false, &header, sizeof(header), deadline), "header timeout");
+    DWORD length = _byteswap_ulong(header);
+    if (length > 8192) {
+        std::cout << "refused length " << length << "\n";
+        require(mode == "oversize" && length == INT_MAX, "oversized frame");
+        return;
+    }
+    require(length && mode != "oversize", "unexpected header");
+    string result(length, '\0');
+    require(data.transfer(false, result.data(), length, deadline), "body timeout");
+    std::cout << result;
+    if (mode == "stall") barrier(pid);
+    if (mode == "timeout") {
+        require(!data.transfer(false, &header, sizeof(header), GetTickCount64() + 200), "unexpected data");
+        std::cout << "cancelled read\n";
+    } else if (mode != "kill" && mode != "scratch") {
+        require(WaitForSingleObject(process, 5000) == WAIT_OBJECT_0, "exit timeout");
+        DWORD status;
+        check(GetExitCodeProcess(process, &status), "read exit");
+        require(!status, "probe failed", status);
+    }
+}
+
+void launch(const fs::path& directory, PSID sid, const string& mode, string request) {
+    auto job = makeJob(mode);
+    Channel control(job.get(), true), data(job.get(), false);
+    SECURITY_CAPABILITIES security{sid, nullptr, 0, 0};
+    HANDLE pipes[] = {control.child.get(), data.child.get()};
+    HANDLE owner = job.get();
+    DWORD policy = PROCESS_CREATION_CHILD_PROCESS_RESTRICTED;
+    DWORD optOut = PROCESS_CREATION_ALL_APPLICATION_PACKAGES_OPT_OUT;
+    inject(mode, "attributes");
+    Attributes attrs(5);
+    attrs.add(PROC_THREAD_ATTRIBUTE_SECURITY_CAPABILITIES, security);
+    attrs.add(PROC_THREAD_ATTRIBUTE_HANDLE_LIST, pipes);
+    attrs.add(PROC_THREAD_ATTRIBUTE_CHILD_PROCESS_POLICY, policy);
+    attrs.add(PROC_THREAD_ATTRIBUTE_JOB_LIST, owner);
+    if (mode == "lpac") attrs.add(PROC_THREAD_ATTRIBUTE_ALL_APPLICATION_PACKAGES_POLICY, optOut);
+    STARTUPINFOEXW info{};
+    info.StartupInfo.cb = sizeof(info);
+    info.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+    info.StartupInfo.hStdInput = pipes[0];
+    info.StartupInfo.hStdOutput = info.StartupInfo.hStdError = pipes[1];
+    info.lpAttributeList = attrs.list;
+    auto cwd = directory / L"読";
+    auto exe = directory / L"image\\bin\\bootstrap.exe";
+    wchar_t system[MAX_PATH];
+    auto length = GetWindowsDirectoryW(system, MAX_PATH);
+    require(length && length < MAX_PATH, "Windows directory");
+    wstring env = L"APPDATA=" + cwd.wstring() + L'\0' + L"LOCALAPPDATA=" + cwd.wstring() + L'\0'
+                  + L"SystemRoot=" + system + L'\0' + L"TEMP=" + cwd.wstring() + L'\0'
+                  + L"TMP=" + cwd.wstring() + L'\0' + L"USERPROFILE=" + cwd.wstring() + L'\0';
+    wchar_t command[] = L"bootstrap.exe";
+    Handle held;
+    if (mode == "blocked") {
+        held = own(CreateFileW(exe.c_str(), GENERIC_READ, 0, nullptr, OPEN_EXISTING, 0, nullptr), "hold executable");
+    }
+    PROCESS_INFORMATION pi{};
+    check(CreateProcessW(exe.c_str(), command, nullptr, nullptr, TRUE, DETACHED_PROCESS | CREATE_SUSPENDED |
+              CREATE_UNICODE_ENVIRONMENT | EXTENDED_STARTUPINFO_PRESENT, env.data(), cwd.c_str(),
+              &info.StartupInfo, &pi), "create suspended");
+    Handle process(pi.hProcess), thread(pi.hThread);
+    try {
+        require(mode != "blocked", "executable lock ignored");
+        inject(mode, "assignment");
+        verify(pi.hProcess, owner, sid, pipes[0], pipes[1]);
+        data.child.reset();
+        control.child.reset();
+        if (mode == "suspended") barrier(pi.dwProcessId);
+        require(ResumeThread(pi.hThread) == 1, "resume");
+        std::cout << "resumed\n";
+        exchange(control, data, mode, request, pi.dwProcessId, pi.hProcess);
+    } catch (...) {
+        reap(owner, pi.hProcess);
+        throw;
+    }
+    reap(owner, pi.hProcess);
+}
+
+int wmain(int argc, wchar_t** argv) try {
+    SetErrorMode(SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX);
+    require(argc >= 2, "mode");
+    auto mode = fs::path(argv[1]).string();
+    wchar_t path[MAX_PATH];
+    auto length = GetModuleFileNameW(nullptr, path, MAX_PATH);
+    require(length && length < MAX_PATH, "launcher path");
+    auto root = fs::path(path).parent_path();
+    auto lock = own(CreateFileW((root / "lock").c_str(), GENERIC_WRITE, 0, nullptr, OPEN_ALWAYS, 0, nullptr), "lock");
+    auto sessions = root / "sessions";
+    fs::create_directory(sessions);
+    recover(sessions);
+    bool fixture = mode == "check" || mode == "lpac";
+    require(argc == (fixture ? 3 : 2), "unexpected arguments");
+    if (mode == "recover") return 0;
+    require(fixture || mode == "normal" || mode == "kill" || mode == "timeout" || mode == "scratch" ||
+            mode == "oversize" || mode == "suspended" || mode == "stall" || mode == "fail-profile" ||
+            mode == "fail-acl" || mode == "fail-job" || mode == "fail-attributes" || mode == "fail-assignment" || mode == "blocked",
+            "unknown probe");
+    string request = (mode == "kill" || mode == "timeout" ? "stall" : mode) + "\n";
+    if (fixture) {
+        std::ifstream stream(fs::path(argv[2]), std::ios::binary);
+        char bytes[8193];
+        stream.read(bytes, sizeof(bytes));
+        require(stream.eof() && stream.gcount() && stream.gcount() < sizeof(bytes), "fixture length");
+        request.assign(bytes, size_t(stream.gcount()));
+    }
+    auto session = sessions / uniqueName();
+    privateDirectory(session);
+    try {
+        auto sid = prepare(root, session, mode);
+        launch(session, sid.get(), mode, request);
+    } catch (...) {
+        cleanup(session);
+        throw;
+    }
+    cleanup(session);
+    return 0;
+} catch (const std::exception& error) {
+    std::cerr << "refused: " << error.what() << "\n";
+    return 1;
+}

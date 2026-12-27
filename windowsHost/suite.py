@@ -1,0 +1,287 @@
+import ctypes as c
+from ctypes import wintypes as w
+from contextlib import ExitStack, contextmanager
+import msvcrt
+import os
+from pathlib import Path
+import select
+import shutil
+import socket
+import struct
+import subprocess as sp
+import tempfile
+import time
+import sys
+import uuid
+import winreg
+
+ROOT = Path(__file__).resolve().parents[1] / "build" / "windowsHost"
+EXE = ROOT / "launcher.exe"
+K = c.WinDLL("kernel32", use_last_error=True)
+K.CreateEventW.restype = K.CreateNamedPipeW.restype = K.OpenProcess.restype = w.HANDLE
+K.CloseHandle.argtypes = [w.HANDLE]
+K.WaitForSingleObject.argtypes = [w.HANDLE, w.DWORD]
+MAPPINGS = r"Software\Classes\Local Settings\Software\Microsoft\Windows\CurrentVersion\AppContainer\Mappings"
+SOCKET_DENIED = ("SocketException:Permission denied", "SocketException:Permission denied: getsockopt")
+DENIALS = {
+    **dict.fromkeys("db page archive sibling backup secret temp diagnostic packages imageWrite".split(), ("denied",)),
+    "inherited": ("win6",), "event": ("win5",), "pipe": ("win5",),
+    "clipboard": ("win5",), "preferences": ("win5",), "dns": ("unresolved",),
+    "loopback": SOCKET_DENIED, "network": SOCKET_DENIED,
+    "child": ("error=5,", "error=367,"),
+}
+EXPECTED = {
+    "runtime": "open", "unicode": "true", "user.home": "true", "java.io.tmpdir": "true",
+    "fresh": "true", "environment": "clean", "ErrorFile": "./hs_err_pid%p.log",
+    "HeapDumpOnOutOfMemoryError": "false", "CreateCoredumpOnCrash": "false",
+    "UsePerfData": "false", "DisableAttachMechanism": "true",
+}
+results = []
+
+
+def row(name, passed, detail=""):
+    results.append((name, "PASS" if passed else "FAIL", detail))
+
+
+def handle(stack, value):
+    if value in (None, c.c_void_p(-1).value):
+        raise c.WinError(c.get_last_error())
+    stack.callback(K.CloseHandle, value)
+    return value
+
+
+@contextmanager
+def fixtures():
+    with ExitStack() as stack:
+        label = "renkan.test." + uuid.uuid4().hex
+        root = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=ROOT)))
+        files = [root / p for p in ("library.db", "stage/page", "sibling/private", "backup")]
+        picked = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=ROOT.parent))) / "picked.cbz"
+        files.insert(2, picked)
+        for directory, name in ((Path.home(), "secret"), (Path(tempfile.gettempdir()), "temp"),
+                                (Path.home(), "hs_err_pid1.log")):
+            private = Path(stack.enter_context(tempfile.TemporaryDirectory(dir=directory)))
+            files.append(private / name)
+        for path in files:
+            path.parent.mkdir(exist_ok=True)
+            path.write_bytes(b"*")
+            assert path.read_bytes() == b"*"
+        event = "Local\\" + label
+        pipe = "\\\\.\\pipe\\" + label
+        handle(stack, K.CreateEventW(None, True, False, event))
+        pipe_handle = handle(stack, K.CreateNamedPipeW(pipe, 2, 8, 1, 512, 512, 0, None))
+        inherited = handle(stack, K.CreateEventW(None, True, False, None))
+        os.set_handle_inheritable(inherited, True)
+        server = stack.enter_context(socket.socket())
+        server.bind(("127.0.0.1", 0))
+        server.listen(1)
+        server.settimeout(2)
+        lines = ["check", label, *files, inherited, pipe, event, server.getsockname()[1], "1.1.1.1"]
+        startup = sp.STARTUPINFO(lpAttributeList={"handle_list": [inherited]})
+        yield ("\n".join(map(str, lines)) + "\n").encode(), startup, server, inherited, root, pipe_handle
+
+
+def parse(data):
+    return dict(line.split("=", 1) for line in data.decode().splitlines() if "=" in line)
+
+
+def control(fixture):
+    data, startup, server, inherited, _, pipe = fixture
+    with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
+        shared = Path(tmp) / "shared"
+        shared.mkdir()
+        (shared / "canary").write_bytes(b"*")
+        image = Path(tmp) / "image"
+        shutil.copytree(ROOT / "image", image)
+        cwd = Path(tmp) / "読"
+        cwd.mkdir()
+        cmd = [image / "bin/java.exe", "-Xmx64m", "-XX:+UseSerialGC", "-Djava.awt.headless=true",
+               "-Duser.home=.", "-Djava.io.tmpdir=.", "-cp", r"..\image\probe.jar", "Probe"]
+        proc = sp.run(cmd, input=data, capture_output=True, startupinfo=startup, cwd=cwd, timeout=30)
+        if proc.returncode or len(proc.stdout) < 4 or struct.unpack(">I", proc.stdout[:4])[0] != len(proc.stdout) - 4:
+            raise RuntimeError((proc.returncode, proc.stderr[:800], proc.stdout[:200]))
+        report = parse(proc.stdout[4:])
+        if report["loopback"] == "open":
+            server.accept()[0].close()
+        if K.WaitForSingleObject(inherited, 0) != 0:
+            report["inherited"] = "unsignaled"
+        if not K.ResetEvent(w.HANDLE(inherited)) or not K.DisconnectNamedPipe(w.HANDLE(pipe)):
+            raise c.WinError(c.get_last_error())
+        return report
+
+
+def compare(before, after):
+    for key, errors in DENIALS.items():
+        value = after.get(key, "missing")
+        denied = value in errors or (key == "child" and any(code in value for code in errors))
+        row(key, before.get(key) == "open" and denied, f"{before.get(key)} -> {value}")
+    for key, value in EXPECTED.items():
+        row(key, after.get(key) == value, f"{before.get(key)} -> {after.get(key)}")
+
+
+def table():
+    print("CHECK                         RESULT  CONTROL -> OBSERVED")
+    for name, status, detail in results:
+        print(f"{name:29} {status:7} {detail}")
+    return int(not results or any(r[1] != "PASS" for r in results))
+
+
+def profiles():
+    result = set()
+    with winreg.OpenKey(winreg.HKEY_CURRENT_USER, MAPPINGS) as mappings:
+        for i in range(winreg.QueryInfoKey(mappings)[0]):
+            with winreg.OpenKey(mappings, winreg.EnumKey(mappings, i)) as item:
+                try:
+                    name = winreg.QueryValueEx(item, "Moniker")[0]
+                except FileNotFoundError:
+                    continue
+                if name.startswith("renkan.test."):
+                    result.add(name)
+    return result
+
+
+def launch(mode, *args, **kwargs):
+    proc = sp.run([EXE, mode, *args], capture_output=True, timeout=45, **kwargs)
+    text = (proc.stdout + proc.stderr).decode(errors="replace")
+    text = text.replace("\r\n", "\n")
+    return proc.returncode, text
+
+
+def clean():
+    packages = Path(os.environ["LOCALAPPDATA"]) / "Packages"
+    return not profiles() and not any(packages.glob("renkan.test.*")) and not any((ROOT / "sessions").iterdir())
+
+
+def parent_death(mode):
+    with ExitStack() as stack, sp.Popen([EXE, mode], stdout=sp.PIPE, stderr=sp.STDOUT, bufsize=0) as parent:
+        try:
+            deadline = time.monotonic() + 35
+            buffer = b""
+            while time.monotonic() < deadline:
+                ready = w.DWORD()
+                if not K.PeekNamedPipe(w.HANDLE(msvcrt.get_osfhandle(parent.stdout.fileno())), None, 0,
+                                       None, c.byref(ready), None):
+                    break
+                if ready.value:
+                    buffer += parent.stdout.read(min(ready.value, 4096))
+                    if b"barrier " in buffer and buffer.endswith(b"\n"):
+                        pid = int(buffer.split(b"barrier ")[1].split()[0])
+                        child = handle(stack, K.OpenProcess(0x100000, False, pid))
+                        assert K.WaitForSingleObject(child, 0) == 258
+                        started = time.perf_counter()
+                        parent.kill()
+                        ended = K.WaitForSingleObject(child, 5000)
+                        elapsed = (time.perf_counter() - started) * 1000
+                        row(mode, ended == 0, f"only member exited in {elapsed:.1f} ms")
+                        return
+                elif parent.poll() is not None:
+                    break
+                else:
+                    try:
+                        parent.wait(timeout=0.01)
+                    except sp.TimeoutExpired:
+                        pass
+            raise RuntimeError("no barrier for " + mode)
+        finally:
+            if parent.poll() is None:
+                parent.kill()
+            parent.wait(timeout=5)
+
+
+def lifecycle():
+    for stage in ("profile", "acl", "job", "attributes", "assignment"):
+        code, log = launch("fail-" + stage)
+        row("refuse " + stage, code != 0 and "injected " + stage in log and "resumed" not in log and clean())
+    code, log = launch("blocked")
+    row("blocked executable", code != 0 and "create suspended 32" in log and "resumed" not in log and clean(),
+        log.splitlines()[-1])
+    for mode in ("normal", "kill", "oversize", "timeout"):
+        code, log = launch(mode)
+        expected = "refused length 2147483647" if mode == "oversize" else "fresh=true"
+        status = "exit=0" if mode == "normal" else "exit=77"
+        row(mode, not code and "active=0" in log and expected in log and status in log and clean()
+            and (mode != "timeout" or "cancelled read" in log), timing(log))
+        if mode in ("normal", "kill"):
+            again, second = launch("normal")
+            row("fresh after " + mode, not again and "fresh=true" in second and clean()
+                and token(log) != token(second))
+    for mode in ("suspended", "stall"):
+        parent_death(mode)
+        leftovers = list((ROOT / "sessions").glob("renkan.test.*"))
+        assert len(leftovers) == 1 and profiles() == {leftovers[0].name}
+        marker = leftovers[0] / "読" / "previous"
+        if mode == "stall":
+            assert marker.is_file()
+        else:
+            marker.write_bytes(b"*")
+        old = leftovers[0].name
+        profile = Path(os.environ["LOCALAPPDATA"]) / "Packages" / old
+        assert profile.is_dir()
+        (profile / "previous").write_bytes(b"*")
+        with marker.open("rb"):
+            code, log = launch("normal")
+            row("held file " + mode, code != 0 and "resumed" not in log and marker.exists())
+        code, log = launch("normal", old)
+        row("reject reuse " + mode, code != 0 and "resumed" not in log and "unexpected arguments" in log
+            and "recovered" in log and clean())
+        code, log = launch("normal")
+        row("recover " + mode, not code and "fresh=true" in log
+            and not leftovers[0].exists() and not profile.exists() and clean())
+
+
+def timing(log):
+    return next((line for line in log.splitlines() if line.startswith("reap ")), log[-100:])
+
+
+def token(log):
+    return next(line.split()[1] for line in log.splitlines() if line.startswith("token "))
+
+
+def confined(mode, fixture):
+    data, startup, server, inherited, root, _ = fixture
+    request = root / "request"
+    request.write_bytes(data)
+    code, log = launch(mode, request, startupinfo=startup)
+    print(mode, log.partition("resumed")[0].strip(), timing(log), sep="\n")
+    report = parse(log.encode()) if not code else {}
+    if K.WaitForSingleObject(inherited, 0) != 258:
+        report["inherited"] = "open"
+    if mode == "check":
+        row("listener unreachable", not code and "loopback" in report and
+            report["loopback"] != "open" and not select.select([server], [], [], 0)[0])
+    return report
+
+
+def run_suite():
+    os.environ["RENKAN_PARENT"] = "canary"
+    code, log = launch("recover")
+    if code or not clean():
+        raise RuntimeError("startup cleanup failed " + log)
+    with fixtures() as fixture:
+        before = control(fixture)
+        after = confined("check", fixture)
+        compare(before, after)
+    with fixtures() as fixture:
+        limited = confined("lpac", fixture)
+        row("LPAC JVM", limited.get("runtime") == "open")
+        if limited:
+            row("LPAC packages", limited.get("packages") == "denied")
+    code, log = launch("scratch")
+    row("scratch cutoff", code != 0 and "write limit exceeded" in log and "active=0 exit=77" in log
+        and clean(), timing(log))
+    lifecycle()
+
+
+if __name__ == "__main__":
+    if not __debug__:
+        sys.exit("Run with assertions enabled")
+    try:
+        run_suite()
+    except Exception as error:
+        row("suite", False, repr(error))
+        raise
+    finally:
+        code, log = launch("recover")
+        row("cleanup", not code and clean(), f"{len(profiles())} mappings")
+        status = table()
+    raise SystemExit(status)

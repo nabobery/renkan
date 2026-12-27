@@ -22,6 +22,7 @@ Renkan is an offline-first manga reader built with Kotlin Multiplatform and Comp
 | `tools/device`, `tools/gradle.sh` | Shell setup, Gradle runs, emulator and screen helpers for local work | Local helpers only; the build never calls them. Their tests run without a device. |
 | `androidApp` | Android launcher, SAF picker and grants, `AndroidManifest.xml` | Thin launcher and OS grants only. Keep `allowBackup="false"`. |
 | `desktopApp` | Desktop launcher, AWT and Swing pickers, DMG and MSI packaging | Thin launcher and window wiring only. |
+| `windowsHost/` | Windows helper confinement prototype: launcher, trusted probe and denial suite. | Not wired into the app. No extension code. |
 | `iosApp` | Xcode project and SwiftUI wrapper linking the static `Shared` framework | Thin Apple shell only. |
 
 ## Commands
