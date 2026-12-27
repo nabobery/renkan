@@ -10,7 +10,9 @@ A reader with years of reading history may be opening a build with the introduct
 
 ## Decision
 
-A launcher that offers setup supplies one `SetupController` per launch and keeps it through activity recreation. Without a controller, the app goes straight to its normal content. On an ordinary launch the controller reads `setup_completed` once while the screen shows a neutral loading message. A missing, false or unreadable value offers the welcome. A true value survives app upgrades.
+A launcher that offers setup supplies one `SetupController` per launch and keeps it through activity recreation. Without a controller, the app goes straight to its normal content. On an ordinary launch the controller reads `setup_completed` once while the screen shows a neutral loading message.
+
+If the row is missing or Renkan cannot decode its value, the setting defaults to false. A false value offers the welcome. A true value skips it and survives app upgrades. If Renkan cannot read the database, it bypasses setup so the library can offer recovery.
 
 An external share takes its usual route immediately, even during the read or the welcome. An open reader, a restore or an active picker also takes priority. The controller sets setup aside for the rest of the launch without writing completion. Consuming the share, returning from the picker or finishing a late read cannot bring the welcome back.
 

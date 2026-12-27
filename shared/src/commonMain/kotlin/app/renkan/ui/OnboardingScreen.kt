@@ -37,7 +37,10 @@ internal fun OnboardingScreen(onDismiss: () -> Unit) {
                 horizontalAlignment = Alignment.CenterHorizontally,
                 verticalArrangement = Arrangement.SpaceBetween,
             ) {
-                TextButton(onClick = onDismiss, modifier = Modifier.align(Alignment.End).heightIn(min = 48.dp)) {
+                TextButton(
+                    onClick = onDismiss,
+                    modifier = Modifier.align(Alignment.End).widthIn(min = 48.dp).heightIn(min = 48.dp),
+                ) {
                     Text("Skip")
                 }
                 Column(

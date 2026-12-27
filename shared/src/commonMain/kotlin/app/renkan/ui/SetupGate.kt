@@ -24,7 +24,7 @@ internal fun SetupGate(
     readerOpen: Boolean,
     restoring: Boolean,
     picking: Boolean,
-    backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit = { _, _ -> },
+    backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit,
     content: @Composable () -> Unit,
 ) {
     if (setup == null) {

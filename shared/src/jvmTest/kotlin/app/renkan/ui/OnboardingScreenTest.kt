@@ -1,6 +1,7 @@
 package app.renkan.ui
 
 import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.SideEffect
 import androidx.compose.runtime.getValue
@@ -46,6 +47,9 @@ import kotlinx.coroutines.runBlocking
 class OnboardingScreenTest {
     private val welcome = "Welcome to Renkan"
     private val live = SemanticsMatcher.keyIsDefined(SemanticsProperties.LiveRegion)
+    private val unexpectedBackHandler: @Composable (Boolean, () -> Unit) -> Unit = { _, _ ->
+        fail("Setup must leave Back to the current screen")
+    }
 
     private fun ComposeUiTest.awaitText(text: String) {
         waitUntil(timeoutMillis = 10_000) { onAllNodesWithText(text).fetchSemanticsNodes().size == 1 }
@@ -104,7 +108,7 @@ class OnboardingScreenTest {
 
     @Test
     fun withoutSetupTheNormalContentAppearsImmediately() = runDesktopComposeUiTest {
-        setContent { SetupGate(null, null, false, false, false) { Text("Library") } }
+        setContent { SetupGate(null, null, false, false, false, unexpectedBackHandler) { Text("Library") } }
         onNodeWithText("Library").assertIsDisplayed()
         onNodeWithText(welcome).assertDoesNotExist()
     }
@@ -114,7 +118,7 @@ class OnboardingScreenTest {
         val setup = SetupController({ fail("Unexpected setup read") }, this)
         runDesktopComposeUiTest {
             var shared by mutableStateOf<String?>("Shared title")
-            setContent { SetupGate(setup, shared, false, false, false) { Text(shared ?: "Library") } }
+            setContent { SetupGate(setup, shared, false, false, false, unexpectedBackHandler) { Text(shared ?: "Library") } }
             onNodeWithText("Shared title").assertIsDisplayed()
             shared = null
             onNodeWithText("Library").assertIsDisplayed()
@@ -127,7 +131,7 @@ class OnboardingScreenTest {
         coroutineScope {
             val setup = SetupController({ error("Unavailable") }, CoroutineScope(coroutineContext + Dispatchers.Default))
             runDesktopComposeUiTest {
-                setContent { SetupGate(setup, null, false, false, false) { Text("Retry library") } }
+                setContent { SetupGate(setup, null, false, false, false, unexpectedBackHandler) { Text("Retry library") } }
                 awaitText("Retry library")
                 onNodeWithText(welcome).assertDoesNotExist()
             }
@@ -149,7 +153,7 @@ class OnboardingScreenTest {
                     runDesktopComposeUiTest {
                         var shared by mutableStateOf<String?>(null)
                         setContent {
-                            SetupGate(setup, shared, false, false, false) { Text(shared ?: "Library") }
+                            SetupGate(setup, shared, false, false, false, unexpectedBackHandler) { Text(shared ?: "Library") }
                         }
                         waitUntil(timeoutMillis = 10_000) { entered.isCompleted }
                         onNodeWithText(welcome).assertDoesNotExist()
@@ -195,6 +199,7 @@ class OnboardingScreenTest {
                             readerOpen = active == "Reader",
                             restoring = active == "Restore",
                             picking = active == "Picker",
+                            backHandler = { _, _ -> },
                         ) { Text(active ?: "Library") }
                     }
                     awaitText(welcome)
