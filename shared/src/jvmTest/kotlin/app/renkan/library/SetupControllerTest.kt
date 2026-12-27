@@ -18,6 +18,10 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertNull
 import kotlin.test.assertTrue
 import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -202,18 +206,84 @@ class SetupControllerTest {
     }
 
     @Test
+    fun aCancelledScopeCannotLeaveAnAttemptSaving() = libraryTest { path ->
+        withLibrary(path) { db ->
+            coroutineScope {
+                val owner = Job()
+                val setup = SetupController({ db }, CoroutineScope(coroutineContext + owner))
+                setup.load().join()
+                owner.cancelAndJoin()
+                setup.requestNotifications({ true }) { failLaunch() }?.join()
+                assertEquals(NotificationAttempt.Ready, setup.notificationAttempt.value)
+                assertFalse(db.read { it.settings[DeviceSetting.NotificationsRequested] })
+            }
+        }
+    }
+
+    @Test
+    fun cancellingBeforeTheWriteLeavesTheNextTapAvailable() = libraryTest { path ->
+        withLibrary(path) { db ->
+            withTimeout(10_000) {
+                val entered = CompletableDeferred<Unit>()
+                var block = false
+                val setup = SetupController({
+                    if (block) {
+                        entered.complete(Unit)
+                        awaitCancellation()
+                    }
+                    db
+                }, this)
+                setup.load().join()
+                block = true
+                val job = assertNotNull(setup.requestNotifications({ true }) { failLaunch() })
+                entered.await()
+                job.cancelAndJoin()
+                assertEquals(NotificationAttempt.Ready, setup.notificationAttempt.value)
+                assertFalse(db.read { it.settings[DeviceSetting.NotificationsRequested] })
+                block = false
+                var launches = 0
+                assertNotNull(setup.requestNotifications({ true }) { launches++ }).join()
+                assertEquals(1, launches)
+            }
+        }
+    }
+
+    @Test
+    fun cancellationDuringCommitReadsBackTheAttemptWithoutLaunching() = libraryTest { path ->
+        val driver = CommitDriver()
+        LibraryDatabase.open(path, driver).useThenClose { db ->
+            withTimeout(10_000) {
+                val owner = Job()
+                val setup = SetupController({ db }, CoroutineScope(coroutineContext + owner))
+                setup.load().join()
+                driver.onCommit = { statement ->
+                    owner.cancel()
+                    statement.step()
+                }
+                val job = assertNotNull(setup.requestNotifications({ true }) { failLaunch() })
+                job.join()
+                assertTrue(job.isCancelled)
+                assertTrue(db.read { it.settings[DeviceSetting.NotificationsRequested] })
+                assertEquals(NotificationAttempt.Recorded, setup.notificationAttempt.value)
+            }
+        }
+    }
+
+    private fun failLaunch(): Nothing = throw AssertionError("Unexpected notification request")
+
+    @Test
     fun aFailedAttemptWriteLeavesSettingsAndSkipAvailable() = uncertainAttempt(committed = false)
 
     @Test
     fun aLostAttemptCommitReplyIsReadBackWithoutLaunching() = uncertainAttempt(committed = true)
 
     private fun uncertainAttempt(committed: Boolean) = libraryTest { path ->
-        val driver = FailingCommit(committed)
+        val driver = CommitDriver()
         LibraryDatabase.open(path, driver).useThenClose { db ->
             coroutineScope {
                 val setup = SetupController({ db }, this)
                 setup.load().join()
-                driver.armed = true
+                driver.failNextCommit(committed)
                 var launches = 0
                 assertNotNull(setup.requestNotifications({ true }) { launches++ }).join()
                 assertEquals(1, driver.failures)
@@ -243,13 +313,13 @@ class SetupControllerTest {
     }
 
     private fun dismissWithFailure(committed: Boolean) = libraryTest { path ->
-        val driver = FailingCommit(committed)
+        val driver = CommitDriver()
         LibraryDatabase.open(path, driver).useThenClose { db ->
             coroutineScope {
                 val setup = SetupController({ db }, this)
                 setup.load().join()
                 assertEquals(SetupState.Welcome, setup.state.value)
-                driver.armed = true
+                driver.failNextCommit(committed)
                 setup.dismiss()
                 assertEquals(SetupState.Bypassed, setup.state.value)
                 setup.dismiss()
@@ -270,23 +340,28 @@ class SetupControllerTest {
         }
     }
 
-    private class FailingCommit(val committed: Boolean) : SQLiteDriver {
-        @Volatile var armed = false
+    private class CommitDriver : SQLiteDriver {
+        @Volatile var onCommit: ((SQLiteStatement) -> Boolean)? = null
         @Volatile var failures = 0
+
+        fun failNextCommit(committed: Boolean) {
+            onCommit = { statement ->
+                if (committed) statement.step()
+                failures++
+                throw IOException("Commit outcome unknown")
+            }
+        }
 
         override fun open(fileName: String): SQLiteConnection {
             val db = BundledSQLiteDriver().open(fileName)
             return object : SQLiteConnection by db {
                 override fun prepare(sql: String): SQLiteStatement {
                     val statement = db.prepare(sql)
-                    if (!armed || sql != "COMMIT") return statement
-                    armed = false
+                    if (sql != "COMMIT") return statement
+                    val commit = onCommit ?: return statement
+                    onCommit = null
                     return object : SQLiteStatement by statement {
-                        override fun step(): Boolean {
-                            if (committed) statement.step()
-                            failures++
-                            throw IOException("Commit outcome unknown")
-                        }
+                        override fun step(): Boolean = commit(statement)
                     }
                 }
             }

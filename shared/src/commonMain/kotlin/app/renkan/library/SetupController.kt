@@ -1,17 +1,31 @@
 package app.renkan.library
 
+import androidx.lifecycle.Lifecycle
 import app.renkan.library.storage.DeviceSetting
 import app.renkan.library.storage.LibraryDatabase
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 internal enum class NotificationAttempt { Ready, Saving, Recorded, Unavailable }
 internal enum class NotificationAction { None, Allow, Settings }
+
+fun canRequestNotifications(
+    capturedResumeId: Int,
+    currentResumeId: Int,
+    state: Lifecycle.State,
+    isFinishing: Boolean,
+    sharePending: Boolean,
+    permissionMissing: Boolean,
+): Boolean = capturedResumeId == currentResumeId && state == Lifecycle.State.RESUMED &&
+    !isFinishing && !sharePending && permissionMissing
 
 internal fun notificationAction(
     status: NotificationStatus,
@@ -61,31 +75,36 @@ class SetupController(
     internal fun requestNotifications(canRequest: () -> Boolean, launch: () -> Unit): Job? {
         if (state.value != SetupState.Welcome || !canRequest()) return null
         if (!attempt.compareAndSet(NotificationAttempt.Ready, NotificationAttempt.Saving)) return null
-        return scope.launch {
-            val first = try {
-                database().write {
-                    val requested = it.settings[DeviceSetting.NotificationsRequested]
-                    if (!requested) it.settings[DeviceSetting.NotificationsRequested] = true
-                    !requested
-                }
-            } catch (_: Exception) {
-                currentCoroutineContext().ensureActive()
-                attempt.value = readAttemptAfterFailure()
-                return@launch
-            }
+        return scope.launch(start = CoroutineStart.UNDISPATCHED) {
+            var outcome = NotificationAttempt.Ready
             try {
+                ensureActive()
+                val db = database()
+                val first = try {
+                    db.write {
+                        val requested = it.settings[DeviceSetting.NotificationsRequested]
+                        if (!requested) it.settings[DeviceSetting.NotificationsRequested] = true
+                        !requested
+                    }
+                } catch (_: Exception) {
+                    outcome = withContext(NonCancellable) { readAttemptAfterFailure(db) }
+                    return@launch
+                }
+                outcome = NotificationAttempt.Recorded
+                ensureActive()
                 if (first && state.value == SetupState.Welcome && canRequest()) launch()
             } catch (_: Exception) {
-                currentCoroutineContext().ensureActive()
+                ensureActive()
+                if (outcome == NotificationAttempt.Ready) outcome = NotificationAttempt.Unavailable
             } finally {
-                attempt.value = NotificationAttempt.Recorded
+                attempt.value = outcome
             }
         }
     }
 
-    private suspend fun readAttemptAfterFailure(): NotificationAttempt {
+    private suspend fun readAttemptAfterFailure(db: LibraryDatabase): NotificationAttempt {
         val recorded = try {
-            database().read { it.settings[DeviceSetting.NotificationsRequested] }
+            db.read { it.settings[DeviceSetting.NotificationsRequested] }
         } catch (_: Exception) {
             currentCoroutineContext().ensureActive()
             false

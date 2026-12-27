@@ -16,7 +16,6 @@ import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
-import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.ViewModelProvider
 import androidx.lifecycle.viewmodel.initializer
@@ -26,6 +25,7 @@ import app.renkan.backup.BackupFiles
 import app.renkan.library.NotificationStatus
 import app.renkan.library.SetupController
 import app.renkan.library.androidNotificationStatus
+import app.renkan.library.canRequestNotifications
 import app.renkan.source.MAX_SEARCH_TEXT
 import app.renkan.ui.LocalSetupNotifications
 import app.renkan.ui.RenkanApp
@@ -65,8 +65,14 @@ class MainActivity : ComponentActivity() {
                 status = notificationStatus.collectAsState().value,
                 permissionMissing = permissionMissing,
                 canRequest = {
-                    resumed == resumeId && lifecycle.currentState == Lifecycle.State.RESUMED &&
-                        !isFinishing && shared == null && notificationPermissionMissing()
+                    canRequestNotifications(
+                        capturedResumeId = resumed,
+                        currentResumeId = resumeId,
+                        state = lifecycle.currentState,
+                        isFinishing = isFinishing,
+                        sharePending = shared != null,
+                        permissionMissing = notificationPermissionMissing(),
+                    )
                 },
                 launch = { notificationPermission?.let { request.launch(it) } },
                 onOpenNotificationSettings = openSettings,
