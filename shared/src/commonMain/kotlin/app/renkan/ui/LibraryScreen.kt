@@ -26,7 +26,6 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CornerSize
@@ -103,7 +102,6 @@ import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.source.SourceStanding
-import kotlinx.coroutines.delay
 import kotlin.time.Clock
 import kotlin.time.Duration.Companion.days
 import kotlin.time.Duration.Companion.hours
@@ -188,6 +186,7 @@ fun LibraryScreen(
         backHandler(chapters.selecting != null) { chapters.select(null) }
         DownloadConfirmation(chapters)
     }
+    val showBackupNotice = backupNotice != null && onScheduledBackups != null
     Scaffold(
         modifier = modifier,
         topBar = {
@@ -233,7 +232,27 @@ fun LibraryScreen(
                 }
                 if (chapters?.selecting != null) SelectionBar(chapters)
                 downloads?.message?.collectAsState()?.value?.let { DownloadMessage(it, downloads::dismissMessage) }
-                if (backupNotice != null && onScheduledBackups != null) BackupNoticeBar(backupNotice, onScheduledBackups)
+                val showStatus = library != null && state.loaded && (state.activity != null || state.notice != null)
+                val announceStatus = showStatus && state.notice != null
+                val notices = if (announceStatus) {
+                    Modifier.semantics(mergeDescendants = true) { liveRegion = LiveRegionMode.Polite }
+                } else Modifier
+                Column(notices) {
+                    if (showBackupNotice) BackupNoticeBar(backupNotice, onScheduledBackups, announce = !announceStatus)
+                    if (showStatus) BoxWithConstraints(Modifier.fillMaxWidth(), contentAlignment = Alignment.TopCenter) {
+                        Status(
+                            state,
+                            library,
+                            noticeLines(maxHeight),
+                            Modifier
+                                .widthIn(max = ContentWidth)
+                                .fillMaxWidth()
+                                .heightIn(max = state.statusHeight(maxHeight))
+                                .verticalScroll(rememberScrollState())
+                                .padding(horizontal = 16.dp, vertical = 4.dp),
+                        )
+                    }
+                }
             }
         },
         contentWindowInsets = WindowInsets.safeDrawing,
@@ -245,29 +264,11 @@ fun LibraryScreen(
         when {
             !state.loaded -> Box(contentModifier)
             library == null -> EmptyLibrary(contentModifier) { onCheckBackup?.let { CheckBackupButton(it) } }
-            !historyOnly && state.editions.isEmpty() && state.history.isEmpty() -> BoxWithConstraints(contentModifier) {
-                val lines = noticeLines(maxHeight)
-                val statusHeight = state.statusHeight(maxHeight)
-                Column(Modifier.fillMaxSize()) {
-                    Status(
-                        state,
-                        library,
-                        lines,
-                        Modifier
-                            .align(Alignment.CenterHorizontally)
-                            .widthIn(max = ContentWidth)
-                            .fillMaxWidth()
-                            .heightIn(max = statusHeight)
-                            .verticalScroll(rememberScrollState())
-                            .padding(horizontal = 16.dp, vertical = 4.dp),
-                    )
-                    EmptyLibrary(Modifier.weight(1f)) {
-                        AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, rescan = state.hasLocalFiles)
-                        OutsideButton(state, library) { dialog = LibraryDialog.Outside }
-                        if (visibility != null && state.categories.any { it.hidden }) {
-                            HiddenChip(showHidden) { showHidden = it }
-                        }
-                    }
+            !historyOnly && state.editions.isEmpty() && state.history.isEmpty() -> EmptyLibrary(contentModifier) {
+                AddButtons(library, enabled = state.canStartAction, centered = true, onCheckBackup, rescan = state.hasLocalFiles)
+                OutsideButton(state, library) { dialog = LibraryDialog.Outside }
+                if (visibility != null && state.categories.any { it.hidden }) {
+                    HiddenChip(showHidden) { showHidden = it }
                 }
             }
             else -> LibraryContent(
@@ -426,7 +427,6 @@ private fun LibraryState.statusHeight(height: Dp): Dp =
 private fun Status(state: LibraryState, library: LocalLibrary, noticeLines: Int, modifier: Modifier = Modifier) {
     val activity = state.activity
     val notice = state.notice
-    if (activity == null && notice == null) return
     Column(modifier) {
         if (activity != null) {
             Row(Modifier.semantics(mergeDescendants = true) {}, verticalAlignment = Alignment.CenterVertically) {
@@ -448,9 +448,7 @@ private fun Status(state: LibraryState, library: LocalLibrary, noticeLines: Int,
                     maxLines = noticeLines,
                     overflow = TextOverflow.Ellipsis,
                     onTextLayout = { cut = it.hasVisualOverflow },
-                    modifier = Modifier
-                        .weight(1f, fill = false)
-                        .semantics { liveRegion = LiveRegionMode.Polite },
+                    modifier = Modifier.weight(1f, fill = false),
                 )
                 if (cut) {
                     Spacer(Modifier.size(4.dp))
@@ -495,30 +493,12 @@ private fun LibraryContent(
     val revealed = (filter as? LibraryFilter.Category)?.takeIf { it.chosenHidden }?.id
     val agreement = remember(library, state.listingVersion, filter, showHidden) { Agreement() }
     DisposableEffect(agreement) { onDispose { agreement.end() } }
-    BoxWithConstraints(modifier) {
-        val lines = noticeLines(maxHeight)
-        val statusHeight = state.statusHeight(maxHeight)
-        Column(Modifier.fillMaxSize()) {
-            Status(
-                state,
-                library,
-                lines,
-                Modifier
-                    .align(Alignment.CenterHorizontally)
-                    .widthIn(max = ContentWidth)
-                    .fillMaxWidth()
-                    .heightIn(max = statusHeight)
-                    .verticalScroll(rememberScrollState())
-                    .padding(horizontal = 16.dp, vertical = 4.dp),
-            )
-            if (historyOnly) {
-                History(history, heading = false, onOpen = library::openChapter, modifier = Modifier.weight(1f))
-            } else Panes(
-                state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
-                revealed, agreement, onLinkToSource, chapters, Modifier.weight(1f),
-            )
-        }
-    }
+    if (historyOnly) {
+        History(history, heading = false, onOpen = library::openChapter, modifier = modifier)
+    } else Panes(
+        state, library, history, filter, onFilter, showHidden, onShowHidden, onDialog, onRefresh, sources, onCheckBackup,
+        revealed, agreement, onLinkToSource, chapters, modifier,
+    )
 }
 
 @Composable
@@ -979,72 +959,6 @@ private fun LibraryChapter.downloadDetail(): String? = when {
 }
 
 /**
- * The chapters read most recently, each opening for reading when chosen, with how long ago by
- * [clock], kept up to date every minute.
- */
-@Composable
-internal fun History(
-    entries: List<LibraryHistoryEntry>,
-    heading: Boolean,
-    onOpen: (ChapterId) -> Unit,
-    modifier: Modifier = Modifier,
-    clock: Clock = Clock.System,
-) {
-    var now by remember { mutableStateOf(clock.now()) }
-    LaunchedEffect(entries, clock) {
-        while (true) {
-            now = clock.now()
-            delay(1.minutes)
-        }
-    }
-    LazyColumn(modifier, contentPadding = PaddingValues(16.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-        if (heading) {
-            item {
-                Text(
-                    text = "Recently read",
-                    style = MaterialTheme.typography.titleMedium,
-                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 8.dp).semantics { heading() },
-                )
-            }
-        }
-        if (entries.isEmpty()) {
-            item {
-                Text(
-                    text = "Chapters you read appear here.",
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                    modifier = Modifier.padding(horizontal = 8.dp),
-                )
-            }
-        }
-        items(entries, key = { it.chapterId.value }) { entry ->
-            Column(
-                Modifier
-                    .fillMaxWidth()
-                    .clip(MaterialTheme.shapes.small)
-                    .then(
-                        if ((entry.disconnected || entry.unlisted) && !entry.downloaded) Modifier.semantics(mergeDescendants = true) {}
-                        else Modifier.clickable(onClickLabel = "Read") { onOpen(entry.chapterId) },
-                    )
-                    .padding(horizontal = 8.dp, vertical = 8.dp),
-            ) {
-                Text(entry.chapterTitle, style = MaterialTheme.typography.bodyLarge)
-                Text(
-                    text = buildString {
-                        append("${entry.editionLabel()} · ${readAgo(entry.readAt, now)}")
-                        if (entry.fromBackup) append(" · In the other app")
-                        if (entry.disconnected) append(if (entry.downloaded) " · Downloaded" else " · Not connected")
-                        else if (entry.unlisted) append(if (entry.downloaded) " · Downloaded" else " · No longer listed")
-                    },
-                    style = MaterialTheme.typography.bodyMedium,
-                    color = MaterialTheme.colorScheme.onSurfaceVariant,
-                )
-            }
-        }
-    }
-}
-
-/**
  * The link a chapter of this edition is offered, or null when the edition cannot be linked: only a title
  * that came from a backup, without a source and not removed, is linked chapter by chapter.
  */
@@ -1056,14 +970,14 @@ internal fun Instant.utcDate(): String = "${toString().substringBefore('T')} UTC
 private fun Instant.futureDate(): String = "Future date · ${utcDate()}"
 
 /** How long before [now] something was read, in words. */
-internal fun readAgo(readAt: Instant, now: Instant): String {
+internal fun readAgo(readAt: Instant, now: Instant, useYesterday: Boolean = true): String {
     if (readAt > now) return readAt.futureDate()
     val elapsed = now - readAt
     return when {
         elapsed < 1.minutes -> "Just now"
         elapsed < 1.hours -> elapsed.inWholeMinutes.let { if (it == 1L) "1 minute ago" else "$it minutes ago" }
         elapsed < 1.days -> elapsed.inWholeHours.let { if (it == 1L) "1 hour ago" else "$it hours ago" }
-        elapsed < 2.days -> "Yesterday"
+        elapsed < 2.days -> if (useYesterday) "Yesterday" else "1 day ago"
         else -> "${elapsed.inWholeDays} days ago"
     }
 }
@@ -1156,8 +1070,6 @@ private fun LibraryDialogs(
 }
 
 internal fun LibraryEdition.label(): String = editionName?.let { "$seriesTitle ($it)" } ?: seriesTitle
-
-private fun LibraryHistoryEntry.editionLabel(): String = editionName?.let { "$seriesTitle ($it)" } ?: seriesTitle
 
 internal fun LibraryActivity.label(): String = when (this) {
     LibraryActivity.Adding -> "Adding…"
