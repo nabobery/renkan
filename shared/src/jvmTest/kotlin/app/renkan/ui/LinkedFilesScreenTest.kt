@@ -139,13 +139,17 @@ class LinkedFilesScreenTest {
         path: String,
         vararg archives: Path,
         documents: LocalDocuments = PathDocuments(),
+        pick: suspend (Path) -> LocalDocument = { PathDocuments.describe(it) },
         block: suspend (LibraryController) -> Unit,
     ) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val answers = ArrayDeque(archives.toList())
         val picker = object : ChapterPicker {
             // A pick with no answer left is the person closing the picker without choosing.
-            override suspend fun pickArchive(): LocalDocument? = answers.removeFirstOrNull()?.let(PathDocuments::describe)
+            override suspend fun pickArchive(): LocalDocument? {
+                val answer = answers.removeFirstOrNull() ?: return null
+                return pick(answer)
+            }
 
             override suspend fun pickFolder(): LocalDocument? = null
         }
@@ -425,6 +429,71 @@ class LinkedFilesScreenTest {
 
                 waitUntil(timeoutMillis = 10_000) { library.reader.value?.chapterId == chapter.id }
             }
+        }
+    }
+
+    @Test
+    fun restoringALinkedImportKeepsItsChapterIdsAndFileGrant() = libraryTest { path ->
+        val (edition, _) = seed(path)
+        val file = archive(path, "Linked")
+        withController(path, file, pick = { PathDocuments.describe(it).copy(grant = "original") }) { library ->
+            val listed = library.listed()
+            val chapters = listed.editions.single().chapters
+            library.linkFile(chapters.first(), null, listed.listingVersion, Agreement())
+            withTimeout(10_000) { library.state.first { it.activity == null && it.notice == "Linked 1 chapter." } }
+            val before = withLibrary(path) { db -> db.read { it.localFileBindings().single() } }
+            assertEquals("original", before.grantReference)
+            assertEquals(chapters.first().id, before.chapterId)
+            library.removeEdition(edition)
+            withTimeout(10_000) { library.state.first { it.removed.singleOrNull()?.id == edition } }
+            runComposeUiTest {
+                setContent { RenkanApp(library = library, darkTheme = false) }
+                onNodeWithText("Removed (1)").performClick()
+                onNodeWithText("Imported titles have no pages here.", substring = true).assertDoesNotExist()
+                onNodeWithContentDescription("Restore Member title").performClick()
+                awaitDescribing(library) { it.editions.singleOrNull()?.id == edition && it.removed.isEmpty() }
+            }
+            assertEquals(chapters.map { it.id }, library.state.value.editions.single().chapters.map { it.id })
+            assertEquals(before, withLibrary(path) { db -> db.read { it.localFileBindings().single() } })
+            assertTrue(Files.isRegularFile(file))
+        }
+    }
+
+    @Test
+    fun returningToTheOutsideListEndsTheFilePickForThePreviousTitle() = libraryTest { path ->
+        val (_, outsideId) = seed(path, member = false)
+        val picking = CompletableDeferred<Unit>()
+        val release = CompletableDeferred<Unit>()
+        withController(path, archive(path, "Late"), pick = { file ->
+            val document = PathDocuments.describe(file)
+            picking.complete(Unit)
+            release.await()
+            document
+        }) { library ->
+            library.listed()
+            val chapter = assertNotNull(library.outsideDetails(outsideId, null, 0)).chapters.rows.single()
+            runComposeUiTest {
+                setContent { RenkanApp(library = library, darkTheme = false) }
+                onNodeWithText("Outside the library (1 visible, 0 hidden)").performScrollTo().performClick()
+                val row = hasText("Outside title") and hasClickAction()
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(row).fetchSemanticsNodes().size == 1 }
+                onNode(row).performClick()
+                val menu = hasContentDescription("More actions for Name of /o1 in Outside title")
+                waitUntil(timeoutMillis = 10_000) { onAllNodes(menu).fetchSemanticsNodes().size == 1 }
+                onNode(menu).performScrollTo().performClick()
+                onNodeWithText("Link a file…").performClick()
+                try {
+                    waitUntil(timeoutMillis = 10_000) { picking.isCompleted }
+                    onNodeWithText("Back").performClick()
+                    waitUntil(timeoutMillis = 10_000) { onAllNodes(row).fetchSemanticsNodes().size == 1 }
+                } finally {
+                    release.complete(Unit)
+                }
+                waitUntil(timeoutMillis = 10_000) { library.state.value.activity == null }
+                assertEquals("The library changed, so the chapter wasn't linked. Try again.", library.state.value.notice)
+            }
+            assertEquals(emptyList(), withLibrary(path) { db -> db.read { it.manifestRevisions(chapter.id) } })
+            assertEquals(emptyList(), integrityProblems(path))
         }
     }
 
