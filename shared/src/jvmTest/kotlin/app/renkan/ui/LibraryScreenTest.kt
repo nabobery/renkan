@@ -120,7 +120,7 @@ import kotlin.test.assertNotNull
 import kotlin.test.assertTrue
 import kotlin.time.Clock
 import kotlin.time.Instant
-import kotlin.time.Duration.Companion.days
+import kotlin.time.Duration.Companion.hours
 import kotlin.time.Duration.Companion.minutes
 import kotlin.time.Duration.Companion.seconds
 import app.renkan.source.ConfiguredSource
@@ -1417,7 +1417,7 @@ class LibraryScreenTest {
     }
 
     @Test
-    fun futureDateIncludesTheStoredUtcDayOnBothSurfaces() {
+    fun futureDateShowsTheLocalDayOnBothSurfacesWithoutChangingTheInstant() {
         val future = Instant.parse("2999-02-03T04:05:06Z")
         val item = entry("outside", collector, "Translated", 5).copy(readAt = future, fromBackup = true, disconnected = true)
         val imported = collector.copy(
@@ -1426,8 +1426,12 @@ class LibraryScreenTest {
         )
         val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(imported), history = listOf(item)))
         runComposeUiTest {
-            setContent { Box(Modifier.size(1000.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
-            onAllNodesWithText("Future date · 2999-02-03 UTC", substring = true, useUnmergedTree = true).assertCountEquals(2)
+            setContent {
+                CompositionLocalProvider(LocalUtcOffset provides { (-8).hours }) {
+                    Box(Modifier.size(1000.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) }
+                }
+            }
+            onAllNodesWithText("Future date · 2999-02-02", substring = true, useUnmergedTree = true).assertCountEquals(2)
         }
         assertEquals(future, library.state.value.history.single().readAt)
     }
@@ -1579,7 +1583,7 @@ class LibraryScreenTest {
         runComposeUiTest {
             setContent { History(entries, heading = true, onOpen = { opened += it }) }
 
-            onNodeWithText("Standard · Just now · Downloaded").assertIsDisplayed()
+            onNodeWithText(" · Just now · Downloaded", substring = true).assertIsDisplayed()
             onNodeWithText("Ch. 41").performClick()
             onNodeWithText("Ch. 42").performClick()
         }
@@ -1596,8 +1600,8 @@ class LibraryScreenTest {
         runComposeUiTest {
             setContent { History(entries, heading = true, onOpen = { opened += it }) }
 
-            onNodeWithText("Standard · Just now · Downloaded").assertIsDisplayed()
-            onNodeWithText("Standard · 5 minutes ago · No longer listed").assertIsDisplayed()
+            onNodeWithText(" · Just now · Downloaded", substring = true).assertIsDisplayed()
+            onNodeWithText(" · 5 minutes ago · No longer listed", substring = true).assertIsDisplayed()
             onNodeWithText("Ch. 41").performClick()
             onNodeWithText("Ch. 42").performClick()
         }
@@ -1649,21 +1653,25 @@ class LibraryScreenTest {
     fun aListedChapterOfAnImportedTitleWithoutPagesShowsTheOtherAppsClaimAndNoConnectionState() {
         val listed = LibraryChapter(
             ChapterId("listed-chapter"), "Ch. 50", pageCount = 0, failedPages = 0, ChapterAvailability.Unresolved, revision = null,
-            translation = "A", number = "50", claim = ImportedReadingFacts(true, lastPage = 5), importedDate = Clock.System.now() - 3.days, imported = true,
+            translation = "A", number = "50", claim = ImportedReadingFacts(true, lastPage = 5), importedDate = Instant.parse("2023-11-14T23:30:00Z"), imported = true,
             group = ChapterGroup.Listed,
         )
         val library = FakeLibrary(
             LibraryState(loaded = true, editions = listOf(standard.copy(chapters = listOf(listed), sourceName = "Komga", importedFrom = ImportedOrigin("0", null)))),
         )
         runComposeUiTest {
-            setContent { RenkanApp(library = library, darkTheme = false) }
+            setContent {
+                CompositionLocalProvider(LocalUtcOffset provides { 5.hours + 30.minutes }) {
+                    RenkanApp(library = library, darkTheme = false)
+                }
+            }
 
             // The chapter says nothing about a connection, and still says what the other app claimed.
             onAllNodes(hasText("Ch. 50") and hasText("Not connected", substring = true)).assertCountEquals(0)
             onNode(hasText("Ch. 50") and hasText("Chapter 50", substring = true)).assertIsDisplayed()
             onNodeWithText("Read in the other app", substring = true).assertIsDisplayed()
             onNodeWithText("Page 6 in the other app", substring = true).assertIsDisplayed()
-            onNodeWithText("Last read in the other app", substring = true).assertIsDisplayed()
+            onNodeWithText("Last read in the other app · 2023-11-15", substring = true).assertIsDisplayed()
             onNodeWithText("Pages not loaded", substring = true).assertIsDisplayed()
         }
     }
@@ -1748,14 +1756,14 @@ class LibraryScreenTest {
 
     @Test
     fun wideLibraryShowsRecentReadingBesideTheEditionsAndOpensAChapterFromIt() {
-        val history = listOf(entry("c2", standard, "Ch. 42", minutesAgo = 5), entry("c1", standard, "Ch. 41", minutesAgo = 60 * 26))
+        val history = listOf(entry("c2", standard, "Ch. 42", minutesAgo = 5), entry("c1", standard, "Ch. 41", minutesAgo = 60 * 50))
         val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(standard), history = history))
         runComposeUiTest {
             setContent { Box(Modifier.size(1000.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
 
             onNode(isHeading() and hasText("Recently read")).assertIsDisplayed()
-            onNodeWithText("Standard · Yesterday").assertIsDisplayed()
-            onNode(hasText("Ch. 42") and hasText("Standard · 5 minutes ago")).performClick()
+            onNodeWithText(" · 2 days ago", substring = true).assertIsDisplayed()
+            onNode(hasText("Ch. 42") and hasText("Standard") and hasText(" · 5 minutes ago", substring = true)).performClick()
         }
         assertEquals(listOf("open c2"), library.calls)
     }
@@ -1766,11 +1774,11 @@ class LibraryScreenTest {
         runComposeUiTest {
             setContent { Box(Modifier.size(400.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
 
-            onAllNodesWithText("Standard · Just now").assertCountEquals(0)
+            onAllNodesWithText(" · Just now", substring = true).assertCountEquals(0)
             onNode(isHeading() and hasText("Standard")).assertIsDisplayed()
             onNodeWithText("History").performClick()
             onAllNodes(isHeading() and hasText("Standard")).assertCountEquals(0)
-            onNode(hasText("Ch. 42") and hasText("Standard · Just now")).performClick()
+            onNode(hasText("Ch. 42") and hasText("Standard") and hasText(" · Just now", substring = true)).performClick()
         }
         assertEquals(listOf("open c2"), library.calls)
     }
@@ -1789,7 +1797,7 @@ class LibraryScreenTest {
                 onAllNodesWithText("Every edition is in a hidden category", substring = true).assertCountEquals(0)
                 onAllNodesWithText("Favorites").assertCountEquals(0)
                 if (tabs) onNodeWithText("History").performClick()
-                onNode(hasText("Ch. 42") and hasText("Standard · 5 minutes ago")).performClick()
+                onNode(hasText("Ch. 42") and hasText("Standard") and hasText(" · 5 minutes ago", substring = true)).performClick()
                 waitForIdle()
                 onNodeWithContentDescription("Next chapter").performClick()
                 waitForIdle()
@@ -1825,9 +1833,9 @@ class LibraryScreenTest {
             onNode(isHeading() and hasText("Standard")).assertIsDisplayed()
             onAllNodes(isHeading() and hasText("Collector")).assertCountEquals(0)
             onAllNodesWithText("Fixture Hidden").assertCountEquals(0)
-            onAllNodesWithText("Collector · 3 minutes ago").assertCountEquals(0)
+            onAllNodes(hasText("Collector") and hasText("3 minutes ago", substring = true)).assertCountEquals(0)
             onNodeWithText("History").performClick()
-            onAllNodesWithText("Collector · 3 minutes ago").assertCountEquals(0)
+            onAllNodes(hasText("Collector") and hasText("3 minutes ago", substring = true)).assertCountEquals(0)
             onNode(hasText("Library") and hasClickAction()).performClick()
             onNodeWithText("Favorites").performClick()
             onNodeWithText("No favorites here yet. Add one from an edition's menu.").assertIsDisplayed()
@@ -1836,9 +1844,9 @@ class LibraryScreenTest {
             onNodeWithText("Fixture Hidden").performClick()
             onNode(isHeading() and hasText("Collector")).assertIsDisplayed()
             onAllNodes(isHeading() and hasText("Standard")).assertCountEquals(0)
-            onNodeWithText("Collector · 3 minutes ago").assertIsDisplayed()
+            onNode(hasText("Collector") and hasText("3 minutes ago", substring = true)).assertIsDisplayed()
             onNodeWithText("History").performClick()
-            onNodeWithText("Collector · 3 minutes ago").assertIsDisplayed()
+            onNode(hasText("Collector") and hasText("3 minutes ago", substring = true)).assertIsDisplayed()
             onNode(hasText("Library") and hasClickAction()).performClick()
             onNodeWithText("Fixture Hidden").assertIsSelected()
         }
@@ -1872,11 +1880,11 @@ class LibraryScreenTest {
             setContent { Box(Modifier.size(400.dp, 800.dp)) { RenkanApp(library = library, darkTheme = false) } }
 
             onNodeWithText("History").performClick()
-            onNode(hasText("Ch. 42") and hasText("Standard · Just now")).performClick()
+            onNode(hasText("Ch. 42") and hasText("Standard") and hasText(" · Just now", substring = true)).performClick()
             onNodeWithContentDescription("Back to library").performClick()
 
             onNodeWithText("History").assertIsSelected()
-            onNode(hasText("Ch. 42") and hasText("Standard · Just now")).assertIsDisplayed()
+            onNode(hasText("Ch. 42") and hasText("Standard") and hasText(" · Just now", substring = true)).assertIsDisplayed()
             onAllNodes(isHeading() and hasText("Standard")).assertCountEquals(0)
         }
         assertEquals(listOf("open c2", "close"), library.calls)
@@ -2376,13 +2384,13 @@ class LibraryScreenTest {
         runComposeUiTest {
             setContent { History(entries, heading = true, onOpen = {}, clock = clock) }
 
-            onNodeWithText("Standard · Just now").assertIsDisplayed()
+            onNodeWithText(" · Just now", substring = true).assertIsDisplayed()
             clock.now = readAt + 61.seconds
             mainClock.advanceTimeBy(60_000)
-            onNodeWithText("Standard · 1 minute ago").assertIsDisplayed()
+            onNodeWithText(" · 1 minute ago", substring = true).assertIsDisplayed()
             clock.now = readAt + 125.seconds
             mainClock.advanceTimeBy(60_000)
-            onNodeWithText("Standard · 2 minutes ago").assertIsDisplayed()
+            onNodeWithText(" · 2 minutes ago", substring = true).assertIsDisplayed()
         }
     }
 

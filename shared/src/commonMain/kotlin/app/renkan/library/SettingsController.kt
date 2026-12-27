@@ -82,6 +82,7 @@ class SettingsController(
                     notify(SettingsNotice.Downloads, onDownloadSettingsChanged)
                 DeviceSetting.RefreshSchedule, DeviceSetting.RefreshUnmeteredOnly, DeviceSetting.RefreshBatteryNotLow ->
                     notify(SettingsNotice.Refresh, onRefreshScheduleChanged)
+                DeviceSetting.SetupCompleted, DeviceSetting.NotificationsRequested -> Unit
             }
         }
     }

@@ -99,6 +99,7 @@ import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertTrue
+import kotlin.time.Duration.Companion.hours
 import kotlin.time.Instant
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Job
@@ -281,7 +282,11 @@ class SourcesScreenTest {
     private fun test(state: SourcesState, body: ComposeUiTest.(FakeSources) -> Unit) {
         val sources = FakeSources(state)
         runComposeUiTest {
-            setContent { Box(Modifier.size(500.dp, 1200.dp)) { RenkanApp(darkTheme = false, sources = sources) } }
+            setContent {
+                CompositionLocalProvider(LocalUtcOffset provides { (-8).hours }) {
+                    Box(Modifier.size(500.dp, 1200.dp)) { RenkanApp(darkTheme = false, sources = sources) }
+                }
+            }
             onNodeWithText("Browse").performClick()
             onNodeWithText("Sources").performClick()
             body(sources)
@@ -590,13 +595,13 @@ class SourcesScreenTest {
             onNodeWithText("Link an imported title?").assertIsDisplayed()
             onNodeWithText("Close").performClick()
             onNodeWithText("Add to library").performClick()
-            onNode(hasText("Imported title") and hasText("Collection 1 · first imported 1970-01-01 UTC")).performClick()
+            onNode(hasText("Imported title") and hasText("Collection 1 · first imported 1969-12-31")).performClick()
             val pending = PendingSourceLink(match.editionId, null, 1, Agreement())
             val choice = SourceLinkChoice(match.editionId, match.title, match.collectionNumber, match.firstImported, SourceLinkCounts(1, 0, 0))
             sources.state.update {
                 it.copy(link = pending, browsing = it.browsing?.copy(opened = opened.copy(matchLookup = MatchLookup.Known(), link = choice)))
             }
-            onNodeWithText("Collection 1 · first imported 1970-01-01 UTC").assertExists()
+            onNodeWithText("Collection 1 · first imported 1969-12-31").assertExists()
             onNodeWithText("Link it").performClick()
             assertEquals(listOf("read /1", "add false", "link match imported", "confirm link"), sources.calls)
         }

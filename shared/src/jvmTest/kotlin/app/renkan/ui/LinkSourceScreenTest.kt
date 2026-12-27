@@ -1,5 +1,6 @@
 package app.renkan.ui
 
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertCountEquals
 import androidx.compose.ui.test.assertHeightIsAtLeast
@@ -54,6 +55,7 @@ import app.renkan.source.SourceFixture
 import app.renkan.source.SourceFixture.approveExtension
 import app.renkan.source.SourceGateway
 import app.renkan.source.SourceLinkChoice
+import app.renkan.source.SourceLinkMatch
 import app.renkan.source.SourcePage
 import app.renkan.source.SourceSessions
 import app.renkan.source.SourceStanding
@@ -63,6 +65,7 @@ import kotlin.test.assertEquals
 import kotlin.test.assertFalse
 import kotlin.test.assertNotNull
 import kotlin.test.assertNull
+import kotlin.time.Duration.Companion.hours
 import kotlin.time.Instant
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -315,7 +318,11 @@ class LinkSourceScreenTest {
             counts = SourceLinkCounts(matched = 12, added = 30, missing = 2),
         )
         runComposeUiTest {
-            setContent { RenkanTheme(darkTheme = false) { LinkSourceDialog(choice, "Komga", onConfirm = {}, onCancel = {}) } }
+            setContent {
+                CompositionLocalProvider(LocalUtcOffset provides { 3.hours }) {
+                    RenkanTheme(darkTheme = false) { LinkSourceDialog(choice, "Komga", onConfirm = {}, onCancel = {}) }
+                }
+            }
             onNodeWithText("12 chapters match · 30 are new · 2 the source doesn't list").assertExists()
             onNodeWithText("Every later link of this collection's source will use the same one. A link can't be undone.", substring = true)
                 .assertExists()
@@ -323,8 +330,19 @@ class LinkSourceScreenTest {
                 .assertExists()
             onNodeWithText("Link “Outside title” to Komga").assertExists()
             onNodeWithText("Link it").assertHeightIsAtLeast(48.dp)
-            onNodeWithText("Collection 1 · first imported 2023-11-14 UTC").assertExists()
+            onNodeWithText("Collection 1 · first imported 2023-11-15").assertExists()
         }
+    }
+
+    @Test
+    fun possibleMatchesShowTheLocalImportDay() = runComposeUiTest {
+        val match = SourceLinkMatch(EditionId("e"), "Outside title", 1, Instant.parse("2023-11-15T03:00:00Z"))
+        setContent {
+            CompositionLocalProvider(LocalUtcOffset provides { (-8).hours }) {
+                SourceMatchDialog(listOf(match), onChoose = {}, onKeepApart = {}, onClose = {})
+            }
+        }
+        onNodeWithText("Collection 1 · first imported 2023-11-14").assertExists()
     }
 
     @Test

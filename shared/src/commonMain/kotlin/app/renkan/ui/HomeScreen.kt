@@ -21,8 +21,16 @@ import androidx.compose.material3.NavigationRail
 import androidx.compose.material3.NavigationRailItem
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.focus.onFocusChanged
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -50,6 +58,17 @@ internal fun HomeScreen(
     BoxWithConstraints(Modifier.fillMaxSize()) {
         val rail = roots.size > 1 && maxWidth >= 600.dp
         val bar = roots.size > 1 && !rail
+        var focused by remember { mutableStateOf<HomeRoute?>(null) }
+        val restore = remember(rail, bar) { focused?.takeIf { route -> roots.any { it.route == route } } }
+        val requester = remember { FocusRequester() }
+        if ((bar || rail) && restore != null) LaunchedEffect(rail, requester, restore) {
+            requester.requestFocus()
+        }
+        fun rootFocus(route: HomeRoute) = (if (route == restore) Modifier.focusRequester(requester) else Modifier)
+            .onFocusChanged {
+                if (it.isFocused) focused = route
+                else if (focused == route) focused = null
+            }
         Row(Modifier.fillMaxSize()) {
             if (rail) {
                 NavigationRail {
@@ -59,6 +78,7 @@ internal fun HomeScreen(
                     ) {
                         for (root in roots) key(root.route) {
                             NavigationRailItem(
+                                modifier = rootFocus(root.route),
                                 selected = root.route == selected,
                                 onClick = { navigate(root.route) },
                                 icon = { Icon(root.icon, contentDescription = null) },
@@ -84,6 +104,7 @@ internal fun HomeScreen(
                 if (bar) NavigationBar {
                     for (root in roots) key(root.route) {
                         NavigationBarItem(
+                            modifier = rootFocus(root.route),
                             selected = root.route == selected,
                             onClick = { navigate(root.route) },
                             icon = { Icon(root.icon, contentDescription = null) },

@@ -53,7 +53,7 @@ internal fun LinkSourceDialog(choice: SourceLinkChoice, sourceName: String, onCo
             Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Link “${choice.title}” to $sourceName", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleMedium)
                 Text(
-                    "Collection ${choice.collectionNumber} · first imported ${readAgoInstant(choice.firstImported)}",
+                    "Collection ${choice.collectionNumber} · first imported ${choice.firstImported.localDate()}",
                     style = MaterialTheme.typography.bodyMedium,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
@@ -103,7 +103,7 @@ internal fun SourceMatchDialog(
                     ) {
                         Text(match.title, style = MaterialTheme.typography.titleMedium)
                         Text(
-                            "Collection ${match.collectionNumber} · first imported ${readAgoInstant(match.firstImported)}",
+                            "Collection ${match.collectionNumber} · first imported ${match.firstImported.localDate()}",
                             style = MaterialTheme.typography.bodyMedium,
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
@@ -115,9 +115,6 @@ internal fun SourceMatchDialog(
         dismissButton = { TextButton(modifier = LibraryActionSize, onClick = onClose) { Text("Close") } },
     )
 }
-
-/** The day [instant] names, as the library writes dates. */
-internal fun readAgoInstant(instant: kotlin.time.Instant): String = instant.utcDate()
 
 /** Says why a title that the person chose can't be linked, in the words the reason has. */
 @Composable
