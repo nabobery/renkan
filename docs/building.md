@@ -374,7 +374,9 @@ Open **Download queue** in the library's top bar to see how many chapters are qu
 
 On Android, downloads keep going when you leave this screen or switch to another app. If Android interrupts a download, Renkan keeps the pages it has saved and resumes at the first missing page.
 
-The download notification shows how many chapters are left and tells you if you need to take action. Android 14 and later show downloads you start in the app as user-initiated transfers. Renkan doesn't ask for notification permission yet. If notifications are denied, the notice stays hidden and downloads still run.
+The download notification shows how many chapters are left and tells you if you need to take action. Android 14 and later show downloads you start in the app as user-initiated transfers. Renkan doesn't ask for notification permission yet.
+
+If notifications are off for Renkan or its Downloads channel, downloads still run and the queue shows **Download notifications are off**. Choose **Open settings** to turn notifications on. Renkan checks again when you return. You can mute library refresh notices separately.
 
 A chapter marked **Downloaded** opens without its source, even if the source no longer lists it. A chapter marked **Partly downloaded** still needs the source for the missing pages.
 
