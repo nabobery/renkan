@@ -9,8 +9,9 @@
 // app/src/main/java/eu/kanade/presentation/browse/SourcesScreen.kt
 // app/src/main/java/eu/kanade/presentation/browse/BrowseSourceScreen.kt
 // app/src/main/java/eu/kanade/presentation/browse/GlobalSearchScreen.kt
+// app/src/main/java/eu/kanade/tachiyomi/ui/browse/source/browse/SourceFilterDialog.kt
 // Licensed under the Apache License, Version 2.0.
-// Renkan changed the screens to group sources by availability, use its own account and setup actions,
+// Renkan changed the screens to group sources by availability, use its own account, setup and saved search actions,
 // show covers only when browsing one source and offer paging and retries for each source separately.
 
 package app.renkan.ui
@@ -35,6 +36,7 @@ import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListScope
 import androidx.compose.foundation.lazy.items
@@ -66,6 +68,11 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalSoftwareKeyboardController
 import androidx.compose.ui.platform.LocalUriHandler
@@ -388,8 +395,25 @@ internal fun SourceBrowseScreen(
     val find = { sources.list(SourceQuery.Search(search.trim(), browsing.filters)) }
     val submit = searching(find)
     backHandler(filtering) { filtering = false }
+    val selection = rememberSearchSelection(browsing, search.trim(), filtering)
+    val repeatSearch = { query: SourceQuery.Search ->
+        filtering = false
+        search = query.text
+        sources.list(query)
+    }
+    if (naming && (shown == null || !selection.canSave)) {
+        SideEffect { naming = false }
+    } else if (naming && shown != null) {
+        SaveSearchDialog(shown.text, browsing.saved, onDismiss = { naming = false }) {
+            naming = false
+            sources.saveSearch(it)
+        }
+    }
     if (filtering) {
-        SourceFiltersScreen(browsing, state, sources, onBack = { filtering = false }) {
+        SourceFiltersScreen(
+            browsing, state, sources, onBack = { filtering = false },
+            selection = selection, onSave = { naming = true }, onSavedSearch = repeatSearch, backHandler = backHandler,
+        ) {
             filtering = false
             find()
         }
@@ -418,10 +442,7 @@ internal fun SourceBrowseScreen(
                     }
                 }
                 browsing.offersProblem?.let { FiltersProblem(it, sources) }
-                SavedSearches(browsing, shown, sources, onSave = { naming = true }) {
-                    search = it.text
-                    sources.list(it)
-                }
+                SavedSearches(browsing.saved, selection, sources, onSave = { naming = true }, onSearch = repeatSearch)
             }
         }
         // A source may list a title twice. Appending a page keeps both positions stable.
@@ -439,44 +460,64 @@ internal fun SourceBrowseScreen(
             }
         }
     }
-    if (naming && shown != null) {
-        SaveSearchDialog(shown.text, browsing.saved, onDismiss = { naming = false }) {
-            naming = false
-            sources.saveSearch(it)
-        }
-    }
 }
 
-/** The searches kept for the source, and a way to keep or delete the one [shown]. */
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-private fun SavedSearches(browsing: Browsing, shown: SourceQuery.Search?, sources: Sources, onSave: () -> Unit, onSearch: (SourceQuery.Search) -> Unit) {
-    val current = browsing.saved.firstOrNull { it.query.text == shown?.text && it.query.filters.toSet() == shown.filters.toSet() }
-    if (browsing.saved.isNotEmpty()) {
+internal fun SavedSearches(
+    savedSearches: List<SavedSearch>,
+    selection: SearchSelection,
+    sources: Sources,
+    onSave: (() -> Unit)? = null,
+    onSearch: (SourceQuery.Search) -> Unit,
+) {
+    val current = selection.saved
+    if (savedSearches.isNotEmpty()) {
         Text("Saved searches", Modifier.semantics { heading() }, style = MaterialTheme.typography.titleSmall)
-        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            for (saved in browsing.saved) FilterChip(saved == current, onClick = { onSearch(saved.query) }, label = { Text(saved.name) })
+        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+            for (saved in savedSearches) {
+                key(saved.id.value) {
+                    FilterChip(
+                        selected = saved == current,
+                        onClick = { onSearch(saved.query) },
+                        modifier = Modifier.widthIn(max = 280.dp).heightIn(min = 48.dp),
+                        label = { Text(saved.name, maxLines = 2, overflow = TextOverflow.Ellipsis) },
+                    )
+                }
+            }
         }
     }
     when {
         current != null -> TextButton(onClick = { sources.deleteSearch(current) }) { Text("Delete the saved search “${current.name}”") }
-        shown != null -> TextButton(onClick = onSave) { Text("Save this search…") }
+        selection.canSave && onSave != null -> TextButton(onClick = onSave) { Text("Save this search…") }
     }
 }
 
 @Composable
 private fun SaveSearchDialog(text: String, saved: List<SavedSearch>, onDismiss: () -> Unit, onSave: (String) -> Unit) {
-    var name by rememberSaveable { mutableStateOf(text) }
+    var name by rememberSaveable(text) { mutableStateOf(text.take(MAX_NAME)) }
+    val trimmed = name.trim()
     AlertDialog(
         onDismissRequest = onDismiss,
-        title = { Text("Save this search") },
+        modifier = Modifier.onPreviewKeyEvent {
+            if (it.key != Key.Escape || it.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+            onDismiss()
+            true
+        },
+        title = { Text("Save this search", Modifier.semantics { heading() }) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
-                OutlinedTextField(name, onValueChange = { name = it.take(MAX_NAME) }, label = { Text("Name") }, singleLine = true)
-                if (saved.any { it.name == name.trim() }) Text("This replaces the saved search with that name.")
+            Column(Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                OutlinedTextField(
+                    name, onValueChange = { name = it.take(MAX_NAME) }, label = { Text("Name") }, singleLine = true,
+                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                    keyboardActions = KeyboardActions(onDone = { if (trimmed.isNotEmpty()) onSave(trimmed) }),
+                )
+                if (saved.any { it.name == trimmed }) {
+                    Text("This replaces the saved search with that name.", Modifier.semantics { liveRegion = LiveRegionMode.Polite })
+                }
             }
         },
-        confirmButton = { TextButton(onClick = { onSave(name) }, enabled = name.isNotBlank()) { Text("Save") } },
+        confirmButton = { TextButton(onClick = { onSave(trimmed) }, enabled = trimmed.isNotEmpty()) { Text("Save") } },
         dismissButton = { TextButton(onClick = onDismiss) { Text("Cancel") } },
     )
 }

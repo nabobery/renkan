@@ -96,3 +96,10 @@ Renkan's extension repository and catalog screens are based on these files under
   app/src/main/java/eu/kanade/presentation/browse/ExtensionsScreen.kt
 
 Renkan changed the sections, repository actions and extension rows to show saved lists, approvals and source details.
+
+Renkan adapted the source filters and saved searches in SourceFiltersScreen.kt and SourcesScreen.kt
+from app/src/main/java/eu/kanade/tachiyomi/ui/browse/source/browse/SourceFilterDialog.kt in both projects.
+- Mihon (https://github.com/mihonapp/mihon), commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e
+- Komikku (https://github.com/komikku-app/komikku), commit 1cda457c90aa92fee885c73ecf4037641ca8e107
+
+Apache License 2.0. Renkan changed the groups, controls and saved search actions to use its own source data.
