@@ -15,7 +15,9 @@ data class NextUnreadChapter(
     val downloaded: Boolean,
     /** A download request for the chapter exists, in any state. */
     val requested: Boolean,
+    val awaitingAccount: Boolean = false,
 ) {
+    val needsDownload: Boolean get() = !downloaded && !requested
     val unread: Boolean get() = listed && !completed && !claimed
 }
 
@@ -31,7 +33,7 @@ object NextUnread {
         require(count > 0) { "A count must be positive" }
         require(chapters.distinctBy { it.id }.size == chapters.size) { "A chapter is given more than once" }
         return chapters.asSequence()
-            .filter { it.unread && !it.downloaded && !it.requested }
+            .filter { it.unread && it.needsDownload }
             .take(count)
             .map { it.id }
             .toList()
