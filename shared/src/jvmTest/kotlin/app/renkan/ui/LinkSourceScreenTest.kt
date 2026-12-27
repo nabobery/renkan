@@ -261,7 +261,7 @@ class LinkSourceScreenTest {
                     onAllNodes(hasText(text, substring = true) or hasContentDescription(text, substring = true), useUnmergedTree = true)
                         .assertCountEquals(0)
                 }
-                onNode(hasText("First chapter") and hasText("Read") and hasClickAction()).performClick()
+                onNode(hasText("First chapter") and hasClickAction()).performClick()
             }
             val reader = withTimeout(10_000) { library.reader.filterNotNull().first() }
             assertEquals("First chapter", reader.title)

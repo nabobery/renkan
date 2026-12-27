@@ -376,8 +376,11 @@ class SourcesScreenTest {
         onNode(isHeading() and hasText("Seed")).assertIsDisplayed()
         onNodeWithText("Home").assertIsDisplayed()
         onNode(isHeading() and hasText("1 chapter")).assertIsDisplayed()
-        onNode(hasText("Departure") and hasText("North") and hasText("Read") and hasClickAction())
-            .assertHeightIsAtLeast(48.dp).performClick()
+        val row = onNode(hasText("Departure") and hasText("North") and hasClickAction())
+        val semantics = row.fetchSemanticsNode().config
+        assertEquals("Read", semantics[SemanticsActions.OnClick].label)
+        assertEquals(listOf("Departure", "North"), semantics[SemanticsProperties.Text].map { it.text })
+        row.assertHeightIsAtLeast(48.dp).performClick()
         onNodeWithText("Add to library").assertIsDisplayed()
         onNodeWithContentDescription("Back to the list").performClick()
         onNode(hasSetTextAction() and hasText("seed")).assertIsDisplayed()
@@ -429,11 +432,53 @@ class SourcesScreenTest {
         onNodeWithText("One").assertIsDisplayed()
         assertTrue(showsCover(Color.Cyan))
         sources.state.update { it.copy(sources = listOf(ready.copy(connection = ready.connection + 1))) }
+        onNode(polite and hasText(SourceProblem.Unavailable.explanation())).assertIsDisplayed()
+        onAllNodes(polite).assertCountEquals(1)
+        sources.state.update { it.copy(notice = "The library changed.") }
+        onNode(polite and hasText("The library changed.")).assertIsDisplayed()
         onNodeWithText(SourceProblem.Unavailable.explanation()).assertIsDisplayed()
+        onAllNodes(polite).assertCountEquals(1)
         onNodeWithText("One").assertDoesNotExist()
         onNodeWithText("Add to library").assertDoesNotExist()
         assertFalse(showsCover(Color.Cyan))
         assertEquals(listOf<Long?>(ready.connection), sources.coversFrom)
+    }
+
+    private fun pendingLink(): SourcesState {
+        val choice = SourceLinkChoice(EditionId("imported"), "Imported title", 1, Instant.fromEpochMilliseconds(1_000), SourceLinkCounts(1, 0, 0))
+        val pending = PendingSourceLink(choice.editionId, null, 1, Agreement())
+        val opened = OpenedTitle(seed, listOf(RemoteChapterListing("/1", "One")), link = choice)
+        return SourcesState(loaded = true, sources = listOf(ready), link = pending, browsing = Browsing(ready.id, opened = opened, connection = ready.connection))
+    }
+
+    @Test
+    fun doubleClickingLinkItConfirmsOnlyOnce() = test(pendingLink()) { sources ->
+        onNodeWithText("Link to Home").performClick()
+        val confirm = onNodeWithText("Link it").fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+        runOnIdle {
+            confirm()
+            confirm()
+        }
+        onNodeWithText("Link it").assertDoesNotExist()
+        assertEquals(listOf("confirm link"), sources.calls)
+    }
+
+    @Test
+    fun backWhileReviewingALinkNeverConfirmsIt() = runComposeUiTest {
+        val sources = FakeSources(pendingLink())
+        lateinit var back: () -> Unit
+        setContent {
+            RenkanApp(darkTheme = false, sources = sources, backHandler = { enabled, action -> if (enabled) back = action })
+        }
+        onNodeWithText("Sources").performClick()
+        onNodeWithText("Link to Home").performClick()
+        val confirm = onNodeWithText("Link it").assertIsDisplayed().fetchSemanticsNode().config[SemanticsActions.OnClick].action!!
+        runOnIdle {
+            back()
+            confirm()
+        }
+        onNodeWithText("Link it").assertDoesNotExist()
+        assertEquals(listOf("open null"), sources.calls)
     }
 
     @Test
@@ -538,7 +583,7 @@ class SourcesScreenTest {
             onNodeWithText("Close").performClick()
             assertEquals(emptyList(), sources.calls)
             onNodeWithText("Imported title", substring = true, useUnmergedTree = true).assertDoesNotExist()
-            onNode(hasText("One") and hasText("Read")).performClick()
+            onNode(hasText("One") and hasClickAction()).performClick()
             onNodeWithText("Link an imported title?").assertIsDisplayed()
             onNodeWithText("Close").performClick()
             onNodeWithText("Add to library").performClick()
