@@ -105,7 +105,7 @@ class ChapterDownloader(
             trying { source.openForDownload(chapterId) }.use { opening ->
                 revision = opening.revision
                 admit(opening)
-                keepMissing(chapterId, opening)
+                keepMissing(chapterId, opening).also { if (it == ChapterDownloadResult.Complete) store.onCompleted() }
             }
         } catch (failure: Throwable) {
             outcomeOf(failure, chapterId, revision)

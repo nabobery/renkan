@@ -511,6 +511,7 @@ internal class SqlLibraryWriter(connection: SQLiteConnection) : SqlLibraryReader
             """,
             chapterId.value, generation,
         )
+        execute("UPDATE offline_copy SET eligible_since = NULL WHERE chapter_id = ?", chapterId.value)
         ReadingProgress(chapterId, generation, null, null, null)
     }
 

@@ -239,6 +239,7 @@ class DownloadQueue(
             check(!started) { "The download queue runs once per process." }
             started = true
         }
+        store.withDownloadStopped = ::stopping
         return scope.launch { run() }
     }
 

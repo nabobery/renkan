@@ -39,6 +39,7 @@ import java.awt.event.WindowAdapter
 import java.awt.event.WindowEvent
 import java.nio.file.Files
 import java.nio.file.Path
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -52,9 +53,14 @@ fun main() {
     lateinit var backups: DesktopRestores
     lateinit var library: LibraryController
     val shown = MutableStateFlow(false)
-    val offlineStore = LazyOfflineStore { OfflineStore.open(data.resolve("offline"), library.openDatabase()) }
+    val libraryReady = CompletableDeferred<LibraryController>()
+    val offlineStore = LazyOfflineStore {
+        val owner = libraryReady.await()
+        OfflineStore.open(data.resolve("offline"), owner.openDatabase(), onCompleted = owner::downloadCompleted)
+    }
+    val store = offlineStore::get
     val downloads = DownloadRuntime(
-        { library.openDatabase() }, offlineStore::get, DesktopDownloadSource, shown, DesktopNetworkPolicy(), scope, canRequest = false,
+        { library.openDatabase() }, store, DesktopDownloadSource, shown, DesktopNetworkPolicy(), scope, canRequest = false,
     )
     library = LibraryController(
         databasePath = data.resolve("library.db").toString(),
@@ -69,7 +75,9 @@ fun main() {
         onEditionRemoved = { downloads.queue?.editionRemoved(it) },
         beforeReading = { backups.current()::end },
         downloads = downloads.readerRequests,
+        offlineStore = store,
     )
+    libraryReady.complete(library)
     val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Desktop.run { inputBytes + tileBytes } - OTHER_HEAP_BYTES
     backups = DesktopRestores(library, data.resolve("backups"), available, scope)
     val backupWindow = backups.openWindow(picker.backups)

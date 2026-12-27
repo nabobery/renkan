@@ -17,7 +17,7 @@ class LibrarySchemaTest {
         withLibrary(path) {}
 
         withRawConnection(path) { connection ->
-            assertEquals(22, connection.long("PRAGMA user_version"))
+            assertEquals(23, connection.long("PRAGMA user_version"))
             assertEquals(renkanApplicationId, connection.long("PRAGMA application_id"))
             assertEquals(
                 listOf(
@@ -158,6 +158,24 @@ class LibrarySchemaTest {
             }
         }
         assertEquals(emptyList(), integrityProblems(path))
+    }
+
+    @Test
+    fun completionRequiresABooleanRereadFlag() = libraryTest { path ->
+        withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
+        withRawConnection(path) { connection ->
+            connection.execSQL("PRAGMA foreign_keys = ON")
+            connection.execSQL(
+                "INSERT INTO chapter_completion (chapter_id, generation, manifest_revision_id) SELECT chapter_id, 0, id FROM manifest_revision LIMIT 1",
+            )
+            assertEquals(0, connection.long("SELECT rereading FROM chapter_completion"))
+            connection.execSQL("UPDATE chapter_completion SET rereading = 1")
+            for (value in listOf("-1", "2", "NULL")) {
+                val failure = assertFailsWith<SQLiteException> { connection.execSQL("UPDATE chapter_completion SET rereading = $value") }
+                assertTrue("constraint failed" in failure.message.orEmpty(), failure.message)
+            }
+            assertEquals(1, connection.long("SELECT rereading FROM chapter_completion"))
+        }
     }
 
     @Test
@@ -698,16 +716,16 @@ class LibrarySchemaTest {
     @Test
     fun newerSchemaIsRefusedWithoutChangingTheFile() = libraryTest { path ->
         withLibrary(path) { db -> db.write { it.importEdition(SyntheticSeed.standard) } }
-        rawExecute(path, "PRAGMA user_version = 23")
+        rawExecute(path, "PRAGMA user_version = 24")
 
         val failure = assertFailsWith<UnsupportedLibraryDatabaseException> { LibraryDatabase.open(path) }
 
-        assertEquals("The library uses schema version 23. This build supports version 22.", failure.message)
+        assertEquals("The library uses schema version 24. This build supports version 23.", failure.message)
         withRawConnection(path) { connection ->
-            assertEquals(23, connection.long("PRAGMA user_version"))
+            assertEquals(24, connection.long("PRAGMA user_version"))
             assertEquals(5, connection.long("SELECT count(*) FROM chapter"))
         }
-        rawExecute(path, "PRAGMA user_version = 22")
+        rawExecute(path, "PRAGMA user_version = 23")
         assertEquals(SyntheticSeed.standard.chapters.size, withLibrary(path) { it.counts() }.chapters)
     }
 
@@ -1077,6 +1095,12 @@ class LibrarySchemaTest {
                 val failure = assertFailsWith<SQLiteException>(case) { connection.execSQL(sql) }
                 assertTrue("constraint failed" in failure.message.orEmpty(), "$case: ${failure.message}")
             }
+            for (value in listOf("'yesterday'", "0.5")) {
+                val failure = assertFailsWith<SQLiteException> { connection.execSQL("UPDATE offline_copy SET eligible_since = $value") }
+                assertTrue("INTEGER column offline_copy.eligible_since" in failure.message.orEmpty(), failure.message)
+            }
+            connection.execSQL("UPDATE offline_copy SET eligible_since = 123 WHERE id = '$second'")
+            assertEquals(123, connection.long("SELECT eligible_since FROM offline_copy WHERE id = '$second'"))
             assertEquals(listOf("$first|p1|10", "$second|p3|1"), connection.rows("SELECT copy_id, page_id, byte_count FROM offline_page ORDER BY copy_id"))
             assertEquals(listOf("partial", "complete", "releasing"), connection.texts("SELECT state FROM offline_copy ORDER BY created_at"))
             connection.execSQL("DELETE FROM offline_page WHERE copy_id = '$first'")

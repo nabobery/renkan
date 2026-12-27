@@ -384,6 +384,16 @@ If notifications are off for Renkan or its Downloads channel, downloads still ru
 
 A chapter marked **Downloaded** opens without its source, even if the source no longer lists it. A chapter marked **Partly downloaded** still needs the source for the missing pages.
 
+In the library, open **Download storage** near **Add folder** to see how much space downloads use in total and per title, and which rule is active.
+
+Choose **Keep** to protect a copy. **Stop keeping** can release it immediately. To remove an unprotected copy yourself, choose **Delete**, then **Delete download**. Your reading progress stays.
+
+**Release completed downloads** is **Off** by default. **After a delay** releases completed chapters after the number of days you set. **Keep last per title** keeps the last few completed chapters in chapter order. You choose how many. Choose **Preview** to see which copies Renkan would release now, then **Apply rule**.
+
+These rules never release partial or kept copies, or chapters that are bookmarked, unread or open. If you reopen a completed chapter to reread it, it stays protected until you choose **Mark as unread**.
+
+If you choose **Use new pages**, Renkan can release the earlier copy once the new download finishes, even with the rule set to **Off**. Choose **Keep** first to save the earlier copy.
+
 ### Websites
 
 - For a website, **Set up** names the sites that the repository lists for the source. Only its first address is chosen beforehand. The extension reaches no other site until you allow it. Each approval is for one address, with its scheme, host and port, and not for a whole domain.

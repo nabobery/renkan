@@ -69,7 +69,7 @@ class SettingsController(
 
     internal fun dismissNotice(notice: SettingsNotice) = updateReady { copy(notices = notices - notice) }
 
-    internal fun <T> set(setting: DeviceSetting<T>, value: T) = submit(SettingsEdit.Device(setting)) {
+    internal fun <T> set(setting: DeviceSetting.Direct<T>, value: T) = submit(SettingsEdit.Device(setting)) {
         val (changed, snapshot) = database().write { writer ->
             val changed = writer.settings[setting] != value
             if (changed) writer.settings[setting] = value

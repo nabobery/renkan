@@ -10,6 +10,7 @@ import androidx.compose.ui.test.hasAnyAncestor
 import androidx.compose.ui.test.hasScrollToNodeAction
 import androidx.compose.ui.test.hasSetTextAction
 import androidx.compose.ui.test.isDialog
+import androidx.compose.ui.test.isPopup
 import androidx.compose.ui.test.onRoot
 import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.swipeUp
@@ -56,21 +57,29 @@ import app.renkan.library.LibraryQuestion
 import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.OutsideTitleDetails
+import app.renkan.library.SettingsController
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
 import app.renkan.library.downloads.ChapterChoice
+import app.renkan.library.downloads.DownloadStorage
+import app.renkan.library.downloads.DownloadUsage
 import app.renkan.library.downloads.Downloads
+import app.renkan.library.downloads.Retention
+import app.renkan.library.downloads.RetentionPreview
+import app.renkan.library.downloads.StoredDownload
 import app.renkan.library.offline.ChapterDownloadResult
 import app.renkan.library.offline.ChapterDownloader
 import app.renkan.library.offline.DownloadController
+import app.renkan.library.offline.RetentionPass
 import app.renkan.library.offline.queueFixture
-import app.renkan.library.storage.libraryTest
 import app.renkan.library.offline.queueTest
 import app.renkan.library.storage.AccountConfirmation
 import app.renkan.library.storage.DownloadOrigin
 import app.renkan.library.storage.DownloadState
 import app.renkan.library.storage.DownloadStatus
+import app.renkan.library.storage.OfflineCopyId
+import app.renkan.library.storage.libraryTest
 import app.renkan.library.storage.CategoryImpact
 import app.renkan.library.storage.ImportedOrigin
 import app.renkan.library.storage.ListingPage
@@ -534,6 +543,62 @@ class LibraryScreenTest {
     private fun entry(chapterId: String, edition: LibraryEdition, title: String, minutesAgo: Int) = LibraryHistoryEntry(
         ChapterId(chapterId), edition.id, title, edition.seriesTitle, edition.editionName, Clock.System.now() - minutesAgo.minutes,
     )
+
+    @Test
+    fun queueAndStorageOpenSeparatelyFromTheLibrary() = queueTest {
+        val library = object : LocalLibrary by FakeLibrary(LibraryState(loaded = true, categoriesCurrent = true)) {
+            override val downloadStorage = object : DownloadStorage {
+                override suspend fun usage() = DownloadUsage(Retention.Off, emptyList())
+                override suspend fun preview(rule: Retention) = error("Unexpected preview")
+                override suspend fun apply(preview: RetentionPreview) = error("Unexpected rule")
+                override suspend fun keep(id: OfflineCopyId, kept: Boolean) = error("Unexpected copy")
+                override suspend fun delete(download: StoredDownload) = error("Unexpected deletion")
+            }
+        }
+        val downloads = DownloadController(db, gateway, queue, scope)
+        runComposeUiTest {
+            setContent { RenkanApp(library = library, downloads = downloads, darkTheme = false) }
+            onNodeWithContentDescription("Download queue").performClick()
+            onNodeWithText("Download queue").assertExists()
+            onNodeWithContentDescription("Back").performClick()
+            onNodeWithText("Download storage").performClick()
+            onNodeWithText("No downloads").assertExists()
+            onNodeWithContentDescription("Back").performClick()
+            onNodeWithText("Add CBZ file").assertExists()
+        }
+    }
+
+    @Test
+    fun theLibraryMenuOpensStorageAndSettingsOnANarrowScreen() = queueTest {
+        val state = LibraryState(loaded = true, editions = listOf(standard), removed = listOf(collector))
+        val library = object : LocalLibrary by FakeLibrary(state) {
+            override val downloadStorage = RetentionPass(db, store)
+        }
+        val settings = SettingsController({ db }, scope)
+        try {
+            runComposeUiTest {
+                setContent {
+                    Box(Modifier.size(360.dp, 640.dp)) {
+                        RenkanApp(library = library, settings = settings)
+                    }
+                }
+                onNodeWithText("Download storage").assertIsDisplayed()
+                onNodeWithContentDescription("Library menu").performClick()
+                onNodeWithText("Categories").assertIsDisplayed()
+                onNodeWithText("Removed (1)").assertIsDisplayed()
+                onNode(hasText("Download storage") and hasAnyAncestor(isPopup())).performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("No downloads").fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithContentDescription("Back").performClick()
+                onNodeWithContentDescription("Library menu").performClick()
+                onNodeWithText("Settings").performClick()
+                waitUntil(timeoutMillis = 10_000) { onAllNodesWithText("Pause downloads").fetchSemanticsNodes().isNotEmpty() }
+                onNodeWithContentDescription("Back").performClick()
+                onNodeWithText("Download storage").assertIsDisplayed()
+            }
+        } finally {
+            settings.close()
+        }
+    }
 
     @Test
     fun aNarrowLibraryKeepsRoomForDownloadsSettingsAndSourceActions() = queueTest {

@@ -308,6 +308,23 @@ class ClaimedPlaceStorageTest {
         assertEquals(emptyList(), integrityProblems(path))
     }
 
+    @Test
+    fun anImportedReadClaimAloneDoesNotQualifyADownloadForRelease() = libraryTest { path ->
+        val (_, chapter) = claimed(path, isRead = true)
+        linkFile(path, chapter, pages = 1)
+        val revision = lastRevision(path, chapter)
+        withLibrary(path) { db ->
+            db.write {
+                val copy = it.offline.begin(chapter, revision.id, later)
+                val state = it.offline.keepPage(copy.id, revision.pages.single().id, DIGEST, 1_200, later)
+                assertEquals(OfflineCopyState.Complete, state)
+            }
+            assertEquals(false, db.read { it.offline.inventory().single().read })
+            db.write { it.markRead(chapter, revision.id, 0) }
+            assertEquals(true, db.read { it.offline.inventory().single().read })
+        }
+    }
+
     private companion object {
         /** 64 lowercase hex digits, as a page digest is stored. */
         const val DIGEST = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"

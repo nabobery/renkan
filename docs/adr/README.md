@@ -39,5 +39,6 @@ Architecture decision records capture durable technical choices and their conseq
 | [0033](./0033-downloads-on-metered-networks.md) | Downloads on metered networks, with Android's default network mapped to a kind, captive portals unknown, a VPN on API 28 metered, the system default network followed on API 26 and 27, and the desktop always unmetered |
 | [0034](./0034-downloading-in-the-background.md) | Downloading in the background on Android, with jobs holding the application queue and notifications that name no title |
 | [0035](./0035-refreshing-the-library-on-a-schedule.md) | Refreshing the library on a schedule, one resumable run at a time with a result per title, the latest finished run kept, and titles and hidden categories chosen on the device |
+| [0036](./0036-keeping-and-releasing-downloads.md) | Keeping and releasing downloads, previewing a retention rule and counting stored page bytes |
 
 An accepted ADR may be superseded by a later ADR. Do not silently edit its decision to describe a different design.

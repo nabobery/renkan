@@ -81,6 +81,8 @@ fun RenkanApp(
         var showingDownloads by rememberSaveable { mutableStateOf(false) }
         var showingRepositories by rememberSaveable { mutableStateOf(false) }
         var showingSources by rememberSaveable { mutableStateOf(false) }
+        val storage = library?.downloadStorage
+        var showingStorage by rememberSaveable { mutableStateOf(false) }
         var showingSettings by rememberSaveable(settings) { mutableStateOf(false) }
         var showingSchedule by rememberSaveable { mutableStateOf(false) }
         var showingExport by rememberSaveable { mutableStateOf(false) }
@@ -149,6 +151,7 @@ fun RenkanApp(
             sources.search("")
             sources.resumeSearch()
             showingDownloads = false
+            showingStorage = false
             showingRepositories = false
             showingSettings = false
             showingSchedule = false
@@ -191,6 +194,13 @@ fun RenkanApp(
                 )
             }
             state.question?.let { QuestionDialog(it) }
+        } else if (storage != null && showingStorage) {
+            val leaveStorage: () -> Unit = {
+                showingStorage = false
+                library.retryListing()
+            }
+            backHandler(true, leaveStorage)
+            key(storage) { DownloadStorageScreen(storage, onBack = leaveStorage) }
         } else if (paired != null && showingBackup) {
             key(paired, library, visit) {
                 backHandler(true, leaveBackup)
@@ -259,6 +269,7 @@ fun RenkanApp(
                             }),
                             onRefresh = sources?.let { it::refresh },
                             onCheckBackup = if (paired == null) null else ({ if (window == null || !leavingBackup) checkingBackup = true }),
+                            onDownloadStorage = storage?.let { { showingStorage = true } },
                             onSettings = if (settings == null) null else ({ showingSettings = true }),
                             onScheduledBackups = if (schedule == null) null else ({ showingSchedule = true }),
                             backupNotice = schedule?.state?.collectAsState()?.value?.notice,
