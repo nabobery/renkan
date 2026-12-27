@@ -416,6 +416,7 @@ class ChapterReadingTest {
         try {
             runComposeUiTest {
                 setContent { RenkanApp(library = library, backups = observer) }
+                onNodeWithText("More").performClick()
                 onNodeWithText("Check a backup").performClick()
                 val choose = onNodeWithText("Choose a file").retainedClick()
                 runBlocking { open().firstShown() }

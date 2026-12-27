@@ -3,8 +3,10 @@ package app.renkan.ui
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
 import androidx.compose.runtime.CompositionLocalProvider
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Canvas
@@ -279,6 +281,7 @@ class SourcesScreenTest {
         val sources = FakeSources(state)
         runComposeUiTest {
             setContent { Box(Modifier.size(500.dp, 1200.dp)) { RenkanApp(darkTheme = false, sources = sources) } }
+            onNodeWithText("Browse").performClick()
             onNodeWithText("Sources").performClick()
             body(sources)
         }
@@ -579,12 +582,167 @@ class SourcesScreenTest {
         onNodeWithText("In your library").assertIsDisplayed()
         onNodeWithContentDescription("Back to the list").performClick()
         onNodeWithContentDescription("Back to sources").performClick()
-        onNodeWithContentDescription("Back to library").performClick()
+        onNodeWithContentDescription("Back to Browse").performClick()
+        onNodeWithText("Sources").assertIsDisplayed()
+        onNodeWithText("Library").performClick()
         onNodeWithText("Your library is empty").assertIsDisplayed()
         assertEquals(
-            listOf("browse s", "more", "list Search(text=se, filters=[])", "open /seed", "read /2", "add false", "add true", "open null", "browse null"),
+            listOf("browse s", "more", "list Search(text=se, filters=[])", "open /seed", "read /2", "add false", "add true", "open null", "browse null", "pause", "browse null"),
             sources.calls,
         )
+    }
+
+    @Test
+    fun platformBackLeavesOneLevelAtATimeAndPreservesAnotherWindowsLink() = runComposeUiTest {
+        val link = PendingSourceLink(EditionId("linked"), null, 1, Agreement())
+        val sources = FakeSources(SourcesState(
+            loaded = true, sources = listOf(ready), link = link,
+            browsing = Browsing(
+                ready.id, opened = OpenedTitle(seed),
+                offers = SourceAbilities(true, listOf(SourceFilter.Toggle("Unread", false))),
+            ),
+        ))
+        val handlers = mutableListOf<() -> Unit>()
+        fun back() = handlers.last().invoke()
+        setContent {
+            RenkanApp(sources = sources, backHandler = { enabled, action ->
+                if (enabled) DisposableEffect(action) {
+                    handlers.add(action)
+                    onDispose { handlers.remove(action) }
+                }
+            })
+        }
+        onNodeWithText("Browse").performClick()
+        onNodeWithText("Sources").performClick()
+        onNodeWithContentDescription("Back to the list").assertExists()
+        runOnIdle { back() }
+        onNodeWithContentDescription("Back to sources").assertExists()
+        assertEquals(listOf("open null"), sources.calls)
+        onNodeWithText("Filters").performClick()
+        onNodeWithText("Search with these").assertExists()
+        runOnIdle { back() }
+        onNodeWithContentDescription("Back to sources").assertExists()
+        assertEquals(listOf("open null"), sources.calls)
+        assertTrue(link.agreement.active)
+        assertEquals(link, sources.state.value.link)
+        runOnIdle { back() }
+        onNodeWithContentDescription("Back to Browse").assertExists()
+        assertTrue(link.agreement.active)
+        assertEquals(link, sources.state.value.link)
+        runOnIdle { back() }
+        onNodeWithText("Sources").assertExists()
+        assertTrue(link.agreement.active)
+        assertTrue(sources.state.value.link === link)
+        assertEquals(listOf("open null", "browse null", "pause", "browse null"), sources.calls)
+        runOnIdle { back() }
+        onNodeWithText("Your library is empty").assertExists()
+        assertTrue(handlers.isEmpty())
+        assertEquals(1, sources.calls.count { it == "pause" })
+    }
+
+    @Test
+    fun recreatingWhileBrowsingKeepsTheSource() = recreateSources(openTitle = false)
+
+    @Test
+    fun recreatingWithATitleOpenKeepsTheTitleAndAnotherWindowsLink() = recreateSources(openTitle = true)
+
+    private fun recreateSources(openTitle: Boolean) = runComposeUiTest {
+        val sources = FakeSources(SourcesState(loaded = true, sources = listOf(ready)))
+        var attached by mutableStateOf(true)
+        setContent {
+            val saved = rememberSaveableStateHolder()
+            if (attached) saved.SaveableStateProvider("app") { RenkanApp(sources = sources) }
+        }
+        onNodeWithText("Browse").performClick()
+        onNodeWithText("Sources").performClick()
+        browseHome().performClick()
+        sources.state.update { it.copy(browsing = Browsing(ready.id, titles = listOf(seed))) }
+        val other = PendingSourceLink(EditionId("other"), null, 1, Agreement())
+        if (openTitle) {
+            onNodeWithText("Seed").performClick()
+            sources.state.update { it.copy(link = other) }
+        }
+        val back = if (openTitle) "Back to the list" else "Back to sources"
+        onNodeWithContentDescription(back).assertExists()
+        sources.calls.clear()
+        attached = false
+        waitForIdle()
+        attached = true
+        waitForIdle()
+        assertEquals(emptyList(), sources.calls)
+        if (openTitle) {
+            assertTrue(sources.state.value.link === other)
+            assertTrue(other.agreement.active)
+        }
+        onNodeWithContentDescription(back).assertExists()
+        onNodeWithText("Seed").assertExists()
+    }
+
+    @Test
+    fun backToLibraryPreservesAnotherWindowsPendingLink() = runComposeUiTest {
+        val sources = FakeSources(SourcesState(loaded = true, sources = listOf(ready)))
+        setContent { RenkanApp(sources = sources) }
+        onNodeWithText("Browse").performClick()
+        onNodeWithText("Sources").performClick()
+        val other = PendingSourceLink(EditionId("other"), null, 1, Agreement())
+        sources.state.update { it.copy(link = other) }
+        onNodeWithContentDescription("Back to Browse").performClick()
+        onNodeWithText("Sources").assertIsDisplayed()
+        onNodeWithText("Library").performClick()
+        onNodeWithText("Your library is empty").assertIsDisplayed()
+        assertTrue(sources.state.value.link === other)
+        assertTrue(other.agreement.active)
+        assertEquals(listOf("pause", "browse null"), sources.calls)
+    }
+
+    @Test
+    fun replacingSourcesEndsOnlyTheFormerFlowAndRevokesItsBack() = runComposeUiTest {
+        val link = PendingSourceLink(EditionId("old"), null, 1, Agreement())
+        val first = FakeSources(SourcesState(loaded = true, sources = listOf(ready), link = link))
+        val second = FakeSources(SourcesState(loaded = true, sources = listOf(work)))
+        var owner by mutableStateOf(first)
+        lateinit var back: () -> Unit
+        setContent { RenkanApp(sources = owner, backHandler = { enabled, action -> if (enabled) back = action }) }
+        onNodeWithText("Browse").performClick()
+        onNodeWithText("Sources").performClick()
+        val stale = runOnIdle { back.also { owner = second } }
+        onNodeWithText("Work").assertExists()
+        runOnIdle { stale() }
+        onNodeWithText("Work").assertExists()
+        assertEquals(listOf("pause", "browse null"), first.calls)
+        assertTrue(first.state.value.link === link)
+        assertTrue(link.agreement.active)
+        assertEquals(emptyList(), second.calls)
+        runOnIdle { back() }
+        onNodeWithText("Sources").assertExists()
+        assertEquals(listOf("pause", "browse null"), second.calls)
+    }
+
+    @Test
+    fun aSearchRestoredWithoutSourcesStaysInTheLibraryWhenTheyReturn() = runComposeUiTest {
+        val sources = FakeSources(SourcesState(loaded = true, sources = listOf(ready)))
+        var attached by mutableStateOf(true)
+        var available by mutableStateOf(true)
+        setContent {
+            val saved = rememberSaveableStateHolder()
+            if (attached) saved.SaveableStateProvider("app") {
+                RenkanApp(sources = sources.takeIf { available })
+            }
+        }
+        onNodeWithText("Browse").performClick()
+        onNodeWithText("Sources").performClick()
+        onNodeWithText("Search all sources").performClick()
+        onNodeWithText("Search").assertExists()
+        attached = false
+        waitForIdle()
+        available = false
+        attached = true
+        onNodeWithText("Your library is empty").assertExists()
+        available = true
+        onNodeWithText("Your library is empty").assertExists()
+        onNodeWithText("Browse").performClick()
+        onNodeWithText("Sources").performClick()
+        browseHome().assertExists()
     }
 
     @Test
@@ -982,6 +1140,32 @@ class SourcesScreenTest {
     @Test
     fun sourcesThatCannotBeAskedOfferNoSearch() = test(SourcesState(loaded = true, sources = listOf(ready.copy(standing = SourceStanding.Off)))) {
         onAllNodesWithText("Search all sources").assertCountEquals(0)
+    }
+
+    @Test
+    fun sharedTextSurvivesRecreationBeforeTheSearchFieldTakesIt() = runComposeUiTest {
+        val sources = FakeSources(SourcesState(loaded = true, sources = listOf(ready)))
+        var shared by mutableStateOf<String?>(null)
+        var attached by mutableStateOf(true)
+        setContent {
+            val saved = rememberSaveableStateHolder()
+            if (attached) saved.SaveableStateProvider("app") {
+                RenkanApp(sources = sources, shared = shared, onSharedTaken = {
+                    shared = null
+                    attached = false
+                })
+            }
+        }
+        onNodeWithText("Your library is empty").assertExists()
+        shared = "Seed"
+        waitForIdle()
+        assertEquals(null, shared)
+        assertFalse(attached)
+        assertEquals(listOf("browse null", "search ", "resume"), sources.calls)
+
+        attached = true
+        onNode(hasSetTextAction() and hasText("Seed")).assertIsDisplayed()
+        assertEquals(listOf("search "), sources.calls.filter { it.startsWith("search ") })
     }
 
     @Test

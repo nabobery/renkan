@@ -1,5 +1,10 @@
 package app.renkan.ui
 
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveableStateHolder
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
 import androidx.compose.ui.test.assertIsEnabled
 import androidx.compose.ui.test.assertIsNotEnabled
@@ -37,7 +42,7 @@ import kotlinx.coroutines.flow.MutableStateFlow
 
 @OptIn(ExperimentalTestApi::class)
 class BackupExportScreenTest {
-    private class FakeExports(initial: ExportState) : BackupExports {
+    internal class FakeExports(initial: ExportState) : BackupExports {
         override val state = MutableStateFlow(initial)
         override fun chapterLimit(target: ExportTarget) = if (target == ExportTarget.Aidoku) 200_000 else 20_000
         val calls = mutableListOf<Any>()
@@ -48,7 +53,7 @@ class BackupExportScreenTest {
         override fun dismiss() { calls += "dismiss" }
     }
 
-    private class FakeSchedule : ScheduledBackups {
+    internal class FakeSchedule : ScheduledBackups {
         override val state = MutableStateFlow(ScheduleState(loaded = true))
         override val rowLimit = 50_000
         override fun chooseFolder() = Unit
@@ -70,12 +75,44 @@ class BackupExportScreenTest {
     private val collection = ExportSource.Collection(1, Moment(5, "yesterday"))
     private val loaded = ExportState(loaded = true, sources = listOf(ExportSource.Library, collection))
 
+    private fun ComposeUiTest.openExport() {
+        onNodeWithText("More").performClick()
+        onNodeWithText("Backups").performClick()
+        onNodeWithText("Export a backup").performScrollTo().performClick()
+    }
+
+    @Test
+    fun restoringExportWithoutItsControllerReturnsToLibrary() = runComposeUiTest {
+        val schedule = FakeSchedule()
+        val exports = FakeExports(loaded)
+        var attached by mutableStateOf(true)
+        var available by mutableStateOf(true)
+        setContent {
+            val saved = rememberSaveableStateHolder()
+            if (attached) saved.SaveableStateProvider("app") {
+                RenkanApp(schedule = schedule, exports = exports.takeIf { available })
+            }
+        }
+        openExport()
+        onNodeWithContentDescription("Back to backups").assertExists()
+        attached = false
+        waitForIdle()
+        attached = true
+        onNodeWithContentDescription("Back to backups").assertExists()
+        attached = false
+        waitForIdle()
+        available = false
+        attached = true
+        onNodeWithText("Your library is empty").assertExists()
+        available = true
+        onNodeWithText("Your library is empty").assertExists()
+    }
+
     @Test
     fun theBackupsScreenOpensTheExportAndBackReturnsToIt() = runComposeUiTest {
         val exports = FakeExports(loaded)
         setContent { RenkanApp(darkTheme = false, schedule = FakeSchedule(), exports = exports) }
-        onNodeWithText("Backups").performClick()
-        onNodeWithText("Export a backup").performScrollTo().performClick()
+        openExport()
         onNodeWithText("A file for Mihon 0.21.3 holds up to 20,000 chapters. A larger library is refused before anything is written.").performScrollTo().assertExists()
         assertEquals(listOf<Any>("findSources"), exports.calls)
         onNodeWithContentDescription("Back to backups").performClick()

@@ -471,6 +471,7 @@ class RestoreScreenTest {
             f.driver.refuseReceipt = false
             runComposeUiTest {
                 setContent { RenkanApp(library = f.library, backups = w) }
+                onNodeWithText("More").performClick()
                 onNodeWithText("Check a backup").performClick()
                 onNodeWithText("Check again").performScrollTo().performClick()
                 waitUntil(timeoutMillis = 10_000) { w.status.value is RestoreStatus.Imported }

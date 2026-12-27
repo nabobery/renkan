@@ -76,6 +76,7 @@ class WebsiteSourcesTest {
         val sources = SourcesScreenTest.FakeSources(state).apply(prepare)
         runComposeUiTest {
             setContent { Box(Modifier.size(500.dp, 1200.dp)) { RenkanApp(darkTheme = false, sources = sources) } }
+            onNodeWithText("Browse").performClick()
             onNodeWithText("Sources").performClick()
             body(sources)
         }
@@ -308,6 +309,7 @@ class WebsiteSourcesTest {
                 }
             }
         }
+        onNodeWithText("Browse").performClick()
         onNodeWithText("Sources").performClick()
         button("Sites…").performClick()
         button("Remove https://comics.example").assertIsDisplayed()
