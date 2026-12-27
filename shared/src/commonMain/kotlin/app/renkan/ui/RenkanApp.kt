@@ -101,7 +101,7 @@ fun RenkanApp(
         val shown = if (available) route else HomeRoute.Library
 
         var linkStarted by remember(library, sources) { mutableStateOf<PendingSourceLink?>(null) }
-        var prefilled by remember(sources) { mutableStateOf<String?>(null) }
+        var prefilled by rememberSaveable(sources) { mutableStateOf<String?>(null) }
         fun leaveSources(owner: Sources) {
             val pending = owner.state.value.link
             linkStarted?.agreement?.end()

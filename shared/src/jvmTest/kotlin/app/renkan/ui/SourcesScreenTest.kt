@@ -1087,6 +1087,32 @@ class SourcesScreenTest {
     }
 
     @Test
+    fun sharedTextSurvivesRecreationBeforeTheSearchFieldTakesIt() = runComposeUiTest {
+        val sources = FakeSources(SourcesState(loaded = true, sources = listOf(ready)))
+        var shared by mutableStateOf<String?>(null)
+        var attached by mutableStateOf(true)
+        setContent {
+            val saved = rememberSaveableStateHolder()
+            if (attached) saved.SaveableStateProvider("app") {
+                RenkanApp(sources = sources, shared = shared, onSharedTaken = {
+                    shared = null
+                    attached = false
+                })
+            }
+        }
+        onNodeWithText("Library").assertExists()
+        shared = "Seed"
+        waitForIdle()
+        assertEquals(null, shared)
+        assertFalse(attached)
+        assertEquals(listOf("browse null", "search ", "resume"), sources.calls)
+
+        attached = true
+        onNode(hasSetTextAction() and hasText("Seed")).assertIsDisplayed()
+        assertEquals(listOf("search "), sources.calls.filter { it.startsWith("search ") })
+    }
+
+    @Test
     fun sharedTextWaitsInTheSearchFieldUntilThePersonSearches() {
         val sources = FakeSources(SourcesState(loaded = true, sources = listOf(ready)))
         runComposeUiTest {

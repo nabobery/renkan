@@ -959,17 +959,29 @@ class LibraryScreenTest {
         }
         val fake = SourcesScreenTest.FakeSources(SourcesState(loaded = true, sources = listOf(ready)))
         val sources = object : Sources by fake {
+            private var linkFromMatch = false
+
             override fun linkToSource(request: PendingSourceLink) {
+                linkFromMatch = false
                 fake.state.value = fake.state.value.copy(link = request, browsing = Browsing(ready.id))
             }
 
-            override fun confirmLink() {
+            private fun endLink() {
+                linkFromMatch = false
                 checkNotNull(fake.state.value.link).agreement.end()
                 fake.state.value = fake.state.value.copy(link = null)
             }
 
+            override fun confirmLink() = endLink()
+
+            override fun open(title: ListedTitle?) {
+                if (linkFromMatch) endLink()
+                fake.open(title)
+            }
+
             override fun linkMatch(editionId: EditionId) {
                 check(fake.state.value.link == null && fake.state.value.browsing?.opened != null)
+                linkFromMatch = true
                 fake.state.value = fake.state.value.copy(link = PendingSourceLink(editionId, null, 1, Agreement()))
             }
         }
@@ -986,19 +998,34 @@ class LibraryScreenTest {
             onNodeWithContentDescription("Back to sources").assertExists()
             val started = assertNotNull(sources.state.value.link)
             assertEquals(title.id, started.editionId)
+            if (afterMatch || exit == LinkExit.Back) sources.open(ListedTitle("/first", "First"))
             if (afterMatch) {
-                sources.open(ListedTitle("/first", "First"))
                 sources.confirmLink()
                 sources.open(ListedTitle("/next", "Next"))
                 sources.linkMatch(EditionId("matched"))
                 onNodeWithContentDescription("Back to the list").assertExists()
                 assertFalse(started.agreement.active)
-                if (exit == LinkExit.Back) onNodeWithContentDescription("Back to the list").performClick()
             }
-            if (exit == LinkExit.Back) onNodeWithContentDescription("Back to sources").performClick()
             val pending = assertNotNull(sources.state.value.link)
             assertEquals(if (afterMatch) EditionId("matched") else title.id, pending.editionId)
             assertTrue(pending.agreement.active)
+            if (exit == LinkExit.Back) {
+                onNodeWithContentDescription("Back to the list").performClick()
+                if (afterMatch) {
+                    assertEquals(null, sources.state.value.link)
+                    assertFalse(pending.agreement.active)
+                } else {
+                    assertTrue(sources.state.value.link === started)
+                    assertTrue(started.agreement.active)
+                }
+                onNodeWithContentDescription("Back to sources").performClick()
+                assertEquals(null, sources.state.value.browsing)
+                assertFalse("cancel link" in fake.calls)
+                if (!afterMatch) {
+                    assertTrue(sources.state.value.link === started)
+                    assertTrue(started.agreement.active)
+                }
+            }
             fake.calls.clear()
             when (exit) {
                 LinkExit.Back -> {
@@ -1039,8 +1066,12 @@ class LibraryScreenTest {
             assertEquals(null, sources.state.value.link)
             assertFalse(pending.agreement.active)
             assertEquals(null, sources.state.value.browsing)
-            assertEquals(listOf("cancel link", "pause", "browse null"), fake.calls.take(3))
-            assertEquals(1, fake.calls.count { it == "cancel link" })
+            if (afterMatch && exit == LinkExit.Back) {
+                assertEquals(listOf("pause", "browse null"), fake.calls)
+            } else {
+                assertEquals(listOf("cancel link", "pause", "browse null"), fake.calls.take(3))
+                assertEquals(1, fake.calls.count { it == "cancel link" })
+            }
         }
     }
 
