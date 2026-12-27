@@ -159,10 +159,17 @@ internal fun BackupScreen(
     ) { innerPadding ->
         BoxWithConstraints(Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding)) {
             val statusHeight = maxHeight / 3
-            val showOutcome = (state == BackupState.Idle() && !outcomeIsHistory) || result == RestoreStatus.Finishing
+            val showOutcome = (state == BackupState.Idle() && !outcomeIsHistory) ||
+                result == RestoreStatus.Finishing || result == RestoreStatus.Unknown
             val receiptNotice = if (showOutcome) result?.notice() else null
-            val reviewNotice = if (state is BackupState.Shown) frame?.step?.notice() else null
-            val notice = receiptNotice ?: merge?.status() ?: reviewNotice ?: state.status()
+            val reviewStep = if (state is BackupState.Shown) frame?.step else null
+            val notice = receiptNotice ?: merge?.status() ?: reviewStep?.notice() ?: state.status()
+            val showProgress = if (showOutcome) {
+                result == RestoreStatus.Loading || result == RestoreStatus.Finishing
+            } else {
+                state is BackupState.Working || merge?.isBusy == true ||
+                    reviewStep == RestoreStep.Checking || reviewStep == RestoreStep.Preparing
+            }
             Column(Modifier.fillMaxSize(), horizontalAlignment = Alignment.CenterHorizontally) {
                 // Outside the list and always there, so each change of it is announced however far the list is scrolled.
                 Row(
@@ -171,7 +178,7 @@ internal fun BackupScreen(
                         .verticalScroll(rememberScrollState()).padding(horizontal = 16.dp, vertical = 12.dp),
                     verticalAlignment = Alignment.CenterVertically,
                 ) {
-                    if (state is BackupState.Working || (showOutcome && result == RestoreStatus.Loading) || result == RestoreStatus.Finishing || merge?.isBusy == true) {
+                    if (showProgress) {
                         CircularProgressIndicator(Modifier.size(20.dp), strokeWidth = 2.dp)
                         Spacer(Modifier.size(12.dp))
                     }
@@ -275,21 +282,19 @@ private fun Choices(state: BackupState, backups: BackupPreviews, choose: () -> U
     }
 }
 
-private const val CHECKING_SELECTION = "Checking your selection…"
-private const val FRESH_LIBRARY_REQUIRED = "Import needs a fresh library. Check the library and try again."
-
 private fun RestoreStep.notice(): String? = when (this) {
-    RestoreStep.Checking -> CHECKING_SELECTION
+    RestoreStep.Preview -> null
+    RestoreStep.Checking -> "Checking your selection…"
+    RestoreStep.Confirm -> "Check what would be imported, then confirm the import. Nothing was imported yet."
     RestoreStep.Preparing -> "Preparing the import…"
-    RestoreStep.Refused -> FRESH_LIBRARY_REQUIRED
-    RestoreStep.Preview, RestoreStep.Confirm -> null
+    RestoreStep.Refused -> "Import needs a fresh library. Check the library and try again."
 }
 
 @Composable
 private fun Review(frame: RestoreFrame, actions: RestoreActions, preview: BackupPreview) {
     when {
         frame.step == RestoreStep.Preparing -> TextButton(onClick = actions::close) { Text("Cancel preparation") }
-        frame.step == RestoreStep.Checking -> Line(CHECKING_SELECTION)
+        frame.step == RestoreStep.Checking -> Unit
         frame.step == RestoreStep.Confirm -> BackupSection("First import") {
             Line("Selected groups · ${preview.selection.groups.joinToString { it.label() }}")
             Line("Only the selected records shown below will be kept. Pages are not included. Titles stay disconnected and saved searches stay inactive.")
@@ -299,7 +304,6 @@ private fun Review(frame: RestoreFrame, actions: RestoreActions, preview: Backup
         !preview.evidence.isSizeKnown && preview.evidence.encoding != BackupEncoding.VerifiedGzip ->
             Line("The file may be incomplete. Choose a fresh gzip backup to import.")
         frame.canReview -> Button(onClick = actions::review, modifier = Modifier.repositoryContent()) { Text("Review import") }
-        frame.step == RestoreStep.Refused -> Line(FRESH_LIBRARY_REQUIRED)
     }
 }
 
