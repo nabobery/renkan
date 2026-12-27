@@ -767,7 +767,9 @@ class LibraryScreenTest {
         onNodeWithText("Add category").assertIsDisplayed().assertHeightIsAtLeast(48.dp).requestFocus().performKeyInput { pressKey(Key.Enter) }
         onNode(hasSetTextAction()).performTextInput("Travel")
         onNodeWithText("Add").assertIsDisplayed().requestFocus().performKeyInput { pressKey(Key.Enter) }
-        onNode(hasText("Fixture Reading") and hasAnyAncestor(isDialog())).performScrollTo().requestFocus().performKeyInput { pressKey(Key.Enter) }
+        onNode(hasText("Fixture Reading") and hasAnyAncestor(isDialog()) and !hasClickAction()).assertIsDisplayed()
+        onNodeWithContentDescription("Rename Fixture Reading").performScrollTo().assertHeightIsAtLeast(48.dp)
+            .requestFocus().performKeyInput { pressKey(Key.Enter) }
         onNodeWithText("Cancel").assertIsDisplayed().performClick()
         assertEquals(listOf("create Travel"), library.calls)
     }

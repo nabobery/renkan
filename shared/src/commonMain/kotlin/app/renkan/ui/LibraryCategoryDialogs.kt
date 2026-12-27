@@ -7,7 +7,6 @@
 
 package app.renkan.ui
 
-import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -89,22 +88,20 @@ internal fun ManageCategoriesDialog(categories: List<LibraryCategory>, library: 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CategoryRow(category: LibraryCategory, library: LocalLibrary, onDialog: (LibraryDialog?) -> Unit) {
-    val rename = { onDialog(LibraryDialog.RenameCategory(category.id)) }
     val visibility = if (category.hidden) "Unhide" else "Hide"
     ElevatedCard(Modifier.fillMaxWidth()) {
         Text(
             category.name,
-            Modifier.fillMaxWidth().heightIn(min = 48.dp)
-                .clickable(role = Role.Button, onClickLabel = "Rename", onClick = rename)
-                .padding(12.dp),
+            Modifier.fillMaxWidth().heightIn(min = 48.dp).padding(12.dp),
             style = MaterialTheme.typography.titleMedium,
             maxLines = 2,
             overflow = TextOverflow.Ellipsis,
         )
         FlowRow {
-            TextButton(onClick = rename, modifier = LibraryActionSize.semantics { contentDescription = "Rename ${category.name}" }) {
-                Text("Rename")
-            }
+            TextButton(
+                onClick = { onDialog(LibraryDialog.RenameCategory(category.id)) },
+                modifier = LibraryActionSize.semantics { contentDescription = "Rename ${category.name}" },
+            ) { Text("Rename") }
             TextButton(
                 onClick = {
                     if (category.hidden) onDialog(LibraryDialog.ChangeCategory(category.id, delete = false))
