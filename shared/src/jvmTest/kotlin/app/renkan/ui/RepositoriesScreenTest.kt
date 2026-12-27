@@ -2,9 +2,16 @@ package app.renkan.ui
 
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.size
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.semantics.LiveRegionMode
+import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.ComposeUiTest
 import androidx.compose.ui.test.ExperimentalTestApi
+import androidx.compose.ui.test.SemanticsMatcher
+import androidx.compose.ui.test.assertHeightIsAtLeast
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.assertIsNotEnabled
 import androidx.compose.ui.test.assertIsNotSelected
@@ -19,11 +26,23 @@ import androidx.compose.ui.test.onFirst
 import androidx.compose.ui.test.onNodeWithContentDescription
 import androidx.compose.ui.test.onNodeWithText
 import androidx.compose.ui.test.performClick
+import androidx.compose.ui.test.performKeyInput
 import androidx.compose.ui.test.performScrollTo
 import androidx.compose.ui.test.performScrollToNode
 import androidx.compose.ui.test.performTextInput
+import androidx.compose.ui.test.pressKey
+import androidx.compose.ui.test.requestFocus
 import androidx.compose.ui.test.v2.runComposeUiTest
+import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.dp
+import app.renkan.activation.ApprovalReason
+import app.renkan.activation.ExtensionQuestion
+import app.renkan.activation.ExtensionStatus
+import app.renkan.activation.Extensions
+import app.renkan.activation.ExtensionsState
+import app.renkan.activation.PackageApproval
+import app.renkan.activation.Sha256
+import app.renkan.activation.Standing
 import app.renkan.catalog.CatalogPackage
 import app.renkan.catalog.CatalogRepository
 import app.renkan.catalog.CatalogSource
@@ -55,6 +74,7 @@ class RepositoriesScreenTest {
     private class FakeRepositories(state: RepositoriesState, private val catalog: SourceCatalog? = null) : SourceRepositories {
         override val state = MutableStateFlow(state)
         val calls = mutableListOf<String>()
+        val answers = mutableListOf<Pair<RepositoryId, RepositoryQuestion>>()
 
         override fun add(address: String) {
             calls += "add $address"
@@ -69,6 +89,7 @@ class RepositoriesScreenTest {
         }
 
         override fun answer(id: RepositoryId, question: RepositoryQuestion, allow: Boolean) {
+            answers += id to question
             calls += "answer ${id.value} $allow"
         }
 
@@ -98,6 +119,20 @@ class RepositoriesScreenTest {
 
         override fun dismissNotice() = state.update { it.copy(notice = null) }
     }
+
+    private class FakeExtensions(initial: ExtensionsState) : Extensions {
+        override val state = MutableStateFlow(initial)
+        override fun install(repositoryId: RepositoryId, packageName: String) = error("Unexpected install")
+        override fun answer(packageName: String, question: ExtensionQuestion, allow: Boolean) = error("Unexpected answer")
+        override fun check(packageName: String) = error("Unexpected check")
+        override fun cancel(packageName: String) = error("Unexpected cancellation")
+        override fun remove(packageName: String) = error("Unexpected removal")
+    }
+
+    private val collapsed = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Collapsed")
+    private val expanded = SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Expanded")
+    private val polite = SemanticsMatcher.expectValue(SemanticsProperties.LiveRegion, LiveRegionMode.Polite)
+    private val heading = SemanticsMatcher.keyIsDefined(SemanticsProperties.Heading)
 
     private val published = CatalogRepository("One", "ONE", "key-1", "https://site.example", "https://chat.example", "https://icon.example")
 
@@ -132,8 +167,8 @@ class RepositoriesScreenTest {
         one.separateListUrl,
     )
 
-    private fun ui(repositories: SourceRepositories?, body: ComposeUiTest.() -> Unit) = runComposeUiTest {
-        setContent { Box(Modifier.size(400.dp, 900.dp)) { RenkanApp(darkTheme = false, repositories = repositories) } }
+    private fun ui(repositories: SourceRepositories?, extensions: Extensions? = null, body: ComposeUiTest.() -> Unit) = runComposeUiTest {
+        setContent { Box(Modifier.size(400.dp, 900.dp)) { RenkanApp(darkTheme = false, repositories = repositories, extensions = extensions) } }
         body()
     }
 
@@ -186,7 +221,7 @@ class RepositoriesScreenTest {
         ui(FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(failed)))) {
             openRepositories()
             assertShown("From https://one.example")
-            assertShown("Last refreshed: 3 hours ago · 4 extensions, 5 sources")
+            assertShown("Last good list: 3 hours ago · 4 extensions, 5 sources")
             assertShown("Last refresh failed: 5 minutes ago. Renkan couldn't reach the server, or the connection broke off. The last list is still available.")
         }
     }
@@ -198,10 +233,12 @@ class RepositoriesScreenTest {
         val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one, two)))
         ui(repositories) {
             openRepositories()
+            onNode(heading and hasText("Enabled repositories")).assertIsDisplayed()
             click("Refresh")
             click("Cancel refresh")
             assertEquals(1, onAllNodesWithText("Show extensions").fetchSemanticsNodes().size)
             repositories.state.update { it.copy(repositories = listOf(off)) }
+            onNode(heading and hasText("Disabled repositories")).assertIsDisplayed()
             assertShown("Off. Renkan doesn't refresh it, list its extensions or use the ones installed from it.")
             assertAbsent("Show extensions")
             assertAbsent("Refresh")
@@ -226,6 +263,45 @@ class RepositoriesScreenTest {
     }
 
     @Test
+    fun theListHidesRefreshUntilTheServerQuestionIsAnswered() {
+        val question = RepositoryQuestion.ContactOrigin(OriginUse.PackageList, "https://lists.example")
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one.copy(question = question))))
+        ui(repositories) {
+            openRepositories()
+            onNode(hasText("Allow server") and hasClickAction()).performScrollTo().assertIsDisplayed()
+            onNode(hasText("Don't allow") and hasClickAction()).performScrollTo().assertIsDisplayed()
+            onNodeWithText("Refresh").assertDoesNotExist()
+            click("Don't allow")
+            assertEquals(listOf("answer r1 false"), repositories.calls)
+            repositories.state.update { it.copy(repositories = listOf(one)) }
+            click("Refresh")
+            assertEquals(listOf("answer r1 false", "refresh r1"), repositories.calls)
+        }
+    }
+
+    @Test
+    fun theCatalogHidesRefreshWhileAcceptingANewKeyAndRetrying() {
+        val question = RepositoryQuestion.AcceptSigningKey("key-1", "key-2")
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)
+        ui(repositories) {
+            openRepositories()
+            click("Show extensions")
+            repositories.state.update { it.copy(repositories = listOf(one.copy(question = question))) }
+            onNode(hasText("Accept new key") and hasClickAction()).performScrollTo().assertIsDisplayed()
+            onNode(hasText("Keep the last list") and hasClickAction()).performScrollTo().assertIsDisplayed()
+            onNodeWithText("Refresh").assertDoesNotExist()
+            click("Accept new key")
+            assertEquals(listOf("answer r1 true"), repositories.calls)
+            repositories.state.update { it.copy(repositories = listOf(one.copy(refreshing = true))) }
+            onNode(hasText("Cancel refresh") and hasClickAction()).performScrollTo().assertIsDisplayed()
+            onNodeWithText("Refresh").assertDoesNotExist()
+            repositories.state.update { it.copy(repositories = listOf(one)) }
+            click("Refresh")
+            assertEquals(listOf("answer r1 true", "refresh r1"), repositories.calls)
+        }
+    }
+
+    @Test
     fun questionsNameWhatWouldBeAllowed() {
         val origin = RepositoryQuestion.ContactOrigin(OriginUse.PackageList, "https://lists.example")
         val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one.copy(question = origin))))
@@ -245,12 +321,14 @@ class RepositoriesScreenTest {
     fun theCatalogShowsOnlyChosenContentAndEverythingKnownAboutASource() = ui(FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)) {
         openRepositories()
         onNodeWithText("Show extensions").performClick()
+        click("Repository details")
         assertShown("Index: https://one.example/index.pb")
         assertShown("Extension list: https://lists.example/list.pb")
         assertShown("Signing key stated by the repository: key-1")
+        click("Hide details")
         assertShown("Showing 3 of 4 extensions. 1 hidden by your content choices.")
         assertShown("Notice for alpha-en: Moved to a new site")
-        onNodeWithText("Show 2 sources").performClick()
+        click("Show 2 sources")
         assertShown("Notice for alpha-en: Moved to a new site")
         assertShown("ID: 9007199254740993")
         assertShown("Mirrors: https://m1.example, https://m2.example")
@@ -340,6 +418,7 @@ class RepositoriesScreenTest {
     fun anUnavailableLibraryExplainsItself() = ui(FakeRepositories(RepositoriesState(loaded = true, available = false))) {
         openRepositories()
         assertShown("Renkan can't open the library on this device, so repositories aren't available.")
+        onNode(polite and hasText("Renkan can't open the library", substring = true)).assertDoesNotExist()
         assertAbsent("Add repository")
     }
 
@@ -358,5 +437,397 @@ class RepositoriesScreenTest {
         onNodeWithText("Add repository").assertIsDisplayed()
         runOnIdle { checkNotNull(back)() }
         onNodeWithText("Your library is empty").assertIsDisplayed()
+    }
+
+    @Test
+    fun loadingRepositoriesDoesNotClaimTheListIsEmpty() = ui(FakeRepositories(RepositoriesState())) {
+        openRepositories()
+        assertAbsent("You haven't added a repository.")
+        assertAbsent("Add repository")
+        assertShown("Loading repositories…")
+    }
+
+    @Test
+    fun aFailedRefreshKeepsTheLastListAvailableDuringRetry() {
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)
+        ui(repositories) {
+            openRepositories()
+            click("Show extensions")
+            click("Refresh")
+            val failed = one.copy(failure = RepositoryFailure(RefreshProblem.TimedOut, Clock.System.now() - 5.minutes))
+            repositories.state.update { it.copy(repositories = listOf(failed)) }
+            assertShown("The server took too long to answer. The last list is still available.")
+            onNode(polite and hasText("Last refresh failed", substring = true)).assertIsDisplayed()
+            assertShown("Package: app.Alpha")
+            repositories.state.update { it.copy(repositories = listOf(failed.copy(refreshing = true))) }
+            assertShown("Refreshing…")
+            assertShown("Last refresh failed")
+            assertShown("Package: app.Alpha")
+        }
+    }
+
+    @Test
+    fun aNewOriginReplacesTheQuestionAndTurningOffEndsApproval() {
+        val first = RepositoryQuestion.ContactOrigin(OriginUse.Redirect, "https://first.example")
+        val next: RepositoryQuestion = RepositoryQuestion.ContactOrigin(OriginUse.PackageList, "https://second.example:9443")
+        val asked = one.copy(question = first, failure = RepositoryFailure(RefreshProblem.NeedsApproval, Clock.System.now()))
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(asked)))
+        ui(repositories) {
+            openRepositories()
+            assertShown("https://one.example sends Renkan to another server, https://first.example.")
+            repositories.state.update { it.copy(repositories = listOf(asked.copy(question = next))) }
+            assertShown("https://one.example keeps its list of extensions on another server, https://second.example:9443.")
+            assertAbsent("first.example")
+            assertAbsent("Refresh to see the question again")
+            click("Allow server")
+            assertEquals(one.id to next, repositories.answers.single())
+            repositories.state.update { it.copy(repositories = listOf(asked.copy(enabled = false))) }
+            assertShown("Turn on")
+            assertAbsent("Allow server")
+            assertAbsent("Don't allow")
+            assertAbsent("Show extensions")
+            assertAbsent("Refresh to see the question again")
+        }
+    }
+
+    @Test
+    fun cancelKeepsTheRepositoryAndConfirmationRemovesOnlyItsId() {
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)))
+        ui(repositories) {
+            openRepositories()
+            click("Remove")
+            onNodeWithText("Renkan forgets https://one.example", substring = true).assertIsDisplayed()
+            onNodeWithText("Cancel").performClick()
+            assertEquals(emptyList(), repositories.calls)
+            click("Remove")
+            val other = one.copy(id = RepositoryId("other"), origin = "https://other.example", address = "https://other.example/index.pb")
+            repositories.state.update { it.copy(repositories = listOf(other, one)) }
+            onNodeWithText("Remove repository").performClick()
+            assertEquals(listOf("remove r1"), repositories.calls)
+            assertShown("From https://other.example")
+        }
+    }
+
+    @Test
+    fun unsupportedListingsKeepAllReasonsAndSourceDetails() {
+        val unsupported = extension("Future", source(0, "reserved", "en"), library = "1.7").copy(apkUrl = "")
+        val list = catalog.copy(packages = listOf(unsupported))
+        ui(FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), list)) {
+            openRepositories()
+            click("Show extensions")
+            assertShown("Showing 1 of 1 extension.")
+            assertShown("Not supported: extension library 1.7; no Android package; reserved source ID 0")
+            onNode(polite and hasText("Not supported:", substring = true)).assertDoesNotExist()
+            click("Show 1 source")
+            assertShown("ID: 0")
+            assertShown("Unsupported extensions")
+            onNode(heading and hasText("Unsupported extensions")).assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun unknownWarningsNeedTheirOwnChoiceAndKeepTheirCode() {
+        val list = catalog.copy(packages = listOf(
+            extension("Unknown", source(Long.MIN_VALUE, "unknown", "en"), warning = ContentWarning.Unrecognized(77)),
+            extension("Unspecified", source(2, "omitted", "en"), warning = ContentWarning.Unspecified),
+        ))
+        ui(FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), list)) {
+            openRepositories()
+            click("Show extensions")
+            assertShown("Showing 0 of 2 extensions. 2 hidden by your content choices.")
+            click("Unknown warning")
+            assertShown("Showing 1 of 2 extensions. 1 hidden by your content choices.")
+            assertShown("Package: app.Unknown")
+            assertShown("Content: Unknown warning")
+            assertShown("Not supported: unknown content warning 77")
+            click("Show 1 source")
+            assertShown("ID: -9223372036854775808")
+            click("Unknown warning")
+            assertShown("Showing 0 of 2 extensions.")
+        }
+    }
+
+    @Test
+    fun aLanguageChangeWhileLoadingAppliesToTheNewSnapshot() {
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)
+        ui(repositories) {
+            openRepositories()
+            click("Show extensions")
+            assertShown("Package: app.Alpha")
+            repositories.state.update { it.copy(repositories = listOf(one.copy(snapshot = 2))) }
+            assertShown("Loading extensions…")
+            assertAbsent("Showing 0")
+            assertAbsent("Package: app.Alpha")
+            repositories.state.update { it.copy(opened = OpenedCatalog(RepositoryId("elsewhere"), 2, catalog)) }
+            assertShown("Loading extensions…")
+            assertAbsent("Package: app.Alpha")
+            repositories.choose { it.copy(languages = setOf("ja")) }
+            repositories.state.update { it.copy(opened = OpenedCatalog(one.id, 2, catalog)) }
+            assertShown("Languages: ja")
+            assertShown("Showing 2 of 4 extensions. 1 hidden by your content choices. 1 hidden by your languages.")
+            assertShown("Package: app.Nihongo")
+            assertAbsent("Loading extensions…")
+        }
+    }
+
+    @Test
+    fun aLanguageChosenDuringRefreshCanBeClearedEvenWhenItDisappears() {
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one.copy(refreshing = true))), catalog)
+        ui(repositories) {
+            openRepositories()
+            click("Show extensions")
+            click("Languages: all")
+            onNodeWithText("ja").performClick().assertIsSelected()
+            val english = catalog.copy(packages = listOf(extension("English", source(1, "english", "en"))))
+            repositories.state.update {
+                it.copy(repositories = listOf(one.copy(snapshot = 2, packageCount = 1, sourceCount = 1)), opened = OpenedCatalog(one.id, 2, english))
+            }
+            onNodeWithText("ja").assertIsSelected()
+            onNodeWithText("Done").performClick()
+            assertShown("Showing 0 of 1 extension. 1 hidden by your languages.")
+            click("Languages: ja")
+            onNodeWithText("All languages").performClick()
+            onNodeWithText("Done").performClick()
+            assertShown("Package: app.English")
+        }
+    }
+
+    @Test
+    fun removingAnOpenRepositoryClosesItsCatalogEvenIfAnotherHasTheSameName() {
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)
+        ui(repositories) {
+            openRepositories()
+            click("Show extensions")
+            click("Show 2 sources")
+            assertShown("ID: 9007199254740993")
+            val other = one.copy(id = RepositoryId("other"), origin = "https://other.example", address = "https://other.example/index.pb")
+            repositories.state.update { it.copy(repositories = listOf(other)) }
+            onNodeWithContentDescription("Back to library").assertIsDisplayed()
+            assertShown("From https://other.example")
+            onNodeWithContentDescription("Back to repositories").assertDoesNotExist()
+            assertEquals(null, repositories.state.value.opened)
+        }
+    }
+
+    @Test
+    fun toolbarBackLeavesOneLevelEvenWithSourcesExpanded() = ui(FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)) {
+        openRepositories()
+        click("Show extensions")
+        click("Show 2 sources")
+        onNodeWithContentDescription("Back to repositories").performClick()
+        onNodeWithText("Add repository").assertIsDisplayed()
+        onNodeWithContentDescription("Back to library").performClick()
+        onNodeWithText("Your library is empty").assertIsDisplayed()
+    }
+
+    @Test
+    fun anUnavailableLibraryExplainsWhyTheOpenCatalogIsGone() {
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)
+        ui(repositories) {
+            openRepositories()
+            click("Show extensions")
+            assertShown("Package: app.Alpha")
+            repositories.state.update { it.copy(available = false) }
+            assertShown("Renkan can't open the library on this device, so repositories aren't available.")
+            assertAbsent("Package: app.Alpha")
+            assertAbsent("Refresh")
+        }
+    }
+
+    @Test
+    fun extensionStatusMessagesAreQuietInBothLists() {
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)
+        val extensions = FakeExtensions(ExtensionsState(loaded = true, available = false))
+        ui(repositories, extensions) {
+            val unavailable = "Renkan can't check the extensions on this device"
+            openRepositories()
+            assertShown(unavailable)
+            onNode(polite and hasText(unavailable, substring = true)).assertDoesNotExist()
+            click("Show extensions")
+            assertShown(unavailable)
+            onNode(polite and hasText(unavailable, substring = true)).assertDoesNotExist()
+        }
+    }
+
+    @Test
+    fun aDisabledRepositoryKeepsTheApprovalFailureWithoutSuggestingRefresh() {
+        val failure = RepositoryFailure(RefreshProblem.NeedsApproval, Clock.System.now() - 5.minutes)
+        val off = one.copy(enabled = false, failure = failure)
+        ui(FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(off)))) {
+            openRepositories()
+            onNode(polite and hasText("Last refresh failed: 5 minutes ago. It needed your approval.")).assertIsDisplayed()
+            assertAbsent("Refresh to see the question again")
+            assertAbsent("The last list is still available")
+        }
+    }
+
+    @Test
+    fun theLastListStaysWhileApprovalIsPendingAndAfterDeclining() {
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)
+        val question = RepositoryQuestion.AcceptSigningKey("key-1", "key-2")
+        val failure = RepositoryFailure(RefreshProblem.NeedsApproval, Clock.System.now() - 5.minutes)
+        ui(repositories) {
+            openRepositories()
+            click("Show extensions")
+            assertShown("Package: app.Alpha")
+            repositories.state.update { it.copy(repositories = listOf(one.copy(failure = failure, question = question))) }
+            assertShown("Before: key-1")
+            onNode(polite and hasText("Now: key-2", substring = true)).assertIsDisplayed()
+            assertAbsent("Refresh to see the question again")
+            assertShown("Package: app.Alpha")
+            click("Keep the last list")
+            assertEquals(listOf("answer r1 false"), repositories.calls)
+            repositories.state.update { it.copy(repositories = listOf(one.copy(failure = failure))) }
+            assertShown("It needed your approval. Refresh to see the question again. The last list is still available.")
+            assertAbsent("Accept new key")
+            assertShown("Package: app.Alpha")
+        }
+    }
+
+    private val active = PackageApproval(one.id, "app.Nihongo", Sha256("ab".repeat(32)), 1, Sha256("cd".repeat(32)))
+    private val installed = ExtensionStatus(active.packageName, active = active)
+
+    @Test
+    fun turningOffARepositoryKeepsTheInstalledCardBeforeExtensionStatusUpdates() {
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)
+        val extensions = FakeExtensions(ExtensionsState(loaded = true, extensions = listOf(installed)))
+        ui(repositories, extensions) {
+            openRepositories()
+            assertShown("Installed: version code 1")
+            assertShown("Remove extension")
+            click("Turn off")
+            assertEquals(listOf("enable r1 false"), repositories.calls)
+            repositories.state.update { it.copy(repositories = listOf(one.copy(enabled = false))) }
+            assertShown("Turn on")
+            assertShown("Installed: version code 1")
+            assertShown("Remove extension")
+
+            val off = installed.copy(standing = Standing.TurnedOff)
+            extensions.state.value = ExtensionsState(loaded = true, extensions = listOf(off))
+            assertShown("Its repository is turned off")
+            assertShown("Remove extension")
+            assertAbsent("Check now")
+        }
+    }
+
+    @Test
+    fun removingARepositoryKeepsTheExtensionRemovalDialogOpen() {
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)
+        val extensions = FakeExtensions(ExtensionsState(loaded = true, extensions = listOf(installed)))
+        ui(repositories, extensions) {
+            openRepositories()
+            click("Remove extension")
+            onNodeWithText("Remove this extension?").assertIsDisplayed()
+            repositories.remove(one.id)
+            onNodeWithText("Remove this extension?").assertIsDisplayed()
+            onNodeWithText("Cancel").performClick()
+            val revoked = installed.copy(active = active.copy(repositoryId = null), standing = Standing.Revoked)
+            extensions.state.value = ExtensionsState(loaded = true, extensions = listOf(revoked))
+            assertShown("Its repository was removed")
+            assertShown("Remove extension")
+            assertAbsent("Check now")
+        }
+    }
+
+    @Test
+    fun disablingTheOpenRepositoryHidesInstallAndCheckImmediately() = withCatalogActions { repositories ->
+        repositories.state.update { it.copy(repositories = listOf(one.copy(enabled = false))) }
+        assertShown("Turn on")
+        assertAbsent("Install")
+        assertAbsent("Check now")
+        assertAbsent("Approve and try")
+    }
+
+    @Test
+    fun removingTheOpenRepositoryHidesInstallAndCheckImmediately() = withCatalogActions { repositories ->
+        repositories.remove(one.id)
+        assertAbsent("Install")
+        assertAbsent("Check now")
+        assertAbsent("Approve and try")
+    }
+
+    private fun withCatalogActions(body: ComposeUiTest.(FakeRepositories) -> Unit) = runComposeUiTest {
+        val pending = extension("Pending", source(6, "pending", "ja"))
+        val list = catalog.copy(packages = catalog.packages + pending)
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), list)
+        val question = ExtensionQuestion.Approve(
+            one.id, published.name, pending, active.copy(packageName = pending.packageName), listOf(ApprovalReason.NotYetApproved),
+        )
+        val asked = ExtensionStatus(pending.packageName, question = question)
+        val extensions = FakeExtensions(ExtensionsState(loaded = true, extensions = listOf(installed, asked)))
+        repositories.open(one.id)
+        setContent {
+            RenkanTheme(darkTheme = false) {
+                RepositoryCatalogScreen(one.id, repositories, onBack = {}, extensions = extensions)
+            }
+        }
+        scrollTo("Install")
+        onNodeWithText("Install").performScrollTo().assertIsDisplayed()
+        assertShown("Check now")
+        assertShown("Approve and try")
+        body(repositories)
+    }
+
+    @Test
+    fun repositoryDetailsExposeTheirStateAndMeetTheMinimumHeight() = ui(FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)))) {
+        openRepositories()
+        onNode(collapsed and hasText("Repository details")).assertHeightIsAtLeast(48.dp).performClick()
+        onNode(expanded and hasText("Hide details")).performClick()
+        onNode(collapsed and hasText("Repository details")).assertIsDisplayed()
+    }
+
+    @Test
+    fun sourceDisclosureWorksWithEnterAndExposesItsState() {
+        val list = catalog.copy(packages = catalog.packages.takeLast(1))
+        ui(FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), list)) {
+            openRepositories()
+            click("Show extensions")
+            scrollTo("Show 1 source")
+            onNode(collapsed and hasText("Show 1 source")).performScrollTo().assertHeightIsAtLeast(48.dp)
+                .requestFocus().performKeyInput { pressKey(Key.Enter) }
+            assertShown("ID: 5")
+            onNode(expanded and hasText("Hide sources")).performScrollTo().performClick()
+            onNode(collapsed and hasText("Show 1 source")).assertIsDisplayed()
+        }
+    }
+
+    @Test
+    fun contentAndLanguageChoicesMeetTheMinimumHeight() = ui(FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(one)), catalog)) {
+        openRepositories()
+        click("Show extensions")
+        for (label in listOf("Not stated", "Some adult content", "Adult content", "Unknown warning")) {
+            scrollTo(label)
+            onNodeWithText(label).performScrollTo().assertHeightIsAtLeast(48.dp)
+        }
+        click("Languages: all")
+        for (label in listOf("All languages", "en", "ja")) {
+            onNodeWithText(label).assertHeightIsAtLeast(48.dp)
+        }
+    }
+
+    @Test
+    fun longNamesAndDetailsAreReachableWithLargeTextAndAKeyboard() = runComposeUiTest {
+        val longName = "Long repository name ".repeat(8).trim()
+        val key = "abcdef0123456789".repeat(8)
+        val entry = one.copy(published = published.copy(name = longName, signingKey = key), packageCount = 1, sourceCount = 1)
+        val repositories = FakeRepositories(RepositoriesState(loaded = true, repositories = listOf(entry)), catalog.copy(packages = catalog.packages.takeLast(1)))
+        setContent {
+            CompositionLocalProvider(LocalDensity provides Density(LocalDensity.current.density, 2f)) {
+                Box(Modifier.size(360.dp, 640.dp)) { RenkanApp(darkTheme = true, repositories = repositories) }
+            }
+        }
+        openRepositories()
+        assertShown(longName)
+        assertShown("1 extension, 1 source")
+        click("Show extensions")
+        scrollTo("Repository details")
+        onNodeWithText("Repository details").performScrollTo().assertHeightIsAtLeast(48.dp).requestFocus().performKeyInput { pressKey(Key.Enter) }
+        assertShown("Signing key stated by the repository: $key")
+        click("Hide details")
+        click("Show 1 source")
+        assertShown("Address: https://nihongo.example")
+        click("Remove")
+        onNodeWithText("Cancel").performClick()
+        assertEquals(emptyList(), repositories.calls)
     }
 }

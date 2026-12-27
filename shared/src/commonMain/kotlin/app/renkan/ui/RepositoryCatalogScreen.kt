@@ -1,3 +1,9 @@
+// Based on Mihon (https://github.com/mihonapp/mihon, commit f0c8ccac1594433af68add8fd8ee0d02d2b1291e)
+// Based on Komikku (https://github.com/komikku-app/komikku, commit 1cda457c90aa92fee885c73ecf4037641ca8e107)
+// app/src/main/java/eu/kanade/presentation/browse/ExtensionsScreen.kt
+// Licensed under the Apache License, Version 2.0.
+// Renkan groups listings by support and shows filtered sources and repository details on request.
+
 package app.renkan.ui
 
 import androidx.compose.foundation.layout.Arrangement
@@ -8,6 +14,7 @@ import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.consumeWindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.safeDrawing
 import androidx.compose.foundation.lazy.LazyColumn
@@ -45,7 +52,6 @@ import app.renkan.catalog.ListedPackage
 import app.renkan.catalog.PackageSupport
 import app.renkan.catalog.SourceCatalog
 import app.renkan.catalog.SourceRepositories
-import app.renkan.catalog.SourceRepository
 import app.renkan.catalog.UnsupportedReason
 import app.renkan.catalog.listedBy
 import app.renkan.library.storage.RepositoryId
@@ -65,9 +71,14 @@ internal fun RepositoryCatalogScreen(
     val installed = extensions?.state?.collectAsState()?.value
     val state = repositories.state.collectAsState().value
     val repository = state.repositories.firstOrNull { it.id == id }
-    val catalog = state.opened?.takeIf { it.repositoryId == id && repository?.enabled == true }?.catalog
+    val catalog = state.opened?.takeIf {
+        it.repositoryId == id && repository?.enabled == true && it.snapshot == repository.snapshot
+    }?.catalog
     var expanded by rememberSaveable(stateSaver = listSaver<Set<String>, String>({ it.toList() }, { it.toSet() })) { mutableStateOf(emptySet()) }
     val listed = remember(catalog, state.choices) { catalog?.listedBy(state.choices) }
+    val (supported, unsupported) = remember(listed) {
+        listed?.packages.orEmpty().partition { it.extension.support == PackageSupport.Supported }
+    }
     Scaffold(
         modifier = modifier,
         topBar = {
@@ -81,9 +92,21 @@ internal fun RepositoryCatalogScreen(
             verticalArrangement = Arrangement.spacedBy(12.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
+            if (!state.loaded) {
+                item(key = "loading") { Explanation("Loading repositories…") }
+                return@LazyColumn
+            }
+            if (!state.available) {
+                item(key = "unavailable") { Explanation(REPOSITORIES_UNAVAILABLE) }
+                return@LazyColumn
+            }
             if (repository == null) return@LazyColumn
-            item(key = "about") { About(repository, repositories) }
-            if (catalog == null || listed == null) return@LazyColumn
+            item(key = "about") { RepositoryCard(repository, repositories, onOpen = null) }
+            if (!repository.enabled || repository.published == null) return@LazyColumn
+            if (catalog == null || listed == null) {
+                item(key = "loading") { Explanation("Loading extensions…") }
+                return@LazyColumn
+            }
             item(key = "choices") { Choices(catalog, state.choices, repositories::choose) }
             item(key = "count") {
                 Explanation(
@@ -95,37 +118,16 @@ internal fun RepositoryCatalogScreen(
                 )
             }
             installed?.unreadyExplanation()?.let { item(key = "extensions") { Explanation(it) } }
-            extensions(
-                listed.packages,
-                expanded,
-                controls = { extension ->
-                    if (extensions != null && installed != null && installed.unreadyExplanation() == null) {
-                        ExtensionControls(installed.of(extension.packageName), extensions, extension.packageName, state.choices, offer = id to extension)
-                    }
-                },
-            ) { expanded = expanded.toggled(it) }
+            val controls: @Composable (CatalogPackage) -> Unit = { extension ->
+                if (extensions != null && installed != null && installed.unreadyExplanation() == null) {
+                    ExtensionControls(installed.of(extension.packageName), extensions, extension.packageName, state.choices, offer = id to extension)
+                }
+            }
+            val toggle: (String) -> Unit = { expanded = expanded.toggled(it) }
+            extensionSection("Extensions", supported, expanded, controls, toggle)
+            extensionSection("Unsupported extensions", unsupported, expanded, controls, toggle)
         }
     }
-}
-
-@Composable
-private fun About(repository: SourceRepository, repositories: SourceRepositories) {
-    Column(Modifier.repositoryContent(), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        RepositoryStatus(repository)
-        Detail("Index", repository.address)
-        repository.separateListUrl?.let { Detail("Extension list", it) }
-        repository.published?.let { published ->
-            Detail("Signing key stated by the repository", published.signingKey)
-            if (published.website.isNotBlank()) Detail("Website", published.website)
-            published.discord?.takeIf { it.isNotBlank() }?.let { Detail("Discord", it) }
-        }
-        RepositoryActions(repository, repositories, onOpen = null)
-    }
-}
-
-@Composable
-private fun Detail(label: String, value: String) {
-    Text("$label: $value", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -138,6 +140,7 @@ private fun Choices(catalog: SourceCatalog, choices: ContentChoices, onChoose: (
         FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
             ContentKind.entries.forEach { kind ->
                 FilterChip(
+                    modifier = Modifier.heightIn(min = 48.dp),
                     selected = kind in choices.content,
                     onClick = { onChoose { it.copy(content = it.content.toggled(kind)) } },
                     label = { Text(kind.label()) },
@@ -161,10 +164,16 @@ private fun LanguagesDialog(catalog: SourceCatalog, choices: ContentChoices, onC
         text = {
             LazyColumn {
                 item(key = "all") {
-                    FilterChip(selected = choices.languages.isEmpty(), onClick = { onChoose { it.copy(languages = emptySet()) } }, label = { Text("All languages") })
+                    FilterChip(
+                        modifier = Modifier.heightIn(min = 48.dp),
+                        selected = choices.languages.isEmpty(),
+                        onClick = { onChoose { it.copy(languages = emptySet()) } },
+                        label = { Text("All languages") },
+                    )
                 }
                 items(languages, key = { "language:$it" }) { language ->
                     FilterChip(
+                        modifier = Modifier.heightIn(min = 48.dp),
                         selected = language in choices.languages,
                         onClick = { onChoose { it.copy(languages = it.languages.toggled(language)) } },
                         label = { Text(languageLabel(language)) },
@@ -179,12 +188,15 @@ private fun LanguagesDialog(catalog: SourceCatalog, choices: ContentChoices, onC
 private fun <T> Set<T>.toggled(value: T): Set<T> = if (value in this) this - value else this + value
 
 /** The [packages], and the sources of those [expanded] names, each as its own item so any number can be shown. */
-private fun LazyListScope.extensions(
+private fun LazyListScope.extensionSection(
+    title: String,
     packages: List<ListedPackage>,
     expanded: Set<String>,
     controls: @Composable (CatalogPackage) -> Unit,
     onToggle: (String) -> Unit,
 ) {
+    if (packages.isEmpty()) return
+    item(key = "section:$title", contentType = "header") { SourceHeading(title) }
     packages.forEachIndexed { index, listed ->
         val name = listed.extension.packageName
         item(key = "package:$name", contentType = "package") {
@@ -198,13 +210,17 @@ private fun LazyListScope.extensions(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun Extension(listed: ListedPackage, expanded: Boolean, onToggle: () -> Unit) {
     val extension = listed.extension
     Text(extension.name.ifBlank { extension.packageName }, style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
-    Detail("Package", extension.packageName)
-    Detail("Version", "${extension.versionName} · ${extension.contentWarning.label()}")
-    Detail("Languages", listed.sources.map { it.language }.distinct().sorted().joinToString { languageLabel(it) }.ifEmpty { "none" })
+    RepositoryDetail("Package", extension.packageName)
+    FlowRow(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+        RepositoryDetail("Version", extension.versionName)
+        RepositoryDetail("Languages", listed.sources.map { it.language }.distinct().sorted().joinToString { languageLabel(it) }.ifEmpty { "none" })
+        Text(extension.contentWarning.label(), style = MaterialTheme.typography.labelMedium)
+    }
     (extension.support as? PackageSupport.Unsupported)?.let { unsupported ->
         Text(
             "Not supported: ${unsupported.reasons.distinct().joinToString("; ") { it.label() }}",
@@ -218,7 +234,9 @@ private fun Extension(listed: ListedPackage, expanded: Boolean, onToggle: () -> 
         if (notices.size > 1) Explanation("${counted(notices.size - 1, "more notice")}. Show the sources to read them.")
     }
     if (listed.sources.isNotEmpty()) {
-        TextButton(onClick = onToggle) { Text(if (expanded) "Hide sources" else "Show ${counted(listed.sources.size, "source")}") }
+        TextButton(onClick = onToggle, modifier = Modifier.disclosureButton(expanded)) {
+            Text(if (expanded) "Hide sources" else "Show ${counted(listed.sources.size, "source")}")
+        }
     }
 }
 
@@ -233,9 +251,9 @@ private fun Source(source: CatalogSource) {
     Column(Modifier.repositoryContent().padding(start = 16.dp)) {
         Text("${source.name.ifBlank { "Unnamed source" }} · ${languageLabel(source.language)}", style = MaterialTheme.typography.bodyMedium)
         if (!source.message.isNullOrBlank()) Notice(source)
-        Detail("ID", source.id.toString())
-        if (source.homeUrl.isNotBlank()) Detail("Address", source.homeUrl)
-        if (source.mirrorUrls.isNotEmpty()) Detail("Mirrors", source.mirrorUrls.joinToString())
+        RepositoryDetail("ID", source.id.toString())
+        if (source.homeUrl.isNotBlank()) RepositoryDetail("Address", source.homeUrl)
+        if (source.mirrorUrls.isNotEmpty()) RepositoryDetail("Mirrors", source.mirrorUrls.joinToString())
     }
 }
 
