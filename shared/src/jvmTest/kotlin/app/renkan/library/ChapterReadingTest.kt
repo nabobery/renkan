@@ -336,6 +336,36 @@ class ChapterReadingTest {
     }
 
     @Test
+    fun reopeningWaitsForCloseToRetryTheFailedSettledPlace() = fixture {
+        add(archive("Chapter.cbz", 1, 2, 3))
+        val reader = open()
+        rawExecute(databasePath, "CREATE TRIGGER refuse_history BEFORE INSERT ON reading_history BEGIN SELECT RAISE(ABORT, 'full'); END")
+        try {
+            reader.moveAndSettle()
+            reader.view.first { it is ReaderView.Showing && it.notice == "Your place couldn't be saved." }
+            assertEquals(0, historyRows())
+        } finally {
+            rawExecute(databasePath, "DROP TRIGGER refuse_history")
+        }
+        reader.scrollBy(300f)
+
+        // Hold the database so the retry cannot finish before the next session attaches.
+        val reopened = library.openDatabase().read {
+            close()
+            library.openChapter(reader.chapterId)
+            assertNotNull(library.reader.value)
+        }
+        reopened.setViewport(400, 600)
+        val shown = reopened.firstShown()
+        assertEquals(2, shown.pages.first().number)
+        assertEquals(-300f, shown.pages.first().top)
+        assertNull(shown.notice)
+        close()
+        assertEquals(0.5, assertNotNull(progress().position).anchor.offset)
+        assertEquals(1, historyRows())
+    }
+
+    @Test
     fun quittingClosesTheLibraryOnceInTheBackgroundAfterSavingTheLastSettledPlace() = fixture {
         add(archive("Chapter.cbz", 1, 2, 3))
         val reader = open()
@@ -749,6 +779,7 @@ class ChapterReadingTest {
 
         assertTrue("changed" in notice.notice!!, notice.notice)
         assertNull(progress().position)
+        assertEquals(0, historyRows())
     }
 
     @Test
@@ -770,6 +801,7 @@ class ChapterReadingTest {
 
         assertNull(unchecked.notice)
         assertEquals(0.5, assertNotNull(progress().position).anchor.offset)
+        assertEquals(1, historyRows())
     }
 
     @Test
@@ -1017,6 +1049,7 @@ class ChapterReadingTest {
         val progress = progress()
         assertEquals(1, progress.generation)
         assertNull(progress.position)
+        assertEquals(0, historyRows())
     }
 
     @Test
@@ -1083,6 +1116,7 @@ class ChapterReadingTest {
 
         assertNull(shown.problem)
         assertTrue(progress().completed)
+        assertEquals(1, historyRows())
         assertEquals(0, resources.decoders.inUse)
     }
 
