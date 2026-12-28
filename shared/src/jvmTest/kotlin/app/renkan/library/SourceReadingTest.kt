@@ -69,14 +69,14 @@ class SourceReadingTest {
     }
 
     /** One run of the app over [root]. */
-    private class App(root: Path, val server: ScriptedServer, val secrets: FakeSecrets) {
+    private class App(root: Path, val server: ScriptedServer, val secrets: FakeSecrets, multipleReaders: Boolean) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val gateway: SourceGateway = SourceGateway(
             { library.openDatabase() }, SourceSessions(FakeRunner { server }, scope), { ActivePackages { _, _ -> SourceFixture.code() } }, secrets,
         )
         val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
         val library: LibraryController = LibraryController(
-            root.resolve("library.db").toString(), PackageFormat.Apk, PathDocuments(), NoPicker, NoGrants, scope, PageReading(resources, DesktopPageImaging()), gateway,
+            root.resolve("library.db").toString(), PackageFormat.Apk, PathDocuments(), NoPicker, NoGrants, scope, PageReading(resources, DesktopPageImaging()), gateway, multipleReaders = multipleReaders,
         )
 
         suspend fun state(condition: (LibraryState) -> Boolean): LibraryState = withTimeout(20_000) { library.state.first { it.loaded && condition(it) } }
@@ -119,7 +119,7 @@ class SourceReadingTest {
         val secrets = FakeSecrets()
         private val runs = mutableListOf<App>()
 
-        fun app() = App(root, server, secrets).also { runs += it }
+        fun app(multipleReaders: Boolean = false) = App(root, server, secrets, multipleReaders).also { runs += it }
 
         suspend fun close() = runs.forEach { it.close() }
     }
@@ -282,6 +282,37 @@ class SourceReadingTest {
 
         app.library.openWhileWanted(chapter)
         assertEquals(chapter, app.library.reader.value?.chapterId)
+    }
+
+    @Test
+    fun racingLookupsShareOneHandleAndTwoOutsideTitlesKeepTheirOwnNeighbours() = sourceTest {
+        val app = app(multipleReaders = true)
+        val source = app.addSource(secrets)
+        val first = app.gateway.keepForReading(app.gateway.chapters(source, title), "/1")
+        val other = app.gateway.keepForReading(app.gateway.chapters(source, ListedTitle("/other", "Other")), "/1")
+        val library = app.library
+        val duplicate = CompletableDeferred<ReaderHandle?>()
+        app.duringLookup(first) {
+            app.scope.launch(start = CoroutineStart.UNDISPATCHED) { duplicate.complete(library.openReader(first)) }
+            assertTrue(!duplicate.isCompleted)
+            assertTrue(library.readers.value.isEmpty())
+        }
+        val left = library.readers.value.single()
+        assertSame(left, duplicate.await())
+        val right = assertNotNull(library.openReader(other))
+        assertEquals(setOf(left, right), library.readers.value.toSet())
+        assertNull(library.state.value.unlisted)
+        library.showStored(null)
+        val next = assertNotNull(left.unlisted.value).chapters[1].id
+        val otherEdition = assertNotNull(right.unlisted.value)
+        assertEquals(other, otherEdition.chapters.first().id)
+        assertTrue(library.openImportedChapter(otherEdition.id, "/1"))
+        assertSame(left, left.adjacent(first, forward = true))
+        assertEquals(next, left.reader.value?.chapterId)
+        assertEquals(other, right.reader.value?.chapterId)
+        assertEquals(otherEdition.id, right.unlisted.value?.id)
+        assertEquals(2, library.readers.value.size)
+        assertTrue(library.openDatabase().read { it.readingHistory(10).isEmpty() })
     }
 
     @Test
