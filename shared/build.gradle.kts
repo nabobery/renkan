@@ -63,11 +63,12 @@ kotlin {
         jvmTest.get().dependsOn(jvmAndIosTest)
         iosTest.get().dependsOn(jvmAndIosTest)
 
-        // Local chapter indexing reads files through Java APIs on Android and the desktop JVM.
+        // Local chapter indexing and source requests use Java APIs on Android and the desktop JVM.
         val jvmAndAndroidMain = create("jvmAndAndroidMain") {
             dependsOn(commonMain.get())
             dependencies {
                 implementation(libs.commons.compress)
+                implementation(libs.okhttp)
             }
         }
         jvmMain.get().dependsOn(jvmAndAndroidMain)
@@ -99,9 +100,8 @@ kotlin {
         androidMain.dependencies {
             implementation(libs.androidx.annotation)
             implementation(libs.androidx.webkit)
-            // Extensions are built against these and find them in the app.
+            // Extensions find these libraries and OkHttp from jvmAndAndroidMain in the app.
             implementation(libs.jsoup)
-            implementation(libs.okhttp)
             implementation(libs.okhttp.brotli)
             implementation(libs.okhttp.zstd)
             implementation(libs.kotlinx.serialization.json)
