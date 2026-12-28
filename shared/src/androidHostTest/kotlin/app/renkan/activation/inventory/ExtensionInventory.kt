@@ -16,7 +16,7 @@ internal fun extensionLibraries(value: String?): Map<String, String> = buildMap 
     }
 }
 
-private class HostApi {
+internal class HostApi {
     private class Supplied(val provider: String, val type: ClassFile)
     private val classes = mutableMapOf<String, Supplied?>()
     private val renkan = listOf("eu/kanade/tachiyomi/", "uy/kohesive/injekt/", "androidx/preference/")
@@ -46,10 +46,11 @@ private class HostApi {
         return Supplied(provider, type)
     }
 
-    fun classify(ref: Reference): String {
+    fun classify(ref: Reference, inherited: Boolean = false): String {
         if (androidNamespaces.any { ref.owner.startsWith(it) }) return "Android"
-        if (ref.owner.startsWith('[')) return if (ref.member == "clone()Ljava/lang/Object;") "JDK" else "Missing member"
-        val root = supplied(ref.owner) ?: return "Missing class"
+        val array = ref.owner.startsWith('[')
+        if (array && ref.member == "clone()Ljava/lang/Object;") return "JDK"
+        val root = supplied(if (array) "java/lang/Object" else ref.owner) ?: return "Missing class"
         if (ref.member.isEmpty()) return root.provider
         val pending = ArrayDeque<ClassFile>()
         val visited = mutableSetOf<String>()
@@ -57,7 +58,7 @@ private class HostApi {
         while (pending.isNotEmpty()) {
             val type = pending.removeFirst()
             if (!visited.add(type.name)) continue
-            if (ref.member in type.members) return root.provider
+            if (type.declares(ref.member, inherited || array || type !== root.type, publicOnly = array)) return root.provider
             if (ref.member.startsWith("<init>")) break
             for (parent in type.parents) supplied(parent)?.let { pending.add(it.type) }
         }
@@ -101,17 +102,19 @@ private fun inheritedReference(ref: Reference, classes: Map<String, ClassFile>, 
         val type = classes[owner]
         if (type == null) candidates += ref.copy(owner = owner)
         else {
-            if (ref.member in type.members) return null
+            if (type.declares(ref.member, inherited = owner != ref.owner)) return null
             if (!ref.member.startsWith("<init>")) pending.addAll(type.parents)
         }
     }
-    return candidates.firstOrNull { !host.classify(it).startsWith("Missing") } ?: candidates.firstOrNull() ?: ref
+    return candidates.firstOrNull { !host.classify(it, inherited = true).startsWith("Missing") }
+        ?: candidates.firstOrNull { host.classify(it).startsWith("Missing") } ?: ref
 }
 
 internal fun writeReport(path: Path, results: Map<String, Map<Reference, String>>) {
     Files.newBufferedWriter(path).use { out ->
         out.appendLine("# Unique external references per JAR. A clean static scan cannot rule out reflective lookups.")
         out.appendLine("# JDK references resolve on the host test JVM (JDK 21). Availability at Renkan's Android API level is unchecked.")
+        out.appendLine("# Android means a package prefix match only. The scan does not check whether a class or member exists at any Android API level.")
         out.appendLine("# Class-like string constants are possible dynamic lookups, not evidence of invocation.")
         out.appendLine("jar\tclassification\towner\tmember")
         for ((jar, rows) in results) {

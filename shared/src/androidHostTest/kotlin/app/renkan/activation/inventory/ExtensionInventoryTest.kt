@@ -1,6 +1,8 @@
 package app.renkan.activation.inventory
 
 import java.io.ByteArrayOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
 import java.nio.file.Files
 import java.security.MessageDigest
 import java.util.zip.ZipEntry
@@ -9,6 +11,7 @@ import kotlin.test.Test
 import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
+import kotlin.test.assertNull
 import kotlin.test.assertTrue
 
 class ExtensionInventoryTest {
@@ -20,6 +23,7 @@ class ExtensionInventoryTest {
     @Test
     fun comparesExactDescriptorsIncludingInheritedCallsWithoutRunningTheFixture() {
         val result = inventory(jar(entry to bytes))
+        assertNull(System.getProperty(FIXTURE_INITIALIZED))
         fun provider(owner: String, member: String) =
             result.getValue(Reference(owner, member))
         assertEquals("Renkan", provider("$source/SourceFactory", "createSources()Ljava/util/List;"))
@@ -64,7 +68,7 @@ class ExtensionInventoryTest {
     }
 
     @Test
-    fun describesWhichRuntimeSuppliesJdkMembers() {
+    fun describesJdkResolutionAndAndroidNamespaceMatching() {
         val report = Files.createTempFile("inventory", ".tsv")
         try {
             writeReport(report, emptyMap())
@@ -72,6 +76,8 @@ class ExtensionInventoryTest {
             assertContains(header, "host test JVM")
             assertContains(header, "JDK 21")
             assertContains(header, "Android API level")
+            assertContains(header, "# Android means a package prefix match only.")
+            assertContains(header, "The scan does not check whether a class or member exists at any Android API level.")
         } finally {
             Files.deleteIfExists(report)
         }
@@ -111,7 +117,18 @@ class ExtensionInventoryTest {
     }
 
     @Test
-    fun limitsActualExpansionEvenWithoutLocalSizes() {
+    fun refusesAnAssetThatExpandsBeyondItsDirectorySize() {
+        val archive = jar("asset" to byteArrayOf(42), entry to bytes)
+        assertEquals(inventory(jar(entry to bytes)), inventory(archive))
+        val data = ByteBuffer.wrap(archive).order(ByteOrder.LITTLE_ENDIAN)
+        val directory = data.getInt(archive.size - 22 + 16)
+        assertEquals(1, data.getInt(directory + 24))
+        data.putInt(directory + 24, 0)
+        assertEquals("Expansion", assertFailsWith<InventoryRefusal> { inventory(archive) }.message)
+    }
+
+    @Test
+    fun limitsDeclaredSizesAndEntryCount() {
         val large = jar(entry to bytes.copyOf(1024 * 1024 + 1))
         assertEquals("Entry size", assertFailsWith<InventoryRefusal> { inventory(large) }.message)
         val block = ByteArray(1024 * 1024)

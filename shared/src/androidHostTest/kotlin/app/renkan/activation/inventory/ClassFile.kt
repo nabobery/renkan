@@ -7,13 +7,36 @@ import java.lang.constant.MethodTypeDesc
 
 internal data class Reference(val owner: String, val member: String = "")
 
+private const val ACC_PUBLIC = 0x0001
+private const val ACC_PROTECTED = 0x0004
+private const val ACC_STATIC = 0x0008
+private const val ACC_VARARGS = 0x0080
+private const val ACC_NATIVE = 0x0100
+private const val ACC_INTERFACE = 0x0200
+
 internal class ClassFile(
     val name: String,
     val parents: List<String>,
-    val members: Set<String>,
+    private val isInterface: Boolean,
+    private val members: Map<String, Int>,
     val references: Set<Reference>,
     val strings: Set<String>,
-)
+) {
+    fun declares(member: String, inherited: Boolean, publicOnly: Boolean = false): Boolean {
+        val flags = members[member]
+        if (flags != null) {
+            if (publicOnly && flags and ACC_PUBLIC == 0) return false
+            if (inherited && member.startsWith("<init>(")) return false
+            return !(inherited && isInterface && flags and ACC_STATIC != 0 && '(' in member)
+        }
+        if (name != "java/lang/invoke/MethodHandle" && name != "java/lang/invoke/VarHandle") return false
+        if ('(' !in member) return false
+        val prefix = member.substringBefore('(') + "([Ljava/lang/Object;)"
+        return members.any { (signature, access) ->
+            access and ACC_NATIVE != 0 && access and ACC_VARARGS != 0 && signature.startsWith(prefix)
+        }
+    }
+}
 
 private val binaryName = Regex("""[a-zA-Z_$][\w$]*(?:\.[a-zA-Z_$][\w$]*)+""")
 
@@ -137,33 +160,49 @@ internal fun readClass(bytes: ByteArray, budget: SymbolBudget = SymbolBudget(), 
         }
     }
 
-    fun attributes() {
+    fun attributes(owner: AttributeOwner) {
         repeat(u2()) {
-            utf(u2())
+            val attribute = utf(u2())
             val size = input.readInt()
             accept(size in 0..input.available(), "Attribute size")
-            input.skipNBytes(size.toLong())
+            when (if (supplied) null else attribute) {
+                "Signature" -> {
+                    accept(size == 2, "Signature size")
+                    GenericSignature(symbol(u2())) { name ->
+                        budget.charge(name)
+                        type(name)
+                    }.read(owner)
+                }
+                "RuntimeVisibleAnnotations", "RuntimeInvisibleAnnotations",
+                "RuntimeVisibleParameterAnnotations", "RuntimeInvisibleParameterAnnotations" -> {
+                    val parameters = "Parameter" in attribute
+                    accept(!parameters || owner == AttributeOwner.Method, "Parameter annotation location")
+                    val body = DataInputStream(input.readNBytes(size).inputStream())
+                    AnnotationReader(body, ::tag, ::symbol) { descriptor(it, false) }.read(parameters)
+                }
+                else -> input.skipNBytes(size.toLong())
+            }
         }
     }
-    u2()
+    val isInterface = u2() and ACC_INTERFACE != 0
     val name = className(u2())
     val parents = buildList {
         val parent = u2()
         if (parent != 0) add(className(parent))
         repeat(u2()) { add(className(u2())) }
     }
-    val members = mutableSetOf<String>()
-    repeat(2) { kind ->
+    val members = mutableMapOf<String, Int>()
+    for (kind in listOf(AttributeOwner.Field, AttributeOwner.Method)) {
         repeat(u2()) {
             val flags = u2()
             val member = symbol(u2())
             val desc = symbol(u2())
-            descriptor(desc, kind == 1)
-            if (!supplied || flags and 0x0005 != 0) members += signature(member, desc)
-            attributes()
+            descriptor(desc, kind == AttributeOwner.Method)
+            if (!supplied || flags and (ACC_PUBLIC or ACC_PROTECTED) != 0) members[signature(member, desc)] = flags
+            attributes(kind)
         }
     }
-    attributes()
+    attributes(AttributeOwner.Class)
     accept(input.available() == 0, "Trailing class bytes")
-    return ClassFile(name, parents, members, refs, strings)
+    return ClassFile(name, parents, isInterface, members, refs, strings)
 }

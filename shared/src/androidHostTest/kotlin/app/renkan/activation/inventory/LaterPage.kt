@@ -14,9 +14,17 @@ import org.json.JSONObject
 import org.jsoup.Jsoup
 import uy.kohesive.injekt.Injekt
 
+internal const val FIXTURE_INITIALIZED = "renkan.test.laterPageInitialized"
+
 internal class Absent
 
 internal class LaterPage {
+    companion object {
+        init {
+            System.setProperty(FIXTURE_INITIALIZED, "true")
+        }
+    }
+
     fun fetch(factory: SourceFactory, source: CatalogueSource, page: Int): Any {
         if (page == 1) return factory.createSources()
         return source.id
