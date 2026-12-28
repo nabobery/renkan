@@ -494,11 +494,21 @@ class ChapterDropsTest {
         }
     }
 
-    /** Drops whose check of what was dropped signals [checking] and waits at [checked]. */
+    /**
+     * Drops whose check of what was dropped signals [checking] and waits at [checked]. [addAsked]
+     * completes once a drop's request to add a file returned, so the library has admitted or refused it.
+     */
     private class GatedChecks(side: Side, scope: CoroutineScope) {
         val checking = CompletableDeferred<Unit>()
         val checked = CompletableDeferred<Unit>()
-        val drops = ChapterDrops(side.library, side.picker, scope) { path ->
+        val addAsked = CompletableDeferred<Unit>()
+        private val library = object : LocalLibrary by side.library {
+            override fun addFile() {
+                side.library.addFile()
+                addAsked.complete(Unit)
+            }
+        }
+        val drops = ChapterDrops(library, side.picker, scope) { path ->
             checking.complete(Unit)
             checked.await()
             Files.readAttributes(path, BasicFileAttributes::class.java)
@@ -518,6 +528,8 @@ class ChapterDropsTest {
         side.library.addFolder()
         side.dialogs.shown.await()
         gated.checked.complete(Unit)
+        // The folder's dialog stays open until the drop has asked for its own add, so that add finds the folder's running.
+        gated.addAsked.await()
         dialog.complete(Unit)
         gated.drops.state.first { !it.importing }
         val end = side.idle()
