@@ -516,6 +516,8 @@ On macOS, run this in that folder. It checks every listed file it finds and prin
 shasum -a 256 -c SHA256SUMS --ignore-missing
 ```
 
+Confirm that the line for the installer you downloaded printed `OK`, because `--ignore-missing` skips the files you did not download.
+
 On Windows, print the installer's hash in PowerShell and compare it with the installer's line in `SHA256SUMS`:
 
 ```powershell

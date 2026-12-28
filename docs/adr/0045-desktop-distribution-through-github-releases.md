@@ -10,12 +10,18 @@ Renkan has no Apple Developer Program membership and no code-signing certificate
 
 ## Decision
 
-- Ship the desktop app through GitHub Releases. A pushed `v*` tag runs `.github/workflows/desktop-release.yml`. It builds an arm64 and an x86_64 DMG on macOS runners and an x64 MSI on a Windows runner, and creates a draft release. A person reviews the draft and publishes it. A manual run builds the same files as workflow artifacts and creates no release.
+- Ship the desktop app through GitHub Releases. A pushed `v*` tag runs `.github/workflows/desktop-release.yml`. It builds an arm64 and an x86_64 DMG on macOS runners and an x64 MSI on a Windows runner, and creates a draft release. A person reviews the draft and publishes it. Running the release job again for the tag replaces the draft's files, title and notes, and fails without changes once the release is published. A manual run builds the same files as workflow artifacts and creates no release.
 - Take the package version from the tag. The workflow refuses a tag that DMG or MSI packaging would reject.
 - Publish `SHA256SUMS` with every release. It lists the SHA-256 of each installer. A Linux job writes it from the exact files the build jobs uploaded and checks it with `sha256sum -c`. The release job checks it again before attaching it. People check their download against it with `shasum -a 256 -c` on macOS or `Get-FileHash` on Windows. The checksums show that a download matches what the workflow built. They do not prove who built it, because the same release page serves both.
 - Ship the macOS app with the ad-hoc signature that Compose's packaging applies. The workflow fails if the app in the build folder or in the DMG is not ad-hoc signed or fails `codesign --verify --deep --strict`. It records Gatekeeper's rejection from `spctl --assess` without failing on it.
 - Ship the Windows MSI unsigned.
 - Only the release job may write to the repository, through `GITHUB_TOKEN` with `contents: write`. The other jobs only read. No job receives a secret other than `GITHUB_TOKEN`.
+
+## macOS runners
+
+The x86_64 DMG builds on GitHub's `macos-15-intel` runner. GitHub has scheduled that image for deprecation from August 2027 and for retirement in November 2027. Before then, the follow-up is to ship one universal DMG or to stop shipping x86_64.
+
+A macOS job that no hosted runner picks up is cancelled before it starts. The Apple rerun workflow reruns such jobs once for this workflow, as it does for the Apple workflow.
 
 ## Limits of ad-hoc signing
 

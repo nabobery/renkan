@@ -36,7 +36,8 @@ jobs:
           if [ "$REF_TYPE" = tag ]; then
             version=${REF_NAME#v}
             # Compose packages a DMG only with a major version above 0, and an MSI only up to 255.255.65535.
-            if ! [[ "$version" =~ ^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]] \
+            # The digit limits keep each part small enough for the arithmetic comparison.
+            if ! [[ "$version" =~ ^(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,2})\.(0|[1-9][0-9]{0,4})$ ]] \
               || (( BASH_REMATCH[1] < 1 || BASH_REMATCH[1] > 255 || BASH_REMATCH[2] > 255 || BASH_REMATCH[3] > 65535 )); then
               echo "::error::Tag $REF_NAME must be vMAJOR.MINOR.PATCH with MAJOR 1-255, MINOR 0-255 and PATCH 0-65535"
               exit 1
@@ -145,6 +146,7 @@ jobs:
           name: desktop-macos-${{ matrix.arch }}
           path: dist/*.dmg
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
   windows:
@@ -200,6 +202,7 @@ jobs:
           name: desktop-windows-x64
           path: dist/*.msi
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
   checksums:
@@ -234,6 +237,7 @@ jobs:
           name: desktop-release
           path: dist/*
           if-no-files-found: error
+          overwrite: true
           retention-days: 14
 
   release:
@@ -255,7 +259,7 @@ jobs:
         working-directory: dist
         run: sha256sum -c SHA256SUMS
 
-      - name: Create the draft release
+      - name: Create or update the draft release
         working-directory: dist
         env:
           GH_TOKEN: ${{ github.token }}
@@ -266,8 +270,24 @@ jobs:
           cat > "$RUNNER_TEMP/notes.md" <<'EOF'
           Check a download against `SHA256SUMS` before opening it. On macOS, run `shasum -a 256 -c SHA256SUMS --ignore-missing` in the download folder. On Windows, compare `(Get-FileHash <file> -Algorithm SHA256).Hash` with the file's line in `SHA256SUMS`.
 
+          Confirm that the line for the installer you downloaded printed `OK`, because `--ignore-missing` skips the files you did not download.
+
           The macOS app is ad-hoc signed and not notarized. After macOS blocks the first launch, open it with System Settings → Privacy & Security → Open Anyway. The Windows installer is not signed, so SmartScreen warns before it runs.
           EOF
-          gh release create "$TAG" --repo "$REPO" --draft --verify-tag \
-            --title "Renkan $VERSION" --notes-file "$RUNNER_TEMP/notes.md" \
-            Renkan-*.dmg Renkan-*.msi SHA256SUMS
+          title="Renkan $VERSION"
+          files=(Renkan-*.dmg Renkan-*.msi SHA256SUMS)
+          if ! draft=$(gh release view "$TAG" --repo "$REPO" --json isDraft --jq .isDraft 2>"$RUNNER_TEMP/view.err"); then
+            if ! grep -q 'release not found' "$RUNNER_TEMP/view.err"; then
+              cat "$RUNNER_TEMP/view.err"
+              exit 1
+            fi
+            gh release create "$TAG" --repo "$REPO" --draft --verify-tag \
+              --title "$title" --notes-file "$RUNNER_TEMP/notes.md" "${files[@]}"
+          elif [ "$draft" = true ]; then
+            echo "Updating the existing draft release for $TAG"
+            gh release edit "$TAG" --repo "$REPO" --title "$title" --notes-file "$RUNNER_TEMP/notes.md"
+            gh release upload "$TAG" --repo "$REPO" --clobber "${files[@]}"
+          else
+            echo "::error::The release for $TAG is already published. Nothing was changed."
+            exit 1
+          fi
