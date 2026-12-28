@@ -347,7 +347,8 @@ class OfflineReadingTest {
         file.writeBytes(file.readBytes().also { it[it.size / 2] = (it[it.size / 2] + 1).toByte() })
         asked.clear()
 
-        val reader = open(chapter)
+        val handle = assertNotNull(library.openReader(chapter))
+        val reader = assertNotNull(handle.reader.value).also { it.setViewport(400, 600) }
         reader.drawn()
         reader.scrollBy(600f)
         val problem = assertNotNull(reader.failed().problem)
@@ -360,14 +361,16 @@ class OfflineReadingTest {
         val release = CountDownLatch(1)
         files.opening = { path -> if (path == first && reading.complete(Unit)) release.await() }
         try {
-            library.downloadAgain(chapter)
+            handle.downloadAgain(chapter)
             reading.await()
             // The reader says the pages are being asked for, and then what came of it.
             assertEquals(DownloadAgainState(chapter, pending = true), library.state.value.downloadAgain)
+            assertEquals(library.state.value.downloadAgain, handle.downloadAgain.value)
         } finally {
             release.countDown()
         }
         val ended = state { it.downloadAgain?.pending == false }.downloadAgain!!
+        assertEquals(ended, handle.downloadAgain.value)
         assertEquals("The damaged pages are queued to download again.", ended.outcome)
         assertEquals(listOf(0, 2), kept(chapter))
         assertEquals(DownloadStatus.Queued(), request(chapter)!!.status)
@@ -376,6 +379,9 @@ class OfflineReadingTest {
 
         reader.retry()
         assertShows(2, reader.drawn())
+        handle.close()
+        assertNull(library.state.value.downloadAgain)
+        assertNull(handle.downloadAgain.value)
     }
 
     @Test

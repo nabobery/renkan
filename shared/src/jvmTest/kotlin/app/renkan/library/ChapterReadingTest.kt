@@ -1324,11 +1324,18 @@ class ChapterReadingTest {
         assertEquals(1, historyRows())
     }
 
+    private fun ChapterReader.displayedTiles() =
+        assertIs<ReaderView.Showing>(view.value).pages.associate { page ->
+            page.number to page.tiles.map { it.image }
+        }
+
     @Test
     fun twoReadersKeepTheirTilesDuringALargePreviewAndScheduledCopy() = fixture(multipleReaders = true) {
         val (one, two) = addSeries("1.cbz", "2.cbz").chapters
         val first = assertNotNull(library.openReader(one.id)).show()
         val second = assertNotNull(library.openReader(two.id)).show()
+        val before = listOf(first, second).associateWith { it.displayedTiles() }
+        for (pages in before.values) assertTrue(pages.isNotEmpty() && pages.values.all { it.isNotEmpty() })
         val contents = proto {
             source(7, "Site")
             repeat(2_000) { n -> series(7, "/$n") { text(3, "Title $n"); chapter("/chapter") { float(9, 1f) } } }
@@ -1347,6 +1354,17 @@ class ChapterReadingTest {
             assertIs<BackupState.Shown>(preview.state.first { it !is BackupState.Working && it !is BackupState.AppNeeded })
             assertTrue(preview.memory.inUse > 0)
             assertEquals(CopyResult.Saved, schedule.onForeground(library.openDatabase()))
+            for ((reader, pages) in before) {
+                val after = reader.displayedTiles()
+                assertEquals(pages.keys, after.keys)
+                for ((page, images) in pages) {
+                    val shown = after.getValue(page)
+                    assertEquals(images.size, shown.size)
+                    images.forEachIndexed { index, image ->
+                        assertSame(image, shown[index], "Replaced tile $index on page $page of ${reader.chapterId}")
+                    }
+                }
+            }
             assertTrue(resources.tileBytes.inUse > 0)
             assertEquals(ReaderLimits.Desktop, resources.limits)
             assertTrue(resources.decoders.peak in 1..3)
@@ -1544,11 +1562,13 @@ class ChapterReadingTest {
         storage { db -> db.write { it.removeEdition(edition.id, Clock.System.now()) } }
 
         val reopened = restarted()
-        reopened.openChapter(one.id)
+        val handle = assertNotNull(reopened.openReader(one.id))
         reopened.reading()
+        assertEquals(assertNotNull(reopened.state.value.unlisted), handle.unlisted.value)
         reopened.restoreEdition(edition.id)
         val restored = withTimeout(10_000) { reopened.state.first { it.editions.isNotEmpty() && !it.savingEditionChange } }
         assertNull(restored.unlisted)
+        assertNull(handle.unlisted.value)
         assertEquals(two.id, restored.adjacentChapter(one.id, forward = true)?.id)
         assertEquals(one.id, reopened.reader.value?.chapterId)
         reopened.close()
