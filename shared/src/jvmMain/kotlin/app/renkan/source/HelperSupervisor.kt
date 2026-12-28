@@ -2,6 +2,7 @@ package app.renkan.source
 
 import app.renkan.catalog.SourceId
 import java.io.IOException
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.concurrent.thread
 import kotlin.time.Duration
@@ -81,7 +82,10 @@ internal class HelperSupervisor(private val launcher: HelperLauncher, private va
 
     /** One start of a helper. */
     inner class HelperEpoch internal constructor(val number: Long, private val process: HelperProcess) {
-        val connection = HelperConnection(process.input, process.output, ::invalidate)
+        /** The watchdog of each call whose answer has not ended. */
+        private val watchers = ConcurrentHashMap<Int, Job>()
+
+        val connection = HelperConnection(process.input, process.output, lost = ::invalidate, answered = { watchers[it]?.cancel() })
         val pid: Long get() = process.pid
 
         /** Completes once the epoch ended, with whether the system confirmed the process is gone. */
@@ -91,29 +95,48 @@ internal class HelperSupervisor(private val launcher: HelperLauncher, private va
         var valid = true
             private set
 
+        /** Why the epoch ended, which the first to end it decides. */
+        @Volatile
+        var cause: IOException? = null
+            private set
+
         private val ending = AtomicBoolean(false)
         private val watching = Job(scope.coroutineContext[Job])
 
         /** Ends this epoch without asking the helper. Calling it again, or after [end], does nothing more. */
         fun invalidate(cause: IOException) {
             valid = false
-            if (ending.compareAndSet(false, true)) scope.launch { tearDown(graceful = false, cause) }
+            if (ending.compareAndSet(false, true)) {
+                this.cause = cause
+                scope.launch { tearDown(graceful = false, cause) }
+            }
         }
 
         /** Asks the helper to end, ends it if it does not, and returns once its end is confirmed or cannot be. */
         suspend fun end(): Boolean {
             valid = false
-            if (ending.compareAndSet(false, true)) scope.launch { tearDown(graceful = true, IOException("The helper was ended.")) }
+            if (ending.compareAndSet(false, true)) {
+                val cause = IOException("The helper was ended.")
+                this.cause = cause
+                scope.launch { tearDown(graceful = true, cause) }
+            }
             return withContext(NonCancellable) { exited.await() }
         }
 
         /** Ends the epoch if call [number] has no whole answer within [HelperLimits.call]. */
         fun watch(number: Int) {
-            scope.launch(watching) {
+            val watcher = scope.launch(watching) {
                 delay(limits.call)
                 if (connection.answering(number)) invalidate(HelperProtocolException("Call $number had no whole answer within ${limits.call}."))
             }
+            watchers[number] = watcher
+            watcher.invokeOnCompletion { watchers.remove(number, watcher) }
+            // Its answer may have ended before there was a watchdog to cancel.
+            if (!connection.answering(number)) watcher.cancel()
         }
+
+        /** The watchdog of call [number], while its answer has not ended. */
+        fun watcher(number: Int): Job? = watchers[number]
 
         /** Blocks for at most [HelperLimits.gracefulEnd] and [HelperLimits.exitConfirm]. */
         private fun tearDown(graceful: Boolean, cause: IOException) {
@@ -153,6 +176,12 @@ internal class DesktopGuest(private val epoch: HelperSupervisor.HelperEpoch) : S
     val usage: HelperUsage get() = epoch.connection.usage
 
     override val died: Boolean get() = !epoch.valid
+
+    /** Why its epoch ended, or null while it runs. */
+    val endedBecause: IOException? get() = epoch.cause
+
+    /** The watchdog of call [number], while its answer has not ended. */
+    fun watcher(number: Int): Job? = epoch.watcher(number)
 
     /** Starts the source, whose fetches go to [relay]. Its outcome comes on the line returned. */
     fun open(sourceId: SourceId, settings: Map<String, String>, relay: SourceRelay): SourceLine {

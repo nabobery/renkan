@@ -24,13 +24,16 @@ internal data class HelperUsage(val calls: Int, val fetches: Int, val bufferedBy
  * A reader thread drains what the helper sends into each call's buffer, which never holds more than
  * the credit Renkan gave, and a writer thread sends what is queued, so a stalled pipe or an answer
  * nobody reads holds up neither the other calls nor a caller that gives up. Every call ends with one
- * [HelperFrameType.AnswerEnd]. Any frame that breaks the protocol, and either stream ending, loses the
- * connection: every line then fails, nothing more is sent, and [lost] hears why, once.
+ * [HelperFrameType.AnswerEnd], which [answered] hears. Any frame that breaks the protocol, and either
+ * stream ending, loses the connection: every line then fails, nothing more is sent, and [lost] hears
+ * why, once.
  */
 internal class HelperConnection(
     private val fromHelper: InputStream,
     private val toHelper: OutputStream,
     private val lost: (IOException) -> Unit,
+    /** Hears each call whose answer ended, outside every lock here. */
+    private val answered: (Int) -> Unit = {},
 ) {
     private val lock = Object()
 
@@ -157,6 +160,7 @@ internal class HelperConnection(
                 HelperFrameType.AnswerEnd -> {
                     answer(id).end()
                     calls -= id
+                    return@synchronized { answered(id) }
                 }
                 HelperFrameType.Fetch -> return@synchronized startFetch(id, frame.payload)
                 HelperFrameType.FetchCredit -> {

@@ -25,6 +25,10 @@ import kotlin.system.exitProcess
  * - `hang` answers the open, then never reads or writes again.
  * - `fetch-hang` answers the open, fetches at the address of its first call, then never reads again.
  * - `wrong-type`, `malformed-length`, `oversize-length` and `flood` say hello, then answer their first call with that.
+ * - `unknown-call` says hello, then answers its first call on an ID 100 higher.
+ * - `hello-late` sends part of an answer before its hello.
+ * - `fetch-backwards <address>` answers the open, then fetches at the address as fetch 5 and then fetch 3.
+ * - `credit-overflow <address>` answers the open, fetches at the address, then gives credit for it before reading anything.
  */
 internal object ScriptedHelper {
     @JvmStatic
@@ -62,6 +66,7 @@ internal object ScriptedHelper {
         }
         when (mode) {
             "crash" -> exitProcess(3)
+            "hello-late" -> send(HelperFrame(HelperFrameType.Answer, 0, byteArrayOf(1)))
             "wrong-version" -> raw(HelperFrameType.Hello.code, 0, 0, version = 2)
             else -> send(HelperFrame(HelperFrameType.Hello, 0))
         }
@@ -78,6 +83,18 @@ internal object ScriptedHelper {
                 send(HelperFrame(HelperFrameType.Fetch, 1, FetchRequest("GET", SourceWire.pages(argument)!!.single().url, emptyList(), null).toBytes()))
             }
             "wrong-type" -> raw(99, firstCall().id, 0)
+            "unknown-call" -> send(HelperFrame(HelperFrameType.Answer, firstCall().id + 100, byteArrayOf(1)))
+            "fetch-backwards" -> {
+                answerOpen()
+                val request = FetchRequest("GET", args[1], emptyList(), null).toBytes()
+                send(HelperFrame(HelperFrameType.Fetch, 5, request))
+                send(HelperFrame(HelperFrameType.Fetch, 3, request))
+            }
+            "credit-overflow" -> {
+                answerOpen()
+                send(HelperFrame(HelperFrameType.Fetch, 1, FetchRequest("GET", args[1], emptyList(), null).toBytes()))
+                send(HelperFrame(HelperFrameType.FetchCredit, 1, HelperWire.credit(1)))
+            }
             "malformed-length" -> raw(HelperFrameType.Answer.code, firstCall().id, -1)
             "oversize-length" -> raw(HelperFrameType.Answer.code, firstCall().id, HelperWire.MAX_DATA + 1)
             "flood" -> {

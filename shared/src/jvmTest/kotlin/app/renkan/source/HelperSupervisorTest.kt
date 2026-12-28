@@ -39,7 +39,8 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
         val pids = CopyOnWriteArrayList<Long>()
 
         override fun start(): HelperProcess = ChildProcessLauncher(
-            listOf(java, "-Xmx64m", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-cp", System.getProperty("java.class.path"), ScriptedHelper::class.java.name, left.removeFirst()),
+            listOf(java, "-Xmx64m", "-XX:+UseSerialGC", "-XX:TieredStopAtLevel=1", "-cp", System.getProperty("java.class.path"), ScriptedHelper::class.java.name) +
+                left.removeFirst().split(' '),
         ).start().also { pids += it.pid }
     }
 
@@ -86,6 +87,75 @@ internal class HelperSupervisorTest : SourceNetworkFixture() {
         assertTrue(guest.awaitExit())
         assertTrue(guest.died)
         assertFalse(alive(guest.pid))
+    }
+
+    private suspend fun assertBrokeTheProtocol(guest: DesktopGuest, saying: String) {
+        withTimeout(15.seconds) { assertEndedAndGone(guest) }
+        val cause = assertIs<HelperProtocolException>(guest.endedBecause)
+        assertTrue(saying in cause.message.orEmpty(), cause.message)
+    }
+
+    /** Holds every answer of the server until the test ends, so nothing of a fetch reaches the helper. */
+    private fun holdAnswers(): CountDownLatch = CountDownLatch(1).also { held ->
+        respond = { exchange ->
+            held.await()
+            exchange.answer(200, "ok".encodeToByteArray())
+        }
+    }
+
+    @Test
+    fun anAnswerForACallNeverMadeBreaksTheProtocol() = test {
+        val guest = HelperSupervisor(Scripted("unknown-call"), limits).start()
+        guest.call(1, SourceCall.Popular, byteArrayOf(1))
+        assertBrokeTheProtocol(guest, "There is no call 101")
+    }
+
+    @Test
+    fun anythingBeforeTheHelloBreaksTheProtocol() = test {
+        val failure = assertFailsWith<SourceFailure> { withTimeout(15.seconds) { HelperSupervisor(Scripted("hello-late"), limits).start() } }
+        val cause = assertIs<HelperProtocolException>(failure.cause)
+        assertTrue("before the helper said hello" in cause.message.orEmpty(), cause.message)
+    }
+
+    @Test
+    fun aFetchIdThatGoesDownBreaksTheProtocol() = test {
+        val held = holdAnswers()
+        try {
+            val guest = HelperSupervisor(Scripted("fetch-backwards $address/held"), limits).start()
+            val relay = guest.relay()
+            assertBrokeTheProtocol(guest, "Fetch 3 came again or out of order")
+            relay.end()
+        } finally {
+            held.countDown()
+        }
+    }
+
+    @Test
+    fun creditBeyondTheWindowBreaksTheProtocol() = test {
+        val held = holdAnswers()
+        try {
+            val guest = HelperSupervisor(Scripted("credit-overflow $address/held"), limits).start()
+            val relay = guest.relay()
+            assertBrokeTheProtocol(guest, "Fetch 1 was given more credit than it was sent")
+            relay.end()
+        } finally {
+            held.countDown()
+        }
+    }
+
+    @Test
+    fun aCallsWatchdogEndsWithItsAnswer() = test {
+        val guest = HelperSupervisor(Scripted("echo"), limits).start()
+        val line = guest.call(1, SourceCall.Popular, byteArrayOf(1))
+        val watcher = guest.watcher(1)
+        assertContentEquals(byteArrayOf(1), line.use { FramedInput(it.input).readAtMost(16) })
+        // Without its answer it would wait for the whole call limit.
+        watcher?.let { withTimeout(5.seconds) { it.join() } }
+        assertTrue(watcher?.isCancelled ?: true)
+        until { guest.watcher(1) == null }
+        assertFalse(guest.died)
+        guest.end()
+        assertEndedAndGone(guest)
     }
 
     @Test
