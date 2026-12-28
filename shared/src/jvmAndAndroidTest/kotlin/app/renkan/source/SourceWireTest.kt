@@ -31,6 +31,41 @@ class SourceWireTest {
     )
 
     @Test
+    fun pageOrderIsFixedOnEachSideOfTheWire() {
+        val pages = listOf(SourcePage(1, "/z", null), SourcePage(0, "/a", null), SourcePage(2, "/m", null))
+        val encoded = byteArrayOf(
+            0, 0, 0, 3,
+            0, 0, 0, 1, 0, 0, 0, 2, 47, 122, 0,
+            0, 0, 0, 0, 0, 0, 0, 2, 47, 97, 0,
+            0, 0, 0, 2, 0, 0, 0, 2, 47, 109, 0,
+        )
+        assertContentEquals(encoded, SourceWire.write(pages))
+        assertEquals(pages, SourceWire.pages(encoded))
+    }
+
+    @Test
+    fun chapterOrderIsFixedOnEachSideOfTheWire() {
+        val chapters = ListedChapters("", listOf(ListedChapter("z", ""), ListedChapter("a", "")))
+        val encoded = byteArrayOf(
+            0, 0, 0, 0, 0, 0, 0, 2,
+            0, 0, 0, 1, 122, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 1, 97, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        )
+        assertContentEquals(encoded, SourceWire.write(chapters))
+        assertEquals(chapters, SourceWire.chapters(encoded))
+    }
+
+    @Test
+    fun anUnsupportedBodyIsDistinctFromOtherFailuresAndACompleteBody() {
+        for (problem in listOf(SourceProblem.Unsupported, SourceProblem.Unavailable, SourceProblem.AddressRefused, SourceProblem.Failed)) {
+            val bytes = sent { it.fail(SourceFailure(problem)) }
+            val failure = assertFailsWith<SourceFailure>(problem.name) { FramedInput(bytes.inputStream()).readBytes() }
+            assertEquals(problem, failure.problem)
+        }
+    }
+
+    @Test
     fun bodyEndsOnlyWhereItsWriterSaidSo() {
         val bytes = sent { out -> out.write(ByteArray(100_000) { it.toByte() }); out.finish() }
         assertContentEquals(ByteArray(100_000) { it.toByte() }, FramedInput(ByteArrayInputStream(bytes)).readBytes())
