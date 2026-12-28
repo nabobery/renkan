@@ -1,0 +1,14 @@
+{
+    "host": "macOS 26.5.2 (25F84), arm64, Xcode 26.2",
+    "serviceCDHash": "69631da142b7f2781153e7ced4239b6269d41ebe",
+    "parentCDHash": "87ae5f3ab24ceda7cd2b25ca3063154f6f5b65a3",
+    "event": {"flags": 570495761, "parent": 0, "error": 1, "read": true, "pid": 81280, "sandbox": 1},
+    "checks": {
+        "Native signatures and entitlement inventory": true,
+        "Nested service identifier and CDHash": true,
+        "Normal service exit": true,
+        "LaunchServices entry absent": true,
+        "Home canary and build removed": true,
+        "Container removed": false
+    }
+}
