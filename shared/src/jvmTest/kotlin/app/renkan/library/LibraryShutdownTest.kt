@@ -1,6 +1,7 @@
 package app.renkan.library
 
 import app.renkan.backup.privateField
+import app.renkan.backup.until
 import app.renkan.catalog.PackageFormat
 import app.renkan.library.LibraryActivity.Adding
 import app.renkan.library.access.ArchiveStaging
@@ -32,6 +33,7 @@ import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.TimeoutCancellationException
 import kotlinx.coroutines.async
@@ -146,9 +148,11 @@ class LibraryShutdownTest {
             entered.await()
             controller.addFile()
             assertEquals(Adding, controller.state.value.activity)
+            val action = controller.privateField("running") as Job
             controller.createCategory("Later")
 
             val closing = controller.closeInBackground()
+            withTimeout(5_000) { until { action.isCancelled } }
             assertNull(withTimeoutOrNull(300) { closing.join() }, "Closing ended before the accepted edit was saved")
             release.complete(Unit)
             withTimeout(5_000) { closing.join() }

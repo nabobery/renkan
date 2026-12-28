@@ -1600,7 +1600,7 @@ class LibraryController internal constructor(
      * before, so its last settled place is saved before the library closes, and for every change to
      * the library's organization asked for before it started, even when the database opens only
      * meanwhile. It cancels and joins reader download requests, and cancels an action admitted before
-     * it. Once those changes and any restore write or merge accepted before then are saved, it cancels
+     * it. Once those changes and any restore write or merge accepted before then finish, it cancels
      * a database that is still opening and waits for that open to stop, then for the cancelled action
      * to end, and closes the file if it opened anyway.
      * Later calls return the same job, so an application can quit once it completes without
