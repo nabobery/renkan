@@ -4,13 +4,23 @@ import app.renkan.activation.RuntimePackage
 import java.nio.file.Files
 import java.nio.file.Path
 
+private val androidNamespaces = listOf(
+    "android/", "dalvik/", "org/json/", "org/w3c/dom/", "org/xml/sax/", "org/xmlpull/v1/", "org/apache/http/",
+)
+
+internal fun extensionLibraries(value: String?): Map<String, String> = buildMap {
+    checkNotNull(value) { "Run :shared:testAndroidHostTest to supply renkan.extensionLibraries" }
+    for (entry in value.split(';')) {
+        val key = entry.substringBefore('=')
+        check(put(key, entry.substringAfter('=')) == null) { "Duplicate extension library filename '$key'" }
+    }
+}
+
 private class HostApi {
     private class Supplied(val provider: String, val type: ClassFile)
     private val classes = mutableMapOf<String, Supplied?>()
     private val renkan = listOf("eu/kanade/tachiyomi/", "uy/kohesive/injekt/", "androidx/preference/")
-    private val libraries = checkNotNull(System.getProperty("renkan.extensionLibraries")).split(';').associate {
-        it.substringBefore('=') to it.substringAfter('=')
-    }
+    private val libraries = extensionLibraries(System.getProperty("renkan.extensionLibraries"))
 
     private fun supplied(owner: String): Supplied? {
         if (owner in classes) return classes[owner]
@@ -26,7 +36,7 @@ private class HostApi {
             renkan.any { owner.startsWith(it) } -> "Renkan"
             else -> {
                 val file = resource.path.substringBefore("!/").substringAfterLast('/')
-                libraries[file.removeSuffix(".jar").removeSuffix("-runtime")] ?: return null
+                libraries[file] ?: return null
             }
         }
         val bytes = resource.openStream().use { it.readNBytes(CLASS_LIMIT + 1) }
@@ -37,7 +47,7 @@ private class HostApi {
     }
 
     fun classify(ref: Reference): String {
-        if (ref.owner.startsWith("android/")) return "Android"
+        if (androidNamespaces.any { ref.owner.startsWith(it) }) return "Android"
         if (ref.owner.startsWith('[')) return if (ref.member == "clone()Ljava/lang/Object;") "JDK" else "Missing member"
         val root = supplied(ref.owner) ?: return "Missing class"
         if (ref.member.isEmpty()) return root.provider
@@ -101,6 +111,7 @@ private fun inheritedReference(ref: Reference, classes: Map<String, ClassFile>, 
 internal fun writeReport(path: Path, results: Map<String, Map<Reference, String>>) {
     Files.newBufferedWriter(path).use { out ->
         out.appendLine("# Unique external references per JAR. A clean static scan cannot rule out reflective lookups.")
+        out.appendLine("# JDK references resolve on the host test JVM (JDK 21). Availability at Renkan's Android API level is unchecked.")
         out.appendLine("# Class-like string constants are possible dynamic lookups, not evidence of invocation.")
         out.appendLine("jar\tclassification\towner\tmember")
         for ((jar, rows) in results) {

@@ -75,10 +75,6 @@ internal fun readClass(bytes: ByteArray, budget: SymbolBudget = SymbolBudget(), 
         budget.charge(value)
         accept(value.length in 1..4096 && value.none { it.isISOControl() }, "Symbol")
     }
-    fun className(i: Int): String {
-        accept(tag(i) == 7, "Expected class")
-        return symbol(first[i])
-    }
     val refs = mutableSetOf<Reference>()
     val strings = mutableSetOf<String>()
     fun type(name: String) {
@@ -97,11 +93,18 @@ internal fun readClass(bytes: ByteArray, budget: SymbolBudget = SymbolBudget(), 
         }
     }
 
+    fun className(i: Int, allowArray: Boolean = false): String {
+        accept(tag(i) == 7, "Expected class")
+        val name = symbol(first[i])
+        if (allowArray && name.startsWith('[')) descriptor(name, false) else type(name)
+        return name
+    }
+
     for (i in 1 until count) {
         val a = first[i]
         val b = second[i]
         when (tags[i]) {
-            7 -> className(i).let { if (it.startsWith('[')) descriptor(it, false) else type(it) }
+            7 -> className(i, allowArray = true)
             8 -> {
                 val value = utf(a)
                 if (!supplied && (value == RuntimePackage.REGISTRATION || value.length <= 512 && binaryName.matches(value))) {
@@ -109,7 +112,7 @@ internal fun readClass(bytes: ByteArray, budget: SymbolBudget = SymbolBudget(), 
                 }
             }
             9, 10, 11 -> {
-                val owner = className(a)
+                val owner = className(a, allowArray = tags[i] == 10)
                 accept(tag(b) == 12, "Member type")
                 val name = symbol(first[b])
                 val desc = symbol(second[b])

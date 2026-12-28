@@ -134,15 +134,31 @@ listOf("renkan.catalogIndex", "renkan.catalogSourceIds").forEach { property ->
     }
 }
 
-// Android's AAR transforms can leave the version out of the host test's classpath filenames.
-val extensionLibraries = configurations.named("androidRuntimeClasspath").get().incoming.artifacts.resolvedArtifacts.map { artifacts ->
-    artifacts.mapNotNull { artifact ->
-        val module = artifact.id.componentIdentifier as? ModuleComponentIdentifier ?: return@mapNotNull null
-        "${artifact.file.nameWithoutExtension}=${module.module} ${module.version}"
-    }.sorted().joinToString(";")
+typealias HostJar = java.util.zip.ZipFile
+
+class ExtensionLibraryArguments(@get:Input val libraries: Provider<String>) : CommandLineArgumentProvider {
+    override fun asArguments() = listOf("-Drenkan.extensionLibraries=${libraries.get()}")
 }
+
+// Match the transformed JAR names on the host test classpath. A metadata-only AAR can
+// produce an empty JAR with the same filename as the Android implementation.
+val extensionLibraries = configurations.named("androidRuntimeClasspath")
+    .flatMap { runtime ->
+        runtime.incoming.artifactView {
+            attributes.attribute(ArtifactTypeDefinition.ARTIFACT_TYPE_ATTRIBUTE, "android-classes-jar")
+        }.artifacts.resolvedArtifacts
+    }
+    .map { artifacts ->
+        artifacts.mapNotNull { artifact ->
+            val module = artifact.id.componentIdentifier as? ModuleComponentIdentifier ?: return@mapNotNull null
+            val suppliesClasses = HostJar(artifact.file).use { jar ->
+                jar.entries().asSequence().any { it.name.endsWith(".class") }
+            }
+            if (suppliesClasses) "${artifact.file.name}=${module.module} ${module.version}" else null
+        }.sorted().joinToString(";")
+    }
 tasks.withType<Test>().matching { it.name == "testAndroidHostTest" }.configureEach {
-    systemProperty("renkan.extensionLibraries", extensionLibraries.get())
+    jvmArgumentProviders.add(ExtensionLibraryArguments(extensionLibraries))
 }
 
 providers.gradleProperty("renkan.extensionJars").orNull?.let { path ->

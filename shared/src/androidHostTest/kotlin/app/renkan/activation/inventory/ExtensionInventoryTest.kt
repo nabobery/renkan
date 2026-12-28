@@ -6,6 +6,7 @@ import java.security.MessageDigest
 import java.util.zip.ZipEntry
 import java.util.zip.ZipOutputStream
 import kotlin.test.Test
+import kotlin.test.assertContains
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
 import kotlin.test.assertTrue
@@ -48,9 +49,49 @@ class ExtensionInventoryTest {
     }
 
     @Test
+    fun classifiesAndroidPlatformTypesOutsideTheAndroidPackage() {
+        val result = inventory(jar(entry to bytes))
+        assertEquals("Android", result[Reference("dalvik/system/DexClassLoader")])
+        assertEquals("Android", result[Reference("org/json/JSONObject")])
+    }
+
+    @Test
+    fun rejectsAmbiguousLibraryFilenamesAndNamesTheTaskForMissingMetadata() {
+        val duplicate = assertFailsWith<IllegalStateException> { extensionLibraries("client=one 1;client=two 2") }
+        assertContains(duplicate.message.orEmpty(), "client")
+        val missing = assertFailsWith<IllegalStateException> { extensionLibraries(null) }
+        assertContains(missing.message.orEmpty(), ":shared:testAndroidHostTest")
+    }
+
+    @Test
+    fun describesWhichRuntimeSuppliesJdkMembers() {
+        val report = Files.createTempFile("inventory", ".tsv")
+        try {
+            writeReport(report, emptyMap())
+            val header = Files.readString(report)
+            assertContains(header, "host test JVM")
+            assertContains(header, "JDK 21")
+            assertContains(header, "Android API level")
+        } finally {
+            Files.deleteIfExists(report)
+        }
+    }
+
+    @Test
+    fun refusesTraversalInAMethodOwner() {
+        val changed = replaceSymbol("org/jsoup/Jsoup", "../jsoup/JsoupX")
+        assertFailsWith<InventoryRefusal> { inventory(jar(entry to changed)) }
+    }
+
+    @Test
+    fun refusesAnArrayDescriptorAsASuperclass() {
+        val changed = replaceSymbol("java/lang/Object", "[Lexample/Thing;")
+        assertFailsWith<InventoryRefusal> { inventory(jar(entry to changed)) }
+    }
+
+    @Test
     fun aDifferentReturnTypeOnALaterPageIsAMissingMember() {
-        val changed = bytes.toString(Charsets.ISO_8859_1).replace("()J", "()D").toByteArray(Charsets.ISO_8859_1)
-        assertTrue(!changed.contentEquals(bytes))
+        val changed = replaceSymbol("()J", "()D")
         assertEquals("Missing member", inventory(jar(entry to changed))[Reference("$source/CatalogueSource", "getId()D")])
     }
 
@@ -116,6 +157,16 @@ class ExtensionInventoryTest {
         } finally {
             listOf(extra, item, sums, directory).forEach { Files.deleteIfExists(it) }
         }
+    }
+
+    private fun replaceSymbol(original: String, replacement: String): ByteArray {
+        assertEquals(original.length, replacement.length)
+        val prefix = "\u0001\u0000" + original.length.toChar()
+        val changed = bytes.toString(Charsets.ISO_8859_1)
+            .replace(prefix + original, prefix + replacement)
+            .toByteArray(Charsets.ISO_8859_1)
+        assertTrue(!changed.contentEquals(bytes))
+        return changed
     }
 
     private fun jar(vararg entries: Pair<String, ByteArray>) = ByteArrayOutputStream().apply {
