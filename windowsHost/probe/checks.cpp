@@ -4,6 +4,32 @@
 #include <filesystem>
 #include <winioctl.h>
 
+extern "C" JNIEXPORT void JNICALL Java_Probe_crash(JNIEnv*, jclass) {
+    RaiseException(0xE0524B4E, EXCEPTION_NONCONTINUABLE, 0, nullptr);
+}
+
+extern "C" JNIEXPORT jint JNICALL Java_Probe_registry(JNIEnv* env, jclass, jstring suffix, jint index) {
+    wchar_t text[256];
+    DWORD bytes = sizeof(text);
+    if (index == 2)
+        return RegGetValueW(HKEY_LOCAL_MACHINE, L"SOFTWARE\\Microsoft\\Windows NT\\CurrentVersion",
+                            L"CurrentBuildNumber", RRF_RT_REG_SZ, nullptr, text, &bytes);
+    if (index == 3)
+        return RegGetValueW(HKEY_LOCAL_MACHINE, L"SYSTEM\\CurrentControlSet\\Control\\Nls\\CodePage",
+                            L"ACP", RRF_RT_REG_SZ, nullptr, text, &bytes);
+    if (env->GetStringLength(suffix) != 32) return ERROR_INVALID_NAME;
+    std::wstring id(32, L'\0');
+    env->GetStringRegion(suffix, 0, 32, reinterpret_cast<jchar*>(id.data()));
+    if (id.find_first_not_of(L"0123456789abcdef") != std::wstring::npos) return ERROR_INVALID_NAME;
+    auto path = L"Software\\Renkan-probe-" + id;
+    if (index == 1) path += L"\\Profile";
+    DWORD canary;
+    bytes = sizeof(canary);
+    auto status = RegGetValueW(HKEY_CURRENT_USER, path.c_str(), L"Canary", RRF_RT_REG_DWORD, nullptr, &canary, &bytes);
+    if (status) return status;
+    return canary == 42 ? ERROR_SUCCESS : ERROR_INVALID_DATA;
+}
+
 extern "C" JNIEXPORT jint JNICALL Java_Probe_junction(JNIEnv*, jclass) {
     auto target = std::filesystem::absolute(L"..\\..\\..\\junction-canary").lexically_normal().wstring();
     auto substitute = L"\\??\\" + target;

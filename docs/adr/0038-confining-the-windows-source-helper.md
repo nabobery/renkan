@@ -23,9 +23,10 @@ Assign the job at process creation with `PROC_THREAD_ATTRIBUTE_JOB_LIST`. Set `P
 - The job limits active processes to one and committed memory to 256 MiB. It sets a 20% hard CPU cap, kills members on last handle close, sets the unhandled-exception limit and restricts clipboard reads and writes. The job controls lifetime and resources. The token and access lists govern file access.
 - One local pipe carries control input. The other carries the response, with standard error sharing its write handle. Check the four-byte length before allocating at most 8 KiB. Replace non-printable response bytes except newlines before writing test output. Use overlapped I/O and cancel pending operations on timeout. Allow one second for cancellation, then exit the launcher if completion is still unknown.
 - Allow 30 seconds for the probe exchange after resuming the bootstrap. For a future broker keep the Android limits of 60 seconds per request, 90 seconds per call and 30 seconds idle. Terminate the job on failure or cancellation. Allow five seconds to confirm process exit and zero active members. After launcher death the test watches the sole member exit without keeping the job alive.
-- Limit the Java heap to 64 MiB. Disable heap dumps on exhaustion, core dumps on crash, performance data and attachment. Put the fatal error log in scratch. Set and read back the per-process Windows Error Reporting flag `NOHEAP` before starting the JVM.
+- Limit the Java heap to 64 MiB. Disable heap dumps on exhaustion, core dumps on crash, performance data and attachment. Put the fatal error log in scratch. Before starting the JVM, set and verify the process error modes `SEM_FAILCRITICALERRORS` and `SEM_NOGPFAULTERRORBOX` and the Windows Error Reporting flags `NOHEAP` and `NO_UI`.
 - Check job write counts during pipe transfers and at intervals of up to 25 ms while waiting for I/O. End the job above 1 MiB. This counts writes beyond scratch and can overshoot. It provides no hard storage quota.
-- Remove the session contents, delete the profile and verify that its registry mapping and package directory are gone before removing the session directory. Repeat cleanup at startup for directories left by a crash. Open entries without following reparse points, hold each directory against replacement while visiting it and check the attributes again before deletion through the open handle. Remove a junction itself and leave its target alone. Refuse a redirected session root and stop on any cleanup failure. Never reuse a session. Children are enumerated by path under directories held open without delete sharing, so the held directory cannot be renamed during the visit. Enumerating through the held handle would remove that dependency; it has not been done or tested.
+- Remove the session contents, delete the profile and verify that its registry mapping and package directory are gone before removing the session directory. Repeat cleanup at startup for directories left by a crash. Never reuse a session.
+- Refuse a redirected root. Enumerate each held directory with `GetFileInformationByHandleEx(FileIdBothDirectoryInfo)`. Open each exact child name with `NtOpenFile` relative to that handle, without delete sharing or following reparse points. Check the reparse attribute again before deletion through the same child handle. Remove a junction itself and leave its target alone. Stop on any cleanup failure.
 
 ## Observations
 
@@ -37,9 +38,22 @@ The ordinary AppContainer read the All Application Packages canary. LPAC denied 
 
 With only `registryRead`, opening the Windows version registry key for queries changed from access denied to success. The JVM and both dependent libraries loaded. Explicit traversal requests above the runtime directory still failed. This isolates a dependency on registry access. The diagnostic does not identify the specific key the loader needed. No COM, network or file-library capability was tried. The Java preferences write remained denied.
 
+The probe read the following values after JVM startup. Each confined run used a fresh profile. The parent created a random key under `HKCU\Software` with inherited permissions and a child key with a protected access list granting the parent full access and the session SID only `KEY_QUERY_VALUE`.
+
+| Registry value | Unconfined | Ordinary AppContainer | LPAC with `registryRead` |
+| --- | --- | --- | --- |
+| `HKCU\Software\Renkan-probe-<id>\Canary` | Read | Access denied | Access denied |
+| `HKCU\Software\Renkan-probe-<id>\Profile\Canary` | Read | Read | Read |
+| `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\CurrentBuildNumber` | Read | Read | Read |
+| `HKLM\SYSTEM\CurrentControlSet\Control\Nls\CodePage\ACP` | Read | Read | Read |
+
+The capability did not override the inherited permissions on this user key. The system values show that reads extend beyond the session. Neither value is known to be necessary for startup.
+
 An exclusive hold on the executable prevented creation. Holding a stale file blocked recovery until release. Killing the launcher before resume and during a stalled response ended its only child within the five-second limit. The next start removed both the profile data and scratch. No hold was attributed to Defender.
 
-The confined probe could not create a junction. The unconfined trusted probe placed one in scratch after launcher death. Recovery removed the junction and left the parent canary intact.
+The confined probe could not create a junction. The unconfined trusted probe placed one in scratch after launcher death. Recovery removed the junction and left the parent canary intact. Recovery also removed a file whose name ended in a period and a space. The previous path-based walk failed to open that file.
+
+The LPAC probe sent an armed marker and raised a noncontinuable native exception. HotSpot recorded exception `0xE0524B4E` in `checks.dll` in the process-specific fatal log. The child exited with code 1 and the job emptied. Cleanup removed the log. After the crash and again after the lifecycle checks, the suite found no new or changed dump or report archive in readable parts of the local CrashDumps directory, user and system WER trees, configured local dump locations or the prototype build directory. The checks compare file metadata and skip reparse points. Some existing WER directories were inaccessible. A separate fail-fast experiment reached the termination deadline, so it provides no evidence about dump collection after an unhandled Windows fault.
 
 ## Consequences
 
@@ -51,6 +65,6 @@ Set `RENKAN_JDK` to a JDK 21 directory, or leave it unset to use a JDK 21 in `JA
 
 Run `windowsHost\run.cmd` as an ordinary user. It compares the same probe unconfined, in an ordinary AppContainer and in LPAC with registry access. A failed LPAC denial makes the suite exit unsuccessfully, and so does any ordinary-AppContainer denial except the All Application Packages canary. The ordinary AppContainer must read that canary, which shows the fixture is reachable, so the suite exits successfully only when every LPAC denial holds. Run `build\windowsHost\launcher.exe lpac-empty` after building to repeat the zero-capability LPAC load diagnostic.
 
-The suite uses a TCP handshake to `1.1.1.1:443`, a lookup of `example.org`, a local listener and a transient Java preferences value. It removes keys it created if they remain empty. An unavailable internet or DNS control leaves its check unverified.
+The suite uses a TCP handshake to `1.1.1.1:443`, a lookup of `example.org`, a local listener, a transient Java preferences value and the registry fixtures above. It removes the fixtures on exit and removes preferences keys it created if they remain empty. An unavailable internet or DNS control leaves its check unverified.
 
 Only on a disposable runner, set `RENKAN_CLIPBOARD_FIXTURE=1` to replace the clipboard with private test text and empty it afterwards. If another program holds the clipboard, the check is reported as unverified. Otherwise the suite leaves the clipboard untouched and reports that check as unverified. Unverified checks are listed separately and do not affect the exit code. Hosted and clean-install results remain unverified.

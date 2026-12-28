@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 import select
 import shutil
+import stat
 import socket
 import struct
 import subprocess as sp
@@ -28,11 +29,13 @@ CONNECT_TIMEOUT = ("SocketTimeoutException:Connect timed out", "ConnectException
 DENIALS = {
     **dict.fromkeys("db page archive sibling backup secret temp diagnostic packages imageWrite".split(), ("denied",)),
     "inherited": ("win6",), "event": ("win5",), "pipe": ("win5",),
+    "registry default": ("win5",),
     "clipboard": ("win5", "win232"), "preferences": ("win5",), "dns": ("unresolved",),
     "loopback": SOCKET_DENIED + CONNECT_TIMEOUT, "network": SOCKET_DENIED,
     "child": ("error=5,", "error=367,"),
 }
 EXPECTED = {
+    "registry profile": "open", "HKLM version": "open", "HKLM code page": "open",
     "runtime": "open", "unicode": "true", "user.home": "true", "java.io.tmpdir": "true",
     "fresh": "true", "environment": "clean", "ErrorFile": "./hs_err_pid%p.log",
     "HeapDumpOnOutOfMemoryError": "false", "CreateCoredumpOnCrash": "false",
@@ -132,6 +135,16 @@ def clipboard(label):
 
 
 @contextmanager
+def registry_key(path):
+    with winreg.CreateKeyEx(winreg.HKEY_CURRENT_USER, path, 0, winreg.KEY_SET_VALUE) as key:
+        try:
+            winreg.SetValueEx(key, "Canary", 0, winreg.REG_DWORD, 42)
+            yield
+        finally:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, path)
+
+
+@contextmanager
 def fixtures():
     with ExitStack() as stack:
         label = "renkan.test." + uuid.uuid4().hex
@@ -159,10 +172,12 @@ def fixtures():
         server.settimeout(2)
         stack.enter_context(preferences(r"Software\JavaSoft"))
         stack.enter_context(preferences(label=label))
+        registry = "Software\\Renkan-probe-" + label.removeprefix("renkan.test.")
+        stack.enter_context(registry_key(registry))
         fmt = stack.enter_context(clipboard(label))
         lines = ["check", label, *files, inherited, pipe, event, fmt, server.getsockname()[1], "1.1.1.1"]
         startup = sp.STARTUPINFO(lpAttributeList={"handle_list": [inherited]})
-        yield ("\n".join(map(str, lines)) + "\n").encode(), startup, server, inherited, root, pipe_handle
+        yield ("\n".join(map(str, lines)) + "\n").encode(), startup, server, inherited, root, pipe_handle, registry
 
 
 def parse(data):
@@ -180,7 +195,7 @@ def unconfined(image, cwd, data, startup=None):
 
 
 def control(fixture):
-    data, startup, server, inherited, _, pipe = fixture
+    data, startup, server, inherited, _, pipe, registry = fixture
     with tempfile.TemporaryDirectory(dir=ROOT) as tmp:
         shared = Path(tmp) / "shared"
         shared.mkdir()
@@ -189,7 +204,8 @@ def control(fixture):
         shutil.copytree(ROOT / "image", image)
         cwd = Path(tmp) / "読"
         cwd.mkdir()
-        report = unconfined(image, cwd, data, startup)
+        with registry_key(registry + r"\Profile"):
+            report = unconfined(image, cwd, data, startup)
         if report["loopback"] == "open":
             server.accept()[0].close()
         if K.WaitForSingleObject(inherited, 0) != 0:
@@ -216,7 +232,7 @@ def compare(before, ordinary, limited):
             reachable = standard == "open" if key == "packages" else denied(standard)
             row(key, initial == "open" and reachable and denied(lpac), detail)
     for key, value in EXPECTED.items():
-        control_ok = key != "environment" or before.get(key) == "open"
+        control_ok = key not in {"environment", "registry profile", "HKLM version", "HKLM code page"} or before.get(key) == "open"
         row(key, control_ok and ordinary.get(key) == limited.get(key) == value,
             f"{before.get(key)} -> {ordinary.get(key)} -> {limited.get(key)}")
 
@@ -245,7 +261,7 @@ def profiles():
 
 
 def launch(mode, *args, **kwargs):
-    proc = sp.run([EXE, mode, *args], capture_output=True, timeout=45, **kwargs)
+    proc = sp.run([EXE, mode, *args], capture_output=True, timeout=75 if mode == "crash" else 45, **kwargs)
     text = (proc.stdout + proc.stderr).decode(errors="replace")
     text = text.replace("\r\n", "\n")
     return proc.returncode, text
@@ -305,7 +321,10 @@ def junction_test():
         scratch, = [p for p in session.iterdir() if p.name != "image"]
         report = unconfined(session / "image", scratch, b"junction\n")
         assert report["junction"] == "open" and (scratch / "junction/parent").read_bytes() == b"parent"
+        exact = Path("\\\\?\\" + str(scratch)) / "marker. "
+        exact.write_bytes(b"exact name")
         code, log = launch("recover")
+        row("exact name cleanup", not code and not exact.exists(), log[-120:] if code else "")
         row("junction cleanup", not code and "recovered" in log and clean()
             and marker.read_bytes() == b"parent", log[-120:] if code else "parent intact")
     finally:
@@ -313,10 +332,60 @@ def junction_test():
         directory.rmdir()
 
 
+def dump_roots():
+    local = Path(os.environ["LOCALAPPDATA"])
+    roots = {local / "CrashDumps", local / "Microsoft/Windows/WER",
+             Path(os.environ["ProgramData"]) / "Microsoft/Windows/WER", ROOT}
+    config = r"SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps"
+    for key in (config, config + r"\bootstrap.exe"):
+        try:
+            with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, key, 0, winreg.KEY_QUERY_VALUE) as settings:
+                folder, _ = winreg.QueryValueEx(settings, "DumpFolder")
+                roots.add(Path(winreg.ExpandEnvironmentStrings(folder)))
+        except FileNotFoundError:
+            pass
+    return roots
+
+
+def dump_snapshot(roots):
+    pending = list(roots)
+    dumps = set()
+    inaccessible = set()
+    while pending:
+        folder = pending.pop()
+        try:
+            with os.scandir(folder) as entries:
+                for entry in entries:
+                    info = entry.stat(follow_symlinks=False)
+                    if info.st_file_attributes & stat.FILE_ATTRIBUTE_REPARSE_POINT:
+                        continue
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                    elif entry.name.lower().endswith((".dmp", ".mdmp", ".hdmp", ".dump", ".hprof", ".cab")):
+                        dumps.add((entry.path, info.st_size, info.st_mtime_ns))
+        except FileNotFoundError:
+            continue
+        except PermissionError:
+            inaccessible.add(str(folder))
+    return dumps, inaccessible
+
+
+def crash_test():
+    roots = dump_roots()
+    before, hidden = dump_snapshot(roots)
+    code, log = launch("crash")
+    crashed = (not code and "crash=armed" in log and "active=0 exit=1" in log and clean()
+               and "HotSpot fatal exception 0xE0524B4E in checks.dll" in log)
+    row("native crash", crashed, timing(log) if crashed else repr(log[-250:]))
+    after, blocked = dump_snapshot(roots)
+    return roots, before, hidden, after - before, blocked - hidden, crashed
+
+
 def lifecycle():
     junction_test()
     code, log = launch("printing")
-    row("safe frame output", not code and "print=A????B\n" in log and "\033" not in log)
+    safe = not code and "print=A????B\n" in log and "\033" not in log
+    row("safe frame output", safe, "" if safe else repr(log[-300:]))
     for stage in ("profile", "acl", "job", "attributes", "assignment"):
         code, log = launch("fail-" + stage)
         row("refuse " + stage, code != 0 and "injected " + stage in log and "resumed" not in log and clean())
@@ -366,10 +435,16 @@ def token(log):
 
 
 def confined(mode, fixture):
-    data, startup, server, inherited, root, pipe = fixture
+    data, startup, server, inherited, root, pipe, registry = fixture
     request = root / "request"
     request.write_bytes(data)
-    code, log = launch(mode, request, startupinfo=startup)
+    try:
+        code, log = launch(mode, request, startupinfo=startup)
+    finally:
+        try:
+            winreg.DeleteKey(winreg.HKEY_CURRENT_USER, registry + r"\Profile")
+        except FileNotFoundError:
+            pass
     print(mode, log.strip() if code else log.partition("resumed")[0].strip(), timing(log), sep="\n")
     report = parse(log.encode()) if not code else {}
     if K.WaitForSingleObject(inherited, 0) != 258:
@@ -397,7 +472,13 @@ def run_suite():
     code, log = launch("scratch")
     row("scratch cutoff", code != 0 and "write limit exceeded" in log and "active=0 exit=77" in log
         and clean(), timing(log))
+    roots, before, hidden, changed, unavailable, crashed = crash_test()
     lifecycle()
+    after, blocked = dump_snapshot(roots)
+    changed.update(after - before)
+    unavailable.update(blocked - hidden)
+    row("no new readable dump", crashed and not changed and not unavailable,
+        f"{len(changed)} new or changed, {len(unavailable)} newly inaccessible, {len(hidden)} inaccessible initially")
 
 
 if __name__ == "__main__":

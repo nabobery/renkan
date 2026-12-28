@@ -49,9 +49,13 @@ static void diagnose(const std::filesystem::path& jvm, DWORD error) {
 }
 
 int main() {
-    if (FAILED(WerSetFlags(WER_FAULT_REPORTING_FLAG_NOHEAP))) return 10;
+    constexpr DWORD mode = SEM_FAILCRITICALERRORS | SEM_NOGPFAULTERRORBOX;
+    SetErrorMode(GetErrorMode() | mode);
+    if ((GetErrorMode() & mode) != mode) return 9;
+    constexpr DWORD policy = WER_FAULT_REPORTING_FLAG_NOHEAP | WER_FAULT_REPORTING_NO_UI;
+    if (FAILED(WerSetFlags(policy))) return 10;
     DWORD flags;
-    if (FAILED(WerGetFlags(GetCurrentProcess(), &flags)) || !(flags & WER_FAULT_REPORTING_FLAG_NOHEAP)) return 11;
+    if (FAILED(WerGetFlags(GetCurrentProcess(), &flags)) || (flags & policy) != policy) return 11;
     if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32)) return 12;
     auto path = std::filesystem::absolute(L"..\\image\\bin\\server\\jvm.dll").lexically_normal();
     HMODULE jvm = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DEFAULT_DIRS);

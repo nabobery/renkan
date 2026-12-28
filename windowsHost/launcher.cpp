@@ -92,7 +92,24 @@ void barrier(DWORD pid) {
     throw std::runtime_error("parent survived barrier");
 }
 
-void exchange(Channel& control, Channel& data, const string& mode, string& request, DWORD pid, HANDLE process) {
+void verifyCrash(const fs::path& directory, DWORD pid) {
+    auto session = openDirectory(directory);
+    auto scratch = openChild(session.get(), L"\u8aad", FILE_LIST_DIRECTORY);
+    require(!(attributes(scratch.get()) & FILE_ATTRIBUTE_REPARSE_POINT), "redirected scratch");
+    auto file = openChild(scratch.get(), L"hs_err_pid" + std::to_wstring(pid) + L".log", FILE_READ_DATA);
+    require(!(attributes(file.get()) & FILE_ATTRIBUTE_REPARSE_POINT), "redirected crash log");
+    char bytes[4096];
+    DWORD read;
+    check(ReadFile(file.get(), bytes, sizeof(bytes), &read, nullptr), "read crash log");
+    string log(bytes, read);
+    require(log.find("fatal error") != string::npos && log.find("checks.dll") != string::npos &&
+            (log.find("e0524b4e") != string::npos || log.find("E0524B4E") != string::npos),
+            "missing native crash evidence");
+    std::cout << "HotSpot fatal exception 0xE0524B4E in checks.dll\n";
+}
+
+void exchange(Channel& control, Channel& data, const string& mode, string& request,
+              DWORD pid, HANDLE process, const fs::path& directory) {
     auto deadline = GetTickCount64() + 30000;
     require(control.transfer(true, request.data(), DWORD(request.size()), deadline), "control timeout");
     DWORD header;
@@ -115,11 +132,44 @@ void exchange(Channel& control, Channel& data, const string& mode, string& reque
         require(!data.transfer(false, &header, sizeof(header), GetTickCount64() + 200), "unexpected data");
         std::cout << "cancelled read\n";
     } else if (mode != "kill" && mode != "scratch") {
-        require(WaitForSingleObject(process, 5000) == WAIT_OBJECT_0, "exit timeout");
+        DWORD exitWait = mode == "crash" ? 30000 : 5000;
+        require(WaitForSingleObject(process, exitWait) == WAIT_OBJECT_0, "exit timeout");
         DWORD status;
         check(GetExitCodeProcess(process, &status), "read exit");
-        require(!status, "probe failed", status);
+        require(status == (mode == "crash" ? 1u : 0u), "unexpected probe exit", status);
+        if (mode == "crash") verifyCrash(directory, pid);
     }
+}
+
+void grantRegistryCanary(const string& request, PSID sid) {
+    const string prefix = "check\nrenkan.test.";
+    require(request.compare(0, prefix.size(), prefix) == 0, "fixture label");
+    auto id = request.substr(prefix.size(), 32);
+    require(id.size() == 32 && id.find_first_not_of("0123456789abcdef") == string::npos &&
+            request.at(prefix.size() + id.size()) == '\n', "fixture ID");
+    auto path = L"Software\\Renkan-probe-" + wstring(id.begin(), id.end());
+    HKEY root;
+    auto status = RegOpenKeyExW(HKEY_CURRENT_USER, path.c_str(), 0, KEY_CREATE_SUB_KEY, &root);
+    require(!status, "open registry fixture", status);
+    std::unique_ptr<HKEY__, decltype(&RegCloseKey)> parent(root, RegCloseKey);
+    auto user = tokenInfo(GetCurrentProcessToken(), TokenUser);
+    auto owner = sidText(reinterpret_cast<TOKEN_USER*>(user.data())->User.Sid);
+    auto acl = L"D:P(A;;KA;;;" + owner + L")(A;;0x1;;;" + sidText(sid) + L")";
+    PSECURITY_DESCRIPTOR raw;
+    check(ConvertStringSecurityDescriptorToSecurityDescriptorW(acl.c_str(), SDDL_REVISION_1, &raw, nullptr),
+          "registry fixture ACL");
+    std::unique_ptr<void, decltype(&LocalFree)> descriptor(raw, LocalFree);
+    SECURITY_ATTRIBUTES security{sizeof(security), raw, FALSE};
+    DWORD disposition;
+    HKEY key;
+    status = RegCreateKeyExW(root, L"Profile", 0, nullptr, REG_OPTION_VOLATILE, KEY_SET_VALUE,
+                             &security, &key, &disposition);
+    require(!status, "create registry fixture", status);
+    std::unique_ptr<HKEY__, decltype(&RegCloseKey)> granted(key, RegCloseKey);
+    require(disposition == REG_CREATED_NEW_KEY, "registry fixture exists");
+    const DWORD canary = 42;
+    status = RegSetValueExW(key, L"Canary", 0, REG_DWORD, reinterpret_cast<const BYTE*>(&canary), sizeof(canary));
+    require(!status, "write registry fixture", status);
 }
 
 void launch(const fs::path& directory, PSID sid, const string& mode, string request) {
@@ -188,7 +238,7 @@ void launch(const fs::path& directory, PSID sid, const string& mode, string requ
         if (mode == "suspended") barrier(pi.dwProcessId);
         require(ResumeThread(pi.hThread) == 1, "resume");
         std::cout << "resumed\n";
-        exchange(control, data, mode, request, pi.dwProcessId, pi.hProcess);
+        exchange(control, data, mode, request, pi.dwProcessId, pi.hProcess, directory);
     } catch (...) {
         reap(owner, pi.hProcess);
         throw;
@@ -214,7 +264,7 @@ int wmain(int argc, wchar_t** argv) try {
     require(fixture || mode == "normal" || mode == "kill" || mode == "timeout" || mode == "scratch" ||
             mode == "oversize" || mode == "suspended" || mode == "stall" || mode == "fail-profile" ||
             mode == "fail-acl" || mode == "fail-job" || mode == "fail-attributes" || mode == "fail-assignment" ||
-            mode == "lpac-empty" || mode == "printing" || mode == "blocked", "unknown probe");
+            mode == "crash" || mode == "lpac-empty" || mode == "printing" || mode == "blocked", "unknown probe");
     string request = (mode == "kill" || mode == "timeout" ? "stall" : mode) + "\n";
     if (fixture) {
         std::ifstream stream(fs::path(argv[2]), std::ios::binary);
@@ -227,6 +277,7 @@ int wmain(int argc, wchar_t** argv) try {
     privateDirectory(session);
     try {
         auto sid = prepare(root, session, mode);
+        if (fixture) grantRegistryCanary(request, sid.get());
         launch(session, sid.get(), mode, request);
     } catch (...) {
         cleanup(session);

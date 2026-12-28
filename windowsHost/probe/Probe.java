@@ -8,6 +8,8 @@ import java.util.UUID;
 import java.util.concurrent.TimeUnit;
 
 public final class Probe {
+    private static native int registry(String suffix, int index);
+    private static native void crash();
     private static native int junction();
     private static native int clipboard(int format);
     private static native int preferences(String name);
@@ -48,6 +50,11 @@ public final class Probe {
         for (String name : "db page archive sibling backup secret temp diagnostic".split(" ")) {
             file(name, Path.of(in.readLine()));
         }
+        String suffix = label.substring("renkan.test.".length());
+        win32("registry default", registry(suffix, 0));
+        win32("registry profile", registry(suffix, 1));
+        win32("HKLM version", registry(suffix, 2));
+        win32("HKLM code page", registry(suffix, 3));
         file("packages", Path.of("..", "shared", "canary"));
         win32("inherited", inherited(Long.parseLong(in.readLine())));
         win32("pipe", named(in.readLine(), true));
@@ -101,6 +108,7 @@ public final class Probe {
         Files.writeString(Path.of("previous"), UUID.randomUUID().toString(), StandardOpenOption.CREATE_NEW);
         record("fresh", "true");
         if (mode.equals("check")) check(in);
+        if (mode.equals("crash")) record("crash", "armed");
         if (mode.equals("junction")) win32("junction", junction());
         if (mode.equals("printing")) record("print", "A\033\r\t\u007fB");
         byte[] data = report.toString().getBytes(StandardCharsets.UTF_8);
@@ -113,6 +121,7 @@ public final class Probe {
         out.writeInt(mode.equals("oversize") ? Integer.MAX_VALUE : data.length);
         if (!mode.equals("oversize")) out.write(data);
         out.flush();
+        if (mode.equals("crash")) crash();
         if (mode.equals("oversize") || mode.equals("stall") || mode.equals("scratch")) in.read();
     }
 }

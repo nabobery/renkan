@@ -1,6 +1,7 @@
 #pragma once
 #define NOMINMAX
 #include <windows.h>
+#include <winternl.h>
 #include <userenv.h>
 #include <aclapi.h>
 #include <sddl.h>
@@ -106,24 +107,61 @@ inline DWORD attributes(HANDLE entry) {
     return info.FileAttributes;
 }
 
-inline Handle openEntry(const fs::path& path) {
-    return own(CreateFileW(path.c_str(), DELETE | FILE_READ_ATTRIBUTES, FILE_SHARE_READ, nullptr, OPEN_EXISTING,
-               FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr), "pin session entry");
+inline Handle openDirectory(const fs::path& path, DWORD rights = 0) {
+    auto root = own(CreateFileW(path.c_str(), FILE_LIST_DIRECTORY | FILE_READ_ATTRIBUTES | rights, FILE_SHARE_READ,
+                    nullptr, OPEN_EXISTING, FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT, nullptr),
+                    "open session directory");
+    require((attributes(root.get()) & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)) ==
+            FILE_ATTRIBUTE_DIRECTORY, "unsafe session directory");
+    return root;
 }
 
-inline void removeEntry(const fs::path& path) {
-    auto entry = openEntry(path);
-    DWORD flags = attributes(entry.get());
-    if ((flags & FILE_ATTRIBUTE_DIRECTORY) && !(flags & FILE_ATTRIBUTE_REPARSE_POINT)) {
-        for (const auto& child : fs::directory_iterator(path)) removeEntry(child.path());
+inline Handle openChild(HANDLE directory, wstring name, DWORD rights) {
+    require(!name.empty() && name != L"." && name != L".." && name.find_first_of(L"\\/:") == wstring::npos &&
+            name.size() <= USHRT_MAX / sizeof(wchar_t), "invalid child name");
+    auto bytes = USHORT(name.size() * sizeof(wchar_t));
+    UNICODE_STRING relative{bytes, bytes, name.data()};
+    OBJECT_ATTRIBUTES object;
+    InitializeObjectAttributes(&object, &relative, 0, directory, nullptr);
+    IO_STATUS_BLOCK io{};
+    HANDLE raw;
+    auto status = NtOpenFile(&raw, rights | FILE_READ_ATTRIBUTES | SYNCHRONIZE, &object, &io, FILE_SHARE_READ,
+                             FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT);
+    require(NT_SUCCESS(status), "open child", RtlNtStatusToDosError(status));
+    return Handle(raw);
+}
+
+template<class Visit>
+void children(HANDLE directory, Visit visit) {
+    std::vector<BYTE> buffer(8192);
+    while (GetFileInformationByHandleEx(directory, FileIdBothDirectoryInfo, buffer.data(), DWORD(buffer.size()))) {
+        auto* item = reinterpret_cast<FILE_ID_BOTH_DIR_INFO*>(buffer.data());
+        for (;;) {
+            wstring name(item->FileName, item->FileNameLength / sizeof(wchar_t));
+            if (name != L"." && name != L"..") {
+                DWORD rights = DELETE;
+                if (item->FileAttributes & FILE_ATTRIBUTE_DIRECTORY) rights |= FILE_LIST_DIRECTORY;
+                auto child = openChild(directory, name, rights);
+                visit(child.get(), name);
+            }
+            if (!item->NextEntryOffset) break;
+            item = reinterpret_cast<FILE_ID_BOTH_DIR_INFO*>(reinterpret_cast<BYTE*>(item) + item->NextEntryOffset);
+        }
     }
-    require(((attributes(entry.get()) ^ flags) & FILE_ATTRIBUTE_REPARSE_POINT) == 0, "session entry changed");
-    FILE_DISPOSITION_INFO remove{TRUE};
-    check(SetFileInformationByHandle(entry.get(), FileDispositionInfo, &remove, sizeof(remove)), "remove session entry");
+    check(GetLastError() == ERROR_NO_MORE_FILES, "enumerate session");
 }
 
-inline void cleanup(const fs::path& directory) {
-    auto name = directory.filename().wstring();
+inline void removeEntry(HANDLE entry, const wstring&) {
+    DWORD flags = attributes(entry);
+    if ((flags & FILE_ATTRIBUTE_DIRECTORY) && !(flags & FILE_ATTRIBUTE_REPARSE_POINT)) {
+        children(entry, removeEntry);
+    }
+    require(((attributes(entry) ^ flags) & FILE_ATTRIBUTE_REPARSE_POINT) == 0, "session entry changed");
+    FILE_DISPOSITION_INFO remove{TRUE};
+    check(SetFileInformationByHandle(entry, FileDispositionInfo, &remove, sizeof(remove)), "remove session entry");
+}
+
+inline void cleanup(HANDLE session, const wstring& name) {
     require(name.size() == 44 && name.substr(0, 12) == L"renkan.test." &&
             name.find_first_not_of(L"0123456789abcdef", 12) == wstring::npos, "session name");
     PSID sid;
@@ -135,9 +173,8 @@ inline void cleanup(const fs::path& directory) {
     auto length = GetEnvironmentVariableW(L"LOCALAPPDATA", local, MAX_PATH);
     require(length && length < MAX_PATH, "local app data");
     auto package = fs::path(local) / "Packages" / name;
-    auto session = openEntry(directory);
-    require(!(attributes(session.get()) & FILE_ATTRIBUTE_REPARSE_POINT), "unsafe session root");
-    for (const auto& entry : fs::directory_iterator(directory)) removeEntry(entry.path());
+    require(!(attributes(session) & FILE_ATTRIBUTE_REPARSE_POINT), "unsafe session root");
+    children(session, removeEntry);
     HRESULT result = DeleteAppContainerProfile(name.c_str());
     require(SUCCEEDED(result) || result == HRESULT_FROM_WIN32(ERROR_NOT_FOUND) ||
             result == HRESULT_FROM_WIN32(ERROR_FILE_NOT_FOUND), "delete profile", result);
@@ -147,15 +184,20 @@ inline void cleanup(const fs::path& directory) {
     require(status == ERROR_FILE_NOT_FOUND, "profile remains", status);
     require(!fs::exists(package), "profile data remains");
     FILE_DISPOSITION_INFO remove{TRUE};
-    check(SetFileInformationByHandle(session.get(), FileDispositionInfo, &remove, sizeof(remove)), "remove session");
+    check(SetFileInformationByHandle(session, FileDispositionInfo, &remove, sizeof(remove)), "remove session");
+}
+
+inline void cleanup(const fs::path& directory) {
+    auto session = openDirectory(directory, DELETE);
+    cleanup(session.get(), directory.filename().wstring());
 }
 
 inline void recover(const fs::path& sessions) {
-    require(!(GetFileAttributesW(sessions.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT), "unsafe sessions root");
-    for (auto& entry : fs::directory_iterator(sessions)) {
-        cleanup(entry.path());
+    auto root = openDirectory(sessions);
+    children(root.get(), [](HANDLE session, const wstring& name) {
+        cleanup(session, name);
         std::cout << "recovered\n";
-    }
+    });
 }
 
 inline void verifyRuntimeAcl(const fs::path& image, PSID sid) {
