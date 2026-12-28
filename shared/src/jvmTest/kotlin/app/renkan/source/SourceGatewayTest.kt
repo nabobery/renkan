@@ -252,9 +252,10 @@ class SourceGatewayTest {
         val source = source()
         secrets.locked = KeyStoreProblem.Locked
         val failure = assertFailsWith<SourceFailure> { gateway.titles(source, SourceQuery.Popular, 1) }
-        assertEquals(SourceProblem.Unavailable, failure.problem)
+        assertEquals(SourceProblem.KeyStoreLocked, failure.problem)
         assertEquals(KeyStoreProblem.Locked, failure.keyStoreProblem())
-        assertEquals("This device's key store is locked.", failure.detail)
+        assertTrue(failure.notStarted)
+        assertNull(failure.detail)
         assertEquals(0, runner.started.size)
 
         assertEquals(KeyStoreProblem.Locked, assertFailsWith<IOException> { gateway.changeSecret(source, "other") }.keyStoreProblem())

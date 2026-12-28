@@ -130,8 +130,9 @@ class WebsiteGatewayTest {
         val fresh = SourceGateway({ db }, SourceSessions(runner, scope), { ActivePackages { _, _ -> SourceFixture.code() } }, secrets)
         secrets.locked = KeyStoreProblem.Denied
         val failure = assertFailsWith<SourceFailure> { fresh.titles(source, SourceQuery.Popular, 1) }
-        assertEquals(SourceProblem.Unavailable, failure.problem)
+        assertEquals(SourceProblem.KeyStoreDenied, failure.problem)
         assertEquals(KeyStoreProblem.Denied, failure.keyStoreProblem())
+        assertTrue(failure.notStarted)
         assertEquals(KeyStoreProblem.Denied, assertFailsWith<IOException> { fresh.isSignedIn(source) }.keyStoreProblem())
         assertEquals(kept, secrets.kept[source])
 

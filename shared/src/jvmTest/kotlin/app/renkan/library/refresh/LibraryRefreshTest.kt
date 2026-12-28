@@ -19,6 +19,7 @@ import app.renkan.library.storage.withLibrary
 import app.renkan.source.AccountChangedException
 import app.renkan.source.FakeRunner
 import app.renkan.source.FakeSecrets
+import app.renkan.source.KeyStoreProblem
 import app.renkan.source.ListedChapter
 import app.renkan.source.ListedChapters
 import app.renkan.source.ListedTitle
@@ -468,6 +469,23 @@ class LibraryRefreshTest {
         }
         assertEquals(expected, results(end.run))
         assertEquals(listOf(key(order(titles).first { sourceOf[it] == signedOut })), asked)
+    }
+
+    @Test
+    fun aSourceWhoseKeyStoreCannotAnswerIsAskedOnceForAllItsTitles() = refreshTest {
+        val source = source(0)
+        val titles = listOf(title(source, "/a"), title(source, "/b"), title(source, "/c"))
+        // Ends the source that added the titles, so the refresh has to start it and read its key.
+        gateway.changeSecret(source, "key-again")
+        secrets.locked = KeyStoreProblem.Locked
+        val before = secrets.storeReads.get()
+        listen()
+
+        val end = assertIs<RefreshEnd.Finished>(refresh.refresh(RefreshTrigger.Manual))
+
+        assertEquals(order(titles).map { RefreshResult(it, RefreshOutcome.SourceUnavailable) }, results(end.run))
+        assertEquals(1, secrets.storeReads.get() - before)
+        assertEquals(emptyList(), asked)
     }
 
     @Test

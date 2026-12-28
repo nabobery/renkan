@@ -20,6 +20,7 @@ import app.renkan.library.access.LocalDocument
 import app.renkan.library.access.NoGrants
 import app.renkan.library.access.PathDocuments
 import app.renkan.library.index.TestImages
+import app.renkan.library.storage.AccountToken
 import app.renkan.library.storage.LibraryWriter
 import app.renkan.library.storage.EditionId
 import app.renkan.library.storage.RepositoryId
@@ -74,7 +75,7 @@ class WebsiteControllerTest {
     private val packageName = "app.example.site"
     private val cookies = SiteCookies.signedIn(mapOf(site to "session=one"))
 
-    private inner class Fixture(root: Path) {
+    private inner class Fixture(val root: Path) {
         val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
         val server = ScriptedServer().apply {
             titles = { query, _ -> ListedTitles(listOf(ListedTitle("/s/1", (query as? SourceQuery.Search)?.text ?: "Title")), hasMore = false) }
@@ -88,15 +89,29 @@ class WebsiteControllerTest {
 
         /** Runs once the file of the active version was checked. */
         @Volatile var whenChecked: suspend () -> Unit = {}
-        val gateway: SourceGateway = SourceGateway({ library.openDatabase() }, SourceSessions(runner, scope), { ActivePackages { _, _ -> if (readable) code.also { whenChecked() } else throw IOException("unreadable") } }, secrets)
+        /** The sessions of the gateway the sources run through, which a restart ends. */
+        private var sessions = SourceSessions(runner, scope)
+        val gateway: SourceGateway = SourceGateway({ library.openDatabase() }, sessions, { ActivePackages { _, _ -> if (readable) code.also { whenChecked() } else throw IOException("unreadable") } }, secrets)
         private val reading = PageReading(ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE)), DesktopPageImaging())
         val library: LibraryController = LibraryController(root.resolve("library.db").toString(), PackageFormat.Apk, PathDocuments(), NoPicker, NoGrants, scope, reading, gateway)
         @Volatile var signIn: suspend (List<SiteOrigin>) -> SiteCookies? = { null }
         val installed = MutableStateFlow(ExtensionsState(loaded = true))
-        val sources = SourceController(
+        var sources = controller(gateway, secrets)
+            private set
+
+        private fun controller(gateway: SourceGateway, secrets: SourceSecrets) = SourceController(
             library::openDatabase, gateway, secrets, library, reading, MutableStateFlow(RepositoriesState()), installed, scope,
             siteSignIn = { _, sites -> signIn(sites) },
         )
+
+        /** Starts the sources again with [secrets], as Renkan does when it starts, and with nothing read before. */
+        suspend fun restart(secrets: SourceSecrets) {
+            sources.close()
+            sessions.end { true }
+            sessions = SourceSessions(runner, scope)
+            val gateway = SourceGateway({ library.openDatabase() }, sessions, { ActivePackages { _, _ -> if (readable) code.also { whenChecked() } else throw IOException("unreadable") } }, secrets)
+            sources = controller(gateway, secrets)
+        }
 
         val access: SourceAccess.Sites get() = runner.started.last().start.access as SourceAccess.Sites
 
@@ -386,15 +401,32 @@ class WebsiteControllerTest {
     }
 
     @Test
-    fun websiteWhoseKeyStoreIsLockedSaysSoAndIsNotShownSignedOut() = websiteTest {
+    fun websiteNeverSignedInIsReadyAndSignedOutWhileTheStoreIsLocked() = websiteTest {
         secrets.locked = KeyStoreProblem.Locked
-        approve()
-        sources.setUpWebsite(until { it.offers.isNotEmpty() }.offers.first { it.sites != null }, setOf(site))
-        source { it.standing == SourceStanding.KeyStoreUnavailable }
+        val source = setUp()
+        assertEquals(SourceStanding.Ready, source.standing)
+        assertEquals(WebsiteAccess(listOf(site)), source.website)
+    }
 
-        secrets.locked = null
+    @Test
+    fun signInKeptBehindALockedStoreCanBeSignedOutWithoutUnlockingIt() = websiteTest {
+        val id = setUp().id
+        val store = MemoryWrappingKeyStore()
+        val folder = root.resolve("source-secrets")
+        DesktopSourceSecrets(folder, store).write(id, cookies.encode(AccountToken.random()))
+        val saved = store.saves.get()
+        store.problem = KeyStoreProblem.Locked
+        restart(DesktopSourceSecrets(folder, store))
         publish()
-        source { it.standing == SourceStanding.Ready }
+        val shown = source { it.standing == SourceStanding.KeyStoreUnavailable(KeyStoreProblem.Locked) }
+        assertEquals(WebsiteAccess(listOf(site), signInUnknown = true), shown.website)
+
+        sources.signOut(id)
+        val after = source { it.standing == SourceStanding.Ready }
+        assertEquals(WebsiteAccess(listOf(site)), after.website)
+        assertEquals(emptyList(), Files.list(folder).use { it.toList() })
+        assertEquals(KeyStoreProblem.Locked, store.problem)
+        assertEquals(saved, store.saves.get())
     }
 
     @Test

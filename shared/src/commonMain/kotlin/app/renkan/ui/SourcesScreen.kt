@@ -96,6 +96,7 @@ import app.renkan.library.storage.SavedSearch
 import app.renkan.library.storage.SourceInstanceId
 import app.renkan.source.Browsing
 import app.renkan.source.ConfiguredSource
+import app.renkan.source.KeyStoreProblem
 import app.renkan.source.ListedTitle
 import app.renkan.source.MAX_SEARCH_TEXT
 import app.renkan.source.OpenedTitle
@@ -277,7 +278,8 @@ private fun SourceCard(source: ConfiguredSource, sources: Sources, onChangeKey: 
             if (source.website != null) {
                 SitesButton(source, sources)
                 if (ready) WebsiteSignInButton(source, sources)
-                if (source.website.signedIn) TextButton(onClick = { sources.signOut(source.id) }) { Text("Sign out") }
+                // Signing out needs no key, so it is offered whenever a sign-in may be kept.
+                if (source.website.signedIn || source.website.signInUnknown) TextButton(onClick = { sources.signOut(source.id) }) { Text("Sign out") }
             } else if (ready || (available && standing == SourceStanding.KeyMissing)) {
                 TextButton(onClick = onChangeKey) { Text("Change key") }
             }
@@ -316,7 +318,11 @@ private fun SourceStanding.explanation(): String? = when (this) {
     SourceStanding.Ready -> null
     SourceStanding.Off -> "Off. Renkan doesn't ask it for anything. What you added from it stays."
     SourceStanding.KeyMissing -> "Enter its key again. Renkan can't read the one it kept on this device."
-    SourceStanding.KeyStoreUnavailable -> "This device's key store is locked or refused Renkan, so Renkan can't read how you sign in to it. Unlock the key store, then restart Renkan. Nothing it kept was removed."
+    is SourceStanding.KeyStoreUnavailable -> when (problem) {
+        KeyStoreProblem.Locked -> "This device's key store is locked, so Renkan can't read how you sign in to it. Unlock it, then restart Renkan. Nothing it kept was removed."
+        KeyStoreProblem.Denied -> "This device's key store refused Renkan access, so Renkan can't read how you sign in to it. Let Renkan use it in the key store's settings, then restart Renkan. Nothing it kept was removed."
+        KeyStoreProblem.Unavailable -> "This device's key store can't be used, so Renkan can't read how you sign in to it. Nothing it kept was removed."
+    }
     SourceStanding.ExtensionMissing -> "Its extension isn't installed, or the repository it came from is off or removed. Under Extension repositories, turn its repository on or install the extension again."
     SourceStanding.OffWithoutExtension -> "Off, and its extension isn't installed, or the repository it came from is off or removed. Under Extension repositories, turn its repository on or install the extension again. What you added from it stays."
     SourceStanding.ExtensionDamaged -> "The file of its extension is damaged or missing. Install the extension again under Extension repositories."
@@ -332,7 +338,11 @@ internal fun SourceStanding.noteInLibrary(name: String): String? = when (this) {
     SourceStanding.Off -> "$name is off. Turn it on under Sources."
     SourceStanding.OffWithoutExtension -> "$name is off, and its extension isn't installed or its repository is off or removed. See what to do under Sources."
     SourceStanding.KeyMissing -> "Renkan can't read the key for $name. Enter it again under Sources."
-    SourceStanding.KeyStoreUnavailable -> "This device's key store is locked or refused Renkan, so Renkan can't ask $name. Unlock it, then restart Renkan."
+    is SourceStanding.KeyStoreUnavailable -> when (problem) {
+        KeyStoreProblem.Locked -> "This device's key store is locked, so Renkan can't ask $name. Unlock it, then restart Renkan."
+        KeyStoreProblem.Denied -> "This device's key store refused Renkan access, so Renkan can't ask $name."
+        KeyStoreProblem.Unavailable -> "This device's key store can't be used, so Renkan can't ask $name."
+    }
     SourceStanding.ExtensionMissing -> "The extension for $name isn't installed, or its repository is off or removed. See what to do under Sources."
     SourceStanding.ExtensionDamaged -> "The extension for $name is damaged or missing. See what to do under Sources."
     SourceStanding.ExtensionUnreadable -> "Renkan couldn't read the extension for $name. See what to do under Sources."

@@ -88,9 +88,15 @@ internal class FakeSecrets : SourceSecrets {
     @Volatile var deleting: suspend () -> Unit = {}
     @Volatile var deletedOne: suspend () -> Unit = {}
 
+    /** How many reads asked the store, which reads of a source with nothing kept never do. */
+    val storeReads = java.util.concurrent.atomic.AtomicInteger()
+
     override suspend fun read(id: SourceInstanceId): String? {
+        // As DesktopSourceSecrets does, a source with nothing kept reads as none without asking the store.
+        val secret = kept[id] ?: return null
+        storeReads.incrementAndGet()
         locked?.let { throw SourceSecretsUnavailableException(it) }
-        return kept[id]?.takeIf { id !in unreadable }
+        return secret.takeIf { id !in unreadable }
     }
 
     /** The server key kept for [id], without the account it is kept with. */

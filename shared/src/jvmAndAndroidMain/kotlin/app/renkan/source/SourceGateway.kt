@@ -1010,9 +1010,10 @@ class SourceGateway(
 
     /**
      * A key store that could not answer keeps what the person signed in with, so it is no reason to sign in again. The
-     * source can't be used until the store answers, and nothing kept is deleted or replaced meanwhile.
+     * source can't be started for anything until the store answers, and nothing kept is deleted or replaced meanwhile.
      */
-    private fun keyStoreFailure(failure: SourceSecretsUnavailableException) = SourceFailure(SourceProblem.Unavailable, failure.message, failure)
+    private fun keyStoreFailure(failure: SourceSecretsUnavailableException) =
+        SourceFailure(failure.problem.sourceProblem, cause = failure, notStarted = true)
 
     /** The sites [source] may use with [session], which the source that starts now gets in place of the one before. */
     private suspend fun website(source: SourceInstanceId, session: SiteSession): SourceAccess.Sites {
