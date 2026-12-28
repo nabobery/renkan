@@ -1,0 +1,112 @@
+package app.renkan.activation.inventory
+
+import app.renkan.activation.RuntimePackage
+import java.nio.file.Files
+import java.nio.file.Path
+
+private class HostApi {
+    private class Supplied(val provider: String, val type: ClassFile)
+    private val classes = mutableMapOf<String, Supplied?>()
+    private val renkan = listOf("eu/kanade/tachiyomi/", "uy/kohesive/injekt/", "androidx/preference/")
+    private val libraries = checkNotNull(System.getProperty("renkan.extensionLibraries")).split(';').associate {
+        it.substringBefore('=') to it.substringAfter('=')
+    }
+
+    private fun supplied(owner: String): Supplied? {
+        if (owner in classes) return classes[owner]
+        val api = read(owner)
+        classes[owner] = api
+        return api
+    }
+
+    private fun read(owner: String): Supplied? {
+        val resource = javaClass.getResource("/$owner.class") ?: return null
+        val provider = when {
+            resource.protocol == "jrt" -> "JDK"
+            renkan.any { owner.startsWith(it) } -> "Renkan"
+            else -> {
+                val file = resource.path.substringBefore("!/").substringAfterLast('/')
+                libraries[file.removeSuffix(".jar").removeSuffix("-runtime")] ?: return null
+            }
+        }
+        val bytes = resource.openStream().use { it.readNBytes(CLASS_LIMIT + 1) }
+        accept(bytes.size <= CLASS_LIMIT, "Host class size")
+        val type = readClass(bytes, supplied = true)
+        accept(type.name == owner, "Host class name")
+        return Supplied(provider, type)
+    }
+
+    fun classify(ref: Reference): String {
+        if (ref.owner.startsWith("android/")) return "Android"
+        if (ref.owner.startsWith('[')) return if (ref.member == "clone()Ljava/lang/Object;") "JDK" else "Missing member"
+        val root = supplied(ref.owner) ?: return "Missing class"
+        if (ref.member.isEmpty()) return root.provider
+        val pending = ArrayDeque<ClassFile>()
+        val visited = mutableSetOf<String>()
+        pending.add(root.type)
+        while (pending.isNotEmpty()) {
+            val type = pending.removeFirst()
+            if (!visited.add(type.name)) continue
+            if (ref.member in type.members) return root.provider
+            if (ref.member.startsWith("<init>")) break
+            for (parent in type.parents) supplied(parent)?.let { pending.add(it.type) }
+        }
+        return "Missing member"
+    }
+}
+
+internal fun inventory(bytes: ByteArray, names: MutableSet<String> = mutableSetOf()): Map<Reference, String> {
+    val classes = readJar(bytes)
+    names += classes.keys
+    val host = HostApi()
+    val external = mutableSetOf<Reference>()
+    val results = mutableMapOf<Reference, String>()
+    for (type in classes.values) {
+        for (value in type.strings) {
+            results[Reference(value)] = if (value == RuntimePackage.REGISTRATION) "Runtime registration" else "Possible dynamic lookup"
+        }
+        for (ref in type.references) {
+            if (ref.owner !in classes) external += ref
+            else if (ref.member.isNotEmpty()) {
+                inheritedReference(ref, classes, host)?.let { external += it }
+            }
+        }
+    }
+    for (ref in external) {
+        check(results.put(ref, host.classify(ref)) == null)
+    }
+    check(results.keys.containsAll(external))
+    return results
+}
+
+// A call compiled against a subclass in the JAR can still require an inherited host method.
+private fun inheritedReference(ref: Reference, classes: Map<String, ClassFile>, host: HostApi): Reference? {
+    val pending = ArrayDeque<String>()
+    val visited = mutableSetOf<String>()
+    val candidates = mutableListOf<Reference>()
+    pending.add(ref.owner)
+    while (pending.isNotEmpty()) {
+        val owner = pending.removeFirst()
+        if (!visited.add(owner)) continue
+        val type = classes[owner]
+        if (type == null) candidates += ref.copy(owner = owner)
+        else {
+            if (ref.member in type.members) return null
+            if (!ref.member.startsWith("<init>")) pending.addAll(type.parents)
+        }
+    }
+    return candidates.firstOrNull { !host.classify(it).startsWith("Missing") } ?: candidates.firstOrNull() ?: ref
+}
+
+internal fun writeReport(path: Path, results: Map<String, Map<Reference, String>>) {
+    Files.newBufferedWriter(path).use { out ->
+        out.appendLine("# Unique external references per JAR. A clean static scan cannot rule out reflective lookups.")
+        out.appendLine("# Class-like string constants are possible dynamic lookups, not evidence of invocation.")
+        out.appendLine("jar\tclassification\towner\tmember")
+        for ((jar, rows) in results) {
+            for ((ref, provider) in rows.toSortedMap(compareBy(Reference::owner, Reference::member))) {
+                out.appendLine("$jar\t$provider\t${ref.owner}\t${ref.member}")
+            }
+        }
+    }
+}

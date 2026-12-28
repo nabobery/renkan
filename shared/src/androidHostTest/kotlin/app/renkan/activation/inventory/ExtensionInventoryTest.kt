@@ -1,0 +1,130 @@
+package app.renkan.activation.inventory
+
+import java.io.ByteArrayOutputStream
+import java.nio.file.Files
+import java.security.MessageDigest
+import java.util.zip.ZipEntry
+import java.util.zip.ZipOutputStream
+import kotlin.test.Test
+import kotlin.test.assertEquals
+import kotlin.test.assertFailsWith
+import kotlin.test.assertTrue
+
+class ExtensionInventoryTest {
+    private val fixture = "app/renkan/activation/inventory/LaterPage"
+    private val entry = "$fixture.class"
+    private val bytes = checkNotNull(javaClass.getResourceAsStream("/$entry")).use { it.readBytes() }
+    private val source = "eu/kanade/tachiyomi/source"
+
+    @Test
+    fun comparesExactDescriptorsIncludingInheritedCallsWithoutRunningTheFixture() {
+        val result = inventory(jar(entry to bytes))
+        fun provider(owner: String, member: String) =
+            result.getValue(Reference(owner, member))
+        assertEquals("Renkan", provider("$source/SourceFactory", "createSources()Ljava/util/List;"))
+        assertEquals("Renkan", provider("$source/CatalogueSource", "getId()J"))
+        assertEquals("Android", provider("android/net/Uri", "parse(Ljava/lang/String;)Landroid/net/Uri;"))
+        assertEquals("JDK", provider("java/lang/Object", "<init>()V"))
+        assertTrue(provider("org/jsoup/Jsoup", "parse(Ljava/lang/String;)Lorg/jsoup/nodes/Document;").matches(Regex("jsoup [0-9].+")))
+        assertEquals("Missing class", provider("app/renkan/activation/inventory/Absent", ""))
+        assertTrue(result.keys.none { it.owner == fixture })
+    }
+
+    @Test
+    fun distinguishesVersionedLibrariesFromSettingsAssetsAndImageApis() {
+        val result = inventory(jar(entry to bytes))
+        fun provider(owner: String, member: String = "") = result.getValue(Reference(owner, member))
+        assertEquals("Android", provider("android/content/SharedPreferences", "getBoolean(Ljava/lang/String;Z)Z"))
+        assertEquals("Android", provider("android/content/SharedPreferences\$Editor", "apply()V"))
+        assertEquals("Android", provider("android/content/res/AssetManager"))
+        assertEquals("Android", provider("android/graphics/BitmapFactory"))
+        assertEquals("Renkan", provider("androidx/preference/PreferenceScreen"))
+        assertEquals("Renkan", provider("uy/kohesive/injekt/InjektKt"))
+        assertTrue(provider("kotlinx/coroutines/Job").startsWith("kotlinx-coroutines-core"))
+        assertTrue(provider("okhttp3/Request").startsWith("okhttp"))
+        val json = provider("kotlinx/serialization/json/Json", "Default:Lkotlinx/serialization/json/Json\$Default;")
+        assertTrue(json.startsWith("kotlinx-serialization-json"))
+        assertEquals("JDK", provider("java/lang/invoke/LambdaMetafactory"))
+    }
+
+    @Test
+    fun aDifferentReturnTypeOnALaterPageIsAMissingMember() {
+        val changed = bytes.toString(Charsets.ISO_8859_1).replace("()J", "()D").toByteArray(Charsets.ISO_8859_1)
+        assertTrue(!changed.contentEquals(bytes))
+        assertEquals("Missing member", inventory(jar(entry to changed))[Reference("$source/CatalogueSource", "getId()D")])
+    }
+
+    @Test
+    fun flagsClassLikeConstantsSeparatelyFromStaticReferencesAndRuntimeRegistration() {
+        val result = inventory(jar(entry to bytes))
+        assertEquals("Possible dynamic lookup", result[Reference("example.optional.Parser")])
+        assertEquals("Runtime registration", result[Reference("keiyoushi.runtime.v1")])
+    }
+
+    @Test
+    fun refusesMalformedAndTruncatedClassFiles() {
+        for (bad in listOf(bytes.copyOf(20), bytes.copyOf(bytes.size - 1), bytes.copyOf().apply { this[0] = 0 },
+            bytes.copyOf().apply { this[7] = 0 }, bytes.copyOf().apply { this[10] = 2 })) {
+            assertFailsWith<InventoryRefusal> { inventory(jar(entry to bad)) }
+        }
+    }
+
+    @Test
+    fun limitsActualExpansionEvenWithoutLocalSizes() {
+        val large = jar(entry to bytes.copyOf(1024 * 1024 + 1))
+        assertEquals("Entry size", assertFailsWith<InventoryRefusal> { inventory(large) }.message)
+        val block = ByteArray(1024 * 1024)
+        assertFailsWith<InventoryRefusal> { inventory(jar(entry to bytes, *Array(32) { "asset$it" to block })) }
+        assertFailsWith<InventoryRefusal> { inventory(jar(entry to bytes, *Array(10_000) { "empty$it" to byteArrayOf() })) }
+    }
+
+    @Test
+    fun ignoresAssetsButRefusesNestedArchivesAndTruncatedJars() {
+        val archive = jar(entry to bytes)
+        assertEquals(inventory(archive), inventory(jar(entry to bytes, "assets/icon.png" to byteArrayOf(0))))
+        assertFailsWith<InventoryRefusal> { inventory(jar(entry to bytes, "nested.jar" to archive)) }
+        assertFailsWith<InventoryRefusal> { inventory(archive.copyOf(archive.size - 1)) }
+    }
+
+    @Test
+    fun rejectsUnsafePathsAndMismatchedClassNames() {
+        for (name in listOf("../asset", "/absolute", "assets\\nested", "META-INF/versions/11/Extra.class")) {
+            assertFailsWith<InventoryRefusal> { inventory(jar(entry to bytes, name to byteArrayOf())) }
+        }
+        assertFailsWith<InventoryRefusal> { inventory(jar("Different.class" to bytes)) }
+    }
+
+    @Test
+    fun checksTheEntireDirectoryAndHashesBeforeScanning() {
+        val directory = Files.createTempDirectory("inventory")
+        val item = directory.resolve("test.jar")
+        val extra = directory.resolve("extra.jar")
+        val sums = directory.resolve("SHA256SUMS")
+        try {
+            val hash = MessageDigest.getInstance("SHA-256").digest(bytes).toHexString()
+            Files.writeString(sums, "$hash  test.jar\n")
+            assertFailsWith<InventoryRefusal> { verifiedJars(directory) }
+            Files.write(item, byteArrayOf(1))
+            assertFailsWith<InventoryRefusal> { verifiedJars(directory) }
+            Files.write(item, bytes)
+            Files.write(extra, bytes)
+            assertFailsWith<InventoryRefusal> { verifiedJars(directory) }
+            Files.delete(extra)
+            assertTrue(bytes.contentEquals(verifiedJars(directory).getValue("test.jar")))
+            Files.writeString(sums, "$hash  test.jar\n$hash  test.jar\n")
+            assertFailsWith<InventoryRefusal> { verifiedJars(directory) }
+        } finally {
+            listOf(extra, item, sums, directory).forEach { Files.deleteIfExists(it) }
+        }
+    }
+
+    private fun jar(vararg entries: Pair<String, ByteArray>) = ByteArrayOutputStream().apply {
+        ZipOutputStream(this).use { zip ->
+            for ((name, content) in entries) {
+                zip.putNextEntry(ZipEntry(name))
+                zip.write(content)
+                zip.closeEntry()
+            }
+        }
+    }.toByteArray()
+}

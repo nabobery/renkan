@@ -134,6 +134,27 @@ listOf("renkan.catalogIndex", "renkan.catalogSourceIds").forEach { property ->
     }
 }
 
+// Android's AAR transforms can leave the version out of the host test's classpath filenames.
+val extensionLibraries = configurations.named("androidRuntimeClasspath").get().incoming.artifacts.resolvedArtifacts.map { artifacts ->
+    artifacts.mapNotNull { artifact ->
+        val module = artifact.id.componentIdentifier as? ModuleComponentIdentifier ?: return@mapNotNull null
+        "${artifact.file.nameWithoutExtension}=${module.module} ${module.version}"
+    }.sorted().joinToString(";")
+}
+tasks.withType<Test>().matching { it.name == "testAndroidHostTest" }.configureEach {
+    systemProperty("renkan.extensionLibraries", extensionLibraries.get())
+}
+
+providers.gradleProperty("renkan.extensionJars").orNull?.let { path ->
+    tasks.withType<Test>().matching { it.name == "testAndroidHostTest" }.configureEach {
+        systemProperty("renkan.extensionJars", path)
+        // Let the test name a missing input without Gradle printing its path.
+        if (file(path).isDirectory) inputs.dir(path).withPropertyName("renkan.extensionJars").withPathSensitivity(PathSensitivity.NONE)
+        outputs.upToDateWhen { false }
+        outputs.cacheIf { false }
+    }
+}
+
 // Local copies of backups and the list naming them, replayed by PinnedBackupsTest. Each property is
 // passed on by itself, so the test can refuse one without the other.
 val backupReplay = listOf("renkan.backupDirectory", "renkan.backupList", "renkan.aidokuBackupList")
