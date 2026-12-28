@@ -8,10 +8,8 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
-import androidx.compose.ui.graphics.vector.rememberVectorPainter
 import androidx.compose.ui.unit.DpSize
 import androidx.compose.ui.unit.dp
-import androidx.compose.ui.window.Window
 import androidx.compose.ui.window.application
 import androidx.compose.ui.window.rememberWindowState
 import app.renkan.backup.DesktopBackupExports
@@ -34,8 +32,9 @@ import app.renkan.reader.DesktopPageImaging
 import app.renkan.reader.PageReading
 import app.renkan.reader.ReaderLimits
 import app.renkan.reader.ReaderResources
+import app.renkan.ui.DesktopWindows
+import app.renkan.ui.LibraryWindows
 import app.renkan.ui.RenkanApp
-import app.renkan.ui.RenkanLogo
 import java.awt.Desktop
 import java.awt.Dimension
 import java.awt.EventQueue
@@ -97,8 +96,10 @@ private fun openLibrary(data: Path) {
         beforeReading = { backups.current()::end },
         downloads = downloads.readerRequests,
         offlineStore = store,
+        multipleReaders = true,
     )
     libraryReady.complete(library)
+    val windows = DesktopWindows(library)
     val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Desktop.run { inputBytes + tileBytes } - OTHER_HEAP_BYTES
     backups = DesktopRestores(library, data.resolve("backups"), available, scope)
     val backupWindow = backups.openWindow(picker.backups)
@@ -137,19 +138,13 @@ private fun openLibrary(data: Path) {
             onDispose { desktop?.setQuitHandler(null) }
         }
         val windowState = rememberWindowState(size = DpSize(960.dp, 720.dp))
-        Window(
-            onCloseRequest = quit,
-            state = windowState,
-            title = "Renkan",
-            icon = rememberVectorPainter(RenkanLogo),
-        ) {
+        LibraryWindows(library, windows, windowState, onQuit = quit, onDialogOwner = { picker.owner = it }) {
             LaunchedEffect(windowState.isMinimized) {
                 shown.value = !windowState.isMinimized
                 if (shown.value) downloads.shown()
             }
             LaunchedEffect(window) {
                 window.minimumSize = Dimension(360, 480)
-                picker.owner = window
                 // Coming to the front makes one catch-up copy, however many days were missed while the computer slept.
                 window.addWindowFocusListener(object : WindowAdapter() {
                     override fun windowGainedFocus(e: WindowEvent) = schedule.foreground()
