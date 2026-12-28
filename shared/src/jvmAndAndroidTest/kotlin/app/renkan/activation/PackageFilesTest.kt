@@ -48,6 +48,23 @@ class PackageFilesTest {
     }
 
     @Test
+    fun desktopKeepsOnlyItsOwnJarsAndRechecksTheirBytes() = runBlocking {
+        val desktop = PackageFiles.desktop(root)
+        val digest = add(first)
+        assertNull(desktop.find(digest))
+        assertEquals(digest, desktop.add { first.inputStream() })
+        val jar = assertNotNull(desktop.find(digest))
+        assertEquals(root.resolve("desktop-jars/$digest.jar"), jar)
+        assertEquals(directory.resolve("$digest.apk"), files.find(digest))
+        change(jar, second)
+        assertNull(desktop.find(digest))
+        desktop.keepOnly(emptySet())
+        assertFalse(Files.exists(jar))
+        assertNotNull(files.find(digest))
+        Unit
+    }
+
+    @Test
     fun addedFileIsFoundByTheDigestOfItsBytesAndIsReadOnly() = runBlocking {
         val digest = add(first)
         val file = assertNotNull(files.find(digest))

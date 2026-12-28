@@ -1,5 +1,6 @@
 package app.renkan.activation
 
+import app.renkan.catalog.PackageFormat
 import app.renkan.library.access.ArchiveStaging
 import java.io.IOException
 import java.io.InputStream
@@ -26,7 +27,16 @@ import kotlinx.coroutines.withContext
  * Keeps package files in the private [directory], each named by its digest and never changed
  * afterwards, so adding one cannot disturb another that is in use. A file has at most [maxBytes].
  */
-class PackageFiles(private val directory: Path, val maxBytes: Int) {
+class PackageFiles private constructor(private val directory: Path, val maxBytes: Int, val format: PackageFormat) {
+    constructor(directory: Path, maxBytes: Int) : this(directory, maxBytes, PackageFormat.Apk)
+
+    companion object {
+        internal const val MAX_PACKAGE_BYTES = 4 * 1024 * 1024
+
+        fun desktop(privateDirectory: Path): PackageFiles =
+            PackageFiles(privateDirectory.resolve("desktop-jars"), MAX_PACKAGE_BYTES, PackageFormat.Jar)
+    }
+
     private val staging = ArchiveStaging(directory, maxBytes.toLong())
 
     /** Held while replacing a file, so of several calls with the same bytes only the first one does. */
@@ -73,10 +83,10 @@ class PackageFiles(private val directory: Path, val maxBytes: Int) {
         } catch (_: NoSuchFileException) {
             return@withContext null
         }
-        if (!attributes.isRegularFile) return@withContext null
+        if (!attributes.isRegularFile || attributes.size() > maxBytes) return@withContext null
         // Read-only first, so the bytes that are checked are the bytes that get used.
         if (!file.toFile().setReadOnly()) throw IOException("The file cannot be protected.")
-        file.takeIf { digestOf(it) == digest }
+        file.takeIf { digestWithin(it, maxBytes.toLong()) == digest }
     }
 
     /** Deletes every file but those in [digests]. Only for startup, before anything is added or in use. */
@@ -86,7 +96,7 @@ class PackageFiles(private val directory: Path, val maxBytes: Int) {
         Files.newDirectoryStream(directory).use { files -> files.filterNot(kept::contains).forEach(::delete) }
     }
 
-    private fun fileFor(digest: Sha256): Path = directory.resolve("${digest.hex}.apk")
+    private fun fileFor(digest: Sha256): Path = directory.resolve("$digest.${format.name.lowercase()}")
 
     private fun delete(file: Path) {
         allowReplacing(file)
@@ -108,11 +118,20 @@ class PackageFiles(private val directory: Path, val maxBytes: Int) {
 }
 
 /** The digest of everything in [file]. */
-internal suspend fun digestOf(file: Path): Sha256 = withContext(Dispatchers.IO) {
+internal suspend fun digestOf(file: Path): Sha256 = checkNotNull(digestWithin(file, Long.MAX_VALUE))
+
+private suspend fun digestWithin(file: Path, limit: Long): Sha256? = withContext(Dispatchers.IO) {
     val sha256 = MessageDigest.getInstance("SHA-256")
     DigestInputStream(Files.newInputStream(file), sha256).use { input ->
         val buffer = ByteArray(64 * 1024)
-        while (input.read(buffer) >= 0) ensureActive()
+        var remaining = limit
+        while (true) {
+            ensureActive()
+            val count = input.read(buffer)
+            if (count < 0) break
+            remaining -= count
+            if (remaining < 0) return@withContext null
+        }
     }
     sha256.result()
 }
