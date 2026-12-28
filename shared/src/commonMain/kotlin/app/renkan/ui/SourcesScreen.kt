@@ -630,7 +630,7 @@ private val TitleStatus.label: String
     }
 
 @Composable
-private fun TitleMessages(notice: String?, problem: SourceProblem?, refused: String?, source: ConfiguredSource?, sources: Sources) {
+private fun TitleMessages(notice: String?, problem: SourceProblem?, source: ConfiguredSource?, sources: Sources) {
     Column(
         Modifier.repositoryContent().background(MaterialTheme.colorScheme.surface)
             .heightIn(max = 192.dp).verticalScroll(rememberScrollState())
@@ -650,10 +650,6 @@ private fun TitleMessages(notice: String?, problem: SourceProblem?, refused: Str
             Text(problem.explanation(), color = MaterialTheme.colorScheme.error)
             if (problem == SourceProblem.SignInNeeded) WebsiteSignInButton(source, sources)
             TextButton(onClick = sources::retry, modifier = Modifier.heightIn(min = 48.dp)) { Text("Try again") }
-        }
-        if (refused != null) {
-            Text(refused, style = MaterialTheme.typography.bodyMedium)
-            SitesButton(source, sources)
         }
     }
 }
@@ -678,16 +674,23 @@ internal fun SourceTitleScreen(opened: OpenedTitle, state: SourcesState, sources
         linking = choice != null
     }
     val problem = opened.problem.takeUnless { opened.loading }
-    val refused = source?.website?.let(::refusedSites)
     // The pinned title messages announce the notice together with any current failure.
     val listState = state.copy(notice = null)
     SourceList(name, if (browsing?.titleOnly == true) "Back to the search" else "Back to the list", onBack, listState, sources, modifier) {
-        if (state.notice != null || source == null || problem != null || refused != null) {
+        if (state.notice != null || source == null || problem != null) {
             stickyHeader(key = "messages") {
-                TitleMessages(state.notice, problem, refused, source, sources)
+                TitleMessages(state.notice, problem, source, sources)
             }
         }
         if (source == null) return@SourceList
+        source.website?.let(::refusedSites)?.let { refused ->
+            item(key = "refused-sites") {
+                Column(Modifier.repositoryContent()) {
+                    Text(refused, style = MaterialTheme.typography.bodyMedium)
+                    SitesButton(source, sources)
+                }
+            }
+        }
         val chapters = opened.chapters
         val details = opened.details
         item(key = "details") { Details(name, opened, source, browsing?.connection, sources) }

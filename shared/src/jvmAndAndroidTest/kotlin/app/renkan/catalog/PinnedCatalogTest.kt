@@ -6,15 +6,14 @@ import kotlin.test.assertTrue
 import kotlin.test.fail
 
 /**
- * Replays the Keiyoushi index at revision 0387c71e8e97f3d364edd5c22bb63451aff1d975 when its bytes
- * are supplied, because the repository does not include third-party catalogs. Pass the index and a
- * JSON array of its source IDs as decimal strings, extracted independently in index order:
+ * Replays either pinned Keiyoushi index from December 2026. The 13 December index is revision
+ * 0387c71e8e97f3d364edd5c22bb63451aff1d975. The 27 December index was fetched at 13:16:38 UTC.
+ * Supply both the compressed index and an independently extracted JSON array of decimal ID
+ * strings in index order. Omitting both skips the replay.
  *
  * ```
- * ./gradlew :shared:jvmTest -Prenkan.catalogIndex=/path/to/index.pb -Prenkan.catalogSourceIds=/path/to/ids.json
+ * ./gradlew :shared:jvmTest -Prenkan.catalogIndex="$INDEX" -Prenkan.catalogSourceIds="$IDS"
  * ```
- *
- * Without both properties the test checks nothing.
  */
 class PinnedCatalogTest {
 
@@ -22,7 +21,7 @@ class PinnedCatalogTest {
 
     @Test
     fun pinnedIndexKeepsEveryPackageAndExactSourceIdInOrder() {
-        val (compressed, expectedIds) = PinnedCatalog.supplied() ?: return
+        val (compressed, expectedIds, pin) = PinnedCatalog.supplied() ?: return
         val catalog = when (val result = CompressedCatalog.decode(compressed)) {
             is CatalogDecoding.Decoded -> result.catalog
             is CatalogDecoding.Rejected -> fail("Rejected: ${result.problem}")
@@ -31,18 +30,18 @@ class PinnedCatalogTest {
         assertEquals(CatalogRepository("Keiyoushi", "KEI", "9add655a78e96c4ec7a53ef89dccb557cb5d767489fac5e785d671a5a75d4da2", "https://keiyoushi.github.io", "https://discord.gg/3FbCpdKbdY", "https://keiyoushi.github.io/android-chrome-192x192.png"), catalog.repository)
         assertEquals(null, catalog.separateListUrl)
         val packages = catalog.packages
-        assertEquals(1_732, packages.size)
-        assertEquals(1_732, packages.map { it.packageName }.toSet().size)
-        assertEquals(1_732, packages.count { it.extensionLibrary == "1.6" })
-        assertEquals(1_732, packages.count { it.apkUrl.isNotEmpty() && it.jarUrl.isNotEmpty() })
-        assertEquals(1_732, packages.count { it.support(PackageHost.Android) == PackageSupport.Supported })
-        assertEquals(125, packages.count { it.sources.size > 1 })
+        assertEquals(pin.packages, packages.size)
+        assertEquals(pin.packages, packages.map { it.packageName }.toSet().size)
+        assertEquals(pin.packages, packages.count { it.extensionLibrary == "1.6" })
+        assertEquals(pin.packages, packages.count { it.apkUrl.isNotEmpty() && it.jarUrl.isNotEmpty() })
+        assertEquals(pin.packages, packages.count { it.support(PackageHost.Android) == PackageSupport.Supported })
+        assertEquals(pin.multiSourcePackages, packages.count { it.sources.size > 1 })
 
         val sources = catalog.sources
-        assertEquals(2_849, sources.size)
-        assertEquals(2_849, sources.map { it.id }.toSet().size)
-        assertEquals(2_842, sources.count { it.id.value > maxSafeInteger })
-        assertEquals(2_827, sources.count { it.id.value.toDouble().toLong() != it.id.value }, "IDs a floating-point round trip changes")
+        assertEquals(pin.sources, sources.size)
+        assertEquals(pin.sources, sources.map { it.id }.toSet().size)
+        assertEquals(pin.aboveSafeInteger, sources.count { it.id.value > maxSafeInteger })
+        assertEquals(pin.changedByDouble, sources.count { it.id.value.toDouble().toLong() != it.id.value }, "IDs a floating-point round trip changes")
 
         assertEquals(expectedIds, sources.map { it.id.toString() })
         assertEquals(sources.map { it.id }, expectedIds.map { SourceId.parse(it) ?: fail("Unreadable ID $it") })

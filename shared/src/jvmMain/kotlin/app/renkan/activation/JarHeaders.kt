@@ -1,5 +1,6 @@
 package app.renkan.activation
 
+import java.io.ByteArrayOutputStream
 import java.security.MessageDigest
 import java.util.Base64
 
@@ -25,10 +26,18 @@ private fun checkSections(
     var main = true
     val remaining = payload.toMutableSet()
     val fields = linkedMapOf<String, String>()
-    var previous: String? = null
-    for (line in bytes.decodeToString(throwOnInvalidSequence = true).lineSequence()) {
+    var key: String? = null
+    val value = ByteArrayOutputStream()
+    fun addField() {
+        val name = key ?: return
+        requireJar(fields.put(name, value.toByteArray().utf8()) == null, JarRefusal.DuplicateHeader)
+        key = null
+        value.reset()
+    }
+    for (line in bytes.lines()) {
         when {
             line.isEmpty() -> {
+                addField()
                 if (fields.isEmpty()) continue
                 if (main) {
                     checkMain(fields)
@@ -37,24 +46,48 @@ private fun checkSections(
                     require(fields.keys.toList() == listOf("Name", "SHA-256-Digest"))
                     require(remaining.remove(fields.getValue("Name")))
                 }
-                previous = null
                 fields.clear()
             }
-            line.startsWith(' ') -> {
-                val key = requireNotNull(previous)
-                val value = fields.getValue(key)
-                require(value.length + line.length <= 1025 && line.length > 1)
-                fields[key] = value + line.substring(1)
+            line[0] == SPACE -> {
+                requireNotNull(key)
+                require(value.size() + line.size <= 1025 && line.size > 1)
+                value.write(line, 1, line.size - 1)
             }
             else -> {
-                val colon = line.indexOf(": ")
-                require(colon in 1..70 && line.length <= 1100 && fields.size < 3)
-                val key = line.substring(0, colon)
-                requireJar(fields.put(key, line.substring(colon + 2)) == null, JarRefusal.DuplicateHeader)
-                previous = key
+                addField()
+                val colon = (0 until line.size - 1).firstOrNull { line[it] == COLON && line[it + 1] == SPACE } ?: -1
+                require(colon in 1..70 && line.size <= 1100 && fields.size < 3)
+                key = line.copyOfRange(0, colon).utf8()
+                value.write(line, colon + 2, line.size - colon - 2)
             }
         }
     }
-    require(!main && fields.isEmpty())
+    require(!main && fields.isEmpty() && key == null)
     requireJar(remaining.isEmpty(), missingSection)
+}
+
+private const val SPACE = ' '.code.toByte()
+private const val COLON = ':'.code.toByte()
+private const val CR = '\r'.code.toByte()
+private const val LF = '\n'.code.toByte()
+
+private fun ByteArray.utf8() = decodeToString(throwOnInvalidSequence = true)
+
+/** Splits like [CharSequence.lineSequence], on CRLF, LF or CR, so a wrapped header can be joined before it is decoded. */
+private fun ByteArray.lines(): List<ByteArray> {
+    val lines = mutableListOf<ByteArray>()
+    var start = 0
+    var index = 0
+    while (index < size) {
+        val byte = this[index]
+        if (byte == CR || byte == LF) {
+            lines += copyOfRange(start, index)
+            index += if (byte == CR && index + 1 < size && this[index + 1] == LF) 2 else 1
+            start = index
+        } else {
+            index++
+        }
+    }
+    lines += copyOfRange(start, size)
+    return lines
 }

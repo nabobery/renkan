@@ -20,7 +20,7 @@ internal fun extensionManifest(bytes: ByteArray, signer: Sha256, digest: Sha256,
         setProperty(XMLInputFactory.SUPPORT_DTD, false)
         setProperty(XMLInputFactory.IS_SUPPORTING_EXTERNAL_ENTITIES, false)
     }
-    val xml = factory.createXMLStreamReader(bytes.decodeToString(throwOnInvalidSequence = true).reader())
+    val xml = factory.createXMLStreamReader(bytes.decodeToString(throwOnInvalidSequence = true).removePrefix("\uFEFF").reader())
     try {
         require(xml.characterEncodingScheme?.equals("UTF-8", ignoreCase = true) != false)
         val metadata = mutableMapOf<String, Any>()
