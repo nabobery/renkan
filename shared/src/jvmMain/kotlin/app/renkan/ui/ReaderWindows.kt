@@ -8,12 +8,10 @@ import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateMapOf
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.saveable.rememberSaveableStateHolder
-import androidx.compose.runtime.setValue
 import app.renkan.library.DownloadAgainState
 import app.renkan.library.LibraryController
 import app.renkan.library.LibraryEdition
@@ -21,6 +19,7 @@ import app.renkan.library.LibraryState
 import app.renkan.library.LocalLibrary
 import app.renkan.library.ReaderHandle
 import app.renkan.reader.ChapterReader
+import java.awt.Frame
 import java.util.IdentityHashMap
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -30,6 +29,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 
 /**
@@ -37,16 +37,42 @@ import kotlinx.coroutines.launch
  * Closing the library window while a reader is open hides it, and [showLibrary] brings it back. Once
  * the library is hidden and the last reader closes, nothing is left open and the app quits.
  *
+ * A rescan or relink started from a reader window belongs to it until the library's action ends or
+ * the window closes. Its question shows there, and its file dialogs open over it. Everything else
+ * belongs to the library window. [onForeground] runs whenever any of the windows comes to the front.
+ *
  * Everything here runs on the window thread.
  */
 class DesktopWindows internal constructor(
     internal val readers: StateFlow<List<ReaderHandle>>,
     internal val focusRequests: Flow<ReaderHandle>,
+    private val onForeground: () -> Unit = {},
 ) {
-    constructor(library: LibraryController) : this(library.readers, library.focusRequests)
+    constructor(library: LibraryController, onForeground: () -> Unit = {}) : this(library.readers, library.focusRequests, onForeground)
 
     private val libraryVisible = MutableStateFlow(true)
     val libraryShown: StateFlow<Boolean> = libraryVisible.asStateFlow()
+
+    /** The reader window whose action the library runs, or null when the library window owns it. */
+    private val actionOrigin = MutableStateFlow<String?>(null)
+    private var actionRunning = false
+
+    /** Whether the library window presents the library's question, which it does unless a reader window that asked it is open. */
+    private val presents = MutableStateFlow(true)
+    val libraryPresentsQuestions: StateFlow<Boolean> = presents.asStateFlow()
+
+    private fun origin(id: String?) {
+        actionOrigin.value = id
+        presents.value = id == null
+    }
+
+    /** Whether each window is minimized: the library window under [LIBRARY], and each open reader window under its id. */
+    private val minimizedWindows = MutableStateFlow<Map<String, Boolean>>(mapOf(LIBRARY to false))
+
+    /** Whether any window shows: the library window, or a reader window, neither hidden nor minimized. */
+    internal val appShown: Flow<Boolean> = combine(libraryVisible, minimizedWindows) { library, minimized ->
+        minimized.any { (id, down) -> !down && (id != LIBRARY || library) }
+    }.distinctUntilChanged()
 
     /** How often each window was asked to come to the front, by its id. */
     internal val raised = mutableStateMapOf<String, Int>()
@@ -75,23 +101,78 @@ class DesktopWindows internal constructor(
 
     internal fun idOf(handle: ReaderHandle): String = ids.getOrPut(handle) { "reader:${++lastId}" }
 
+    /** The id of [handle] while the library lists it as open, or null once it closed. */
+    internal fun openIdOf(handle: ReaderHandle): String? = if (handle in readers.value) idOf(handle) else null
+
     internal fun raise(id: String) {
         raised[id] = (raised[id] ?: 0) + 1
     }
 
-    /** The window [id] took the keyboard. */
+    /** The window [id] came to the front and took the keyboard. */
     internal fun focused(id: String) {
         focusOrder.remove(id)
         focusOrder.add(id)
+        onForeground()
+    }
+
+    internal fun minimized(id: String, minimized: Boolean) {
+        minimizedWindows.update { if (id == LIBRARY || id in it) it + (id to minimized) else it }
+    }
+
+    /** The reader window [id] started an action the library accepts now, so its question and dialogs belong to it. */
+    internal fun started(id: String) {
+        origin(id)
+    }
+
+    /** The library runs an action, or none any more, which ends what a reader window started. */
+    internal fun running(running: Boolean) {
+        actionRunning = running
+        if (!running) origin(null)
+    }
+
+    /** The reader window whose question the library asks now, or null when the library window presents it. */
+    internal val questionWindow: StateFlow<String?> = actionOrigin.asStateFlow()
+
+    /** The id of the window the library's chapter dialogs open over now. */
+    internal fun chapterDialogOwnerId(): String = actionOrigin.value ?: LIBRARY
+
+    private val frames = HashMap<String, Frame>()
+
+    internal fun attach(id: String, frame: Frame) {
+        frames[id] = frame
+    }
+
+    internal fun detach(id: String, frame: Frame) {
+        frames.remove(id, frame)
+    }
+
+    /**
+     * The window a file dialog for a chapter opens over: the reader window that started the running
+     * action, or the library window. Asked when the dialog opens, on the window thread.
+     */
+    fun chapterDialogOwner(): Frame? = frames[chapterDialogOwnerId()] ?: libraryDialogOwner()
+
+    /** The window every other file dialog opens over, such as one for a backup: the library window. */
+    fun libraryDialogOwner(): Frame? = frames[LIBRARY]
+
+    /** The window [id] opened for a reader. */
+    internal fun opened(id: String) {
+        minimizedWindows.update { it + (id to false) }
     }
 
     /**
      * The reader window [id] closed. When it was the window focused last, the window that opened it
-     * comes back: the library while it shows, otherwise the reader focused before it.
+     * comes back: the library while it shows, otherwise the reader focused before it. An action it
+     * started passes to the library window, which shows again while the action runs.
      */
     internal fun closed(handle: ReaderHandle, id: String) {
         ids.remove(handle)
         raised.remove(id)
+        minimizedWindows.update { it - id }
+        if (actionOrigin.value == id) {
+            origin(null)
+            if (actionRunning) showLibrary()
+        }
         val wasFocused = focusOrder.lastOrNull() == id
         focusOrder.remove(id)
         if (!wasFocused) return
@@ -119,34 +200,37 @@ internal fun readerWindowTitle(edition: LibraryEdition?, reader: ChapterReader):
  * A window for each open reader of [windows], each in [frame] and with its own saved state, which
  * closes with its reader. Closing the window closes its reader as the library does, keeping only its
  * settled place, and Back also shows the library. A question the library asks during a rescan or
- * relink started from a reader window shows in that window. One asked while the library is hidden
- * and no reader asked it shows the library. [onQuit] runs once nothing is left open.
+ * relink started from an open reader window shows in that window. Any other question belongs to the
+ * library window, which shows again for it while hidden. [onQuit] runs once nothing is left open.
  */
 @Composable
 internal fun ReaderWindows(library: LocalLibrary, windows: DesktopWindows, onQuit: () -> Unit, frame: ReaderWindowFrame) {
     val readers by windows.readers.collectAsState()
     val state by library.state.collectAsState()
+    val questionWindow by windows.questionWindow.collectAsState()
     val saved = rememberSaveableStateHolder()
     val quit by rememberUpdatedState(onQuit)
-    var asking by remember(library) { mutableStateOf<String?>(null) }
-    LaunchedEffect(windows) { windows.focusRequests.collect { windows.raise(windows.idOf(it)) } }
+    LaunchedEffect(windows) {
+        // A request that arrives after its reader closed has no window to bring forward.
+        windows.focusRequests.collect { handle -> windows.openIdOf(handle)?.let(windows::raise) }
+    }
     LaunchedEffect(windows) {
         windows.allClosed.first { it }
         quit()
     }
-    LaunchedEffect(library) {
-        // An action a reader window started ends with its last question.
-        library.state.map { it.activity != null }.distinctUntilChanged().collect { running -> if (!running) asking = null }
+    LaunchedEffect(library, windows) {
+        library.state.map { it.activity != null }.distinctUntilChanged().collect(windows::running)
     }
     LaunchedEffect(library, windows) {
-        library.state.map { it.question }.distinctUntilChanged { a, b -> a === b }.collect { question ->
-            if (question != null && asking == null && !windows.libraryShown.value) windows.showLibrary()
-        }
+        combine(library.state.map { it.question != null }, windows.questionWindow, windows.libraryShown) { asked, reader, shown ->
+            asked && reader == null && !shown
+        }.distinctUntilChanged().collect { orphaned -> if (orphaned) windows.showLibrary() }
     }
     for (handle in readers) {
         key(handle) {
             val id = windows.idOf(handle)
             DisposableEffect(handle) {
+                windows.opened(id)
                 onDispose {
                     windows.closed(handle, id)
                     saved.removeState(id)
@@ -165,8 +249,8 @@ internal fun ReaderWindows(library: LocalLibrary, windows: DesktopWindows, onQui
                 )
                 saved.SaveableStateProvider(id) {
                     frame(window) {
-                        ReaderWindowContent(reader, handle, rows, again, library, windows, asksQuestion = asking == id) {
-                            if (rows.canStartAction) asking = id
+                        ReaderWindowContent(reader, handle, rows, again, library, windows, asksQuestion = questionWindow == id) {
+                            if (rows.canStartAction) windows.started(id)
                         }
                     }
                 }
@@ -193,7 +277,7 @@ private fun ReaderWindowContent(
     fun move(forward: Boolean) {
         moves.launch {
             val focused = handle.adjacent(chapter, forward)
-            if (focused != null && focused !== handle) windows.raise(windows.idOf(focused))
+            if (focused != null && focused !== handle) windows.openIdOf(focused)?.let(windows::raise)
         }
     }
     RenkanTheme(darkTheme = isSystemInDarkTheme()) {

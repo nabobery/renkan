@@ -161,7 +161,8 @@ internal sealed interface LibraryDialog {
  * source for new chapters.
  * An edition says so when its source is one of [sources] and can't be asked now.
  * [onLinkToSource] offers a title from a backup a link to its source, from the title's menu and from
- * Outside the library, on a platform that can ask a source.
+ * Outside the library, on a platform that can ask a source. With [showQuestion] false, the
+ * library's question is left to another window.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -181,6 +182,7 @@ fun LibraryScreen(
     grid: MutableState<Boolean> = rememberSaveable { mutableStateOf(false) },
     selection: EditionSelection? = null,
     onSelection: ((EditionSelection?) -> Unit)? = null,
+    showQuestion: Boolean = true,
 ) {
     val display = LocalRestoreDisplay.current
     val visibility = display?.visibility ?: remember(library) { RestoreVisibility() }
@@ -345,7 +347,7 @@ fun LibraryScreen(
             }
         }
     }
-    state.question?.let { QuestionDialog(it) }
+    if (showQuestion) state.question?.let { QuestionDialog(it) }
 }
 
 /** An open category becoming hidden needs a new choice, even when hidden chips are already shown. */

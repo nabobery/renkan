@@ -1,7 +1,6 @@
 package app.renkan.desktop
 
 import androidx.compose.runtime.DisposableEffect
-import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -36,11 +35,8 @@ import app.renkan.ui.DesktopWindows
 import app.renkan.ui.LibraryWindows
 import app.renkan.ui.RenkanApp
 import java.awt.Desktop
-import java.awt.Dimension
 import java.awt.EventQueue
 import java.awt.GraphicsEnvironment
-import java.awt.event.WindowAdapter
-import java.awt.event.WindowEvent
 import java.nio.file.Path
 import javax.swing.JOptionPane
 import kotlin.system.exitProcess
@@ -99,7 +95,6 @@ private fun openLibrary(data: Path) {
         multipleReaders = true,
     )
     libraryReady.complete(library)
-    val windows = DesktopWindows(library)
     val available = Runtime.getRuntime().maxMemory() - ReaderLimits.Desktop.run { inputBytes + tileBytes } - OTHER_HEAP_BYTES
     backups = DesktopRestores(library, data.resolve("backups"), available, scope)
     val backupWindow = backups.openWindow(picker.backups)
@@ -108,6 +103,10 @@ private fun openLibrary(data: Path) {
     )
     val schedule = DesktopScheduledBackups(library, data, backups, scope, picker.backupFolders)
     val exports = DesktopBackupExports(library, backups, scope, picker.exportFiles)
+    // Any window coming to the front makes one catch-up copy, however many days were missed while the computer slept.
+    val windows = DesktopWindows(library, onForeground = schedule::foreground)
+    picker.chapterOwner = windows::chapterDialogOwner
+    picker.libraryOwner = windows::libraryDialogOwner
     application(exitProcessOnExit = false) {
         val interfaceScope = rememberCoroutineScope()
         var quitting by remember { mutableStateOf(false) }
@@ -138,18 +137,11 @@ private fun openLibrary(data: Path) {
             onDispose { desktop?.setQuitHandler(null) }
         }
         val windowState = rememberWindowState(size = DpSize(960.dp, 720.dp))
-        LibraryWindows(library, windows, windowState, onQuit = quit, onDialogOwner = { picker.owner = it }) {
-            LaunchedEffect(windowState.isMinimized) {
-                shown.value = !windowState.isMinimized
-                if (shown.value) downloads.shown()
-            }
-            LaunchedEffect(window) {
-                window.minimumSize = Dimension(360, 480)
-                // Coming to the front makes one catch-up copy, however many days were missed while the computer slept.
-                window.addWindowFocusListener(object : WindowAdapter() {
-                    override fun windowGainedFocus(e: WindowEvent) = schedule.foreground()
-                })
-            }
+        val onShown: (Boolean) -> Unit = { visible ->
+            shown.value = visible
+            if (visible) downloads.shown()
+        }
+        LibraryWindows(library, windows, windowState, onQuit = quit, onShown = onShown) {
             RenkanApp(
                 library,
                 settings = settings,
@@ -157,6 +149,7 @@ private fun openLibrary(data: Path) {
                 schedule = schedule,
                 exports = exports,
                 downloads = downloads.controller.collectAsState().value,
+                libraryQuestions = windows.libraryPresentsQuestions.collectAsState().value,
             )
         }
     }
