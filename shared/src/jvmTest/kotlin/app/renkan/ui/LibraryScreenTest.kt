@@ -1726,7 +1726,7 @@ class LibraryScreenTest {
             SourceStanding.ExtensionMissing to "The extension for Komga isn't installed",
             SourceStanding.ExtensionDamaged to "The extension for Komga is damaged",
             SourceStanding.ExtensionUnreadable to "couldn't read the extension for Komga",
-            SourceStanding.KeyMissing to "can't read the key for Komga",
+            SourceStanding.KeyMissing to "Renkan needs the key for Komga",
             other to "isn't the one Komga was set up with",
         )
         val library = FakeLibrary(LibraryState(loaded = true, editions = listOf(home, local, work), readsSources = true))
