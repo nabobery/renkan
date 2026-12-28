@@ -43,7 +43,7 @@ The additional authenticated data is the 5-byte header, the purpose `source sign
 
 ### Writing and access
 
-A write goes to `<name>.new`, which is synced and then moved over the file in one atomic step, and then the folder is synced where the system allows it. A save cut short leaves the secret before it, and the next write or deletion removes the leftover file. The folder is made with permissions `rwx------` and each file `rw-------` where the file system has POSIX permissions. Exactly one instance owns a folder. Its mutex serializes its reads, writes and deletions, so a renewal and a sign-out never interleave, and each runs on `Dispatchers.IO`. The mutex and the key it read belong to the instance, so a second instance on the same folder could interleave with the first. Deleting needs no key, so signing out works while the store is locked. The key is asked for only when a file exists or a secret is written, and an instance keeps it in memory once read, so a run asks the store once. A key removed from the store during a run keeps working for that instance until the next start.
+A write goes to `<name>.new`, which is synced and then moved over the file in one atomic step, and then the folder is synced where the system allows it. A save cut short leaves the secret before it, and the next write or deletion removes the leftover file. The folder is made with permissions `rwx------` and each file `rw-------` where the file system has POSIX permissions. Exactly one instance owns a folder. Its mutex serializes its reads, writes and deletions, so a renewal and a sign-out never interleave, and each runs on `Dispatchers.IO`. The mutex and the key it read belong to the instance, so a second instance on the same folder could interleave with the first. Deleting needs no key, so signing out works while the store is locked. The key is asked for only when a file exists or a secret is written. Once a load answers `Present`, the instance keeps the key in memory and doesn't ask the store again, and a key removed from the store meanwhile keeps working for that instance until the next start. A load that answers `Unavailable` keeps nothing, so every later read or write that needs the key asks the store again; what keeps that from repeating for each title is up to the callers below.
 
 ### Missing versus locked
 
@@ -55,7 +55,7 @@ A write goes to `<name>.new`, which is synced and then moved over the file in on
 | `Missing` | The store is sure it holds no key: none was made, or it is lost. | A read returns null, so the person signs in again. A write makes a new key, saves it in the store and only then encrypts with it. Files under the old key read as null from then on. |
 | `Unavailable` | The store is locked, refused access, or can't be reached. | Every read and write throws `SourceSecretsUnavailableException`, an `IOException` that names the problem only. Nothing is written or replaced, and a later call may succeed. |
 
-An adapter that can't tell must answer `Unavailable`, never `Missing`, since a `Missing` answer lets the next write replace the key and lose every other source's secret. A stored key of the wrong length counts as `Missing`.
+An adapter that can't tell must answer `Unavailable`, never `Missing`, since a `Missing` answer lets the next write replace the key and lose every other source's secret. What a stored key of the wrong length answers differs by adapter, as the status mapping below shows.
 
 `SourceSecretsUnavailableException` sits beside `SourceSecrets` in `jvmAndAndroidMain`, and `KeyStoreProblem` in `commonMain`, so the shared callers can tell this failure from others and the screens can say which one it was:
 
@@ -63,7 +63,8 @@ An adapter that can't tell must answer `Unavailable`, never `Missing`, since a `
 - Only Renkan says these three problems. `FramedInput` reads any of them from an extension's answer as `SourceProblem.Failed`, so an extension can't make the screens tell the person to unlock their key store.
 - `SourceController` shows a source whose secret could not be read for this reason as `SourceStanding.KeyStoreUnavailable(problem)`, not `KeyMissing`. The screens explain each problem in Renkan's own words: a locked store asks the person to unlock it and restart Renkan, a refusal to let Renkan use it in the key store's settings, and a store that can't be used only says so. A key change refused for it, and a new server whose first key couldn't be saved, use the same split; the new server is `KeyMissing`, since nothing was kept.
 - A website whose sign-in could not be read is shown with the sign-in unknown, and offers Sign out, as it does when the source is off.
-- Since the failure is not started and covers the whole source, a refresh takes it from the first title of that source for all its other titles, so the store is asked once per source, not once per title. A download waits as it does for any source that is unavailable.
+- Since the failure is marked not started, a refresh takes it from the first title of a source for that source's other titles, so a run asks the store once per source instance, not once per title. That holds within one stretch of a run: as [ADR 0035](./0035-refreshing-the-library-on-a-schedule.md) says, not being started isn't recorded, so a run that stopped and resumed asks such a source once more. `LibraryRefreshTest` checks this for a scheduled run through a gateway that has read no account yet.
+- A download waits with `DownloadWait.SourceUnavailable`, which spends no attempt, and goes on once the sources change and the store answers.
 
 Neither deletes or replaces a secret on these paths, and signing in again while the store can't answer fails without changing anything. Signing out still works, since deleting needs no key. Android's `KeystoreSecrets` throws plain `IOException`s and never this exception, so Android behaves as before.
 
@@ -73,26 +74,36 @@ Neither deletes or replaces a secret on these paths, and signing in again while 
 
 | System | Adapter | Where the key is |
 | --- | --- | --- |
-| macOS | `MacKeychainKeyStore` | A generic password in the default keychain search list, normally the login keychain, for the service `app.renkan.source-secrets` and an account that is the SHA-256 of the secrets folder's absolute path, so each install has its own. |
+| macOS | `MacKeychainKeyStore` | A generic password in the person's login keychain, `~/Library/Keychains/login.keychain-db`, for the service `app.renkan.source-secrets` and an account that is the SHA-256 of the secrets folder's absolute path, so each install has its own. |
 | Windows | `WindowsDpapiKeyStore` | `<folder>.key` beside the secrets folder, sealed with `CryptProtectData` for the signed-in user, without the machine-wide flag, with `CRYPTPROTECT_UI_FORBIDDEN` and the entropy `Renkan source secrets wrapping key`. It is written to a temporary file in the same folder, synced, and moved over the old one. |
 | Others | `NoWrappingKeyStore` | None. Every answer is `Unavailable`. |
 
-Both reach the system through Java Native Access, which `jvmMain` already uses. The macOS adapter calls Security.framework's `SecKeychainFindGenericPassword`, `SecKeychainAddGenericPassword` and `SecKeychainItemModifyAttributesAndData`, never the `security` tool. The Windows adapter shares its binding, `WindowsDataProtection`, with the backup secrets of [ADR 0028](./0028-desktop-recovery-secrets.md), which keep their own entropy.
+Both reach the system through Java Native Access, which `jvmMain` already uses. The macOS adapter calls Security.framework's `SecKeychainOpen`, `SecKeychainGetPath`, `SecKeychainGetStatus`, `SecKeychainFindGenericPassword` and `SecKeychainAddGenericPassword`, never the `security` tool, and never changes an item. The Windows adapter shares its binding, `WindowsDataProtection`, with the backup secrets of [ADR 0028](./0028-desktop-recovery-secrets.md), which keep their own entropy.
 
 ### Status mapping
 
 | Answer | macOS `OSStatus` | Windows error after `CryptUnprotectData` |
 | --- | --- | --- |
-| `Missing` | `errSecItemNotFound`, or an item whose password isn't 32 bytes | No key file, `ERROR_INVALID_DATA` or `NTE_BAD_DATA`, an empty file or one larger than 4 KiB, or unsealed bytes that aren't 32 |
+| `Missing` | `errSecItemNotFound` from the login keychain, and nothing else | No key file, `ERROR_INVALID_DATA` or `NTE_BAD_DATA`, an empty file or one larger than 4 KiB, or unsealed bytes that aren't 32 |
 | `Unavailable(Locked)` | `errSecInteractionNotAllowed`, `errSecInteractionRequired`, `errSecDataNotAvailable`, `errSecDatabaseLocked`, or `errSecUserCanceled` or `errSecAuthFailed` from a keychain that is locked | None |
 | `Unavailable(Denied)` | `errSecAuthFailed` or `errSecUserCanceled` from a keychain that isn't locked, `errSecNoAccessForItem`, `errAuthorizationDenied`, `errAuthorizationCanceled`, `errSecMissingEntitlement`, `errSecWrPerm` | `ERROR_ACCESS_DENIED`, `ERROR_CANCELLED` |
-| `Unavailable(Unavailable)` | Any other status, or Security.framework that can't be loaded | Any other code, such as `NTE_BAD_KEY_STATE`, a path that isn't a regular file, a file that can't be read, or DPAPI that can't be loaded |
+| `Unavailable(Unavailable)` | Any other status; an item found without a password or with one that isn't 32 bytes; an add that finds an item there; a login keychain that can't be opened or confirmed; a lock state that can't be read; or Security.framework that can't be loaded | Any other code, such as `NTE_BAD_KEY_STATE`, a path that isn't a regular file, a file that can't be read, or DPAPI that can't be loaded |
 
-With interaction off, macOS 26.5 answers `errSecUserCanceled` when an item in a locked file keychain is looked up and `errSecAuthFailed` when one is added there, which an access list that refuses this build may answer too. After either, the adapter asks `SecKeychainGetStatus` whether the keychain, or the default keychain when it searches the list, is locked, and answers `Locked` if it is and `Denied` if it isn't. A locked keychain still answers `errSecItemNotFound` for an item it doesn't hold, since its attributes can be read while it is locked, so `Missing` stays true there.
+With interaction off, macOS 26.5 answers `errSecUserCanceled` when an item in a locked file keychain is looked up and `errSecAuthFailed` when one is added there, which an access list that refuses this build may answer too. After either, the adapter asks `SecKeychainGetStatus` whether the login keychain is locked, and answers `Locked` if it is and `Denied` if it isn't. A locked keychain still answers `errSecItemNotFound` for an item it doesn't hold, since its attributes can be read while it is locked, so `Missing` stays true there.
 
-A save that fails throws `SourceSecretsUnavailableException` with the same problem, and with `Unavailable` where a read would have answered `Missing`, since a save never means the key is gone. On macOS a save adds the item. When the add finds one already there, which another Renkan process may have made since the load, the adapter looks it up again and replaces its password only if it isn't 32 bytes; an item that holds a valid key, or one it can't read, refuses the save, so a key that may encrypt another source's secret is never replaced.
+A save that fails throws `SourceSecretsUnavailableException` with the same problem, and with `Unavailable` where a read would have answered `Missing`, since a save never means the key is gone.
 
-Lookup, storage and the lock check all go to one keychain: the default keychain, which `SecKeychainCopyDefault` resolves once at the start of each call. A lock state that can't be read answers `Unavailable`. The choice between `Locked`, `Denied` and `Unavailable` sits behind `KeychainCalls`, so tests drive each answer through a fake. `NTE_BAD_KEY_STATE`, which follows a password reset from outside the account, may never pass, but it can't be told from a failing store, so it never counts as a lost key; the person then can't use sources until the key file is removed by hand.
+#### One keychain: the login keychain
+
+The macOS adapter keeps the key in the login keychain only. Each load and each save opens it by its path, `~/Library/Keychains/login.keychain-db` under `user.home`, with `SecKeychainOpen`, and makes its lookup, its add and any lock check with that one handle, which it releases when the call ends. The default keychain and the search list are never consulted, so a person who changes their default keychain doesn't split the install across two keys. `SecKeychainOpen` gives a handle also for a file that isn't a keychain, so the adapter uses one only when `SecKeychainGetStatus` answers for it and `SecKeychainGetPath` gives back the same real path. A login keychain file that is missing, is a symbolic link, or fails either check answers `Unavailable`, never `Missing`. Tests point the adapter at another keychain through a constructor argument that only they set.
+
+#### No automatic repair
+
+The macOS adapter never modifies or deletes an item. `Missing` means only that the login keychain answered `errSecItemNotFound`. An item found without a password, or with one that isn't 32 bytes, is `Unavailable`, and so is an add that answers `errSecDuplicateItem`, as when another Renkan kept a key since the lookup; nothing is written in either case. Such an item stays until the person removes the item named `app.renkan.source-secrets` in Keychain Access, after which the next load answers `Missing` and the next sign-in makes a new key. The screens say only that the key store can't be used, since that text is the same on every desktop.
+
+The choice between `Locked`, `Denied` and `Unavailable` sits behind `KeychainCalls`, and the Security.framework calls behind `SecurityCalls`, so tests drive each answer through a fake.
+
+On Windows, a key file whose unsealed bytes aren't 32 is `Missing`, and the next write replaces it. `NTE_BAD_KEY_STATE`, which follows a password reset from outside the account, may never pass, but it can't be told from a failing store, so it never counts as a lost key; the person then can't use sources until the key file is removed by hand.
 
 ### No prompts
 
@@ -108,9 +119,9 @@ Because builds are signed ad hoc, the macOS adapter can use only the login keych
 
 ## Consequences
 
-The desktop can keep source secrets as strongly as Android. The core is tested without the real login keychain or any system prompt, through an in-memory `WrappingKeyStore` in `jvmTest`, and each adapter's mapping through a fake binding. The source screens' cold starts are tested by writing with `DesktopSourceSecrets`, opening a new instance over the same folder and locking the store. `MacKeychainKeyStoreRealTest` runs the real Security.framework against a keychain file it makes in a temporary folder, locks and deletes, only with `-Prenkan.realKeychain=true`.
+The desktop can keep source secrets as strongly as Android. The core is tested without the real login keychain or any system prompt, through an in-memory `WrappingKeyStore` in `jvmTest`, and each adapter's mapping through a fake binding. `MacKeychainKeyStoreTest` also runs the real `SecurityKeychain`, `loginKeychainPath` and `DesktopSourceSecrets` over fake keychains whose default changes from one to another and back, and checks that one key is made and no file is rewritten. The source screens' cold starts are tested by writing with `DesktopSourceSecrets`, opening a new instance over the same folder and locking the store. `MacKeychainKeyStoreRealTest` runs the real Security.framework against a keychain file it makes in a temporary folder, opens by its path, locks and deletes, only with `-Prenkan.realKeychain=true`; it never opens the login keychain.
 
-Losing the key, as when the person deletes it from their keychain or moves the folder to another user, signs every source out. Their files stay until the next sign-in replaces them.
+Losing the key, as when the person deletes it from their login keychain or moves the folder to another user, signs every source out. Their files stay until the next sign-in replaces them.
 
 Pending before desktop sources turn on:
 
