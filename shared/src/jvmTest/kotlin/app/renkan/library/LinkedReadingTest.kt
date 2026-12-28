@@ -567,21 +567,30 @@ class LinkedReadingTest {
     }
 
     @Test
-    fun aStaleListingDropsTheImportedUnlistedTitle() = fixture {
+    fun aStaleListingHidesTheOutsideTitleUntilRetryRestoresItsChapters() = fixture {
         val id = seedOutside()
         val chapter = assertNotNull(library.outsideDetails(id, null, 0)).chapters.rows.first()
         link(chapter, archive("Outside.cbz", 1))
-        library.openChapter(chapter.id)
-        withTimeout(20_000) { library.reader.filterNotNull().first() }
-        library.state.first { it.unlisted != null }
+        val handle = assertNotNull(library.openImportedReader(id, "/b"))
+        val reader = assertNotNull(handle.reader.value)
+        assertEquals(chapter.id, reader.chapterId)
+        reader.setViewport(400, 600)
+        reader.firstShown()
+        assertEquals(assertNotNull(library.state.value.unlisted), handle.unlisted.value)
         app.renkan.library.storage.rawExecute(databasePath, "ALTER TABLE series RENAME TO series_away")
         try {
             library.retryListing()
             val stale = library.state.first { !it.categoriesCurrent }
             assertNull(stale.unlisted)
+            assertNull(handle.unlisted.value)
         } finally {
             app.renkan.library.storage.rawExecute(databasePath, "ALTER TABLE series_away RENAME TO series")
         }
+        library.retryListing()
+        val retried = library.state.first { it.categoriesCurrent }
+        assertEquals(id, retried.unlisted?.id)
+        assertEquals(retried.unlisted, handle.unlisted.value)
+        assertEquals(2, retried.editionOf(chapter.id)?.chapters?.size)
     }
 
     @Test
