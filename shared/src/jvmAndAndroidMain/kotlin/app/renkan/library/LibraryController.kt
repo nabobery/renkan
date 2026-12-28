@@ -217,9 +217,9 @@ class LibraryController internal constructor(
     private val database = CompletableDeferred<LibraryDatabase>()
 
     /**
-     * Opens [database]. Cancelling stops an open that can be stopped. One blocked in file I/O keeps going, and its
-     * database is still published, so that closing can close its file. If the job ends without publishing, as when
-     * [scope] is cancelled before it starts, [database] is cancelled so callers waiting for it stop.
+     * An open blocked in file I/O can outlive cancellation. If shutdown already cancelled [database],
+     * the opener closes the file itself. If [scope] is cancelled before the opener starts, cancelling
+     * [database] on completion releases callers waiting for it.
      */
     private val databaseOpening = scope.launch(Dispatchers.IO) {
         try {
@@ -1607,6 +1607,11 @@ class LibraryController internal constructor(
         }
         scope.launch(start = CoroutineStart.ATOMIC) {
             withContext(NonCancellable) {
+                // Chapter lookups must stop waiting for the database before closeReaders joins them.
+                if (!database.isCompleted) {
+                    databaseOpening.cancel()
+                    database.cancel()
+                }
                 closeReaders()
                 running?.cancelAndJoin()
                 edits.close()
