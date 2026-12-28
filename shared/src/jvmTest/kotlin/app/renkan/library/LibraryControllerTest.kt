@@ -8,6 +8,7 @@ import app.renkan.activation.PackageApproval
 import app.renkan.activation.Sha256
 import app.renkan.backup.CountingDispatcher
 import app.renkan.backup.RestoreDriver
+import app.renkan.backup.privateField
 import app.renkan.backup.until
 import app.renkan.catalog.PackageFormat
 import app.renkan.library.ChapterAvailability.Changed
@@ -16,6 +17,7 @@ import app.renkan.library.ChapterAvailability.Unavailable
 import app.renkan.library.ChapterAvailability.Unresolved
 import app.renkan.library.ChapterAvailability.Unverified
 import app.renkan.library.LibraryActivity.Adding
+import app.renkan.library.access.ArchiveStaging
 import app.renkan.library.access.ChapterPicker
 import app.renkan.library.access.FolderChildren
 import app.renkan.library.access.GrantStore
@@ -38,6 +40,7 @@ import app.renkan.library.offline.LazyOfflineStore
 import app.renkan.library.offline.OfflineStore
 import app.renkan.library.offline.OfflineStoreBusyException
 import app.renkan.library.offline.QueueFixture
+import app.renkan.library.offline.ReaderAdmission
 import app.renkan.library.offline.queueFixture
 import app.renkan.library.storage.ChapterId
 import app.renkan.library.storage.ChapterKind
@@ -54,6 +57,10 @@ import app.renkan.library.storage.rows
 import app.renkan.library.storage.withRawConnection
 import app.renkan.library.storage.rawExecute
 import app.renkan.library.storage.withLibrary
+import app.renkan.reader.DesktopPageImaging
+import app.renkan.reader.PageReading
+import app.renkan.reader.ReaderLimits
+import app.renkan.reader.ReaderResources
 import java.nio.file.Files
 import java.nio.file.Path
 import java.util.concurrent.ConcurrentLinkedQueue
@@ -65,6 +72,7 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CoroutineStart
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -348,6 +356,34 @@ class LibraryControllerTest {
     private val LibraryState.chapters get() = editions.flatMap { it.chapters }
 
     private suspend fun Library.contents(): List<String> = withLibrary(databasePath) { it.contents() }
+
+    @Test
+    fun aLookupDuringTheFinalMergeProbeReservesItsChapterUntilCancellation() = library {
+        val resources = ReaderResources(ReaderLimits.Desktop, ArchiveStaging(root.resolve("pages"), Long.MAX_VALUE))
+        val controller = LibraryController(
+            databasePath, PackageFormat.Apk, PathDocuments(), picker, grants, scope,
+            PageReading(resources, DesktopPageImaging()), multipleReaders = true,
+        )
+        val listing = controller.RestoreListing()
+        try {
+            val version = controller.idle().listingVersion
+            val sessions = controller.privateField("sessions") as ReaderAdmission
+            val chapter = ChapterId("outside")
+            lateinit var opening: Job
+            val accepted = listing.claim(version, probe = {
+                opening = scope.launch(start = CoroutineStart.UNDISPATCHED) { controller.openWhileWanted(chapter) }
+                assertEquals(setOf(chapter), sessions.open())
+            }, promote = { true }) { true }
+            assertNull(accepted)
+            opening.cancel()
+            opening.join()
+            assertTrue(sessions.open().isEmpty())
+            assertTrue(controller.readers.value.isEmpty())
+        } finally {
+            listing.release()
+            controller.close()
+        }
+    }
 
     @Test
     fun closingStopsReaderRequestsBeforeTheLibraryCloses() = library {

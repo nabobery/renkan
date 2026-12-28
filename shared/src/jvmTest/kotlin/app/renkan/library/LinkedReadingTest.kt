@@ -572,7 +572,9 @@ class LinkedReadingTest {
         val chapter = assertNotNull(library.outsideDetails(id, null, 0)).chapters.rows.first()
         link(chapter, archive("Outside.cbz", 1))
         library.openChapter(chapter.id)
-        withTimeout(20_000) { library.reader.filterNotNull().first() }
+        val reader = withTimeout(20_000) { library.reader.filterNotNull().first() }
+        reader.setViewport(400, 600)
+        reader.firstShown()
         library.state.first { it.unlisted != null }
         app.renkan.library.storage.rawExecute(databasePath, "ALTER TABLE series RENAME TO series_away")
         try {
