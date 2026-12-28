@@ -295,8 +295,10 @@ fun RenkanApp(
             shared = shared.takeIf { sources != null },
             readerOpen = reader != null,
             restoring = showingBackup || leavingBackup || libraryWork?.updatingRestore == true || libraryWork?.savingImport == true,
-            picking = libraryWork?.activity in PICKER_ACTIVITIES || (backupWork as? BackupState.Working)?.step == PreviewStep.Choosing,
+            picking = libraryWork?.activity in FOREGROUND_ACTIVITIES || (backupWork as? BackupState.Working)?.step == PreviewStep.Choosing,
             backHandler = backHandler,
+            // A launch starts at the library, so any other screen was restored from one that already set setup aside.
+            awayFromLibrary = shown != HomeRoute.Library,
         ) {
             if (library != null && reader != null) {
                 val state = library.state.collectAsState().value
@@ -412,7 +414,8 @@ fun RenkanApp(
     }
 }
 
-private val PICKER_ACTIVITIES = setOf(LibraryActivity.Adding, LibraryActivity.Relinking, LibraryActivity.Linking)
+/** Adding, relinking or linking the person started, which sets setup aside while it runs, whether or not a picker is open. */
+private val FOREGROUND_ACTIVITIES = setOf(LibraryActivity.Adding, LibraryActivity.Relinking, LibraryActivity.Linking)
 
 /** The sources, a search of all of them, what the one being browsed lists, or the chapters of a title chosen there. */
 @Composable

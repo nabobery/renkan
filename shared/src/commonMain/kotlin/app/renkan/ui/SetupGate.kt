@@ -25,13 +25,14 @@ internal fun SetupGate(
     restoring: Boolean,
     picking: Boolean,
     backHandler: @Composable (enabled: Boolean, onBack: () -> Unit) -> Unit,
+    awayFromLibrary: Boolean = false,
     content: @Composable () -> Unit,
 ) {
     if (setup == null) {
         content()
         return
     }
-    if (shared != null || readerOpen || restoring || picking) {
+    if (shared != null || readerOpen || restoring || picking || awayFromLibrary) {
         SideEffect { setup.defer() }
     } else {
         when (key(setup) { setup.state.collectAsState().value }) {

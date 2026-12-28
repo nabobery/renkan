@@ -566,6 +566,40 @@ class OnboardingScreenTest {
     }
 
     @Test
+    fun aRouteRestoredWithANewControllerStaysInPlaceOfTheWelcome() = libraryTest { path ->
+        withLibrary(path) { db ->
+            coroutineScope {
+                val scope = CoroutineScope(coroutineContext + Dispatchers.Default)
+                val sources = SourcesScreenTest.FakeSources(SourcesState(loaded = true, sources = listOf(searchable)))
+                lateinit var restarted: SetupController
+                runDesktopComposeUiTest(width = 500, height = 1200) {
+                    var setup by mutableStateOf(SetupController({ db }, scope))
+                    var shared by mutableStateOf<String?>("Seed")
+                    var attached by mutableStateOf(true)
+                    setContent {
+                        val saved = rememberSaveableStateHolder()
+                        if (attached) saved.SaveableStateProvider("app") {
+                            WithSetup(setup) { RenkanApp(library = library(), sources = sources, shared = shared, onSharedTaken = { shared = null }) }
+                        }
+                    }
+                    waitUntil(timeoutMillis = 10_000) { shared == null }
+                    onNode(hasSetTextAction() and hasText("Seed")).assertIsDisplayed()
+                    attached = false
+                    waitForIdle()
+                    // A process that died loses the controller that set setup aside; only the saved route is left.
+                    restarted = SetupController({ db }, scope)
+                    setup = restarted
+                    attached = true
+                    onNode(hasSetTextAction() and hasText("Seed")).assertIsDisplayed()
+                    onNodeWithText(welcome).assertDoesNotExist()
+                }
+                assertEquals(SetupState.Bypassed, restarted.state.value)
+            }
+            assertEquals(SetupState.Welcome, welcomeOnNextLaunch(db))
+        }
+    }
+
+    @Test
     fun aChapterOpenedDuringTheWelcomeTakesPriority() = libraryTest { path ->
         withLibrary(path) { db ->
             val library = library(LibraryState(loaded = true, categoriesCurrent = true, editions = listOf(fixture.standard)))
@@ -594,13 +628,13 @@ class OnboardingScreenTest {
     fun aRestoreFinishingTakesPriority() = workInProgress { library, _ -> library.state.value = library.state.value.copy(updatingRestore = true) }
 
     @Test
-    fun addingFromAPickerTakesPriority() = workInProgress { library, _ -> library.state.value = library.state.value.copy(activity = LibraryActivity.Adding) }
+    fun addingTakesPriority() = workInProgress { library, _ -> library.state.value = library.state.value.copy(activity = LibraryActivity.Adding) }
 
     @Test
-    fun relinkingFromAPickerTakesPriority() = workInProgress { library, _ -> library.state.value = library.state.value.copy(activity = LibraryActivity.Relinking) }
+    fun relinkingTakesPriority() = workInProgress { library, _ -> library.state.value = library.state.value.copy(activity = LibraryActivity.Relinking) }
 
     @Test
-    fun linkingFromAPickerTakesPriority() = workInProgress { library, _ -> library.state.value = library.state.value.copy(activity = LibraryActivity.Linking) }
+    fun linkingAFileOrSourceTakesPriority() = workInProgress { library, _ -> library.state.value = library.state.value.copy(activity = LibraryActivity.Linking) }
 
     @Test
     fun choosingABackupTakesPriority() = workInProgress { _, backups -> backups.state.value = BackupState.Working(PreviewStep.Choosing) }
