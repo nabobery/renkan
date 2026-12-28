@@ -18,7 +18,7 @@ The parent side has three parts.
 
 Calls and the answer to the open use IDs Renkan chooses, 0 for the open. Fetches use IDs the helper chooses, which only grow. Each direction of data has one kind of ID: answers flow to Renkan and fetch bodies to the helper. Each side may send 256 KiB of an answer before the other has read it, and grants credit as it reads. Every call ends with exactly one end of its answer, also after Renkan cancels it. A frame for a call that ended, an answer beyond its credit, a fetch ID used again, or anything before the helper's hello breaks the protocol.
 
-**The connection.** `HelperConnection` in `jvmMain` carries one epoch's calls and fetches over the two streams. A reader thread drains the helper's output into each call's buffer, which never holds more than the credit given. A writer thread sends what is queued. At most 32 calls may be open, those cancelled but not yet ended included, and at most 1 MiB of fetch data may be queued. A pipe that stalls in either direction, or an answer nobody reads, holds up neither other calls nor a caller that gives up. Any break of the protocol, and either stream ending, loses the connection at once.
+**The connection.** `HelperConnection` in `jvmMain` carries one epoch's calls and fetches over the two streams. A reader thread drains the helper's output into each call's buffer, which never holds more than the credit given. A writer thread sends what is queued. At most 32 calls may be open, those cancelled but not yet ended included, and at most 1 MiB of fetch data and 4,096 frames may be queued. Calls and the open are bounded by the number of calls rather than by bytes, so at worst about 8 MiB of them wait to be sent. Each call's watchdog ends as soon as its answer does. A pipe that stalls in either direction, or an answer nobody reads, holds up neither other calls nor a caller that gives up. Any break of the protocol, and either stream ending, loses the connection at once.
 
 **The supervisor.** `HelperSupervisor` in `jvmMain` runs one helper at a time through a `HelperProcess` adapter: its streams, its process ID, ending it with everything it started, and waiting for the system to confirm it is gone. Each start is an epoch with its own process and one-use connection. `DesktopGuest` is the `SourceGuest` of one epoch, and nothing reaches any helper through it once its epoch ended. The supervisor's watchdog runs apart from callers and holds none of their locks.
 
@@ -37,10 +37,14 @@ The limits are:
 | From start to the helper's hello | 30 s | This ADR |
 | From asking the helper to end to its exit | 2 s | This ADR |
 | From ending it unasked to confirming its exit | 5 s | This ADR |
+| Calls open at once, those cancelled but not yet ended included | 32 | This ADR |
+| Fetch data queued for the helper | 1 MiB | This ADR |
+| Frames queued for the helper | 4,096 | This ADR |
+| Calls and the open queued for the helper, at worst | 32 × 256 KiB, about 8 MiB | Derived: only the frame count bounds them, and each call or open carries at most 256 KiB |
 
 `SourceRelay`, `SourceBroker` and `SourceSessions` keep enforcing the limits from ADRs 0009 and 0012. `HelperLimits` holds the last three, and the 90 s for the supervisor's own watchdog on each call.
 
-`ChildProcessLauncher` starts a helper as an ordinary child process with no environment from Renkan and its error output discarded. It confines nothing. Tests use it with a scripted Kotlin `main` that runs no extension code. The confinement for each system implements `HelperProcess` in its place.
+`ChildProcessLauncher` starts a helper as an ordinary child process with no environment from Renkan and its error output discarded. It confines nothing, so it never runs extension code: it exists for tests and probes. Tests use it with a scripted Kotlin `main` that runs no extension code. The confinement for each system implements `HelperProcess` in its place.
 
 ## Consequences
 
