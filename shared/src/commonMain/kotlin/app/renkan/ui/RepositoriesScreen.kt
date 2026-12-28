@@ -129,7 +129,9 @@ internal fun RepositoriesScreen(
             val (enabled, disabled) = state.repositories.partition { it.enabled }
             repositorySection("Enabled repositories", enabled, repositories, onOpen)
             repositorySection("Disabled repositories", disabled, repositories, onOpen)
-            if (extensions != null && installed != null) yourExtensions(installed, extensions, state.choices)
+            if (extensions != null && installed != null) {
+                yourExtensions(installed, extensions, state.choices, announce = state.notice == null)
+            }
         }
     }
     if (adding && state.loaded && state.available) {
@@ -157,12 +159,13 @@ private fun LazyListScope.repositorySection(
 }
 
 /** Every extension the person installed or is installing, also those no repository lists any more. */
-private fun LazyListScope.yourExtensions(state: ExtensionsState, extensions: Extensions, choices: ContentChoices) {
+private fun LazyListScope.yourExtensions(state: ExtensionsState, extensions: Extensions, choices: ContentChoices, announce: Boolean) {
     state.unreadyExplanation()?.let { item(key = "extension-status") { Explanation(it) } }
     if (state.extensions.isEmpty()) return
+    val announced = if (announce) state.extensions.asSequence().firstAnnouncedPackage() else null
     item(key = "installed") { SourceHeading("Your extensions") }
     items(state.extensions, key = { "extension:${it.packageName}" }) { status ->
-        ExtensionCard(status, extensions, choices, Modifier.repositoryContent())
+        ExtensionCard(status, extensions, choices, announced == status.packageName, Modifier.repositoryContent())
     }
 }
 

@@ -55,13 +55,23 @@ import app.renkan.catalog.ContentChoices
 import app.renkan.catalog.PackageSupport
 import app.renkan.library.storage.RepositoryId
 
+private val ExtensionStatus.hasMessage: Boolean
+    get() = step != null || question != null || problem != null
+
+internal fun Sequence<ExtensionStatus>.firstAnnouncedPackage(): String? = firstOrNull {
+    it.hasMessage || (it.active != null && when (it.standing) {
+        Standing.Damaged, Standing.Unreadable, Standing.Revoked -> true
+        Standing.Usable, Standing.TurnedOff -> false
+    })
+}?.packageName
+
 /** One of the person's extensions by its package name, whether or not a repository still lists it. */
 @Composable
-internal fun ExtensionCard(status: ExtensionStatus, extensions: Extensions, choices: ContentChoices, modifier: Modifier = Modifier) {
+internal fun ExtensionCard(status: ExtensionStatus, extensions: Extensions, choices: ContentChoices, announce: Boolean, modifier: Modifier = Modifier) {
     Surface(modifier, shape = MaterialTheme.shapes.large, color = MaterialTheme.colorScheme.surfaceContainerLow) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
             Text(status.packageName, style = MaterialTheme.typography.titleMedium, modifier = Modifier.semantics { heading() })
-            ExtensionControls(status, extensions, status.packageName, choices)
+            ExtensionControls(status, extensions, status.packageName, choices, announce)
         }
     }
 }
@@ -77,8 +87,8 @@ internal fun ExtensionControls(
     extensions: Extensions,
     packageName: String,
     choices: ContentChoices,
+    announce: Boolean,
     offer: Pair<RepositoryId, CatalogPackage>? = null,
-    announce: Boolean = false,
 ) {
     var removing by rememberSaveable { mutableStateOf(false) }
     val step = status?.step
@@ -86,7 +96,7 @@ internal fun ExtensionControls(
     val active = status?.active?.takeIf { status.standing == Standing.Usable }
     status?.active?.let { installed ->
         Text("Installed: version code ${installed.versionCode}", style = MaterialTheme.typography.bodyMedium)
-        status.standing.explanation()?.let { ErrorText(it) }
+        status.standing.explanation()?.let { ErrorText(it, if (status.hasMessage) Modifier else announcement) }
         if ((status.standing == Standing.Damaged || status.standing == Standing.Unreadable) && offer != null && offer.second.versionCode < installed.versionCode) {
             Text("This repository lists only an older version. To use that one, remove this extension first and then install it.", style = MaterialTheme.typography.bodyMedium)
         }

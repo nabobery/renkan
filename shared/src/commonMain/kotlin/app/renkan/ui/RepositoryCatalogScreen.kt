@@ -42,6 +42,7 @@ import androidx.compose.ui.semantics.heading
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
+import app.renkan.activation.ExtensionStatus
 import app.renkan.activation.Extensions
 import app.renkan.catalog.CatalogPackage
 import app.renkan.catalog.CatalogSource
@@ -79,6 +80,7 @@ internal fun RepositoryCatalogScreen(
     }?.catalog
     var expanded by rememberSaveable(stateSaver = listSaver<Set<String>, String>({ it.toList() }, { it.toSet() })) { mutableStateOf(emptySet()) }
     val listed = remember(catalog, state.choices) { catalog?.listedBy(state.choices) }
+    val listedNames = remember(listed) { listed?.packages.orEmpty().mapTo(hashSetOf()) { it.extension.packageName } }
     val (supported, unsupported) = remember(listed, host) {
         listed?.packages.orEmpty().partition { it.extension.support(host) == PackageSupport.Supported }
     }
@@ -121,20 +123,27 @@ internal fun RepositoryCatalogScreen(
                 )
             }
             installed?.unreadyExplanation()?.let { item(key = "extensions") { Explanation(it) } }
+            fun ExtensionStatus.forCatalog(): ExtensionStatus =
+                if (question == null || (question.repositoryId == id && question.snapshot == repository.snapshot)) this
+                else copy(question = null)
+
             val announced = if (state.notice == null && repository.failure == null && repository.question == null) {
-                installed?.extensions?.firstOrNull { it.step != null || it.question != null || it.problem != null }
+                installed?.extensions?.asSequence()
+                    ?.filter { it.packageName in listedNames }
+                    ?.map { it.forCatalog() }
+                    ?.firstAnnouncedPackage()
             } else null
             val controls: @Composable (CatalogPackage) -> Unit = { extension ->
                 if (activation != null && installed != null && installed.unreadyExplanation() == null) {
                     val status = installed.of(extension.packageName)
-                    val question = status?.question
-                    val current = question == null || (question.repositoryId == id && question.snapshot == repository.snapshot)
+                    val shown = status?.forCatalog()
+                    val current = status?.question == shown?.question
                     ExtensionControls(
-                        status = if (current) status else status?.copy(question = null),
+                        status = shown,
                         extensions = activation,
                         packageName = extension.packageName,
                         choices = state.choices,
-                        announce = announced?.packageName == extension.packageName,
+                        announce = announced == extension.packageName,
                         offer = (id to extension).takeIf { current && extension.support(host) == PackageSupport.Supported },
                     )
                 }
