@@ -57,10 +57,13 @@ A write goes to `<name>.new`, which is synced and then moved over the file in on
 
 An adapter that can't tell must answer `Unavailable`, never `Missing`, since a `Missing` answer lets the next write replace the key and lose every other source's secret. A stored key of the wrong length counts as `Missing`.
 
-`SourceSecretsUnavailableException` and `KeyStoreProblem` sit beside `SourceSecrets` in `jvmAndAndroidMain`, so the shared callers can tell this failure from others:
+`SourceSecretsUnavailableException` sits beside `SourceSecrets` in `jvmAndAndroidMain`, and `KeyStoreProblem` in `commonMain`, so the shared callers can tell this failure from others and the screens can say which one it was:
 
-- `SourceGateway` turns it, from reading a server key, opening a website's session or reading the current account, into `SourceProblem.Unavailable` with the exception's message as the detail, before the path that turns other `IOException`s into `SourceProblem.SignInNeeded`. Reconnecting and changing a key let it through unchanged.
-- `SourceController` shows a source whose secret could not be read for this reason as `SourceStanding.KeyStoreUnavailable`, not `KeyMissing`, and a change refused for it says the key store is locked or refused Renkan and to unlock it, not that the change couldn't be saved.
+- `SourceGateway` turns it, from reading a server key, opening a website's session or reading the current account, into `SourceProblem.KeyStoreLocked`, `KeyStoreDenied` or `KeyStoreUnavailable`, with no detail and marked not started, before the path that turns other `IOException`s into `SourceProblem.SignInNeeded`. Reconnecting and changing a key let it through unchanged.
+- Only Renkan says these three problems. `FramedInput` reads any of them from an extension's answer as `SourceProblem.Failed`, so an extension can't make the screens tell the person to unlock their key store.
+- `SourceController` shows a source whose secret could not be read for this reason as `SourceStanding.KeyStoreUnavailable(problem)`, not `KeyMissing`. The screens explain each problem in Renkan's own words: a locked store asks the person to unlock it and restart Renkan, a refusal to let Renkan use it in the key store's settings, and a store that can't be used only says so. A key change refused for it, and a new server whose first key couldn't be saved, use the same split; the new server is `KeyMissing`, since nothing was kept.
+- A website whose sign-in could not be read is shown with the sign-in unknown, and offers Sign out, as it does when the source is off.
+- Since the failure is not started and covers the whole source, a refresh takes it from the first title of that source for all its other titles, so the store is asked once per source, not once per title. A download waits as it does for any source that is unavailable.
 
 Neither deletes or replaces a secret on these paths, and signing in again while the store can't answer fails without changing anything. Signing out still works, since deleting needs no key. Android's `KeystoreSecrets` throws plain `IOException`s and never this exception, so Android behaves as before.
 
@@ -87,11 +90,13 @@ Both reach the system through Java Native Access, which `jvmMain` already uses. 
 
 With interaction off, macOS 26.5 answers `errSecUserCanceled` when an item in a locked file keychain is looked up and `errSecAuthFailed` when one is added there, which an access list that refuses this build may answer too. After either, the adapter asks `SecKeychainGetStatus` whether the keychain, or the default keychain when it searches the list, is locked, and answers `Locked` if it is and `Denied` if it isn't. A locked keychain still answers `errSecItemNotFound` for an item it doesn't hold, since its attributes can be read while it is locked, so `Missing` stays true there.
 
-A save that fails throws `SourceSecretsUnavailableException` with the same problem, and with `Unavailable` where a read would have answered `Missing`, since a save never means the key is gone. On macOS a save adds the item and, when there is one, replaces its password in place. `NTE_BAD_KEY_STATE`, which follows a password reset from outside the account, may never pass, but it can't be told from a failing store, so it never counts as a lost key; the person then can't use sources until the key file is removed by hand.
+A save that fails throws `SourceSecretsUnavailableException` with the same problem, and with `Unavailable` where a read would have answered `Missing`, since a save never means the key is gone. On macOS a save adds the item. When the add finds one already there, which another Renkan process may have made since the load, the adapter looks it up again and replaces its password only if it isn't 32 bytes; an item that holds a valid key, or one it can't read, refuses the save, so a key that may encrypt another source's secret is never replaced.
+
+Lookup, storage and the lock check all go to one keychain: the default keychain, which `SecKeychainCopyDefault` resolves once at the start of each call. A lock state that can't be read answers `Unavailable`. The choice between `Locked`, `Denied` and `Unavailable` sits behind `KeychainCalls`, so tests drive each answer through a fake. `NTE_BAD_KEY_STATE`, which follows a password reset from outside the account, may never pass, but it can't be told from a failing store, so it never counts as a lost key; the person then can't use sources until the key file is removed by hand.
 
 ### No prompts
 
-No adapter call shows a system prompt, from any thread. The macOS adapter turns keychain interaction off with `SecKeychainSetUserInteractionAllowed(false)` for the length of each call, under one lock, and puts back what it was after; a call that can't turn it off is not made and answers `Unavailable`. A locked keychain, or an item whose access list doesn't name this build, then answers `errSecInteractionNotAllowed` instead of asking for the password. The Windows adapter passes `CRYPTPROTECT_UI_FORBIDDEN`. Asking the person to unlock or allow is left to a later decision about a foreground action.
+No adapter call shows a system prompt, from any thread. The macOS adapter turns keychain interaction off with `SecKeychainSetUserInteractionAllowed(false)` for the length of each call, under one lock, and puts back what it was after. A call whose earlier setting can't be read, or that can't turn interaction off, is not made and answers `Unavailable`. A call whose setting can't be put back answers `Unavailable` too, whatever it returned. A locked keychain, or an item whose access list doesn't name this build, then answers `errSecInteractionNotAllowed` instead of asking for the password. The Windows adapter passes `CRYPTPROTECT_UI_FORBIDDEN`. Asking the person to unlock or allow is left to a later decision about a foreground action.
 
 ### No plaintext fallback
 
@@ -103,13 +108,13 @@ Because builds are signed ad hoc, the macOS adapter can use only the login keych
 
 ## Consequences
 
-The desktop can keep source secrets as strongly as Android. The core is tested without the real login keychain or any system prompt, through an in-memory `WrappingKeyStore` in `jvmTest`, and each adapter's mapping through a fake binding. `MacKeychainKeyStoreRealTest` runs the real Security.framework against a keychain file it makes in a temporary folder, locks and deletes, only with `-Prenkan.realKeychain=true`.
+The desktop can keep source secrets as strongly as Android. The core is tested without the real login keychain or any system prompt, through an in-memory `WrappingKeyStore` in `jvmTest`, and each adapter's mapping through a fake binding. The source screens' cold starts are tested by writing with `DesktopSourceSecrets`, opening a new instance over the same folder and locking the store. `MacKeychainKeyStoreRealTest` runs the real Security.framework against a keychain file it makes in a temporary folder, locks and deletes, only with `-Prenkan.realKeychain=true`.
 
 Losing the key, as when the person deletes it from their keychain or moves the folder to another user, signs every source out. Their files stay until the next sign-in replaces them.
 
 Pending before desktop sources turn on:
 
 - choosing where `desktopApp` keeps the folder, outside the library folder and backups, and wiring `DesktopSourceSecrets` with `platformWrappingKeyStore`;
-- running the Windows adapter on Windows, including a denied store and a key file from another user;
+- running the Windows adapter on Windows, including a denied store and a key file from another user. Its behaviour is unverified there. A key file that DPAPI calls damaged reads as `Missing`, so the next sign-in replaces it;
 - checking on macOS what an updated ad-hoc build reads from the login keychain, and deciding how the person lets it read the key, since the adapter never prompts;
 - a way to check the key store again from the source screens, which now ask the person to restart Renkan once it is unlocked.
