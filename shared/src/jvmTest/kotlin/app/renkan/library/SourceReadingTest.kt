@@ -306,6 +306,7 @@ class SourceReadingTest {
         val next = assertNotNull(left.unlisted.value).chapters[1].id
         val otherEdition = assertNotNull(right.unlisted.value)
         assertEquals(other, otherEdition.chapters.first().id)
+        assertSame(right, library.openImportedReader(otherEdition.id, "/1"))
         assertTrue(library.openImportedChapter(otherEdition.id, "/1"))
         assertSame(left, left.adjacent(first, forward = true))
         assertEquals(next, left.reader.value?.chapterId)
@@ -599,6 +600,32 @@ class SourceReadingTest {
         assertEquals(edition, state.removed.single().id)
         assertEquals(emptyList(), state.editions)
         assertEquals(emptyList(), state.history)
+    }
+
+    @Test
+    fun replacingSourcePagesKeepsTheHandleAndLeavesTheOtherReaderAlone() = sourceTest {
+        val app = app(multipleReaders = true)
+        val (one, two) = app.addedChapters(app.addSource(secrets))
+        val library = app.library
+        library.openChapter(one.id)
+        val original = library.readers.value.single()
+        assertNotNull(original.reader.value).apply { setViewport(400, 600); drawn() }
+        original.close()
+        colours = colours + ("/1" to listOf(7, 2, 3, 8))
+        val left = assertNotNull(library.openReader(one.id))
+        val right = assertNotNull(library.openReader(two.id))
+        val other = assertNotNull(right.reader.value)
+        val changed = assertNotNull(left.reader.value)
+        changed.setViewport(400, 600)
+        assertTrue(ReaderAction.UseNewPages in assertNotNull(changed.failed().problem).actions)
+        right.useNewPages(one.id)
+        left.useNewPages(one.id)
+        val next = left.reader.filterNotNull().first { it !== changed }
+        next.setViewport(400, 600)
+        assertShows(7, next.drawn())
+        assertSame(left, library.openReader(one.id))
+        assertSame(other, right.reader.value)
+        assertTrue(library.openDatabase().read { it.readingHistory(10).isEmpty() })
     }
 
     @Test
